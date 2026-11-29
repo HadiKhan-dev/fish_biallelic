@@ -79,6 +79,7 @@ class SearchState(Protocol):
     count_backstop: int
     sweep_backstop: int
     birth_sets: int
+    forwards_kept: int
     block_offsets: np.ndarray
     tie_counter: TieCounter
     tie_settings: TieSettings

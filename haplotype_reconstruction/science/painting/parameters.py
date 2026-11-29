@@ -78,7 +78,7 @@ EMISSION_RESCALE_BELOW = 1e-150
 # observed/stated error falls from 8.6 / 84 to 4.1 / 7.9. Divisors 4, 8 and 32 each failed a check on some design.
 # h stays a working score (2.7 to 22 times overconfident on those designs), not a calibrated probability.
 LABEL_ERROR_CORRELATION = 0.0
-# Per-library contamination (4.22 QC A, science/painting/contamination.py). A library is corrected when its
+# Per-library contamination (4.22 QC A, science/painting/contamination.py). Ordinarily a library is corrected when its
 # population-law alpha (read fraction of foreign DNA) is at least CONTAMINATION_ALPHA_FLOOR above the cohort's median
 # alpha (the clean level) AND its robust z of alpha over the cohort is at least CONTAMINATION_Z_FLOOR. Both are needed:
 # clean libraries carry a misfit floor (alpha 0.004-0.009 in known-truth designs, highest in a systematic subgroup --
@@ -91,8 +91,10 @@ LABEL_ERROR_CORRELATION = 0.0
 # corrected library, alpha 0.0101 with a named donor, keeps its correction; at an excess of 0.01 it would lose it).
 # The relative floor was not re-run end to end (owner's ruling, 23 Nov). On five known-truth
 # runs (~560 clean, 15 contaminated libraries at 2-30 %) the rule flagged no clean library and 14 of 15 contaminated
-# ones (the miss: a nominal 2 % library whose realized share was ~1 %, which changed no pedigree call). The best
-# sequenced donor is named when its same-homozygote residual (foreign minor reads where library and donor are the
+# ones (the miss: a nominal 2 % library whose realized share was ~1 %, which changed no pedigree call). At a cohort
+# median of zero, the excess floor also supplies a fallback MAD for large shares, with a likelihood gain over the
+# zero-alpha reference required (see population_flags).
+# The best sequenced donor is named when its same-homozygote residual (foreign minor reads where library and donor are the
 # same homozygote, per unit of donor alpha) is at most CONTAMINATION_DONOR_RESIDUAL: true donors gave 0.001-0.016 and
 # stand-ins for an unsequenced source (founders standing in for an outside fish) 0.079-0.213 on known truth; a
 # stand-in's donor law lost edges (96 vs 105 with the population plug-in), so a stand-in is never used. Libraries
@@ -778,33 +780,35 @@ class PaintingParameters:
             "provenance": "Maximum absolute slab mass update used in the item 7s criterion (28 Nov).",
         },
     )
-    share_site_error_jackknife_fraction: float = field(
-        default=0.01,
+    share_count_bins: int = field(
+        default=2048,
         metadata={
             "role": "state",
             "axes": (),
-            "units": "fraction of jackknife standard error",
-            "dtype": "float64",
-            "stored": True,
-            "provenance": "A round converges when the pooled share update is below this fraction of its "
-                          "delete-one-contig jackknife standard error, every per-library update below this fraction "
-                          "of its own SE floored at the pooled one (a pragmatic tolerance for degenerate jackknife "
-                          "fits), and the selected sites equal the previous round's. The test certifies the shares "
-                          "and the site membership; the selected rates and own errors may still move slightly. The "
-                          "pooled share is unchanged at zero SE.",
-        },
-    )
-    share_site_error_rounds: int = field(
-        default=10,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "rounds",
+            "units": "reference bins",
             "dtype": "int64",
             "stored": True,
-            "provenance": "The 28 Nov coordinator ruling caps the short-read fit and rescore at ten full rounds "
-                          "(sparse rounds, share_site_error.SPARSE_ROUND_LIMIT, run only while a full round remains). "
-                          "Warn and keep the last round at the cap.",
+            "provenance": "Reference bins of the run on which the short-read share fit builds its count cells, "
+                          "shared evenly among the analysed contigs and scored as evenly spaced runs of "
+                          "share_site_error.COUNT_RUN_BINS consecutive bins (a contig with fewer bins scores them "
+                          "all). The count fit's cost is proportional to it and independent of genome size. Chosen "
+                          "on the saved 4.25.0 runs (29 Nov): about twice the 1,056 windows the P9 score of the "
+                          "116-library TroMau cross used; at 2,048 bins TroMau's library shares correlated 0.9985 "
+                          "with those of every bin and the whole share fit took 61 s on 112 cores.",
+        },
+    )
+    share_count_passes: int = field(
+        default=20,
+        metadata={
+            "role": "state",
+            "axes": (),
+            "units": "passes",
+            "dtype": "int64",
+            "stored": True,
+            "provenance": "Most alternations of the library count fits and the contig site mixtures on the fixed "
+                          "count cells (share_counts.fit). A pass costs about a second on the 116-library TroMau "
+                          "cross; its replay settled in 11 passes and the known-truth replays in 4 and 5. The fit "
+                          "records whether it settled and keeps the last pass at the cap.",
         },
     )
     share_flank_windows: int = field(
@@ -1124,13 +1128,14 @@ class PaintingParameters:
             raise SettingsError("painting.share_site_error_bic_penalty must be nonnegative")
         if not 0.5 <= self.share_site_error_direction_posterior < 1:
             raise SettingsError("painting.share_site_error_direction_posterior must be in [0.5, 1)")
-        rounds = self.share_site_error_rounds
-        if not np.isfinite(rounds) or int(rounds) != rounds or not 1 <= rounds <= 10:
-            raise SettingsError("painting.share_site_error_rounds must be an integer in [1, 10]")
+        for name in ("share_count_bins", "share_count_passes"):
+            value = getattr(self, name)
+            if not np.isfinite(value) or int(value) != value or value < 1:
+                raise SettingsError(f"painting.{name} must be a positive integer")
         rounds = self.share_site_error_em_rounds
         if not np.isfinite(rounds) or int(rounds) != rounds or rounds < 1:
             raise SettingsError("painting.share_site_error_em_rounds must be a positive integer")
-        for name in ("jackknife_fraction", "em_prevalence_tolerance", "em_slab_tolerance"):
+        for name in ("em_prevalence_tolerance", "em_slab_tolerance"):
             if not 0 < getattr(self, "share_site_error_" + name) < 1:
                 raise SettingsError(f"painting.share_site_error_{name} must be in (0, 1)")
         if int(self.share_flank_windows) != self.share_flank_windows or self.share_flank_windows < 0:

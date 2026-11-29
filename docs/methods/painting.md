@@ -265,7 +265,8 @@ rate and the exact evidence leave-one-out law. The confidence divisor is set by 
 configuration or selected on the scalar route before the reference folds run. The predictions
 from the three folds cover every selected marker.
 Each prediction averages the genotype laws of the founder label pairs over their held-out
-posterior masses, including the background label for error tracks.
+posterior masses, including the background label for error tracks. A pair's genotype law is the one its site emission
+uses: the two homologues of one class share one allele, also where the class is uncalled.
 
 At each observed cell, the joint fit uses the site's prediction for that sample in the retained
 branch and the mean prediction of the other samples in the redraw branch. It maximises the
@@ -318,8 +319,9 @@ and decoding-grid construction otherwise follow painting. Forward-backward then
 returns every ordered emission-label pair's posterior mass, mapping each error track
 independently to BACKGROUND. All originally observed hidden sample-site cells contribute
 log sum_ij m_ij [(1 - eps) sum_g G(g | p_i, p_j) (K_d L)_g + eps B], where L is normalized,
-p is the called allele or background frequency, and G is the independent-allele genotype
-law. This is the confidence objective: the held-out log posterior predictive density.
+p is the called allele or background frequency, and G is the pair's genotype law under the site emission (two
+different labels or BACKGROUND draw independent alleles; the two homologues of one class share one allele, so
+G = (1 - p, 0, p) for i = j below BACKGROUND). This is the confidence objective: the held-out log posterior predictive density.
 It uses neither a hard decode nor a release threshold or an eligibility filter.
 
 The same fits also give the path objective. The hidden-window component is decoded as
@@ -515,7 +517,7 @@ each fold's label-continuity relabelling undone per atomic span. Paintings read 
 If refit changes a selected inference allele and the foreign class is active, repaint recalculates the held-out
 predictions on the refitted panels at the original reference-fit settings. Both the redraw and the donor
 probabilities then come from the same posterior on the refitted alleles, including when classes merge or split.
-P9, the short-read site pass and the paintings read the reference predictions. Pedigree source and child scoring,
+P9, the short-read count cells and the paintings read the reference predictions. Pedigree source and child scoring,
 map frames and family phase read their painting's own law.
 The single-occupant chain approximates the Poisson foreign depth.
 At 5× total depth and 1% foreign share, the chain's stationary occupancy at a short gap is 0.0476 versus 0.0488
@@ -585,12 +587,30 @@ correction; the two actions are contracted between the visible-data forward and 
 
 ### Estimating the foreign-read share
 
-After the joint observation fit, the automatic calibration samples up to 48 evenly spaced reference-window starts
-per contig. Short-read libraries score one reference window. Libraries using exponential survival score three
-consecutive reference windows by default (`share_long_read_windows`). Each scored span has `share_flank_windows`
-reference windows on either side, truncated at the ends of its panel. P9 uses the weight-one read likelihood,
-the jointly fitted outlier rate and allele-misread rate, and the leave-one-out reference law from calibration.
-Each foreign column carries the long-read own class.
+After the joint observation fit, the automatic calibration estimates every library's foreign-read share in one flow:
+
+1. Each contig builds the count cells of its short-read libraries once, on its scored reference bins.
+2. One run-level count fit, libraries first, estimates the own error of every library with cells and every contig's
+   directional site errors (next subsection). It applies to the libraries in the one-window survival-law regime.
+   Libraries using exponential survival have no cells; P9 scores them at their evidence errors with no site rates.
+3. Every contig scores every library once by P9 over the full share grid, on windows placed in its scored bins, at
+   the count fit's own errors and the contig's site rates.
+4. The pooled P9 maximum is the operational share; the library rows, support and censoring come from the P9
+   profiles.
+
+The scored bins are a sample of reference bins: `share_count_bins` (default 2,048) for the run, shared evenly among
+the analysed contigs and among each contig's panels in proportion to their bins. A panel scores its share as evenly
+spaced, non-overlapping runs of 16 consecutive bins from its first bin to its last. A panel whose share covers its
+bins is one run, and a share below two runs scores one run at the panel's middle. In every scored run P9 places
+its windows side by side, each with `share_flank_windows` reference windows of flank on either side, from the run's
+first bin: one-bin windows for short-read libraries and `share_long_read_windows` (default three) bins for libraries
+using exponential survival. A run too short for one flanked window gets one window at its middle. A run of a sampled
+panel (one with more than one run) keeps at most two of its windows, the first and the last; at the default two
+flanking windows a 16-bin run holds three one-bin windows and keeps its first and third, and holds two three-bin
+windows and keeps both. A panel scored whole keeps every window. A contig scores at most 48 windows, thinned evenly;
+TroMau scores 10 per contig and 220 in the run. The flanks are truncated at the ends of the panel. P9 uses the weight-one read
+likelihood, the jointly fitted outlier rate and allele-misread rate, and the leave-one-out reference law from
+calibration. Each foreign column carries the long-read own class.
 
 The ordered copy pair starts uniform at the first site of the extended window. Each track jumps independently
 at `initial_switch_rate` on the working map. The left flank propagates the whole state into the scored span.
@@ -611,6 +631,15 @@ With depth $n$ and ALT count $a$, the likelihood of the remaining counts is the 
 likelihood times $(n-a)/(n\,p_{\rm REF})$ for a REF call removed or $a/(n\,p_{\rm ALT})$ for ALT.
 This retains the original class law. Heterozygous configurations currently use the own likelihood
 in each donor column. A carried named donor also uses the own likelihood.
+
+In the one-window survival-law regime, the called reads of a retained homozygous configuration are independent and
+each is foreign with the candidate share (the count model of the next subsection). P9 multiplies the retained
+homozygous count term by the ratio of that binomial likelihood, at the count fit's own error and the site's fitted
+directional rate, to the evidence-error binomial likelihood. The binomial coefficient cancels, and the cell can
+contain any number of foreign reads. The own covering-class transport, ordered genotype misread and heterozygous
+count terms remain in the likelihood. The raw cohort redraw uses the evidence genotype likelihood and cohort
+frequencies as a separate scalar at every share and site rate. A short-read library without a count fit is scored at
+its evidence own error.
 
 In the exponential-carry regime, each site's forward or backward action costs $O(X^2 C (C + X))$ per sample and share for
 $X$ labels and $C$ own classes: every ordered pair transports the own class of every foreign column.
@@ -639,79 +668,66 @@ At a retained homozygous configuration, the wrong-read count is binomial at obse
 
 $$p_{nl} = (1-f_n)(e_{0,n}+s_l) + f_n q_l.$$
 
-The increment $s_l$ applies to its selected homozygous direction. The cell can contain any number of foreign
-reads. P9 multiplies the retained homozygous count term by the ratio of the new binomial likelihood to the
-evidence-error binomial likelihood. The binomial coefficient cancels. The own covering-class transport,
-ordered genotype misread and heterozygous count terms remain in the likelihood. The raw cohort redraw uses
-the evidence genotype likelihood and cohort frequencies as a separate scalar at every share and site rate.
+The increment $s_l$ applies to its selected homozygous direction: a REF-to-ALT site raises the wrong-read risk of
+held REF homozygotes, an ALT-to-REF site that of held ALT homozygotes.
 
-To fit the directional slab, the reference-grid decode supplies named homozygous paths. The cell likelihood
-uses the previous round's shares, own-error intercepts and flanking site rates. Libraries need a fitted short
-survival law and P9 window support. Founder-excluded, builder-corrected and grid-top censored rows do not train
-the slab. QC A follows calibration and uses the first paint. The slab fit uses the founder eligibility
-decision available at calibration. With zero allele misread and a positive raw redraw over the observed window, the binomial
-term for a called named homozygote is independent of the covering class. The same flank mass multiplies the raw
-redraw and retained count terms, so it cancels from the held-path site and count fit. With allele misread or
-without this support guarantee, the fit contracts the full covering-class messages.
+**Count cells.** Each contig builds its short-read libraries' count cells once, on its scored runs. The
+reference-grid decode supplies each library's named path. A cell is one (library, site) with called reads on a
+scored bin. It holds the REF and ALT read counts, $q_l$, and three weights normalised within the cell: the held REF
+homozygote, the held ALT homozygote and the raw cohort redraw. The weights are the cavity of the bin's window,
+flanked by `share_flank_windows` reference windows on each side, at share zero, the library's evidence own error and
+no site rates. Libraries need a fitted short survival law; founder-excluded and builder-corrected rows have no
+cells. QC A follows calibration and uses the first paint. With zero allele misread and a positive raw redraw over the
+observed window, the binomial term for a called named homozygote is independent of the covering class: the same
+flank mass multiplies the raw redraw and retained count terms, so it cancels. With allele misread or without this
+support guarantee, the cavity contracts the full covering-class messages, from read-state tables built once per run
+of consecutive bins; a scored run is cut where those tables would exceed their memory bound. A cell's likelihood
+multiplies each held homozygote's weight by the ratio of the binomial likelihood at $p_{nl}$ to the binomial
+likelihood at the evidence own error and adds the redraw weight.
 
-The contig EM estimates prevalence and directional slab masses. The directions have equal prior odds.
-A contig must clear the likelihood gain threshold and a site must have a strict directional posterior
-majority. Its correction is the conditional mean rate.
+**Count fit.** On the fixed cells the fit alternates library count fits and contig site mixtures, libraries first.
+The first pass fits every library's own error $e_{0,n}$ and share $f_n$ by maximum likelihood over its cells on every
+contig, with no site rates. It starts from share zero and the library's evidence own error, and from a second start
+at low error on the other side of 0.6% share; the better maximum wins. Own errors lie between
+`share_site_error_e0_floor` and `share_site_error_e0_ceiling`, shares between zero and the P9 grid ceiling (0.03).
+A library at the ceiling leaves the site fit's training set. Each contig then fits its directional site mixture on
+the training libraries' cells at their current own errors and shares. EM estimates the contig's prevalence and
+directional slab masses over `share_site_error_rates`; the directions have equal prior odds. A contig must clear the
+likelihood gain threshold (`share_site_error_bic_penalty`), and a site must have a strict directional posterior
+majority above `share_site_error_direction_posterior`. Its correction is the conditional mean rate. Every later pass
+refits each library from its last values at the new site rates and refits the site mixtures. Fitting the libraries
+first lets a contaminated library's share take its foreign reads before any site fit sees them; a site mixture
+fitted at share zero takes them as site errors.
 
-With the new central site rates fixed, the held-path count step jointly maximises the conditional
-likelihood of own error and foreign share for each sample across contigs. It uses the same binomial factors
-and donor law as P9. The bounds on the own-error intercept are `share_site_error_e0_floor` and
-`share_site_error_e0_ceiling`. The count share uses P9's grid endpoints as bounds. The count fit compares
-two starts on opposite sides of 0.6% share. The second starts at low error. The highest likelihood
-must satisfy the box-constrained gradient check. A supported censored row can receive a count fit. A short-read
-row without count exposure retains the evidence error of its contig. The fitted intercept goes into the next
-P9 score, which profiles the share over all ordered label pairs. The held-path count share and the
-held-out P9 share maximise different likelihoods.
+The fit has settled when at most 1% of the selected (site, direction) entries changed in a pass and no library
+entered or left the training set; the count shares are not part of the rule, because P9 sets the run's shares. The
+first pass's selection counts as changed in full. The fit stops when it settles or after `share_count_passes`
+(default 20) passes, records whether it settled and logs a warning if it did not. It also reports a pooled count
+share: the one common share that maximises the training libraries' count likelihood with their own errors held,
+tabulated per contig at zero and 56 log-spaced shares from $10^{-7}$ to the grid ceiling and refined between the
+neighbours of the best one, with a delete-one-contig jackknife standard error (zero with one analysed contig). The
+pooled count share is a diagnostic; the operational share is the pooled P9 maximum.
 
-The run starts with ordinary P9 maximum-likelihood shares and the evidence intercepts. It converges
-when a full round selects the same sites as the previous round, moves the pooled and every sample-wise P9 share by
-less than `share_site_error_jackknife_fraction` (default 1%) of its current delete-one-contig jackknife standard error,
-each sample's floored at the pooled one, and moves no sample onto or off the grid ceiling (a censored share leaves
-the site fit's training set). The floor is a pragmatic tolerance for degenerate jackknife fits, whose
-deleted-contig replicates all agree; with one analysed contig every standard error is zero and the shares must be
-unchanged. The test certifies the shares, the site membership and the training set only: the selected rates and own
-errors can still move slightly, and a posterior near the selection threshold could cross it in a further round. The
-first update is measured against ordinary P9.
-Once at most 10% of the samples (at least one) remain unsettled, the next round is sparse: every site and count is
-refitted, but P9 rescores only the unsettled samples and keeps the others' last rows. This rests on a heuristic, not a
-bound: a sample whose last update fell below its tolerance is expected to move little at the next site state, but a
-carried sample can move by more. A carried sample that needs a new P9 knot is rescored over its whole profile, so no
-profile mixes two fits. Before any full round follows a sparse round, whatever the reason, every carried sample is
-rescored at the sparse round's sites, and a rescored round always hands over to a full round. Each full round's site
-fit therefore enters with fresh shares for every sample, and only a full round can converge. Sparse rounds change the
-trajectory, not the stopping test: on the five saved short-read replays they reached the plain iteration's pooled
-shares, selected sites and censoring states, with per-sample shares within 4e-11, but a run with sites near the
-selection or censoring thresholds could end on a different fixed point. At most 20 sparse rounds run, and only while a full round remains under `share_site_error_rounds`, which
-caps the full rounds.
-Hard site selection can also make the iteration cycle: a site's own correction can move a share enough to drop the
-site, and the share then moves back and readmits it. The realistic TroMau simulation alternated between two selections
-for 27 rounds; from the second lap on, its shares recurred exactly, its selected rates to 1.5e-12 and its own errors to
-1.1e-13. A round recurs an earlier one when every input the next round reads agrees to floating-point precision
-(relative 1e-9, absolute 1e-12): the selected sites, the censoring states, the shares, the selected rates and the own
-errors. A recurrence at a lag of two to four rounds asks for twice-the-lag full rounds, when they fit under
-`share_site_error_rounds`; otherwise the suspicion leaves the schedule unchanged. A cycle of period p is declared when the last
-2p rounds are full and each of the last p recurs the round p before it, so that two laps read the same inputs. The run
-then stops, logs a warning with the period, and publishes that round, which is one state of the cycle. This is an
-observed recurrence within the stated precision, not a proof that the fit has no fixed point.
-The site fit uses each sample's current share. Intermediate P9 passes expand around the pooled, sample and delete-contig
-peaks. They evaluate all coarse knots to identify the same peak as the full-grid refiner, then evaluate
-the adjacent midpoints needed for refinement. Flat or tied adjacent coarse candidates can require all
-knots. The terminal pass evaluates the full grid. A contig worker can retain the fixed, evidence-anchored read-class
-operators up to a 2 GiB bound. It evaluates every requested likelihood at the current fitted error and site
-rates. Larger working sets and evicted states rebuild the operators. If the run reaches
-`share_site_error_rounds` (default ten) full rounds before the stopping test passes or a cycle is detected, it logs a
-warning and publishes the last completed round.
+The run-level share record holds the pooled P9 profile and library rows of every library and, when any contig has
+count cells, `short_read_count_fits` (per sample: own error, count share, own-read exposure, whether the own error is
+on its floor, optimiser iterations, the count likelihood gain over share zero, whether the library left the training
+set, and its number of cells; null for a library without cells), `short_read_count_fit` (the pooled count share and
+its jackknife standard error, the passes, whether the fit settled, each pass's largest share change, selected sites,
+selection changes and libraries out of the training set, the number of cells and `share_count_bins`) and
+`site_error` (per contig the selected positions, directions with 0 for REF to ALT and 2 for ALT to REF, rates and
+directional posterior probabilities, the prevalence, the slab masses and the number of sites with training cells).
+A run of exponential-survival libraries only has no count fields. Repainting and family phase use their own
+observation models.
 
-The run-level share record stores selected positions, directions (0 for REF to ALT, 2 for ALT to REF),
-rates, directional posterior probabilities, contig slab fits, the per-sample count fits, the cycle period (0 without
-a cycle) and round diagnostics, including each round's shares and whether each share update met the tolerance.
-Long-regime profiles are carried through from the ordinary P9 fit. Repainting and family phase use their
-own observation models.
+**Limitations.** The cells are built once, at share zero and the evidence own errors, so their weights do not follow
+the fitted shares, own errors or site rates. The count fit and P9 use a sample of reference bins, and P9 scores at
+most two windows per run of a sampled panel: on the saved 116-library TroMau run the operational share was 1.83e-4
+from 220 windows, against 1.62e-4 when P9 scored 48 evenly spaced windows on each of the 22 contigs at converged own
+errors and site rates; the library shares correlated 0.9875 and the same four libraries reached the grid ceiling. The count shares
+and the P9 shares maximise different likelihoods: the count fit conditions on each library's decoded named path and
+uses its held homozygotes only, while P9 profiles the share over every ordered label pair in held-out windows. Hard
+site selection can leave a site near its threshold that another pass would move; the record states whether the fit
+settled before `share_count_passes`.
 
 ### Read-state tempering
 
@@ -793,6 +809,14 @@ simulator's artefacts a clean half-sib cohort sat at alpha 0.010-0.017, where a 
 (0.020) be flagged. The excess of 0.008 is the earlier fixed floor of 0.01 at the clean level of the runs it was
 validated on (median alpha 0.0014-0.0018); on their saved reports and TroMau's it changes no other decision. On five known-truth runs the rule flagged none of about
 560 clean libraries and 14 of 15 contaminated ones (the miss: a realized share near 1 %, which changed no call).
+
+When the median fitted share is exactly zero, the MAD is also zero and the smallest-positive-deviation scale can
+hide even a large lone signal. In that case a library also qualifies when its fitted share is at least
+`1.4826 * CONTAMINATION_ALPHA_FLOOR * CONTAMINATION_Z_FLOOR` (about 4.74 %) and its likelihood
+support reaches `CONTAMINATION_Z_FLOOR ** 2` (16). Support is twice the log-likelihood gain over a zero-alpha
+reference with a constant ALT fraction fitted separately to each painted genotype. This absorbs constant read bias
+within a genotype and requires evidence linked to the other libraries' ALT frequency q. The threshold is a working
+cutoff. The reported z remains the cohort statistic above.
 
 **Donor.** For a corrected library the best sequenced donor is the largest donor-law likelihood-ratio statistic on
 the pair's shared painted sites (log likelihoods over different site sets are not comparable). It is named only when

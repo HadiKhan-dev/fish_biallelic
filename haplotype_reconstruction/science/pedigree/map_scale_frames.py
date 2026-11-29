@@ -99,11 +99,11 @@ class Frames:
     def __len__(self) -> int:
         return len(self.positions)
 
-    def stacked(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def stacked(self, *, dense_budget: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         offsets = np.zeros(len(self.positions) + 1, np.int64)
         offsets[1:] = np.cumsum([len(p) for p in self.positions])
         pos = np.ascontiguousarray(np.concatenate(self.positions), dtype=np.float64)
-        em = dense_join(self.emissions)
+        em = dense_join(self.emissions, full_sib_only=True, budget=dense_budget)
         entry = np.ascontiguousarray(np.concatenate(self.entry), dtype=np.float64)
         return offsets, pos, em, entry
 
@@ -240,12 +240,13 @@ def argmax_refined(table: np.ndarray, grid: np.ndarray) -> tuple[float, int, boo
     """(estimate, nuisance flat index, at a grid edge) of a [R, ...] log-likelihood table: the best cell, refined by
     the parabola through its log-r neighbours at the best nuisance (none at an edge or for a non-concave triple)."""
     t2 = table.reshape(table.shape[0], -1)
-    ri, ni = np.unravel_index(int(np.argmax(t2)), t2.shape)
+    safe = np.where(np.isnan(t2), -np.inf, t2) if np.isnan(t2).any() else t2
+    ri, ni = np.unravel_index(int(np.argmax(safe)), t2.shape)
     if ri == 0 or ri == len(grid) - 1:
         return float(grid[ri]), int(ni), True
     y0, y1, y2 = t2[ri - 1, ni], t2[ri, ni], t2[ri + 1, ni]
     den = y0 - 2 * y1 + y2
-    shift = 0.0 if den >= 0 else 0.5 * (y0 - y2) / den
+    shift = 0.0 if (not (np.isfinite(y0) and np.isfinite(y1) and np.isfinite(y2)) or den >= 0) else 0.5 * (y0 - y2) / den
     lg = np.log(grid)
     return float(np.exp(lg[ri] + shift * (lg[1] - lg[0]))), int(ni), False
 
@@ -420,11 +421,15 @@ def pair_guard(components: Sequence[ComponentInput], families: Families, p: MapS
 
 
 def target_guard(frames: Frames, em25s, prev: GuardResult, iteration: int, p: MapScaleParameters, *,
-                 claim_threads=lambda: None) -> GuardResult:
+                 claim_threads=lambda: None, dense_budget: int | None = None) -> GuardResult:
     """One target test on frames of the current members, in original component and family order."""
     if not len(frames):
         return prev
     active = {f: set(mem) for f, mem in prev.active.items()}
+    famk = np.asarray(frames.family)
+    eligible_families = [f for f in sorted(set(famk.tolist())) if len(active[f]) > 2]
+    if not eligible_families:
+        return prev
     removed, log = list(prev.excluded_target), list(prev.target_log)
     r_coarse = np.asarray(p.coarse_rate_grid(), dtype=np.float64)
     deltas = np.asarray(p.misfit_weights, dtype=np.float64)
@@ -434,14 +439,15 @@ def target_guard(frames: Frames, em25s, prev: GuardResult, iteration: int, p: Ma
     offsets[1:] = np.cumsum([len(x) for x in frames.positions])
     pos = np.ascontiguousarray(np.concatenate(frames.positions))
     entry = np.ascontiguousarray(np.concatenate(frames.entry))
-    # the 25-symbol matrices are joined one family at a time (memory: 26 C^2 values per frame)
-    em5 = dense_join(frames.emissions)
+    # Claim the live thread team before dense_join so cache_frames uses the full team, not a stale thread count.
+    # Full-sib fit uses only 5 columns (5.2x smaller than 26); 25-symbol matrices are joined one family at a time.
+    claim_threads()
+    em5 = dense_join(frames.emissions, full_sib_only=True, budget=dense_budget)
     claim_threads()
     ll4 = frame_loglik(offsets, pos, em5, entry, r_coarse, deltas)
     del em5
-    famk = np.asarray(frames.family)
     names = np.asarray(frames.target)
-    for f in sorted(set(famk.tolist())):
+    for f in eligible_families:
         mf = famk == f
         rf, di, _ = argmax_refined(ll4[mf].sum(axis=0), r_coarse)
         idx = np.flatnonzero(mf)
@@ -449,7 +455,8 @@ def target_guard(frames: Frames, em25s, prev: GuardResult, iteration: int, p: Ma
         sub_off[1:] = np.cumsum([offsets[k + 1] - offsets[k] for k in idx])
         sel = np.concatenate([np.arange(offsets[k], offsets[k + 1]) for k in idx])
         em25 = None     # free the previous family's dense block first: one live block at a time
-        em25 = dense_join([em25s[k] for k in idx])      # rows: sel's frames
+        claim_threads()
+        em25 = dense_join([em25s[k] for k in idx], full_sib_only=False, budget=dense_budget)      # rows: sel's frames
         claim_threads()
         rl = target_loglik(sub_off, np.ascontiguousarray(pos[sel]), em25, np.ascontiguousarray(entry[sel]),
                            float(rf), float(deltas[di]), ein, eout)
@@ -481,12 +488,13 @@ def target_guard(frames: Frames, em25s, prev: GuardResult, iteration: int, p: Ma
 
 
 def guard(components: Sequence[ComponentInput], families: Families, p: MapScaleParameters, source,
-          map_work=map) -> GuardResult:
+          map_work=map, *, claim_threads=lambda: None, dense_budget: int | None = None) -> GuardResult:
     """Run the pair test and successive target tests on the current active families."""
     state = pair_guard(components, families, p, map_work)
     for iteration in range(p.target_iterations):
         frames, em25s = build_frames(components, families, state.active, True, source, map_work)
-        updated = target_guard(frames, em25s, state, iteration, p)
+        updated = target_guard(frames, em25s, state, iteration, p,
+                               claim_threads=claim_threads, dense_budget=dense_budget)
         if updated.active == state.active:
             break
         state = updated

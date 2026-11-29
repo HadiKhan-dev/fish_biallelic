@@ -18,7 +18,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from numba import prange, types
+from numba import get_num_threads, prange, types
 
 from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.panels import ComponentPanel, LocalPanel
@@ -209,6 +209,7 @@ def _redraw_backward(x, pi, r):
             types.float64,
             types.float64,
             types.float64,
+            types.int64,
         )
         for frozen in (False, True)
     ),
@@ -216,7 +217,7 @@ def _redraw_backward(x, pi, r):
     parallel=True,
     nogil=True,
 )
-def _carrier_weights(weights, intervals_morgans, rate, background_mass, count_band):
+def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes):
     """Per sample and bin, the normalised cavity weights (bin emission excluded) of the ordered
     state pairs (forward-backward over bins, each step normalised), written over ``weights``,
     which holds the summed log emissions on entry (a sample's are read before its cavity weights
@@ -227,42 +228,51 @@ def _carrier_weights(weights, intervals_morgans, rate, background_mass, count_ba
     pi = np.full(s, (1 - background_mass) / (s - 1))
     pi[-1] = background_mass
     slots = np.empty((n, bins), dtype=np.int8)
-    for sample in prange(n):
+    active = min(n, max(1, lanes))
+    for lane in prange(active):
         predicted = np.empty((bins, s, s))
-        emit = np.empty((bins, s, s))
-        x = np.outer(pi, pi)
-        for b in range(bins):
-            if b:
-                x = _redraw_forward(x, pi, -np.expm1(-(rate * intervals_morgans[b - 1])))
-            predicted[b] = x
-            emit[b] = np.exp(weights[sample, b] - np.max(weights[sample, b]))
-            x = x * emit[b]
-            x /= x.sum()
-        beta = np.ones((s, s))
-        for b in range(bins - 1, -1, -1):
-            w = predicted[b] * beta
-            w /= w.sum()
-            weights[sample, b] = w
-            w = w * emit[b]
-            w /= w.sum()
-            best = w[0, 0]
-            for i in range(s):
-                for j in range(s):
-                    if w[i, j] > best:
-                        best = w[i, j]
-            floor = best - count_band * best
-            count = 2
-            for i in range(s):
-                for j in range(s):
-                    if w[i, j] >= floor:
-                        value = (1 if i == s - 1 else 0) + (1 if j == s - 1 else 0)
-                        if value < count:
-                            count = value
-            slots[sample, b] = count
-            if b:
-                beta = _redraw_backward(beta * emit[b], pi, -np.expm1(-(rate * intervals_morgans[b - 1])))
-                beta /= beta.sum()
+        e_b = np.empty((s, s))
+        for sample in range(lane, n, active):
+            x = np.outer(pi, pi)
+            for b in range(bins):
+                if b:
+                    x = _redraw_forward(x, pi, -np.expm1(-(rate * intervals_morgans[b - 1])))
+                predicted[b] = x
+                e_b[:, :] = np.exp(weights[sample, b] - np.max(weights[sample, b]))
+                weights[sample, b] = e_b
+                x = x * e_b
+                x /= x.sum()
+            beta = np.ones((s, s))
+            for b in range(bins - 1, -1, -1):
+                e_b[:, :] = weights[sample, b]
+                w = predicted[b] * beta
+                w /= w.sum()
+                weights[sample, b] = w
+                w = w * e_b
+                w /= w.sum()
+                best = w[0, 0]
+                for i in range(s):
+                    for j in range(s):
+                        if w[i, j] > best:
+                            best = w[i, j]
+                floor = best - count_band * best
+                count = 2
+                for i in range(s):
+                    for j in range(s):
+                        if w[i, j] >= floor:
+                            value = (1 if i == s - 1 else 0) + (1 if j == s - 1 else 0)
+                            if value < count:
+                                count = value
+                slots[sample, b] = count
+                if b:
+                    beta = _redraw_backward(beta * e_b, pi, -np.expm1(-(rate * intervals_morgans[b - 1])))
+                    beta /= beta.sum()
     return slots
+
+
+def _carrier_weights(weights, intervals_morgans, rate, background_mass, count_band):
+    lanes = min(int(weights.shape[0]), max(1, int(get_num_threads())))
+    return _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes)
 
 
 @kernel(
@@ -376,17 +386,18 @@ def _combine_duplicates(posterior, support, inverse, count):
     return np.where(total > 0, weighted / np.where(total > 0, total, 1.0), mean), total
 
 
-def refit_task_bytes(samples: int, sites: int, blocks: int, founders: int) -> int:
+def refit_task_bytes(samples: int, sites: int, blocks: int, founders: int, threads: int = 1) -> int:
     """Planned peak additional bytes of one component refit: its sites' GL and mask slices,
-    the (N, B, S, S) emission / cavity array, each thread's (B, S, S) forward and emission
-    buffers, the refitted arrays and the site-posterior work (S = founders + 1). Worker startup and
+    the (N, B, S, S) emission / cavity array, each active thread's reused (B, S, S) forward
+    buffer, the refitted arrays and the site-posterior work (S = founders + 1). Worker startup and
     retained private memory are held separately for the pool lifetime."""
     s = int(founders) + 1
+    active = min(int(samples), max(1, int(threads)))
     slices = int(samples) * int(sites) * (3 * 8 + 1)
     grid = 8 * int(samples) * int(blocks) * s * s
-    threads = 2 * 8 * int(blocks) * s * s * 4
+    scratch = 8 * int(blocks) * s * s * active
     outputs = 3 * 8 * int(founders) * int(sites)
-    return slices + grid + threads + outputs
+    return slices + grid + scratch + outputs
 
 
 def refit_component(

@@ -37,10 +37,13 @@ from ...core.concurrency import threaded_each
 from ...core.errors import InputError, InvariantError
 from ...engine.cpu import TASK_THREADS, claim_threads, thread_team
 from ...engine.graph import Expansion, ResourceRequest, ResultRef, Task, TaskKey
+from ...engine.memory import current_governor
 from ...engine.records import record_diagnostic
+from ...engine.runtime import memory_pressure
 from ...science.painting.parameters import PaintingParameters
 from ...science.pedigree import map_scale as science
 from ...science.pedigree import map_scale_frames as frames_science
+from ...science.pedigree import map_scale_operators as operators_science
 from ...science.pedigree import map_scale_reads as reads_science
 from ...science.pedigree.map_scale_operators import FrameOperators, full_sib
 from ...science.pedigree.parameters import PedigreeParameters
@@ -334,6 +337,22 @@ def _build_contig(root, manifest, contig, components, sites, context, samples, f
     return batches
 
 
+def _dense_frame_budget() -> int:
+    """Budget for dense frame matrices sized from the run's memory governor or host available memory."""
+    governor = current_governor()
+    sample = memory_pressure()
+    candidates = [operators_science.DENSE_FRAME_BYTES]
+    if sample is not None:
+        _, capacity, available = sample
+        if available > 0:
+            candidates.append(available // 4)
+        if capacity > 0:
+            candidates.append(capacity // 4)
+    if governor is not None and governor.limit > 0:
+        candidates.append(governor.limit // 4)
+    return max(0, min(candidates))
+
+
 def _join_frames(batches, guard_pass):
     """Join ordered sequences, embedding an entirely bypassed contig in class zero of a mixed run."""
     frames = frames_science.Frames()
@@ -574,7 +593,8 @@ def _after_frames(batches, root, manifest, maps, parameters, identity, inputs, s
     # in 5.9 wall s on TroMau and 220.3 CPU s in 21.6 wall s on famhs in the rebind replay.
     frames, em25 = _join_frames(ordered, guard_pass)
     if guard_pass:
-        updated = frames_science.target_guard(frames, em25, state, iteration, p, claim_threads=claim_threads)
+        updated = frames_science.target_guard(frames, em25, state, iteration, p,
+                                              claim_threads=claim_threads, dense_budget=_dense_frame_budget())
         if updated.active != state.active:
             changed = {f for f in state.active if updated.active[f] != state.active[f]}
             # Target removal changes that family's carriers only. On tl, rebuilding all eight contigs' families
@@ -676,7 +696,8 @@ def _after_inputs(inputs, root, manifest, maps, parameters, identity, families, 
             source = reads_science.ScalarFrames(components)
         p = parameters.map_scale
         # (component, family) items of the pair test and the frames: one CPU and one Numba thread each
-        guard = frames_science.guard(components, families, p, source, threaded_each)
+        guard = frames_science.guard(components, families, p, source, threaded_each,
+                                     claim_threads=claim_threads, dense_budget=_dense_frame_budget())
         clock.mark("guard")
         final, _ = frames_science.build_frames(components, families, guard.active, False, source, threaded_each)
         clock.mark("final frames")
@@ -699,13 +720,15 @@ def _finish(store, identity, maps, parameters, contigs, final, guard):
     filed = tuple(c for c in contigs if maps.for_contig(c).has_map)
     free_index = {k for k, c in enumerate(contigs) if c in free}
     decision_frames = final.subset(np.asarray([c in free_index for c in final.contig], dtype=np.bool_))
-    value = (science.fit(decision_frames, chromosome_maps, p, parameters.material, claim_threads=claim_threads)
+    budget = _dense_frame_budget()
+    value = (science.fit(decision_frames, chromosome_maps, p, parameters.material,
+                         claim_threads=claim_threads, dense_budget=budget)
              if free else None)
     file_value = None
     if filed:
         file_frames = frames_science.file_frames(final, chromosome_maps, set(free_index))
         file_value = science.fit(file_frames, None, p, parameters.material, positions_scale=1e6,
-                                 claim_threads=claim_threads)
+                                 claim_threads=claim_threads, dense_budget=budget)
     record = science.estimate_record(value, file_value, guard, p, working_rate=float(maps.default_rate_cm_per_mb),
                                      map_free=free, file_contigs=filed)
     publish_product(store.run, KEY, identity, record, MapScaleAdapter())

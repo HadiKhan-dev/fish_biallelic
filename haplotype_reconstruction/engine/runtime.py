@@ -165,13 +165,13 @@ def memory_pressure() -> tuple[int, int, int] | None:
         _, cap, used = min(jobs or groups, key=lambda g: g[1])
         available = min((c - u for _, c, u in groups))
         available = min(available, info.get("MemAvailable", cap))
-        return (max(used, cap - available), cap, max(0, available))
+        return (used, cap, max(0, available))
     if "MemTotal" in info and "MemAvailable" in info:
         cap, available = (info["MemTotal"], info["MemAvailable"])
         slurm = os.environ.get("SLURM_MEM_PER_NODE", "")
         if slurm.isdigit() and int(slurm) > 0:
             cap = min(cap, int(slurm) << 20)
-        return (max(0, cap - available), cap, min(cap, available))
+        return (0, cap, min(cap, available))
     return None
 
 

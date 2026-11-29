@@ -178,12 +178,22 @@ class BoundaryMessages:
         lex = self.counts is not None
         width = int(np.max(np.diff(self.bounds))) + 1
         shape = (1, 1, 1, 1) if self.dense else (CACHE_SEGMENTS, width, samples, states)
+        # On a reversed pass over checkpointed forward messages, the pass itself holds the leased
+        # streaming window in reverse orientation (COST_ORIENT=1) while checkpoint reconstruction reads
+        # forward orientation (COST_ORIENT=0). Use a segment-sized private forward window so the two
+        # orientations do not ping-pong COST_ORIENT and refill costs twice per checkpoint miss.
+        windows = self.orientation.workspace.windows
+        if not self.dense and self.reverse and not windows.resident and hasattr(windows, "private_view"):
+            seg_sites = int(np.max(self.orientation.offsets[self.bounds[1:]] - self.orientation.offsets[self.bounds[:-1]]))
+            win = windows.private_view(len(self.haps), self.orientation.reverse, capacity=seg_sites)
+        else:
+            win = self.orientation.window(len(self.haps))
         return (
             self.data,
             self.counts if lex else np.zeros((1, 1, 1)),
             self.bounds,
             self.haps,
-            self.orientation.window(len(self.haps)),
+            win,
             self.orientation.offsets,
             self.forward,
             self.reverse,

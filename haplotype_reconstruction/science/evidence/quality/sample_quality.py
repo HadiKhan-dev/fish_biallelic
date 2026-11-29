@@ -54,7 +54,8 @@ region count are working modelling choices, not biological guarantees.
 
 **Statistic and working threshold.** T = max over the grid of 2 (log L(H1, a) - log L(H0)), each maximised over the
 mixture weights, c and the regions' pi_R by expectation-maximisation (the M-step is the concave mixture-weight problem
-with each cell weighted by its posterior of being an ordinary, non-artefact cell). A library is flagged when T >= u_N,
+with each cell weighted by its posterior of being an ordinary, non-artefact cell; each fraction is fitted from the
+previous fraction's weights and from the null's, the better fit kept). A library is flagged when T >= u_N,
 P(chi2_1 >= u_N) = 2 q / (G N): the boundary law (chi2_0 + chi2_1) / 2 of one foreign fraction, Bonferroni over the G
 fractions and the N libraries. That level is nominal only for a regular, correctly specified likelihood of independent
 windows; the composite weights, mixing weights on their boundary, the artefact components and misspecification break
@@ -718,7 +719,9 @@ def _weights(F, FA, n, cls, classes, with_c, y, iterations):
     y holds a feasible start and returns the improved weights; at most ``iterations`` Newton iterations.
 
     Projected, damped Newton on the concave objective. Each iteration eliminates every class's sum constraint
-    through its largest weight (the pivot, at least 1 / (Q + 1) of the class, so far from its bound); an active set
+    through its largest weight (the pivot, at least (1 - c) / Q of the class: far from its bound unless the
+    contamination share c nears one, where steps moving weight between c and the class weights are rejected and the
+    search stays at the all-foreign vertex; _profiles therefore also fits each fraction from the null's weights); an active set
     holds at 0 the other weights whose gradient points outward; the free block solves (-H + lambda I) s = g by
     Cholesky, lambda (Levenberg-Marquardt, relative to the largest curvature) shrinking after an accepted step and
     growing after a rejected one, so collinear components (neighbouring rates at low depth) cannot stall the search.
@@ -885,8 +888,14 @@ def _feasible(y, classes, Q, share):
         total = 0.0
         for p in range(Q):
             total += y[j * Q + p]
-        for p in range(Q):
-            y[j * Q + p] *= (1.0 - share) / total
+        if total > 0.0:
+            scale = (1.0 - share) / total
+            for p in range(Q):
+                y[j * Q + p] *= scale
+        else:
+            fill = (1.0 - share) / Q
+            for p in range(Q):
+                y[j * Q + p] = fill
 
 
 @kernel(
@@ -1070,7 +1079,8 @@ def _profiles(
     """Per library (a range of distinct (orientation, depth, minor reads) bins, and its region-bin pairs): the null
     maximum, and per foreign fraction the alternative maximum and its contamination share, with the artefact
     components; mix_out holds the null's component weights (class-major; error rates, then own heterozygotes), and region_share_out holds the null's shares.
-    The unsupported artefact-free branch is omitted."""
+    Each fraction's alternative is the better of two fits: warm-started from the previous fraction's, and started
+    afresh from the null's weights. The unsupported artefact-free branch is omitted."""
     G = len(fractions)
     E = len(errors)
     V = len(balances)
@@ -1151,6 +1161,12 @@ def _profiles(
         artefact_out[lib] = 1.0 - kept / weight if weight > 0.0 else np.nan
         y[J * Q] = _WEIGHT_START
         _feasible(y, J, Q, y[J * Q])
+        # Every fraction is also fitted from the null's weights with the starting share (the first fraction's start),
+        # and the better fit continues the chain. The M-step's pivot is the largest class weight, which cannot leave
+        # the all-foreign vertex (class weights near zero, c near one) once the warm-started chain reaches it, so the
+        # chain alone can stop below the fraction's maximum (C02).
+        origin = y.copy()
+        restart = np.empty(J * Q + 1)
         best = -np.inf
         for g in range(G):
             for b in range(B):
@@ -1158,7 +1174,14 @@ def _profiles(
             if y[J * Q] < _WEIGHT_START:
                 y[J * Q] = _WEIGHT_START
                 _feasible(y, J, Q, y[J * Q])
-            alt_out[lib, g] = _artefact_em(F, FA, A, c, J, True, y, region_start, pb, pw, nbar, x, share)
+            value = _artefact_em(F, FA, A, c, J, True, y, region_start, pb, pw, nbar, x, share)
+            if g > 0:
+                restart[:] = origin
+                again = _artefact_em(F, FA, A, c, J, True, restart, region_start, pb, pw, nbar, x, share)
+                if again > value:
+                    value = again
+                    y[:] = restart
+            alt_out[lib, g] = value
             share_out[lib, g] = y[J * Q]
             if alt_out[lib, g] > best:
                 best = alt_out[lib, g]

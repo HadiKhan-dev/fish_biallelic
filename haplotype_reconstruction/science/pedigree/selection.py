@@ -138,17 +138,29 @@ def fit_scores(
 ) -> order.OrderFit:
     """The birth-order layer of one weighted fit (order.OrderFit: state and identity scores [A], consensus order).
 
-    The unit sum multiplies every row, including zero weights; IEEE nonfinite
-    propagation differs from the panel-admission fold that omits zero-weight rows.
+    Zero-weight units are excluded before summing so IEEE ``0.0 * -inf`` cannot
+    produce ``NaN``; leave-one-block-out recomputes any column whose subtraction
+    cancelled ``-inf - (-inf)``.
     """
     alternatives = inputs.alternatives
-    with np.errstate(invalid="ignore"):
-        if omitted is None:
-            raw = ordered_sum(alternatives.log_likelihoods, axis=0, weights=weights)
+    if omitted is None:
+        active = weights > 0.0
+        if np.any(active):
+            raw = ordered_sum(alternatives.log_likelihoods[active], axis=0, weights=weights[active])
         else:
-            totals = inputs.omission_totals
-            assert totals is not None
+            raw = np.zeros(alternatives.log_likelihoods.shape[1], dtype=np.float64)
+    else:
+        totals = inputs.omission_totals
+        assert totals is not None
+        with np.errstate(invalid="ignore"):
             raw = totals.genetic - alternatives.log_likelihoods[omitted]
+        bad = np.isnan(raw)
+        if np.any(bad):
+            keep = np.arange(alternatives.log_likelihoods.shape[0]) != omitted
+            if np.any(keep):
+                raw[bad] = ordered_sum(alternatives.log_likelihoods[np.ix_(keep, bad)], axis=0)
+            else:
+                raw[bad] = 0.0
     aggregate = alternatives_module.mix_m0(
         raw,
         alternatives,

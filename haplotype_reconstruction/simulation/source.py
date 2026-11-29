@@ -28,7 +28,7 @@ from ..core.errors import InputError, SettingsError
 from ..core.random import read_seeds, stream
 from .artefacts import ArtefactModel, ArtefactResult, apply_artefacts
 from .design import PedigreeRow, ReadModel, SimulationConfig, observed_indices
-from .genealogy import mutations, separating_length
+from .genealogy import mutations, separating_intervals_by_bp, separating_length
 from .haplotypes import Extent, Mosaic, alleles, founder_mosaic, source_at
 from .pedigree import PedigreeTable, materialise_founders, pair_founders, simulate_explicit_pedigree, simulate_pedigree
 from .reads import (
@@ -575,7 +575,12 @@ def carried_sets(founders, extent, chromosome_map, total_sources):
     """Right-continuous carried sets in relative Morgans, reference never carried."""
     length = float(relative_morgans(extent, chromosome_map, np.array([extent.end_bp]))[0])
     haplotypes = [h for pair in founders for h in pair]
-    mapped = [relative_morgans(extent, chromosome_map, h.starts) for h in haplotypes]
+    # A structural segment can end at the exclusive physical coordinate end_bp + 1.
+    # Its closing boundary changes no retained position and is outside the genealogy.
+    mapped = [
+        relative_morgans(extent, chromosome_map, h.starts[h.starts <= extent.end_bp])
+        for h in haplotypes
+    ]
     boundaries = np.unique(np.concatenate([np.array([0.0, length]), *mapped]))
     if length == 0:
         boundaries = np.array([0.0, 0.0])
@@ -586,6 +591,27 @@ def carried_sets(founders, extent, chromosome_map, total_sources):
     return boundaries, carried
 
 
+def _plateau_carried_sets(founders, extent, chromosome_map, total_sources, length):
+    """Return physical carried intervals when a map coordinate cannot order their marker sites."""
+    if not chromosome_map.has_map and chromosome_map.fallback_rate_per_bp > 0:
+        return None
+    haplotypes = [h for pair in founders for h in pair]
+    starts = np.unique(np.concatenate([h.starts for h in haplotypes]))
+    internal = starts[(starts > extent.start_bp) & (starts <= extent.end_bp)]
+    if not len(internal):
+        return None
+    left_marker = np.ceil(internal) - 1
+    coordinates = relative_morgans(extent, chromosome_map, internal)
+    prior = relative_morgans(extent, chromosome_map, left_marker)
+    if not np.any((coordinates == prior) | ((coordinates == length) & (np.ceil(internal) < extent.end_bp))):
+        return None
+    starts = np.r_[extent.start_bp, internal]
+    carried = np.zeros((len(starts), total_sources + 1), dtype=bool)
+    for haplotype in haplotypes:
+        carried[np.arange(len(starts)), source_at(haplotype, starts)] = True
+    return np.r_[0.0, coordinates, length], np.r_[-np.inf, internal, np.inf], carried
+
+
 def coalescent_panel(config, records, founders, extent, chromosome_map, seed, contig):
     """Two genealogy passes, independent profile/site clocks, REF and compact rows."""
     names, parent, split, size = config.source.population_tree()
@@ -593,14 +619,23 @@ def coalescent_panel(config, records, founders, extent, chromosome_map, seed, co
     total = len(populations)
     reference = names.index(config.source.reference_population) if config.source.reference_population else 0
     leaves = np.r_[populations, np.int64(reference)]
-    seg_x, carried = carried_sets(founders, extent, chromosome_map, total)
+    length = float(relative_morgans(extent, chromosome_map, np.array([extent.end_bp]))[0])
+    plateau = _plateau_carried_sets(founders, extent, chromosome_map, total, length)
+    seg_bp = None
+    if plateau is None:
+        seg_x, carried = carried_sets(founders, extent, chromosome_map, total)
+    else:
+        seg_x, seg_bp, carried = plateau
     if config.sites.variant_against == "reference":
         carried[:, -1] = True
-    length = float(relative_morgans(extent, chromosome_map, np.array([extent.end_bp]))[0])
     rng = stock_stream("simulation.source", seed, contig)
     saved = copy.deepcopy(rng.bit_generator.state)
     args = (leaves, parent, split, size, length)
-    starts, separating, _ = separating_length(*args, rng, seg_x, carried)
+    starts_bp = None
+    if seg_bp is None:
+        starts, separating, _ = separating_length(*args, rng, seg_x, carried)
+    else:
+        starts, separating, starts_bp = separating_intervals_by_bp(*args, rng, seg_x, carried, seg_bp)
     # Rounded no-map stock crossovers can land exactly at the terminal bp.
     # R5's final interval includes that coordinate. If C changes there, replay
     # the same trees with terminal C and append its point interval for the bp
@@ -611,7 +646,7 @@ def coalescent_panel(config, records, founders, extent, chromosome_map, seed, co
             terminal[int(source_at(haplotype, np.array([extent.end_bp]))[0])] = True
     if config.sites.variant_against == "reference":
         terminal[-1] = True
-    terminal_changed = not np.array_equal(terminal, carried[-1])
+    terminal_changed = seg_bp is None and not np.array_equal(terminal, carried[-1])
     terminal_segments = np.array([0.0, length])
     if terminal_changed:
         rng.bit_generator.state = copy.deepcopy(saved)
@@ -635,6 +670,7 @@ def coalescent_panel(config, records, founders, extent, chromosome_map, seed, co
         config.sites.mode(int(extent.end_bp)),
         config.sites.spurious_fraction,
         site_rng,
+        starts_bp=starts_bp,
     )
     rng.bit_generator.state = saved
     gene_positions = positions[~spurious]
@@ -646,7 +682,10 @@ def coalescent_panel(config, records, founders, extent, chromosome_map, seed, co
         rng.bit_generator.state = copy.deepcopy(saved)
         derived[:, -1:] = mutations(*args, rng, terminal_segments, terminal[None, :], coordinates[-1:], uniforms[-1:])
     else:
-        derived = mutations(*args, rng, seg_x, carried, coordinates, uniforms)
+        derived = mutations(
+            *args, rng, seg_x, carried, coordinates, uniforms,
+            seg_bp=seg_bp, site_bp=gene_positions if seg_bp is not None else None,
+        )
     if np.any(spurious):
         all_derived = np.zeros((total + 1, len(positions)), np.int8)
         all_derived[:, ~spurious] = derived

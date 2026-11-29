@@ -9,13 +9,15 @@ nothing and creates no files. The only registry is this small kernel inventory.
 from __future__ import annotations
 
 import base64
+import fcntl
+import hashlib
 import itertools
 import os
 import pickle
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import numba
 from numba.core.serialize import dumps
@@ -82,6 +84,8 @@ __all__ = [
     "bounded_team",
     "sample_team",
     "kernel",
+    "install_signature_guard",
+    "install_compile_lock",
     "enable_caches",
     "declarations",
     "encode_signature",
@@ -189,16 +193,151 @@ def _writable_directory(directory: str) -> bool:
     return os.access(directory, os.W_OK | os.X_OK)
 
 
+# Compile locks this process holds: lock path -> [descriptor, depth]. Touched only under Numba's global compiler lock,
+# which serializes this process's compilations (the index save lock is taken inside it too).
+_COMPILE_LOCKS: dict[str, list[int]] = {}
+# Functions (cache index paths) with an overload this process is compiling under its overload lock -> depth.
+_COMPILING: dict[str, int] = {}
+
+
+@contextmanager
+def _compile_lock(path: str):
+    """Hold ``path``'s exclusive file lock, re-entrantly within this process (a recursive kernel compiles itself)."""
+    held = _COMPILE_LOCKS.get(path)
+    if held is not None:
+        held[1] += 1
+        try:
+            yield
+        finally:
+            held[1] -= 1
+        return
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        descriptor = None
+    if descriptor is not None:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        except OSError:  # a filesystem without locks
+            os.close(descriptor)
+            descriptor = None
+    if descriptor is None:
+        yield
+        return
+    _COMPILE_LOCKS[path] = [descriptor, 1]
+    try:
+        yield
+    finally:
+        del _COMPILE_LOCKS[path]
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
+def install_signature_guard() -> None:
+    """Use a cached Numba kernel only when it was compiled for the requested argument types.
+
+    Numba trusts its cache index. Processes that save different overloads of one function at the same time (or
+    external callers writing to a shared cache) can leave an index entry naming another overload's data file or a
+    truncated cache file, causing loading to return the wrong kernel (triggering TypingError on callees such as
+    apply_bridge) or crash on unpickling. Such entries are treated as cache misses and compiled again.
+    """
+    from numba.core import caching, sigutils
+
+    load = caching.Cache._load_overload
+    if getattr(load, "checks_signature", False):
+        return
+
+    def load_checked(self, sig, target_context):
+        try:
+            data = load(self, sig, target_context)
+        except (OSError, EOFError, pickle.UnpicklingError, ValueError, KeyError):
+            return None
+        signature = getattr(data, "signature", None)
+        if signature is not None and tuple(signature.args) != tuple(sigutils.normalize_signature(sig)[0]):
+            return None
+        return data
+
+    cast(Any, load_checked).checks_signature = True
+    cast(Any, caching.Cache)._load_overload = load_checked
+
+
+def install_compile_lock() -> None:
+    """Compile each cached kernel overload once per cache, in whichever process needs it first; save atomically.
+
+    Numba checks a function's disk cache, then compiles and saves on a miss. Processes that missed one overload at
+    the same time each compiled it, and Numba's stock IndexDataCacheFile.save writes the index (.nbi) before its
+    data file (.nbc), exposing a torn-index window to concurrent unlocked readers. Here:
+
+    * a process holds an overload's lock file (beside its function's cache index) from its cache check to its save:
+      another process needing that overload meanwhile waits, then loads what the first saved. Overloads of one
+      function compile in parallel;
+    * every save of a function's index and data files holds the function's index lock, writes the data file (.nbc)
+      BEFORE updating the index (.nbi), and allocates a fresh data file if a torn index shared a data name across
+      multiple keys.
+    """
+    from numba.core import caching, sigutils
+    from numba.core.compiler_lock import global_compiler_lock
+    from numba.core.dispatcher import Dispatcher
+
+    compile_fn = Dispatcher.compile
+    if getattr(compile_fn, "locks_cache", False):
+        return
+
+    def compile_once(self, sig):
+        index = getattr(getattr(getattr(self, "_cache", None), "_cache_file", None), "_index_path", None)
+        if index is None:  # no disk cache: nothing is shared with other processes
+            return compile_fn(self, sig)
+        with global_compiler_lock:
+            args, _ = sigutils.normalize_signature(sig)
+            if tuple(args) in self.overloads or index in _COMPILING:
+                return compile_fn(self, sig)
+            digest = hashlib.sha256(str(tuple(args)).encode("utf-8", "surrogateescape")).hexdigest()[:16]
+            with _compile_lock(f"{index}.{digest}.lock"):
+                _COMPILING[index] = _COMPILING.get(index, 0) + 1
+                try:
+                    return compile_fn(self, sig)
+                finally:
+                    _COMPILING[index] -= 1
+                    if not _COMPILING[index]:
+                        del _COMPILING[index]
+
+    def save_locked(self, key, data):
+        with global_compiler_lock, _compile_lock(self._index_path + ".lock"):
+            try:
+                overloads = self._load_index()
+            except (OSError, EOFError, pickle.UnpicklingError, ValueError):
+                overloads = {}
+            data_name = overloads.get(key)
+            shared = data_name is not None and sum(1 for v in overloads.values() if v == data_name) > 1
+            if data_name is None or shared:
+                existing = set(overloads.values())
+                for i in itertools.count(1):
+                    data_name = self._data_name(i)
+                    if data_name not in existing:
+                        break
+                overloads[key] = data_name
+                self._save_data(data_name, data)
+                self._save_index(overloads)
+            else:
+                self._save_data(data_name, data)
+
+    cast(Any, compile_once).locks_cache = True
+    cast(Any, Dispatcher).compile = compile_once
+    cast(Any, caching.IndexDataCacheFile).save = save_locked
+
+
 def enable_caches() -> tuple[str, ...]:
     """Activate requested disk caches explicitly, after runtime chooses its namespace.
 
     The engine calls this before warm-up or task execution, after importing kernels.
     A newly imported kernel is picked up on the next call. No compilation is forced.
-    Unavailable disk caches leave dispatch lazy and return their names for the
-    runtime diagnostic; other kernels can still use their caches. A configured
-    cache directory (NUMBA_CACHE_DIR) that cannot be created or written leaves every
-    kernel lazy: Numba would otherwise fall back to a cache beside the source, inside
-    the installed package.
+    Always installs the signature guard and per-overload/index compile locks before
+    enabling disk caches so direct callers (including tests and replay tools) never
+    race on a shared Numba cache. Unavailable disk caches leave dispatch lazy and
+    return their names for the runtime diagnostic; other kernels can still use their
+    caches. A configured cache directory (NUMBA_CACHE_DIR) that cannot be created or
+    written leaves every kernel lazy: Numba would otherwise fall back to a cache beside
+    the source, inside the installed package.
     """
     directory = getattr(numba.config, "CACHE_DIR", "")
     if directory and not _writable_directory(directory):
@@ -207,6 +346,8 @@ def enable_caches() -> tuple[str, ...]:
             for entry in declarations()
             if entry.cache and entry.dispatcher not in _CACHED_DISPATCHERS
         )
+    install_signature_guard()
+    install_compile_lock()
     failures = []
     for declaration in declarations():
         if declaration.cache and declaration.dispatcher not in _CACHED_DISPATCHERS:

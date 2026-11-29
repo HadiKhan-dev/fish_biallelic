@@ -9,7 +9,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from ..core.errors import InputError
+from ..core.errors import InputError, SettingsError
 
 
 def inference_configuration(settings, output):
@@ -61,7 +61,7 @@ def write_observations(config, output):
     from ..stages.configure import simulation
     from ..stages.inputs.simulation import SimulationSource, load_truth
     from ..store.store import CheckpointStore
-    from .run import resolve_cores
+    from .run import memory_limit, resolve_cores
     from .settings.load import load_settings, validate
     from .settings.schema import Settings
 
@@ -78,7 +78,12 @@ def write_observations(config, output):
     source = SimulationSource(parameters)
     if parameters.design.pedigree is not None and len(source.sample_ids()) < 3:
         raise InputError("observation package requires at least three uniquely named observed samples")
-    start_run(cores, preload=("haplotype_reconstruction.stages.inputs.simulation",))
+    start_run(
+        cores,
+        preload=("haplotype_reconstruction.stages.inputs.simulation",),
+        profile=settings.execution.profile,
+        memory_limit=memory_limit(settings),
+    )
     with tempfile.TemporaryDirectory(prefix="observation-simulation-") as temporary:
         store = CheckpointStore(Path(temporary) / "checkpoints", nthreads=cores)
         manifest = source.materialise(store, cores=cores)
@@ -105,19 +110,47 @@ def write_observations(config, output):
         )
 
 
-def evaluate_with_truth(run, truth_dir, *, output=None, stages=("available",), contigs=None):
+def evaluate_with_truth(run, truth_dir, *, output=None, stages=("available",), contigs=None, cores: int = 1):
     """Score a VCF-route run of this release with bound truth, through its checked Results.
 
     Reports go to RUN/evaluation unless an explicit output is given. Truth never
     enters an inference call.
     """
+    from ..engine.graph import Task, TaskKey, run_graph
+    from ..engine.runtime import start_run
     from ..evaluation.evaluate import collect, write_evaluation
     from ..evaluation.tasks import evaluate_task, plan_evaluation
+    from ..results.paths import RunPaths
     from ..results.products import RunProducts
+    from . import reuse
 
+    if isinstance(cores, bool) or not isinstance(cores, int) or cores < 1:
+        raise SettingsError("evaluate_with_truth cores must be a positive integer")
+    checkpoints = run.checkpoints if hasattr(run, "checkpoints") else RunPaths.from_directory(run).checkpoints
+    reused = tuple(reuse.install(checkpoints, None, "read"))
     reader = RunProducts(run)
     report, tasks, evaluation_reader = plan_evaluation(reader, truth=truth_dir, stages=stages, contigs=contigs)
-    evaluated = [evaluate_task(task, evaluation_reader) for task in tasks]
+    if cores > 1 and len(tasks) > 1:
+        preload = ("haplotype_reconstruction.evaluation.tasks",)
+        hooks = (
+            (("haplotype_reconstruction.interface.reuse:worker_install", (str(checkpoints), reused)),)
+            if reused
+            else ()
+        )
+        start_run(cores, preload=preload, worker_hooks=hooks)
+        declarations = tuple(
+            Task(TaskKey("evaluation", "contig", task.contig), evaluate_task, args=(task, evaluation_reader))
+            for task in tasks
+        )
+        result = run_graph(
+            declarations,
+            cores=min(cores, len(tasks)),
+            in_process=False,
+            preload=preload,
+        )
+        evaluated = [result[task.key] for task in declarations]
+    else:
+        evaluated = [evaluate_task(task, evaluation_reader) for task in tasks]
     components, matches = collect(report, [result.parts() for result in evaluated])
     from ..contracts.contigs import AnalysisContigs
     from ..stages.analysis import output_directory

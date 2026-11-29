@@ -159,7 +159,7 @@ def link_boundary(
     pooled_right = _effective_copies(right_copies, informative)
     pooled_mutual, pooled_row_margin, pooled_column_margin = _reciprocal_ranks(pooled_cost, config.tolerance)
     folds_ranked = []
-    for label in np.unique(folds).tolist():
+    for label in (0, 1):
         selected = informative & (folds == label)
         cost = _cost_matrix(left_copies, left_carriers, right_copies, right_carriers, selected)
         mutual, row_margin, column_margin = _reciprocal_ranks(cost, config.tolerance)

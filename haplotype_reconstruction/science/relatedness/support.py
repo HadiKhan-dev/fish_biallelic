@@ -33,13 +33,12 @@ def _support(part: _Partition, ranges, weights=None):
     position[live] = np.arange(F)
     family_of = position[part.of]
     single = np.asarray([len(part.members[f]) == 1 for f in live], dtype=np.bool_)[family_of]
-    # no placement in the sample's own family, nor in a family it is a parent of
+    # no placement in the sample's own family, nor in any family where joining would form a cycle
     row_parts, col_parts = [family_of], [part.everyone]
     for j, f in enumerate(live):
-        for p in part.slots[f]:
-            if p >= 0:
-                row_parts.append(np.asarray([j], dtype=np.int64))
-                col_parts.append(np.asarray([p], dtype=np.int64))
+        for p in part.blocked(f):
+            row_parts.append(np.asarray([j], dtype=np.int64))
+            col_parts.append(np.asarray([p], dtype=np.int64))
     excluded_rows, excluded_cols = np.concatenate(row_parts), np.concatenate(col_parts)
     named = part.slots[live] >= 0
     joins, rest, alone, latent = np.empty((F, N)), np.empty(N), np.empty(N), np.empty((F, 2))

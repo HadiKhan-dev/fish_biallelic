@@ -52,7 +52,7 @@ def pilot_counts(store, manifest, observation) -> dict[str, int]:
     return counts
 
 
-def pilot_task(root, contig, block, *, threads=1):
+def pilot_task(root, contig, block, *, reverse=None, keep=None, threads=1):
     """One strict pilot fit (science.observation.run.pilot_fit) of one block: (fit, seconds)."""
     from ...core.concurrency import threaded_each
     from ...engine.cpu import share_reader
@@ -60,7 +60,20 @@ def pilot_task(root, contig, block, *, threads=1):
     began = perf_counter()
     reader, _store = task_inputs(root)
     discovery, observation = records.parameters(reader.manifest)
-    fit = pilot_fit(block, discovery, observation, threads=share_reader(), map_work=threaded_each)
+    manifest_ties = reader.manifest.get("ties", {})
+    if reverse is None:
+        reverse = bool(manifest_ties.get("reverse", False))
+    if keep is None:
+        keep = tuple(manifest_ties.get("keep", ()))
+    fit = pilot_fit(
+        block,
+        discovery,
+        observation,
+        reverse=bool(reverse),
+        keep=tuple(keep),
+        threads=share_reader(),
+        map_work=threaded_each,
+    )
     return fit, perf_counter() - began
 
 
@@ -163,6 +176,7 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
             TaskKey("observation_fits", "fit", contig, f"{int(index):06d}"),
             pilot_task,
             (root, contig, block_evidence(founder, int(index))),
+            kwargs=dict(reverse=bool(ties.reverse), keep=tuple(ties.keep)),
             resources=ResourceRequest(1, max(1, cores)),
             thread_argument="threads",
         )

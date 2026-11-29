@@ -21,8 +21,9 @@ length log C(2^L, K) of an unordered set of K distinct binary rows. Missing cell
 
 Scores are uncalibrated pseudo-scores: the panel and A were selected from the full data.
 
-Endpoint eligibility uses the solution's ``nll`` ELBO tie quantum (``FixedKSolution.quanta``; floors for
-solutions without quanta). Endpoint weights depend only on training evidence, never on the held-out sample.
+Endpoint eligibility uses the single-site ``nll`` ELBO tie quantum of the solution's block scale divided by the
+block's site count (``FixedKSolution.quanta``; floors for solutions without quanta); the cavity logit's symmetry
+zero-clamp is the ``nll`` noise floor. Endpoint weights depend only on training evidence, never on the held-out sample.
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ import numpy as np
 
 from haplotype_reconstruction.contracts.roles import record_field
 from haplotype_reconstruction.core.concurrency import ThreadSource, thread_count
-from haplotype_reconstruction.core.ties import BlockQuanta
+from haplotype_reconstruction.core.ties import BlockQuanta, tie_quantum
 
 from .cavity_kernels import (
     _build_evidence_emission_cache_kernel,
@@ -125,10 +126,15 @@ class PanelScore:
         return self.solution.k
 
 
-def _elbo_tie(solution: FixedKSolution) -> float:
-    """The start-choice tie quantum of a solution's held-out solves: its block's ``nll`` quantum."""
+def _elbo_tie(solution: FixedKSolution, n_sites: int) -> float:
+    """The single-site start-choice tie quantum of a solution's held-out solves."""
     quanta = solution.quanta if solution.quanta is not None else BlockQuanta.floors()
-    return quanta.nll
+    return tie_quantum(quanta.scale / max(int(n_sites), 1), "nll")
+
+
+def _logit_tie() -> float:
+    """The single-site, single-founder symmetry zero-clamp at the ``nll`` noise floor."""
+    return BlockQuanta.floors().nll
 
 
 def score_solutions(
@@ -176,10 +182,11 @@ def score_solutions(
             float(config.mean_field_tolerance),
             float(config.likelihood_floor),
             workspace.shared_triple,
-            float(_elbo_tie(solution)),
+            float(_elbo_tie(solution, n_sites)),
             False,
             mask,
             float(config.mean_field_tolerance),
+            float(_logit_tie()),
         )
         total = math.fsum(float(value) for value in sample_scores)
         k = solution.k

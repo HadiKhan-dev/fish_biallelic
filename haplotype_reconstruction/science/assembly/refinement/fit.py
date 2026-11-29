@@ -1191,9 +1191,7 @@ class SweepEngine:
         orient = self.forward
         win = self.window(orient, founders, budget)
         offsets, leaves = orient.offsets, orient.leaves
-        threads = max(1, int(budget.threads()))
-        with budget.scope(threads):
-            haps = orient.haps(X)
+        haps = fwd.haps
         focal = np.asarray([k for _, _, k, _ in fine_props], np.int64)
         fb = np.asarray([a for a, _, _, _ in fine_props], np.int64)
         eb = np.asarray([c for _, c, _, _ in fine_props], np.int64)
@@ -1255,8 +1253,11 @@ class SweepEngine:
             (a, c), (_, m), left, right = item
             k = int(focal[m])
             r = rows[row_offsets[m] : row_offsets[m + 1]]
-            Y = X.copy()
-            Y[k, a:c] = r
+            s0, s1 = int(offsets[a]), int(offsets[c])
+            haps_y = np.empty_like(haps)
+            haps_y[:, s0:s1] = haps[:, s0:s1]
+            for b in range(a, c):
+                haps_y[k, offsets[b] : offsets[b + 1]] = leaves[b][r[b - a]]
             found = []
             count = 0
             # A streaming window is private to this child. Resident log tables
@@ -1265,7 +1266,6 @@ class SweepEngine:
                 local_win = self.window(orient, founders, child)
                 team = sample_threads(ws.samples, child)
                 with child.scope(team):
-                    haps_y = orient.haps(Y)
                     local_f = kernels.forward_boundaries(haps_y, local_win, offsets, left, a, c)
                     local_b, _ = kernels.backward_chain(haps_y, local_win, offsets, right, ident, a, c)
                 for cut in range(max(1, a), min(blocks - 1, c) + 1):

@@ -191,7 +191,7 @@ def _site_posterior(
     informative = observed & (np.ptp(evidence, axis=1) > uniform_tolerance)
     unresolved = np.flatnonzero(~called_site)
     n_unresolved = int(unresolved.size)
-    if n_unresolved > site_posterior.MAX_EXACT_BITS:
+    if n_unresolved > int(settings[site_posterior.SETTING_EXACT_BITS]):
         return _core_site_posterior(
             q_site,
             evidence,

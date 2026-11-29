@@ -585,8 +585,13 @@ def whole_class_cut(
     scope: str = "NLL classes",
 ) -> tuple[list[_T], bool]:
     """Keep complete ranked classes until reaching ``width``, extending a straddling class
-    through 2 x width. Larger straddling classes are omitted whole. Lower-ranked classes after
-    the stopping boundary are ordinary truncations. Returns (kept, a straddling class was omitted).
+    through 2 x width. A larger straddling class after admitted classes is omitted whole. A leading
+    class larger than 2 x width keeps its first 2 x width members in ``ordered`` (the tie
+    convention's order inside the class, which TieSettings.reverse reverses) and records the rest
+    as ``tie_class_at_budget``: the ranking cannot separate tied members, and admitting none would
+    drop the best-ranked candidates altogether. Lower-ranked classes after the stopping boundary are
+    ordinary truncations. Returns (kept, a straddling class was omitted or trimmed). At most
+    2 x width items are kept, as before.
     """
     kept: list[_T] = []
     position = 0
@@ -599,12 +604,14 @@ def whole_class_cut(
             break
         if len(kept) + stop - position > 2 * width:
             cut = True
+            admitted = max(1, 2 * width) if not kept else 0
+            kept.extend(ordered[position:position + admitted])
             if omissions is not None:
                 omissions.append(
                     dict(
                         kind="tie_class_at_budget",
                         cause=cause + "_tie_class_at_budget",
-                        count=stop - position,
+                        count=stop - position - admitted,
                         scope=scope,
                         count_kind="exact",
                     )

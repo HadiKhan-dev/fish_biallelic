@@ -169,9 +169,10 @@ def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
                                                  float(heterozygote[i])),
                 range(n),
             )
-            alphas = np.array([fit.alpha for fit in population])
-            z = science.robust_z(alphas)
-            flagged = np.flatnonzero((alphas >= CONTAMINATION_ALPHA_FLOOR) & (z >= CONTAMINATION_Z_FLOOR))
+            _, _, flags = science.population_flags(
+                population, alpha_floor=CONTAMINATION_ALPHA_FLOOR, z_floor=CONTAMINATION_Z_FLOOR,
+            )
+            flagged = np.flatnonzero(flags)
             errors = np.array([fit.error for fit in population])
 
             def scan(i: int):
@@ -275,8 +276,7 @@ def corrected_evidence_with_rows(
             painting, np.asarray(evidence.positions), rows=donors, search_alleles_reversed=reflect,
         )
     likelihoods = np.array(gather_likelihoods(evidence.likelihoods, slice(None)), dtype=np.float64)
-    # Only flagged samples use counts. Keep the replacement order because a donor's fallback can read an earlier
-    # corrected likelihood row.
+    # Only flagged samples use counts. Donor fallbacks use the original evidence, independently of correction order.
     with evidence_records.open_arrays(file, ("counts",), expected_identity=evidence_identity) as arrays:
         source = arrays["counts"]
         columns = np.arange(source.shape[1], dtype=np.int64)
@@ -287,11 +287,11 @@ def corrected_evidence_with_rows(
             q = science.leave_one_out_frequency(alt, depth, fraction_sum, observed_count)
             if donor[i] >= 0:
                 j = int(donor[i])
-                background = background_likelihoods(
-                    likelihoods[j:j + 1], gather_laws(cohort, columns, slice(j, j + 1)),
-                )[0]
+                donor_row = slice(j, j + 1)
+                donor_gl = gather_likelihoods(evidence.likelihoods, slice(None), donor_row)
+                background = background_likelihoods(donor_gl, gather_laws(cohort, columns, donor_row))[0]
                 q = science.donor_frequency(
-                    painted[donors.index(j)], float(product["error"][j]), likelihoods[j, :, ::genotype_step], q,
+                    painted[donors.index(j)], float(product["error"][j]), donor_gl[0, :, ::genotype_step], q,
                     background, epsilon=painting.robustness_epsilon, allele_misread=painting.allele_misread,
                 )
                 alpha, error = float(product["donor_alpha"][i]), float(product["donor_error"][i])

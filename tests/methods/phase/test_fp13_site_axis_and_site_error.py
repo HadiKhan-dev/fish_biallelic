@@ -1,0 +1,348 @@
+"""FP13: released site axis, site bins, state alleles, skipped-component geometry, and site-specific wrong-allele reads.
+
+Checks alignment of refit sites to evidence and painting bins, state-allele consensus and BACKGROUND=-1, fallback
+geometry of skipped components, and the contig spike-and-slab site-error fit and likelihood adjustment."""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+
+import numpy as np
+import pytest
+from scipy.special import expit, logsumexp
+
+from haplotype_reconstruction.contracts.painting import (
+    ComponentPainting,
+    LabelContinuity,
+    Painting,
+    PaintingBins,
+    PaintingStates,
+    PaintingTransitions,
+)
+from haplotype_reconstruction.contracts.panels import ComponentPanel
+from haplotype_reconstruction.contracts.phase import (
+    PhaseBins,
+    PhaseComponentInputs,
+    PhaseMap,
+    PhaseObservations,
+    PhasePainting,
+    PhaseRefit,
+    PhaseStates,
+    PhaseTransitions,
+)
+from haplotype_reconstruction.science.evidence.read_model.fit import fixed_model
+from haplotype_reconstruction.science.painting.parameters import PaintingParameters
+from haplotype_reconstruction.science.phase.component import _release_sites, phase_contig
+from haplotype_reconstruction.science.phase.inputs import _state_alleles
+from haplotype_reconstruction.science.phase.painting_inputs import component_bin_edges
+from haplotype_reconstruction.science.phase.parameters import EMPTY_COMPONENT_BIN_SITES, PhaseParameters
+from haplotype_reconstruction.science.phase.site_error import (
+    _project,
+    _score,
+    adjust_likelihoods,
+    fit_site_error,
+)
+from haplotype_reconstruction.science.shared.observation import count_log_likelihoods, hom_log_likelihood, misread_matrix
+from tests.methods.phase import _fp_builders as fb
+
+pytestmark = pytest.mark.method_unit("fp13")
+
+
+# ---------------------------------------------------------------------------- Part A: site axis, bins, state alleles
+def test_state_alleles_requires_all_class_rows_called_and_agreeing_and_leaves_background_unknown():
+    """A named state carries allele a iff every row in its class is called and equals a; BACKGROUND is always -1."""
+    # Class 0 = (0,), Class 1 = (1, 2), BACKGROUND = state 2 (n_states = 3).
+    panel_inf = np.array(
+        [
+            [0, 1, -1, 0],  # row 0
+            [0, 1, 1, -1],  # row 1
+            [0, 0, 1, 1],   # row 2
+        ],
+        dtype=np.int8,
+    )
+    pos = np.array([100, 200, 300, 400], dtype=np.int64)
+    states = PhaseStates(pos, np.zeros((2, 4), dtype=np.int8), ((0,), (1, 2)), np.full(4, 0.5), 3)
+    got = _state_alleles(states, panel_inf, 3)
+    expected = np.array(
+        [
+            [0, 1, -1, 0],   # singleton class (0,)
+            [0, -1, 1, -1],  # pooled class (1, 2): site 1 disagrees, site 3 has -1
+            [-1, -1, -1, -1],  # BACKGROUND
+        ],
+        dtype=np.int8,
+    )
+    np.testing.assert_array_equal(got, expected)
+
+
+def test_release_sites_keeps_only_refit_sites_inside_painting_bins(rng):
+    """Evidence sites outside refit positions or outside painting bin edges are excluded from release."""
+    inputs, _ = fb.component(rng, K=3, bins=3, sites_per_bin=4)
+    # Full evidence positions: 1000..12000 (12 sites).
+    # Restrict painting bin edges to cover only sites 2..9 ([3000, 10001)), and drop site index 5 from refit.
+    obs_pos = inputs.observations.positions
+    refit_keep = np.array([0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11], dtype=np.int64)
+    new_refit = PhaseRefit(
+        obs_pos[refit_keep],
+        inputs.refit.inference[:, refit_keep],
+        inputs.refit.prior_ones,
+        inputs.refit.prior_called,
+    )
+    bin_edges = np.array([obs_pos[2], obs_pos[6], obs_pos[9] + 1], dtype=np.int64)  # 2 bins covering indices 2..9
+    modified = dataclasses.replace(inputs, refit=new_refit)
+
+    indices, site_bins, alleles, panel_cols = _release_sites(modified, bin_edges, 2)
+    assert indices.tolist() == [2, 3, 4, 6, 7, 8, 9]
+    assert site_bins.tolist() == [0, 0, 0, 1, 1, 1, 1]
+    assert alleles.shape == (inputs.painting.states.n_states, 7)
+    # BACKGROUND row is all -1.
+    np.testing.assert_array_equal(alleles[-1], -1)
+    assert np.array_equal(new_refit.positions[panel_cols], obs_pos[indices])
+
+
+def test_skipped_empty_component_retains_fallback_bin_geometry_and_chain_alignment(rng):
+    """An unpainted/empty component keeps EMPTY_COMPONENT_BIN_SITES-site fallback bin geometry in phase_contig so
+    downstream chain columns remain aligned."""
+    comp1, _ = fb.component(rng, K=3, bins=3, sites_per_bin=4)
+    N = len(comp1.observations.sample_ids)
+    # Build component 0: empty painting (len(bins.edges) == 1), 150 sites before comp1.
+    L0 = EMPTY_COMPONENT_BIN_SITES + 50
+    pos0 = (np.arange(L0, dtype=np.int64) + 1) * 10
+    panel0 = np.zeros((3, L0), dtype=np.int8)
+    empty_painting = PhasePainting(
+        PhaseStates(np.empty(0, dtype=np.int64), np.empty((3, 0), dtype=np.int8), ((0,), (1,), (2,)), np.empty(0), 4),
+        PhaseBins(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty(0), np.array([pos0[0]], dtype=np.int64)),
+        PhaseTransitions(np.empty(0), 0.0),
+        np.empty((0, 4), dtype=np.int32),
+        np.zeros(N, dtype=bool),
+        np.empty((N, 2, 0), dtype=np.int32),
+        np.empty((N, 2, 0), dtype=np.int32),
+        np.empty((N, 2, 0), dtype=np.uint8),
+        np.empty((N, 2, 0), dtype=np.int32),
+        ((),),
+        None,
+        0.005,
+        -50.0,
+        1,
+        sample_ids=comp1.observations.sample_ids,
+        panel_inference=panel0,
+    )
+    fallback_edges = component_bin_edges(empty_painting, pos0)
+    expected_edges = np.unique(np.r_[pos0[::EMPTY_COMPONENT_BIN_SITES], pos0[-1] + 1])
+    np.testing.assert_array_equal(fallback_edges, expected_edges)
+    assert len(fallback_edges) == 3  # 2 fallback bins for 150 sites
+
+    # Shift comp1 positions strictly after pos0.
+    shift = int(pos0[-1]) + 1000
+    pos1 = comp1.observations.positions + shift
+    obs1 = dataclasses.replace(
+        comp1.observations, positions=pos1, absolute_site_indices=L0 + comp1.observations.absolute_site_indices
+    )
+    p1 = dataclasses.replace(
+        comp1.painting,
+        states=dataclasses.replace(comp1.painting.states, positions=comp1.painting.states.positions + shift),
+        bins=dataclasses.replace(
+            comp1.painting.bins,
+            centers=comp1.painting.bins.centers + shift,
+            edges=comp1.painting.bins.edges + shift,
+        ),
+    )
+    r1 = dataclasses.replace(comp1.refit, positions=comp1.refit.positions + shift)
+    comp1_shifted = dataclasses.replace(comp1, component=1, observations=obs1, painting=p1, refit=r1)
+
+    comp0 = PhaseComponentInputs(
+        comp1.contig,
+        0,
+        PhaseObservations(
+            comp1.observations.sample_ids, pos0, np.arange(L0, dtype=np.int64),
+            np.full((N, L0, 3), 1.0 / 3.0), np.zeros((N, L0), dtype=bool),
+            np.zeros(N, dtype=bool), np.full((N, L0, 2), 0.25),
+        ),
+        empty_painting,
+        PhaseRefit(pos0, panel0, 0, int(panel0.size)),
+        comp1.pedigree,
+        PhaseMap(np.empty(0), ()),
+    )
+
+    all_pos = np.concatenate([pos0, pos1])
+    phased = phase_contig(
+        comp1.contig, comp1.observations.sample_ids, all_pos, (comp0, comp1_shifted), PhaseParameters(), comp1.pedigree
+    )
+    # Fallback component has 2 bins, comp1 has 3 bins -> 5 total chain columns.
+    assert phased.chain_source.shape == (len(comp1.pedigree.parents), 5)
+    np.testing.assert_array_equal(phased.component_bin_edges(0), expected_edges)
+    np.testing.assert_array_equal(phased.chain_source[:, :2], -1)
+    np.testing.assert_array_equal(phased.chain_support[:, :2], 0.0)
+    assert phased.chain_reset[:, 0].all()
+    assert phased.chain_reset[:, 2].all()  # component 1 start also resets
+    # Sites of skipped component remain uncalled.
+    np.testing.assert_array_equal(phased.calls[:, :L0, :], -1)
+
+
+# ---------------------------------------------------------------------------- Part B: site-specific wrong-allele reads
+def _minimal_painting_for_site_error(sample_ids, positions, panel_released, labels, *, eps=0.005, label_error=None, allele_misread=0.0):
+    """Construct a genuine Painting record with one component for site_error tests."""
+    N, _, B = labels.shape
+    K, L = panel_released.shape
+    S = K + 1
+    edges = np.linspace(positions[0], positions[-1] + 1, B + 1, dtype=np.int64)
+    starts = np.searchsorted(positions, edges[:-1])
+    stops = np.searchsorted(positions, edges[1:])
+    centers = (edges[:-1] + edges[1:]) / 2.0
+    panel = ComponentPanel(
+        index=0, start=0, stop=1, positions=positions, released=panel_released, inference=panel_released,
+        kept=np.ones(L, dtype=bool), alt_probability=np.where(panel_released == 1, 1.0, 0.0),
+        support=np.ones((K, L), dtype=np.float64), atomic_offsets=np.array([0], dtype=np.int64),
+        atomic_site_starts=np.array([0], dtype=np.int64), rows=np.arange(K, dtype=np.int32)[:, None],
+    )
+    comp = ComponentPainting(
+        panel=panel,
+        states=PaintingStates(np.arange(L, dtype=np.int64), positions, panel_released, tuple((r,) for r in range(K)), np.full(L, 0.5)),
+        bins=PaintingBins(starts, stops, centers, edges),
+        transitions=PaintingTransitions(S, np.zeros(max(0, B - 1)), np.zeros(max(0, B - 1)), np.zeros(max(0, B - 1))),
+        local_keys=np.tile(np.arange(S, dtype=np.int32), (B, 1)),
+        eligible=np.ones(N, dtype=bool),
+        labels=labels.astype(np.int32),
+        classes=labels.astype(np.int32),
+        status=np.full((N, 2, B), 2, dtype=np.uint8),
+        direct=np.ones((N, 2, B), dtype=bool),
+        member_ids=np.ones((N, 2, B), dtype=np.int32),
+        member_sets=((), (0,)),
+        switch_counts=np.zeros(N, dtype=np.int64),
+        label_error=label_error,
+    )
+    lc = LabelContinuity(False, "no_move", 0, K, None, None, None, 0, (), None)
+    return Painting("chrT", tuple(sample_ids), (comp,), (lc,), PaintingParameters(), eps, 1.0, 1.0, allele_misread=allele_misread)
+
+
+def test_site_error_score_and_fit_match_reference_and_bic_gate():
+    """Verify _score against independent NumPy formula, exclusion of heterozygotes/zero-depth/ineligible libraries,
+    and BIC acceptance/rejection on clean vs recurrent wrong-allele sites."""
+    N, L = 12, 10
+    sample_ids = tuple(f"s{i}" for i in range(N))
+    positions = (np.arange(L, dtype=np.int64) + 1) * 100
+    # Founder 0 = all REF (0), Founder 1 = all ALT (1).
+    panel = np.vstack([np.zeros(L, dtype=np.int8), np.ones(L, dtype=np.int8)])
+    # Samples 0..7 painted HOM_REF (0, 0), sample 8 painted HET (0, 1), samples 9..11 painted HOM_ALT (1, 1).
+    labels = np.zeros((N, 2, 1), dtype=np.int32)
+    labels[8, :, 0] = [0, 1]
+    labels[9:, :, 0] = [1, 1]
+    label_error = np.full((N, 1, 3), 0.02, dtype=np.float32)
+    label_error[0, 0, 0] = np.nan  # NaN pair error falls back to 0
+
+    painting = _minimal_painting_for_site_error(sample_ids, positions, panel, labels, eps=0.005, label_error=label_error)
+    dosage, redraw = _project(painting, positions)
+    assert np.all(dosage[:8] == 0)
+    assert np.all(dosage[8] == 1)
+    assert np.all(dosage[9:] == 2)
+    # Tolerance: float32 label_error cast to float64 matches 1 - (1 - eps)(1 - u) to float32 precision.
+    np.testing.assert_allclose(redraw[0], 0.005, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(redraw[1], 1.0 - (1.0 - 0.005) * (1.0 - float(np.float32(0.02))), rtol=1e-9, atol=1e-10)
+
+    cohort = np.full((N, L, 2), 0.25, dtype=np.float64)
+    eligible = np.ones(N, dtype=bool)
+    eligible[7] = False  # excluded/contaminated library supplies no evidence
+    read_model = fixed_model(0.002, N)
+    params = PhaseParameters()
+
+    # Clean counts: no wrong-allele excess -> BIC must reject slab (prevalence == 0).
+    clean_counts = np.zeros((N, L, 2), dtype=np.int32)
+    clean_counts[:8, :, 0] = 30
+    clean_counts[8, :, :] = 15
+    clean_counts[9:, :, 1] = 30
+    clean_fit = fit_site_error(painting, positions, clean_counts, cohort, eligible, read_model, params, map)
+    assert clean_fit.prevalence == 0.0
+    assert np.all(clean_fit.direction == -1)
+    np.testing.assert_array_equal(clean_fit.rate, 0.0)
+
+    # Inject strong recurrent wrong-allele reads at site 2 in HOM_REF samples (5 ALT / 35 REF each -> ~12.5% wrong reads)
+    # and at site 5 in HOM_ALT samples (5 REF / 35 ALT each).
+    # Also put extreme wrong reads in ineligible sample 7 and heterozygous sample 8 at site 0: must NOT trigger site 0!
+    counts = clean_counts.copy()
+    counts[:7, 2, 0] = 35
+    counts[:7, 2, 1] = 5
+    counts[9:, 5, 0] = 5
+    counts[9:, 5, 1] = 35
+    counts[7, 0, 0] = 5   # ineligible sample 7 at site 0
+    counts[7, 0, 1] = 25
+    counts[8, 0, 0] = 3   # het sample 8 at site 0
+    counts[8, 0, 1] = 27
+    counts[0, 3, :] = 0   # zero-depth cell contributes nothing
+
+    fit = fit_site_error(painting, positions, counts, cohort, eligible, read_model, params, map)
+    assert fit.prevalence > 0.0
+    assert fit.gain > params.site_error_bic_penalty * math.log(L)
+    assert fit.direction[2] == 0  # HOM_REF excess
+    assert fit.direction[5] == 2  # HOM_ALT excess
+    assert fit.direction[0] == -1  # ineligible + het samples did not affect site 0
+    assert 0.05 < fit.rate[2] <= 0.125
+    assert 0.05 < fit.rate[5] <= 0.125
+
+    # Worker order independence (reversed_map).
+    fit_rev = fit_site_error(painting, positions, counts, cohort, eligible, read_model, params, fb.reversed_map)
+    np.testing.assert_array_equal(fit_rev.direction, fit.direction)
+    # Tolerance: identical per-site scores across worker orderings agree to float64 precision.
+    np.testing.assert_allclose(fit_rev.rate, fit.rate, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(fit_rev.prevalence, fit.prevalence, rtol=1e-9, atol=1e-10)
+
+
+def test_site_error_score_and_adjust_likelihoods_match_closed_form():
+    """Verify _score against independent per-cell computation and verify adjust_likelihoods modifies only the
+    selected homozygote column using e + (1 - 2e)h while skipping zero-depth sites."""
+    error = np.array([0.005, 0.01])
+    balance = np.array([0.5, 0.48])
+    inverse = 0.0
+    ref = np.array([[20, 0], [18, 25]], dtype=np.int64)
+    alt = np.array([[4, 0], [2, 0]], dtype=np.int64)
+    painted = np.array([[0, 0], [0, 2]], dtype=np.int8)
+    redraw = np.array([[0.01, 0.01], [0.02, 0.02]])
+    cohort = np.full((2, 2, 3), 1.0 / 3.0)
+    eligible = np.array([True, True])
+    rates = np.array([2.0**-6, 2.0**-4])
+    d_mis = 0.005
+
+    got = _score(ref, alt, error, balance, inverse, painted, redraw, cohort, eligible, rates, allele_misread=d_mis)
+
+    # Independent reference
+    raw = count_log_likelihoods(ref, alt, error, balance, inverse)
+    M = misread_matrix(d_mis)
+    exp_scores = np.zeros((2, 2, 2))
+    for i in range(2):
+        for j in range(2):
+            if painted[i, j] not in (0, 2) or (ref[i, j] == 0 and alt[i, j] == 0):
+                continue
+            clean = M[painted[i, j]]
+            prior = redraw[i, j] * cohort[i, j] + (1.0 - redraw[i, j]) * clean
+            joint = raw[i, j] + np.log(prior)
+            base = float(logsumexp(joint))
+            for side in (0, 1):
+                g = 2 * side
+                minor, major = (alt[i, j], ref[i, j]) if side == 0 else (ref[i, j], alt[i, j])
+                for step, h in enumerate(rates):
+                    e_eff = error[i] + (1.0 - 2.0 * error[i]) * h
+                    adj = float(hom_log_likelihood(minor, major, e_eff))
+                    alt_joint = joint.copy()
+                    alt_joint[g] = math.log(prior[g]) + adj
+                    exp_scores[j, side, step] += float(logsumexp(alt_joint)) - base
+
+    # Tolerance: equivalent logsumexp orderings in float64 agree to ~1e-13.
+    np.testing.assert_allclose(got, exp_scores, rtol=1e-9, atol=1e-10)
+
+    # Test adjust_likelihoods on 3 sites: site 0 covered dir=0, site 1 zero-depth (untouched), site 2 covered dir=2.
+    out = np.full((3, 3), 1.0 / 3.0, dtype=np.float32)
+    counts_1 = np.array([[20, 4], [0, 0], [3, 22]], dtype=np.int32)
+    direction = np.array([0, 0, 2], dtype=np.int8)
+    rate = np.array([0.1, 0.1, 0.08], dtype=np.float64)
+    adjust_likelihoods(out, counts_1, np.array([0, 1, 2], dtype=np.int64), direction, rate, 0.01, 0.5, 0.0)
+
+    # Zero-depth site 1 is untouched.
+    np.testing.assert_array_equal(out[1], np.full(3, 1.0 / 3.0, dtype=np.float32))
+    # Covered sites sum to 1 and preserve ratio of the two unmodified genotype columns.
+    raw0 = count_log_likelihoods(np.array([[20, 3]]), np.array([[4, 22]]), np.array([0.01]), np.array([0.5]), 0.0)[0]
+    for row_idx, raw_idx, hom_col, minor, major, h in ((0, 0, 0, 4, 20, 0.1), (2, 1, 2, 3, 22, 0.08)):
+        logs = raw0[raw_idx].copy()
+        e_eff = 0.01 + (1.0 - 0.02) * h
+        logs[hom_col] = hom_log_likelihood(minor, major, e_eff)
+        expected_gl = np.exp(logs - logsumexp(logs)).astype(np.float32)
+        # Tolerance: float32 storage precision (~1e-6).
+        np.testing.assert_allclose(out[row_idx], expected_gl, rtol=1e-6, atol=1e-6)

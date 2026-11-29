@@ -106,7 +106,14 @@ def round_identity(
             if is_dataclass(assembly_parameters)
             else {key: value for key, value in assembly_parameters.items() if key != "refinement"}
         )
-        roots.append("haplotype_reconstruction.science.selection.context_refit")
+        roots.extend(
+            (
+                "haplotype_reconstruction.science.selection.context_refit",
+                "haplotype_reconstruction.stages.assembly.tasks",
+                "haplotype_reconstruction.stages.assembly.records",
+                "haplotype_reconstruction.science.assembly.hierarchy.batch",
+            )
+        )
     return Derivation(
         code_dependency_identity(roots),
         settings,
@@ -438,34 +445,51 @@ def expected(
     assembly_parameters = from_payload(AssemblyParameters, manifest["parameters"]["assembly"])
     settings = manifest["ties"]
     genetic_map = map_identity(store, manifest, contig)
-    identities, scopes = dict(upstream), []
-    for round_name in ROUNDS:
+    from ...store.protocol import bound_payload_identity
+    from ..assembly import records as assembly_records
+    from ..assembly.records import COMPLETION
+
+    identities, scopes, context_by_round = dict(upstream), [], {}
+    payload_id = bound_payload_identity(file)
+    policy = NumericalPolicy(**manifest["numerical_policy"])
+    for index, round_name in enumerate(ROUNDS):
+        round_upstream = dict(identities)
+        if round_name != "initial":
+            context_scope = assembly_records.expected(
+                store,
+                manifest,
+                contig=contig,
+                round_name=round_name,
+                upstream=dict(
+                    panels=scopes[-1].derivation("selected"),
+                    evidence=identities["evidence"],
+                    payload=payload_id,
+                    map=genetic_map,
+                ),
+                levels=parameters.context_levels[index - 1],
+            )
+            context_by_round[round_name] = context_scope
+            round_upstream["context_assembly"] = context_scope.identity
         expected = round_identity(
             round_name,
             parameters,
             discovery_parameters,
             genetic_map,
-            identities,
+            round_upstream,
             assembly_parameters if round_name != "initial" else None,
             reverse=bool(settings["reverse"]),
             tie_keep=tuple(settings["keep"]),
-            numerical_policy=NumericalPolicy(**manifest["numerical_policy"]),
+            numerical_policy=policy,
         )
         scopes.append(SelectionRecords(file, contig, round_name, expected))
         identities = dict(identities, previous_round=expected)
     context_scopes = []
     if product in ("tie_sources", "join_searches"):
-        from ...store.protocol import bound_payload_identity
-        from ..assembly.records import COMPLETION
-        from ..assembly import records as assembly_records
-
-        for index, round_name in enumerate(ROUNDS[1:], start=1):
+        for round_name in ROUNDS[1:]:
             prefix = context_assembly_prefix(round_name)
             if not file.has(prefix + "/" + COMPLETION):
                 continue
-            context_scopes.append(assembly_records.expected(
-                store, manifest, contig=contig, round_name=round_name, levels=parameters.context_levels[index - 1]
-            ))
+            context_scopes.append(context_by_round[round_name])
     return Reader(tuple(scopes), ROUNDS.index(name), product, context_scopes=tuple(context_scopes))
 
 

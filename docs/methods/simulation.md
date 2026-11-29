@@ -509,7 +509,7 @@ How contamination is drawn:
   the long-read sampler always drew them.
 - Only the donor's two haplotype rows enter a read block.
 - Where the recipient carries a deletion, only its own reads are removed: the paired-end and long-read samplers drop
-  own hits at absent homologues and keep donor hits. The independent-site sampler replaces reads after the structure.
+  own hits at absent homologues and keep donor hits. The independent-site sampler splits each count into kept own reads and replacement donor reads before the structure, applies the structure (deletion thinning, extra copies) to the own reads only, then adds the donor reads.
 - The recipient's collapsed-paralog copy reads are scaled by (1 - share), and the donor's own collapsed copies add
   reads at the share.
 - Not applied on the donor side: the donor's deletions and its structural duplication copies.

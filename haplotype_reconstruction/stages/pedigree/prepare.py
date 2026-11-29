@@ -22,7 +22,7 @@ from ...contracts.roles import require_schema
 from ...core.concurrency import threaded_each
 from ...core.digest import json_digest
 from ...core.errors import InputError
-from ...engine.cpu import TASK_THREADS, thread_team
+from ...engine.cpu import TASK_THREADS, claim_threads, thread_team
 from ...engine.graph import Expansion, ResultRef
 from ...science.pedigree import prepare as science
 from ...science.pedigree.blocks import ScorePlacement, cut_list
@@ -116,7 +116,11 @@ def run(
         if previous is not None:
             return previous
     with thread_team(default=threads):
-        product = science.prepare_chromosome(painting, evidence, chromosome_map, parameters, read_builder=read_builder)
+        # claim_threads: the science's per-component and per-batch boundaries re-read this task's share, so a phase
+        # that lowered the team (the read builder's table maps) does not leave the source chains on it, and the
+        # task grows into CPUs its peers free.
+        product = science.prepare_chromosome(painting, evidence, chromosome_map, parameters, claim_threads,
+                                             read_builder=read_builder)
     if file is not None:
         assert identity is not None
         publish_product(file, KEY, identity, product, adapter)
@@ -372,7 +376,7 @@ def _after_bounds(
     identity = screen.panel_derivation(
         screen_identity,
         bounds,
-        parameters.panel.max_pairs_per_child,
+        parameters.panel,
         reverse=parameters.reverse_conventions,
         numerical_policy=numerical_policy,
     )

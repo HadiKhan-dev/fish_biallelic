@@ -129,6 +129,9 @@ def _frame_loglik_tiles(offsets, pos, em, entry, r_grid, delta_grid, units, tile
                     for k in range(4):
                         frame_action(em, operators, x, k, _MISFIT_5, dl, a[k], w[k], vectors, scratch, False)
                         tot += w[k].sum()
+                    if not tot > 0.0:
+                        ll = -np.inf
+                        break
                     ll += math.log(tot)
                     for k in range(4):
                         for j in range(C):
@@ -257,6 +260,9 @@ def _target_loglik_tiles(offsets, pos, em25, entry, rate_cm, dl, ein_grid, eout_
                     for k in range(25):
                         frame_action(em25, operators, x, k, _MISFIT_25, dl, a[k], w[k], vectors, scratch, False)
                         tot += w[k].sum()
+                    if not tot > 0.0:
+                        ll = -np.inf
+                        break
                     ll += math.log(tot)
                     for k in range(25):
                         for j in range(C):
@@ -319,6 +325,11 @@ def _target_posterior_tiles(offsets, pos, em25, entry, rate_cm, dl, ein, eout, u
                 for k in range(25):
                     frame_action(em25, operators, x, k, _MISFIT_25, dl, a[k], w[k], vectors, scratch, False)
                     tot += w[k].sum()
+                if not tot > 0.0:
+                    for k in range(25):
+                        for j in range(C):
+                            a[k, j] = 0.0
+                    break
                 for k in range(25):
                     for j in range(C):
                         a[k, j] = w[k, j] / tot
@@ -336,7 +347,7 @@ def _target_posterior_tiles(offsets, pos, em25, entry, rate_cm, dl, ein, eout, u
                         tot += pk
                         if not fsconf[k]:
                             nf += pk
-                out[x] = nf / tot
+                out[x] = nf / tot if tot > 0.0 else 0.0
                 if i > 0:
                     # cv(v, c) = sum_c' E_x(v)[c, c'] bw(v, c'); bw(u, c) <- sum_v A(u, v) cv(v, c)
                     for k in range(25):
@@ -359,9 +370,10 @@ def _target_posterior_tiles(offsets, pos, em25, entry, rate_cm, dl, ein, eout, u
                                     acc += T2[u2, v2] * tmp[5 * u1 + v2, c]
                                 bw[5 * u1 + u2, c] = acc
                                 tot += acc
-                    for k in range(25):
-                        for c in range(C):
-                            bw[k, c] /= tot
+                    if tot > 0.0:
+                        for k in range(25):
+                            for c in range(C):
+                                bw[k, c] /= tot
     return out
 
 
@@ -462,6 +474,9 @@ def _error_run_loglik_tiles(offsets, pos, em, entry, segment, n_segments, r_grid
                         for k in range(16):
                             frame_action(em, operators, x, k % 4, _MISFIT_5, dl, a[k], b[k], vectors, scratch, False)
                             tot += b[k].sum()
+                        if not tot > 0.0:
+                            out[segment[x], ri, ei, xj] = -np.inf
+                            break
                         out[segment[x], ri, ei, xj] += math.log(tot)
                         for k in range(16):
                             for j in range(C):

@@ -26,8 +26,15 @@ from .run import decoding_grid
 from .transitions import switch_probabilities
 
 SHARE_GRID = (0.0, 1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2)
-# Stratify the painting calibration's reference windows along each contig.
+# Most scored reference windows per contig.
 SHARE_WINDOWS_PER_CONTIG = 48
+# Consecutive reference bins per scored run of a sampled panel. The count cells of a run share their span tables, and
+# every scored window lies in a run with its flanks, so its sites carry the fitted site rates. Longer runs cost less
+# per bin; shorter ones spread the sample more evenly along the contig.
+COUNT_RUN_BINS = 16
+# Most scored windows per scored run. The window tables are the P9 score's main cost, so this bounds it: two windows
+# per run of 16 bins give the 22-contig TroMau cross 220 windows in the run.
+SHARE_WINDOWS_PER_RUN = 2
 # The chr1 and chr8 TroMau probes each retained about 1.04 GiB for 116 samples.
 # Larger contigs can build their own window parts on demand below this resident limit.
 _SHORT_PARTS_BYTES = 2 << 30
@@ -625,16 +632,63 @@ def _parts(builder, rows, sites, survival, cache, cache_bytes, cache_lock, *, in
     return transition, laws, own, ref_removed, alt_removed
 
 
-def _windows(panels, config, width=1, starts=None):
+def scored_runs(n_bins, scored_bins):
+    """Half-open runs of consecutive reference bins that the share fit scores on a panel of ``n_bins`` bins: the whole
+    panel when ``scored_bins`` is None or covers it, otherwise about ``scored_bins`` bins as evenly spaced,
+    non-overlapping runs of COUNT_RUN_BINS bins from the first bin to the last (a single run sits at the middle)."""
+    if scored_bins is None or n_bins <= scored_bins:
+        return [(0, n_bins)] if n_bins else []
+    length = max(1, min(COUNT_RUN_BINS, scored_bins))
+    if scored_bins < 2 * length:
+        # One run: at the panel's middle, not at an end.
+        first = (n_bins - length) // 2
+        return [(first, first + length)]
+    starts = np.unique(np.linspace(0, n_bins - length, scored_bins // length).round().astype(np.int64))
+    return [(int(first), int(first) + length) for first in starts]
+
+
+def panel_runs(bin_counts, scored_bins):
+    """scored_runs of each panel of a contig, its ``scored_bins`` shared among them in proportion to their bins."""
+    total = sum(bin_counts)
+    return [scored_runs(n, None if scored_bins is None else max(1, -(-scored_bins * n // total))) if n else []
+            for n in bin_counts]
+
+
+def _run_targets(bin_counts, scored_bins, width, flank):
+    """Contig bin indices (panels concatenated) of the scored windows: in every scored run, windows of ``width`` bins
+    placed side by side with their flanks, from the run's first bin; a run too short for one flanked window gets one
+    window at its middle; a run of a sampled panel keeps at most SHARE_WINDOWS_PER_RUN of them, the first and the
+    last included. At most SHARE_WINDOWS_PER_CONTIG per contig, evenly thinned."""
+    targets, offset = [], 0
+    for n_bins, runs in zip(bin_counts, panel_runs(bin_counts, scored_bins), strict=True):
+        for first, stop in runs:
+            placed = list(range(first + flank, stop - flank - width + 1, width + 2 * flank))
+            if not placed and stop > first:
+                placed = [max(first, (first + stop - width) // 2)]
+            if scored_bins is not None and len(runs) > 1 and len(placed) > SHARE_WINDOWS_PER_RUN:
+                # A sampled panel: thin each run evenly, first and last placements kept apart.
+                placed = [placed[i * (len(placed) - 1) // (SHARE_WINDOWS_PER_RUN - 1)]
+                          for i in range(SHARE_WINDOWS_PER_RUN)]
+            targets.extend(offset + b for b in placed)
+        offset += n_bins
+    size = min(len(targets), SHARE_WINDOWS_PER_CONTIG)
+    return [targets[(2 * i + 1) * len(targets) // (2 * size)] for i in range(size)]
+
+
+def _windows(panels, config, width=1, starts=None, scored_bins=None, run_placed=False):
     """The sampled reference windows, each with up to ``config.share_flank_windows`` reference windows of the same
     panel on each side: (contig columns of the extended window, its label ALT probabilities with BACKGROUND's as
-    the last row, (window start, window stop) within it)."""
+    the last row, (window start, window stop) within it). ``run_placed`` puts the windows in the contig's scored
+    runs (_run_targets); otherwise they are evenly spaced over the contig."""
     reference = replace(config, snps_per_bin=config.reference_snps_per_bin)
     flank = int(config.share_flank_windows)
     grids = [(panel, *decoding_grid(panel, reference)) for panel in panels]
     count = sum(bins.n_bins for _, _, bins in grids)
-    size = min(count, SHARE_WINDOWS_PER_CONTIG if starts is None else starts)
-    sampled = iter((2 * i + 1) * count // (2 * size) for i in range(size))
+    if run_placed:
+        sampled = iter(_run_targets([bins.n_bins for _, _, bins in grids], scored_bins, width, flank))
+    else:
+        size = min(count, SHARE_WINDOWS_PER_CONTIG if starts is None else starts)
+        sampled = iter((2 * i + 1) * count // (2 * size) for i in range(size))
     target = next(sampled, None)
     offset = 0
     for panel, states, bins in grids:
@@ -704,10 +758,12 @@ def _own_error_shifts(builder, rows, sites, direction, rates):
 
 def score_contig(panels, evidence, config, genetic_map, *, epsilon, emission_builder, batch_samples,
                  map_windows=map, starts=None, site_direction=None, site_rate=None, baseline=None,
-                 gather=gather_sites, profile_shares=None, short_errors=None, retain_parts=None):
+                 gather=gather_sites, profile_shares=None, short_errors=None, retain_parts=None,
+                 scored_bins=None, run_placed=False):
     """Per-sample log-likelihood differences from share zero on sampled held-out windows, each conditioned on its
     flanks. A sparse per-sample request uses the full candidate axis with unrequested cells marked NaN,
-    with a zero-share reference for every requested sample."""
+    with a zero-share reference for every requested sample. ``run_placed`` scores the windows of the contig's
+    scored runs (``scored_bins``), where the count fit's site rates are defined."""
     from . import _share_short_reads
 
     builder = emission_builder
@@ -728,7 +784,7 @@ def score_contig(panels, evidence, config, genetic_map, *, epsilon, emission_bui
     errors = (None if short_errors is None or not short.any() else
               np.where(np.isfinite(short_errors), short_errors, builder.error_rate))
     material = tuple((window, width) for width in ((1,) if baseline is not None else sorted(set(widths.values())))
-                     for window in _windows(panels, config, width, starts))
+                     for window in _windows(panels, config, width, starts, scored_bins, run_placed))
     if retain_parts is not None and errors is not None:
         classes = 2 * builder.minor + 3
         cells = int(short.sum()) * sum(len(window[0]) for window, _ in material)
@@ -786,16 +842,21 @@ def score_contig(panels, evidence, config, genetic_map, *, epsilon, emission_bui
             if not active.any():
                 continue
 
-            def load_parts():
-                return _parts(builder, selected, sites, law, cache, cache_bytes, cache_lock,
+            def load_parts(chosen=selected):
+                return _parts(builder, chosen, sites, law, cache, cache_bytes, cache_lock,
                               independent=independent)
 
             if resident:
                 key = f"{window_id}/{array_digest(selected)}"
-                transition, pi, own, ref_removed, alt_removed = retain_parts(key, load_parts)
-                if not active.all():
+                cached = retain_parts(key, load_parts)
+                if cached is not None:
+                    transition, pi, own, ref_removed, alt_removed = cached
+                    if not active.all():
+                        local, selected = local[active], selected[active]
+                        transition, pi, own = transition[:, active], pi[:, active], own[active]
+                else:
                     local, selected = local[active], selected[active]
-                    transition, pi, own = transition[:, active], pi[:, active], own[active]
+                    transition, pi, own, ref_removed, alt_removed = load_parts(selected)
             else:
                 transition, pi, own, ref_removed, alt_removed = load_parts()
             scored = np.empty((len(shares), len(selected)))
@@ -843,4 +904,5 @@ def score_contig(panels, evidence, config, genetic_map, *, epsilon, emission_bui
                 windows=len(material) if baseline is None else baseline["windows"],
                 supported=int(supported.sum()), sample_windows=tuple(map(int, supported)),
                 library_window_widths=tuple(widths.values()), short_read_support=bool(supported[short].any()),
+                short_read_samples=tuple(bool(v) for v in short),
                 rescored_windows=len(material))

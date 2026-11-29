@@ -101,7 +101,7 @@ def _add_pair(emission, read_log, read, perm, pair_index, scalar, row, block, x,
     if scalar:
         out[request, column, 0, 0] += math.exp(min(emission[row, u, block] - best, _CLIP))
         return
-    scale = math.exp(min(emission[row, u, block] - best, _CLIP) + read_log[row, u, block] - top)
+    scale = math.exp(min(min(emission[row, u, block] - best, _CLIP) + read_log[row, u, block] - top, _CLIP))
     C = out.shape[2]
     if x <= y:
         for i in range(C):
@@ -188,7 +188,7 @@ def frame_matrices(emission, read_log, read, pair_first, pair_second, pair_index
             if scalar:
                 out[request, FRAME_COLUMNS - 1, 0, 0] += math.exp(min(emission[row, u, block] - best, _CLIP))
                 continue
-            scale = 0.5 * math.exp(min(emission[row, u, block] - best, _CLIP) + read_log[row, u, block] - top)
+            scale = 0.5 * math.exp(min(min(emission[row, u, block] - best, _CLIP) + read_log[row, u, block] - top, _CLIP))
             for i in range(C):
                 for j in range(C):
                     # each float32 matrix entry enters a float64 product (exact), never a float32 sum

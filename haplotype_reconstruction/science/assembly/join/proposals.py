@@ -508,15 +508,27 @@ def _improve_permutation(weights, permutation):
 
 def boundary_vote_matrix(sample_paths, boundary_bin, k):
     """W[i, j]: strand units on path i at bin boundary_bin - 1 and on path j at bin boundary_bin
-    (each sample contributes its two strands; painted states a * k + c)."""
+    (each sample contributes its two strands; unordered painted pairs aligned by maximum shared strands)."""
     votes = np.zeros((k, k), dtype=np.float64)
     for s in range(sample_paths.shape[0]):
         pre = int(sample_paths[s, boundary_bin - 1])
         post = int(sample_paths[s, boundary_bin])
         pre_a, pre_b = pre // k, pre % k
         post_a, post_b = post // k, post % k
-        votes[pre_a, post_a] += 1
-        votes[pre_b, post_b] += 1
+        direct = int(pre_a == post_a) + int(pre_b == post_b)
+        crossed = int(pre_a == post_b) + int(pre_b == post_a)
+        if direct > crossed or pre_a == pre_b or post_a == post_b:
+            votes[pre_a, post_a] += 1.0
+            votes[pre_b, post_b] += 1.0
+        elif crossed > direct:
+            votes[pre_a, post_b] += 1.0
+            votes[pre_b, post_a] += 1.0
+        else:
+            # Ambiguous 2-strand switch ({w, x} -> {y, z}, all distinct): split symmetrically for label invariance.
+            votes[pre_a, post_a] += 0.5
+            votes[pre_b, post_b] += 0.5
+            votes[pre_a, post_b] += 0.5
+            votes[pre_b, post_a] += 0.5
     return votes
 
 

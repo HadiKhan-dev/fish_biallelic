@@ -83,7 +83,8 @@ def _observed_log_emissions(likelihoods, observed, penalty):
                 continue
             maximum = -math.inf
             for genotype in range(3):
-                log_value = math.log(likelihoods[s, l, genotype])
+                value = likelihoods[s, l, genotype]
+                log_value = math.log(value if value > 1e-300 else 1e-300)
                 log_probs[s, l, genotype] = log_value
                 if log_value > maximum:
                     maximum = log_value

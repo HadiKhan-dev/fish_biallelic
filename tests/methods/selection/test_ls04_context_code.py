@@ -1,0 +1,192 @@
+"""LS04: context dictionary code, the shortest description (docs/methods/selection.md#ls04).
+
+Spec: a context founder claiming a panel row costs the edit-ball code log V(n_f, d), V(n, d) = sum_{j<=d} C(n, j),
+over its n_f called sites (d differing called sites); minimum-cost matchings of every size; the size is the largest
+within the description tie tolerance (DESCRIPTION_TIE relative, scaled by max(1, |code|)) of the shortest total
+(edit codes + dictionary term of the free rows); matched pairs are canonical in content; founders with equal rows are
+separate claimers; exact descriptions are cached by panel content, the bounded memo clearing and recomputing exact
+values when full; one residual-network matching pass on the incumbent gives exact one-row drop and add descriptions.
+"""
+
+import itertools
+import math
+
+import numpy as np
+import pytest
+
+import selection_ls_builders as B
+from haplotype_reconstruction.science.selection.objective import (
+    ContextFounders,
+    ContextScreen,
+    edit_ball_code,
+    matching_costs,
+)
+from haplotype_reconstruction.science.selection.parameters import DESCRIPTION_MEMO_ENTRIES, DESCRIPTION_TIE
+
+pytestmark = pytest.mark.method_unit("ls04")
+
+
+def _ball(n, d):
+    return math.log(sum(math.comb(n, j) for j in range(min(d, n) + 1))) if d > 0 else 0.0
+
+
+@pytest.mark.parametrize("n", [1, 2, 5, 12, 40])
+def test_edit_ball_code_closed_form_and_monotone(n):
+    codes = [edit_ball_code(n, d) for d in range(n + 1)]
+    # Logs of exact integer sums: 1e-12 relative is far above rounding.
+    np.testing.assert_allclose(codes, [_ball(n, d) for d in range(n + 1)], rtol=1e-9, atol=1e-10)
+    assert codes[0] == 0.0
+    assert codes[-1] == n * math.log(2.0)  # the whole space, returned exactly
+    assert np.all(np.diff(codes) > 0)  # increasing in d (unlike log C(n, d))
+
+
+def _brute_matchings(cost):
+    """Minimum total cost of every matching size by enumeration."""
+    f_count, k = cost.shape
+    best = [0.0]
+    for m in range(1, min(f_count, k) + 1):
+        value = math.inf
+        for founders in itertools.combinations(range(f_count), m):
+            for rows in itertools.permutations(range(k), m):
+                value = min(value, sum(cost[f, r] for f, r in zip(founders, rows)))
+        best.append(value)
+    return best
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_matching_costs_are_minimum_for_every_size(seed):
+    rng = np.random.default_rng(seed)
+    f_count, k = int(rng.integers(1, 5)), int(rng.integers(1, 5))
+    cost = rng.integers(0, 6, size=(f_count, k)).astype(float) + rng.uniform(0, 1, size=(f_count, k)) * (seed % 2)
+    result = matching_costs(cost)
+    assert len(result) == min(f_count, k) + 1
+    np.testing.assert_allclose([total for total, _ in result], _brute_matchings(cost), rtol=1e-9, atol=1e-10)
+    for m, (total, assignment) in enumerate(result):
+        matched = assignment[assignment >= 0]
+        assert len(matched) == m and len(set(matched.tolist())) == m  # each row claimed at most once
+        np.testing.assert_allclose(sum(cost[f, r] for f, r in enumerate(assignment) if r >= 0), total, rtol=1e-9)
+
+
+def _brute_description(founders, panel):
+    """(free rows, edit code) of the documented shortest description by enumeration of every partial matching."""
+    called = founders >= 0
+    keep = called.any(axis=1)
+    founders, called = founders[keep], called[keep]
+    k, length = panel.shape
+    if not len(founders):
+        return k, 0.0
+    n_called = called.sum(axis=1)
+    distance = ((founders[:, None, :] != panel[None, :, :]) & called[:, None, :]).sum(axis=2)
+    cost = np.array([[_ball(int(n_called[f]), int(distance[f, r])) for r in range(k)] for f in range(len(founders))])
+    codes = _brute_matchings(cost)
+    totals = [codes[m] + B.log_set_count(length, k - m) for m in range(len(codes))]
+    best = min(totals)
+    m = max(size for size, total in enumerate(totals) if total <= best + DESCRIPTION_TIE * max(1.0, abs(best)))
+    return k - m, codes[m]
+
+
+def _random_context(rng, k, f_count, length, missing=0.2):
+    panel = B.distinct_rows(rng, k, length)
+    # Founders near panel rows (small edit distances) or random, with uncalled cells.
+    founders = panel[rng.integers(0, k, size=f_count)].copy()
+    founders[rng.random(founders.shape) < 0.15] ^= 1
+    founders[rng.random(founders.shape) < missing] = -1
+    return founders, panel
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_claims_give_the_shortest_description(seed):
+    rng = np.random.default_rng(10 + seed)
+    k, f_count, length = int(rng.integers(1, 5)), int(rng.integers(1, 5)), int(rng.integers(4, 9))
+    founders, panel = _random_context(rng, k, f_count, length)
+    claimed, free, code = ContextFounders(founders).claims(panel)
+    expected_free, expected_code = _brute_description(founders, panel)
+    assert free == expected_free
+    assert int(claimed.sum()) == k - free
+    np.testing.assert_allclose(code, expected_code, rtol=1e-9, atol=1e-10)
+
+
+def test_description_tie_prefers_the_larger_matching():
+    """A founder claiming the complement of its fully called row pays n log 2, exactly the dictionary code of one free
+    row of length n: the tie goes to the claim."""
+    founder = np.array([[0, 1, 1, 0, 1, 0, 0, 1]])
+    panel = 1 - founder
+    claimed, free, code = ContextFounders(founder).claims(panel)
+    assert edit_ball_code(8, 8) == B.log_set_count(8, 1)  # an exact tie of the two descriptions (same float)
+    assert claimed.tolist() == [True] and free == 0
+    assert code == 8 * math.log(2.0)
+
+
+def test_equal_founders_are_separate_claimers():
+    rng = np.random.default_rng(4)
+    row = rng.integers(0, 2, size=10)
+    near = row.copy()
+    near[3] ^= 1
+    panel = np.vstack([row, near])
+    one = ContextFounders(row[None, :]).claims(panel)
+    two = ContextFounders(np.vstack([row, row])).claims(panel)
+    assert one[1] == 1 and two[1] == 0  # the duplicate claims the second row (one edit), not a free row
+    np.testing.assert_allclose(two[2], edit_ball_code(10, 1), rtol=1e-9)
+    # Founders without any called site are dropped and claim nothing.
+    blank = ContextFounders(np.vstack([np.full(10, -1), row]))
+    assert len(blank) == 1 and blank.source.tolist() == [1]
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_matched_pairs_are_canonical_in_content(seed):
+    """Equal-cost matchings exist (founders equidistant from several rows); the released (founder, row) pairs, read as
+    content, do not depend on the order of the founders or of the rows."""
+    rng = np.random.default_rng(20 + seed)
+    length = 6
+    panel = B.distinct_rows(rng, 3, length)
+    founders = np.vstack([panel[0], panel[0], panel[1]]).copy()
+    founders[:, 0] = 1 - panel[0, 0]  # every founder one edit away from row 0 and its neighbours: many ties
+    founders[1, 1:] = panel[2, 1:]
+
+    def content(f, p):
+        return sorted((f[a].tobytes(), p[r].tobytes()) for a, r in ContextFounders(f).matched(p))
+
+    reference = content(founders, panel)
+    for fo in itertools.permutations(range(3)):
+        for po in itertools.permutations(range(3)):
+            assert content(founders[list(fo)], panel[list(po)]) == reference
+
+
+def test_full_memo_clears_and_recomputes_exact_values():
+    rng = np.random.default_rng(5)
+    founders, panel = _random_context(rng, 3, 3, 14)
+    context = ContextFounders(founders)
+    expected = ContextFounders(founders).claims(panel)
+    # Fill the description memo past its bound with other panels of the same shape.
+    for index in range(DESCRIPTION_MEMO_ENTRIES + 3):
+        other = panel.copy()
+        bits = np.array([(index >> b) & 1 for b in range(13)])
+        other[2, 1:] = bits
+        context.claims(other)
+    got = context.claims(panel)
+    assert got[1] == expected[1] and got[0].tolist() == expected[0].tolist()
+    np.testing.assert_allclose(got[2], expected[2], rtol=1e-9)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_screen_drop_and_add_equal_fresh_descriptions(seed):
+    """One matching pass on the incumbent gives every one-row deletion and addition its exact shortest description
+    (up to summation-order rounding of the exchange costs)."""
+    rng = np.random.default_rng(40 + seed)
+    k, f_count, length = int(rng.integers(2, 6)), int(rng.integers(1, 6)), int(rng.integers(5, 10))
+    founders, panel = _random_context(rng, k, f_count, length)
+    context = ContextFounders(founders)
+    screen = ContextScreen(panel, context)
+    for j in range(k):
+        free, code = screen.drop(j)
+        _c, fresh_free, fresh_code = ContextFounders(founders).claims(np.delete(panel, j, axis=0))
+        assert free == fresh_free
+        np.testing.assert_allclose(code, fresh_code, rtol=1e-9, atol=1e-9)
+    for _ in range(4):
+        row = rng.integers(0, 2, size=length)
+        if np.any(np.all(panel == row, axis=1)):
+            continue
+        free, code = screen.add(row)
+        _c, fresh_free, fresh_code = ContextFounders(founders).claims(np.vstack([panel, row]))
+        assert free == fresh_free
+        np.testing.assert_allclose(code, fresh_code, rtol=1e-9, atol=1e-9)

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ...contracts.selection import BankSummary
+from ...core.concurrency import ThreadSource
 from ...core.ties import (
     NOISE_MOTION,
     WIDE_CLASS_QUANTA,
@@ -253,7 +254,7 @@ def _bic_search(
     *,
     reverse: bool,
     census_sink=None,
-    threads: int = 1,
+    threads: ThreadSource = 1,
 ):
     """(BIC-selected tie set (solutions), released starts (calls, latent rows) of the cavity-best
     tie set over all sources' endpoints, summary)."""
@@ -479,7 +480,7 @@ def candidate_bank(
     alternatives=(),
     reverse: bool,
     census_sink=None,
-    threads: int = 1,
+    threads: ThreadSource = 1,
 ):
     """(start panels, bank rows, summary or None) of a block's path search.
 

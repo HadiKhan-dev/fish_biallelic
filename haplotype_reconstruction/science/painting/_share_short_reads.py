@@ -25,13 +25,36 @@ def wrong_probability(error, site_error, share, foreign_wrong):
 
 @njit(inline="always")
 def log_count_ratio(right, wrong, anchor, risk):
-    return (right * (log1p(-risk) - log1p(-anchor)) +
-            wrong * (log(risk) - log(anchor)))
+    out = 0.0
+    if right > 0:
+        out += right * (log1p(-risk) - log1p(-anchor))
+    if wrong > 0:
+        out += wrong * (log(risk) - log(anchor))
+    return out
 
 
 @njit(inline="always")
 def scaled(value, shift):
     return exp(log(value) + shift) if value > 0.0 else 0.0
+
+
+@njit(inline="always")
+def _logsumexp3(a, b, c):
+    m = a
+    if b > m:
+        m = b
+    if c > m:
+        m = c
+    if not np.isfinite(m):
+        return -np.inf
+    total = 0.0
+    if a > -np.inf:
+        total += exp(a - m)
+    if b > -np.inf:
+        total += exp(b - m)
+    if c > -np.inf:
+        total += exp(c - m)
+    return m + log(total)
 
 
 @kernel(overloads=((_F2, _B1, _F3, _F2, _F1, _F),), nogil=True, cache=True)
@@ -78,6 +101,7 @@ def score_window(alleles, gl, seen, own, transition, laws, raw_redraw, anchors, 
         right = np.empty_like(state)
         left = np.empty_like(state)
         factors = np.empty((sites, classes, pairs))
+        site_shift = np.zeros(sites)
         for index in range(len(shares)):
             share = shares[index] if shares.ndim == 1 else shares[index, sample]
             if np.isnan(share):
@@ -86,16 +110,43 @@ def score_window(alleles, gl, seen, own, transition, laws, raw_redraw, anchors, 
             for t in range(sites):
                 if not seen[sample, t]:
                     factors[t, :, :] = 1.0
+                    site_shift[t] = 0.0
                     continue
                 ref, alt = counts[sample, t]
                 ref_shift, alt_shift = two_shifts(ref, alt, anchors[sample], errors[sample], share,
                                                   foreign_alt[sample, t], directions[t], rates[t])
+                max_log = log(raw[t]) if raw[t] > 0.0 else -np.inf
                 for c in range(classes):
-                    ref_term = scaled(tables[t, 0, c], ref_shift)
-                    alt_term = scaled(tables[t, 3, c], alt_shift)
+                    if tables[t, 1, c] > 0.0:
+                        v = log(tables[t, 1, c])
+                        if v > max_log:
+                            max_log = v
+                    if tables[t, 2, c] > 0.0:
+                        v = log(tables[t, 2, c])
+                        if v > max_log:
+                            max_log = v
+                    if tables[t, 0, c] > 0.0:
+                        v = log(tables[t, 0, c]) + ref_shift
+                        if v > max_log:
+                            max_log = v
+                    if tables[t, 3, c] > 0.0:
+                        v = log(tables[t, 3, c]) + alt_shift
+                        if v > max_log:
+                            max_log = v
+                if not np.isfinite(max_log):
+                    factors[t, :, :] = 0.0
+                    site_shift[t] = 0.0
+                    continue
+                site_shift[t] = max_log
+                raw_s = scaled(raw[t], -max_log)
+                for c in range(classes):
+                    t1 = scaled(tables[t, 1, c], -max_log)
+                    t2 = scaled(tables[t, 2, c], -max_log)
+                    ref_term = scaled(tables[t, 0, c], ref_shift - max_log)
+                    alt_term = scaled(tables[t, 3, c], alt_shift - max_log)
                     for p in range(pairs):
-                        factors[t, c, p] = (raw[t] + weights[t, 1, p] * tables[t, 1, c]
-                                             + weights[t, 2, p] * tables[t, 2, c]
+                        factors[t, c, p] = (raw_s + weights[t, 1, p] * t1
+                                             + weights[t, 2, p] * t2
                                              + weights[t, 0, p] * ref_term + weights[t, 3, p] * alt_term)
             for c in range(classes):
                 state[c, 0, :] = laws[sample, 0, c] / pairs
@@ -120,7 +171,10 @@ def score_window(alleles, gl, seen, own, transition, laws, raw_redraw, anchors, 
                 denominator = center_score(left, right, state, scratch, transition[sample], redraw, sums,
                                            factors, lo, hi, True)
                 if np.isfinite(numerator) and np.isfinite(denominator):
-                    scores[index, sample] = numerator - denominator
+                    center_shift = 0.0
+                    for t in range(lo, hi):
+                        center_shift += site_shift[t]
+                    scores[index, sample] = numerator + center_shift - denominator
 
 
 @kernel(overloads=tuple(_STEP_ARGS + (flag,) for flag in _BLANK_FLAGS), nogil=True, cache=True)
@@ -189,18 +243,21 @@ def _count_cell(constant, ref_term, alt_term, ref, alt, foreign_alt, anchor, err
         cavity[4] = alt
         cavity[5] = foreign_alt
         if train:
+            log_const = log(constant) if constant > 0.0 else -np.inf
+            log_ref_base = log(ref_term) if ref_term > 0.0 else -np.inf
+            log_alt_base = log(alt_term) if alt_term > 0.0 else -np.inf
             ref_risk = wrong_probability(error, 0.0, share, foreign_alt)
             alt_risk = wrong_probability(error, 0.0, share, 1.0 - foreign_alt)
-            spike_ref = scaled(ref_term, log_count_ratio(ref, alt, anchor, ref_risk))
-            spike_alt = scaled(alt_term, log_count_ratio(alt, ref, anchor, alt_risk))
-            spike = log(constant + spike_ref + spike_alt)
+            log_spike_ref = log_ref_base + log_count_ratio(ref, alt, anchor, ref_risk) if ref_term > 0.0 else -np.inf
+            log_spike_alt = log_alt_base + log_count_ratio(alt, ref, anchor, alt_risk) if alt_term > 0.0 else -np.inf
+            spike = _logsumexp3(log_const, log_spike_ref, log_spike_alt)
             for i in range(len(rates)):
                 ref_risk = wrong_probability(error, rates[i], share, foreign_alt)
                 alt_risk = wrong_probability(error, rates[i], share, 1.0 - foreign_alt)
-                bayes[0, i] = (log(constant + spike_alt +
-                                         scaled(ref_term, log_count_ratio(ref, alt, anchor, ref_risk))) - spike)
-                bayes[1, i] = (log(constant + spike_ref +
-                                         scaled(alt_term, log_count_ratio(alt, ref, anchor, alt_risk))) - spike)
+                log_ref_i = log_ref_base + log_count_ratio(ref, alt, anchor, ref_risk) if ref_term > 0.0 else -np.inf
+                log_alt_i = log_alt_base + log_count_ratio(alt, ref, anchor, alt_risk) if alt_term > 0.0 else -np.inf
+                bayes[0, i] = _logsumexp3(log_const, log_spike_alt, log_ref_i) - spike
+                bayes[1, i] = _logsumexp3(log_const, log_spike_ref, log_alt_i) - spike
         return True
     return False
 
@@ -248,12 +305,33 @@ def held_window(alleles, gl, seen, own, transition, laws, raw_redraw, anchor, sh
         ref, alt = counts[t]
         ref_shift, alt_shift = two_shifts(ref, alt, anchor, error, share, foreign_alt[t],
                                           directions[t], previous[t])
+        max_log = -np.inf
         for c in range(classes):
-            terms[t, c, 0] = raw[t] + weights[1] * tables[t, 1, c] + weights[2] * tables[t, 2, c]
-            terms[t, c, 1] = weights[0] * tables[t, 0, c]
-            terms[t, c, 2] = weights[3] * tables[t, 3, c]
-            factors[t, c] = (terms[t, c, 0] + scaled(terms[t, c, 1], ref_shift)
-                              + scaled(terms[t, c, 2], alt_shift))
+            t0 = raw[t] + weights[1] * tables[t, 1, c] + weights[2] * tables[t, 2, c]
+            t1 = weights[0] * tables[t, 0, c]
+            t2 = weights[3] * tables[t, 3, c]
+            terms[t, c, 0] = t0
+            terms[t, c, 1] = t1
+            terms[t, c, 2] = t2
+            if t0 > 0.0:
+                v = log(t0)
+                if v > max_log:
+                    max_log = v
+            if t1 > 0.0:
+                v = log(t1) + ref_shift
+                if v > max_log:
+                    max_log = v
+            if t2 > 0.0:
+                v = log(t2) + alt_shift
+                if v > max_log:
+                    max_log = v
+        if not np.isfinite(max_log):
+            factors[t, :] = 0.0
+        else:
+            for c in range(classes):
+                factors[t, c] = (scaled(terms[t, c, 0], -max_log)
+                                  + scaled(terms[t, c, 1], ref_shift - max_log)
+                                  + scaled(terms[t, c, 2], alt_shift - max_log))
 
     bayes = np.zeros((hi - lo, 2, len(rates)))
     cavity = np.zeros((hi - lo, 6))

@@ -73,6 +73,7 @@ __all__ = [
     "retain",
     "release_resident",
     "resident_value",
+    "resident_get",
     "resident_or_load",
     "release_resident_namespace",
     "SharedValue",
@@ -505,6 +506,13 @@ def resident_value(reference: ResidentRef) -> Any:
 
 
 _Loaded = TypeVar("_Loaded")
+
+
+def resident_get(key: str) -> Any | None:
+    """The value an earlier action of the running affinity retained under ``key``, or None if absent."""
+    if _ACTIVE_AFFINITY is None:
+        return None
+    return _RESIDENT.get((_ACTIVE_AFFINITY, key))
 
 
 def resident_or_load(key: str, load: Callable[[], _Loaded]) -> _Loaded:
@@ -1272,14 +1280,33 @@ def _reply_segment(array: np.ndarray, copy_threads: int = 1) -> tuple:
 def _pack_reply(reply: WorkerReply, *, copy_threads: int = 1) -> _PackedReply:
     made: dict[tuple, tuple] = {}
     kept: list[np.ndarray] = []
-    if isinstance(reply.value, Expansion):
-        expansion = reply.value
-        shared = _shared_arrays((*expansion.subtasks, expansion.gather))
-        children = tuple(_packed_child(task, made, kept, shared, copy_threads) for task in expansion.subtasks)
-        gather = _packed_child(expansion.gather, made, kept, shared, copy_threads)
-        reply = replace(reply, value=replace(expansion, subtasks=children, gather=gather))
-    buffer = io.BytesIO()
-    _ReplyPickler(buffer, made, kept, copy_threads=copy_threads).dump(reply)
+    used: set[str] = set()
+    try:
+        if isinstance(reply.value, Expansion):
+            expansion = reply.value
+            shared = _shared_arrays((*expansion.subtasks, expansion.gather))
+            children = tuple(_packed_child(task, made, kept, shared, copy_threads) for task in expansion.subtasks)
+            gather = _packed_child(expansion.gather, made, kept, shared, copy_threads)
+            for task in (*children, gather):
+                if task.function is _call_packed and task.args and isinstance(task.args[0], PackedCall):
+                    used.update(task.args[0].names)
+            reply = replace(reply, value=replace(expansion, subtasks=children, gather=gather))
+        buffer = io.BytesIO()
+        pickler = _ReplyPickler(buffer, made, kept, copy_threads=copy_threads)
+        pickler.dump(reply)
+        used.update(reference[1].name for reference in pickler.references)
+    except BaseException:
+        names = tuple(reference[1].name for reference in made.values())
+        for name in names:
+            _unlink_name(name)
+        if names:
+            _announce_shared("shared-", names)
+        raise
+    orphaned = tuple(reference[1].name for reference in made.values() if reference[1].name not in used)
+    for name in orphaned:
+        _unlink_name(name)
+    if orphaned:
+        _announce_shared("shared-", orphaned)
     return _PackedReply(buffer.getvalue())
 
 

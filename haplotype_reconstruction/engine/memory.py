@@ -584,6 +584,8 @@ class MemoryGovernor:
         sample = memory_pressure()
         used, node_limit, available = (0, 1 << 62, -1) if sample is None else sample
         limit = node_limit if memory_limit is None else min(node_limit, max(1, int(memory_limit)))
+        if sample is not None:
+            used = max(used, limit - available)
         with ledger.locked() as h:
             h[_MAGIC_AT] = _MAGIC
             h[_LIMIT] = limit

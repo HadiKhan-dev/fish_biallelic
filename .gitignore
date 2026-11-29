@@ -77,7 +77,6 @@ __pycache__/
 *~
 .DS_Store
 
-# Tests and their fixtures stay local (archived outside source control), as do tool caches.
-/tests/
+# Tool and test-runner caches.
 /.hypothesis/
 .numba_cache/

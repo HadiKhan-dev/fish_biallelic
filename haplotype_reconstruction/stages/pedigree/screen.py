@@ -569,12 +569,23 @@ def bound_derivation(
 def panel_derivation(
     screen_identity: str,
     bound_identities: Sequence[tuple[str, str]],
-    cap: int,
+    panel_parameters: Any,
     *,
     reverse: bool = False,
     numerical_policy: NumericalPolicy | None = None,
 ) -> str:
-    """Bind the screen, every bound identity and the per-child pair cap; resource choices are absent."""
+    """Bind the screen, every bound identity and all panel parameters consumed by panel_run; resource choices are absent."""
+    from ...science.pedigree.scoring_parameters import PanelParameters
+
+    if isinstance(panel_parameters, PanelParameters):
+        spec: dict[str, Any] = dict(
+            max_pairs_per_child=int(panel_parameters.max_pairs_per_child),
+            maximum_contig_weight_ratio=float(panel_parameters.maximum_contig_weight_ratio),
+            rank_weight=float(panel_parameters.rank_weight),
+            chromosome_contamination=float(panel_parameters.chromosome_contamination),
+        )
+    else:
+        spec = dict(max_pairs_per_child=int(panel_parameters))
     inputs = {"screen": screen_identity}
     for contig, identity in bound_identities:
         if "bounds:" + contig in inputs:
@@ -582,7 +593,7 @@ def panel_derivation(
         inputs["bounds:" + contig] = identity
     return Derivation(
         code_dependency_identity((__name__,)),
-        dict(max_pairs_per_child=int(cap), contigs=tuple(c for c, _ in bound_identities)),
+        dict(**spec, contigs=tuple(c for c, _ in bound_identities)),
         numerical_policy or NumericalPolicy.current(),
         inputs,
         reverse,

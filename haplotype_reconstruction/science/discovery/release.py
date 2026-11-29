@@ -127,6 +127,9 @@ def _release_carriers(k, offsets, members, first, second):
     return founder_offsets, samples, partners, weights
 
 
+_LIKELIHOOD_FLOOR = 1e-300
+
+
 @kernel(
     overloads=(
         (
@@ -192,14 +195,17 @@ def _release_kernel(
                 g0 = likelihoods[sample, site, 0]
                 g1 = likelihoods[sample, site, 1]
                 g2 = likelihoods[sample, site, 2]
+                g0 = g0 if g0 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
+                g1 = g1 if g1 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
+                g2 = g2 if g2 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
                 cost_cap = -math.log(max(g0, g1, g2)) + 2.0 * penalty
                 if partner == founder:
                     cost0 = -math.log(g0)
                     cost1 = -math.log(g2)
                 elif partner < k:
                     partner_allele = haplotypes[partner, site]
-                    cost0 = -math.log(likelihoods[sample, site, partner_allele])
-                    cost1 = -math.log(likelihoods[sample, site, partner_allele + 1])
+                    cost0 = -math.log(g0 if partner_allele == 0 else g1)
+                    cost1 = -math.log(g1 if partner_allele == 0 else g2)
                 else:
                     cost0 = -math.log(max(g0, g1)) + penalty
                     cost1 = -math.log(max(g1, g2)) + penalty

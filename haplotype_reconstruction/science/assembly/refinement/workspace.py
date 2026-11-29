@@ -24,6 +24,13 @@ __all__ = ["Orientation", "sample_ranges", "sample_threads"]
 # range, and a range never wakes more threads than its samples can occupy. Sample order and values do not depend on
 # either.
 SAMPLE_RANGES = 8
+# A range holds whole rounds of its share (every thread the same number of samples), at least this many samples per
+# thread, and a remainder too small to fill one round of the share joins the range before it. With a work-aware grain
+# of one sample, ranges of about one sample per thread (S / SAMPLE_RANGES samples on a share near that) left one
+# thread with two samples per range and paid each range's region start and dosage table again: score_panel ran 2-6x
+# and the dense messages 1.1-1.8x slower than one range at 116-300 samples on 19 or 56 CPUs (lab426 audit A02).
+# Ranges change scheduling only.
+RANGE_SAMPLES_PER_THREAD = 4
 
 
 def sample_threads(samples: int, team: RefinementExecution) -> int:
@@ -35,12 +42,17 @@ def sample_threads(samples: int, team: RefinementExecution) -> int:
 def sample_ranges(samples: int, team: RefinementExecution):
     """Consecutive ranges (s0, s1, n) covering samples 0 .. samples - 1, in order; n threads for the range: the team's
     live share read when the range starts, at most one thread per samples_per_thread(team.sample_work) samples of
-    the range."""
+    the range. A range is whole rounds of the share (RANGE_SAMPLES_PER_THREAD); a remainder that cannot fill one
+    round joins the last range."""
     start = 0
     work = team.sample_work
+    grain = samples_per_thread(work)
     while start < samples:
         share = max(1, int(team.threads()))
-        stop = min(samples, start + max(-(-samples // SAMPLE_RANGES), samples_per_thread(work) * share))
+        per_thread = max(grain, RANGE_SAMPLES_PER_THREAD, -(-(-(-samples // SAMPLE_RANGES)) // share))
+        stop = min(samples, start + per_thread * share)
+        if samples - stop < grain * share:
+            stop = samples
         yield start, stop, sample_team(stop - start, share, work)
         start = stop
 

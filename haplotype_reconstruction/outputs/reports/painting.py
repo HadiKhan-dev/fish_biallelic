@@ -412,6 +412,7 @@ def write_painting(output, parts, *, results=None) -> list[Path]:
     if decision is not None:
         import pandas as pd
 
+        from ...core.files import atomic_path
         from .quality import contamination_rows
 
         tiers = {row[0]: row[-1] for row in contamination_rows(decision)}
@@ -419,7 +420,8 @@ def write_painting(output, parts, *, results=None) -> list[Path]:
             if Path(path).name == "sample_switches.csv" and Path(path).exists():
                 frame = pd.read_csv(path, dtype=str, keep_default_na=False)
                 frame["contamination_tier"] = [tiers.get(str(name), "clean") for name in frame["sample"]]
-                frame.to_csv(path, index=False)
+                with atomic_path(path) as temporary:
+                    frame.to_csv(temporary, index=False)
     return paths
 
 

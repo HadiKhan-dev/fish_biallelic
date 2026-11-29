@@ -99,9 +99,9 @@ def _fit(root, contig, resolved, maps, cores, function, *, read_state=None, fore
                 with_detection(painting, read_state), unit_batches=True, read_setup=setup,
                 allele_misread=allele_misread, donor_weights=donor_law,
             )
-        from ...science.painting import share_site_error
+        from ...science.painting import share_counts
 
-        if function is share_site_error.prepare_round:
+        if function is share_counts.contig_cells:
             # QC A uses first-paint genotypes, after share calibration. The native
             # share fit uses the evidence founder mask and the builder's corrected rows.
             fields = read_items(file, "evidence", ev.identity, ("founder_excluded",)).payload
@@ -121,16 +121,11 @@ def _fit(root, contig, resolved, maps, cores, function, *, read_state=None, fore
 
 
 def fit_share(root, contig, resolved, maps, **options):
-    from ...science.painting import share_estimator, share_site_error
+    """One contig's count cells, or with ``errors`` its P9 scores at the count fit, and the elapsed seconds."""
+    from ...science.painting import share_counts
 
+    function = share_counts.score_shares if "errors" in options else share_counts.contig_cells
     # A window worker batches read-table setup independently of its one-thread kernel team.
-    if "share" in options:
-        function = share_site_error.prepare_round
-    elif "site_payload" in options:
-        function = share_site_error.score_round
-    else:
-        return _fit(root, contig, resolved, maps, READ_SHARE_SAMPLE_BATCH, share_estimator.score_contig,
-                    map_windows=threaded_each, reference_background=True, **options)
     return _fit(root, contig, resolved, maps, READ_SHARE_SAMPLE_BATCH, function,
                 map_work=threaded_each, reference_background=True, **options)
 
@@ -529,347 +524,71 @@ def _share_payload(shards, read, n_samples, *, profile=None):
     )
 
 
-def _rate_identity(payload):
-    return None if payload is None else tuple(
-        array_digest(payload[name]) for name in ("position", "direction", "rate")
+def _count_fit(shards, config, n_samples):
+    """The count fit of the libraries with count cells (share_counts.fit): their own errors on the sample axis (NaN
+    without a fit), every contig's site fit, and the report fields."""
+    from ...science.painting import share_counts
+
+    counted = [shard for shard in shards if shard.get("short_read_support", False)]
+    cells = share_counts.table(
+        [({i: shard[f"sample_{i}"] for i in shard["count_samples"]}, np.asarray(shard["anchors"], dtype=np.float64),
+          len(shard["count_positions"])) for shard in counted],
+        n_samples,
     )
+    fitted = share_counts.fit(cells, config, map_work=threaded_each)
+    errors = np.full(n_samples, np.nan)
+    fits = [None] * n_samples
+    for i, count in fitted["counts"].items():
+        errors[i] = count["own_error"]
+        fits[i] = dict(count, censored=bool(fitted["censored"][i]), cells=int(fitted["cells"][i]))
+    sites = {shard["contig"]: fit.payload(np.asarray(shard["count_positions"]))
+             for shard, fit in zip(counted, fitted["sites"], strict=True)}
+    summary = dict(pooled_count_share=fitted["pooled"], pooled_count_jackknife_se=fitted["pooled_se"],
+                   passes=fitted["passes"], settled=fitted["settled"], history=fitted["history"],
+                   cells=int(fitted["cells"].sum()), scored_bins=int(config.share_count_bins))
+    if not fitted["settled"]:
+        record_diagnostic(f"WARNING share count fit not settled after {fitted['passes']} passes; keeping the last pass")
+    return errors, sites, tuple(fits), summary
 
 
-def _prepare_share_sites(root, contig, resolved, maps, outlier, baseline, previous, number, previous_site, errors):
-    """Checkpoint one contig's short-read site fit and sample-addressable count cells."""
+def _score_shares(root, contig, resolved, maps, outlier, scored_bins, site, errors):
+    """Checkpoint one contig's P9 scores of every library at the count fit's own errors and site rates."""
     reader, store = task_inputs(root)
     request = records.expected(store, reader.manifest, product="share", contig=contig)
-    key = request.key + f"/site-error/{number}/counts"
-    identity = json_digest((request.identity, number, previous, _rate_identity(previous_site), array_digest(errors)))
+    key = request.key + "/scores"
+    identity = json_digest((
+        request.identity, int(scored_bins), array_digest(errors),
+        None if site is None else tuple(array_digest(np.asarray(site[name])) for name in ("position", "direction", "rate")),
+    ))
     file = store.contig(contig)
     with claim(file, key, identity, blocking=False) as needed:
-        if needed:
-            cpu = process_time()
-            (site_error, cells, anchors), seconds = fit_share(
-                root, contig, resolved, maps, read_state=outlier["read_detection"],
-                epsilon=outlier["robustness_epsilon"], allele_misread=outlier["allele_misread"],
-                baseline=baseline, share=previous[1],
-                previous_site_payload=previous_site, short_errors=errors,
-            )
-            fields = dict(contig=contig, key=key, identity=identity, site_error=site_error, anchors=anchors,
-                          samples=tuple(cells), seconds=seconds, cpu_seconds=process_time() - cpu)
-            publish(file, key, identity, dict(fields, **{f"sample_{i}": block for i, block in cells.items()}))
-        else:
-            meta = ("contig", "key", "identity", "site_error", "anchors", "samples", "seconds", "cpu_seconds")
-            fields = read_items(file, key, identity, meta).payload
-    return fields
-
-
-def _fit_share_count(root, sample, shards, config, previous_error, previous_share):
-    from ...science.painting import share_site_error
-
-    _, store = task_inputs(root)
-    key = f"sample_{sample}"
-    blocks = []
-    for shard in shards:
-        if sample in shard["samples"]:
-            record = read_items(store.contig(shard["contig"]), shard["key"], shard["identity"], (key,))
-            if record is None:
-                raise InvariantError(f"{shard['contig']}: missing short-read count cells for sample {sample}")
-            blocks.append(record.payload[key])
-        else:
-            blocks.append(np.empty((0, 8)))
-    cpu, began = process_time(), perf_counter()
-    count = share_site_error.fit_count(
-        blocks, [shard["anchors"][sample] for shard in shards], previous_error, previous_share, config,
-    )
-    return sample, count, perf_counter() - began, process_time() - cpu
-
-
-def _score_share_pass(root, contig, resolved, maps, outlier, baseline, number, pass_id, requested, site, errors):
-    from ...engine.workers import release_resident_namespace, resident_or_load
-    from ...science.painting import share_estimator, share_site_error
-
-    reader, store = task_inputs(root)
-    request = records.expected(store, reader.manifest, product="share", contig=contig)
-    namespace = f"short-read-share/{request.identity}"
-    key = request.key + f"/site-error/{number}{pass_id}"
-    identity = json_digest((site["identity"], pass_id, array_digest(errors),
-                            None if requested is None else array_digest(requested)))
-    profile_shares = None if requested is None else np.where(
-        requested, np.asarray(share_estimator.candidates())[:, None], np.nan,
-    )
-    file = store.contig(contig)
-
-    def retain_parts(part, build):
-        return resident_or_load(f"{namespace}/{part}", build)
-
-    try:
-        with claim(file, key, identity, blocking=False) as needed:
-            if not needed:
-                return resume(file, key, identity).payload
-            cpu = process_time()
-            # A sparse round's request names few libraries: build only their read parts instead of retaining every
-            # row's for later passes.
-            sparse = requested is not None and (requested.any(axis=0).sum()
-                                                <= max(1, share_site_error.SPARSE_LIBRARY_FRACTION
-                                                       * requested.shape[1]))
-            score, seconds = fit_share(
-                root, contig, resolved, maps, read_state=outlier["read_detection"],
-                epsilon=outlier["robustness_epsilon"], allele_misread=outlier["allele_misread"],
-                baseline=baseline, short_errors=errors,
-                profile_shares=profile_shares, site_payload=site["site_error"],
-                retain_parts=None if sparse else retain_parts,
-            )
-            payload = dict(score, schema=1, contig=contig, seconds=seconds, cpu_seconds=process_time() - cpu,
-                           short_errors=errors)
-            publish(file, key, identity, payload)
-        return payload
-    finally:
-        if requested is None:
-            release_resident_namespace(namespace)
-
-
-def _share_round(root, resolved, maps, outlier, baselines, previous, number, seconds, peaks,
-                 previous_sites=None, errors=None, *, brackets=True, timings=(), carried=None):
-    """Scatter contig slabs and held-path counts at the entering errors and shares."""
-    stage = "calibration_share"
-    errors = np.full(len(previous[1]), np.nan) if errors is None else errors
-    previous_sites = previous_sites or {}
-    tasks = tuple(
-        Task(TaskKey(stage, "prepare-site-error", shard["contig"], str(number)), _prepare_share_sites,
-             (root, shard["contig"], resolved, maps, outlier, shard, previous, number,
-              previous_sites.get(shard["contig"]), errors),
-             resources=ResourceRequest(1, READ_SHARE_CORES))
-        for shard in baselines if shard.get("short_read_support", False)
-    )
-    gather = Task(
-        TaskKey(stage, "gather-site-counts", "run", str(number)), _share_counts,
-        (root, resolved, maps, outlier, baselines, previous, number, seconds, peaks, errors, brackets, timings,
-         tuple(ResultRef(task.key) for task in tasks)), kwargs=dict(carried=carried),
-    )
-    return Expansion(tasks, gather)
-
-
-def _share_counts(root, resolved, maps, outlier, baselines, previous, number, seconds, peaks,
-                  errors, brackets, timings, shards, *, carried=None):
-    config = resolved.parameters.painting
-    samples = sorted({sample for shard in shards for sample in shard["samples"]})
-    stage = "calibration_share"
-    tasks = tuple(
-        Task(TaskKey(stage, "fit-share-count", str(sample), str(number)), _fit_share_count,
-             (root, sample, shards, config, errors[sample], previous[1][sample]))
-        for sample in samples
-    )
-    gather = Task(
-        TaskKey(stage, "gather-share-count", "run", str(number)), _gather_share_count,
-        (root, resolved, maps, outlier, baselines, previous, number, seconds, peaks, brackets, timings, shards,
-         tuple(ResultRef(task.key) for task in tasks)), kwargs=dict(carried=carried),
-    )
-    return Expansion(tasks, gather) if tasks else _gather_share_count(*gather.args, **gather.kwargs)
-
-
-def _gather_share_count(root, resolved, maps, outlier, baselines, previous, number, seconds, peaks,
-                        brackets, timings, sites, counts, *, carried=None):
-    from ...science.painting import share_estimator, share_libraries
-
-    n_samples = len(previous[1])
-    fits = {sample: fit for sample, fit, _, _ in counts}
-    errors = np.array([fits[i]["own_error"] if i in fits else np.nan for i in range(n_samples)])
-    requested = share_libraries.bracket_mask(peaks, n_samples, share_estimator.SHARE_GRID) if brackets else None
-    timing = dict(number=number, site_cpu_seconds=fsum(site["cpu_seconds"] for site in sites),
-                  count_cpu_seconds=fsum(cpu for _, _, _, cpu in counts), score_cpu_seconds=0.0,
-                  score_passes=0, evaluated_knots=0, sparse_libraries=0)
-    seconds += fsum(site["seconds"] for site in sites) + fsum(wall for _, _, wall, _ in counts)
-    tested, accumulated = None, {}
-    if carried is not None:
-        # A sparse round (share_site_error.SPARSE_LIBRARY_FRACTION): every site and count was refitted above, but P9
-        # rescores only the unsettled libraries; the others keep the previous round's rows and tested knots.
-        rows, carried_tested, moving = carried
-        moving = np.asarray(moving, dtype=bool)
-        full_grid = np.ones((2 * len(share_estimator.SHARE_GRID) - 1, n_samples), dtype=bool)
-        requested = (full_grid if requested is None else requested) & moving[None, :]
-        tested = np.asarray(carried_tested, dtype=bool) & ~moving[None, :]
-        accumulated = dict(rows)
-        timing["sparse_libraries"] = int(moving.sum())
-        return _share_pass(root, resolved, maps, outlier, baselines, previous, number, seconds,
-                           0, requested, tested, sites, errors, fits, accumulated, brackets, (*timings, timing),
-                           stale=~moving)
-    return _share_pass(root, resolved, maps, outlier, baselines, previous, number, seconds,
-                       0, requested, tested, sites, errors, fits, accumulated, brackets, (*timings, timing))
-
-
-def _share_pass(root, resolved, maps, outlier, baselines, previous, number, seconds,
-                pass_number, requested, tested, sites, errors, fits, accumulated, brackets, timings, *,
-                stale=None, refreshing=False):
-    """Scatter requested P9 knots over the short-regime contigs at fixed count and site fits. ``stale`` (sparse rounds)
-    marks the libraries whose rows were carried from an earlier fit; ``refreshing`` marks a sparse round's full
-    rescoring pass."""
-    stage = "calibration_share"
-    pass_id = f"/local/{pass_number}" if requested is not None else ""
-    by_contig = {site["contig"]: site for site in sites}
-    tasks = tuple(
-        Task(TaskKey(stage, "fit-site-error", shard["contig"], f"{number}{pass_id}"), _score_share_pass,
-             (root, shard["contig"], resolved, maps, outlier, shard, number, pass_id,
-              requested, by_contig[shard["contig"]], errors),
-             resources=ResourceRequest(1, READ_SHARE_CORES), affinity=shard["contig"])
-        for shard in baselines if shard["contig"] in by_contig
-    )
-    gather = Task(
-        TaskKey(stage, "gather-site-error", "run", f"{number}{pass_id}"), _gather_share_pass,
-        (root, resolved, maps, outlier, baselines, previous, number, seconds,
-         pass_number, requested, tested, sites, errors, fits, accumulated, brackets, timings,
-         tuple(ResultRef(task.key) for task in tasks)), kwargs=dict(stale=stale, refreshing=refreshing),
-    )
-    return Expansion(tasks, gather)
-
-
-def _selection_identity(sites):
-    """Digest of one round's selected sites: each contig's selected positions and directions."""
-    return json_digest(tuple((site["contig"], array_digest(np.asarray(site["site_error"]["position"])),
-                              array_digest(np.asarray(site["site_error"]["direction"]))) for site in sites))
-
-
-def _merge_share_knots(old, new, requested):
-    """Accumulate knots and update window support only for rows scored in this pass."""
-    counts = np.where(requested[0], new["sample_windows"], old["sample_windows"])
-    return dict(new, rows=np.where(requested, new["rows"], old["rows"]),
-                sample_windows=tuple(map(int, counts)), supported=int(counts.sum()))
-
-
-def _gather_share_pass(root, resolved, maps, outlier, baselines, previous, number, seconds,
-                       pass_number, requested, tested, sites, errors, fits, accumulated, brackets, timings, results, *,
-                       stale=None, refreshing=False):
-    from ...science.painting import share_estimator, share_libraries, share_site_error
-
-    began = perf_counter()
-    config = resolved.parameters.painting
-    n_samples = len(previous[1])
-    seconds += fsum(result["seconds"] for result in results)
-    timing = dict(timings[-1])
-    timing["score_cpu_seconds"] += fsum(result["cpu_seconds"] for result in results)
-    timing["score_passes"] += 1
-    timing["evaluated_knots"] += (len(share_estimator.candidates()) * n_samples if requested is None
-                                  else int(requested.sum()))
-    timings = (*timings[:-1], timing)
-    latest = {result["contig"]: result for result in results}
-    if requested is not None:
-        for contig, old in accumulated.items():
-            latest[contig] = _merge_share_knots(old, latest[contig], requested)
-        tested = requested if tested is None else tested | requested
-
-    shards = [latest.get(shard["contig"], shard) for shard in baselines]
-    profile = share_profile(shards, n_samples)
-    mask = np.ones(np.shape(profile["samples"]), dtype=bool) if requested is None else tested
-    current, se, peaks, missing = share_libraries.bracket_gather(shards, profile, mask, map_work=threaded_each)
-    if requested is None and tested is not None:
-        local_shards = [accumulated.get(shard["contig"], shard) for shard in baselines]
-        local_profile = share_profile(local_shards, n_samples)
-        local, local_se, _, more = share_libraries.bracket_gather(
-            local_shards, local_profile, tested, map_work=threaded_each,
+        if not needed:
+            return resume(file, key, identity).payload
+        cpu = process_time()
+        scored, seconds = fit_share(
+            root, contig, resolved, maps, read_state=outlier["read_detection"],
+            epsilon=outlier["robustness_epsilon"], allele_misread=outlier["allele_misread"],
+            scored_bins=scored_bins, errors=errors, site_payload=site,
         )
-        if more.any() or local is None:
-            raise InvariantError("terminal share scoring started with an incomplete local bracket")
-        tested_delta = np.max(np.abs(np.asarray(profile["samples"])[tested]
-                                     - np.asarray(local_profile["samples"])[tested]), initial=0.0)
-        delta = share_site_error.changes(local, current)
-        timing.update(terminal_bracket_profile_delta=float(tested_delta), terminal_bracket_share_delta=delta,
-                      terminal_bracket_se_delta=float(np.max(np.abs(se - local_se), initial=0.0)))
-    seconds += perf_counter() - began
-    if missing.any():
-        missing[0] = missing.any(axis=0)    # Evaluate zero only for samples that need more knots.
-        if stale is not None:
-            # A carried column that needs any new knot is rescored whole at the current fit, so that no library's
-            # profile (or its delete-contig replicates) mixes rows of two fits.
-            touched = stale & missing.any(axis=0)
-            if touched.any():
-                missing[:, touched] |= tested[:, touched]
-                stale = stale & ~touched
-        return _share_pass(root, resolved, maps, outlier, baselines, previous, number, seconds,
-                           pass_number + 1, missing, tested, sites, errors, fits, latest, brackets, timings,
-                           stale=stale, refreshing=refreshing)
+        payload = dict(scored, schema=1, contig=contig, seconds=seconds, cpu_seconds=process_time() - cpu)
+        publish(file, key, identity, payload)
+    return payload
 
-    fraction = config.share_site_error_jackknife_fraction
-    within_tolerance = share_site_error.settled(previous, current, se, fraction)
-    selection = _selection_identity(sites)
-    sparse = bool(timing["sparse_libraries"])
-    # The inputs the next round reads (share_site_error.recurs). Rates and own errors are kept on the latest rows only.
-    timing.update(share_within_tolerance=within_tolerance, selection=selection,
-                  shares=(float(current[0]), tuple(map(float, current[1]))),
-                  rates=np.concatenate([np.asarray(site["site_error"]["rate"], dtype=np.float64) for site in sites]
-                                       or [np.zeros(0)]),
-                  errors=np.asarray(errors, dtype=np.float64))
-    keep = 2 * share_site_error.CYCLE_MAX_PERIOD
-    timings = (*({k: v for k, v in row.items() if k not in ("rates", "errors")} for row in timings[:-keep]),
-               *timings[-keep:])
-    # The stopping test (share_site_error.fixed_point): the same sites as the round before, settled shares and an
-    # unchanged training set; the rates and own errors are not tested. (Two settled rounds in a row ran converged runs
-    # to the cap: the round that first settles usually follows one that still admitted a site.) Only a full round,
-    # whose site fit entered with fresh shares for every library, can stop.
-    fixed = len(timings) >= 2 and share_site_error.fixed_point(
-        previous, current, se, fraction, timings[-2]["selection"] == selection)
-    converged = fixed and not sparse
-    # A cycle (share_site_error.cycle_period): every input the next round reads recurs at floating-point precision over
-    # two laps of full rounds, so the run stops and publishes this round. A suspected recurrence (any round type) makes
-    # the next 2p rounds full, so that the laps can be checked on fresh shares, but only while those rounds fit under the
-    # full-round cap; otherwise the rounds are scheduled as without the suspicion.
-    period = 0 if fixed else share_site_error.cycle_period(timings)
-    suspected = 0 if fixed or period else share_site_error.suspected_period(timings)
-    full_rounds = sum(1 for row in timings if not row["sparse_libraries"])
-    if suspected and full_rounds + 2 * suspected <= config.share_site_error_rounds:
-        timing["verify_until"] = number + 2 * suspected
-    verifying = any(row.get("verify_until", 0) > number for row in timings)
-    sparse_rounds = len(timings) - full_rounds
-    moving = share_site_error.unsettled(previous, current, se, fraction)
-    # Sparse rounds only while a full round remains under the cap to verify their outcome, and never straight after a
-    # refresh: its recomputed decision hands over to a full round.
-    next_sparse = (not fixed and not refreshing and not verifying
-                   and 0 < moving.sum() <= max(1, share_site_error.SPARSE_LIBRARY_FRACTION * len(moving))
-                   and sparse_rounds < share_site_error.SPARSE_ROUND_LIMIT
-                   and full_rounds < config.share_site_error_rounds)
-    if sparse and not next_sparse and not refreshing and stale is not None and stale.any():
-        # A full round follows, whatever the reason (settled, a changed selection with no library moving, too many
-        # moving, the sparse allowance spent): rescore every carried column at this round's site state first, so that
-        # round's site fit enters with fresh shares for every library. The decision is then recomputed on fresh shares.
-        refresh = np.zeros_like(tested)
-        refresh[:, stale] = tested[:, stale]
-        refresh[0, stale] = True
-        timing["refreshed"] = True
-        return _share_pass(root, resolved, maps, outlier, baselines, previous, number, seconds,
-                           pass_number + 1, refresh, tested, sites, errors, fits, latest, brackets, timings,
-                           stale=None, refreshing=True)
-    if not converged and not period:
-        carried = None
-        if next_sparse:
-            rows_tested = tested if tested is not None else np.ones(np.shape(profile["samples"]), dtype=bool)
-            carried = (latest, rows_tested, moving)
-        if full_rounds < config.share_site_error_rounds:
-            return _share_round(root, resolved, maps, outlier, baselines, current, number + 1, seconds, peaks,
-                                {site["contig"]: site["site_error"] for site in sites}, errors,
-                                brackets=brackets, timings=timings, carried=carried)
-    if requested is not None:
-        return _share_pass(root, resolved, maps, outlier, baselines, previous, number, seconds,
-                           pass_number + 1, None, tested, sites, errors, fits, latest, brackets, timings)
 
-    changes = share_site_error.changes(previous, current)
-    if period:
-        record_diagnostic(f"WARNING share site-error fit repeats a {period}-round cycle after {number} rounds (two "
-                          f"laps of full rounds read the same sites, shares, rates and own errors to floating-point "
-                          f"precision; pooled update {changes[0]:.3g}, largest library update {changes[1]:.3g}); "
-                          "keeping the last round")
-    elif not converged:
-        record_diagnostic(f"WARNING share site-error fit reached {number} rounds "
-                          f"(pooled update {changes[0]:.3g}, largest library update {changes[1]:.3g}); "
-                          "keeping the last round")
+def _gather_shares(root, seconds, count, scores):
+    """Publish the run's share record: the pooled P9 profile of every library, with the count fit's report."""
     reader, store = task_inputs(root)
     request = records.expected(store, reader.manifest, product="share")
     with claim(store.run, request.key, request.identity, blocking=False) as needed:
         if needed:
-            payload = _share_payload(shards, True, n_samples, profile=profile)
-            payload.update(
-                seconds=seconds, site_error_rounds=number, site_error_converged=converged,
-                site_error_cycle_period=period, site_error_share_changes=changes,
-                site_error_share_jackknife_se=tuple(map(float, se)),
-                site_error=tuple(dict(contig=site["contig"], **site["site_error"]) for site in sites),
-                short_read_count_fits=tuple(fits.get(i) for i in range(n_samples)),
-                short_read_round_costs=tuple({k: v for k, v in row.items() if k not in ("rates", "errors")}
-                                             for row in timings),
-            )
+            payload = _share_payload(scores, True, len(reader.manifest["sample_ids"]))
+            if count is not None:
+                _, sites, fits, summary = count
+                payload.update(
+                    short_read_count_fits=fits, short_read_count_fit=summary,
+                    site_error=tuple(dict(contig=contig, **site) for contig, site in sites.items()),
+                )
+            payload.update(seconds=seconds + fsum(score["seconds"] for score in scores))
             publish(store.run, request.key, request.identity, payload)
     return request.identity
 
@@ -946,33 +665,46 @@ def run(root, product, contig, resolved, maps, ties, *, cores=1):
                     seconds=perf_counter() - began,
                 )
             elif product == "share":
-                from ...science.painting import share_libraries
-
                 outlier = get("outlier")
                 read = outlier["read_state"] == "on"
                 n_samples = len(manifest["sample_ids"])
+                scored_bins = -(-config.share_count_bins // len(analysed))
                 if contig is not None:
                     if read:
-                        scored, _ = fit_share(
+                        (cells, positions, anchors), _ = fit_share(
                             root, contig, resolved, maps,
                             read_state=outlier["read_detection"], epsilon=outlier["robustness_epsilon"],
-                            allele_misread=outlier["allele_misread"],
+                            allele_misread=outlier["allele_misread"], scored_bins=scored_bins,
                         )
+                        # The run-level count fit reads every library's cells of every contig.
+                        scored = dict(short_read_support=bool(cells), count_samples=tuple(sorted(cells)),
+                                      count_positions=positions, anchors=anchors,
+                                      **{f"sample_{i}": block for i, block in cells.items()})
                     else:
                         scored = dict(windows=0, rows=(), supported=0)
                     payload = dict(schema=1, contig=contig, **scored, seconds=perf_counter() - began)
                 else:
                     shards = threaded_each(lambda c: get("share", c), analysed)
-                    if read and any(shard.get("short_read_support", False) for shard in shards):
-                        profile = share_profile(shards, n_samples)
-                        full = np.ones(np.shape(profile["samples"]), dtype=bool)
-                        previous, _, peaks, _ = share_libraries.bracket_gather(
-                            shards, profile, full, map_work=threaded_each,
+                    if read:
+                        # One flow for every library: the count fit of the libraries with count cells gives own
+                        # errors and site rates, then every contig scores every library once and the gather pools.
+                        count = (_count_fit(shards, config, n_samples)
+                                 if any(shard.get("short_read_support", False) for shard in shards) else None)
+                        errors = np.full(n_samples, np.nan) if count is None else count[0]
+                        sites = {} if count is None else count[1]
+                        stage = "calibration_share"
+                        tasks = tuple(
+                            Task(TaskKey(stage, "score-shares", c), _score_shares,
+                                 (root, c, resolved, maps, outlier, scored_bins, sites.get(c), errors),
+                                 resources=ResourceRequest(1, READ_SHARE_CORES))
+                            for c in analysed
                         )
-                        return _share_round(root, resolved, maps, outlier, shards, previous, 1,
-                                            perf_counter() - began, peaks)
+                        seconds = perf_counter() - began + fsum(shard["seconds"] for shard in shards)
+                        gather = Task(TaskKey(stage, "gather-shares", "run"), _gather_shares,
+                                      (root, seconds, count, tuple(ResultRef(task.key) for task in tasks)))
+                        return Expansion(tasks, gather)
                     payload = _share_payload(shards, read, n_samples)
-                    payload.update(site_error_rounds=0, seconds=perf_counter() - began)
+                    payload.update(seconds=perf_counter() - began)
             else:
                 outlier = get("outlier")
                 auto = resolved.parameters.estimate_foreign_read_share
@@ -1050,7 +782,8 @@ def task(key, context, *, gather_only=False):
             key, run_divisor, (context.root, contig, context.resolved, context.maps, context.ties),
             kwargs=dict(cores=context.cores, gather_only=gather_only), outputs=outputs,
         )
-    threads = READ_SHARE_CORES if product == "share" and contig is not None else 1
+    # A contig's count cells and the run-level count fit both use their whole team.
+    threads = READ_SHARE_CORES if product == "share" else 1
     if product == "outlier":
         threads = context.cores
     return Task(

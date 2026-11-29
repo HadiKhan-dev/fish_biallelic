@@ -24,6 +24,7 @@ from dataclasses import replace
 from typing import Any
 
 import numpy as np
+from numba.typed import List
 
 from haplotype_reconstruction.contracts.assembly import ReleaseFamily
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel
@@ -32,15 +33,29 @@ from haplotype_reconstruction.science.assembly import orders
 from haplotype_reconstruction.science.assembly.exchange import exchange_pass, extended_identity, with_exchange_row
 from haplotype_reconstruction.science.assembly.refinement.component_workspace import (
     ComponentWorkspace,
+    coded_leaf,
     component_evidence,
+    frozen,
+    map_hazards,
 )
 from haplotype_reconstruction.science.assembly.refinement.costs import component_store_bytes
 from haplotype_reconstruction.science.assembly.refinement.count import _terminal_family
 from haplotype_reconstruction.science.assembly.refinement.fit import SweepEngine
-from haplotype_reconstruction.science.assembly.refinement.parameters import ACCEPTANCE_GAIN_FLOOR
+from haplotype_reconstruction.science.assembly.refinement.objective import score_panel, selected_alleles
+from haplotype_reconstruction.science.assembly.refinement.parameters import (
+    ACCEPTANCE_GAIN_FLOOR,
+    DEFAULT_GENOTYPE_ERROR,
+    PAIR_TABLE_BYTES,
+)
 from haplotype_reconstruction.science.assembly.refinement.reductions import panel_objective
 from haplotype_reconstruction.science.assembly.refinement.run import MacroContext, RefinementSettings
-from haplotype_reconstruction.science.assembly.refinement.window import RESIDENT_BYTES, resident_bytes, window_sites
+from haplotype_reconstruction.science.assembly.refinement.window import (
+    RESIDENT_BYTES,
+    map_normalisers,
+    resident_bytes,
+    window_sites,
+)
+from haplotype_reconstruction.science.assembly.refinement.workspace import sample_ranges, sample_threads
 
 from .storage import Windows
 
@@ -96,6 +111,38 @@ def empty_exchange(components: Sequence[FounderComponent] | int = 0) -> dict[str
     return record
 
 
+class _ExchangeScorer:
+    """Exact per-sample panel scorer for exchange_pass without surrogate emissions, WindowSolver, or reversed Orientation."""
+
+    def __init__(self, panels, latent, offsets, samples, windows, normalisers):
+        self._leaves = List(
+            [coded_leaf(panel, None if latent is None else latent[block]) for block, panel in enumerate(panels)]
+        )
+        self._offsets = offsets
+        self._samples = int(samples)
+        self._windows = windows
+        self._normalisers = normalisers
+        self._scores: dict[tuple[tuple[int, ...], ...], np.ndarray] = {}
+
+    def per_sample(self, panel, budget):
+        key = orders.panel_key(panel)
+        cached = self._scores.get(key)
+        if cached is not None:
+            return cached
+        k = len(panel)
+        with budget.scope(sample_threads(self._samples, budget)):
+            alleles = selected_alleles(self._leaves, self._offsets, np.ascontiguousarray(panel, np.int64))
+        with budget.scope(sample_threads(self._samples, budget)):
+            window = self._windows.view(k, False)
+        with budget.scope(sample_threads(self._samples, budget)):
+            scores = np.asarray(
+                score_panel(alleles, window, sample_ranges(self._samples, budget), PAIR_TABLE_BYTES, budget)
+            )
+        scores = scores + self._normalisers(k, budget)
+        self._scores[key] = scores
+        return scores
+
+
 def exchange_component(
     number: int,
     component: FounderComponent,
@@ -122,19 +169,48 @@ def exchange_component(
     panels = list(panels)
     latent: list[np.ndarray | None] = [None] * blocks
     entries: list[tuple] = []
-    scoring = replace(settings.config, polish=False)  # exact panel scores only: no proposer is built
     floor = float(ACCEPTANCE_GAIN_FLOOR)
+    config = settings.config
+    if settings.genetic_map is None:
+        raise ValueError("founder refinement needs the contig's genetic map (map-derived switch costs)")
+    if config.genotype_error != DEFAULT_GENOTYPE_ERROR:
+        raise ValueError("the robust emission's genotype error is fixed at 0.01")
+    evidence = frozen(evidence, np.float32)
+    samples = int(evidence.shape[0])
+    offsets = np.asarray([0, *np.cumsum([panel.sites for panel in panels])], np.int64)
+    kept = np.concatenate(
+        [np.asarray(panel.kept, np.bool_) & np.any(panel.inference >= 0, axis=0) for panel in panels]
+    )
+    base_partial = kept & np.concatenate([np.any(panel.inference < 0, axis=0) for panel in panels])
+    positions = np.concatenate([np.asarray(panel.positions, np.int64) for panel in panels])
+    hazards = map_hazards(positions, settings.genetic_map, config.reset_rate, config.map_probability_floor)
+    base_windows = _windows(evidence, kept, base_partial, hazards)
+    normalisers_cache: dict[int, np.ndarray] = {}
+
+    def normalisers(k: int, budget: Any) -> np.ndarray:
+        found = normalisers_cache.get(k)
+        if found is None:
+            with budget.scope(sample_threads(samples, budget)):
+                found = map_normalisers(evidence, kept, hazards, float(k))
+            normalisers_cache[k] = found
+        return found
+
     with team.scope():
-        base = _workspace(panels, latent, evidence, settings)
 
         def build(trial_panels, trial_latent):
-            return SweepEngine(_workspace(trial_panels, trial_latent, evidence, settings), None, scoring)
+            trial_partial = kept & np.concatenate([np.any(panel.inference < 0, axis=0) for panel in trial_panels])
+            windows = (
+                base_windows
+                if np.array_equal(trial_partial, base_partial)
+                else _windows(evidence, kept, trial_partial, hazards)
+            )
+            return _ExchangeScorer(trial_panels, trial_latent, offsets, samples, windows, normalisers)
 
         live: tuple = ()
         while True:
             start = rows.copy()
             rows, panels, latent, added, outcome = exchange_pass(
-                rows, panels, latent, evidence, base.kept, base.hazards, build, team
+                rows, panels, latent, evidence, kept, hazards, build, team
             )
             entries.extend(added)
             passed = dict(outcome, rows_start=start.tolist(), rows_committed=rows.tolist(), polish=None)
@@ -158,11 +234,19 @@ def exchange_component(
             if before < float(outcome["F_committed"]) - floor:
                 raise InvariantError("an exchange commitment lowered the exact objective")
             label = f"exchange.polish{len(report['passes'])}"
-            with engine.component_store(*component_store_bytes(len(engine.windows.templates), founders)):
-                fit = engine.converge(rows, label, team, polish=bool(getattr(settings.config, "polish", False)))
-                chosen, scores, live = _terminal_family(
-                    engine, [fit], fit, engine.per_sample(fit.rows, team), team
+            from ...science.assembly.refinement.work_limit import WindowWorkLimit
+
+            try:
+                with engine.component_store(*component_store_bytes(len(engine.windows.templates), founders)):
+                    fit = engine.converge(rows, label, team, polish=bool(getattr(settings.config, "polish", False)))
+                    chosen, scores, live = _terminal_family(
+                        engine, [fit], fit, engine.per_sample(fit.rows, team), team
+                    )
+            except WindowWorkLimit:
+                passed["polish"] = dict(
+                    label=label, F_before=before, F_after=before, changed=False, converged=False, window_work_limit=True
                 )
+                break
             polished = np.ascontiguousarray(chosen.rows, np.int64)
             after = float(panel_objective(np.asarray(scores, np.float64)))
             if after < before - floor:

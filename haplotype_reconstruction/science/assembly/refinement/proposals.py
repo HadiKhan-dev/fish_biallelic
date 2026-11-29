@@ -1533,7 +1533,7 @@ def window_dp(
             power *= 2
         _debit(work, 5, 128, 4, children, levels + 1)
         order = _stable_order(totals, inc, par, cho)
-        cap = min(alive, 64)
+        cap = min(alive, min(64, max(1, backstop)))
         if kept_n.shape[0] < cap:
             kept_n = np.empty((cap, samples, states))
             kept_c = np.empty((cap, samples))
@@ -1811,15 +1811,17 @@ def window_dp(
                     sib_s[p] = cur_s
                     sib_t[p] = totals[i]
                 continue
+            if count >= backstop:
+                return BACKSTOP, -np.inf, path, count + 1, truncated
             if count == kept_n.shape[0]:
-                grow = max(1, 2 * count)
+                grow = min(backstop, max(1, 2 * count))
                 new_n = np.empty((grow, samples, states))
                 new_c = np.empty((grow, samples))
                 new_n[:count] = kept_n[:count]
                 new_c[:count] = kept_c[:count]
                 kept_n, kept_c = new_n, new_c
             if count == kept_t.shape[0]:
-                grow = max(1, 2 * count)
+                grow = min(backstop, max(1, 2 * count))
                 new_t = np.empty(grow)
                 new_i = np.empty(grow, np.int64)
                 new_lt = np.empty(grow)
@@ -1862,8 +1864,6 @@ def window_dp(
             kept_f[count] = cur_f
             kept_s[count] = cur_s
             count += 1
-            if count > backstop:
-                return BACKSTOP, -np.inf, path, count, truncated
         # A kept child may be dominated by one kept after it (later in the order).
         _debit(work, 9, 128, count + 1, samples * (states + founders + bins + 1) + width + 1)
         remove = np.zeros(count, np.bool_)
@@ -2458,7 +2458,14 @@ def solve_focal(
     certificate = incumbent_value + tol - BOX_ARITHMETIC_MARGIN * max(1.0, abs(incumbent_value))
     if _join(start_n, start_c, upper[0]) <= certificate:
         return UNCHANGED, incumbent.copy(), True, False, 0, 0, 0
-    st, exact_rows, exact_box, exact_dp, exact_frontier, exact_fixing = solve_focal_reference(
+    # Reuse the already-computed focal layout, unit tables, and window box instead of calling
+    # solve_focal_reference (which would recompute all three from scratch). Keep the exact second
+    # work-account debit that solve_focal_reference charged on entry so WindowWorkLimit stops match.
+    _charge_window(work, 1, emissions, cols, offsets)
+    exact_rows = incumbent.copy()
+    lower = incumbent_value
+    margin = tol + (units + 1) * DOMINANCE_TOLERANCE + PROGRAMME_RELATIVE_MARGIN * max(1.0, abs(lower))
+    status, value, path, exact_frontier, _ = window_dp(
         emissions,
         cols,
         cands,
@@ -2470,15 +2477,67 @@ def solve_focal(
         penalty,
         start_n,
         start_c,
+        0,
         end,
-        incumbent_value,
-        tables,
+        upper,
+        lower,
+        margin,
+        DOMINANCE_TOLERANCE,
         HYBRID_FRONTIER,
         store_limit,
+        fz,
+        bg,
+        prefixes,
+        suffixes,
+        segs,
         work,
     )
+    if status == BACKSTOP:
+        st, exact_fixing = FRONTIER_LIMIT, 0
+    elif status != OK:
+        return LOST, exact_rows, False, True, exact_frontier, 0, 0
+    elif incumbent_value >= value - tol:
+        return UNCHANGED, exact_rows, False, True, exact_frontier, 0, 0
+    else:
+        target = value - tol
+        c_status, best, exact_fixing, reached = _canonical_restricted(
+            emissions,
+            cols,
+            cands,
+            offsets,
+            focal,
+            incumbent,
+            first,
+            second,
+            penalty,
+            start_n,
+            start_c,
+            end,
+            upper,
+            path,
+            target,
+            HYBRID_FRONTIER,
+            store_limit,
+            fz,
+            bg,
+            prefixes,
+            suffixes,
+            segs,
+            work,
+        )
+        if reached > exact_frontier:
+            exact_frontier = reached
+        if c_status == BACKSTOP:
+            st = FRONTIER_LIMIT
+        else:
+            changed = False
+            for u in range(units):
+                if best[u] != incumbent[u]:
+                    changed = True
+            exact_rows[:] = best
+            return (CHANGED if changed else UNCHANGED), exact_rows, False, True, exact_frontier, exact_fixing, 0
     if st != FRONTIER_LIMIT and st != BEAM_LIMIT:
-        return st, exact_rows, exact_box, exact_dp, exact_frontier, exact_fixing, 0
+        return st, exact_rows, False, True, exact_frontier, exact_fixing, 0
     samples, states = start_n.shape
     total_bins = 0
     max_rows = 0

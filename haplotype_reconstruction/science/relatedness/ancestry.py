@@ -179,16 +179,22 @@ def _fit(g, observed, *, starts, iterations, tolerance, seed, clip):
     samples' state shares and the sites' source frequencies, best of ``starts`` seeded starts, each until its log
     likelihood gains less than ``tolerance`` (relative) or for ``iterations``."""
     weight = observed.astype(np.float64)
-    calls = np.maximum(weight.sum(axis=1), 1.0)
+    raw_calls = weight.sum(axis=1)
+    calls = np.maximum(raw_calls, 1.0)
+    unobserved = raw_calls <= 0.0
     rng = np.random.default_rng(seed)
     best, logliks = None, []
     for _ in range(int(starts)):
         z = rng.dirichlet(np.ones(3), size=g.shape[0])
+        if np.any(unobserved):
+            z[unobserved] = 1.0 / 3.0
         f = rng.uniform(0.05, 0.95, size=(2, g.shape[1]))
         previous, used = -np.inf, 0
         for used in range(1, int(iterations) + 1):
             loglik, mass, alt, ref = _expectations(g, weight, z, f[0], f[1])
             z = mass / calls[:, None]
+            if np.any(unobserved):
+                z[unobserved] = 1.0 / 3.0
             f = _frequencies(alt, ref, clip)
             if loglik - previous <= tolerance * abs(loglik):
                 break

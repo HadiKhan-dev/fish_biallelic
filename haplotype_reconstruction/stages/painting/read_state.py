@@ -88,12 +88,19 @@ def _library_laws(file: CheckpointFile, evidence_identity: str, settings):
     strengths = [whole if s is None else s for s in strengths]
     if sharing is not None:
         for index, law in enumerate(laws):
-            selected, check = check_zero_loss(law, depth, np.flatnonzero(library == index), positions,
+            members = np.flatnonzero(library == index)
+            selected, check = check_zero_loss(law, depth, members, positions,
                                               sharing.edges, settings, z, map_work=threaded_each)
+            if selected.carry_bp is not None and check is not None and check.get("status") == "corrected":
+                # The long-read carry was fitted at zero loss: refit it at the corrected loss on the curve the law was
+                # fitted on (the contig's for one library; a split library's own estimate, as reads.library_groups
+                # computed it).
+                own = sharing if len(laws) == 1 else read_sharing(depth[members], positions, str(info["contig"]))
+                selected = replace(selected, carry_bp=reads.refit_carry(own, selected.loss))
             laws[index] = selected
             strengths[index] = dict(strengths[index], zero_loss_check=check, applied_loss=selected.loss,
                                     covariance_loss=law.fitted_loss,
-                                    median_gap_survival=None if median_gap is None else float(law.overlap(median_gap)))
+                                    median_gap_survival=None if median_gap is None else float(selected.overlap(median_gap)))
             if len(laws) == 1:
                 survival = selected
             else:

@@ -1,0 +1,180 @@
+"""Refit on fixed painted labels with independent likelihood and record checks."""
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose, assert_array_equal
+
+from haplotype_reconstruction.contracts.refit import ComponentRefit, FounderRefit
+from haplotype_reconstruction.science.refit.parameters import (
+    GAIN_BIN_WIDTH,
+    GAIN_LIMIT,
+    REFIT_TIE_QUANTUM,
+    REFIT_TIE_QUANTUM_PER_CARRIER,
+    STABLE_SORT_COMPARISON_LIMIT,
+    RefitParameters,
+)
+from haplotype_reconstruction.science.refit.refit import _decision_order, _stable_argsort, refit_alleles
+from haplotype_reconstruction.science.refit.run import run_priors, summary
+from haplotype_reconstruction.stages.refit import records
+from haplotype_reconstruction.store.container import CheckpointFile
+from haplotype_reconstruction.store.protocol import CheckpointMismatch
+
+
+def fit(calls, tracks, likelihoods, observed, sites, *, penalty=2.0, min_supporters=2, reverse=False):
+    # Match production Evidence records (read-only buffers) so refit_alleles hits declared cached overloads.
+    gl = np.ascontiguousarray(likelihoods, dtype=np.float64)
+    gl.flags.writeable = False
+    obs = np.ascontiguousarray(observed, dtype=bool)
+    obs.flags.writeable = False
+    return refit_alleles(
+        calls, tracks[:, 0], tracks[:, 1], gl, obs, sites,
+        thresholds=np.array([np.inf] + [penalty] * 6),
+        cohort_alt=np.full(gl.shape[1], 0.5),
+        coordinate_sweeps=3, min_supporters=min_supporters, reverse=reverse,
+    )
+
+
+@pytest.mark.method_unit("fr01")
+def test_site_refit_scores_only_observed_cells_with_released_labels_on_the_mapped_axis():
+    calls = np.array([[0, 0]], dtype=np.int8)
+    tracks = np.zeros((4, 2, 2), dtype=np.int16)
+    tracks[3, 1] = -1
+    likelihoods = np.tile([[0.9, 0.05, 0.05], [0.05, 0.05, 0.9]], (4, 1, 1))
+    # A third sample has a missing site; the fourth lacks one released painted homologue.
+    observed = np.array([[False, True], [False, True], [False, False], [False, True]])
+    alleles, gain, guard, classes, _ = fit(calls, tracks, likelihoods, observed, [1, 0])
+    assert_array_equal(alleles, [[1, 0]])
+    assert_array_equal(classes, [[1, -1]])  # The repaired cell has exactly two scoring carriers.
+    # A gain of about six nats, allowing last-bit differences in the two log sums.
+    assert_allclose(gain, [[2 * np.log(18), 0.0]], rtol=1e-9, atol=1e-10)
+    assert not guard.any()
+    assert_array_equal(calls, [[0, 0]])
+
+
+@pytest.mark.method_unit("fr02")
+@pytest.mark.parametrize(
+    ("penalty", "min_supporters", "want", "refused"),
+    [(2.0, 2, 1, 0), (9.0, 2, 0, 0), (2.0, 4, 0, 1)],
+)
+def test_departures_require_both_a_net_gain_and_own_row_support(penalty, min_supporters, want, refused):
+    calls = np.array([[0]], dtype=np.int8)
+    tracks = np.zeros((3, 2, 1), dtype=np.int16)
+    likelihoods = np.tile([0.05, 0.05, 0.9], (3, 1, 1))
+    alleles, _, guard, _, residual = fit(
+        calls, tracks, likelihoods, np.ones((3, 1), dtype=bool), [0],
+        penalty=penalty, min_supporters=min_supporters,
+    )
+    assert_array_equal(alleles, [[want]])
+    assert not guard[0]
+    assert_array_equal(residual[:, 0], [0, refused, 0])
+
+
+@pytest.mark.method_unit("fr03")
+@pytest.mark.parametrize("large_carrier_class", [False, True])
+def test_carrier_scaled_ties_change_order_under_reversal_without_changing_membership(large_carrier_class):
+    values = 1 + np.array([0.0, 6 * REFIT_TIE_QUANTUM_PER_CARRIER])
+    carriers = np.array([8, 2] if large_carrier_class else [2, 2], dtype=np.int64)
+    forward_classes = np.empty(2, dtype=np.int64)
+    reverse_classes = np.empty_like(forward_classes)
+    forward = _decision_order(values, carriers, 2, False, forward_classes)
+    reverse = _decision_order(values, carriers, 2, True, reverse_classes)
+    assert_array_equal(forward, [0, 1] if large_carrier_class else [1, 0])
+    assert_array_equal(reverse, [1, 0])
+    assert_array_equal(forward_classes, [0, 0] if large_carrier_class else [1, 0])
+    assert_array_equal(reverse_classes, forward_classes)
+
+
+@pytest.mark.method_unit("fr03")
+def test_wide_classes_retain_value_order_and_radix_sort_keeps_equal_keys_stable(rng):
+    values = 1 + np.arange(6) * (0.9 * REFIT_TIE_QUANTUM)
+    carriers = np.full(6, 2, dtype=np.int64)
+    for reverse in (False, True):
+        classes = np.empty(6, dtype=np.int64)
+        assert_array_equal(_decision_order(values, carriers, 6, reverse, classes), np.arange(5, -1, -1))
+        assert np.unique(classes).size == 6
+    keys = rng.integers(-20, 21, STABLE_SORT_COMPARISON_LIMIT + 13).astype(float)
+    keys[:6] = [-0.0, 0.0, -np.inf, np.inf, 0.0, -0.0]
+    assert_array_equal(_stable_argsort(keys, len(keys)), np.argsort(keys, kind="stable"))
+
+
+@pytest.mark.method_unit("fr04")
+@pytest.mark.parametrize("reverse", [False, True])
+def test_mutually_exclusive_tied_flips_withhold_both_calls(reverse):
+    calls = np.zeros((2, 1), dtype=np.int8)
+    tracks = np.tile([[[0], [1]]], (4, 1, 1))
+    # The observed dosage is one. Either flip alone explains it, but both flips would give dosage two.
+    likelihoods = np.tile([0.05, 0.9, 0.05], (4, 1, 1))
+    alleles, _, _, _, _ = fit(calls, tracks, likelihoods, np.ones((4, 1), dtype=bool), [0], reverse=reverse)
+    assert_array_equal(alleles, [[-1], [-1]])
+    assert_array_equal(calls, [[0], [0]])
+
+
+@pytest.mark.method_unit("fr05")
+@pytest.mark.parametrize(("min_supporters", "filled"), [(2, True), (3, False)])
+def test_flat_prior_fill_requires_enough_carriers_and_preserves_unsupported_unknowns(min_supporters, filled):
+    calls = np.array([[-1, -1]], dtype=np.int8)
+    tracks = np.zeros((2, 2, 2), dtype=np.int16)
+    likelihoods = np.tile([0.05, 0.05, 0.9], (2, 2, 1))
+    observed = np.array([[True, False], [True, False]])
+    alleles, gains, _, classes, _ = fit(calls, tracks, likelihoods, observed, [0, 1], min_supporters=min_supporters)
+    assert_array_equal(alleles, [[1 if filled else -1, -1]])
+    assert_array_equal(classes, [[1 if filled else -1, -1]])
+    # A filled cell records its two-carrier likelihood improvement in nats.
+    assert_allclose(gains, [[2 * np.log(18) if filled else 0.0, 0.0]], rtol=1e-9, atol=1e-10)
+
+
+@pytest.mark.method_unit("fr06")
+def test_refit_record_resumes_matching_painting_and_rejects_an_alternative_recipe(tmp_path):
+    names = ("a", "b")
+    parameters = RefitParameters()
+    upstream = dict(contig="c1", sample_ids=names, painting_identity="paint", evidence_identity="evidence",
+                    payload_identity="payload", priors_identity="priors")
+    identity = records.derivation(parameters, **upstream)
+    for changed in ("painting_identity", "evidence_identity", "priors_identity"):
+        assert records.derivation(parameters, **(upstream | {changed: "different"})) != identity
+    alternate = records.derivation(replace(parameters, min_supporters=3), **upstream)
+    assert alternate != identity
+    component = ComponentRefit(
+        released=np.array([[0, 1]], dtype=np.int8), inference=np.array([[0, -1]], dtype=np.int8),
+        changed_rows=np.array([0]), changed_sites=np.array([1]), gain_nats=np.array([8.0]), filled=np.array([True]),
+    )
+    result = FounderRefit(contig="c1", sample_ids=names, components=(component,), excluded_samples=())
+    file = CheckpointFile(tmp_path / "c1.ckpt", kind="contig", name="c1")
+    assert records.load(file, identity) is None
+    records.write(file, identity, result, summary(result))
+    loaded = records.load(file, identity)
+    assert loaded is not None and loaded.sample_ids == names
+    restored, = loaded.components
+    assert_array_equal(restored.released, [[0, 1]])
+    assert_array_equal(restored.inference, [[0, -1]])
+    assert_array_equal(restored.filled, [True])
+    with pytest.raises(CheckpointMismatch, match="differs from expected"):
+        records.load(file, alternate)
+
+
+@pytest.mark.method_unit("fr07")
+def test_pooled_run_coefficients_maximize_the_two_gain_mixture_and_keep_single_carrier_calls():
+    bins = round(2 * GAIN_LIMIT / GAIN_BIN_WIDTH)
+    lo, hi = (int((gain + GAIN_LIMIT) / GAIN_BIN_WIDTH) for gain in (-np.log(4), np.log(4)))
+    first = np.zeros((7, bins), dtype=np.int64)
+    second = first.copy()
+    first[0, lo], first[1, lo], first[3, lo] = 12, 2950, 4096
+    second[2, hi], second[6, lo] = 2000, 30
+    fit = run_priors([first, second])
+    reversed_fit = run_priors([second, first])
+    assert fit.classes == (-1, 0, 0, 1, 1, 1, 1)
+    assert_array_equal(fit.cells, [12, 2950, 2000, 4096, 0, 0, 30])
+    assert np.isinf(fit.penalty[0]) and np.isnan(fit.coefficient[0])
+    assert fit.bound[3]
+
+    # The derivative for counts at two distinct gains has one algebraic zero in c.
+    low_term, high_term = np.expm1(-GAIN_LIMIT + (np.array([lo, hi]) + 0.5) * GAIN_BIN_WIDTH)
+    root = -(2950 * low_term + 2000 * high_term) / (4950 * low_term * high_term)
+    assert 0.1 < root < 0.45
+    # The tolerance is small relative to a meaningful change in the coefficient or its penalty.
+    assert_allclose(fit.coefficient[1:3], root, rtol=1e-9, atol=1e-10)
+    assert_allclose(fit.penalty[1:3], np.log((1 - root) / root), rtol=1e-9, atol=1e-10)
+    assert_allclose(fit.coefficient[3:], fit.floor, rtol=1e-9, atol=1e-10)
+    assert_allclose(reversed_fit.coefficient, fit.coefficient, rtol=1e-9, atol=1e-10)

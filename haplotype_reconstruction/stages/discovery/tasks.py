@@ -107,9 +107,10 @@ def execute_block(
         # inside it; the progress is removed once the block record is published.
         progress = unit_progress(file, key, identity)
         wall, cpu = time.perf_counter(), time.process_time()
-        # Refresh the task's live share at numerical and candidate-map boundaries.
-        from ...engine.cpu import share_reader
+        # Refresh the task's live share at numerical and candidate-map boundaries when inside an engine worker.
+        from ...engine.cpu import pool_seat, share_reader, thread_budget
 
+        team = share_reader() if (thread_budget() is not None or pool_seat() is not None) else max(1, int(threads))
         result = discover_block(
             evidence,
             parameters,
@@ -117,7 +118,7 @@ def execute_block(
             reverse=ties.reverse,
             keep=ties.keep,
             diagnostics=collector,
-            threads=share_reader(),
+            threads=team,
             map_work=threaded_each,
             progress=progress,
         )

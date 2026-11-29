@@ -251,10 +251,10 @@ def _command_workflow(args: argparse.Namespace) -> int:
     from .settings.load import parse_override
 
     output = run_paths(settings).output
-    recorded = args.config is not None and args.config.expanduser().resolve() == output / "config.toml"
+    config = None if args.config is None else args.config.expanduser().resolve()
     explicit = any(tuple(parse_override(value)[0]) == ("run", "exclude_contigs") for value in args.overrides)
-    if recorded and not explicit:
-        active = active_exclusions(output)
+    if config is not None and config.name == "config.toml" and not explicit:
+        active = active_exclusions(config.parent)
         if active is not None:
             settings = replace(settings, run=replace(settings.run, exclude_contigs=active))
     args.output = output

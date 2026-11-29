@@ -339,7 +339,8 @@ def workflow_cut(
         if step in {"evidence", "reconstruct", "phase"} and contig is None:
             raise SettingsError(f"{step} requires one contig")
         selected = {k for k in keys if k.stage in stages and (k.scope == "run" or k.scope in scatter)}
-    if step == "reconstruct" and not calibrated:
+    excluded = graph.analysis is not None and contig in graph.analysis.excluded
+    if step == "reconstruct" and (not calibrated or excluded):
         selected = {k for k in selected
                     if k.stage not in {"painting", "refit", "refit_histogram", "contamination_cells", "repaint"}}
     prerequisites = {p for n in graph.nodes if n.key in selected for p in n.dependencies} - selected
@@ -579,7 +580,8 @@ def step_preloads(step: str) -> tuple[str, ...]:
     modules: list[str] = []
     for name, spec in STAGES.items():
         if step in spec.steps:
-            modules.append("haplotype_reconstruction." + spec.tasks)
+            if spec.tasks:
+                modules.append("haplotype_reconstruction." + spec.tasks)
             modules.extend("haplotype_reconstruction." + owner for owner in spec.owners)
             if name == "assembly":
                 from ..science.assembly.kernel_inventory import MODULES

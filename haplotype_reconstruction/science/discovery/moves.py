@@ -156,17 +156,36 @@ def _screen_starts(workspace, starts, width, phase, omissions):
             reverse=workspace.reverse,
         )
         ordered = [indices[int(index)] for index in classes.order]
-        kept, _ = whole_class_cut(
-            ordered, [int(classes.classes[int(index)]) for index in classes.order], width
-        )
+        ranked = [int(classes.classes[int(index)]) for index in classes.order]
+        kept, cut = whole_class_cut(ordered, ranked, width)
         chosen.update(kept)
-        _note_omission(
-            omissions,
-            phase + "_screen_ranked_truncation",
-            len(indices) - len(kept),
-            f"K={k} {phase} fixed-row NLL screen",
-            kind="ranked_truncation",
-        )
+        leading = ranked.count(ranked[0])
+        if cut and len(kept) < leading:
+            # The leading class alone exceeds twice the width: whole_class_cut admitted its first 2 x width members in
+            # the tie convention's order. The tied members left out are a search limit; lower classes are ranked.
+            _note_omission(
+                omissions,
+                phase + "_screen_tie_class_at_budget",
+                leading - len(kept),
+                f"K={k} {phase} fixed-row NLL screen",
+                kind="tie_class_at_budget",
+            )
+            if len(indices) > leading:
+                _note_omission(
+                    omissions,
+                    phase + "_screen_ranked_truncation",
+                    len(indices) - leading,
+                    f"K={k} {phase} fixed-row NLL screen",
+                    kind="ranked_truncation",
+                )
+        else:
+            _note_omission(
+                omissions,
+                phase + "_screen_ranked_truncation",
+                len(indices) - len(kept),
+                f"K={k} {phase} fixed-row NLL screen",
+                kind="ranked_truncation",
+            )
     return [start for index, start in enumerate(starts) if index in chosen]
 
 
@@ -344,8 +363,9 @@ def initial_solutions(
 ) -> tuple[FixedKSolution, ...]:
     """K=1 starts from whole cluster-size or fallback decisive-sample classes.
 
-    The fallback is used only if clustering supplies no seed class. If all available cluster seeds
-    are omitted, no unscored population row substitutes for them: the block has no incumbent.
+    The fallback is used only if clustering supplies no seed class. An overlarge leading seed class
+    admits its first 2 x data_seed_count seeds in the tie convention's order (whole_class_cut) and
+    records the rest as a search limit; no unscored population row ever substitutes for seeds.
     """
     seed_likelihoods = likelihoods if np.all(active) else np.ascontiguousarray(likelihoods[active])
     search = config.search

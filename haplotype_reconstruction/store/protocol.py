@@ -122,9 +122,9 @@ class ContigPayload:
     sample_ids: length-N canonical identifiers. ad_usable: bool[L], a record-level
     flag from the original AD field, not a positive-depth test. False means AD is
     absent or is HTSlib's single all-negative column.
-    gt_types: int8[N,L] cyvcf2 genotype classes (0 HOM_REF, 1 HET, 2 UNKNOWN,
-    3 HOM_ALT); only columns with ad_usable=False enter the identity. It may be
-    None when all AD records are usable. GT phase/order is not consumed.
+    gt_types: int8[N,L] called-allele classes (0 HOM_REF, 1 HET, 2 UNKNOWN,
+    3 HOM_ALT, 4 one REF, 5 one ALT); only columns with ad_usable=False enter
+    the identity. It may be None when all AD records are usable. GT phase/order is not consumed.
     contig_length: header length in bp, or None when unspecified. dropped: the
     loader's per-reason record counts, before site-quality rules.
 
@@ -195,7 +195,13 @@ def cached_payload_identity(file: CheckpointFile, source: Path, compute: Callabl
     """
     source = Path(source)
     status = source.stat()
-    key = dict(path=str(source.resolve()), size=status.st_size, mtime_ns=status.st_mtime_ns)
+    key = dict(
+        path=str(source.resolve()),
+        size=status.st_size,
+        mtime_ns=status.st_mtime_ns,
+        ino=status.st_ino,
+        ctime_ns=status.st_ctime_ns,
+    )
     cache_key = "input/payload-cache"
     if file.has(cache_key):
         cached = file.get(cache_key)
@@ -203,7 +209,12 @@ def cached_payload_identity(file: CheckpointFile, source: Path, compute: Callabl
             return bind_payload_identity(file, cached["identity"])
     identity = compute()
     after = source.stat()
-    if (status.st_size, status.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+    if (status.st_size, status.st_mtime_ns, status.st_ino, status.st_ctime_ns) != (
+        after.st_size,
+        after.st_mtime_ns,
+        after.st_ino,
+        after.st_ctime_ns,
+    ):
         raise CheckpointMismatch(f"{source}: source changed while computing payload identity")
     bind_payload_identity(file, identity)
     file.put(cache_key, dict(payload_schema=_PAYLOAD_SCHEMA, source=key, identity=identity))
@@ -411,6 +422,8 @@ def read_output(file: CheckpointFile, key: str, *, identity: Callable[[Any], str
 def is_complete(file: CheckpointFile, records: Mapping[str, str]) -> bool:
     """Check every declared record's identity; never read a completion marker as truth (many records: one index
     snapshot and one handle, CheckpointFile.batch)."""
+    if not records:
+        return True
     if len(records) == 1:
         ((key, expected),) = records.items()
         return _envelope_matches(file, file, key, expected)
@@ -480,7 +493,8 @@ def claim(file: CheckpointFile, key: str, identity: str, *, blocking: bool = Tru
         return
     path = Path(file.path)
     _ensure_directory(path.parent)
-    lock = path.with_name(f".{path.name}.{json_digest(key)}.claim")
+    lock_key = file.physical_key(key) if hasattr(file, "physical_key") else key
+    lock = path.with_name(f".{path.name}.{json_digest(lock_key)}.claim")
     with lock.open("a+b") as handle:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))

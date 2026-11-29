@@ -115,7 +115,7 @@ def export_contig(
                 temporary,
                 destination / vcf_name,
                 file_format=file_format,
-                last_position=int(sites.positions[-1]),
+                last_position=int(sites.positions[-1]) if len(sites.positions) else 0,
                 index=index,
                 threads=_writer_threads(),  # re-read: the share may have grown while writing
             )
@@ -170,7 +170,7 @@ def export_contig(
                 temporary,
                 destination / filename,
                 file_format=file_format,
-                last_position=int(sites.positions[-1]),
+                last_position=int(sites.positions[-1]) if len(sites.positions) else 0,
                 index=index,
                 threads=_writer_threads(),  # re-read: the share may have grown while writing
             )

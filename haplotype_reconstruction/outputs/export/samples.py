@@ -88,7 +88,7 @@ def write_sample_phase(
             raise InvariantError("sample_rows must be a permutation of the call rows")
     if not np.array_equal(sites.positions[sites.kept], positions):
         raise InvariantError(f"{contig}: final phase sites differ from the kept sites of the export")
-    length = int(sites.positions[-1]) if synthetic else sites.contig_length
+    length = (int(sites.positions[-1]) if len(sites.positions) else 0) if synthetic else sites.contig_length
     header = (
         FILEFORMAT
         + "##source=haplotype-reconstruction\n"

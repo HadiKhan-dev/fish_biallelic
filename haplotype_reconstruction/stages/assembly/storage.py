@@ -145,11 +145,19 @@ class Windows:
             return found
 
     # ---------------------------------------------------------------- streaming
-    def _fresh(self, founders: int) -> WindowBuffers:
+    def _fresh(self, founders: int, capacity: int | None = None) -> WindowBuffers:
         """Empty buffers of a streaming window of K = founders (nothing held)."""
-        rows, size = self.samples, self.capacity
+        rows = self.samples
+        size = self.capacity if capacity is None else min(self.capacity, max(1, int(capacity)))
+        if size == self.capacity:
+            partial_cap = self.partial_capacity
+        elif self.sites:
+            cum = np.concatenate(([0], np.cumsum(self.partial, dtype=np.int64)))
+            partial_cap = int(np.max(cum[size:] - cum[:-size]))
+        else:
+            partial_cap = 0
         logs = np.empty((rows, size, 3))
-        plogs = np.empty((rows, max(1, self.partial_capacity), 4))
+        plogs = np.empty((rows, max(1, partial_cap), 4))
         pmap = np.full(size, -1, np.int64)
         costs = np.empty((rows, size), np.float32)
         meta = np.array([0, 0, 0, 0, int(founders), -1, self.sites, 0], np.int64)
@@ -174,6 +182,12 @@ class Windows:
         if buffers is None:
             buffers = self._fresh(founders)
         return (*buffers, bool(reverse))
+
+    def private_view(self, founders: int, reverse: bool = False, capacity: int | None = None) -> WindowView:
+        """An unaliased streaming window of K = founders (or the shared resident window when resident)."""
+        if self.resident:
+            return self._resident(founders, reverse)
+        return (*self._fresh(founders, capacity=capacity), bool(reverse))
 
     def sample_slices(self, s0: int, s1: int) -> list[tuple[int, int]]:
         """Consecutive slices of samples [s0, s1) whose windows over every site take about WINDOW_BYTES of codes

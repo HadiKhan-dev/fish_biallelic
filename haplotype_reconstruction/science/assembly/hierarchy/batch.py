@@ -21,7 +21,7 @@ from haplotype_reconstruction.core.digest import array_digest, json_digest
 from haplotype_reconstruction.core.kernels import kernel
 from haplotype_reconstruction.core.progress import Progress
 from haplotype_reconstruction.core.progress import frame as progress_frame
-from haplotype_reconstruction.core.ties import SharedCounter, TieSettings
+from haplotype_reconstruction.core.ties import SharedCounter, TieSettings, conv_key
 
 if TYPE_CHECKING:
     from ..join.diagnostics import JoinOutcome, JoinSummary
@@ -357,7 +357,16 @@ def run_batch(
             branch_search.append(search_of_view[view])
             results.append(_record(branch, searches[branch_search[-1]]))
     survivors = terminal_winners(results, reverse=task.settings.reverse)
-    chosen = min(survivors, key=lambda result: (len(result.rows), result.minimum_switches, panel_key(result.rows)))
+    # Smaller count, then fewest exact switches (stated priors); the remaining content order is the convention,
+    # reversed under the reversal (aj27).
+    chosen = min(
+        survivors,
+        key=lambda result: (
+            len(result.rows),
+            result.minimum_switches,
+            conv_key(panel_key(result.rows), reverse=task.settings.reverse),
+        ),
+    )
     survivor_ids = {id(result) for result in survivors}
     families = [
         dict(family)

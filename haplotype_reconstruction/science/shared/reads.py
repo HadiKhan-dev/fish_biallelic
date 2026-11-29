@@ -248,9 +248,17 @@ def fit_survival(sharing, parameters: ReadStateParameters, z: float, *, median_g
     law = ReadSurvival(grid, fitted, float(min(max(1.0 - level, 0.0), parameters.maximum_loss)), "fitted", 1.0 - level)
     if median_gap is None or law.overlap(median_gap) <= parameters.carry_regime_survival:
         return law
-    use = usable & (np.asarray(sharing.pairs) > 0)
-    carry = _carry_length(edges[:-1][use], edges[1:][use], excess[use], error[use], 1.0 - law.loss)
-    return replace(law, carry_bp=carry)
+    return replace(law, carry_bp=refit_carry(sharing, law.loss))
+
+
+def refit_carry(sharing, loss: float) -> float:
+    """The memoryless carry length (bp) fitted on a library's read-sharing curve with the zero-lag level fixed at 1 -
+    ``loss``: fit_survival's carry, and the refit after check_zero_loss corrects the loss (read_loss)."""
+    edges = np.asarray(sharing.edges, dtype=np.float64)
+    excess = np.asarray(sharing.excess, dtype=np.float64)
+    error = np.asarray(sharing.standard_error, dtype=np.float64)
+    use = np.isfinite(excess) & np.isfinite(error) & (error > 0) & (np.asarray(sharing.pairs) > 0)
+    return _carry_length(edges[:-1][use], edges[1:][use], excess[use], error[use], 1.0 - float(loss))
 
 
 def split_class_map(nmax: int, minor: int) -> tuple[np.ndarray, int]:

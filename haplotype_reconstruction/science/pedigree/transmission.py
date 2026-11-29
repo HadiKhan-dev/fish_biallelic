@@ -79,6 +79,9 @@ def _log_likelihood(
                         )
                     mass[child_homologue, parent_homologue] = 0.25 * emission
                     normalization += mass[child_homologue, parent_homologue]
+            if normalization <= 0.0:
+                joint_log_likelihood = -np.inf
+                break
             for child_homologue in range(2):
                 for parent_homologue in range(2):
                     mass[child_homologue, parent_homologue] /= normalization
@@ -262,6 +265,10 @@ def blocks(dyads, trajectories, classes, known, switch, trajectory_count, floor,
                     emission = 1.0 - mismatch if classes[child, 0, ch] == classes[parent, 0, ph] else mismatch
                 mass[ch, ph] = 0.25 * emission
                 normalization += mass[ch, ph]
+        if normalization <= 0.0:
+            for later in range(block_of_bin[0], n_blocks):
+                output[d, later] = -np.inf
+            continue
         for ch in range(2):
             for ph in range(2):
                 mass[ch, ph] /= normalization

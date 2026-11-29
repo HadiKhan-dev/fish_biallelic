@@ -126,12 +126,24 @@ def chain_draws(rng: np.random.Generator, sample_order: np.ndarray, sweeps: int
 # ---------------------------------------------------------------------------------------------------- kernels
 
 
+@kernel(overloads=OVERLOADS["order._logaddexp"], cache=True, nogil=True, inline="always")
+def _logaddexp(a, b):
+    if a == -np.inf:
+        return b
+    if b == -np.inf:
+        return a
+    if a >= b:
+        return a + math.log1p(math.exp(b - a))
+    return b + math.log1p(math.exp(a - b))
+
+
 @kernel(overloads=OVERLOADS["order._index"], cache=True, nogil=True)
 def _index(rows, starts, ell, constrained, n, max_span):
     """Per-fit index: linear row weights relative to each child's reference, and the constrained rows naming each
     sample grouped by child (entry weight and the row's other named parent)."""
     n_rows = rows.shape[0]
     v = np.zeros(n_rows)
+    child_raised = np.zeros(n, dtype=np.bool_)
     raised = 0
     no_free = 0
     for c in range(n):
@@ -149,6 +161,7 @@ def _index(rows, starts, ell, constrained, n, max_span):
         if m_all - ref > max_span:
             ref = m_all - max_span
             raised += 1
+            child_raised[c] = True
         if ref == -np.inf:
             continue
         for r in range(starts[c], starts[c + 1]):
@@ -202,7 +215,7 @@ def _index(rows, starts, ell, constrained, n, max_span):
                 last = ent_child[k]
         grp_ptr[s + 1] = g
     grp_start[groups] = ent_ptr[n]
-    return v, grp_ptr, grp_child, grp_start, ent_v, ent_other, raised, no_free
+    return v, grp_ptr, grp_child, grp_start, ent_v, ent_other, raised, no_free, child_raised
 
 
 @kernel(overloads=OVERLOADS["order._allowed"], cache=True, nogil=True, inline="always")
@@ -230,8 +243,8 @@ def _exact_z(rows, starts, constrained, v, pos, z):
 
 
 @kernel(overloads=OVERLOADS["order._chain"], cache=True, nogil=True)
-def _chain(rows, starts, constrained, v, grp_ptr, grp_child, grp_start, ent_v, ent_other, initial, visits, uniforms,
-           burn, guard, count_before):
+def _chain(rows, starts, constrained, v, ell, child_raised, grp_ptr, grp_child, grp_start, ent_v, ent_other, initial,
+           visits, uniforms, burn, guard, count_before):
     """The Gibbs chain over the draws: sweep t reinserts visits[t, 0], visits[t, 1], ... in turn, each at the
     insertion index whose cumulative weight first exceeds uniforms[t, k] x the total, then recomputes every Z_c
     exactly. Returns (P_hat per row, pair order counts ([1, 1] unless count_before), summed positions over the kept
@@ -252,8 +265,10 @@ def _chain(rows, starts, constrained, v, grp_ptr, grp_child, grp_start, ent_v, e
     for s in range(n):
         max_grp = max(max_grp, grp_ptr[s + 1] - grp_ptr[s])
     lin_add = np.zeros(n)
-    mul = np.ones(n)
+    log_lin_add = np.full(n, -np.inf)
+    log_mul = np.zeros(n)
     own_at = np.empty(n)
+    log_w = np.empty(n)
     cum = np.empty(n)
     scratch = np.empty(n_rows)
     g_zw = np.empty(max_grp)
@@ -264,15 +279,14 @@ def _chain(rows, starts, constrained, v, grp_ptr, grp_child, grp_start, ent_v, e
         for k in range(visits.shape[1]):
             s = visits[sweep, k]
             ps = pos[s]
-            # Insertion weights of s (index j of the order without s; relative to index 0, whose weight is s's
-            # always-allowed weight >= 1): own rows unlock at 1 + the reduced index of their later-born named parent;
-            # each child c naming s contributes Zw / (Zw + A) from index rp(c) + 1 on, Zw = Z_c without the rows naming
-            # s (subtracted, or recomputed exactly below the cancellation guard) and A = their weight whose other
-            # parent precedes c. Written inline: as a called kernel (even IR-inlined) the move ran 5 % slower.
             base = 0.0
+            log_base = -np.inf
+            s_raised = child_raised[s]
             for r in range(starts[s], starts[s + 1]):
                 if not constrained[r]:
                     base += v[r]
+                    if s_raised and ell[r] > -np.inf:
+                        log_base = _logaddexp(log_base, ell[r])
                     continue
                 a, b = rows[r, 1], rows[r, 2]
                 u = 0
@@ -283,6 +297,8 @@ def _chain(rows, starts, constrained, v, grp_ptr, grp_child, grp_start, ent_v, e
                     if ub > u or a < 0:
                         u = ub
                 lin_add[u + 1] += v[r]
+                if s_raised and ell[r] > -np.inf:
+                    log_lin_add[u + 1] = _logaddexp(log_lin_add[u + 1], ell[r])
             g0 = grp_ptr[s]
             for g in range(g0, grp_ptr[s + 1]):
                 c = grp_child[g]
@@ -313,19 +329,51 @@ def _chain(rows, starts, constrained, v, grp_ptr, grp_child, grp_start, ent_v, e
                     zw = z[c]
                 g_zw[g - g0] = zw
                 g_a[g - g0] = a_cs
-                if a_cs > 0.0:
+                if child_raised[c]:
+                    log_zw = -np.inf
+                    log_a = -np.inf
+                    for r in range(starts[c], starts[c + 1]):
+                        if ell[r] == -np.inf:
+                            continue
+                        if not constrained[r]:
+                            log_zw = _logaddexp(log_zw, ell[r])
+                            continue
+                        a, b = rows[r, 1], rows[r, 2]
+                        if a == s or b == s:
+                            if (a == s or a < 0 or pos[a] < pc) and (b == s or b < 0 or pos[b] < pc):
+                                log_a = _logaddexp(log_a, ell[r])
+                        else:
+                            if (a < 0 or pos[a] < pc) and (b < 0 or pos[b] < pc):
+                                log_zw = _logaddexp(log_zw, ell[r])
+                    if log_a > -np.inf and log_zw > -np.inf:
+                        rc = pc - 1 if pc > ps else pc
+                        log_mul[rc + 1] += log_zw - _logaddexp(log_zw, log_a)
+                elif a_cs > 0.0:
                     rc = pc - 1 if pc > ps else pc
-                    mul[rc + 1] *= zw / (zw + a_cs)
+                    log_mul[rc + 1] += math.log(zw) - math.log(zw + a_cs)
             own = base
-            factor = 1.0
-            total = 0.0
+            log_own = log_base
+            log_factor = 0.0
+            max_lw = -np.inf
             for j in range(n):
                 own += lin_add[j]
-                factor *= mul[j]
                 lin_add[j] = 0.0
-                mul[j] = 1.0
                 own_at[j] = own
-                total += own * factor
+                log_factor += log_mul[j]
+                log_mul[j] = 0.0
+                if s_raised:
+                    log_own = _logaddexp(log_own, log_lin_add[j])
+                    log_lin_add[j] = -np.inf
+                    lw = log_own + log_factor
+                else:
+                    lw = (math.log(own) if own > 0.0 else -np.inf) + log_factor
+                log_w[j] = lw
+                if lw > max_lw:
+                    max_lw = lw
+            total = 0.0
+            for j in range(n):
+                if log_w[j] > -np.inf:
+                    total += math.exp(log_w[j] - max_lw)
                 cum[j] = total
             u_draw = uniforms[sweep, k] * total
             lo = 0
@@ -366,10 +414,29 @@ def _chain(rows, starts, constrained, v, grp_ptr, grp_child, grp_start, ent_v, e
                 scratch[r] = x
                 t_z += x
             z[c] = t_z
-            if keep and t_z > 0.0:
-                inv = 1.0 / t_z
-                for r in range(starts[c], starts[c + 1]):
-                    acc_rows[r] += scratch[r] * inv
+            if keep:
+                if not child_raised[c] and t_z > 0.0:
+                    inv = 1.0 / t_z
+                    for r in range(starts[c], starts[c + 1]):
+                        acc_rows[r] += scratch[r] * inv
+                else:
+                    m_c = -np.inf
+                    for r in range(starts[c], starts[c + 1]):
+                        if _allowed(rows, constrained, pos, r, c) and ell[r] > m_c:
+                            m_c = ell[r]
+                    if m_c > -np.inf:
+                        s_c = 0.0
+                        for r in range(starts[c], starts[c + 1]):
+                            if _allowed(rows, constrained, pos, r, c) and ell[r] > -np.inf:
+                                x = math.exp(ell[r] - m_c)
+                                scratch[r] = x
+                                s_c += x
+                            else:
+                                scratch[r] = 0.0
+                        if s_c > 0.0:
+                            inv = 1.0 / s_c
+                            for r in range(starts[c], starts[c + 1]):
+                                acc_rows[r] += scratch[r] * inv
         if keep:
             kept += 1
             for i in range(n):
@@ -407,13 +474,13 @@ def run_chain(rows: np.ndarray, starts: np.ndarray, ell: np.ndarray, constrained
                                  np.require(draws[2], dtype=np.float64, requirements=owned))
     if len(rows) and np.any(np.diff(rows[:, 0]) < 0):
         raise InvariantError("configuration rows are not grouped by child")
-    v, grp_ptr, grp_child, grp_start, ent_v, ent_other, raised, no_free = _index(
+    v, grp_ptr, grp_child, grp_start, ent_v, ent_other, raised, no_free, child_raised = _index(
         rows, starts, ell, constrained, int(samples), float(parameters.max_weight_span))
     if no_free:
         raise InvariantError(f"{no_free} children have no always-allowed configuration row (M0 or untestable)")
     probability, before, position_sum, kept, recomputes, _ = _chain(
-        rows, starts, constrained, v, grp_ptr, grp_child, grp_start, ent_v, ent_other, initial, visits, uniforms,
-        int(burn), float(parameters.cancellation_guard), bool(count_before))
+        rows, starts, constrained, v, ell, child_raised, grp_ptr, grp_child, grp_start, ent_v, ent_other, initial,
+        visits, uniforms, int(burn), float(parameters.cancellation_guard), bool(count_before))
     return probability, before, position_sum, int(kept), OrderDiagnostics(int(kept), int(recomputes), int(raised))
 
 

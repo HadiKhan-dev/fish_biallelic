@@ -1,0 +1,117 @@
+"""EC21: held-out stretch scores and sequential nested model selection.
+
+A more complex candidate replaces the current one when there are enough exposed stretches, its total held-out gain G
+is positive and G >= selection_z * SE (inclusive), SE = sqrt(B var(stretch gains)); unexposed stretches are dropped,
+non-finite complex candidates skipped, and a non-finite baseline gives no selection (the fixed fallback)."""
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose
+
+from haplotype_reconstruction.science.evidence.read_model.calibrate import block_scores, histograms, select
+from haplotype_reconstruction.science.evidence.read_model.fit import fixed_model
+from haplotype_reconstruction.science.evidence.read_model.parameters import ReadModelParameters
+
+pytestmark = pytest.mark.method_unit("ec21")
+
+NAMES = ["binomial", "sample_binomial", "sample_joint"]
+
+
+def _blocks(gains1, gains2=None, base=-100.0):
+    gains1 = np.asarray(gains1, float)
+    gains2 = np.zeros_like(gains1) if gains2 is None else np.asarray(gains2, float)
+    return np.column_stack((np.full(len(gains1), base), base + gains1, base + gains2))
+
+
+def test_inclusive_threshold_at_exact_equality():
+    """Gains (1, 1, 1, 5): G = 8, var = 4, SE = sqrt(4 * 4) = 4, z = 2 exactly in binary floating point."""
+    blocks = _blocks([1, 1, 1, 5])
+    chosen, steps = select(blocks[:, :2], NAMES[:2], ReadModelParameters(selection_z=2.0))
+    assert steps[0]["z"] == 2.0  # exact by construction (small integers)
+    assert steps[0]["gain"] == 8.0 and steps[0]["standard_error"] == 4.0
+    assert chosen == "sample_binomial" and steps[0]["accepted"]
+    chosen, steps = select(blocks[:, :2], NAMES[:2], ReadModelParameters(selection_z=2.0 + 1e-9))
+    assert chosen == "binomial" and not steps[0]["accepted"]
+
+
+def test_positive_gain_is_required():
+    blocks = _blocks([-1, -1, -1, -5])
+    chosen, steps = select(blocks[:, :2], NAMES[:2], ReadModelParameters(selection_z=-10.0))
+    assert chosen == "binomial" and steps[0]["z"] < 0 and not steps[0]["accepted"]
+
+
+def test_minimum_number_of_exposed_stretches():
+    config = ReadModelParameters(selection_minimum_blocks=4)
+    gains = [10.0, 11.0, 12.0]
+    chosen, _ = select(_blocks(gains)[:, :2], NAMES[:2], config)
+    assert chosen == "binomial"  # three stretches: too few, whatever the gain
+    chosen, _ = select(_blocks(gains + [13.0])[:, :2], NAMES[:2], config)
+    assert chosen == "sample_binomial"
+    # an unexposed fourth stretch does not count
+    chosen, steps = select(_blocks(gains + [13.0])[:, :2], NAMES[:2], config, exposure=np.array([5, 5, 5, 0]))
+    assert chosen == "binomial" and steps[0]["blocks"] == 3
+
+
+def test_unexposed_stretches_are_discarded_before_scoring():
+    blocks = _blocks([1, 1, 1, 5, 1000.0])
+    exposure = np.array([3, 3, 3, 3, 0])
+    _, steps = select(blocks[:, :2], NAMES[:2], ReadModelParameters(), exposure)
+    assert steps[0]["gain"] == 8.0 and steps[0]["exposure"] == 12  # integer-valued sums, exact
+    assert_allclose(steps[0]["largest_block_share"], 0.25, rtol=1e-9)
+
+
+def test_comparisons_are_sequential_and_a_rejection_does_not_stop_them():
+    # sample_binomial loses; sample_joint gains clearly over the shared model and is compared against it
+    blocks = _blocks([-1, -2, -1, -2, -1], [3, 4, 3, 4, 3])
+    chosen, steps = select(blocks, NAMES, ReadModelParameters())
+    assert [step["candidate"] for step in steps] == ["sample_binomial", "sample_joint"]
+    assert [step["against"] for step in steps] == ["binomial", "binomial"]
+    assert chosen == "sample_joint"
+    # once sample_binomial is accepted, sample_joint is compared against it
+    blocks = _blocks([3, 4, 3, 4, 3], [3.5, 4.5, 3.5, 4.5, 3.5])
+    chosen, steps = select(blocks, NAMES, ReadModelParameters())
+    assert steps[1]["against"] == "sample_binomial" and chosen == "sample_joint"
+
+
+def test_non_finite_complex_candidate_is_skipped():
+    blocks = _blocks([3, 4, 3, 4, 3], [5, 6, 5, 6, 5])
+    blocks[2, 1] = np.nan
+    chosen, steps = select(blocks, NAMES, ReadModelParameters())
+    assert [step["candidate"] for step in steps] == ["sample_joint"]
+    assert chosen == "sample_joint"
+
+
+def test_unusable_baseline_gives_no_selection():
+    blocks = _blocks([3, 4, 3, 4, 3])
+    blocks[0, 0] = -np.inf
+    chosen, steps = select(blocks, NAMES, ReadModelParameters())
+    assert chosen is None and steps == []
+
+
+def test_leave_one_out_flips_count_changed_decisions():
+    """Diagnostics only: the number of single-stretch deletions whose decision differs."""
+    gains = np.array([1.0, 1.0, 1.0, 5.0])  # z = 2 exactly, accepted; deleting the 5 leaves three stretches
+    _, steps = select(_blocks(gains)[:, :2], NAMES[:2], ReadModelParameters(selection_minimum_blocks=4))
+    assert steps[0]["leave_one_out_flips"] == 4  # every deletion leaves three stretches: all rejected
+
+
+def test_held_out_stretch_scores_follow_physical_folds():
+    """Folds are physical windows of fold_window_bp: (position // window) % 4 in {2, 3} is held out; a stretch is
+    one cycle's held-out half; rows are in position order, with each stretch's admitted cells as exposure."""
+    config = ReadModelParameters(fold_window_bp=100, maximum_fit_depth=10)
+    positions = np.array([10, 150, 210, 260, 390, 430, 650, 720, 799, 1010, 1250], np.int64)
+    counts = np.zeros((2, len(positions), 2), np.int32)
+    counts[0, :, 0] = [1, 2, 3, 0, 4, 5, 6, 30, 1, 2, 3]  # sample 0: depth 30 at 720 is beyond the fit depth
+    counts[1, :, 1] = [2, 0, 1, 1, 1, 1, 0, 2, 2, 2, 2]
+    train, held, depth, alt, used, high = histograms(counts, positions, config)
+    fold = (positions // 100) % 4
+    observed = counts.sum(axis=2)
+    admitted = (observed > 0) & (observed <= 10)
+    assert used == int(admitted.sum()) and high == 1
+    assert train.sum() == admitted[:, fold < 2].sum() and held.sum() == admitted[:, fold >= 2].sum()
+    model = fixed_model(0.02, 2)
+    scores, exposure = block_scores(counts, positions, config, depth, alt, [model])
+    # held-out sites (fold 2 or 3): 210, 260, 390 (cycle 0); 650, 720, 799 (cycle 1); 1010 (cycle 2)
+    assert scores.shape == (3, 1)
+    assert list(exposure) == [5, 4, 2]  # admitted cells per stretch (depth 30 at 720 is beyond the fit depth)
+    assert used == 18

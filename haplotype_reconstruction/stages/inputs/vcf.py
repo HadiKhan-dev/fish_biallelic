@@ -52,7 +52,12 @@ def inspect(path: str | Path) -> VcfHeader:
             if releases != [CURRENT_RELEASE]:
                 raise unsupported_release(path, releases[0] if releases else None)
         try:
-            lengths = dict(zip(reader.seqnames, map(int, reader.seqlens), strict=False))
+            # cyvcf2 returns -1 for an unspecified length when another contig has a length.
+            lengths = {
+                contig: length
+                for contig, length in zip(reader.seqnames, map(int, reader.seqlens), strict=False)
+                if length > 0
+            }
         except AttributeError:  # cyvcf2: "no sequence lengths found in header"
             lengths = {}
         return VcfHeader(
@@ -99,8 +104,8 @@ def _decode_window(
                 not_snp += 1
                 continue
             ad = record.format("AD")
-            if ad is None or (ad.shape[1] == 1 and np.all(ad < 0)):
-                # No AD, or HTSlib's single all-missing sentinel column: zero observed reads.
+            if ad is None or (ad.shape[1] in (1, 2) and ad.size and ad[0, 0] < 0 and np.all(ad < 0)):
+                # The VCF spellings . and .,. decode to one or two all-missing sentinel columns.
                 ad = None
             elif ad.shape != (n_samples, 2):
                 raise InputError(
@@ -114,7 +119,9 @@ def _decode_window(
                 refs.append(record.REF)
                 alts.append(record.ALT[0])
                 fallback.append(
-                    np.array(record.gt_types, dtype=np.int8) if ad is None and "GT" in record.FORMAT else None
+                    vcf_alleles.fallback_gt_types(record.genotypes)
+                    if ad is None and "GT" in record.FORMAT
+                    else None
                 )
     finally:
         reader.close()

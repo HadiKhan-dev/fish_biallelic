@@ -691,6 +691,11 @@ class _GraphRun:
                 owner = self.owners[k]
                 demand[owner] = min(self.cores, demand.get(owner, 0) + self.indexed[k].resources.max_cores)
             self.group.authority.limit(demand)
+            floors: dict[str | None, int] = {}
+            for k in self.running:
+                owner = self.owners[k]
+                floors[owner] = min(self.cores, floors.get(owner, 0) + self.indexed[k].resources.min_cores)
+            self.group.authority.set_floors(floors)
             # Ready tasks per lane not yet started: while a lane has some, its long units may widen at runtime
             # (PoolSeat.runtime_team); the counts are a hint, refreshed every pass.
             waiting: dict[str | None, int] = {}

@@ -154,7 +154,7 @@ def paint(haps, evidence, kept, hazards):
                     a, b = first[z], second[z]
                     one = best_of[a] - c
                     one_source = arg_of[a]
-                    if best_of[b] - c > one:
+                    if best_of[b] - c > one or (best_of[b] - c == one and arg_of[b] < one_source):
                         one = best_of[b] - c
                         one_source = arg_of[b]
                     if one > value:

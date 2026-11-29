@@ -72,6 +72,12 @@ def predictive_score(mass, probabilities, values, observed, epsilon, cohort, all
     p2 = np.einsum("nij,il,jl->nl", mass, probabilities, probabilities, optimize=True)
     ref = 1.0 - probabilities
     p0 = np.einsum("nij,il,jl->nl", mass, ref, ref, optimize=True)
+    # a repeated class (not BACKGROUND) shares one allele: its pair law is (1 - p, 0, p), not the independent one
+    named = probabilities.shape[0] - 1
+    repeated = np.einsum("nii->ni", mass)[:, :named]
+    shared = probabilities[:named] * ref[:named]
+    p2 = p2 + repeated @ shared
+    p0 = p0 + repeated @ shared
     p1 = np.maximum(0.0, mass.sum(axis=(1, 2))[:, None] - p0 - p2)
     prediction = (1.0 - epsilon) * (p0 * gl[:, :, 0] + p1 * gl[:, :, 1] + p2 * gl[:, :, 2]) + epsilon * background
     return float(np.log(prediction[observed]).sum()), int(np.count_nonzero(observed))
@@ -83,8 +89,9 @@ def path_score(paths, probabilities, values, observed, epsilon, cohort, allele_m
     gl, background = _normalised(values, cohort, allele_misread)
     first = probabilities[paths[:, 0]]
     second = probabilities[paths[:, 1]]
-    p2 = first * second
-    p0 = (1.0 - first) * (1.0 - second)
+    repeated = ((paths[:, 0] == paths[:, 1]) & (paths[:, 0] < probabilities.shape[0] - 1))[:, None]
+    p2 = np.where(repeated, first, first * second)
+    p0 = np.where(repeated, 1.0 - first, (1.0 - first) * (1.0 - second))
     p1 = np.maximum(0.0, 1.0 - p0 - p2)
     prediction = (1.0 - epsilon) * (p0 * gl[:, :, 0] + p1 * gl[:, :, 1] + p2 * gl[:, :, 2]) + epsilon * background
     return float(np.log(prediction[observed]).sum())
@@ -129,17 +136,24 @@ def hidden_scores(mass, paths, site_bin, probabilities, gl, observed, epsilon, b
             first, second = divmod(pair, states)
             weight = m[:, pair, :]
             total += weight
-            p2 += weight * (alt[first] * alt[second])
-            p0 += weight * (ref[first] * ref[second])
+            if first == second and first < states - 1:
+                # the two homologues of one class share one allele (painting.emissions._pair_bin_score)
+                p2 += weight * alt[first]
+                p0 += weight * ref[first]
+            else:
+                p2 += weight * (alt[first] * alt[second])
+                p0 += weight * (ref[first] * ref[second])
         del m
         p1 = np.maximum(0.0, total - p0 - p2)
         prediction = (1.0 - epsilon) * (p0 * g0 + p1 * g1 + p2 * g2) + redraw
         np.log(prediction, out=predictive[:, low:high], where=seen)
         columns = np.arange(low, high)[None, :]
-        first = probabilities[paths[:, 0, bins], columns]
-        second = probabilities[paths[:, 1, bins], columns]
-        p2 = first * second
-        p0 = (1.0 - first) * (1.0 - second)
+        first_label, second_label = paths[:, 0, bins], paths[:, 1, bins]
+        first = probabilities[first_label, columns]
+        second = probabilities[second_label, columns]
+        repeated = (first_label == second_label) & (first_label < states - 1)
+        p2 = np.where(repeated, first, first * second)
+        p0 = np.where(repeated, 1.0 - first, (1.0 - first) * (1.0 - second))
         p1 = np.maximum(0.0, 1.0 - p0 - p2)
         prediction = (1.0 - epsilon) * (p0 * g0 + p1 * g1 + p2 * g2) + redraw
         np.log(prediction, out=path[:, low:high], where=seen)

@@ -486,7 +486,8 @@ def resolve_replays(
         key=lambda outcome: (
             len(outcome.paths),
             outcome.minimum_switches if outcome.minimum_switches is not None else 0,
-            tie_rules.panel_key(outcome.paths),
+            # The remaining content order is the convention (reversed under the reversal; aj27).
+            ties.conv_key(tie_rules.panel_key(outcome.paths), reverse=tie_settings.reverse),
         ),
     )
 

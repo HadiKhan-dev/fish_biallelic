@@ -287,7 +287,9 @@ class PoolSeat:
             c.waiting.value += 1
             try:
                 while read_counter(c.claimed) + c.reserved.value + minimum > read_counter(c.total):
-                    c.admission.wait()
+                    if read_counter(c.closed):
+                        raise CancelledError("CPU group closed during task admission")
+                    c.admission.wait(CPU_POLL_SECONDS)
             finally:
                 c.waiting.value -= 1
             c.claimed.get_obj().value += minimum
@@ -649,6 +651,9 @@ class LeaseState:
         # below it when peers are short: the worker's tasks return the excess at their boundaries, and until then
         # those CPUs are not free for anyone else.
         self.held = context.Array("i", workers, lock=False)
+        # Per worker, the committed minimum CPU floor of its admitted/running tasks (0: none). Rebalancing never
+        # shrinks a lane's claim below this floor, preventing livelock when min_cores > cores // lanes.
+        self.floors = context.Array("i", workers, lock=False)
         self.lock = context.Lock()
         self.budget = int(budget)
         self.proportional = task_weights is not None
@@ -724,10 +729,12 @@ class LaneLease:
             state.held[index] = max(0, int(floor))
         state.lent[index] = 0
         share, others_short, free = self._balance(starting)
+        committed = int(state.floors[index])
         if others_short == 0:
             target = max(before + free, before if floor is None else max(1, floor))
         else:
             target = max(share, before) if floor is None else share
+        target = max(target, committed)
         state.claims[index] = max(1, min(target, before + free))
         return (before, int(state.claims[index]))
 

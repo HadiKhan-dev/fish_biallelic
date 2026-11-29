@@ -189,7 +189,7 @@ Cost and scope: One fit per start and one search per distinct retained best-clas
 <a id="ls15"></a>
 ## ls15 Keep-incumbent hysteresis between rounds
 
-Rescore the incumbent in the new context and retain it unless the attempted outcome clears the improvement tolerance. Retention also discards the attempted tied alternatives. Pass this retained outcome to the next round; release reuse has its own stricter conditions.
+Rescore the incumbent in the new context and retain it unless the attempted outcome clears the improvement tolerance. Retention discards the attempted tied alternatives unless the retained panel is one of them: then the tied-alternative consensus release applies, and a reused incumbent release keeps the consensus withholding of its own round. Pass this retained outcome to the next round; release reuse has its own stricter conditions.
 
 Implementation: [science/selection/rounds.py](../../haplotype_reconstruction/science/selection/rounds.py).
 

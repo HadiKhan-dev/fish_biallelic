@@ -169,7 +169,7 @@ def _configurations_for_site(alleles, site, unknown, pairs, state_probability, l
     """The same cube/core/ball assignments, with a sparse ball representation."""
     fixed = alleles[:, site]
     log_prior = -unknown.size * math.log(2.0)
-    if unknown.size <= site_posterior.MAX_EXACT_BITS:
+    if unknown.size <= int(settings[site_posterior.SETTING_EXACT_BITS]):
         configurations = support.cube(fixed, unknown)
         return configurations, np.full(len(configurations), log_prior), 0, None
     evidence = np.ascontiguousarray(np.exp(log_emission[:, site, :]))
@@ -262,7 +262,7 @@ def _released_alleles(alleles, evidence, observed, config, settings):
     site_info[site_posterior.INFO_CORE] = -1
     for site in range(sites):
         unknown = np.flatnonzero(alleles[:, site] < 0)
-        if unknown.size > site_posterior.MAX_EXACT_BITS and first_state is None:
+        if unknown.size > int(settings[site_posterior.SETTING_EXACT_BITS]) and first_state is None:
             # Pair posteriors of the first EM iteration.
             first_state = _softmax(complete_scores - math.log(pairs.shape[0]), axis=1)
         site_configurations, log_prior, radius, info = _configurations_for_site(

@@ -374,6 +374,7 @@ class PanelSearch:
         "born",
         "births_frozen",
         "birth_sets",
+        "forwards_kept",
         "count_states",
         "sizes",
         "cleanup_steps",
@@ -495,6 +496,7 @@ class PanelSearch:
         self.forwards_cache: dict[PanelKey, PanelForwards] = {}
         self.births_by_set: dict[PanelKey, dict[bytes, np.ndarray]] = {}
         self.birth_sets = BIRTH_SETS
+        self.forwards_kept = FORWARDS_KEPT
         self._cache_lock = threading.Lock()
         self.sweep_forwards = None  # (panel, exclusion forwards, removal scores) of the last sweep
         self.born: set[Path] = set()
@@ -698,7 +700,9 @@ class PanelSearch:
                 with self.tie_lock:
                     self._switch_counts[key] = found
             counts[key] = found
-        chosen = min(counts, key=lambda key: (counts[key], key))
+        # The stated priors (smaller count, then fewest exact switches) never reverse; the remaining content order is
+        # the arbitrary convention, reversed under TieSettings.reverse (aj27; as count._tied_resolution does).
+        chosen = min(counts, key=lambda key: (counts[key], ties.conv_key(key, reverse=self.tie_settings.reverse)))
         if self.choice_plan is not None:
             chosen = self.choice_plan.choose(kind, source, distinct, chosen)
         family = dict(
@@ -903,9 +907,10 @@ class PanelSearch:
                 found = self.forwards_cache.get(key)
                 if found is None:
                     found = computed
-                    if len(self.forwards_cache) >= FORWARDS_KEPT:
-                        self.forwards_cache.pop(next(iter(self.forwards_cache)))
                     self.forwards_cache[key] = found
+                    limit = max(FORWARDS_KEPT, int(self.forwards_kept))
+                    while len(self.forwards_cache) > limit:
+                        self.forwards_cache.pop(next(iter(self.forwards_cache)))
         path_set = tuple(sorted(set(key)))
         with self._cache_lock:
             shared = self.births_by_set.pop(path_set, None)

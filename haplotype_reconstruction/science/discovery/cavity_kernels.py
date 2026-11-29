@@ -17,14 +17,15 @@ held-out solve patches every weighted unary and edge of its sample (restored aft
 entropy terms are memoised per founder. Every sample accumulates its own predictions in site and
 founder order and samples are reduced in sample order, so results do not depend on threads.
 
-The three mean-field starts of a held-out solve are compared by training ELBO with the ``nll`` quantum. All
+The three mean-field starts of a held-out solve are compared by training ELBO with the single-site ``nll``
+quantum (the block scale divided by its site count; cavity._elbo_tie). All
 distinct winning converged endpoints (all starts when none converged) form equivalence classes at the
 mean-field convergence tolerance, after exact deduplication. Classes contribute equally to each state's
 predictive likelihood; their numerically distinct members are averaged internally. The floor and log follow
 both averages, so near-duplicate endpoints do not receive extra mode weight merely because of GL noise. The
 scalar _solve_cavity_site wrapper also returns a directional representative used by reference tests and the
-single-endpoint prediction path. A founder update's logit within the same quantum of zero is zero (q = 1/2
-exactly), preserving a symmetric fixed point under symmetric evidence.
+single-endpoint prediction path. A founder update's logit within the ``nll`` noise floor of zero is zero
+(q = 1/2 exactly; cavity._logit_tie), preserving a symmetric fixed point under symmetric evidence.
 """
 
 from __future__ import annotations
@@ -264,6 +265,7 @@ def _set_site_potentials(site, k, unary, pair, edge_first, edge_second, work):
             _INT64_1C,
             _INT64_1C,
             _UINT8_2C,
+            types.float64,
         ),
         (
             types.int64,
@@ -291,6 +293,7 @@ def _set_site_potentials(site, k, unary, pair, edge_first, edge_second, work):
             _INT64_1C,
             _INT64_1C,
             _UINT8_2C,
+            types.float64,
         ),
     ),
     cache=True,
@@ -322,6 +325,7 @@ def _solve_cavity_site(
     state_first,
     state_second,
     sample_support,
+    logit_tie,
 ):
     (
         q,
@@ -449,7 +453,7 @@ def _solve_cavity_site(
                     logit += qo * (directed_difference_one[founder, other])
 
                 # An exact zero by symmetry stays exactly zero.
-                if logit <= elbo_tie and logit >= -elbo_tie:
+                if logit <= logit_tie and logit >= -logit_tie:
                     logit = 0.0
                 # The sigmoid is a pure function of the logit: an equal
                 # logit reuses the earlier value bit for bit.
@@ -836,6 +840,7 @@ def _membership_groups(offsets, members):
             _INT64_1C,
             _UINT8_2C,
             types.float64,
+            types.float64,
         ),
         (
             _FLOAT64_3C,
@@ -865,6 +870,7 @@ def _membership_groups(offsets, members):
             _INT64_1C,
             _INT64_1C,
             _UINT8_2C,
+            types.float64,
             types.float64,
         ),
     ),
@@ -901,6 +907,7 @@ def grouped_cavity_predictions(
     state_second,
     sample_support,
     endpoint_equivalence_scale=None,
+    logit_tie=0.0,
 ):
     """Solve and predict exact cases once in a bounded, site-parallel tile.
 
@@ -966,6 +973,7 @@ def grouped_cavity_predictions(
                 state_first,
                 state_second,
                 sample_support,
+                logit_tie,
             )
             not_converged[offset, heldout] = failed
 
@@ -1251,6 +1259,7 @@ def _build_cavity_potentials(log_likelihood, rw_log_likelihood, k, member_offset
             types.boolean,
             _UINT8_2C,
             types.float64,
+            types.float64,
         ),
         (
             _FLOAT64_3C,
@@ -1271,6 +1280,7 @@ def _build_cavity_potentials(log_likelihood, rw_log_likelihood, k, member_offset
             types.float64,
             types.boolean,
             _UINT8_2C,
+            types.float64,
             types.float64,
         ),
     ),
@@ -1298,6 +1308,7 @@ def _score_mode_cavity_kernel(
     reverse: bool,
     tie_mask: np.ndarray,
     endpoint_equivalence_scale=None,
+    logit_tie: float = 0.0,
 ) -> tuple[np.ndarray, int]:
     """Fixed-assignment cavity log predictive of every sample of one complete panel, and the
     number of held-out site solves whose three mean-field starts all failed to converge
@@ -1378,6 +1389,7 @@ def _score_mode_cavity_kernel(
             second,
             sample_support,
             endpoint_equivalence_scale,
+            logit_tie,
         )
         for heldout in prange(n_samples):
             heldout_not_converged = not_converged_by_heldout[heldout]

@@ -44,6 +44,8 @@ def pilot_fit(
     discovery: DiscoveryParameters,
     observation: ObservationParameters,
     *,
+    reverse: bool = False,
+    keep: tuple[str, ...] = (),
     threads: ThreadSource = 1,
     map_work=map,
 ) -> PilotFit:
@@ -54,7 +56,16 @@ def pilot_fit(
     if not evidence.informative or evidence.cohort is None:
         return empty
     rate = float(observation.strict_outlier_rate)
-    fitted = discover_block(evidence, discovery, outlier_rate=rate, allele_misread=observation.allele_misread, threads=threads, map_work=map_work)
+    fitted = discover_block(
+        evidence,
+        discovery,
+        outlier_rate=rate,
+        allele_misread=observation.allele_misread,
+        reverse=reverse,
+        keep=keep,
+        threads=threads,
+        map_work=map_work,
+    )
     rows = 0 if fitted is None else int(fitted.latent.shape[0])
     if rows == 0:
         return empty

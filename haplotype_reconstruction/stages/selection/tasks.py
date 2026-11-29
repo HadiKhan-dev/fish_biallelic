@@ -158,8 +158,9 @@ def _run_blocks(
 ) -> tuple[BlockSelection, ...]:
     """Several blocks of one round in one engine task, in turn; each claims and publishes its own records exactly as
     a task of its own did, and re-reads the task's CPU share first (it grows into CPUs its peers free)."""
-    from ...engine.cpu import current_budget
+    from ...engine.cpu import current_budget, pool_seat, thread_budget
 
+    live_budget = thread_budget() is not None or pool_seat() is not None
     results = []
     busy = None
     for block in blocks:
@@ -172,7 +173,7 @@ def _run_blocks(
                 outlier_rate=outlier_rate, allele_misread=allele_misread,
                 reverse=reverse,
                 census_sink=census_sink,
-                threads=max(1, int(current_budget().threads())),
+                threads=max(1, int(current_budget().threads())) if live_budget else max(1, int(threads)),
                 memo_scope=memo_scope,
                 retain_memo=retain_memos,
             )
@@ -487,7 +488,7 @@ def context_expansion(
             ),
             outputs=() if scope is None else (RecordKey(contig, scope.key("refit", spec.index)),),
             resources=ResourceRequest(
-                1, max_threads, refit_task_bytes(observed.shape[0], len(spec.columns), len(spec.starts), len(spec.h))
+                1, max_threads, refit_task_bytes(observed.shape[0], len(spec.columns), len(spec.starts), len(spec.h), max_threads)
             ),
             thread_argument="threads",
         )

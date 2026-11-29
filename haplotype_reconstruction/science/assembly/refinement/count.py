@@ -640,7 +640,12 @@ def _symmetric_decision(
                 outcomes[wave[offset]] = outcome
     founder, decision, without, cells, detail, _ = min(
         outcomes,
-        key=lambda x: (x[1].accept_larger, x[1].margin, x[1].sequence.loso_margin, tie_rules.path_key(larger[x[0]])),
+        key=lambda x: (
+            x[1].accept_larger,
+            x[1].margin,
+            x[1].sequence.loso_margin,
+            ties.conv_key(tie_rules.path_key(larger[x[0]]), reverse=engine.reverse),
+        ),
     )
     detail = dict(detail)
     disagree = len({x[1].accept_larger for x in outcomes}) > 1

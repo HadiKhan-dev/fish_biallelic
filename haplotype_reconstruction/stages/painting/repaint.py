@@ -26,7 +26,6 @@ import numpy as np
 from ...contracts.evidence import ContigEvidence
 from ...contracts.painting import Painting
 from ...contracts.roles import require_schema
-from ...core.concurrency import threaded_each
 from ...core.errors import InputError, InvariantError
 from ...core.ties import TieSettings
 from ...science.painting.calibration import reference_fold
@@ -129,25 +128,39 @@ def _inference_changed(original, refitted, label_maps):
     return False
 
 
-def _refit_laws(panels, source, config, genetic_map, calibration, reverse):
+def _refit_laws(panels, source, config, genetic_map, calibration, reverse, *, batch_samples: int = 1):
     """Cross-fit both reference laws from one posterior on the refitted labels and alleles.
 
-    Reuse the run's scalar reference-fit settings. Held-out folds run independently with
-    one kernel thread each on the task's budget, as in calibration for small cohorts.
+    Reuse the run's scalar reference-fit settings. Held-out folds run concurrently on the
+    task's live CPU budget, scaling sample batches and Numba threads to each fold's share.
     """
-    folds = config.observation_fit_folds
-    builder = partial(_at_batch_boundary, partial(windowed_emissions, cohort=source.loo_frequencies), 1)
+    from ...engine.cpu import current_budget
 
-    def predict(fold):
+    folds = config.observation_fit_folds
+    budget = current_budget()
+    serial_fallback = not budget.live and budget.threads() <= 1
+
+    def predict(fold, share):
+        fold_batch = max(1, int(batch_samples)) if serial_fallback else max(1, int(share.threads()))
+        builder = partial(
+            _at_batch_boundary,
+            partial(windowed_emissions, sample_tile=fold_batch, cohort=source.loo_frequencies),
+            fold_batch,
+        )
         sites, own, donor = reference_fold(
             panels, source, config, genetic_map, calibration["reference_epsilon"],
-            fold=fold, folds=folds, batch_samples=1, reverse=reverse, emission_builder=builder,
+            fold=fold, folds=folds, batch_samples=fold_batch, reverse=reverse, emission_builder=builder,
             divisor=calibration["confidence_divisor"],
         )
         return dict(sites=sites, own=own, donor_columns=donor["columns"],
                     donor_states=donor["states"], donor_occupancy=donor["occupancy"])
 
-    parts = threaded_each(predict, range(folds))
+    parts: list[Any] = [None] * folds
+    for index, value in budget.concurrent(
+        [lambda share, fold=fold: predict(fold, share) for fold in range(folds)],
+        label="repaint reference laws",
+    ):
+        parts[index] = value
     predictions, donor = gather_reference_predictions(parts, source.contig)
     return (
         PaintingCohort(source.loo_frequencies, (predictions,)),
@@ -224,6 +237,7 @@ def run(
                         refit_cohort, donor_law = _refit_laws(
                             panels, replace(source, likelihoods=likelihoods, observed=observed),
                             resolved.parameters.painting, genetic_map, calibration, ties.reverse,
+                            batch_samples=batch,
                         )
                         del likelihoods, observed
                     label_maps = None  # the new reference folds already use the refit label order

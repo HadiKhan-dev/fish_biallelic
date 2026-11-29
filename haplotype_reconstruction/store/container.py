@@ -606,6 +606,9 @@ class CheckpointFile:
         node). The container is append-only, so the snapshot and the handle stay valid for every record it holds;
         records appended after the snapshot are not seen. One thread per reader (the handle seeks)."""
         records = self._records()
+        if not records:
+            yield _BatchReader(self, records, None)
+            return
         with open(self.path, "rb") as handle:
             yield _BatchReader(self, records, handle)
 

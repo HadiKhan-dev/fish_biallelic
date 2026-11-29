@@ -22,16 +22,16 @@ even in a 30 %-contaminated library, so painting does not absorb the contaminati
 Estimation uses additive sufficient statistics, so pooling contigs is a sum and each likelihood evaluation is O(cells):
 population cells (g, q bin) with q binned at a resolution far below any alpha of interest; donor cells (g, g_D).
 alpha is profiled on a fixed grid, then refined by golden-section search inside the best grid interval. Flagging
-needs alpha above an absolute floor AND an empirical null over the cohort (the robust z of alpha): a chi-square
-threshold on the likelihood ratio is useless here because clean libraries carry a misfit floor of 1e3 nats
-(painted-genotype errors, het balance).
+compares the alpha excess to the cohort's empirical spread. When the cohort median hits the zero boundary, a large
+excess can also qualify if the profile fit strongly favours contamination over alpha = 0. That reference fits a
+constant ALT fraction per painted genotype to absorb constant read bias.
 
 Method: docs/methods/painting.md#contamination
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -50,17 +50,20 @@ ERROR_GRID = np.geomspace(1e-5, 2e-2, 14)
 # Bins of the foreign ALT probability q for the population cells: width 1/256 moves p by at most alpha / 512.
 Q_BINS = 256
 _PROBABILITY_FLOOR = 1e-12
+_NORMAL_MAD_SCALE = 1.4826
 
 
 @dataclass(frozen=True)
 class AlphaFit:
     """Profile fit of one library under one foreign law: alpha_hat and its own error e_hat, the log likelihood there
-    and the best log likelihood at alpha = 0 (over the same error grid)."""
+    and the best log likelihood at alpha = 0 over the same error grid. Population fits also record support
+    over a reference with a constant ALT fraction fitted per genotype."""
 
     alpha: float
     error: float
     log_likelihood: float
     log_likelihood_null: float
+    zero_alpha_support: float = 0.0
 
     @property
     def statistic(self) -> float:
@@ -161,7 +164,19 @@ def fit_population(alt_cells, ref_cells, heterozygote: float) -> AlphaFit:
         p = np.clip((1.0 - alpha) * theta + alpha * centres[None, :], _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
         return float((alt_cells * np.log(p) + ref_cells * np.log1p(-p)).sum())
 
-    return _profile(log_likelihood)
+    fit = _profile(log_likelihood)
+    if fit.alpha == 0.0:
+        return fit
+
+    # At alpha = 0, fit a constant ALT fraction for each painted genotype.
+    # This reference can explain own-error and balance shifts unconnected to q.
+    alt = alt_cells.sum(axis=1)
+    ref = ref_cells.sum(axis=1)
+    depth = alt + ref
+    fraction = np.divide(alt, depth, out=np.full(3, 0.5), where=depth > 0)
+    p = np.clip(fraction, _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
+    null = max(fit.log_likelihood_null, float((alt * np.log(p) + ref * np.log1p(-p)).sum()))
+    return replace(fit, zero_alpha_support=max(0.0, 2.0 * (fit.log_likelihood - null)))
 
 
 def fit_donor(alt_cells, ref_cells, heterozygote: float, donor_error: float) -> AlphaFit:
@@ -216,7 +231,24 @@ def robust_z(statistics: np.ndarray) -> np.ndarray:
     if not mad > 0:
         positive = deviation[deviation > 0]
         mad = float(positive.min()) if positive.size else 1.0
-    return (x - centre) / (1.4826 * mad)
+    return (x - centre) / (_NORMAL_MAD_SCALE * mad)
+
+
+def population_flags(population, *, alpha_floor: float, z_floor: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the fitted shares, cohort robust z scores and flags used for correction."""
+    alpha = np.array([fit.alpha for fit in population])
+    centre = np.median(alpha)
+    z = robust_z(alpha)
+    above_floor = alpha - centre >= alpha_floor
+    flagged = above_floor & (z >= z_floor)
+    if centre == 0.0:
+        # Nonnegative shares with median zero have MAD zero. Use one minimum
+        # meaningful excess as the fallback MAD and require support over the
+        # zero-alpha reference with a fitted read fraction per genotype.
+        large_excess = alpha >= _NORMAL_MAD_SCALE * alpha_floor * z_floor
+        supported = np.array([fit.zero_alpha_support >= z_floor**2 for fit in population])
+        flagged |= above_floor & large_excess & supported
+    return alpha, z, flagged
 
 
 def donor_frequency(genotype_d, donor_error: float, donor_likelihoods, leave_one_out, background, *,
@@ -344,10 +376,8 @@ class LibraryContamination:
 
 def decide(population, donors, *, alpha_floor: float, z_floor: float, donor_residual: float,
            baseline: float) -> LibraryContamination:
-    """Flag a library when alpha is at least alpha_floor above the cohort's median alpha (its clean level: the misfit
-    floor that clean libraries share, which rises with a noisier cohort) and the robust z of alpha >= z_floor. Name its
-    best donor (the
-    largest donor-law likelihood-ratio statistic on their shared sites) when the same-homozygote residual
+    """Use the population gate, then name each flagged library's best donor (the largest donor-law
+    likelihood-ratio statistic on their shared sites) when the same-homozygote residual
     (same_homozygote_fraction - baseline) / alpha_D is at most ``donor_residual``: a true donor adds no foreign minor
     reads where both are the same homozygote, so the residual stays near 0, while a stand-in leaves foreign reads there
     that grow with alpha. ``baseline``: the unflagged libraries' same-homozygote minor fraction (their own error).
@@ -355,9 +385,7 @@ def decide(population, donors, *, alpha_floor: float, z_floor: float, donor_resi
     population: AlphaFit per library; donors: per library None (not scanned) or (donor index, AlphaFit,
     same-homozygote fraction)."""
     n = len(population)
-    alpha = np.array([f.alpha for f in population])
-    z = robust_z(alpha)
-    flagged = (alpha - np.median(alpha) >= alpha_floor) & (z >= z_floor)
+    alpha, z, flagged = population_flags(population, alpha_floor=alpha_floor, z_floor=z_floor)
     donor = np.full(n, -1, dtype=np.int64)
     donor_alpha = np.zeros(n)
     donor_error = np.zeros(n)
@@ -398,6 +426,7 @@ __all__ = [
     "fit_population",
     "leave_one_out_frequency",
     "own_probabilities",
+    "population_flags",
     "population_cells",
     "robust_z",
     "same_homozygote_fraction",

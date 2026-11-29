@@ -223,12 +223,13 @@ def _evaluate_projected(task, reader, truth, founders, phase, recombination):
     )
     row, phase_groups, skipped = dict(full.chromosome), [], []
     axes = reader.observation_axes(task.contig)
-    row.update(
-        truth_sites=len(truth.positions),
-        sites=len(axes.positions),
-        qc_removed_sites=len(truth.positions) - len(axes.positions),
-        qc_removed_positions=np.setdiff1d(truth.positions, axes.positions).tolist(),
-    )
+    # The native route's columns (docs/user/outputs.md): ``sites`` stays the truth marker count (full.chromosome) and
+    # the truth sites absent from the analysed axis are site_qc_removed_sites (only when some are, so the totals and
+    # the interpretation say that every count is over the kept sites); qc_removed_positions lists them.
+    removed = np.setdiff1d(truth.positions, axes.positions)
+    row["qc_removed_positions"] = removed.tolist()
+    if len(removed):
+        row["site_qc_removed_sites"] = len(removed)
     automatic = task.requested in (("available",), ("all",))
     if not automatic:
         from ..core.errors import InputError
@@ -247,7 +248,7 @@ def _evaluate_projected(task, reader, truth, founders, phase, recombination):
         scored = evaluate_chromosome(
             ChromosomeInput(task.contig, projected, {}, phase), names, ("family_phase",), parent_counts=counts
         )
-        row.update(scored.chromosome)
+        row.update({key: value for key, value in scored.chromosome.items() if key != "sites"})
         phase_groups.extend(scored.phase_groups)
     elif automatic:
         skipped.append(f"{task.contig}/family_phase")
@@ -257,7 +258,7 @@ def _evaluate_projected(task, reader, truth, founders, phase, recombination):
         scored = evaluate_chromosome(
             ChromosomeInput(task.contig, projected, {}, recombination=recombination), names, ("recombination",)
         )
-        # The phase product owns the scored site count when it exists.
+        # sites stays the truth marker count, as on the native route.
         row.update({key: value for key, value in scored.chromosome.items() if key != "sites"})
     elif automatic:
         skipped.append(f"{task.contig}/recombination")

@@ -21,6 +21,7 @@ from ...engine.runtime import affinity_cpus, memory_pressure
 from ...science.painting import emissions, fidelity
 from ...science.painting.emissions import ArraySource, EmissionBuilder
 from ...science.painting.label_continuity import relabel_component
+from ...science.painting.read_decode import DENSE_MAX_WIDTH
 from ...science.painting.read_inputs import bind_panel_labels
 from ...science.painting.parameters import (
     EMISSION_CACHE_MAX_BYTES, LABEL_ERROR_CORRELATION, READ_STATE_BATCH_BYTES, READ_TABLE_CACHE_BYTES, PaintingParameters,
@@ -85,11 +86,20 @@ def _read_headroom(requested: int) -> int:
         used, limit, available = pressure
         if governor is not None:
             limit = min(limit, governor.limit)
+        # The governor's effective use (MemoryGovernor._sample_pressure): memory_pressure reports no working set
+        # without a memory cgroup, where what the host lacks against the limit is the use to keep the reserve from.
+        used = max(used, limit - available)
     budget = thread_budget()
     affinity = affinity_cpus()
     granted = requested if budget is None else budget.threads()
     headroom = min(available, int(MEMORY_SOFT_FRACTION * limit) - used)
     return max(0, headroom * min(granted, affinity) // affinity)
+
+
+# The dense route keeps a batch at least 1/DENSE_TEAM_FACTOR of the walk's batch: its per-pass chain is 20-80x faster
+# than the site walk at the release designs' width (W = 12, about 100 sites a bin), so it wins whenever it keeps at least
+# a quarter of the walk's parallel width; below that the walk at full width is used.
+DENSE_TEAM_FACTOR = 4
 
 
 def _read_batches(builder, selected, states, bins, samples, requested, extra_strengths, budget):
@@ -109,20 +119,49 @@ def _read_batches(builder, selected, states, bins, samples, requested, extra_str
     build_bytes = builder.sample_bytes(selected, labels, count, 0, search=False) + scalar + masks + chain_bytes
     decode_bytes = builder.sample_bytes(selected, labels, count, extra_strengths) + scalar + masks + chain_bytes
     retained = samples * (fit_bytes + masks)
-    # At full width one build becomes the retained fit input directly. With chunks there can be an
-    # additional copy of the active build, including when some samples need an uncompiled action.
-    full = samples <= maximum and samples * build_bytes <= headroom
-    fits = full or retained + build_bytes <= headroom
-    work = headroom if full or not fits else headroom - retained
-    fit_batch = max(1, min(maximum, work // build_bytes))
-    decode_batch = max(1, min(maximum, headroom // decode_bytes))
-    # Reserve a build even when the fitted actions survive, since a resume or relabel can miss them.
-    reuse = fits and (1 + extra_strengths) * retained + fit_batch * decode_bytes + budget <= headroom
-    if reuse:
-        decode_batch = fit_batch
+    dense_sample = builder.dense_sample_bytes(labels, count) if hasattr(builder, "dense_sample_bytes") else 0
+
+    def sizes(dense):
+        # The batch plan with ``dense`` bytes of compiled bin matrices per sample (0: the site walk). Dense compilation
+        # is lazy (disjoint in time from site_parts' depth-chain transients), so a live dense batch competes with the
+        # retained tapes and chain history rather than stacking on build transients.
+        fit_work = max(build_bytes, fit_bytes + dense + chain_bytes)
+        decode_work = max(decode_bytes, (1 + extra_strengths) * fit_bytes + dense + 2 * chain_bytes)
+        # At full width one build becomes the retained fit input directly. With chunks there can be an
+        # additional copy of the active build, including when some samples need an uncompiled action.
+        full = samples <= maximum and samples * fit_work <= headroom
+        fits = full or retained + fit_work <= headroom
+        work = headroom if full or not fits else headroom - retained
+        fit_batch = max(1, min(maximum, work // fit_work))
+        decode_batch = max(1, min(maximum, headroom // decode_work))
+        # Reserve a build even when the fitted actions survive, since a resume or relabel can miss them.
+        reuse = fits and (1 + extra_strengths) * retained + fit_batch * decode_work + budget <= headroom
+        if reuse:
+            decode_batch = fit_batch
+        return fit_batch, decode_batch, fits, work, reuse
+
+    # Route (results are the same either way, equal to rounding): the dense bin matrices when the class width is at most
+    # DENSE_MAX_WIDTH (above it they are O(K^4) per bin) and they keep the batch, the chain's only parallel axis, at
+    # least 1/DENSE_TEAM_FACTOR of the walk's batch; else the walk at its full batch. The dense bytes are sized against
+    # the task's real headroom here, not a fixed cap, so a batch that fits never falls back silently.
+    walk = sizes(0)
+    width = own + labels
+    route = walk
+    if dense_sample > 0 and width <= DENSE_MAX_WIDTH:
+        dense = sizes(dense_sample)
+        if DENSE_TEAM_FACTOR * min(dense[0], dense[1]) >= min(walk[0], walk[1]):
+            route = dense
+        else:
+            dense_sample = 0
+    else:
+        dense_sample = 0
+    fit_batch, decode_batch, fits, work, reuse = route
+    if hasattr(builder, "dense_limit"):
+        builder.dense_limit = max(fit_batch, decode_batch) * dense_sample
     # A mixed compiled/tape batch can leave unused rows in a coalesced array. Reserve it separately.
     coalesce = max(0, work - retained)
-    return fit_batch, decode_batch, fits, coalesce, reuse
+    dense_budget = max(fit_batch * dense_sample, work - fit_batch * (chain_bytes + scalar)) if dense_sample > 0 else 0
+    return fit_batch, decode_batch, fits, coalesce, reuse, dense_budget
 
 
 def decode_component(
@@ -274,15 +313,21 @@ def decode_component(
         packed = None
     fit_emissions = {} if fit_emissions is None else fit_emissions
     path_fit = fit_emissions.get(float(site_correlation))
-    if path_fit:
-        batches = (batch for start, batch in path_fit.items() if start not in restored)
+    from_fit = bool(path_fit)
+    if from_fit:
+        for done_start in restored:
+            path_fit.pop(done_start, None)
+            for held in fit_emissions.values():
+                if held is not path_fit:
+                    held.pop(done_start, None)
+        batches = (path_fit.pop(start) for start in list(path_fit))
     else:
         batches = _raw_batches(
             states, bins, likelihoods, observed, sites, config, size, emission_builder, robustness_epsilon,
             site_correlation, skip=restored,
         )()
     for raw, batch_eligible, start, stop, informative, batch_observed in batches:
-        if path_fit and thread_budget() is not None:
+        if from_fit and thread_budget() is not None:
             claim_threads()
         confident = None
         scalar = raw.raw if hasattr(raw, "path_only") else raw          # the label emissions (read state: the scalar part)
@@ -291,9 +336,11 @@ def decode_component(
                 informative, bins.starts, site_correlation, confidence_model.site_correlation, group
             )[:, None, :]
             held = fit_emissions.get(float(confidence_model.site_correlation))
-            confident = replace(held[start][0], raw=scaled) if held else (
-                raw.at_confidence(scaled) if hasattr(raw, "path_only") else scaled
-            )
+            if held:
+                held_batch = held.pop(start)[0] if held is not path_fit else raw
+                confident = held_batch.with_raw(scaled)
+            else:
+                confident = raw.at_confidence(scaled) if hasattr(raw, "path_only") else scaled
         label = None
         if label_pass and not label_scaled:
             label = (model, raw)                    # the label-error strength is the path strength
@@ -304,7 +351,8 @@ def decode_component(
             if hasattr(raw, "path_only"):
                 held = fit_emissions.get(float(LABEL_ERROR_CORRELATION))
                 if held:
-                    labelled = replace(held[start][0], raw=labelled)
+                    held_batch = held.pop(start)[0] if held is not path_fit else raw
+                    labelled = held_batch.with_raw(labelled)
                 elif raw.label is None and raw.initial.shape[-1] > 1:
                     raise InvariantError("the emission builder carries no label-error strength (stage_builder)")
                 else:
@@ -488,13 +536,14 @@ def paint_chromosome(
         fit_workspace = READ_STATE_BATCH_BYTES
         hold_fit = None
         reuse = False
+        dense_budget = 0
         fit_emissions = {}
         read_state, _ = _read_state(emission_builder)
         confidence = release_correlation != float(site_correlation)
         def plan(fit_panel):
             states, bins = decoding_grid(fit_panel, config)
             if not bins.n_bins:
-                return batch_samples, batch_samples, None, READ_STATE_BATCH_BYTES, False
+                return batch_samples, batch_samples, None, READ_STATE_BATCH_BYTES, False, 0
             selected = emissions.contig_columns(np.asarray(sites, dtype=np.int64)[states.site_indices], columns)
             return _read_batches(
                 read_state, selected, states, bins, component_likelihoods.shape[0], batch_samples,
@@ -502,9 +551,27 @@ def paint_chromosome(
             )
 
         if read_state is not None:
-            fit_batch, component_batch, hold_fit, fit_workspace, reuse = plan(panel)
+            fit_batch, component_batch, hold_fit, fit_workspace, reuse, dense_budget = plan(panel)
+
+        def _evict_dense(fit_panel):
+            if read_state is None or not fit_emissions or dense_budget <= 0:
+                return
+            states, bins = decoding_grid(fit_panel, config)
+            incoming = component_likelihoods.shape[0] * read_state.dense_sample_bytes(states.n_states, bins.n_bins)
+            if incoming <= 0:
+                return
+            live = sum(
+                b[0].dense_bytes for held in fit_emissions.values() for b in held.values()
+                if hasattr(b[0], "dense_bytes")
+            )
+            if live + incoming > dense_budget:
+                for held in fit_emissions.values():
+                    for batch in held.values():
+                        if hasattr(batch[0], "drop_dense"):
+                            batch[0].drop_dense()
 
         def fit(fit_panel, correlation):
+            _evict_dense(fit_panel)
             held = {}
 
             def keep(batch):
@@ -520,6 +587,7 @@ def paint_chromosome(
                     if hold_fit is None else hold_fit
                 ),
                 emission_builder=builder, fit_workspace_bytes=fit_workspace, emission_sink=keep if reuse else None,
+                dense_budget_bytes=dense_budget if dense_budget > 0 else None,
             )
 
         # Progress records (resume after an interruption): the copying model, the label-continuity outcome and each
@@ -563,7 +631,7 @@ def paint_chromosome(
                 bind_panel_labels(emission_builder, painted, outcome.row_maps, relative=True)
         if label_continuity is None and outcome.accepted and read_state is not None:
             fit_emissions.pop(float(site_correlation), None)
-            fit_batch, component_batch, hold_fit, fit_workspace, reuse = plan(painted)
+            fit_batch, component_batch, hold_fit, fit_workspace, reuse, dense_budget = plan(painted)
         confidence_model = None
         if confidence_correlation is not None and float(confidence_correlation) != float(site_correlation):
             saved = None if progress is None else progress.load(f"c{component_index}/confidence_model")

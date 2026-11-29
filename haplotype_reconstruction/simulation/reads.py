@@ -497,6 +497,7 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
             model.read_length_bp and present is not None and not present.all()
             and (model.foreign_read_share or contamination is not None or duplicate > 0)
         )
+        donor_counts = None
         if model.long_read_mean_bp:
             context = None if inputs.context is None else (inputs.context, inputs.context_strength)
             counts = sample(*args, target, rng, context, present, cohort, contamination=contamination,
@@ -506,6 +507,10 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
                             present=present if in_sampler else None, batch_key=(inputs.seed, i))
         else:
             counts = sample(*args, target, rng)
+            if contamination is not None:
+                # Independent sites: split own vs donor reads before structural thinning/duplications so recipient
+                # deletions retain donor reads and recipient duplications are not double-attenuated by (1 - share)^2.
+                counts, donor_counts = _split_site_contamination(counts, contamination, model, rng)
         if structure is not None and (not structure.present[i].all() or (structure.copies[i] >= 0).any()):
             # Expected reads of one homologue copy (unimpaired depth x sample, site and regional factors); a
             # contaminated library's own copies are the (1 - share) of its molecules that are its own.
@@ -524,10 +529,8 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
                 thin=not model.long_read_mean_bp and not in_sampler,
                 duplicate=duplicate,
             )
-        if contamination is not None and not model.read_length_bp and not model.long_read_mean_bp:
-            # Independent sites: donor reads replace own reads after the structure, so a recipient's deletion keeps
-            # the donor's reads (drawn from the sample's stream after its other draws).
-            counts = _site_contamination(counts, contamination, model, rng)
+        if donor_counts is not None:
+            counts = counts + donor_counts
         if inputs.exogenous_allele is not None:
             exo = model.exogenous_read_share if inputs.exogenous_share is None else float(inputs.exogenous_share[i])
             if exo > 0:
@@ -817,7 +820,8 @@ def _fragment_envelopes(positions, target, lo, span, f_max):
 
 def _site_sample(hap0, hap1, positions, depth, model, factor, site_factor, rng):
     """REF/ALT counts int64[L, 2] of one sample under the independent-site sampler, from its own stream (a
-    contaminated library's donor reads are applied after the structure: _site_contamination)."""
+    contaminated library's own reads are split from its donor reads before the structure, and the donor reads are
+    added after it: _split_site_contamination)."""
     sites = len(hap0)
     width = int(sites * model.dropout_fraction)
     lam = np.full(sites, depth * factor / (1 - width / sites))
@@ -840,18 +844,27 @@ def _site_sample(hap0, hap1, positions, depth, model, factor, site_factor, rng):
     return np.stack((counts - alt, alt), axis=-1).astype(np.int64, copy=False)
 
 
-def _site_contamination(counts, contamination, model, rng):
-    """Independent sites: each read of a contaminated library is replaced by a donor read with probability its share
-    (binomial replacement, the kept own reads hypergeometric, donor reads at the donor's genotype law)."""
+def _split_site_contamination(counts, contamination, model, rng):
+    """Independent sites: split a library's reads into kept own reads and replacement donor reads."""
     share, _, d0, d1 = contamination
     counts = np.asarray(counts, dtype=np.int64)
     depth, alt = counts.sum(axis=1), counts[:, 1]
     replaced = rng.binomial(depth, share)
-    own_alt = rng.hypergeometric(alt, depth - alt, depth - replaced)
+    own_depth = depth - replaced
+    own_alt = rng.hypergeometric(alt, depth - alt, own_depth)
     dosage = d0.astype(np.int64) + d1
     p_alt = np.choose(dosage, (model.error_rate, model.heterozygote_alt_probability, 1 - model.error_rate))
-    alt = own_alt + rng.binomial(replaced, p_alt)
-    return np.stack((depth - alt, alt), axis=-1)
+    donor_alt = rng.binomial(replaced, p_alt)
+    own = np.stack((own_depth - own_alt, own_alt), axis=-1)
+    donor = np.stack((replaced - donor_alt, donor_alt), axis=-1)
+    return own, donor
+
+
+def _site_contamination(counts, contamination, model, rng):
+    """Independent sites: each read of a contaminated library is replaced by a donor read with probability its share
+    (binomial replacement, the kept own reads hypergeometric, donor reads at the donor's genotype law)."""
+    own, donor = _split_site_contamination(counts, contamination, model, rng)
+    return own + donor
 
 
 def _batch_size(bases_per_read, sites, span):

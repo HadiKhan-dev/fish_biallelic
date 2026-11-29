@@ -142,7 +142,7 @@ def write_founder_vcf(
     panels = [(np.asarray(positions, dtype=np.int64), np.asarray(calls, dtype=np.int8)) for positions, calls in panels]
     blocks = founder_values(sites, panels, release_segments)
     columns = [vcf_column(component, row) for component, (_, calls) in enumerate(panels) for row in range(len(calls))]
-    length = int(sites.positions[-1]) if synthetic else sites.contig_length
+    length = (int(sites.positions[-1]) if len(sites.positions) else 0) if synthetic else sites.contig_length
     header = (
         FILEFORMAT
         + "##source=haplotype-reconstruction\n"

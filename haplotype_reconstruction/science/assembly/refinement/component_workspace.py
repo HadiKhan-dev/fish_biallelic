@@ -30,14 +30,13 @@ from haplotype_reconstruction.core.kernels import kernel
 from haplotype_reconstruction.science.shared.emissions import (
     CENTER,
     centred_likelihoods,
-    pair_code,
     predictive_likelihood,
     robust_log_likelihood,
 )
 
 from ..pairs import emission_pair_index as pair_index
 from .capabilities import EvidenceWindows
-from .objective import SWITCH_PENALTY
+from .objective import SWITCH_PENALTY, pair_code7
 from .overloads import overloads_for
 from .parameters import DEFAULT_GENOTYPE_ERROR, DEFAULT_RESET_RATE, MAP_PROBABILITY_FLOOR
 from .window import (
@@ -47,19 +46,19 @@ from .window import (
 
 
 @kernel(overloads=overloads_for(__name__, "binned_emissions"), cache=True, parallel=True, nogil=True)
-def binned_emissions(evidence, offsets, alleles, keeps, full, bin_size, outputs):
+def binned_emissions(evidence, offsets, leaves, keeps, full, bin_size, outputs):
     """Binned surrogate emissions of every block and pair of its local rows, into the zeroed
     outputs[b] float64 (S, R_b(R_b + 1)/2, bins_b) (symmetric in the two rows).
 
     The model of the join's binned scorer: per kept site with informative evidence the robust
     emission max(log(0.99 P + 0.01/3), -2) - log(1/3), P the pair's genotype likelihood (hard
     dosage when every row of the block is called at its kept sites, else the predictive pair codes
-    with unknown alleles marginalised; prepared panels are atomic, so only a row paired with itself
-    shares an unknown allele), summed over the sites of each bin of bin_size block sites."""
+    with unknown alleles marginalised using the same latent identities as the exact score), summed
+    over the sites of each bin of bin_size block sites."""
     samples = len(evidence)
-    for task in prange(len(alleles) * samples):
+    for task in prange(len(leaves) * samples):
         block, sample = (task // samples, task % samples)
-        local = alleles[block]
+        local = leaves[block]
         kept = keeps[block]
         out = outputs[block]
         logs = np.empty(7, np.float64)
@@ -84,7 +83,7 @@ def binned_emissions(evidence, offsets, alleles, keeps, full, bin_size, outputs)
                     if full[block]:
                         code = local[first, site] + local[second, site]
                     else:
-                        code = pair_code(local[first, site], local[second, site], first == second)
+                        code = pair_code7(local[first, site], local[second, site])
                     value = logs[code]
                     bin_index = site // bin_size
                     out[sample, pair_index(first, second), bin_index] += value
@@ -248,17 +247,16 @@ class ComponentWorkspace:
         return self.samples if self.count_samples is None else len(self.count_samples)
 
     def _binned_emissions(self):
-        alleles, keeps, outputs, full = List(), List(), List(), []
+        keeps, outputs, full = List(), List(), []
         for panel in self.panels:
             kept = np.asarray(panel.kept, np.bool_)
             called = panel.inference >= 0
             full.append(bool(np.all(called[:, kept])))
             keeps.append(np.ascontiguousarray(kept & np.any(called, axis=0)))
-            alleles.append(np.ascontiguousarray(panel.inference, np.int8))
             bins = (panel.sites + self.bin_size - 1) // self.bin_size
             outputs.append(np.zeros((self.samples, panel.rows * (panel.rows + 1) // 2, bins), np.float64))
         binned_emissions(
-            self.evidence, self.offsets, alleles, keeps, np.asarray(full, np.bool_), self.bin_size, outputs
+            self.evidence, self.offsets, self.leaves, keeps, np.asarray(full, np.bool_), self.bin_size, outputs
         )
         return list(outputs)
 

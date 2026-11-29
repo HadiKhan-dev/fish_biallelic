@@ -119,17 +119,17 @@ _CODEC_BYTES_PER_THREAD = 1 << 20
 idle_cpus = lambda: 0  # noqa: E731
 
 
-def _codec_threads(nthreads, raw_bytes):
+def _codec_threads(nthreads, raw_bytes, *, borrow=True):
     """Threads for one Blosc call on ``raw_bytes``: the caller's count plus any idle CPUs it may borrow, at most one
     per _CODEC_BYTES_PER_THREAD."""
     limit = int(raw_bytes) // _CODEC_BYTES_PER_THREAD
     requested = int(nthreads)
-    if limit > requested:
+    if borrow and limit > requested:
         requested += idle_cpus()
     return max(1, min(requested, limit))
 
 
-def _compress(raw, nthreads, clevel):
+def _compress(raw, nthreads, clevel, *, borrow=True):
     # A packed group may end with int8 calls and have an odd byte length. Blosc2 4.5.1 emits unreadable all-zero
     # special chunks when that length is not divisible by its default eight-byte element size. Keep the
     # established shuffle for aligned chunks; otherwise compress as bytes.
@@ -140,7 +140,7 @@ def _compress(raw, nthreads, clevel):
     return blosc2.compress2(
         raw,
         cparams=blosc2.CParams(
-            nthreads=_codec_threads(nthreads, size),
+            nthreads=_codec_threads(nthreads, size, borrow=borrow),
             clevel=clevel,
             codec=blosc2.Codec.ZSTD,
             typesize=typesize,
@@ -148,7 +148,7 @@ def _compress(raw, nthreads, clevel):
     )
 
 
-def _decompress_into(blob, destination, nthreads, context):
+def _decompress_into(blob, destination, nthreads, context, *, borrow=True):
     blosc2 = _blosc()
 
     try:
@@ -164,7 +164,9 @@ def _decompress_into(blob, destination, nthreads, context):
         )
     try:
         blosc2.decompress2(
-            blob, dst=destination, dparams=blosc2.DParams(nthreads=_codec_threads(nthreads, destination_size))
+            blob,
+            dst=destination,
+            dparams=blosc2.DParams(nthreads=_codec_threads(nthreads, destination_size, borrow=borrow)),
         )
     except Exception as error:
         raise ValueError(f"corrupt checkpoint: cannot decompress {context}") from error
@@ -232,14 +234,20 @@ class _ChunkPipeline:
             return
         if self.pool is None:
             self.pool = ThreadPoolExecutor(max_workers=self.cpus)
-        floor, remainder = divmod(self.free_cpus, count)
+        # Divide the single idle-CPU borrow across all concurrent chunk workers rather than letting
+        # each worker independently add the full idle_cpus() inside _codec_threads.
+        slot_floor, slot_rem = divmod(self.free_cpus, count)
+        in_flight = sum(blosc_t for _, _, blosc_t in self.active.values())
+        avail_blosc = max(count, self.cpus + max(0, int(idle_cpus())) - in_flight)
+        blosc_floor, blosc_rem = divmod(avail_blosc, count)
         for index in range(count):
             entry = self.queued.popleft()
-            threads = floor + (index < remainder)
-            future = self.pool.submit(entry["function"], *entry["args"], nthreads=threads)
+            slot_threads = slot_floor + (index < slot_rem)
+            blosc_threads = blosc_floor + (index < blosc_rem)
+            future = self.pool.submit(entry["function"], *entry["args"], nthreads=blosc_threads, borrow=False)
             entry["future"] = future
-            self.active[future] = (entry, threads)
-            self.free_cpus -= threads
+            self.active[future] = (entry, slot_threads, blosc_threads)
+            self.free_cpus -= slot_threads
 
     def _consume(self, entry):
         entry["consume"](entry["future"].result())
@@ -249,8 +257,8 @@ class _ChunkPipeline:
         for future in tuple(self.active):
             if not future.done():
                 continue
-            entry, threads = self.active.pop(future)
-            self.free_cpus += threads
+            entry, slot_threads, _blosc_threads = self.active.pop(future)
+            self.free_cpus += slot_threads
             # Surface a failed chunk promptly even if ordered writes still wait on an earlier chunk; the record
             # is never completed.
             future.result()
@@ -286,8 +294,8 @@ class _ChunkPipeline:
             _PARALLEL_READ_LOCK.release()
 
 
-def _compress_checked(raw, clevel, nthreads):
-    compressed = _compress(raw, nthreads, clevel)
+def _compress_checked(raw, clevel, nthreads, *, borrow=True):
+    compressed = _compress(raw, nthreads, clevel, borrow=borrow)
     return raw.nbytes, compressed, zlib.crc32(compressed)
 
 
@@ -493,7 +501,7 @@ def _read_exact(handle, size, context):
     return data
 
 
-def _read_chunk_at(fd, payload_offset, compressed_size, checksum, destination, context, nthreads):
+def _read_chunk_at(fd, payload_offset, compressed_size, checksum, destination, context, nthreads, *, borrow=True):
     """Read and check one independent chunk without changing the parser's offset."""
     compressed = bytearray(compressed_size)
     view = memoryview(compressed)
@@ -505,7 +513,7 @@ def _read_chunk_at(fd, payload_offset, compressed_size, checksum, destination, c
         offset += count
     if zlib.crc32(compressed) != checksum:
         raise ValueError(f"corrupt checkpoint: {context} checksum mismatch")
-    _decompress_into(compressed, destination, nthreads, context)
+    _decompress_into(compressed, destination, nthreads, context, borrow=borrow)
 
 
 class _ChunkReader:
@@ -808,9 +816,23 @@ def decode_items(
             backing = memoryview(
                 _read_chunks(handle, total, n_chunks, metadata_offset, nthreads, "buffer group", out=destination)
             )
+            # Detach selected buffers from a multi-buffer packed group so callers holding one item
+            # (e.g. one sample out of a 130 MiB packed group) do not pin the entire decompressed group.
+            selected_bytes = sum(
+                size for index, (size, _readonly) in zip(indices, descriptors, strict=False) if index in needed
+            )
+            detach = len(descriptors) > 1 and selected_bytes < total
             for index, (size, readonly), offset in zip(indices, descriptors, offsets, strict=False):
-                view = backing[offset : offset + size]
+                if index not in needed:
+                    continue
+                if detach:
+                    copy = _aligned_buffer(size)
+                    view = memoryview(copy)
+                    view[:] = backing[offset : offset + size]
+                else:
+                    view = backing[offset : offset + size]
                 buffers[index] = view.toreadonly() if readonly else view
+            del backing
         result = selected(buffers)
         for key, target in out.items():
             if not np.shares_memory(result[key], target):

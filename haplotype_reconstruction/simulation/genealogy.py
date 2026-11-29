@@ -376,13 +376,15 @@ def _reattach(n, root, lam, pp, ps, pz, rng, parent, left, right, time, npop):
         n, root, lam, pp, ps, pz, rng, parent, left, right, time, npop, order, counts, targets)[0]
 
 
-@kernel(overloads=((nb.int64, nb.float64, _IR, _FR, _FR, _G, _FR, _BR, _FR, _FR,
+@kernel(overloads=((nb.int64, nb.float64, _IR, _FR, _FR, _G, _FR, _BR, _FR, _FR, _FR, _FR,
                     nb.boolean, nb.int64, nb.int64, *_TREE),), cache=True)
 def _traverse(root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
-              record, block, ceiling, parent, left, right, time, npop):
+              seg_bp, site_bp, record, block, ceiling, parent, left, right, time, npop):
     n, L = carried.shape[1], len(site_x)
     cap = min(block, ceiling) if record else 0
     rx, rs = np.empty(cap), np.empty(cap)
+    by_bp = len(seg_bp) > 0
+    rb = np.empty(cap if by_bp else 0)
     out = np.zeros((n, L), np.int8)
     stack = np.empty(len(parent), np.int64)
     postorder = np.empty(len(parent), np.int64)
@@ -392,6 +394,7 @@ def _traverse(root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
     topology_changed = tree_changed = below_changed = masses_changed = True
     lam, sep = 0.0, 0.0
     x, k, cuts, nrec = 0.0, 0, 0, 0
+    bp = -np.inf
     j = np.int64(0)
     while True:
         if topology_changed:
@@ -409,6 +412,18 @@ def _traverse(root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
         change = min(length, x + rng.exponential(1.0 / lam)) if length > x else length
         while True:
             x1 = min(change, seg_x[j + 1])
+            carry_boundary = x1 == seg_x[j + 1]
+            tree_boundary = x1 == change
+            bp1 = np.inf
+            if by_bp:
+                # A tree change at a plateau precedes its markers. The terminal
+                # tree, in contrast, includes all physical bases at length.
+                tree_bp = np.inf if change == length else -np.inf
+                bp1 = tree_bp if tree_boundary else seg_bp[j + 1]
+                if carry_boundary:
+                    bp1 = min(bp1, seg_bp[j + 1])
+                tree_boundary = tree_boundary and bp1 == tree_bp
+                carry_boundary = carry_boundary and bp1 == seg_bp[j + 1]
             if masses_changed:
                 _masses_into(
                     n, root, parent, left, right, time, carried, j, postorder, below, masses, np.bool_(below_changed))
@@ -422,9 +437,18 @@ def _traverse(root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
                     nx, ns = np.empty(newcap), np.empty(newcap)
                     nx[:nrec], ns[:nrec] = rx, rs
                     rx, rs, cap = nx, ns, newcap
+                    if by_bp:
+                        nbp = np.empty(newcap)
+                        nbp[:nrec] = rb
+                        rb = nbp
                 rx[nrec], rs[nrec] = x, sep
+                if by_bp:
+                    rb[nrec] = bp
                 nrec += 1
-            while k < L and (site_x[k] < x1 or x1 == length):
+            while k < L and (
+                site_x[k] < x1
+                or (site_x[k] == x1 and site_bp[k] < bp1 if by_bp else x1 == length)
+            ):
                 if sep <= 0:
                     raise ValueError('mutation requested where separating length S is zero')
                 pick = _positive_choice(masses, branch_u[k] * sep)
@@ -440,14 +464,14 @@ def _traverse(root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
                         top += 1
                         stack[top] = right[v]
                 k += 1
-            x = x1
-            if x1 >= seg_x[j + 1] and j < len(seg_x) - 2:
+            x, bp = x1, bp1
+            if carry_boundary and j < len(seg_x) - 2:
                 j += 1
                 for c in range(n):
                     if carried[j, c] != carried[j - 1, c]:
                         below_changed = masses_changed = True
                         break
-            if x1 >= change or x1 >= length:
+            if tree_boundary:
                 break
         if change >= length:
             break
@@ -460,10 +484,10 @@ def _traverse(root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
             topology_changed = below_changed = True
     if k != L:
         raise AssertionError('not every requested mutation site was consumed')
-    return rx[:nrec].copy(), rs[:nrec].copy(), cuts, out, _summary(n, root, parent, left, right, time)
+    return rx[:nrec].copy(), rs[:nrec].copy(), cuts, out, _summary(n, root, parent, left, right, time), rb[:nrec].copy()
 
 
-def _inputs(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, site_x, u):
+def _inputs(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, site_x, u, seg_bp=None):
     lp, pp, ps, pz = validate_population_tree(leaf_pop, pop_parent, pop_split, pop_size)
     if not isinstance(rng, np.random.Generator):
         raise InputError('genealogy requires a numpy Generator')
@@ -474,8 +498,11 @@ def _inputs(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carri
         raise InputError('contig length must be finite and nonnegative (Morgans)')
     if sx.ndim != 1 or len(sx) < 2 or sx[0] != 0 or sx[-1] != length or np.any(~np.isfinite(sx)):
         raise InputError('carried-set boundaries must span [0, length] in relative Morgans')
-    if (length > 0 and np.any(np.diff(sx) <= 0)) or (length == 0 and len(sx) != 2):
-        raise InputError('carried-set boundaries must increase; a zero-length extent uses [0, 0]')
+    if seg_bp is None:
+        if (length > 0 and np.any(np.diff(sx) <= 0)) or (length == 0 and len(sx) != 2):
+            raise InputError('carried-set boundaries must increase; a zero-length extent uses [0, 0]')
+    elif np.any(np.diff(sx) < 0) or seg_bp.shape != sx.shape or np.any(np.diff(seg_bp) <= 0):
+        raise InputError('carried-set bounds must increase physically and be nondecreasing in Morgans')
     if car.shape != (len(sx) - 1, len(lp)):
         raise InputError('carried must have shape (intervals, sample leaves)')
     if sites.ndim != 1 or uniforms.shape != sites.shape or np.any(~np.isfinite(sites)) or np.any(np.diff(sites) < 0):
@@ -486,9 +513,14 @@ def _inputs(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carri
     return lp, pp, ps, pz, length, sx, car, sites, uniforms
 
 
-def _run(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, site_x, u, record):
+def _run(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, site_x, u, record,
+         *, seg_bp=None, site_bp=None):
     lp, pp, ps, pz, length, sx, car, sites, uniforms = _inputs(
-        leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, site_x, u)
+        leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, site_x, u, seg_bp)
+    boundaries = frozen_array([] if seg_bp is None else seg_bp, np.float64)
+    positions = frozen_array([] if site_bp is None else site_bp, np.float64)
+    if len(boundaries) and positions.shape != sites.shape:
+        raise InputError('physical and genetic site axes must match')
     n = len(lp)
     parent, left, right = (np.full(2 * n - 1, -1, np.int64) for _ in range(3))
     time, npop = np.zeros(2 * n - 1), np.zeros(2 * n - 1, np.int64)
@@ -501,7 +533,7 @@ def _run(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried,
             raise InputError(f'first-tree length {first[1]} generations x contig length {length} Morgans '
                              f'= work proxy {proxy}; limit {GENEALOGY_WORK_LIMIT}')
         result = _traverse(root, length, pp, ps, pz, rng, sx, car, sites, uniforms,
-                           record, GENEALOGY_RECORD_BLOCK, GENEALOGY_INTERVAL_LIMIT,
+                           boundaries, positions, record, GENEALOGY_RECORD_BLOCK, GENEALOGY_INTERVAL_LIMIT,
                            parent, left, right, time, npop)
     except ValueError as error:
         if 'interval record reached' in str(error):
@@ -518,19 +550,27 @@ def separating_length(leaf_pop, pop_parent, pop_split, pop_size, length, rng, se
     are relative Morgans; the last interval includes length, even if length is zero.
     """
     empty = np.empty(0)
-    (starts, S, cuts, _, _), _ = _run(leaf_pop, pop_parent, pop_split, pop_size, length,
-                                    rng, seg_x, carried, empty, empty, True)
-    return starts, S, cuts
+    result, _ = _run(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, empty, empty, True)
+    return result[0], result[1], result[2]
 
 
-def mutations(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, site_x, u):
+def separating_intervals_by_bp(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, seg_bp):
+    """Pass 1 for a plateau whose carried set varies by bp: genetic starts, lengths and physical tie-breaks."""
+    empty = np.empty(0)
+    result, _ = _run(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, empty, empty, True,
+                     seg_bp=seg_bp)
+    return result[0], result[1], result[5]
+
+
+def mutations(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, site_x, u,
+              *, seg_bp=None, site_bp=None):
     """Pass 2: int8[n,L] derived alleles, after the caller restores the pass-1 RNG state.
 
     Equal site coordinates are legal (flat maps). An S=0 site is an InputError;
     every supplied site is consumed. Reference orientation belongs to the caller.
     """
     result, _ = _run(leaf_pop, pop_parent, pop_split, pop_size,
-                     length, rng, seg_x, carried, site_x, u, False)
+                     length, rng, seg_x, carried, site_x, u, False, seg_bp=seg_bp, site_bp=site_bp)
     return result[3]
 
 

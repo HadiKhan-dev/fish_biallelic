@@ -123,7 +123,8 @@ class SearchSummary:
     search_incomplete: a tied class was omitted or canonically truncated, or a whole candidate component was omitted.
     omissions: dictionaries with kind, cause, count, scope and count_kind (exact or lower_bound).
         kind is tie_class_at_budget, tie_class_truncated (gauge cuts cut canonically at their budget),
-        or ranked_truncation. Ordinary lower-ranked truncations are recorded but do not set search_incomplete
+        backstop (a changed leading class left unscored at the exact-score backstop: a search limit), or
+        ranked_truncation. Ordinary lower-ranked truncations are recorded but do not set search_incomplete
         or limits.
     unresolved: no scored incumbent exists; release an empty panel only in this case.
     archive_max_k: largest K ever added to the archive, even if subsequently pruned.
@@ -492,7 +493,7 @@ class SearchState:
                     len(novel),
                     f"K={k} leading NLL class",
                     token=keys,
-                    kind="ranked_truncation",
+                    kind="backstop",
                 )
                 stopped = True
                 continue
@@ -653,6 +654,7 @@ class SearchState:
                 generated.extend(result.children)
                 births.extend(result.children)
                 omissions.extend(contextual_omissions(result.omissions, parent.k, phase))
+        before_refresh_omissions = len(self.omissions)
         self.archive.add(deduplicate(generated, reverse=self.reverse))
         if self.refresh(parent_k):
             local_limits.append("exact_score_tie_class_at_budget")
@@ -698,6 +700,11 @@ class SearchState:
             self.archive.add(paired)
             if self.refresh(parent_k):
                 local_limits.append("exact_score_tie_class_at_budget")
+        local_limits.extend(
+            item["cause"]
+            for item in self.omissions[before_refresh_omissions:]
+            if item.get("kind") != "ranked_truncation"
+        )
         self.omissions.extend(cast(list[Omission], omissions))
         local_limits.extend(item["cause"] for item in omissions if item.get("kind") != "ranked_truncation")
         complete = self.ordinary_complete if phase == "ordinary" else self.residual_complete
@@ -805,7 +812,14 @@ class SearchState:
             and key in self.residual_expanded
             and self.ordinary_complete.get(key, False)
             and self.residual_complete.get(key, False)
-            and all(best_k + offset in self.scores for offset in offsets)
+            and all(
+                best_k + offset in self.scores
+                and (
+                    not (group := self.archive.first_class(best_k + offset))
+                    or tuple(sorted(panel.key for panel in group)) == self.scored_class_keys.get(best_k + offset)
+                )
+                for offset in offsets
+            )
             and key in self.no_improvement
             and not unique_limits
             and not self.mean_field_failed

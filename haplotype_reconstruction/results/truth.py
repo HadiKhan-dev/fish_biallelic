@@ -140,6 +140,14 @@ def _projection_indices(truth, positions, sample_ids):
     return names, sites, rows, columns
 
 
+def _project_markers(columns, original):
+    """Map sorted marker indices onto the projected site axis, dropping removed sites."""
+    projected = np.searchsorted(columns, original)
+    valid = projected < len(columns)
+    projected, original = projected[valid], original[valid]
+    return projected[columns[projected] == original]
+
+
 def project_truth(truth: ContigTruth, positions, sample_ids) -> ContigTruth:
     """Project shared truth by identifiers, including its marker-index records.
 
@@ -165,11 +173,7 @@ def project_truth(truth: ContigTruth, positions, sample_ids) -> ContigTruth:
     for row in rows:
         for slot in (0, 1):
             first, stop = truth.flips.offsets[2 * row + slot : 2 * row + slot + 2]
-            original = truth.flips.markers[first:stop]
-            projected = np.searchsorted(columns, original)
-            valid = projected < len(columns)
-            projected, original = projected[valid], original[valid]
-            markers.extend(projected[columns[projected] == original].tolist())
+            markers.extend(_project_markers(columns, truth.flips.markers[first:stop]).tolist())
             offsets.append(len(markers))
     payload["flips"] = dict(offsets=np.asarray(offsets, np.int64), markers=np.asarray(markers, np.int64))
     crossovers = truth.crossovers
@@ -192,6 +196,42 @@ def project_truth(truth: ContigTruth, positions, sample_ids) -> ContigTruth:
         payload["missed"] = truth.missed[rows][:, columns]
     if truth.systematic_site is not None:
         payload["systematic_site"] = truth.systematic_site[columns]
+    if truth.structure is not None:
+        structure = truth.structure
+        switch_offsets, switches = [0], []
+        for i in chosen:
+            first, stop = structure.switch_offsets[i : i + 2]
+            switches.extend(structure.switch_positions[first:stop].tolist())
+            switch_offsets.append(len(switches))
+        paralog_offsets, paralog_sites = [0], []
+        for v in range(len(structure.paralog_offsets) - 1):
+            first, stop = structure.paralog_offsets[v : v + 2]
+            paralog_sites.extend(_project_markers(columns, structure.paralog_sites[first:stop]).tolist())
+            paralog_offsets.append(len(paralog_sites))
+        payload["structure"] = dict(
+            payload["structure"],
+            sample_carries=structure.sample_carries[rows],
+            switch_offsets=np.asarray(switch_offsets, np.int64),
+            switch_positions=np.asarray(switches, np.float64),
+            paralog_offsets=np.asarray(paralog_offsets, np.int64),
+            paralog_sites=np.asarray(paralog_sites, np.int64),
+            collapsed_copies=(
+                structure.collapsed_copies[rows] if structure.collapsed_copies.shape[0] else structure.collapsed_copies
+            ),
+            collapsed_psv_sites=_project_markers(columns, structure.collapsed_psv_sites).astype(np.int64),
+        )
+    if truth.injected_alleles is not None:
+        payload["injected_alleles"] = truth.injected_alleles[rows][:, columns]
+    if truth.injected_mask is not None:
+        payload["injected_mask"] = truth.injected_mask[rows][:, columns]
+    if truth.contamination_share is not None:
+        payload["contamination_share"] = truth.contamination_share[rows]
+    if truth.contamination_donor is not None:
+        payload["contamination_donor"] = tuple(truth.contamination_donor[i] for i in rows)
+    if truth.duplicate_rate is not None:
+        payload["duplicate_rate"] = truth.duplicate_rate[rows]
+    if truth.library_error_factor is not None:
+        payload["library_error_factor"] = truth.library_error_factor[rows]
     return truth_from_record(payload)
 
 

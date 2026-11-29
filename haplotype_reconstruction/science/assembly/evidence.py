@@ -68,7 +68,16 @@ def _fill_views(likelihoods, observed, kept, cohort, epsilon, allele_misread, ne
             l1 = likelihoods[sample, site, 1]
             l2 = likelihoods[sample, site, 2]
             q0, q2 = np.float64(cohort[sample, site, 0]), np.float64(cohort[sample, site, 1])
-            background = q0 * l0 + ((1.0 - q0) - q2) * l1 + q2 * l2
+            q1 = (1.0 - q0) - q2
+            if q1 < 0.0:
+                q1 = 0.0
+            background = q0 * l0 + q1 * l1 + q2 * l2
+            if background <= 0.0:
+                seen[sample, site] = False
+                for genotype in range(3):
+                    neutral[sample, site, genotype] = 1.0
+                    scoring[sample, site, genotype] = 1.0
+                continue
             retained = misread_unordered(l0, l1, l2, allele_misread)
             for genotype in range(3):
                 value = keep * retained[genotype] / background + epsilon

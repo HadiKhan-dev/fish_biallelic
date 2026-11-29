@@ -37,6 +37,11 @@ __all__ = ["ReadEmissions", "chain_statistics", "label_paths", "decode_candidate
 # benchmark's designs). Below this size its decoders apply dense per-pair bin matrices compiled once from the same tape
 # (read_operator.dense_walk), equal to the walk up to rounding; larger batches keep the walk.
 DENSE_READ_BYTES = 16 << 30
+# The dense route stores a W x W matrix per unordered label pair and bin (W = own classes + labels): O(K^4) memory per
+# bin, and compiling it walks each bin once per class (W walks). The site walk is O(K^3) per bin. Above this class
+# width (at most 19 labels beside the 5 own classes; the release designs have W = 12) every chain keeps the walk, so no
+# painting route exceeds O(K^3) (AGENTS 2.5).
+DENSE_MAX_WIDTH = 24
 
 
 @dataclass(frozen=True)
@@ -60,6 +65,9 @@ class ReadEmissions:
 
     operator: tuple | None = None   # site tape (empty when compiled), exponent, extended entry law
     bypass: np.ndarray | None = None  # bool[N], rows supported on class zero alone by design
+    # Bytes this batch's dense bin matrices may take (stages.painting.compute._read_batches sizes it with the batch;
+    # 0 keeps the site walk). Results are the same either way (equal to rounding).
+    dense_limit: int = DENSE_READ_BYTES
 
     @cached_property
     def _projection(self):
@@ -78,12 +86,50 @@ class ReadEmissions:
     def read_log(self):
         return self._projection[1]
 
+    def _copy_cache(self, target: ReadEmissions) -> ReadEmissions:
+        """Carry already-computed read-operator caches onto a view with identical operator and log scales."""
+        for name in ("_dense", "_projection"):
+            if name in self.__dict__:
+                target.__dict__[name] = self.__dict__[name]
+        return target
+
+    def with_raw(self, scaled_raw: np.ndarray) -> ReadEmissions:
+        """Replace only the scalar label emissions, preserving compiled dense matrices and projections."""
+        return self._copy_cache(replace(self, raw=scaled_raw))
+
+    def drop_dense(self) -> None:
+        """Release cached dense bin matrices while keeping the compact site tape for later reuse."""
+        self.__dict__.pop("_dense", None)
+
+    @property
+    def dense_bytes(self) -> int:
+        """Bytes currently held in the cached dense bin matrices (0 if uncompiled or not applicable)."""
+        cached = self.__dict__.get("_dense")
+        if cached is None:
+            return 0
+        return int(cached[0].nbytes + cached[1].nbytes)
+
+    @property
+    def estimated_dense_bytes(self) -> int:
+        """Bytes that compiling `_dense` would allocate for this batch (0 if already compiled or ineligible)."""
+        if "_dense" in self.__dict__ or self.operator is None:
+            return 0
+        tape, _, initial = self.operator
+        if not tape[0].size or tape[12].shape[0] != self.raw.shape[0]:
+            return 0
+        if initial.shape[1] > DENSE_MAX_WIDTH:
+            return 0
+        # W x W matrices and one log gauge per pair and bin (ReadEmissionBuilder.dense_sample_bytes per sample)
+        n_bytes = int(tape[12].shape[0] * len(tape[2]) * len(tape[0]) * (initial.shape[1] ** 2 + 1) * 8)
+        return n_bytes if n_bytes <= self.dense_limit else 0
+
     def _at_strength(self, scaled_raw, build):
         if build is None:
-            return replace(self.path_only(), raw=scaled_raw)
+            return self.path_only().with_raw(scaled_raw)
         read, read_log, operator = build()
         return ReadEmissions(
             scaled_raw, read, read_log, self.initial, self.minor, operator=operator, bypass=self.bypass,
+            dense_limit=self.dense_limit,
         )
 
     def at_confidence(self, scaled_raw):
@@ -94,7 +140,7 @@ class ReadEmissions:
 
     def path_only(self):
         """Drop deferred strengths when holding the batch for repeated copying fits."""
-        return replace(self, confidence=None, label=None)
+        return self._copy_cache(replace(self, confidence=None, label=None))
 
     @property
     def matrix_width(self):
@@ -112,7 +158,8 @@ class ReadEmissions:
             operator = (tape, exponent, np.empty((samples, entry.shape[1])))
         shift = None if self.read_shift is None else np.empty_like(read_log)
         bypass = None if self.bypass is None else np.empty(samples, dtype=np.bool_)
-        return ReadEmissions(raw, read, read_log, own, self.minor, read_shift=shift, operator=operator, bypass=bypass)
+        return ReadEmissions(raw, read, read_log, own, self.minor, read_shift=shift, operator=operator, bypass=bypass,
+                             dense_limit=self.dense_limit)
 
     def copy_fit_slice(self, batch, start, stop):
         """Fill a range of the fit buffer and return its view for a possible mixed-width fit."""
@@ -135,19 +182,21 @@ class ReadEmissions:
         bypass = None if self.bypass is None else self.bypass[rows]
         if bypass is not None:
             bypass[:] = batch.bypass
-        return ReadEmissions(raw, read, log, own, self.minor, read_shift=shift, operator=operator, bypass=bypass)
+        return ReadEmissions(raw, read, log, own, self.minor, read_shift=shift, operator=operator, bypass=bypass,
+                             dense_limit=self.dense_limit)
 
     @cached_property
     def _dense(self):
         """(read, read_log) with the foreign axis's bin actions as dense float64 matrices, or None (no tape, a
-        compiled batch, a tape whose sample axis differs from the emissions', or above DENSE_READ_BYTES)."""
+        compiled batch, a tape whose sample axis differs from the emissions', a class width above DENSE_MAX_WIDTH, or
+        above the batch's dense_limit): None keeps the site walk, the same linear maps."""
         if self.operator is None:
             return None
         tape, exponent, initial = self.operator
         if not tape[0].size or tape[12].shape[0] != self.raw.shape[0]:
             return None
         samples, pairs, bins, width = tape[12].shape[0], len(tape[2]), len(tape[0]), initial.shape[1]
-        if samples * pairs * bins * width * width * 8 > DENSE_READ_BYTES:
+        if width > DENSE_MAX_WIDTH or samples * pairs * bins * (width * width + 1) * 8 > self.dense_limit:
             return None
         matrices, gauge = dense_walk(tape, exponent)
         return matrices, self._read_log + gauge
@@ -181,7 +230,7 @@ def _maps(tracks, n_labels):
 
 
 def chain_statistics(emissions: ReadEmissions, tracks, capable, theta, a, b, eligible, *, want_masses=False,
-                     emission_masses=False, label_masses=False, bin_likelihood=False):
+                     emission_masses=False, label_masses=False, bin_likelihood=False, need_stats=True):
     """fidelity.chain_statistics with the read classes carried (same outputs)."""
     capable = np.ascontiguousarray(capable, dtype=np.int64)
     n_labels = len(capable)
@@ -193,7 +242,7 @@ def chain_statistics(emissions: ReadEmissions, tracks, capable, theta, a, b, eli
         tracks.labels, tracks.fidelity, tracks.error_of, capable, initial_log(tracks, capable, a, b),
         np.require(theta, dtype=np.float64, requirements=("C", "W")), float(a), float(b),
         np.ascontiguousarray(eligible, dtype=np.bool_), bool(want_masses), bool(emission_masses), bool(label_masses),
-        bool(bin_likelihood), tape=tape, exponent=exponent,
+        bool(bin_likelihood), tape=tape, exponent=exponent, need_stats=bool(need_stats),
     )
     return result if bin_likelihood else result[:11]
 
@@ -250,7 +299,8 @@ def release_posteriors(emissions: ReadEmissions, model, capable, paths, other_pa
     tracks = track_states(capable)
     *_, masses = chain_statistics(
         emissions, tracks, capable, model.theta, model.entry, model.exit,
-        np.ones(emissions.raw.shape[0], dtype=np.bool_), want_masses=True, label_masses=bool(errors), emission_masses=genotypes is not None,
+        np.ones(emissions.raw.shape[0], dtype=np.bool_), want_masses=True, label_masses=bool(errors),
+        emission_masses=genotypes is not None, need_stats=False,
     )
     width = len(capable) * len(capable)
     qf, qaf = masses_from_pairs(

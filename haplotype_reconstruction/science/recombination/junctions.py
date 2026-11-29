@@ -55,6 +55,7 @@ if TYPE_CHECKING:
         first: float
         last: float
         members: list[tuple[int, int]]
+        parent_count: int
         odd: NDArray[np.int64]
         decidable: NDArray[np.bool_]
 
@@ -341,13 +342,12 @@ def detect_junctions(
         odd = np.zeros(edges, dtype=np.int64)
         for edge, _ in members:
             odd[edge] ^= 1
-        with_calls = {edge for edge, _ in members}
+        # A local crossover only determines parity across its own endpoints.
         decidable = cast(
             NDArray[np.bool_],
             np.asarray(
                 [
-                    edge in with_calls
-                    or any(
+                    any(
                         span_left <= first and span_right >= last
                         for span_left, span_right, _ in callable_spans[
                             callable_offsets[edge] : callable_offsets[edge + 1]
@@ -357,7 +357,10 @@ def detect_junctions(
                 ]
             ),
         )
-        loci.append(dict(left=left, right=right, first=first, last=last, members=members, odd=odd, decidable=decidable))
+        loci.append(dict(
+            left=left, right=right, first=first, last=last, members=members,
+            parent_count=parent_count, odd=odd, decidable=decidable,
+        ))
     rows: list[dict[str, Any]] = []
     # Integer counts per parent need one pass over edges per locus. Stable CSR
     # preserves the parent and child report order and the likelihood sum order.
@@ -407,7 +410,7 @@ def detect_junctions(
                 calls_left_bp=int(locus["first"]),
                 calls_right_bp=int(locus["last"]),
                 calls=len(locus["members"]),
-                parents_with_calls=len(parent_text),
+                parents_with_calls=locus["parent_count"],
                 odd_meioses=int(counts[:, 0].sum()),
                 decidable_meioses=int(counts[:, 1].sum()),
                 # NumPy integer counts use real arithmetic and yield a float64 quotient.

@@ -1,15 +1,14 @@
-"""Short-read directional site error in the P9 share likelihood."""
+"""Short-read directional site error: the count cells of held named paths and the contig site mixture."""
 
 from dataclasses import dataclass, replace
 from threading import Lock
 
 import numpy as np
-from scipy.optimize import minimize, root
 
 from ..shared import reads
 from ..shared.cohort import gather_laws
 from ..shared.observation import background_likelihoods
-from . import _share_short_reads, emissions, fidelity, share_estimator, share_libraries
+from . import _share_short_reads, emissions, fidelity, share_estimator
 from .parameters import READ_TABLE_CACHE_BYTES
 from .transitions import edge_morgans, switch_probabilities
 
@@ -225,33 +224,47 @@ def _window_parts(builder, rows, sites, law, tables, split, offsets):
     return transition, laws, own
 
 
-def fit_contig(panels, evidence, config, genetic_map, builder, *, epsilon, share, eligible, support,
-               batch_samples, short_errors=None, previous_direction=None, previous_rate=None, map_work=map,
-               gather=emissions.gather_sites):
-    """Fit directional rates and retain supported count cells from held named paths.
+def dense_rates(positions, payload):
+    """A contig's site fit (SiteError.payload) on its position axis: (direction, -1 for none; rate, 0 for none), or
+    (None, None) without a fit."""
+    if payload is None:
+        return None, None
+    columns = np.searchsorted(positions, payload["position"])
+    direction = np.full(len(positions), -1, dtype=np.int64)
+    rate = np.zeros(len(positions))
+    direction[columns] = np.asarray(payload["direction"]) // 2
+    rate[columns] = payload["rate"]
+    return direction, rate
 
-    The directional fit uses the previous round's error, share, and flank rates.
-    The count step reuses those cavities and evaluates the newly fitted central rates.
+
+def count_cells(panels, evidence, config, genetic_map, builder, *, epsilon, eligible, batch_samples,
+                scored_bins=None, map_work=map, gather=emissions.gather_sites):
+    """Count cells of the contig's short-read libraries, from their held named paths.
+
+    The reference-grid decode supplies each library's named path. A cell is one (library, site) with called reads on
+    a scored bin: the normalised weights of the outlier redraw and of the held REF and ALT homozygotes (the cavity of
+    the bin's flanked window at share zero, the evidence own errors and no site rates), the REF and ALT read counts
+    and the foreign ALT probability. ``scored_bins`` bounds the contig's scored reference bins
+    (share_estimator.panel_runs); None scores every bin.
+
+    Returns ({sample row: float64[cells, 7]}, positions): a cell's seventh column indexes ``positions``, the
+    positions of the sites that have a cell.
     """
     p9 = share_estimator
     fitted = np.array([law.status == "fitted" for law in builder.survivals])
-    share = np.asarray(share)
-    # The preceding P9 gather encodes a right-censored MLE at the exact grid ceiling.
-    uncensored = share != p9.SHARE_GRID[-1]
-    eligible = eligible & p9.short_read_rows(builder) & fitted[builder.library] & ~builder.corrected & support
+    eligible = eligible & p9.short_read_rows(builder) & fitted[builder.library] & ~builder.corrected
     rows = np.flatnonzero(eligible)
     if not len(rows):
-        return fit_mixture((), len(builder.positions), config), {}
+        return {}, builder.positions[:0]
     anchors = builder.error_rate
-    errors = anchors if short_errors is None else np.where(np.isfinite(short_errors), short_errors, anchors)
     rates = np.asarray(config.share_site_error_rates)
     ref = replace(config, snps_per_bin=config.reference_snps_per_bin)
     cache, cache_lock = {}, Lock()
-    blocks = []
+    grids = [p9.decoding_grid(panel, ref) for panel in panels]
+    runs = p9.panel_runs([bins.n_bins for _, bins in grids], scored_bins)
     count_panels = []
 
-    for panel in panels:
-        states, bins = p9.decoding_grid(panel, ref)
+    for panel, (states, bins), scored in zip(panels, grids, runs, strict=True):
         if bins.n_bins == 0:
             continue
         columns = np.asarray(panel.site_indices())[states.site_indices]
@@ -295,14 +308,12 @@ def fit_contig(panels, evidence, config, genetic_map, builder, *, epsilon, share
         def score(b, spans, origin):
             start, stop = int(bins.starts[b]), int(bins.stops[b])
             if stop == start:
-                return columns[start:stop], np.empty((0, 2, len(rates)))
+                return
             left = int(bins.starts[max(b - flank, 0)])
             right = int(bins.stops[min(b + flank, bins.n_bins - 1)])
             lo, hi = start - left, stop - left
             sites = columns[left:right]
             labels = np.ascontiguousarray(alt_rows[:, left:right])
-            total = np.zeros((stop - start, 2, len(rates)))
-            used = np.zeros(stop - start, dtype=bool)
             span = slice(int(sites[0]), int(sites[-1]) + 1)
             size = builder.batch_samples(sites, len(labels), 1, False, batch_samples)
             for index in range(0, len(rows), size):
@@ -342,9 +353,8 @@ def fit_contig(panels, evidence, config, genetic_map, builder, *, epsilon, share
                                 builder, source, sites, law, cache, READ_TABLE_CACHE_BYTES, cache_lock,
                                 independent=True,
                             )
-                        directions = (np.full(len(sites), -1, dtype=np.int64) if previous_rate is None
-                                      else previous_direction[sites])
-                        previous = np.zeros(len(sites)) if previous_rate is None else previous_rate[sites]
+                        directions = np.full(len(sites), -1, dtype=np.int64)
+                        previous = np.zeros(len(sites))
                     donor = _share_short_reads.donor_alt(
                         labels, builder.site_donor_weights(sites, labels, source), builder.allele_misread, len(source),
                     )
@@ -353,26 +363,23 @@ def fit_contig(panels, evidence, config, genetic_map, builder, *, epsilon, share
                         path = np.ascontiguousarray(paths[sample][:, bin_ids[left:right]].T)
                         call = called[path, np.arange(left, right)[:, None]]
                         homo = (call[:, 0] >= 0) & (call[:, 0] == call[:, 1])
-                        train = uncensored[source[j]]
+                        # The kernels' directional likelihood ratios are not requested (their last argument): the
+                        # run-level fit computes them from the cells at the current own errors and shares.
                         if scalar:
                             named = np.where(homo[lo:hi], call[lo:hi, 0], np.int8(-1))
-                            values, cells, usable = _share_short_reads.homozygous_cells(
+                            _, cells, _ = _share_short_reads.homozygous_cells(
                                 gl[j, lo:hi], seen[j, lo:hi], raw_redraw[j, lo:hi], anchors[source[j]],
-                                share[source[j]], float(epsilon), donor[j, lo:hi], counts[j, lo:hi],
-                                errors[source[j]], named, rates, train,
+                                0.0, float(epsilon), donor[j, lo:hi], counts[j, lo:hi],
+                                anchors[source[j]], named, rates, False,
                             )
                         else:
-                            values, cells, usable = _share_short_reads.held_window(
+                            _, cells, _ = _share_short_reads.held_window(
                                 labels, gl[j], seen[j], own[j], np.ascontiguousarray(transition[:, j]),
-                                np.ascontiguousarray(laws[:, j]), raw_redraw[j], anchors[source[j]], share[source[j]],
-                                float(epsilon), donor[j], counts[j], errors[source[j]], directions, previous, path,
-                                homo, rates, lo, hi, builder.allele_misread, train,
+                                np.ascontiguousarray(laws[:, j]), raw_redraw[j], anchors[source[j]], 0.0,
+                                float(epsilon), donor[j], counts[j], anchors[source[j]], directions, previous, path,
+                                homo, rates, lo, hi, builder.allele_misread, False,
                             )
                         cavities[sample, start:stop] = cells
-                        if train:
-                            total += values
-                            used |= usable
-            return columns[start:stop][used], total[used]
 
         # A positive misread or zero redraw makes every window take the class cavity. Its read-state tables and
         # split sums are built once per run of windows instead of once per overlapping window (_span_parts).
@@ -382,312 +389,29 @@ def fit_contig(panels, evidence, config, genetic_map, builder, *, epsilon, share
         overlap = 1 if all(_one_hot_offsets(builder, k) for k in np.unique(builder.library[rows])) else 2 * flank + 1
         site_bytes = 8 * classes * (classes + 5) * max(1, len(rows)) * overlap
         run = max(1, int(_SPAN_PARTS_BYTES * bins.n_bins // (site_bytes * len(columns))) - 2 * flank)
-        for b0 in range(0, bins.n_bins, run):
-            b1 = min(b0 + run, bins.n_bins)
+        # A scored run is cut where its span tables would exceed their memory bound.
+        for b0, b1 in ((b0, min(b0 + run, stop)) for start, stop in scored for b0 in range(start, stop, run)):
             first = int(bins.starts[max(b0 - flank, 0)])
             last = int(bins.stops[min(b1 - 1 + flank, bins.n_bins - 1)])
             windows = [(b, int(bins.starts[max(b - flank, 0)]), int(bins.stops[min(b + flank, bins.n_bins - 1)]))
                        for b in range(b0, b1) if bins.stops[b] > bins.starts[b]]
             spans = (_span_parts(builder, rows, columns, first, last, windows, cache, cache_lock, map_work)
                      if explicit and windows else {})
-            blocks.extend(map_work(lambda b, spans=spans, first=first: score(b, spans, first), range(b0, b1)))
-    fit = fit_mixture(blocks, len(builder.positions), config, map_work=map_work)
+            list(map_work(lambda b, spans=spans, first=first: score(b, spans, first), range(b0, b1)))
 
-    def count_cells(index):
+    def sample_cells(index):
         parts = []
         for columns, cavities in count_panels:
             cells = cavities[index]
             called = cells[:, 3] + cells[:, 4] > 0
-            selected = columns[called]
-            rate = fit.rate[selected]
-            direction = fit.direction[selected]
-            parts.append(np.column_stack((cells[called], (direction == 0) * rate, (direction == 1) * rate)))
-        return int(rows[index]), np.concatenate(parts) if parts else np.empty((0, 8))
+            parts.append(np.column_stack((cells[called], columns[called].astype(np.float64))))
+        return int(rows[index]), np.concatenate(parts) if parts else np.empty((0, 7))
 
-    return fit, {row: cells for row, cells in map_work(count_cells, range(len(rows))) if len(cells)}
-
-
-def _dense_rates(positions, payload):
-    if payload is None:
-        return None, None
-    columns = np.searchsorted(positions, payload["position"])
-    direction = np.full(len(positions), -1, dtype=np.int64)
-    rate = np.zeros(len(positions))
-    direction[columns] = payload["direction"] // 2
-    rate[columns] = payload["rate"]
-    return direction, rate
-
-
-def prepare_round(panels, evidence, config, genetic_map, *, epsilon, emission_builder, batch_samples, share, baseline,
-                  eligible, short_errors=None, map_work=map, gather=emissions.gather_sites, previous_site_payload=None):
-    """Return the site slab and the per-sample cells for the run-wide count update."""
-    positions = emission_builder.positions
-    direction, rate = _dense_rates(positions, previous_site_payload)
-    fit, cells = fit_contig(
-        panels, evidence, config, genetic_map, emission_builder, epsilon=epsilon, share=share, eligible=eligible,
-        support=np.asarray(baseline["sample_windows"]) > 0, batch_samples=batch_samples, map_work=map_work,
-        short_errors=short_errors, previous_direction=direction, previous_rate=rate, gather=gather,
-    )
-    return fit.payload(positions), cells, emission_builder.error_rate
-
-
-def score_round(panels, evidence, config, genetic_map, *, epsilon, emission_builder, batch_samples, baseline,
-                short_errors, site_payload, map_work=map, gather=emissions.gather_sites, profile_shares=None, retain_parts=None):
-    """Evaluate P9 at the fitted errors and selected directional rates."""
-    direction, rate = _dense_rates(emission_builder.positions, site_payload)
-    return share_estimator.score_contig(
-        panels, evidence, config, genetic_map, epsilon=epsilon, emission_builder=emission_builder,
-        batch_samples=batch_samples, map_windows=map_work, site_direction=direction, site_rate=rate,
-        baseline=baseline, profile_shares=profile_shares, short_errors=short_errors, gather=gather,
-        retain_parts=retain_parts,
-    )
-
-
-def fit_count(blocks, anchors, previous_error, previous_share, config):
-    """Compare two bounded held-path count fits for one sample."""
-    anchors = np.asarray(anchors)
-    initial_error = float(previous_error) if np.isfinite(previous_error) else float(anchors.mean())
-    anchor = np.repeat(anchors, [len(block) for block in blocks])
-    constant, ref_w, alt_w, ref, alt, donor, ref_rate, alt_rate = np.concatenate(blocks).T
-    with np.errstate(divide="ignore"):
-        constant = np.log(constant)
-        ref_w = np.log(ref_w) - (ref * np.log1p(-anchor) + alt * np.log(anchor))
-        alt_w = np.log(alt_w) - (alt * np.log1p(-anchor) + ref * np.log(anchor))
-    scales = np.array([0.001, 0.01])
-    # The optimizer supplies NumPy vectors. Use the scalar kernel's formula
-    # directly here so the optimizer does not compile array overloads.
-    wrong_probability = _share_short_reads.wrong_probability.py_func
-
-    def likelihood(values):
-        error, share = values * scales
-        own_ref, own_alt = error + ref_rate, error + alt_rate
-        p_ref = wrong_probability(error, ref_rate, share, donor)
-        p_alt = wrong_probability(error, alt_rate, share, 1.0 - donor)
-        ref_term = ref_w + ref * np.log1p(-p_ref) + alt * np.log(p_ref)
-        alt_term = alt_w + alt * np.log1p(-p_alt) + ref * np.log(p_alt)
-        total = np.logaddexp(constant, np.logaddexp(ref_term, alt_term))
-        ref_mass = np.exp(ref_term - total)
-        alt_mass = np.exp(alt_term - total)
-        score_ref = ref_mass * (alt / p_ref - ref / (1.0 - p_ref))
-        score_alt = alt_mass * (ref / p_alt - alt / (1.0 - p_alt))
-        gradient = np.array([(1.0 - share) * (score_ref + score_alt).sum(),
-                             (score_ref * (donor - own_ref) + score_alt * (1.0 - donor - own_alt)).sum()])
-        return -total.sum(), -gradient * scales, (ref_mass + alt_mass) @ (ref + alt) * (1.0 - share)
-
-    def objective(values):
-        value, gradient, _ = likelihood(values)
-        return value, gradient
-
-    bounds = [(config.share_site_error_e0_floor / scales[0], config.share_site_error_e0_ceiling / scales[0]),
-              (0.0, share_estimator.SHARE_GRID[-1] / scales[1])]
-    options = {"ftol": 1e-15, "gtol": 1e-8, "maxls": 50, "maxiter": 120}
-    initial = np.array([initial_error, previous_share]) / scales
-    lower, upper = np.asarray(bounds).T
-
-    def projected_gradient(values):
-        feasible = np.clip(values, lower, upper)
-        _, gradient = objective(feasible)
-        return values - np.clip(feasible - gradient, lower, upper)
-
-    other_start = np.array([2e-5, 0.012 if previous_share < 0.006 else 0.0]) / scales
-    fits = sorted(
-        (minimize(objective, start, method="L-BFGS-B", jac=True, bounds=bounds, options=options)
-         for start in (initial, other_start)),
-        key=lambda fit: fit.fun,
-    )
-    best_value = fits[0].fun
-    # The held-path score is a sum of log ratios. Its total can be near zero even when
-    # the read terms that cancel are large. Scale the roundoff comparison by the read
-    # exposure as well as the score. The projected-gradient requirement still applies.
-    score_scale = max(1.0, abs(best_value))
-    roundoff = 32 * np.finfo(float).eps
-    value_tolerance = roundoff * score_scale
-    count_tolerance = roundoff * max(score_scale, float(ref.sum() + alt.sum()))
-    kkt_tolerance = 1e-5
-    def polish_projected(values):
-        solution = root(projected_gradient, values, options={"xtol": 1e-12, "maxfev": 24})
-        return np.clip(solution.x, lower, upper)
-
-    def polish_free(values):
-        # The projected residual clips steep gradients near a bound. Solve the
-        # raw score equations on the free coordinates if that solve stalls.
-        _, gradient = objective(values)
-        fixed = ((values == lower) & (gradient >= 0)) | ((values == upper) & (gradient <= 0))
-        free = ~fixed
-        if not free.any():
-            return values
-        trial = values.copy()
-        low, high = lower[free], upper[free]
-
-        def free_gradient(active):
-            trial[free] = np.clip(active, low, high)
-            return objective(trial)[1][free]
-
-        solution = root(free_gradient, values[free], options={"xtol": 1e-12, "maxfev": 24, "eps": 1e-8})
-        trial[free] = np.clip(solution.x, low, high)
-        return trial
-
-    def verified():
-        # A small objective change can stop L-BFGS-B before stationarity.
-        fallback = None
-        for polish in (polish_projected, polish_free):
-            for fit in fits:
-                values = fit.x
-                if np.linalg.norm(projected_gradient(values), ord=np.inf) > kkt_tolerance:
-                    values = polish(values)
-                value, gradient, exposure = likelihood(values)
-                residual = values - np.clip(values - gradient, lower, upper)
-                if np.linalg.norm(residual, ord=np.inf) <= kkt_tolerance:
-                    if value <= best_value + value_tolerance:
-                        return fit, values, exposure
-                    if fallback is None and value <= best_value + count_tolerance:
-                        fallback = fit, values, exposure
-        if fallback is not None:
-            return fallback
-        raise RuntimeError("held-path short-read count fit could not verify the best likelihood from both starts")
-
-    fit, values, exposure = verified()
-    error, share = map(float, values * scales)
-    at_floor = bool(values[0] == lower[0])
-    if at_floor:
-        error = config.share_site_error_e0_floor
-    elif values[0] == upper[0]:
-        error = config.share_site_error_e0_ceiling
-    return dict(own_error=error, count_share=share, own_read_exposure=float(exposure),
-                at_floor=at_floor, iterations=fit.nit)
-
-
-def shares(profile, *, map_work=map):
-    """Operational pooled and separate P9 maximum-likelihood shares for the next site fit."""
-    _, _, mle, pooled = share_libraries.eligible_pool(
-        profile["grid"], profile["shares"], np.asarray(profile["samples"]), map_work=map_work,
-    )
-    return pooled, tuple(map(float, mle))
-
-
-def jackknife(shards, profile, *, map_work=map):
-    """Delete one contig and refit the operational pool and every library MLE."""
-    total = np.asarray(profile["samples"])
-
-    def leave_one(shard):
-        values = total - np.asarray(shard["rows"]) if shard["supported"] else total
-        _, _, mle, pooled = share_libraries.eligible_pool(profile["grid"], profile["shares"], values)
-        return np.r_[pooled, mle]
-
-    fits = np.asarray(list(map_work(leave_one, shards)))
-    if len(fits) < 2:
-        return np.zeros(total.shape[1] + 1)
-    return np.sqrt((len(fits) - 1) * np.mean((fits - fits.mean(axis=0)) ** 2, axis=0))
-
-
-def share_updates(previous, current):
-    """Absolute pooled and separate share updates on the unchanged sample axis."""
-    return np.abs(np.r_[current[0], current[1]] - np.r_[previous[0], previous[1]])
-
-
-def changes(previous, current):
-    """Absolute update of the pooled and largest separate share."""
-    delta = share_updates(previous, current)
-    return float(delta[0]), float(delta[1:].max(initial=0.0))
-
-
-def unsettled(previous, current, se, fraction):
-    """bool[libraries]: the libraries whose share update is not below ``fraction`` of its delete-one-contig jackknife
-    SE floored at the pooled share's (a zero update always settles). The floor is a pragmatic numerical tolerance for
-    degenerate jackknife fits: a library whose deleted-contig replicates all agree (a zero or rounding-level SE, e.g. an
-    estimate pinned at zero) would otherwise need a bit-identical value, which rounding-level drift between rounds never
-    reaches. It can also loosen the test for a precisely estimated library in a cohort whose pooled share is less
-    certain. With one analysed contig every SE is zero and equality is required."""
-    delta = share_updates(previous, current)[1:]
-    se = np.asarray(se, dtype=np.float64)
-    scale = np.maximum(se[1:], se[0])
-    return ~((delta == 0.0) | (delta < fraction * scale))
-
-
-def settled(previous, current, se, fraction):
-    """Check one round's pooled and per-library share updates against their uncertainty: the pooled share must move
-    by less than ``fraction`` of its jackknife SE (unchanged at zero SE), and no library may be unsettled."""
-    delta0 = abs(float(current[0]) - float(previous[0]))
-    pooled = bool(delta0 == 0.0 or delta0 < fraction * float(np.asarray(se, dtype=np.float64)[0]))
-    return pooled and not bool(unsettled(previous, current, se, fraction).any())
-
-
-def censored(shares):
-    """bool[libraries]: shares at the P9 grid ceiling, a right-censored MLE that the site fit keeps out of training."""
-    return np.asarray(shares, dtype=np.float64) == share_estimator.SHARE_GRID[-1]
-
-
-def fixed_point(previous, current, se, fraction, same_selection):
-    """Stopping test of the joint fit, applied to a round whose site fit entered with fresh shares for every library:
-    the round selected the same sites as the round before, its shares are settled, and no library crossed the grid
-    ceiling (which changes the next site fit's training set however small the move). It certifies the shares, the site
-    membership and the training set; the rates and own errors are not tested."""
-    return bool(same_selection and settled(previous, current, se, fraction)
-                and np.array_equal(censored(previous[1]), censored(current[1])))
-
-
-# Cycles (4.25). Hard site selection can make the iteration cycle: a site's own correction can move a share enough to
-# drop the site, and the share then moves back and readmits it. The realistic TroMau simulation alternated between two
-# selections for 27 rounds; from the second lap on, its shares recurred exactly, its selected rates to 1.5e-12 and its
-# own errors to 1.1e-13 (floating-point level). A cycle is declared only on a recurrence of every input the next round
-# reads at that precision, over two laps of full rounds: a state drifting more slowly than this would need of the
-# order of 1e5 to 1e7 rounds (selected rates near 0.03, own errors near 0.001) to move any of them by 1e-5.
-RECURRENCE_RTOL = 1e-9      # relative tolerance on shares, selected rates and own errors (floating-point level)
-RECURRENCE_ATOL = 1e-12     # absolute floor of that tolerance
-CYCLE_MAX_PERIOD = 4        # longest cycle tested; a suspected period-p cycle asks for 2p full rounds
-
-
-def recurs(earlier, current):
-    """The round ``current`` reproduces every input the next round reads from the round ``earlier``: the same selection
-    identity and censoring, and equal shares (pooled and per library), selected rates and own errors within
-    RECURRENCE_RTOL and RECURRENCE_ATOL. Each round is a mapping with ``selection``, ``shares`` (pooled, libraries),
-    ``rates`` (the selected sites' rates in selection order) and ``errors`` (the fitted own errors, NaN without a fit)."""
-    if earlier["selection"] != current["selection"]:
-        return False
-    if not np.array_equal(censored(earlier["shares"][1]), censored(current["shares"][1])):
-        return False
-    pairs = ((np.r_[earlier["shares"][0], earlier["shares"][1]], np.r_[current["shares"][0], current["shares"][1]]),
-             (earlier["rates"], current["rates"]), (earlier["errors"], current["errors"]))
-    return all(np.shape(a) == np.shape(b)
-               and np.allclose(a, b, rtol=RECURRENCE_RTOL, atol=RECURRENCE_ATOL, equal_nan=True) for a, b in pairs)
-
-
-def suspected_period(rounds):
-    """Smallest period p (2 <= p <= CYCLE_MAX_PERIOD) at which the current round recurs the round p back, any round
-    type; 0 if none or if it also recurs the round before (a fixed point). A suspicion only schedules verification (2p
-    full rounds), never a stop."""
-    if len(rounds) >= 2 and "rates" in rounds[-2] and recurs(rounds[-2], rounds[-1]):
-        return 0
-    for period in range(2, min(CYCLE_MAX_PERIOD, len(rounds) - 1) + 1):
-        if "rates" in rounds[-1 - period] and recurs(rounds[-1 - period], rounds[-1]):
-            return period
-    return 0
-
-
-def cycle_period(rounds):
-    """Period p of a recurring cycle, or 0: the last 2p rounds are full, and each of the last p rounds recurs the round p
-    before it (within RECURRENCE_RTOL / ATOL), so two laps of full rounds read the same inputs. This is an observed
-    recurrence at floating-point precision, not a proof that no fixed point exists. A round that recurs the round before
-    it is a fixed point (period 1), not a cycle."""
-    if len(rounds) >= 2 and "rates" in rounds[-2] and recurs(rounds[-2], rounds[-1]):
-        return 0
-    for period in range(2, CYCLE_MAX_PERIOD + 1):
-        window = rounds[-2 * period:]
-        if len(window) < 2 * period or any(row["sparse_libraries"] or "rates" not in row for row in window):
-            return 0
-        if all(recurs(rounds[-1 - back - period], rounds[-1 - back]) for back in range(period)):
-            return period
-    return 0
-
-
-# Sparse rounds (4.25). Once the shares of most libraries have settled, a hard site selection and the few libraries
-# still moving can feed each other for many rounds, one site at a time (the zero-truth artefact replay moved one
-# library 1.5e-5, 1.3e-5, 1.1e-5, 0.9e-5 in successive rounds while one site was admitted per round). A sparse round
-# refits every site and count as usual but rescores in P9 only the unsettled libraries, keeping the others' last P9
-# rows, on the heuristic that a library whose last update was below its tolerance moves little at the next site state
-# (not a bound: a carried library can move by more). A sparse round is therefore an approximation of the plain round:
-# before any full round follows a sparse one, every carried library is rescored at the sparse round's site state, so
-# each full round's site fit enters with fresh shares for every library, and only a full round can stop. The run can
-# still end on a different fixed point from the plain iteration's where sites sit near the selection threshold.
-SPARSE_LIBRARY_FRACTION = 0.1   # sparse only when at most this share of the libraries (at least one) is unsettled
-SPARSE_ROUND_LIMIT = 20         # sparse rounds per run, beside the full-round cap (share_site_error_rounds)
+    blocks = {row: cells for row, cells in map_work(sample_cells, range(len(rows))) if len(cells)}
+    if not blocks:
+        return {}, builder.positions[:0]
+    # Integer-valued by construction (column indices stored as float64).
+    used = np.unique(np.concatenate([block[:, 6] for block in blocks.values()])).astype(np.int64)
+    for block in blocks.values():
+        block[:, 6] = np.searchsorted(used, block[:, 6].astype(np.int64))
+    return blocks, builder.positions[used]

@@ -195,7 +195,7 @@ def aggregate_map(bins, crossovers, callable_spans, expected, exposure, knots, k
         called_exposure,
         np.divide(counts * 1e8, called_exposure, out=np.full_like(counts, np.nan), where=called_exposure > 0),
         covered,
-        exposure_total / np.diff(bins),
+        np.divide(exposure_total, covered, out=np.zeros_like(exposure_total), where=covered > 0),
         rate,
         distance,
         np.r_[0.0, np.cumsum(np.nan_to_num(distance, nan=0.0))],

@@ -65,7 +65,8 @@ Unknown calls, unsupported carrier alleles, assembly alternatives and refit
 ambiguity stay `.`. At sites removed **only by r5**, a decided common allele can be
 written to unblocked rows of the segment. It is the strict REF/ALT majority among
 counted samples: usable AD totals first, fallback GT only when AD is unusable.
-An exact tie remains unknown. Rows identified by `r5_withheld_rows` stay missing.
+The GT fallback counts called alleles only. An exact tie remains unknown.
+Rows identified by `r5_withheld_rows` stay missing.
 Sites removed by r1–r4, unrepresented sites and positions outside a segment's span
 stay `.`. A panel site absent from the kept axis is an error.
 
@@ -663,6 +664,7 @@ because the summary step adds them.
 | `called_fraction` | phase | `called_alleles` / `total_alleles` |
 | `structurally_absent_cells` | phase, simulated structure | Sample-site cells inside a deletion the sample carries on a homologue; scored as uncalled |
 | `site_qc_removed_sites` | phase, simulation with site QC | Truth sites the site filter removed (also summed in the totals); every allele, genotype and phase count and share is then over the kept sites only |
+| `qc_removed_positions` | `evaluate --truth` (observation package) | The truth positions absent from the run's analysed sites (a JSON list, empty when none), counted by `site_qc_removed_sites` |
 | `called_genotypes` … `released_phase_sets` | phase | The nine phase counts defined [below](#phase-sites-and-switch-events-are-separate-metrics), summed over samples |
 | `phased_share` | phase | `phased_true_heterozygotes` / `correct_true_heterozygotes`; empty when the denominator is zero |
 | `called_intervals_at_rearrangement_switch` | map, simulated structure | Called intervals on true edges with no true crossover but a reference-axis switch made by a rearrangement (an inversion's or misordered segment's breakpoint) |
@@ -861,8 +863,9 @@ are accepted. Override copied map and interval file paths in the same way.
 CLI overrides retain the content binding of `inference.toml`; copied tables
 are also content-bound. `haplotypes evaluate RUN
 --truth DIR/truth` checks bindings and scores the full founder truth grid; phase
-and genotype truth use the retained site and sample axes, with removed sites
-reported separately.
+and genotype truth use the retained site and sample axes, with the removed sites
+reported in the same `chromosomes.csv` columns as a native evaluation (`sites`,
+`site_qc_removed_sites`) plus `qc_removed_positions`.
 
 ## Results readers
 
@@ -927,6 +930,9 @@ and `painting_model.csv`.
 `painting/calibration.json` records the run's `foreign_read_share` and its mode
 under `foreign_read_share_profile`. Estimated profiles include the evaluated shares,
 pooled and per-sample log likelihood differences from zero, and contig timings.
+With short-read libraries they also include the count fit that sets the own errors and
+site rates of the P9 score: `short_read_count_fits` per library and `short_read_count_fit`
+for the run ([method](../methods/painting.md#systematic-site-errors-in-short-read-libraries)).
 `painting/calibration_share.csv` presents the evaluated profiles and selected share,
 with an empty sample ID for pooled rows. A declared value has a selected row.
 `painting_model.csv` also includes `EmissionDivisor` and `PathDivisor`, the run's confidence and path

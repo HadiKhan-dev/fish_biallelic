@@ -268,7 +268,7 @@ def _fill_logs(ev, kept, partial, logs, plogs, pmap, base, s0, s1, c0, c1):
                 logs[r, k, 2] = 0.0
                 continue
             x0, x1, x2 = ev[s, f, 0], ev[s, f, 1], ev[s, f, 2]
-            if not (x0 == x0 and x1 == x1 and x2 == x2 and x0 < 1.0e6 and x1 < 1.0e6 and x2 < 1.0e6):
+            if not (0.0 <= x0 < 1.0e6 and 0.0 <= x1 < 1.0e6 and 0.0 <= x2 < 1.0e6):
                 # outside the memo's domain (a centred likelihood is at most 1 / min q, far below 1e6, so the
                 # slot hash stays in int64): computed alone
                 informative = site_values(ev, kept, partial, s, f, v)

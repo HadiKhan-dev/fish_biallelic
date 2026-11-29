@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import tempfile
 import traceback
@@ -123,6 +124,7 @@ class PreparedRun:
     genetic_maps: GeneticMapSet
     manifest: dict[str, Any] | None
     analysis: AnalysisContigs
+    read_only: bool = False
 
 
 def memory_limit(settings: Settings) -> int | None:
@@ -242,17 +244,32 @@ def check_run(
     store = _existing_store(paths)
     from ..contracts.contigs import AnalysisContigs
     from ..stages.configure import configure, genetic_maps
-    from ..stages.inputs.sources import observation_source
 
-    try:
-        source = observation_source(settings, reverse=tie_reverse)
-        source.check()
-    except OSError as error:
-        from ..core.errors import InputError
+    read_only = command == "report"
+    source = None
+    if not read_only:
+        from ..stages.inputs.sources import observation_source
 
-        raise InputError(f"cannot read input source: {error}") from error
+        try:
+            source = observation_source(settings, reverse=tie_reverse)
+            source.check()
+        except OSError as error:
+            from ..core.errors import InputError
+
+            raise InputError(f"cannot read input source: {error}") from error
     parameters = configure(settings)
     maps = genetic_maps(settings)
+    if settings.genetic_map.file is not None and not any(maps.for_contig(c).has_map for c in settings.input.contigs):
+        # Map chromosomes are matched by exact name (never guessed): a file naming none of the contigs would leave
+        # every contig on the fallback rate while the run appears to use the supplied map.
+        from ..core.errors import InputError
+
+        raise InputError(
+            f"{settings.genetic_map.file}: the genetic map names none of the configured contigs "
+            f"({', '.join(settings.input.contigs[:5])}{', ...' if len(settings.input.contigs) > 5 else ''}); "
+            f"its chromosomes are {', '.join(sorted(maps.maps)[:5])}{', ...' if len(maps.maps) > 5 else ''}. "
+            "Name the map's chromosomes as the input names its contigs."
+        )
     manifest = None if store is None else store.manifest("run")
     if contigs is not None and (len(set(contigs)) != len(contigs) or set(contigs) - set(settings.input.contigs)):
         raise SettingsError("selected contigs must be unique members of the initialized contig list")
@@ -262,7 +279,7 @@ def check_run(
         print(f"WARNING: {warning}", flush=True)
     if command not in {"init", "run"} and manifest is None:
         raise SettingsError(f"{paths.output}: run has not been initialized; use haplotypes init")
-    return PreparedRun(settings, paths, cores, source, parameters, maps, manifest, analysis)
+    return PreparedRun(settings, paths, cores, source, parameters, maps, manifest, analysis, read_only=read_only)
 
 
 def _manifest_for(
@@ -344,12 +361,19 @@ def _output_selection(output: Path, settings: Settings) -> None:
 
 def _analysis_selection(prepared: PreparedRun, selection: AnalysisContigs) -> None:
     """Publish the chosen analysis only after the invocation's prerequisite checks."""
+    from ..core.digest import canonical_json
     from ..stages.analysis import declare, output_directory
+    from ..stages.analysis.records import DEFINITION
     from ..store.store import CheckpointStore
 
     output = prepared.paths.output
     if selection.excluded:
-        declare(CheckpointStore(prepared.paths.checkpoints), selection)
+        store = CheckpointStore(prepared.paths.checkpoints)
+        if prepared.read_only:
+            if canonical_json(store.control(DEFINITION + selection.namespace)) != canonical_json(selection.document()):
+                raise SettingsError("this included-contig set has not been run")
+        else:
+            declare(store, selection)
         destination = output_directory(output, selection)
         destination.mkdir(parents=True, exist_ok=True)
         with atomic_path(destination / "analysis_contigs.json") as temporary:
@@ -430,13 +454,13 @@ def _resume_configuration(
     prepared: PreparedRun, *, tie_reverse: bool, tie_keep: tuple[str, ...]
 ) -> ResolvedConfiguration:
     """Verify the full init binding and attach an already materialised source read-only."""
+    from ..core.digest import jsonable
     from ..core.errors import SettingsError
     from ..stages.configure import resolve
     from ..stages.init import records as init_records
-    from ..store.protocol import resume
+    from ..store.protocol import NumericalPolicy, resume
     from ..store.store import CheckpointStore
 
-    assert prepared.source is not None
     store = CheckpointStore(prepared.paths.checkpoints, nthreads=prepared.cores)
     manifest = store.manifest("run")
     if manifest is None:
@@ -448,18 +472,25 @@ def _resume_configuration(
         bound_seeds=manifest["realised_seeds"],
         analysis=prepared.analysis,
     )
-    candidate = dict(manifest, **resolved.manifest(), ties=dict(reverse=tie_reverse, keep=list(tie_keep)))
+    candidate = dict(
+        manifest,
+        **resolved.manifest(),
+        ties=dict(reverse=tie_reverse, keep=list(tie_keep)),
+        numerical_policy=jsonable(NumericalPolicy.current()),
+    )
     _match_bound_configuration(candidate, manifest, store, resolved)
-    if prepared.source.kind == "simulation":
+    if prepared.source is not None and prepared.source.kind == "simulation":
         from ..stages.inputs.simulation import COMPLETE, load_manifest
 
         saved = load_manifest(store)
         if saved is None or saved.state != COMPLETE:
             raise SettingsError("simulation initialization is incomplete; rerun haplotypes init")
         prepared.source.materialise(store, prepared.settings.input.contigs, cores=prepared.cores)
-    _match_bound_configuration(
-        _manifest_for(resolved, prepared.source, tie_reverse=tie_reverse, tie_keep=tie_keep), manifest, store, resolved
-    )
+    if prepared.source is not None:
+        _match_bound_configuration(
+            _manifest_for(resolved, prepared.source, tie_reverse=tie_reverse, tie_keep=tie_keep),
+            manifest, store, resolved,
+        )
     if resume(store.run, "configuration/resolved", init_records.expected(manifest, resolved)) is None:
         raise SettingsError("resolved configuration publication is missing; rerun haplotypes init")
     return resolved
@@ -533,9 +564,12 @@ def _report_map_scale(prepared: PreparedRun) -> None:
         value = map_scale.load(store, identity)
     except InputError:
         return
-    if value.estimate_cm_per_mb == value.estimate_cm_per_mb:  # finite
-        interval = (f", 95 % interval [{value.interval_low_cm_per_mb:.2f}, {value.interval_high_cm_per_mb:.2f}]"
-                    if value.interval_low_cm_per_mb == value.interval_low_cm_per_mb else "")
+    if math.isfinite(value.estimate_cm_per_mb):
+        interval = (
+            f", 95 % interval [{value.interval_low_cm_per_mb:.2f}, {value.interval_high_cm_per_mb:.2f}]"
+            if math.isfinite(value.interval_low_cm_per_mb) and math.isfinite(value.interval_high_cm_per_mb)
+            else ""
+        )
         text = (f"painting estimate of the fallback rate {value.estimate_cm_per_mb:.3g} cM/Mb{interval} "
                 f"({value.expected_events:.0f} expected crossovers, {sum(s == 'used' for s in value.family_status)} "
                 f"families; {'adopted' if value.adopted else 'usable' if value.usable else 'not usable'}: "
@@ -747,13 +781,18 @@ def _complete_workflow(
             temporary.write_text("complete\n")
 
 
-def _task_seconds(output: Path, stage: str) -> dict[str, float]:
-    """Read the last recorded contig task duration, retaining invocation order."""
+def _task_seconds(reader: Results, stage: str) -> dict[str, float]:
+    """Read the latest contig timings from invocations for the reader's analysis selection."""
     from ..engine.records import record_tasks
 
     seconds: dict[str, float] = {}
-    for path in sorted((output / "run_records").glob("*.json")):
-        for task in record_tasks(path):
+    excluded = set(reader.analysis.excluded)
+    for path in sorted((reader.root / "run_records").glob("*.json")):
+        record = json.loads(path.read_text())
+        run_config = record.get("config", {}).get("run", {})
+        if set(run_config.get("exclude_contigs", ())) != excluded:
+            continue
+        for task in record_tasks(path, record):
             key = task["key"]
             if key.get("stage") == stage and key.get("unit") == "contig":
                 value = task.get("wall_seconds")
@@ -769,7 +808,7 @@ def _recombination_contig(
     from ..outputs.reports.recombination import contig_recombination
 
     return contig_recombination(
-        output, reader, contig, elapsed_seconds=_task_seconds(output, "recombination").get(contig)
+        output, reader, contig, elapsed_seconds=_task_seconds(reader, "recombination").get(contig)
     )
 
 
@@ -777,10 +816,12 @@ def _phase_report(output: Path, reader: Results) -> Path:
     """Format family phase's exact per-contig summaries with measured invocation task times."""
     from ..outputs.reports.tables import write_family_phase
 
-    return write_family_phase(output, reader.phase_summaries(elapsed_seconds=_task_seconds(output, "phase")))
+    return write_family_phase(output, reader.phase_summaries(elapsed_seconds=_task_seconds(reader, "phase")))
 
 
-def _output_actions(prepared: PreparedRun, resolved: ResolvedConfiguration) -> dict[TaskKey, Task]:
+def _output_actions(
+    prepared: PreparedRun, resolved: ResolvedConfiguration, *, report_only: bool = False
+) -> dict[TaskKey, Task]:
     """Declare output dependencies before cuts, preserving separate scientific release records."""
 
     from ..engine.graph import ResourceRequest, TaskKey
@@ -841,7 +882,7 @@ def _output_actions(prepared: PreparedRun, resolved: ResolvedConfiguration) -> d
         manifest_key = declarations[-1].key
     dependencies["complete"] = tuple(dict.fromkeys(k for values in dependencies.values() for k in values))
     dependencies["science"] = dependencies["complete"]
-    if prepared.settings.export.enabled:
+    if prepared.settings.export.enabled and not report_only:
         dependencies["complete"] += (manifest_key,)
     for task in run_tasks(
         reader,
@@ -891,12 +932,15 @@ def _attach_reports(graph: RunGraph, cut: Cut) -> Cut:
 
 def _prerequisites(prepared, resolved, cut):
     """Resolve the cut's prerequisites through stage-owned requests and one receipt check."""
-    from ..outputs.export.records import SCHEMA, ExportConfig
+    from ..outputs.export.records import SCHEMA, ExportConfig, ExportRecord, complete as export_complete
     from ..results.reader import Results
+    from ..stages.analysis import output_directory
     from ..stages.analysis.records import ANALYSIS_STAGES
     from ..stages.init import records as init_records
     from ..stages.init.tasks import check
+    from ..store.store import CheckpointStore
 
+    allow_partial = cut.step == "report"
     selected = _analysis_reader(prepared, resolved.analysis)
     upstream = Results(prepared.paths.output, checkpoints=prepared.paths.checkpoints, exclude_contigs=())
     values = {}
@@ -907,20 +951,54 @@ def _prerequisites(prepared, resolved, cut):
             values[key] = check(str(prepared.paths.checkpoints), init_records.expected(results.manifest, resolved))
             continue
         if key.stage == "export":
+            if allow_partial and not CheckpointStore(results.checkpoint_location).contig(contig).has(export_records.KEY):
+                continue
             identity = export_records.expected(
                 results, contig, ExportConfig(full_length=prepared.settings.export.full_length)
             )
             saved = results.output_receipt("outputs/export", identity, SCHEMA, contig)
             if saved is None:
+                if allow_partial:
+                    continue
                 raise SettingsError(f"{contig}: current export is not published")
+            if cut.step == "report" and not export_complete(
+                ExportRecord(**saved.payload),
+                identity,
+                output_directory(prepared.paths.output, resolved.analysis) / "export",
+            ):
+                continue
             values[key] = identity
             continue
         options = {"panels": False, "emissions": False} if key.stage == "repaint" else {}
         request = results.stage_request(key.stage, contig, round_name=key.round, **options)
         if results.receipt(request, contig) is None:
+            if allow_partial:
+                continue
             raise SettingsError(f"workflow prerequisite {key.stage} for {key.scope} is not published")
         values[key] = request.identity
     return values
+
+
+def _available_reports(graph: RunGraph, cut: Cut, completed: Mapping[TaskKey, object]) -> Cut:
+    """Retain each ready report gather and its collectors, using only checked publications."""
+    from functools import cache
+
+    report_nodes = set(cut.nodes)
+
+    @cache
+    def ready(key: TaskKey) -> bool:
+        return key in completed or (key in report_nodes and all(ready(dep) for dep in graph.node(key).dependencies))
+
+    selected = {
+        key for node in cut.nodes if node.unit == "run" and ready(node)
+        for key in graph.closure((node,)) if key in report_nodes
+    }
+    prerequisites = {dep for key in selected for dep in graph.node(key).dependencies} - selected
+    return replace(
+        cut,
+        nodes=tuple(key for key in cut.nodes if key in selected),
+        prerequisites=tuple(key for key in cut.prerequisites if key in prerequisites),
+    )
 
 
 def execute(
@@ -1023,7 +1101,7 @@ def execute(
             workflow_cut,
         )
 
-        output_actions = _output_actions(prepared, resolved)
+        output_actions = _output_actions(prepared, resolved, report_only=command == "report")
         output_nodes = tuple(Node(task.key, task.depends_on) for task in output_actions.values())
         graph = build_graph(
             settings.input.contigs,
@@ -1059,6 +1137,8 @@ def execute(
             )
         cut = _attach_reports(graph, cut)
         completed = _prerequisites(prepared, resolved, cut)
+        if command == "report":
+            cut = _available_reports(graph, cut, completed)
         from ..core.ties import TieSettings
 
         assert prepared.manifest is not None
@@ -1201,7 +1281,7 @@ def _recorded_run(
     configure_worker(cores)
     paths = RunPaths.from_directory(directory)
     settings = replace(settings, run=replace(settings.run, output=paths.output, checkpoints=paths.checkpoints))
-    _apply_record_reuse(paths, settings, "read")
+    _apply_record_reuse(paths, settings, "recombination" if recombination else "read")
     store = _existing_store(paths)
     from ..stages.configure import configure, genetic_maps, resolve
 
@@ -1327,9 +1407,23 @@ def evaluate_command(args: argparse.Namespace) -> int:
         from ..engine.runtime import affinity_cpus, configure_worker
         from .observations import evaluate_with_truth
 
-        configure_worker(affinity_cpus() if args.cores is None else args.cores)
+        available = affinity_cpus()
+        if args.cores is None:
+            cores = available
+        else:
+            if isinstance(args.cores, bool) or not isinstance(args.cores, int) or args.cores < 1:
+                raise SettingsError("[execution] cores must be auto or a positive integer")
+            if args.cores > available:
+                raise ResourceError(f"[execution] cores = {args.cores} exceeds the CPU affinity ({available})")
+            cores = int(args.cores)
+        configure_worker(cores)
         evaluate_with_truth(
-            args.run_directory, args.truth, output=args.output, stages=tuple(args.stages), contigs=args.contigs
+            args.run_directory,
+            args.truth,
+            output=args.output,
+            stages=tuple(args.stages),
+            contigs=args.contigs,
+            cores=cores,
         )
         print("Evaluation with bound truth completed", flush=True)
         return 0
@@ -1507,7 +1601,10 @@ def rerun_recombination(settings: Settings, run_directory: str | Path) -> RunRes
             prepared.paths.output,
             "recombination",
             log,
-            config=to_dict(prepared.settings),
+            config=dict(
+                to_dict(prepared.settings),
+                records_reused=list(_REUSED.get(str(prepared.paths.checkpoints), ())),
+            ),
             checkpoints=prepared.paths.checkpoints,
             source_descriptor=None if prepared.manifest is None else prepared.manifest.get("source"),
         ) as recorder,
@@ -1523,6 +1620,14 @@ def rerun_recombination(settings: Settings, run_directory: str | Path) -> RunRes
             on_task=recorder.task_finished,
         )
         _complete_workflow(prepared, cut, tasks, values, recorder)
+        from . import reuse
+
+        modelled = {node.key for node in graph.nodes}
+        reuse.record(
+            prepared.paths.checkpoints,
+            {key.stage for key in graph.closure(tuple(key for key in cut.nodes if key in modelled))},
+            _REUSED.get(str(prepared.paths.checkpoints), ()),
+        )
         from .settings.load import load_settings
 
         saved = load_settings(prepared.paths.output / "config.toml")

@@ -19,6 +19,11 @@ from ...store.protocol import ContigPayload, payload_identity
 __all__ = ["biallelic_snp", "verify", "site_alleles", "allele_totals"]
 _BASES = frozenset("ACGTacgt")
 
+# Match cyvcf2's four diploid classes and preserve single called alleles.
+_FALLBACK_ALLELE_PAIRS = ((2, 0), (1, 1), (0, 0), (0, 2), (1, 0), (0, 1))
+_FALLBACK_TYPES = {pair: code for code, pair in enumerate(_FALLBACK_ALLELE_PAIRS)}
+_FALLBACK_ALLELE_COUNTS = np.asarray(_FALLBACK_ALLELE_PAIRS, dtype=np.int64)
+
 
 class VariantAlleles(Protocol):
     """The two allele properties read from a cyvcf2 variant."""
@@ -30,6 +35,16 @@ class VariantAlleles(Protocol):
 def biallelic_snp(record: VariantAlleles) -> bool:
     """Whether the record has exactly one REF and ALT nucleotide; mutates nothing."""
     return len(record.ALT) == 1 and record.REF in _BASES and record.ALT[0] in _BASES
+
+
+def fallback_gt_types(genotypes: Sequence[Sequence[int]]) -> np.ndarray:
+    """Encode called GT alleles from cyvcf2's allele list and trailing phase flag."""
+    codes = np.empty(len(genotypes), dtype=np.int8)
+    for sample, genotype in enumerate(genotypes):
+        alleles = genotype[:-1]
+        counts = (alleles.count(0), alleles.count(1))
+        codes[sample] = _FALLBACK_TYPES.get(counts, 2)
+    return codes
 
 
 def verify(payload: ContigPayload, expected_identity: str) -> None:
@@ -74,7 +89,7 @@ def allele_totals(
     """Return exact int64[M] REF/ALT totals and int8[M] AD=1/GT=2 provenance.
 
     Samples are counted once in their recorded axis. Missing/negative AD is already
-    zero in the loader's payload. Fallback GT classes are cyvcf2's 0/1/2/3. InputError
+    zero in the loader's payload. Fallback GT counts each called diploid allele. InputError
     reports a missing sample/site or identity mismatch; input arrays remain unchanged.
     """
     verify(payload, expected_identity)
@@ -95,8 +110,10 @@ def allele_totals(
     if np.any(fallback):
         ref[fallback] = 0
         alt[fallback] = 0
+        gt = np.asarray(payload.gt_types)
+        fallback_columns = columns[fallback]
         for row in rows:
-            types = np.asarray(payload.gt_types)[row, columns[fallback]]
-            ref[fallback] += 2 * (types == 0).astype(np.int64) + (types == 1)
-            alt[fallback] += 2 * (types == 3).astype(np.int64) + (types == 1)
+            counts = _FALLBACK_ALLELE_COUNTS[gt[row, fallback_columns]]
+            ref[fallback] += counts[:, 0]
+            alt[fallback] += counts[:, 1]
     return ref, alt, source

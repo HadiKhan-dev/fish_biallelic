@@ -153,7 +153,10 @@ Cost and scope: O(N M_pass). These terms describe the unit’s work/storage dime
 <a id="ec13"></a>
 ## ec13 Sample QC: per-library null/alternative mixture fits with regional artefact shares
 
-Fit a per-library null mixture, then warm-start alternatives in ascending foreign-fraction order.
+Fit a per-library null mixture, then warm-start alternatives in ascending foreign-fraction order; fit every fraction
+after the first also from the null's weights (with the starting share) and keep the better fit, which continues the
+warm-start chain (the pivoted M-step cannot leave the all-foreign vertex, so the chain alone can stop below a
+fraction's maximum).
 Use the larger of half `minimum_foreign_fraction` and twice the clean error rate as the detection floor.
 Bound the grid by half the lowest clean heterozygote mean across both allele orientations, multiplied by
 `heterozygote_floor_ratio`. Retain the strictly best alternative’s weights and polish the null from them. Regional artefact shares remain part of the mixture. The warm-start path and pivot rule are model decisions, not interchangeable optimiser conveniences.

@@ -104,6 +104,12 @@ def round_tasks(
                 witness=witness,
                 incumbent=None if prior is None else prior.outcome,
                 incumbent_release=None if prior is None else prior.release,
+                incumbent_panel=None if prior is None else getattr(prior, "panel", None),
+                incumbent_withheld_by_ties=(
+                    0
+                    if prior is None or getattr(prior, "summary", None) is None
+                    else prior.summary.withheld_by_ties
+                ),
                 memo=None if prior is None else prior.memo,
                 keep_memo=round_index < 2,
                 label=f"{label}/{name}/i{index}" if label else "",

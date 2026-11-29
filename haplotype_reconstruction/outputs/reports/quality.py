@@ -7,6 +7,7 @@ regions shared by pairs of samples. Nothing is written for a contig on which the
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -149,7 +150,7 @@ def contamination_rows(decision) -> list[list[str]]:
             name, f"{float(decision['alpha'][i]):.5f}", f"{float(decision['error'][i]):.2e}", "1" if bound else "0",
             f"{float(decision['z'][i]):.2f}", "1" if flagged else "0",
             sample_ids[donor[i]] if donor[i] >= 0 else "", f"{alpha:.5f}" if flagged else "",
-            "" if residual != residual else f"{residual:.4f}",
+            "" if not math.isfinite(residual) else f"{residual:.4f}",
             "interpret_with_care" if care else "corrected" if flagged else "clean",
         ])
     return rows

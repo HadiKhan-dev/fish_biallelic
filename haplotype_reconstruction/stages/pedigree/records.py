@@ -298,7 +298,7 @@ def bound_inputs(store: CheckpointStore, manifest: Mapping[str, Any], *,
     panel_identity = screen.panel_derivation(
         screen_identity,
         bound_ids,
-        parameters.panel.max_pairs_per_child,
+        parameters.panel,
         reverse=parameters.reverse_conventions,
         numerical_policy=policy,
     )

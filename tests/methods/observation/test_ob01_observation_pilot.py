@@ -1,0 +1,463 @@
+"""Method-unit tests for the shared observation model and observation pilot (docs/methods/observation.md#ob01).
+
+Covers:
+- ObservationParameters validation (allele_misread bounds).
+- Shared observation model: K_d unordered/ordered misread channels, cohort background B, mixed likelihoods L',
+  ordered class likelihoods, observation and centred log-likelihoods.
+- Pilot block selection (deterministic keyed hash, ascending order, count cap).
+- Binned Viterbi unit decoding (decode_units) vs an independent NumPy/Python reference over fixed seeds,
+  unknown-state exclusion, allele_misread > 0, sample-permutation invariance, and K-scaling.
+- One-rate log-parabola refinement (refined_maximum), grid boundaries, and ties.
+- Two-level diagnostic rate estimator (two_level_rate): fallback on empty units, 0.5/cells floor, tie rule,
+  and recovery of a planted two-rate mixture vs an independent reference.
+- Empty/uninformative pilot_fit refusal path.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from haplotype_reconstruction.contracts.evidence import ContigEvidence
+from haplotype_reconstruction.core.errors import SettingsError
+from haplotype_reconstruction.science.discovery.api import bin_layout
+from haplotype_reconstruction.science.discovery.parameters import DiscoveryParameters
+from haplotype_reconstruction.science.discovery.run import block_evidence
+from haplotype_reconstruction.science.observation.estimate import rate_grid, two_level_rate
+from haplotype_reconstruction.science.observation.parameters import ObservationParameters
+from haplotype_reconstruction.science.observation.pilot import decode_units, pilot_block_indices
+from haplotype_reconstruction.science.observation.run import pilot_fit
+from haplotype_reconstruction.science.shared.observation import (
+    background_likelihoods,
+    centred_log_likelihood,
+    cohort_background,
+    misread_matrix,
+    misread_ordered,
+    misread_unordered,
+    mix_likelihoods,
+    observation_log_likelihood,
+    ordered_class_likelihoods,
+    refined_maximum,
+)
+
+pytestmark = pytest.mark.method_unit("ob01")
+
+
+# ---------------------------------------------------------------------------------------------
+# Parameters & shared observation model
+# ---------------------------------------------------------------------------------------------
+
+
+def test_ob01_observation_parameters_misread_validation():
+    assert ObservationParameters(allele_misread=0.0).allele_misread == 0.0
+    assert ObservationParameters(allele_misread=0.25).allele_misread == 0.25
+    for bad in (-0.01, 0.5, 0.75, float("nan"), float("inf")):
+        with pytest.raises(SettingsError):
+            ObservationParameters(allele_misread=bad)
+
+
+def test_ob01_misread_channels_and_mixed_likelihoods(rng):
+    # Check unordered K_d, ordered F kron F, ordered_class_likelihoods, background_likelihoods, mix_likelihoods.
+    for d in (0.0, 0.03, 0.17):
+        F = np.array([[1.0 - d, d], [d, 1.0 - d]], dtype=np.float64)
+        K_ord = np.kron(F, F)
+        K_unord = np.array(
+            [
+                [(1.0 - d) ** 2, 2.0 * d * (1.0 - d), d**2],
+                [d * (1.0 - d), (1.0 - d) ** 2 + d**2, d * (1.0 - d)],
+                [d**2, 2.0 * d * (1.0 - d), (1.0 - d) ** 2],
+            ],
+            dtype=np.float64,
+        )
+        # Matrix entries are degree-2 polynomials in d; 1e-14 bounds float64 rounding.
+        np.testing.assert_allclose(misread_matrix(d), K_unord, rtol=1e-9, atol=1e-10)
+        np.testing.assert_allclose(K_unord.sum(axis=1), np.ones(3), rtol=1e-9, atol=1e-10)
+
+        vec3 = rng.uniform(0.05, 3.0, size=3)
+        got3 = np.array(misread_unordered(float(vec3[0]), float(vec3[1]), float(vec3[2]), d))
+        np.testing.assert_allclose(got3, K_unord @ vec3, rtol=1e-9, atol=1e-10)
+
+        # Flat likelihood stays flat under K_d.
+        flat3 = np.array(misread_unordered(2.5, 2.5, 2.5, d))
+        np.testing.assert_allclose(flat3, np.full(3, 2.5), rtol=1e-9, atol=1e-10)
+
+        vec4 = rng.uniform(0.05, 3.0, size=4)
+        got4 = np.array(misread_ordered(float(vec4[0]), float(vec4[1]), float(vec4[2]), float(vec4[3]), d))
+        np.testing.assert_allclose(got4, K_ord @ vec4, rtol=1e-9, atol=1e-10)
+
+        # ordered_class_likelihoods: (1 - eps) K_ord (L * kappa) + eps B.
+        g0, g1, g2 = map(float, rng.uniform(0.1, 2.0, size=3))
+        k00, k01, k10, k11 = map(float, rng.uniform(0.1, 1.0, size=4))
+        bg = float(rng.uniform(0.1, 1.5))
+        eps = 0.04
+        got_cls = np.array(ordered_class_likelihoods(g0, g1, g2, k00, k01, k10, k11, bg, eps, d))
+        raw_cls = np.array([g0 * k00, g1 * k01, g1 * k10, g2 * k11])
+        want_cls = (1.0 - eps) * (K_ord @ raw_cls) + eps * bg
+        np.testing.assert_allclose(got_cls, want_cls, rtol=1e-9, atol=1e-10)
+
+    # Vectorised background_likelihoods and mix_likelihoods over (N, L, 3).
+    n, m = 6, 15
+    L = rng.uniform(0.05, 4.0, size=(n, m, 3))
+    q = rng.dirichlet([1.0, 1.0, 1.0], size=(n, m))
+    hom = np.stack((q[..., 0], q[..., 2]), axis=-1)
+    B = background_likelihoods(L, hom)
+    want_B = np.sum(q * L, axis=-1)
+    # Sum of 3 products per cell; 1e-13 bounds last-bit rounding.
+    np.testing.assert_allclose(B, want_B, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(
+        cohort_background(float(L[0, 0, 0]), float(L[0, 0, 1]), float(L[0, 0, 2]), float(q[0, 0, 0]), float(q[0, 0, 1]), float(q[0, 0, 2])),
+        want_B[0, 0],
+        rtol=1e-9,
+        atol=1e-10,
+    )
+
+    eps, d = 0.05, 0.02
+    mixed = mix_likelihoods(L, B, eps, allele_misread=d)
+    K_unord = misread_matrix(d)
+    want_mixed = (1.0 - eps) * np.einsum("ij,nlj->nli", K_unord, L) + eps * B[..., None]
+    np.testing.assert_allclose(mixed, want_mixed, rtol=1e-9, atol=1e-10)
+
+    # Linearity in p(g), raw scale preservation (not renormalised), and flat-L invariance.
+    p = rng.dirichlet([1.0, 1.0, 1.0], size=(n, m))
+    P_from_mixed = np.sum(p * mixed, axis=-1)
+    P_direct = (1.0 - eps) * np.sum(p * np.einsum("ij,nlj->nli", K_unord, L), axis=-1) + eps * B
+    np.testing.assert_allclose(P_from_mixed, P_direct, rtol=1e-9, atol=1e-10)
+
+    # Redraw (p = q, d = 0) gives centred log likelihood exactly 0; flat L gives flat L'.
+    mixed_d0 = mix_likelihoods(L, B, eps, allele_misread=0.0)
+    redraw_prob = float(np.sum(q[0, 0] * mixed_d0[0, 0]))
+    np.testing.assert_allclose(centred_log_likelihood(redraw_prob, float(B[0, 0])), 0.0, rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose(
+        observation_log_likelihood(float(B[0, 0]), float(B[0, 0]), eps),
+        math.log(float(B[0, 0])),
+        rtol=1e-9,
+        atol=1e-10,
+    )
+    L_flat = np.full((3, 4, 3), 1.75)
+    B_flat = np.full((3, 4), 1.75)
+    np.testing.assert_allclose(mix_likelihoods(L_flat, B_flat, eps, d), L_flat, rtol=1e-9, atol=1e-10)
+
+    # Documented error checks on mix_likelihoods.
+    with pytest.raises(ValueError, match="does not match"):
+        mix_likelihoods(L, B[:-1], eps)
+    for bad_eps in (-0.1, 1.0, 1.5):
+        with pytest.raises(ValueError, match="outlier rate"):
+            mix_likelihoods(L, B, bad_eps)
+
+
+# ---------------------------------------------------------------------------------------------
+# Pilot block selection
+# ---------------------------------------------------------------------------------------------
+
+
+def test_ob01_pilot_block_indices_deterministic_and_bounded():
+    chosen = pilot_block_indices("chr1", 100, 12)
+    assert chosen.dtype == np.int64
+    assert len(chosen) == 12
+    assert np.all(np.diff(chosen) > 0)
+    assert np.all((chosen >= 0) & (chosen < 100))
+    # Deterministic on repeat and distinct across contig names.
+    assert np.array_equal(chosen, pilot_block_indices("chr1", 100, 12))
+    assert not np.array_equal(chosen, pilot_block_indices("chr2", 100, 12))
+    # Count capped by n_blocks.
+    all_blocks = pilot_block_indices("chr1", 5, 20)
+    assert np.array_equal(all_blocks, np.arange(5, dtype=np.int64))
+    assert len(pilot_block_indices("chr1", 10, 0)) == 0
+
+
+# ---------------------------------------------------------------------------------------------
+# Reference Viterbi decoder vs decode_units
+# ---------------------------------------------------------------------------------------------
+
+
+def _reference_decode_units(
+    likelihoods: np.ndarray,
+    background: np.ndarray,
+    observed: np.ndarray,
+    latent: np.ndarray,
+    *,
+    snps_per_bin: int,
+    unknown_penalty: float,
+    switch_penalty: float,
+    decode_rate: float,
+    allele_misread: float,
+    grid: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Independent NumPy/Python reference implementation of docs/methods/observation.md#ob01."""
+    n_samples, n_sites, _ = likelihoods.shape
+    k_founders = latent.shape[0]
+    rows = np.full((k_founders + 1, n_sites), -1, dtype=np.int8)
+    rows[:-1] = latent
+    unknown_row = k_founders
+
+    width, n_bins = bin_layout(n_sites, snps_per_bin)
+    edges = np.minimum(np.arange(n_bins + 1, dtype=np.int64) * width, n_sites)
+    states = [(a, b) for a in range(k_founders + 1) for b in range(a, k_founders + 1)]
+    n_states = len(states)
+    n_unknown = np.array([int(a == unknown_row) + int(b == unknown_row) for a, b in states], dtype=np.int64)
+
+    K_d = misread_matrix(allele_misread)
+    pred_weights = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.5, 0.5, 0.0],
+            [0.0, 0.5, 0.5],
+            [0.25, 0.5, 0.25],
+            [0.5, 0.0, 0.5],
+        ],
+        dtype=np.float64,
+    )
+
+    def code_of(a_val: int, b_val: int, same: bool) -> int:
+        if a_val >= 0 and b_val >= 0:
+            return a_val + b_val
+        if a_val >= 0:
+            return 3 + a_val
+        if b_val >= 0:
+            return 3 + b_val
+        return 6 if same else 5
+
+    unit_ll = np.zeros((n_samples, len(grid)), dtype=np.float64)
+    unit_cells = np.zeros(n_samples, dtype=np.int64)
+
+    for n in range(n_samples):
+        retained = likelihoods[n] @ K_d.T if allele_misread != 0.0 else likelihoods[n]
+        emission = np.zeros((n_states, n_bins), dtype=np.float64)
+        for st, (a, b) in enumerate(states):
+            same = (a == b) and (a != unknown_row)
+            for b_idx in range(n_bins):
+                tot = 0.0
+                for s in range(int(edges[b_idx]), int(edges[b_idx + 1])):
+                    if not observed[n, s]:
+                        continue
+                    c = code_of(int(rows[a, s]), int(rows[b, s]), same)
+                    p = float(pred_weights[c] @ retained[s])
+                    tot += math.log((1.0 - decode_rate) * p + decode_rate * float(background[n, s]))
+                    tot -= unknown_penalty * float(n_unknown[st])
+                emission[st, b_idx] = tot
+
+        # Viterbi DP (ties favour staying in the same state, or earlier state on switches).
+        score = emission[:, 0].copy()
+        back = np.zeros((n_bins, n_states), dtype=np.int64)
+        for b_idx in range(1, n_bins):
+            best = int(np.argmax(score))
+            switched = score[best] - switch_penalty
+            new_score = np.empty(n_states, dtype=np.float64)
+            for st in range(n_states):
+                if score[st] >= switched:
+                    back[b_idx, st] = st
+                    new_score[st] = score[st] + emission[st, b_idx]
+                else:
+                    back[b_idx, st] = best
+                    new_score[st] = switched + emission[st, b_idx]
+            score = new_score
+        path = np.empty(n_bins, dtype=np.int64)
+        path[-1] = int(np.argmax(score))
+        for b_idx in range(n_bins - 1, 0, -1):
+            path[b_idx - 1] = back[b_idx, path[b_idx]]
+
+        cells = 0
+        for b_idx in range(n_bins):
+            st = int(path[b_idx])
+            if n_unknown[st] != 0:
+                continue
+            a, b = states[st]
+            same = (a == b) and (a != unknown_row)
+            for s in range(int(edges[b_idx]), int(edges[b_idx + 1])):
+                if not observed[n, s]:
+                    continue
+                c = code_of(int(rows[a, s]), int(rows[b, s]), same)
+                p = float(pred_weights[c] @ retained[s])
+                bg = float(background[n, s])
+                cells += 1
+                unit_ll[n] += np.log((1.0 - grid) * p + grid * bg)
+        unit_cells[n] = cells
+
+    return unit_ll, unit_cells
+
+
+@pytest.mark.parametrize("allele_misread", [0.0, 0.04])
+def test_ob01_decode_units_agrees_with_reference_and_sample_order_invariance(rng, allele_misread):
+    n_samples, n_sites, k_founders = 8, 30, 3
+    latent = rng.choice(np.array([-1, 0, 1], dtype=np.int8), size=(k_founders, n_sites), p=[0.15, 0.425, 0.425])
+    # Generate clear-margin likelihoods from true founder pairs (plus one sample that strongly prefers unknown state).
+    likelihoods = np.empty((n_samples, n_sites, 3), dtype=np.float64)
+    for n in range(n_samples):
+        if n == n_samples - 1:
+            # Opposite of all founder alleles -> forces unknown-state decoding when unknown_penalty is small.
+            likelihoods[n] = np.array([0.001, 0.001, 0.998])
+            latent[:, :10] = 0
+        else:
+            fa, fb = int(n % k_founders), int((n + 1) % k_founders)
+            for s in range(n_sites):
+                a, b = int(latent[fa, s]), int(latent[fb, s])
+                g = (a if a >= 0 else 0) + (b if b >= 0 else 0)
+                probs = np.full(3, 0.02)
+                probs[g] = 0.96
+                likelihoods[n, s] = probs
+    observed = rng.random((n_samples, n_sites)) > 0.15
+    q = rng.dirichlet([2.0, 2.0, 2.0], size=(n_samples, n_sites))
+    bg = background_likelihoods(likelihoods, np.stack((q[..., 0], q[..., 2]), axis=-1))
+    grid = rate_grid(1e-6, 0.25, 11)
+
+    kwargs = dict(
+        snps_per_bin=5,
+        unknown_penalty=0.5,
+        switch_penalty=4.0,
+        decode_rate=1e-6,
+        allele_misread=allele_misread,
+        grid=grid,
+    )
+    ll, cells = decode_units(likelihoods, bg, observed, latent, **kwargs)
+    ref_ll, ref_cells = _reference_decode_units(likelihoods, bg, observed, latent, **kwargs)
+
+    assert np.array_equal(cells, ref_cells)
+    # Identical Viterbi path and log-likelihood sums; 1e-11 bounds summation-order drift across bins.
+    np.testing.assert_allclose(ll, ref_ll, rtol=1e-9, atol=1e-10)
+    # Sample decoded into unknown state in the first bins contributes fewer cells than its observed count.
+    assert cells[-1] < int(observed[-1].sum())
+
+    # Sample-order independence: permuting samples permutes outputs identically.
+    perm = rng.permutation(n_samples)
+    ll_p, cells_p = decode_units(likelihoods[perm], bg[perm], observed[perm], latent, **kwargs)
+    assert np.array_equal(cells_p, cells[perm])
+    np.testing.assert_allclose(ll_p, ll[perm], rtol=1e-9, atol=1e-10)
+
+
+@pytest.mark.parametrize("k_founders", [2, 8, 20])
+def test_ob01_decode_units_k_scaling(rng, k_founders):
+    n_samples, n_sites = 4, 16
+    latent = rng.integers(0, 2, size=(k_founders, n_sites), dtype=np.int8)
+    likelihoods = rng.dirichlet([1.0, 1.0, 1.0], size=(n_samples, n_sites))
+    bg = np.full((n_samples, n_sites), 1.0 / 3.0, dtype=np.float64)
+    observed = np.ones((n_samples, n_sites), dtype=bool)
+    grid = rate_grid(1e-6, 0.2, 7)
+
+    ll, cells = decode_units(
+        likelihoods, bg, observed, latent,
+        snps_per_bin=8, unknown_penalty=5.0, switch_penalty=4.0, decode_rate=1e-6, grid=grid,
+    )
+    assert ll.shape == (n_samples, len(grid))
+    assert cells.shape == (n_samples,)
+    assert np.all(np.isfinite(ll))
+    assert np.all((cells >= 0) & (cells <= n_sites))
+
+
+# ---------------------------------------------------------------------------------------------
+# refined_maximum & two_level_rate
+# ---------------------------------------------------------------------------------------------
+
+
+def test_ob01_refined_maximum_parabola_bounds_and_nonconcave():
+    grid = rate_grid(1e-6, 0.3, 31)
+    theta = np.log(grid)
+
+    # Exact quadratic in log(e) with true vertex between grid points 14 and 15.
+    target_theta = 0.5 * (theta[14] + theta[15]) - 0.15 * (theta[15] - theta[14])
+    total = -12.5 * (theta - target_theta) ** 2 + 100.0
+    best = int(np.argmax(total))
+    got = refined_maximum(grid, total, best)
+    # Exact parabola fit on 3 points recovers the exact analytical vertex; 1e-12 bounds log/exp rounding.
+    np.testing.assert_allclose(got, math.exp(target_theta), rtol=1e-9, atol=1e-10)
+
+    # Boundary maxima stand unchanged (caller sets rate_at_floor / rate_censored).
+    assert refined_maximum(grid, -theta, 0) == float(grid[0])
+    assert refined_maximum(grid, theta, len(grid) - 1) == float(grid[-1])
+
+    # Non-concave triple (flat or convex) returns grid[best] without dividing by zero or extrapolating.
+    flat = np.zeros_like(grid)
+    assert refined_maximum(grid, flat, 10) == float(grid[10])
+
+
+def test_ob01_two_level_rate_fallback_ties_floor_and_planted_mixture(rng):
+    grid = rate_grid(1e-6, 0.3, 21)
+
+    # Empty units: returns fallback with zero cells, zero units, zero gain.
+    empty = two_level_rate(np.zeros((0, len(grid))), 0, grid, fallback=1e-6)
+    assert empty.outlier_rate == 1e-6
+    assert empty.unexplained_rate == 1e-6
+    assert empty.unexplained_share == 0.0
+    assert empty.one_rate == 1e-6
+    assert empty.cells == 0
+    assert empty.units == 0
+    assert empty.gain == 0.0
+
+    # Exact tie across grid rates: first maximum wins (smaller rate); floor 0.5 / cells binds.
+    tied = np.zeros((4, len(grid)), dtype=np.float64)
+    est_tied = two_level_rate(tied, cells=100, grid=grid, fallback=1e-5)
+    assert est_tied.one_rate == float(grid[0])
+    # Floor = 0.5 / 100 = 0.005 > grid[0] = 1e-6, so outlier_rate is lifted to the floor.
+    np.testing.assert_allclose(est_tied.floor, 0.005, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(est_tied.outlier_rate, 0.005, rtol=1e-9, atol=1e-10)
+    # The log-add reduction leaves about 4e-16 nats on this flat surface.
+    np.testing.assert_allclose(est_tied.gain, 0.0, rtol=0.0, atol=1e-10)
+
+    # Planted two-level population: 75 % of units generated with discordant rate ~ 0.002, 25 % with rate ~ 0.12.
+    # Each unit has m = 200 cells where P = 1 for concordant and P = 0 (B = 1/3) for discordant.
+    m_cells = 200
+    n_good, n_bad = 30, 10
+    p_good, p_bad = 0.002, 0.12
+    # Deterministic discordant counts matching exact expectations for a clean sharp likelihood peak.
+    disc = np.concatenate([
+        rng.binomial(m_cells, p_good, size=n_good),
+        rng.binomial(m_cells, p_bad, size=n_bad),
+    ])
+    # log[(1 - e) * 1 + e * (1/3)] for concordant; log[e * (1/3)] for discordant.
+    ll_conc = np.log((1.0 - grid) + grid / 3.0)
+    ll_disc = np.log(grid / 3.0)
+    units = (m_cells - disc)[:, None] * ll_conc[None, :] + disc[:, None] * ll_disc[None, :]
+    total_cells = int((n_good + n_bad) * m_cells)
+
+    est = two_level_rate(units, total_cells, grid, fallback=1e-6)
+    assert est.units == n_good + n_bad
+    assert est.cells == total_cells
+    assert est.gain > 50.0
+    assert est.outlier_rate < est.unexplained_rate
+    assert 0.1 < est.unexplained_share < 0.45
+    assert est.outlier_rate < 0.01
+    assert est.unexplained_rate > 0.05
+
+    # Verify surface is relative to its maximum (max == 0.0, all entries <= 0.0).
+    surface = np.asarray(est.surface)
+    np.testing.assert_allclose(surface.max(), 0.0, rtol=0.0, atol=1e-10)
+    assert np.all(surface <= 1e-10)
+
+    # Independent check of the maximised two-level log-likelihood at the reported (outlier_rate, unexplained_rate, pi).
+    i = int(np.argmin(np.abs(grid - est.outlier_rate)))
+    j = int(np.argmin(np.abs(grid - est.unexplained_rate)))
+    pi = est.unexplained_share
+    a = units[:, i] + math.log1p(-pi)
+    b = units[:, j] + math.log(pi)
+    ref_two_ll = float(np.sum(np.logaddexp(a, b)))
+    ref_one_ll = float(np.max(units.sum(axis=0)))
+    # Bisection of pi runs 80 iterations (~1e-24 precision); 1e-9 bounds float64 accumulation across units.
+    np.testing.assert_allclose(est.gain, ref_two_ll - ref_one_ll, rtol=1e-9, atol=1e-9)
+
+
+def test_ob01_pilot_fit_uninformative_returns_empty():
+    n_samples, n_sites = 4, 10
+    ce = ContigEvidence(
+        payload_identity="test",
+        contig="c1",
+        sample_ids=tuple(f"s{i}" for i in range(n_samples)),
+        positions=np.arange(1, n_sites + 1, dtype=np.int64) * 100,
+        counts=np.zeros((n_samples, n_sites, 2), dtype=np.int32),
+        likelihoods=np.full((n_samples, n_sites, 3), 1.0 / 3.0, dtype=np.float64),
+        observed=np.zeros((n_samples, n_sites), dtype=bool),
+        discovery_sites=np.zeros(n_sites, dtype=bool),
+        founder_excluded=np.zeros(n_samples, dtype=bool),
+        block_spans=np.array([[0, n_sites]], dtype=np.int64),
+        cohort_frequencies=None,
+        loo_frequencies=None,
+    )
+    obs = ObservationParameters(grid_points=9)
+    fit = pilot_fit(block_evidence(ce, 0), DiscoveryParameters(), obs)
+    assert fit.block == 0
+    assert fit.cells == 0
+    assert fit.rows == 0
+    assert fit.units.shape == (0, 9)
+    assert np.array_equal(fit.grid, np.zeros(9))

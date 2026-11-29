@@ -323,23 +323,30 @@ def load_settings(
     if fallback_contigs is not None and not config.input.contigs:
         merged = _merge(merged, {"input": {"contigs": list(fallback_contigs)}})  # never mutates a caller's layer
         config = build_settings(merged, cwd=cwd)
-    validate(config, given)
+    validate(config, given, explicit=_given_keys(options or {}) | _given_keys(sets))
     return config
 
 
-def validate(config: Settings, given: Set[tuple[str, ...]] = frozenset()) -> None:
+def validate(
+    config: Settings, given: Set[tuple[str, ...]] = frozenset(), *, explicit: Set[tuple[str, ...]] | None = None
+) -> None:
     """Cross-key rules that need no input files (input-dependent checks run in the driver before computation).
 
-    ``given``: key paths set by the user (not by the preset or the defaults).
+    ``given``: key paths set by the user (not by the preset or the defaults). ``explicit``: those set by command-line
+    options or overrides (default ``given``); a configuration file may be a resolved record of every key
+    (settings_text), so its ``serial = false`` does not contradict a ``max_contigs`` that implies serial.
     """
     execution, inputs = config.execution, config.input
+    explicit = given if explicit is None else explicit
     share = config.painting.foreign_read_share
     if share != "auto" and not 0.0 <= share < 1.0:
         raise SettingsError("[painting] foreign_read_share must be auto or in [0, 1)")
-    if execution.max_contigs and ("execution", "serial") in given and not execution.serial:
+    if execution.max_contigs and ("execution", "serial") in explicit and not execution.serial:
         raise SettingsError("[execution] max_contigs runs contigs serially; it cannot be combined with serial = false")
     if not math.isfinite(execution.progress_minutes) or execution.progress_minutes < 0:
         raise SettingsError("[execution] progress_minutes must be finite and nonnegative")
+    if not math.isfinite(config.genetic_map.rate_cm_per_mb) or config.genetic_map.rate_cm_per_mb < 0:
+        raise SettingsError("[genetic_map] rate_cm_per_mb must be finite and nonnegative")
     if config.serial and config.run.stop_after == "discovery":
         raise SettingsError(
             "serial contigs are painted before the next is discovered; they cannot stop after discovery"

@@ -27,6 +27,9 @@ _SCOPED_PREFIXES = (
     "observation", "relatedness", "discovery", "selection", "local_selection",
     "assembly", "painting", "identity/painting", "founder_refit", "identity/founder_refit", "release",
 )
+# The contig completion certificates (store.protocol.mark_complete) of the selection-dependent stages above: each
+# selection binds its own, as it publishes its own products (the final stages list theirs in ANALYSIS_KEYS).
+_SCOPED_COMPLETIONS = ("complete/discovery", "complete/painting", "complete/repaint", "complete/founder_refit")
 DEFINITION = "configuration/analysis/"
 
 
@@ -50,7 +53,11 @@ def location(root: str | PathLike, selection: AnalysisContigs) -> str | StoreLoc
     if not selection.excluded:
         return str(root)
     return StoreLocation(
-        str(root), selection.namespace, scoped_keys(), dict(analysis=selection.document()), _SCOPED_PREFIXES,
+        str(root),
+        selection.namespace,
+        (*scoped_keys(), *_SCOPED_COMPLETIONS),
+        dict(analysis=selection.document()),
+        _SCOPED_PREFIXES,
     )
 
 

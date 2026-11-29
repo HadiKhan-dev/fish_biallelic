@@ -34,6 +34,21 @@ from typing import Any, cast
 from ..core.errors import InvariantError
 from ..store.identity import PACKAGE_ROOT, CodeIdentity, code_dependency_identity
 
+def install_signature_guard() -> None:
+    """core.kernels.install_signature_guard, imported when called. Importing this module must not import Numba: its
+    callers compute cache_key here, then set NUMBA_CACHE_DIR before Numba is imported (warm_up, persistent_caches)."""
+    from ..core.kernels import install_signature_guard as install
+
+    install()
+
+
+def install_compile_lock() -> None:
+    """core.kernels.install_compile_lock, imported when called (see install_signature_guard)."""
+    from ..core.kernels import install_compile_lock as install
+
+    install()
+
+
 # ENG-19/27: operational kernel-cache storage limits, in bytes.
 KEEP_KEYS = 6
 KERNEL_SCRATCH = Path("/dev/shm")
@@ -254,9 +269,10 @@ def _listing(directory) -> dict:
 
 
 def _write_atomically(path: Path, payload: bytes) -> None:
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary = Path(tmp_name)
     try:
-        with open(temporary, "wb") as handle:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(payload)
         os.replace(temporary, path)
     finally:
@@ -272,6 +288,7 @@ def _seed(cache_directory: Path, snapshot: Path) -> int:
     cache, so each function is installed under its index lock (install_compile_lock's save lock): no save interleaves.
     """
     from numba.core.compiler_lock import global_compiler_lock
+    from ..core.kernels import _compile_lock
 
     payload = snapshot.read_bytes()
     try:
@@ -375,32 +392,6 @@ def _read_manifest(store: Path):
         return {}, {}
 
 
-def install_signature_guard() -> None:
-    """Use a cached Numba kernel only when it was compiled for the requested argument types.
-
-    Numba trusts its cache index. Processes that save different overloads of one function at the same time (the
-    kernel warm-up's parallel tasks also compile their callees; pool workers compile on first use) can leave an
-    index entry naming another overload's data file, and loading it returns that other kernel, so the calling
-    kernel fails to type. A cold-cache K30 simulation failed this way on 21 Oct 2026. Such an entry is now a cache
-    miss: the kernel is compiled again.
-    """
-    from numba.core import caching, sigutils
-
-    load = caching.Cache._load_overload
-    if getattr(load, "checks_signature", False):
-        return
-
-    def load_checked(self, sig, target_context):
-        data = load(self, sig, target_context)
-        signature = getattr(data, "signature", None)
-        if signature is not None and tuple(signature.args) != tuple(sigutils.normalize_signature(sig)[0]):
-            return None
-        return data
-
-    cast(Any, load_checked).checks_signature = True
-    cast(Any, caching.Cache)._load_overload = load_checked
-
-
 def install_cache_path_check_once() -> None:
     """Check each kernel cache directory once per process.
 
@@ -425,102 +416,6 @@ def install_cache_path_check_once() -> None:
 
     cast(Any, ensure_once).once = True
     cast(Any, caching._CacheLocator).ensure_cache_path = ensure_once
-
-
-# Compile locks this process holds: lock path -> [descriptor, depth]. Touched only under Numba's global compiler lock,
-# which serializes this process's compilations (the index save lock is taken inside it too).
-_COMPILE_LOCKS: dict[str, list[int]] = {}
-# Functions (cache index paths) with an overload this process is compiling under its overload lock -> depth.
-_COMPILING: dict[str, int] = {}
-
-
-def install_compile_lock() -> None:
-    """Compile each cached kernel overload once per cache, in whichever process needs it first; save atomically.
-
-    Numba checks a function's disk cache, then compiles and saves on a miss. Processes that missed one overload at
-    the same time each compiled it, and processes saving overloads of one function at the same time rewrote its cache
-    index from stale copies and could give two overloads one data file (install_signature_guard's case). Here:
-
-    * a process holds an overload's lock file (beside its function's cache index) from its cache check to its save:
-      another process needing that overload meanwhile waits, then loads what the first saved. Overloads of one
-      function compile in parallel;
-    * every save of a function's index and data files holds the function's index lock: one writer at a time, each
-      re-reading the index under the lock, so no entry is lost and no data file is shared.
-
-    The file locks are taken inside Numba's global compiler lock (the order compile takes them), so this process's
-    threads never wait on each other's file locks; a compilation that compiles a callee takes the callee's overload
-    lock in turn, and kernels never call one another in a cycle. A recursive kernel compiling another overload of
-    itself proceeds without that overload's lock (two overload locks of one function never nest). An overload
-    already in this process takes no lock; where a lock cannot be taken, compilation proceeds unlocked.
-    """
-    from numba.core import caching, sigutils
-    from numba.core.compiler_lock import global_compiler_lock
-    from numba.core.dispatcher import Dispatcher
-
-    compile = Dispatcher.compile
-    if getattr(compile, "locks_cache", False):
-        return
-
-    def compile_once(self, sig):
-        index = getattr(getattr(getattr(self, "_cache", None), "_cache_file", None), "_index_path", None)
-        if index is None:  # no disk cache: nothing is shared with other processes
-            return compile(self, sig)
-        with global_compiler_lock:
-            args, _ = sigutils.normalize_signature(sig)
-            if tuple(args) in self.overloads or index in _COMPILING:
-                return compile(self, sig)
-            digest = hashlib.sha256(str(tuple(args)).encode("utf-8", "surrogateescape")).hexdigest()[:16]
-            with _compile_lock(f"{index}.{digest}.lock"):
-                _COMPILING[index] = _COMPILING.get(index, 0) + 1
-                try:
-                    return compile(self, sig)
-                finally:
-                    _COMPILING[index] -= 1
-                    if not _COMPILING[index]:
-                        del _COMPILING[index]
-
-    save = caching.IndexDataCacheFile.save
-
-    def save_locked(self, key, data):
-        with global_compiler_lock, _compile_lock(self._index_path + ".lock"):
-            return save(self, key, data)
-
-    cast(Any, compile_once).locks_cache = True
-    cast(Any, Dispatcher).compile = compile_once
-    cast(Any, caching.IndexDataCacheFile).save = save_locked
-
-
-@contextmanager
-def _compile_lock(path: str):
-    """Hold ``path``'s exclusive file lock, re-entrantly within this process (a recursive kernel compiles itself)."""
-    held = _COMPILE_LOCKS.get(path)
-    if held is not None:
-        held[1] += 1
-        try:
-            yield
-        finally:
-            held[1] -= 1
-        return
-    try:
-        descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError:
-        descriptor = None
-    if descriptor is not None:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-        except OSError:  # a filesystem without locks
-            os.close(descriptor)
-            descriptor = None
-    if descriptor is None:
-        yield
-        return
-    _COMPILE_LOCKS[path] = [descriptor, 1]
-    try:
-        yield
-    finally:
-        del _COMPILE_LOCKS[path]
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
-        os.close(descriptor)
 
 
 @dataclass
@@ -771,11 +666,46 @@ def _publish(state: CacheState) -> None:
         directory = store / key
         directory.mkdir(parents=True, exist_ok=True)
         snapshot = directory / _SNAPSHOT
-        temporary = directory / f".{_SNAPSHOT}.{os.getpid()}.tmp"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{_SNAPSHOT}.", suffix=".tmp", dir=directory)
+        temporary = Path(tmp_name)
+        functions: dict[tuple[str, str], list[str]] = {}
+        others: list[str] = []
+        for name in sorted(files):
+            parts = Path(name).parts
+            if len(parts) == 2 and parts[1].endswith(".nbi"):
+                functions.setdefault((parts[0], parts[1][:-4]), []).append(name)
+            elif len(parts) == 2 and parts[1].endswith(".nbc"):
+                functions.setdefault((parts[0], parts[1][:-4].rpartition(".")[0]), []).append(name)
+            else:
+                others.append(name)
         try:
-            with tarfile.open(temporary, "w") as archive:
-                for name in sorted(files):
-                    archive.add(cache_directory / name, arcname=name)
+            from numba.core.compiler_lock import global_compiler_lock
+            from ..core.kernels import _compile_lock
+
+            with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w") as archive:
+                for (subdir, base), members in sorted(functions.items()):
+                    index = cache_directory / subdir / f"{base}.nbi"
+                    with global_compiler_lock, _compile_lock(f"{index}.lock"):
+                        if not index.exists():
+                            continue
+                        entries: list[tuple[str, bytes]] = []
+                        try:
+                            for member in sorted(members):
+                                entries.append((member, (cache_directory / member).read_bytes()))
+                        except FileNotFoundError:
+                            continue
+                        for member, data in entries:
+                            info = tarfile.TarInfo(name=member)
+                            info.size = len(data)
+                            archive.addfile(info, io.BytesIO(data))
+                for name in others:
+                    try:
+                        data = (cache_directory / name).read_bytes()
+                    except FileNotFoundError:
+                        continue
+                    info = tarfile.TarInfo(name=name)
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
             os.replace(temporary, snapshot)
         finally:
             temporary.unlink(missing_ok=True)

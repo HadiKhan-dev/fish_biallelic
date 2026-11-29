@@ -167,7 +167,7 @@ def profile_values(profile, positions):
     return m
 
 
-def _validate_weights(extent, chromosome_map, starts_morgans, S, profile, chunk_size):
+def _validate_weights(extent, chromosome_map, starts_morgans, S, profile, chunk_size, starts_bp=None):
     start, end = _bounds(extent)
     if not isinstance(chunk_size, (int, np.integer)) or chunk_size < 1:
         raise InputError('chunk_size must be a positive integer (bp)')
@@ -176,8 +176,14 @@ def _validate_weights(extent, chromosome_map, starts_morgans, S, profile, chunk_
     if not np.isfinite(length) or length < 0:
         raise InputError('map length over the extent must be finite and nonnegative (Morgans)')
     if (starts.ndim != 1 or not len(starts) or starts[0] != 0 or sep.shape != starts.shape or
-            np.any(~np.isfinite(starts)) or np.any(np.diff(starts) <= 0) or starts[-1] > length):
+            np.any(~np.isfinite(starts)) or np.any(np.diff(starts) < 0) or starts[-1] > length):
         raise InputError('separating intervals require increasing relative Morgan starts from 0 within the extent')
+    equal = starts[1:] == starts[:-1]
+    if starts_bp is None and equal.any():
+        raise InputError('separating intervals require increasing relative Morgan starts from 0 within the extent')
+    if starts_bp is not None:
+        if starts_bp.shape != starts.shape or np.any(starts_bp[1:][equal] <= starts_bp[:-1][equal]):
+            raise InputError('physical interval starts must increase within a map plateau')
     if np.any(~np.isfinite(sep)) or np.any(sep < 0):
         raise InputError('separating lengths must be finite and nonnegative (generations)')
     if isinstance(profile, RealisedProfile) and profile.bounds != (start, end):
@@ -190,13 +196,29 @@ def _validate_weights(extent, chromosome_map, starts_morgans, S, profile, chunk_
     return int(np.ceil(start)), int(np.floor(end)), starts, sep
 
 
-def weight_chunks(extent, chromosome_map, starts_morgans, S, profile, *, chunk_size=SITE_CHUNK_BP):
+_INTERVAL_KEY = np.dtype([("morgans", np.float64), ("bp", np.float64)])
+
+
+def _interval_keys(morgans, positions):
+    keys = np.empty(len(morgans), dtype=_INTERVAL_KEY)
+    keys["morgans"], keys["bp"] = morgans, positions
+    return keys
+
+
+def _separating_rows(extent, chromosome_map, positions, starts, keys):
+    x = relative_morgans(extent, chromosome_map, positions)
+    if keys is None:
+        return np.searchsorted(starts, x, side="right") - 1
+    return np.searchsorted(keys, _interval_keys(x, positions), side="right") - 1
+
+
+def weight_chunks(extent, chromosome_map, starts_morgans, S, profile, *, chunk_size=SITE_CHUNK_BP, starts_bp=None):
     """Yield (integer bp, finite nonnegative S*m) in ascending physical order."""
-    lo, hi, starts, sep = _validate_weights(extent, chromosome_map, starts_morgans, S, profile, chunk_size)
+    lo, hi, starts, sep = _validate_weights(extent, chromosome_map, starts_morgans, S, profile, chunk_size, starts_bp)
+    keys = None if starts_bp is None else _interval_keys(starts, starts_bp)
     for a in range(lo, hi + 1, chunk_size):
         y = np.arange(a, min(a + chunk_size, hi + 1), dtype=np.int64)
-        x = relative_morgans(extent, chromosome_map, y)
-        idx = np.searchsorted(starts, x, side='right') - 1
+        idx = _separating_rows(extent, chromosome_map, y, starts, keys)
         with np.errstate(over='ignore', invalid='ignore'):
             w = sep[idx] * profile_values(profile, y)
         if np.any(~np.isfinite(w)):
@@ -285,7 +307,7 @@ def _smallest(clocks, positions, count):
 
 
 def draw_sites(extent, chromosome_map, starts_morgans, S, profile, mode, rng, *, chunk_size=SITE_CHUNK_BP,
-               exclude_positions=()):
+               exclude_positions=(), starts_bp=None):
     """Return sorted unique positions int64[L] and dropped positions int64[D].
 
     Every eligible bp consumes one Exp(1)/w clock, in physical order; extended
@@ -297,7 +319,7 @@ def draw_sites(extent, chromosome_map, starts_morgans, S, profile, mode, rng, *,
         mode = SiteMode(**mode)
     if not isinstance(rng, np.random.Generator):
         raise InputError('site clocks require a numpy Generator')
-    lo, hi, starts, sep = _validate_weights(extent, chromosome_map, starts_morgans, S, profile, chunk_size)
+    lo, hi, starts, sep = _validate_weights(extent, chromosome_map, starts_morgans, S, profile, chunk_size, starts_bp)
     spec = profile.specification if isinstance(profile, RealisedProfile) else profile
     if mode.positions is not None:
         if spec.kind != 'none':
@@ -305,11 +327,13 @@ def draw_sites(extent, chromosome_map, starts_morgans, S, profile, mode, rng, *,
         y = mode.positions
         if np.any(y < lo) or np.any(y > hi):
             raise InputError('listed positions must be within the extent')
-        idx = np.searchsorted(starts, relative_morgans(extent, chromosome_map, y), side='right') - 1
+        keys = None if starts_bp is None else _interval_keys(starts, starts_bp)
+        idx = _separating_rows(extent, chromosome_map, y, starts, keys)
         keep = sep[idx] > 0
         return y[keep].copy(), y[~keep].copy()
     def chunks():
-        for y, w in weight_chunks(extent, chromosome_map, starts, sep, profile, chunk_size=chunk_size):
+        for y, w in weight_chunks(extent, chromosome_map, starts, sep, profile, chunk_size=chunk_size,
+                                  starts_bp=starts_bp):
             if len(exclude_positions):
                 w[np.isin(y, exclude_positions)] = 0
             yield y, w
@@ -343,14 +367,15 @@ def draw_sites(extent, chromosome_map, starts_morgans, S, profile, mode, rng, *,
 
 
 def draw_site_set(extent, chromosome_map, starts_morgans, S, profile, mode, fraction, rng,
-                  *, chunk_size=SITE_CHUNK_BP):
+                  *, chunk_size=SITE_CHUNK_BP, starts_bp=None):
     """Genealogical race followed by a disjoint profile-only race; return the truth mark.
 
     Count is the final number of sites. Integer allocation uses the nearest number
     of spurious sites (half rounded up). For the other modes the number added is
     nearest to genealogical_count * fraction / (1 - fraction), also half up.
-    A spurious position is any unmasked profile-positive bp not already selected;
-    it does not require a positive tree term. Zero fraction uses exactly the old race.
+    A spurious position is an unlisted, unmasked profile-positive bp outside the
+    genealogical sites, including when some supplied positions were dropped. It
+    does not require a positive tree term. Zero fraction uses exactly the old race.
     """
     if not np.isfinite(fraction) or not 0 <= fraction < 1:
         raise InputError('spurious_fraction must be finite and in [0, 1)')
@@ -366,15 +391,17 @@ def draw_site_set(extent, chromosome_map, starts_morgans, S, profile, mode, frac
         genealogical, dropped = np.empty(0, np.int64), np.empty(0, np.int64)
     else:
         genealogical, dropped = draw_sites(
-            extent, chromosome_map, starts_morgans, S, profile, gene_mode, rng, chunk_size=chunk_size
+            extent, chromosome_map, starts_morgans, S, profile, gene_mode, rng, chunk_size=chunk_size,
+            starts_bp=starts_bp,
         )
     if fraction and mode.count is None:
         spurious_count = int(np.floor(len(genealogical) * fraction / (1 - fraction) + 0.5))
     if not spurious_count:
         return genealogical, np.zeros(len(genealogical), bool), dropped
+    excluded = mode.positions if mode.positions is not None else genealogical
     spurious, _ = draw_sites(
         extent, chromosome_map, np.array([0.0]), np.array([1.0]), profile,
-        SiteMode(count=spurious_count), rng, chunk_size=chunk_size, exclude_positions=genealogical
+        SiteMode(count=spurious_count), rng, chunk_size=chunk_size, exclude_positions=excluded
     )
     positions = np.sort(np.concatenate((genealogical, spurious)))
     mark = np.isin(positions, spurious)

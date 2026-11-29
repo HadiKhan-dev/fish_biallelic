@@ -159,30 +159,36 @@ def _pin(checkpoints: str | Path, stages: Iterable[str], remembered: dict[str, s
     return {stage: remembered[stage] for stage in stages}
 
 
-def install(checkpoints: str | Path, asked: tuple[str, ...] | None, command: str) -> dict[str, str]:
-    """Apply the run folder's reuse state in this process, after changing it to ``asked`` when a command asks.
+def _chosen_stages(ledger: dict[str, Any], asked: tuple[str, ...] | None) -> tuple[str, ...]:
+    if asked is None:
+        return tuple(ledger["reused"])
+    if asked == (ALL,):
+        return tuple(sorted(ledger["stages"]))
+    return asked
 
-    Returns {stage: remembered source digest} of the stages now reused (empty: the default, every identity from the
-    installed sources). A change of state and every command run under a non-empty state are written to the ledger."""
+
+def install(checkpoints: str | Path, asked: tuple[str, ...] | None, command: str) -> dict[str, str]:
+    """Apply the folder's reuse state or the requested stage selection for this invocation.
+
+    Returns the remembered source digest of each reused stage. Computing commands persist changes and record uses;
+    an explicit selection on a read-only command applies for that invocation."""
     from ..store.identity import pin_stage_sources, source_digest
 
     directory = _directory(checkpoints)
     if asked is None and not (directory / LEDGER).is_file():
         pin_stage_sources({})
         return {}
-    if asked is None:
+    if asked is None or command in READ_ONLY:
         current = state(checkpoints)
         if command in READ_ONLY or not current["reused"]:
-            # nothing asked and nothing to record (a reading command, or no stage reused): apply the state without
-            # writing, so archived and read-only folders serve every reading command
-            pinned = _pin(checkpoints, tuple(current["reused"]), current["stages"])
+            pinned = _pin(checkpoints, _chosen_stages(current, asked), current["stages"])
             if pinned and command != "status":  # status prints its own report (records_reused)
                 _announce(pinned)
             return pinned
     with _locked(checkpoints) as path:
         ledger = _read(path)
         before = tuple(ledger["reused"])
-        stages = before if asked is None else tuple(sorted(ledger["stages"])) if asked == (ALL,) else asked
+        stages = _chosen_stages(ledger, asked)
         pinned = _pin(checkpoints, stages, ledger["stages"])
         if stages or stages != before:
             ledger["reused"] = list(stages)

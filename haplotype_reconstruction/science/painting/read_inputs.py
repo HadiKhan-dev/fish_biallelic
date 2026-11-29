@@ -30,7 +30,7 @@ from ...core.concurrency import threaded_each
 from ..shared import reads
 from .emissions import contig_columns, gather_sites
 from .parameters import READ_STATE_BATCH_BYTES, READ_STATE_CACHE_BYTES, READ_TABLE_CACHE_BYTES
-from .read_decode import ReadEmissions
+from .read_decode import DENSE_READ_BYTES, ReadEmissions
 from ..shared.cohort import gather_laws
 from ..shared.observation import background_likelihoods
 from .read_operator import (
@@ -135,6 +135,9 @@ class ReadEmissionBuilder:
         self._donor_weights = donor_weights
         self.minor = int(minor)
         self.parameters = parameters
+        # Bytes a batch's dense bin matrices may take (ReadEmissions.dense_limit). The painting stage sets it per
+        # component from its batch plan (stages.painting.compute._read_batches); 0 keeps the site walk.
+        self.dense_limit = DENSE_READ_BYTES
         self._offset_widths = [
             reads.offset_pilot_width(self.covering[self.library == index], law.loss, parameters)
             if law.status == "fitted" and law.loss > 0.0 else parameters.offsets
@@ -232,6 +235,15 @@ class ReadEmissionBuilder:
         """Per-sample fit input: the bin action and the ordered scalar emissions."""
         return self.matrix_bytes(n_labels, n_bins, len(sites)) + 8 * n_labels * n_labels * n_bins
 
+    def dense_sample_bytes(self, n_labels: int, n_bins: int) -> int:
+        """Per-sample bytes of the painting decoders' compiled dense float64 bin matrices (0 without foreign axis)."""
+        if not self.foreign_read_share:
+            return 0
+        classes = 2 * self.minor + 3
+        pairs = n_labels * (n_labels + 1) // 2
+        width = classes + n_labels
+        return int(pairs * n_bins * (width * width + 1) * 8)
+
     def batch_samples(self, sites, n_labels: int, n_bins: int, confidence: bool | int, requested: int,
                       budget: int = READ_STATE_BATCH_BYTES) -> int:
         """The sample batch for ``requested`` CPUs whose read-state working set (sample_bytes) fits ``budget``: the
@@ -282,6 +294,7 @@ class ReadEmissionBuilder:
                             design_weights(informative, bin_starts, self.label_correlation, group))
         emissions = ReadEmissions(
             raw, matrices, log_scale, initial, self.minor, confidence, label, shift, operator, bypass=tape[10],
+            dense_limit=self.dense_limit,
         )
         return emissions, flags, informative
 

@@ -239,6 +239,9 @@ def _source_laws(
                 site_correlation=site_correlation,
             )
             emissions = built.raw
+            # the builder's table maps can leave this thread on a narrower team: re-read the task's share before the
+            # batch's child-read and source-chain kernels (parallel over samples)
+            claim_threads()
             if built.initial.shape[1] == 1:
                 reads.append(child_reads.scalar_batch(last - first))
             else:

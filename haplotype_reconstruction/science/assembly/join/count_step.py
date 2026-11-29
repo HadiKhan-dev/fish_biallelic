@@ -820,38 +820,47 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
             key=f"c{step}/seed{seeds[index]}/p{len(passes)}",
         )[:2]
 
-    for _ in range(search.sweep_backstop):
-        if not active:
-            break
-        panels: dict[PanelKey, Panel] = {}
-        for index in active:
-            panel = cast("Panel", states[index][0])  # state rows: [panel, scores, ll, slots, passes]
-            panels.setdefault(tuple(sorted(set(map(tuple, panel)))), panel)
-        search.birth_sets = max(BIRTH_SETS, len(panels))
-        for path_set, panel in panels.items():
-            members = set(path_set)
-            outside = [path for path in candidates if path not in members]
-            forwards = search.panel_forwards(panel)
-            if outside:
-                search.claim()
-                forwards.birth_values(search.rows(outside), search.block_offsets)
-        moved = []
-        outcomes = search.concurrent(certify_pass, active)
-        for index, (best_move, record) in zip(active, outcomes, strict=False):
-            state = states[index]
-            cast("list[dict[str, Any]]", state[4]).append(
-                dict(
-                    accepted=record["accepted"],
-                    survivors=record["survivors"],
-                    exact=record["exact_scores"],
-                    change=record["accepted_likelihood_change"],
+    saved_forwards = getattr(search, "forwards_kept", 3)
+    try:
+        for _ in range(search.sweep_backstop):
+            if not active:
+                break
+            panels: dict[PanelKey, Panel] = {}
+            for index in active:
+                panel = cast("Panel", states[index][0])  # state rows: [panel, scores, ll, slots, passes]
+                panels.setdefault(tuple(sorted(set(map(tuple, panel)))), panel)
+            search.birth_sets = max(BIRTH_SETS, len(panels))
+            search.forwards_kept = max(saved_forwards, len(active))
+            for path_set, panel in panels.items():
+                members = set(path_set)
+                outside = [path for path in candidates if path not in members]
+                forwards = search.panel_forwards(panel)
+                if outside:
+                    search.claim()
+                    forwards.birth_values(search.rows(outside), search.block_offsets)
+            moved = []
+            outcomes = search.concurrent(certify_pass, active)
+            for index, (best_move, record) in zip(active, outcomes, strict=False):
+                state = states[index]
+                cast("list[dict[str, Any]]", state[4]).append(
+                    dict(
+                        accepted=record["accepted"],
+                        survivors=record["survivors"],
+                        exact=record["exact_scores"],
+                        change=record["accepted_likelihood_change"],
+                    )
                 )
-            )
-            if best_move is not None:
-                state[0], state[2], state[1] = (list(best_move[3]), best_move[4][0], best_move[4][1])
-                moved.append(index)
-        active = moved
-    search.birth_sets = BIRTH_SETS
+                if best_move is not None:
+                    state[0], state[2], state[1] = (list(best_move[3]), best_move[4][0], best_move[4][1])
+                    moved.append(index)
+            active = moved
+    finally:
+        search.birth_sets = BIRTH_SETS
+        search.forwards_kept = saved_forwards
+        cache = getattr(search, "forwards_cache", None)
+        if cache is not None:
+            while len(cache) > saved_forwards:
+                cache.pop(next(iter(cache)))
     return [(state[0], state[1], state[2], state[4]) for state in states]
 
 

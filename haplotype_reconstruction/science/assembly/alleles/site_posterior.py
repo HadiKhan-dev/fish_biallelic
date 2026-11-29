@@ -78,6 +78,7 @@ from haplotype_reconstruction.core.kernels import kernel
 from .parameters import (
     FEEDBACK_UNIFORM_TOLERANCE,
     MAX_EXACT_BITS,
+    POLYNOMIAL_CANCELLATION,
     SITE_ASCENT_BACKSTOP,
     SITE_BALL_CONFIGURATIONS,
     SITE_BALL_MINIMUM_RADIUS,
@@ -300,8 +301,23 @@ def _exact_feedback(gl, observed, weights, background_q, half_band):
         constant = _feedback_quadratic(e, w, background_q, fixed, bit_index, unary, coupling)
         inside += _carrier_support(w, k, support, carried_mass, half_band)
         values = quadratic_values(constant, unary, coupling)
+        scale = max(e[0], e[1], e[2])
         for code in range(count):
-            log_joint[code] += np.log(max(values[code], _TINY))
+            value = values[code]
+            if value < POLYNOMIAL_CANCELLATION * scale:
+                q_bg = background_q
+                value = w[k, k] * (
+                    (1.0 - q_bg) ** 2 * e[0] + 2.0 * q_bg * (1.0 - q_bg) * e[1] + q_bg * q_bg * e[2]
+                )
+                for i in range(k):
+                    bi = (code >> i) & 1
+                    mass = w[i, k] + w[k, i]
+                    value += mass * ((1.0 - q_bg) * e[bi] + q_bg * e[bi + 1])
+                    for j in range(i, k):
+                        bj = (code >> j) & 1
+                        mass = w[i, j] if i == j else w[i, j] + w[j, i]
+                        value += mass * e[bi + bj]
+            log_joint[code] += np.log(max(value, _TINY))
     probabilities = np.exp(log_joint - log_joint.max())
     probabilities /= probabilities.sum()
     q = np.zeros(k)
@@ -443,9 +459,8 @@ def _logistic(x):
 def _loopy_bp(constants, unaries, couplings, use, prior, settings):
     """Belief log-odds from damped flooding loopy BP, one factor per sample.
 
-    The absent term subtracts the remaining pairwise expectation. This signed
-    expression determines the BP start; it differs from a conditional-expectation
-    update. O(m^2) per sample.
+    Computes each message as log(E[Q_s(b) | b_i = 1] / E[Q_s(b) | b_i = 0]) under
+    the product of cavity marginals. O(m^2) per sample.
     """
     n, m = unaries.shape
     damping = settings[SETTING_BP_DAMPING]
@@ -477,7 +492,7 @@ def _loopy_bp(constants, unaries, couplings, use, prior, settings):
                 field[j] = acc
                 pairwise += 0.5 * acc * belief[j]
             for i in range(m):
-                absent = constants[sample] + linear - unaries[sample, i] * belief[i] - (pairwise - belief[i] * field[i])
+                absent = constants[sample] + linear - unaries[sample, i] * belief[i] + (pairwise - belief[i] * field[i])
                 present = absent + unaries[sample, i] + field[i]
                 value = math.log(max(present, _TINY)) - math.log(max(absent, _TINY))
                 value = damping * message[sample, i] + (1.0 - damping) * value

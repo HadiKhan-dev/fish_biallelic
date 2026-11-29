@@ -55,7 +55,12 @@ class CheckpointStore:
         self.clevel = codec.CLEVEL if clevel is None else int(clevel)
         os.makedirs(self.root, exist_ok=True)
         for entry in os.scandir(self.root):
-            if entry.is_dir() and entry.name not in (CONTIG_DIRECTORY, MARKER_DIRECTORY, CODE_DIRECTORY):
+            if entry.is_dir() and entry.name not in (
+                CONTIG_DIRECTORY,
+                MARKER_DIRECTORY,
+                CODE_DIRECTORY,
+                f".{RUN_FILE}.progress",
+            ):
                 raise unsupported_release(f"{self.root} (checkpoint layout {entry.name}/)")
 
     def __repr__(self):
@@ -181,7 +186,12 @@ class CheckpointStore:
     def scatter_view(self, contig: str) -> ScatterView:
         """Give a scatter task its one writable container and a read-only run reader."""
         source = self.run
-        reader = ReadOnlyCheckpointFile(source.path, kind="run", nthreads=source.nthreads, clevel=source.clevel)
+        if self.location is not None:
+            reader: ReadOnlyCheckpointFile = ReadOnlyNamespacedFile(
+                source.path, location=self.location, kind="run", nthreads=source.nthreads, clevel=source.clevel
+            )
+        else:
+            reader = ReadOnlyCheckpointFile(source.path, kind="run", nthreads=source.nthreads, clevel=source.clevel)
         return ScatterView(self.contig(contig), reader)
 
     def bind_manifest(self, key: str, payload: dict) -> None:
@@ -277,6 +287,13 @@ class RecordScope:
 
 class ReadOnlyCheckpointFile(CheckpointFile):
     """A run-container reader that refuses every normal append entry point."""
+
+    def _append_lock(self):
+        raise InvariantError("scatter tasks cannot append run.ckpt")
+
+
+class ReadOnlyNamespacedFile(NamespacedFile, ReadOnlyCheckpointFile):
+    """A namespaced run-container reader that refuses every normal append entry point."""
 
     def _append_lock(self):
         raise InvariantError("scatter tasks cannot append run.ckpt")

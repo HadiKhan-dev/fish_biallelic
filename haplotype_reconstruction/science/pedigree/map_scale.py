@@ -86,6 +86,8 @@ def _max_refined(profile: np.ndarray) -> float:
     if i == 0 or i == len(profile) - 1:
         return float(profile[i])
     y0, y1, y2 = profile[i - 1], profile[i], profile[i + 1]
+    if not (np.isfinite(y0) and np.isfinite(y1) and np.isfinite(y2)):
+        return float(y1)
     den = y0 - 2 * y1 + y2
     if den >= 0:
         return float(y1)
@@ -144,8 +146,16 @@ def consistency(cells: np.ndarray, grid: np.ndarray, p: MapScaleParameters):
             d = math.log(ef) - math.log(er_)
             phi, df = _dispersion(flat, [k for k in active if k != f], nuisance) if len(active) >= 3 else phi_all
             v = _curvature_variance(fam[f].sum(axis=0), grid) + _curvature_variance(rest.sum(axis=0), grid)
-            sd = math.sqrt(phi * v) if math.isfinite(v) else math.inf
-            z = d / sd if sd > 0 else math.inf
+            if math.isfinite(v):
+                sd = math.sqrt(phi * v)
+                z = d / sd if sd > 0 else math.inf
+            else:
+                pf = fam[f].sum(axis=0).reshape(R, -1).max(axis=1)
+                pr = rest.sum(axis=0).reshape(R, -1).max(axis=1)
+                dev = max(0.0, 2.0 * (_max_refined(pf) + _max_refined(pr) - _max_refined(pf + pr)))
+                mag = math.sqrt(dev / phi) if phi > 0 else math.inf
+                z = math.copysign(mag, d) if d != 0.0 else 0.0
+                sd = abs(d) / mag if mag > 0 and math.isfinite(mag) else math.inf
             crit = float(student_t.ppf(1 - p.consistency_alpha / (2 * len(active)), max(1, df)))
             rows.append((f, z, d, sd, phi, df, crit))
         rows.sort(key=lambda x: 0.0 if math.isnan(x[1]) else -abs(x[1]) / x[6])
@@ -223,13 +233,16 @@ def _sum_at(shape: tuple[int, ...], index: tuple[np.ndarray, ...], values: np.nd
 
 
 def fit(frames: Frames, coordinate_maps: Mapping[int, ChromosomeGeneticMap] | None, p: MapScaleParameters,
-        material: MaterialParameters, *, positions_scale: float = 1.0, claim_threads=None) -> MapScaleFit | None:
+        material: MaterialParameters, *, positions_scale: float = 1.0, claim_threads=None,
+        dense_budget: int | None = None) -> MapScaleFit | None:
     """Fit er on ``frames`` (positions already in the chain's coordinate: bp, or file-map pseudo-bp) and apply the
     gate. ``coordinate_maps``: per contig index, the working map that places frames on the material axis (None: the
     positions are file-map pseudo-bp, whose Morgans are position / (100 positions_scale))."""
     if not len(frames):
         return None
-    offsets, pos, em, entry = frames.stacked()
+    if claim_threads is not None:
+        claim_threads()
+    offsets, pos, em, entry = frames.stacked(dense_budget=dense_budget)
     grid_fine = p.rate_grid_values()
     grid = p.error_run_grid()
     deltas = np.asarray(p.misfit_weights, dtype=np.float64)

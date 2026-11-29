@@ -557,8 +557,13 @@ def estimate_rate(
     estimate, e, a, edge = _fit(X.sum((0, 1)), rates)
     start, length = parameters.artefacts[a]
     used = np.ones(X.shape[1], bool) if contig_mask is None else np.asarray(contig_mask, bool)
-    per_chromosome = np.asarray([_grid_argmax(rates, X[:, c, e, a].sum(0)) if used[c] else float("nan")
-                                 for c in range(X.shape[1])])
+    chromosome_profiles = X[:, :, e, a].sum(axis=0)
+    # A flat profile has no rate estimate. In particular, no qualifying pair sites
+    # gives a zero profile and must not present the first grid point as evidence.
+    per_chromosome = np.asarray([
+        _grid_argmax(rates, profile) if included and np.any(profile != profile[0]) else float("nan")
+        for included, profile in zip(used, chromosome_profiles, strict=True)
+    ])
     Xu = np.stack([item.units for item in kept])  # [F, U, E, A, R]
     occupied = np.flatnonzero(np.any(Xu != 0, axis=(0, 2, 3, 4)))
     interval, kind = _bootstrap(np.ascontiguousarray(Xu[:, occupied]), rates, parameters)

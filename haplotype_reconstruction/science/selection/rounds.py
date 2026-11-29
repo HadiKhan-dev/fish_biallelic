@@ -19,7 +19,7 @@ import numpy as np
 
 from ...contracts.likelihoods import CodedLikelihoods, gather_likelihoods
 from ...contracts.observations import PairArray
-from ...contracts.panels import unknown_copy_mass
+from ...contracts.panels import LocalPanel, unknown_copy_mass
 from ...contracts.roles import freeze_record_arrays, record_field
 from ...contracts.selection import BlockSelection, MemoHits, SelectionMemo, SelectionSummary
 from ...core.errors import InvariantError
@@ -66,6 +66,8 @@ class BlockTask:
     witness: np.ndarray | None = record_field(
         "state", axes=("K_context", "L_kept"), units="1", dtype="bool | None", default=None
     )
+    incumbent_panel: LocalPanel | None = record_field("state", dtype="LocalPanel | None", default=None)
+    incumbent_withheld_by_ties: int = record_field("state", dtype="int", default=0)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -251,7 +253,9 @@ def select_block(
             alternatives=task.alternatives,
             reverse=reverse,
             census_sink=census_sink,
-            threads=prepared.threads,
+            # The live source, not a count read now: the bank's fixed-K kernels re-read the task's share (and so
+            # its kernel team) at their own boundaries as sibling blocks finish.
+            threads=threads,
         )
         memo = LikelihoodMemo(task.memo)
         searched = _searched_starts(starts, prepared, config, memo, context, ties, reverse, census_sink)
@@ -342,10 +346,13 @@ def select_block(
     assert path_release is not None
     panel = local_panel(task.block, task.site_start, task.positions, task.kept, outcome.fit, path_release)
     withheld_by_ties = 0
-    if alternatives and not retained:
+    if alternatives and (not retained or any(np.array_equal(outcome.fit.panel, alt.fit.panel) for alt in alternatives)):
         panel, withheld_by_ties = _consensus_panel(
             task, outcome, path_release, alternatives, prepared, config.release, context, census_sink=census_sink
         )
+    elif retained and reuse and task.incumbent_panel is not None and task.incumbent_withheld_by_ties:
+        panel = task.incumbent_panel
+        withheld_by_ties = int(task.incumbent_withheld_by_ties)
     tie_counts = {
         entry.kind: {name: getattr(entry, name) for name in ("decisions", "inside_tie", "wide", "boundary")}
         for entry in ties.record().entries
@@ -475,6 +482,11 @@ def select_task(
             incumbent=None if block.incumbent is None else _reflect_outcome(block.incumbent),
             incumbent_release=None if block.incumbent_release is None else replace(
                 block.incumbent_release, calls=complement_calls(block.incumbent_release.calls)
+            ),
+            incumbent_panel=None if block.incumbent_panel is None else replace(
+                block.incumbent_panel,
+                calls=complement_calls(block.incumbent_panel.calls),
+                alt_probability=1.0 - block.incumbent_panel.alt_probability,
             ),
         )
     result = select_block(

@@ -184,7 +184,9 @@ refused with the list. `all` means every stage the run folder remembers sources 
 - It is off unless you ask for it, and it is a state of the run folder: once set, every later command on that
   folder (`run`, the step commands, `report`, `evaluate`, `export`, `status`) applies it, until
   `--reuse-records none`. The reading commands (`report`, `evaluate`, `export`, `status`) write nothing into the
-  checkpoint folder, so archived and read-only run folders stay readable.
+  checkpoint folder, so archived and read-only run folders stay readable. An explicit
+  reuse selection on a reading command applies to that invocation. Computing
+  commands save changes to the run folder's reuse state.
 - Every command run under it prints a line naming the reused stages (`status` shows them in its report), the ledger
   `CHECKPOINTS/code/ledger.json` records each change of the state and each computing command run under it, with its
   time, and `haplotypes status --json` shows it under `records_reused`.
@@ -247,9 +249,10 @@ as do the painting calibration rounds and their final pool.
 A `run` never schedules discovery, selection rounds, assembly or its contexts,
 painting or refit for an excluded contig, including with `stop_after` or
 `max_contigs`. Existing reconstruction records stay available. An explicit
-`reconstruct --contig` command can work on an excluded contig under the current
-observation pilot. Returning to a previous selection reuses reconstruction
-records from that selection.
+`reconstruct --contig` command can publish a final assembly for an excluded
+contig under the current observation pilot. Painting calibration covers the
+included contigs. Returning to a previous selection reuses its reconstruction
+records.
 
 Pedigree uses the included contigs; family phase, recombination, export,
 evaluation and per-contig reports run only for those contigs. Relatedness families
