@@ -3,19 +3,22 @@
 Each sampled reference window is scored under the painting's own copy chain: an ordered label pair whose tracks
 jump at the painting's starting rate (painting.transitions, PaintingParameters.initial_switch_rate), conditioned on
 ``PaintingParameters.share_flank_windows`` reference windows of flank on each side scored at the same share, with
-the foreign occupancy renewed at its stationary law at both window edges (docs/methods/painting.md, "Estimating
-the foreign-read share").
+foreign occupancy carried from the left flank and renewed at the right edge (docs/methods/painting.md,
+"Estimating the foreign-read share").
 """
 
 from dataclasses import replace
 from math import fsum, sqrt
-from threading import local
+from threading import Lock
 
 import numpy as np
 from numba import prange, types
 
+from ...core.digest import array_digest
 from ...core.kernels import bounded_team, kernel
 from ..shared import reads
+from ..shared.cohort import gather_laws
+from ..shared.observation import background_likelihoods, misread_ordered
 from .emissions import gather_sites
 from .parameters import READ_TABLE_CACHE_BYTES
 from .read_factor import configuration_weights
@@ -25,6 +28,9 @@ from .transitions import switch_probabilities
 SHARE_GRID = (0.0, 1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2)
 # Stratify the painting calibration's reference windows along each contig.
 SHARE_WINDOWS_PER_CONTIG = 48
+# The chr1 and chr8 TroMau probes each retained about 1.04 GiB for 116 samples.
+# Larger contigs can build their own window parts on demand below this resident limit.
+_SHORT_PARTS_BYTES = 2 << 30
 
 _F1 = types.float64[::1]
 _F2 = types.float64[:, ::1]
@@ -32,6 +38,7 @@ _F3 = types.float64[:, :, ::1]
 _F4 = types.float64[:, :, :, ::1]
 _B1 = types.boolean[::1]
 _B2 = types.boolean[:, ::1]
+_I1 = types.int64[::1]
 _I = types.int64
 _F = types.float64
 
@@ -94,10 +101,10 @@ def pool_profiles(rows, n_samples, grid=SHARE_GRID):
     return dict(estimate=estimate, grid_peak=peak, grid=grid, shares=shares, pooled=pooled, samples=totals)
 
 
-@kernel(overloads=((_F3, _F3, _F3, _F2, _F2, _F2, _B1, _F2, _F, _F, _F3, _F2, _F2),),
+@kernel(overloads=((_F3, _F3, _F3, _F2, _F2, _F1, _B1, _F2, _F, _F, _F, _F3, _F2, _F2, _I1, _F2),),
         cache=True, inline="always", nogil=True)
-def _site_tables(own, ref_removed, alt_removed, laws, genotypes, cohort, observed, alleles, error, epsilon,
-                 coefficients, scalars, donor):
+def _site_tables(own, ref_removed, alt_removed, laws, genotypes, redraw_likelihood, observed, alleles, error,
+                 epsilon, allele_misread, coefficients, scalars, donor, direction, shifts):
     """The label-pair-independent parts of one sample's P9 factors at each site.
 
     A pair's factor is linear in its four configuration weights (w00, w01, w10, w11). coefficients[t, j, c]: j = 0
@@ -112,12 +119,13 @@ def _site_tables(own, ref_removed, alt_removed, laws, genotypes, cohort, observe
     means = np.zeros(4)
     for t in range(sites):
         for k in range(labels):
-            donor[t, k] = error + (1.0 - 2.0 * error) * alleles[k, t]
+            alt = allele_misread + (1.0 - 2.0 * allele_misread) * alleles[k, t]
+            donor[t, k] = error + (1.0 - 2.0 * error) * alt
         if not observed[t]:
             continue
         g0, g1, g2 = genotypes[t]
         kept = 1.0 - epsilon
-        scalars[t, 0] = epsilon * (g0 * cohort[t, 0] + g1 * cohort[t, 1] + g2 * cohort[t, 2])
+        scalars[t, 0] = epsilon * redraw_likelihood[t]
         means[:] = 0.0
         for g in range(4):
             for c in range(classes):
@@ -139,10 +147,25 @@ def _site_tables(own, ref_removed, alt_removed, laws, genotypes, cohort, observe
                     coefficients[t, 2 + j, c] = 0.0
                     coefficients[t, 4 + 2 * j, c] = 0.0
                     coefficients[t, 5 + 2 * j, c] = 0.0
+        j = direction[t] if len(direction) else -1
+        if j >= 0:
+            # For a homozygous configuration the ratio of corrected to base count
+            # probability is constant across supported read classes. The full-count
+            # normalizer removes that ratio for the one-read-removed terms, leaving
+            # their respective remaining counts' ratios as the net adjustment.
+            full, ref, alt = shifts[t]
+            scalar = scalars[t, j + 1]
+            if scalar > 0.0:
+                scalars[t, j + 1] = np.exp(np.log(scalar) + full)
+            for c in range(classes):
+                for index, shift in ((2 + j, full), (4 + 2 * j, full - ref), (5 + 2 * j, full - alt)):
+                    coefficient = coefficients[t, index, c]
+                    if coefficient > 0.0:
+                        coefficients[t, index, c] = np.exp(np.log(coefficient) + shift)
 
 
-@kernel(overloads=((_F2, _F3),), cache=True, inline="always", nogil=True)
-def _pair_weights(alleles, weights):
+@kernel(overloads=((_F2, _F3, _F),), cache=True, inline="always", nogil=True)
+def _pair_weights(alleles, weights, allele_misread=0.0):
     """weights[t, j, p]: the configuration weights (w00, w01, w10, w11) of the ordered label pair p = x L + y at
     site t (a repeated named label shares its draw; BACKGROUND draws independently)."""
     labels, sites = alleles.shape
@@ -151,6 +174,7 @@ def _pair_weights(alleles, weights):
             for y in range(labels):
                 w00, w01, w10, w11 = configuration_weights(alleles[x, t], alleles[y, t], x == y and x < labels - 1)
                 p = x * labels + y
+                w00, w01, w10, w11 = misread_ordered(w00, w01, w10, w11, allele_misread)
                 weights[t, 0, p] = w00
                 weights[t, 1, p] = w01
                 weights[t, 2, p] = w10
@@ -160,8 +184,7 @@ def _pair_weights(alleles, weights):
 @kernel(overloads=((_F3, _B1, _F3, _F2, _I, _F, _F2, _F2, _F2),), cache=True, inline="always", nogil=True)
 def _pair_factors(weights, observed, coefficients, scalars, t, loss, own, base, slope):
     """Site t's P9 factors of every ordered label pair p: own[c, p] with the own reads alone, base[c, p] + q slope[c, p]
-    with a foreign read whose base reads ALT with probability q. Unobserved sites have unit factors (P9 still excludes
-    a pair's labels as donors there; the callers apply that)."""
+    with an independent foreign read whose base reads ALT with probability q. Unobserved sites have unit factors."""
     classes, pairs = own.shape
     if not observed[t]:
         for c in range(classes):
@@ -181,7 +204,7 @@ def _pair_factors(weights, observed, coefficients, scalars, t, loss, own, base, 
             with_ref = w00 * r0 + w11 * r3
             with_alt = w00 * a0 + w11 * a3
             own[c, p] = shared + retained + (w00 * u0 + w11 * u3)
-            base[c, p] = shared + loss * retained + (1.0 - loss) * with_ref
+            base[c, p] = shared + loss * retained + (1.0 - loss) * with_ref + (w00 * u0 + w11 * u3)
             slope[c, p] = (1.0 - loss) * (with_alt - with_ref)
 
 
@@ -214,49 +237,104 @@ def _switch(state, redraw, active, sums):
                     row[x * labels + y] = keep * row[x * labels + y] + spread * total
 
 
-@kernel(overloads=((_F3, _F3, _F2, _F, _F, _I, _F2, _F2, _F2, _F1, _F1, _I),),
-        cache=True, inline="always", nogil=True)
-def _advance(state, moved, transition, phi, depth, active, own, base, slope, donor, totals, labels):
-    """One site of the share's row action on every ordered label pair: own transport, foreign survival, renewal and
-    arrival, then the pair's P9 factors (the pair's labels excluded as donors). Returns the total mass."""
+@kernel(overloads=((_F3, _F, _I, _F1),), cache=True, inline="always", nogil=True)
+def _switch_pairs(state, redraw, active, sums):
+    """_switch's law in one read and one write pass per row; sums[2 labels] is scratch. With keep k = 1 - redraw and
+    spread s = redraw / labels, the first track gives k r[x, y] + s S[y] (S: the row's sums over the first label) and
+    the second track then k (k r[x, y] + s S[y]) + s T[x] with T[x] = k R[x] + s G (R: sums over the second label,
+    G: the row's mass): _switch's two passes with their terms regrouped, equal up to rounding."""
     classes, _, pairs = state.shape
-    absent = np.exp(-depth * (1.0 - phi))
-    arrival = (1.0 - absent) / labels
+    labels = sums.shape[0] // 2
+    keep = 1.0 - redraw
+    spread = redraw / labels
+    retained = keep * keep
+    mixed = keep * spread
     for c in range(classes):
         for f in range(active):
-            for p in range(pairs):
-                moved[c, f, p] = 0.0
-        for previous in range(classes):
+            row = state[c, f]
+            for y in range(labels):
+                sums[y] = 0.0
+            for x in range(labels):
+                start = x * labels
+                mass = 0.0
+                for y in range(labels):
+                    value = row[start + y]
+                    sums[y] += value
+                    mass += value
+                sums[labels + x] = mass
+            total = 0.0
+            for y in range(labels):
+                total += sums[y]
+            for y in range(labels):
+                sums[y] = mixed * sums[y]
+            for x in range(labels):
+                start = x * labels
+                arrival = spread * (keep * sums[labels + x] + spread * total)
+                for y in range(labels):
+                    row[start + y] = retained * row[start + y] + (sums[y] + arrival)
+
+
+@kernel(overloads=((_F3, _F3, _F2, _F, _F, _I, _F2, _F2, _F2, _F1, _F1, _F1, _I, _I1, _I1, _F1),),
+        cache=True, inline="always", nogil=True)
+def _advance(state, moved, transition, phi, depth, active, own, base, slope, donor, donor_weights, totals, labels,
+             first, second, carried):
+    """One site of the share's row action on every ordered label pair: own transport, foreign survival, renewal and
+    arrival, then the pair's P9 factors. Returns the total mass. first[p] and second[p] are pair p's copy labels;
+    totals[pairs] and carried[pairs] are scratch."""
+    classes, width, pairs = state.shape
+    absent = np.exp(-depth * (1.0 - phi))
+    # Own transport over the flattened (foreign column, pair) axis; each entry sums the classes in order.
+    span = active * pairs
+    flat_state = state.reshape((classes, width * pairs))
+    flat_moved = moved.reshape((classes, width * pairs))
+    for c in range(classes):
+        target = flat_moved[c]
+        weight = transition[0, c]
+        source = flat_state[0]
+        for j in range(span):
+            target[j] = weight * source[j]
+        for previous in range(1, classes):
             weight = transition[previous, c]
-            for f in range(active):
-                for p in range(pairs):
-                    moved[c, f, p] += weight * state[previous, f, p]
+            source = flat_state[previous]
+            for j in range(span):
+                target[j] += weight * source[j]
     for p in range(pairs):
         totals[p] = 0.0
+    named = labels - 1
     for c in range(classes):
-        carried = state[c, 0]          # reused as the carried own mass of each pair, then overwritten
+        # the own mass of each pair without a surviving foreign read: the foreign columns summed in order
         for p in range(pairs):
             carried[p] = 0.0
         for f in range(1, active):
+            column = moved[c, f]
             for p in range(pairs):
-                carried[p] += moved[c, f, p]
+                carried[p] += column[p]
+        own_moved = moved[c, 0]
         for p in range(pairs):
-            carried[p] = moved[c, 0, p] + (1.0 - phi) * carried[p]
+            carried[p] = own_moved[p] + (1.0 - phi) * carried[p]
+        own_row, base_row, slope_row = own[c], base[c], slope[c]
         for f in range(1, active):
-            q = donor[f - 1]
-            column = state[c, f]
-            for p in range(pairs):
-                column[p] = (phi * moved[c, f, p] + arrival * carried[p]) * (base[c, p] + q * slope[c, p])
             k = f - 1
-            for y in range(labels):
-                column[k * labels + y] = 0.0
-            for x in range(labels):
-                column[x * labels + k] = 0.0
-            for p in range(pairs):
-                totals[p] += column[p]
+            q = donor[k]
+            arrival = (1.0 - absent) * donor_weights[k]
+            column = state[c, f]
+            source = moved[c, f]
+            if k < named:
+                # A foreign read from a named copy label of the pair is one of the copy's own reads.
+                for p in range(pairs):
+                    factor = own_row[p] if first[p] == k or second[p] == k else base_row[p] + q * slope_row[p]
+                    value = (phi * source[p] + arrival * carried[p]) * factor
+                    column[p] = value
+                    totals[p] += value
+            else:
+                for p in range(pairs):
+                    value = (phi * source[p] + arrival * carried[p]) * (base_row[p] + q * slope_row[p])
+                    column[p] = value
+                    totals[p] += value
+        column = state[c, 0]
         for p in range(pairs):
-            value = absent * carried[p] * own[c, p]
-            carried[p] = value
+            value = absent * carried[p] * own_row[p]
+            column[p] = value
             totals[p] += value
     total = 0.0
     for p in range(pairs):
@@ -264,43 +342,58 @@ def _advance(state, moved, transition, phi, depth, active, own, base, slope, don
     return total
 
 
-@kernel(overloads=((_F3, _F3, _F2, _F, _F, _I, _F2, _F2, _F2, _F1, _F1, _I),),
+@kernel(overloads=((_F3, _F3, _F2, _F, _F, _I, _F2, _F2, _F2, _F1, _F1, _F1, _I, _I1, _I1),),
         cache=True, inline="always", nogil=True)
-def _retreat(message, mixed, transition, phi, depth, active, own, base, slope, donor, stay, labels):
-    """The column action (adjoint) of one site's operator on every ordered label pair, before the site's switch."""
-    classes, _, pairs = message.shape
+def _retreat(message, mixed, transition, phi, depth, active, own, base, slope, donor, donor_weights, stay, labels,
+             first, second):
+    """The column action (adjoint) of one site's operator on every ordered label pair, before the site's switch.
+    first[p] and second[p] are pair p's copy labels; stay[pairs] is scratch."""
+    classes, width, pairs = message.shape
     absent = np.exp(-depth * (1.0 - phi))
-    arrival = (1.0 - absent) / labels
+    named = labels - 1
     for c in range(classes):
         for p in range(pairs):
             stay[p] = 0.0
+        own_row, base_row, slope_row = own[c], base[c], slope[c]
         for f in range(1, active):
-            q = donor[f - 1]
+            k = f - 1
+            q = donor[k]
+            arrival = (1.0 - absent) * donor_weights[k]
+            column = mixed[c, f]
+            source = message[c, f]
+            if k < named:
+                for p in range(pairs):
+                    factor = own_row[p] if first[p] == k or second[p] == k else base_row[p] + q * slope_row[p]
+                    value = factor * source[p]
+                    column[p] = value
+                    stay[p] += arrival * value
+            else:
+                for p in range(pairs):
+                    value = (base_row[p] + q * slope_row[p]) * source[p]
+                    column[p] = value
+                    stay[p] += arrival * value
+        own_message, own_mixed = message[c, 0], mixed[c, 0]
+        for p in range(pairs):
+            stay[p] += absent * own_row[p] * own_message[p]
+            own_mixed[p] = stay[p]
+        for f in range(1, active):
             column = mixed[c, f]
             for p in range(pairs):
-                column[p] = (base[c, p] + q * slope[c, p]) * message[c, f, p]
-            k = f - 1
-            for y in range(labels):
-                column[k * labels + y] = 0.0
-            for x in range(labels):
-                column[x * labels + k] = 0.0
-            for p in range(pairs):
-                stay[p] += column[p]
-        for p in range(pairs):
-            stay[p] = absent * (own[c, p] * message[c, 0, p]) + arrival * stay[p]
-            mixed[c, 0, p] = stay[p]
-        for f in range(1, active):
-            for p in range(pairs):
-                mixed[c, f, p] = (1.0 - phi) * stay[p] + phi * mixed[c, f, p]
+                column[p] = (1.0 - phi) * stay[p] + phi * column[p]
+    span = active * pairs
+    flat_message = message.reshape((classes, width * pairs))
+    flat_mixed = mixed.reshape((classes, width * pairs))
     for previous in range(classes):
-        for f in range(active):
-            for p in range(pairs):
-                message[previous, f, p] = 0.0
-        for c in range(classes):
+        target = flat_message[previous]
+        weight = transition[previous, 0]
+        source = flat_mixed[0]
+        for j in range(span):
+            target[j] = weight * source[j]
+        for c in range(1, classes):
             weight = transition[previous, c]
-            for f in range(active):
-                for p in range(pairs):
-                    message[previous, f, p] += weight * mixed[c, f, p]
+            source = flat_mixed[c]
+            for j in range(span):
+                target[j] += weight * source[j]
 
 
 @kernel(overloads=((_F3, _F, _I),), cache=True, inline="always", nogil=True)
@@ -314,74 +407,70 @@ def _rescale(state, total, active):
                 state[c, f, p] *= inverse
 
 
-@kernel(overloads=((_F2, _F3, _B2, _F4, _F4, _F4, _F4, _F3, _F2, _F1, _F1, _F1, _F1, _F1, _F, _F, _I, _I, _F2),),
+@kernel(overloads=((_F2, _F3, _B2, _F4, _F4, _F4, _F4, _F3, _F2, _F1, _F1, _F1, _F1, _F1, _F, _F, _I, _I, _F2, _F, _F3, _I1, _F3),
+                   (_F2, _F3, _B2, _F4, _F4, _F4, _F4, _F3, _F2, _F1, _F1, _F1, _F1, _F2, _F, _F, _I, _I, _F2, _F, _F3, _I1, _F3)),
         cache=True, parallel=True, nogil=True)
-def _score_window(alleles, gl, observed, own, ref_removed, alt_removed, transition, laws, cohort, error, survival,
-                  redraw, covering, shares, loss, epsilon, lo, hi, scores):
-    """log P(window sites [lo, hi) | flank sites) at each share minus the same without the window's data.
+def _score_window(alleles, gl, observed, own, ref_removed, alt_removed, transition, laws, redraw_likelihood, error,
+                  survival, redraw, covering, shares, loss, epsilon, lo, hi, scores, allele_misread, donor_weights, direction, shifts):
+    """Score the observations on [lo, hi) relative to the same window with unit emissions.
 
-    The label pair of each sample is the painting's copy chain over the extended window: an ordered pair whose two
-    tracks re-draw their labels at ``redraw`` per site gap (redraw[0] unused), uniform at the extended window's
-    start. The flanks [0, lo) and [hi, sites) are scored at the same share as the window. The foreign occupancy is
-    re-drawn from its stationary law at both window edges, so no foreign read crosses an edge. The score is
-    log(alpha . chain(share) . beta) - log(alpha . blank . beta): alpha the left flank's forward message and beta
-    the right flank's backward message at that share, both marginal over foreign occupancy; the blank chain has
-    the same copy and own-class steps with unit factors and no foreign reads. Without flanks and switches it is
-    the block likelihood of one fixed pair under the uniform ordered-pair law."""
+    The left flank supplies the complete forward state. The right flank supplies a backward message averaged
+    over fresh foreign occupancy, which still conditions the copy pair and own class. Each site's donor law
+    applies to arrivals at that site. A surviving foreign read keeps its label at a bin boundary."""
     labels, sites = alleles.shape
     classes = own.shape[-1]
     width = labels + 1
     pairs = labels * labels
     weights = np.empty((sites, 4, pairs))
-    _pair_weights(alleles, weights)
+    _pair_weights(alleles, weights, allele_misread)
+    first = np.arange(pairs) // labels
+    second = np.arange(pairs) % labels
     for s in prange(len(observed)):
+        sample_weights = donor_weights[0 if len(donor_weights) == 1 else np.int64(s)]
         coefficients = np.empty((sites, 8, classes))
         scalars = np.empty((sites, 3))
         donor = np.empty((sites, labels))
-        _site_tables(own[s], ref_removed[s], alt_removed[s], laws[s], gl[s], cohort, observed[s], alleles,
-                     error[s], epsilon, coefficients, scalars, donor)
+        _site_tables(own[s], ref_removed[s], alt_removed[s], laws[s], gl[s], redraw_likelihood[s], observed[s], alleles,
+                     error[s], epsilon, allele_misread, coefficients, scalars, donor, direction, shifts[s])
         state = np.empty((classes, width, pairs))
         scratch = np.empty((classes, width, pairs))
         own_factor = np.empty((classes, pairs))
         base = np.empty((classes, pairs))
         slope = np.empty((classes, pairs))
         vector = np.empty(pairs)
-        sums = np.empty(labels)
-        left = np.empty((classes, pairs))
+        carried = np.empty(pairs)
+        sums = np.empty(2 * labels)
+        left = np.empty((classes, width, pairs))
         right = np.empty((classes, pairs))
         initial = laws[s, 0]
         seen = observed[s]
         for i in range(len(shares)):
-            depth = 2.0 * shares[i] * covering[s]
+            share = shares[i] if shares.ndim == 1 else shares[i, s]
+            if np.isnan(share):
+                scores[i, s] = scores[0, s]
+                continue
+            depth = 2.0 * share * covering[s]
             active = 1 if depth == 0.0 else width
             absence = np.exp(-depth)
             supported = True
-            if lo > 0:
-                for c in range(classes):
-                    for p in range(pairs):
-                        state[c, 0, p] = initial[c] * absence / pairs
-                        for f in range(1, active):
-                            state[c, f, p] = initial[c] * (1.0 - absence) / labels / pairs
-                for t in range(lo):
-                    if t > 0 and redraw[t] > 0.0:
-                        _switch(state, redraw[t], active, sums)
-                    _pair_factors(weights, seen, coefficients, scalars, t, loss, own_factor, base, slope)
-                    total = _advance(state, scratch, transition[s, t], survival[t], depth, active, own_factor, base,
-                                     slope, donor[t], vector, labels)
-                    if not total > 0.0:
-                        supported = False
-                        break
-                    _rescale(state, total, active)
-                for c in range(classes):
-                    for p in range(pairs):
-                        mass = 0.0
-                        for f in range(active):
-                            mass += state[c, f, p]
-                        left[c, p] = mass
-            else:
-                for c in range(classes):
-                    for p in range(pairs):
-                        left[c, p] = initial[c] / pairs
+            for c in range(classes):
+                for p in range(pairs):
+                    state[c, 0, p] = initial[c] * absence / pairs
+                    for f in range(1, active):
+                        state[c, f, p] = initial[c] * (1.0 - absence) * sample_weights[0, f - 1] / pairs
+            for t in range(lo):
+                if t > 0 and redraw[t] > 0.0:
+                    _switch_pairs(state, redraw[t], active, sums)
+                _pair_factors(weights, seen, coefficients, scalars, t, loss, own_factor, base, slope)
+                total = _advance(state, scratch, transition[s, t], survival[t], depth, active, own_factor, base,
+                                 slope, donor[t], sample_weights[t], vector, labels, first, second, carried)
+                if not total > 0.0:
+                    supported = False
+                    break
+                _rescale(state, total, active)
+            for c in range(classes):
+                for f in range(active):
+                    left[c, f] = state[c, f]
             if supported and hi < sites:
                 for c in range(classes):
                     for f in range(active):
@@ -390,14 +479,21 @@ def _score_window(alleles, gl, observed, own, ref_removed, alt_removed, transiti
                 for t in range(sites - 1, hi - 1, -1):
                     _pair_factors(weights, seen, coefficients, scalars, t, loss, own_factor, base, slope)
                     _retreat(state, scratch, transition[s, t], survival[t], depth, active, own_factor, base, slope,
-                             donor[t], vector, labels)
+                             donor[t], sample_weights[t], vector, labels, first, second)
                     if redraw[t] > 0.0:
-                        _switch(state, redraw[t], active, sums)
-                    total = 0.0
+                        _switch_pairs(state, redraw[t], active, sums)
+                    # Any positive normalizer cancels between the window and blank closes: sum over the
+                    # pairs last, as the forward step does.
+                    for p in range(pairs):
+                        vector[p] = 0.0
                     for c in range(classes):
                         for f in range(active):
+                            row = state[c, f]
                             for p in range(pairs):
-                                total += state[c, f, p]
+                                vector[p] += row[p]
+                    total = 0.0
+                    for p in range(pairs):
+                        total += vector[p]
                     if not total > 0.0:
                         supported = False
                         break
@@ -406,7 +502,7 @@ def _score_window(alleles, gl, observed, own, ref_removed, alt_removed, transiti
                     for p in range(pairs):
                         mass = absence * state[c, 0, p]
                         for f in range(1, active):
-                            mass += (1.0 - absence) / labels * state[c, f, p]
+                            mass += (1.0 - absence) * sample_weights[hi, f - 1] * state[c, f, p]
                         right[c, p] = mass
             elif supported:
                 for c in range(classes):
@@ -417,16 +513,14 @@ def _score_window(alleles, gl, observed, own, ref_removed, alt_removed, transiti
                 continue
             numerator = 0.0
             for c in range(classes):
-                for p in range(pairs):
-                    state[c, 0, p] = left[c, p] * absence
-                    for f in range(1, active):
-                        state[c, f, p] = left[c, p] * (1.0 - absence) / labels
+                for f in range(active):
+                    state[c, f] = left[c, f]
             for t in range(lo, hi):
                 if t > 0 and redraw[t] > 0.0:
-                    _switch(state, redraw[t], active, sums)
+                    _switch_pairs(state, redraw[t], active, sums)
                 _pair_factors(weights, seen, coefficients, scalars, t, loss, own_factor, base, slope)
                 total = _advance(state, scratch, transition[s, t], survival[t], depth, active, own_factor, base,
-                                 slope, donor[t], vector, labels)
+                                 slope, donor[t], sample_weights[t], vector, labels, first, second, carried)
                 if not total > 0.0:
                     supported = False
                     break
@@ -444,15 +538,19 @@ def _score_window(alleles, gl, observed, own, ref_removed, alt_removed, transiti
                 scores[i, s] = -np.inf
                 continue
             numerator += np.log(close)
-            # The same copy chain and own-class steps over the window with its data removed: unit factors and
-            # no foreign reads (one column).
+            # The blank chain starts from the same carried state. Its foreign transition is stochastic,
+            # independent of the copy and own-class steps, and invisible to the renewed right message.
+            # Summing over foreign occupancy before those steps gives the exact blank likelihood.
             denominator = 0.0
             for c in range(classes):
                 for p in range(pairs):
-                    state[c, 0, p] = left[c, p]
+                    mass = 0.0
+                    for f in range(active):
+                        mass += left[c, f, p]
+                    state[c, 0, p] = mass
             for t in range(lo, hi):
                 if t > 0 and redraw[t] > 0.0:
-                    _switch(state, redraw[t], 1, sums)
+                    _switch_pairs(state, redraw[t], 1, sums)
                 for c in range(classes):
                     for p in range(pairs):
                         scratch[c, 0, p] = 0.0
@@ -485,7 +583,7 @@ def _score_window(alleles, gl, observed, own, ref_removed, alt_removed, transiti
             scores[i, s] = numerator - (denominator + np.log(close))
 
 
-def _parts(builder, rows, sites, survival, cache, cache_bytes):
+def _parts(builder, rows, sites, survival, cache, cache_bytes, cache_lock, *, independent=False):
     """The fitted read model's own transfers and original-depth count likelihoods."""
     pilot_width = builder._offset_widths[builder.library[rows[0]]]
     adaptive = pilot_width > builder.parameters.offsets
@@ -496,7 +594,7 @@ def _parts(builder, rows, sites, survival, cache, cache_bytes):
     gaps = np.diff(builder.positions[first:last], prepend=builder.positions[first]).astype(np.float64)
     covering = builder.covering[rows]
     tables = reads.build_tables(gaps, survival, covering, reads.table_depth(depth, builder.minor, parameters),
-                                builder.minor, parameters, cache=cache, cache_bytes=cache_bytes)
+                                builder.minor, parameters, cache=cache, cache_bytes=cache_bytes, cache_lock=cache_lock)
     if adaptive:
         posterior, operators, covering_depth = reads.adaptive_offset_operators(
             depth, covering, survival.loss, tables, builder.parameters,
@@ -512,14 +610,22 @@ def _parts(builder, rows, sites, survival, cache, cache_bytes):
     posterior = posterior[kept]
     error = builder.error_rate[rows]
     own = reads.class_likelihoods_fast(ref, alt, error, posterior, tables)
-    ref_removed = reads.class_likelihoods_fast(np.maximum(ref - 1, 0), alt, error, posterior, tables)
-    alt_removed = reads.class_likelihoods_fast(ref, np.maximum(alt - 1, 0), error, posterior, tables)
-    ref_removed *= (ref > 0)[..., None, None]
-    alt_removed *= (alt > 0)[..., None, None]
+    if independent:
+        return transition, laws, own, None, None
+    # Keep the original covering class. For either homozygote, the count
+    # likelihood after removing a REF (ALT) is the original likelihood times
+    # the observed REF (ALT) fraction divided by its base-call probability.
+    called = np.maximum(ref + alt, 1)
+    ref_removed = np.zeros_like(own)
+    alt_removed = np.zeros_like(own)
+    ref_probability = np.column_stack((1.0 - error, error))[:, None, :]
+    alt_probability = np.column_stack((error, 1.0 - error))[:, None, :]
+    ref_removed[:, :, ::3] = own[:, :, ::3] * ((ref / called)[..., None] / ref_probability)[..., None]
+    alt_removed[:, :, ::3] = own[:, :, ::3] * ((alt / called)[..., None] / alt_probability)[..., None]
     return transition, laws, own, ref_removed, alt_removed
 
 
-def _windows(panels, config):
+def _windows(panels, config, width=1, starts=None):
     """The sampled reference windows, each with up to ``config.share_flank_windows`` reference windows of the same
     panel on each side: (contig columns of the extended window, its label ALT probabilities with BACKGROUND's as
     the last row, (window start, window stop) within it)."""
@@ -527,7 +633,7 @@ def _windows(panels, config):
     flank = int(config.share_flank_windows)
     grids = [(panel, *decoding_grid(panel, reference)) for panel in panels]
     count = sum(bins.n_bins for _, _, bins in grids)
-    size = min(count, SHARE_WINDOWS_PER_CONTIG)
+    size = min(count, SHARE_WINDOWS_PER_CONTIG if starts is None else starts)
     sampled = iter((2 * i + 1) * count // (2 * size) for i in range(size))
     target = next(sampled, None)
     offset = 0
@@ -541,10 +647,11 @@ def _windows(panels, config):
         columns = np.asarray(panel.site_indices())[states.site_indices]
         while target is not None and target - offset < bins.n_bins:
             b = target - offset
-            start, stop = int(bins.starts[b]), int(bins.stops[b])
+            end = min(bins.n_bins - 1, b + width - 1)
+            start, stop = int(bins.starts[b]), int(bins.stops[end])
             if start < stop:
                 first = int(bins.starts[max(0, b - flank)])
-                last = int(bins.stops[min(bins.n_bins - 1, b + flank)])
+                last = int(bins.stops[min(bins.n_bins - 1, end + flank)])
                 yield (columns[first:last],
                        np.ascontiguousarray(np.vstack((alleles[:, first:last],
                                                        states.background_frequency[first:last]))),
@@ -566,74 +673,174 @@ def _redraw(positions, genetic_map, rate, labels):
     return redraw
 
 
+def short_read_rows(builder):
+    """The phase 1 survival-law regime on the contig's sample axis."""
+    library_short = np.array([law.carry_bp is None for law in builder.survivals], dtype=bool)
+    return library_short[builder.library]
+
+
+def _own_error_shifts(builder, rows, sites, direction, rates):
+    """Log ratios for the full count and for one REF or ALT observation."""
+    if rates is None:
+        return np.empty(0, dtype=np.int64), np.empty((len(rows), 0, 3))
+    direction = direction[sites]
+    affected = (direction >= 0) & (rates[sites] > 0)
+    if not affected.any():
+        return np.empty(0, dtype=np.int64), np.empty((len(rows), 0, 3))
+    chosen = sites[affected]
+    ref, alt = np.asarray(builder.counts[rows[:, None], chosen]).transpose(2, 0, 1)
+    error = builder.error_rate[rows, None]
+    adjusted = error + rates[chosen]
+    minor = np.log(adjusted) - np.log(error)
+    major = np.log1p(-adjusted) - np.log1p(-error)
+    ref_shift = np.where(direction[affected] == 0, major, minor)
+    alt_shift = np.where(direction[affected] == 0, minor, major)
+    shifts = np.zeros((len(rows), len(sites), 3))
+    shifts[:, affected, 0] = ref * ref_shift + alt * alt_shift
+    shifts[:, affected, 1] = ref_shift
+    shifts[:, affected, 2] = alt_shift
+    return np.where(affected, direction, -1), shifts
+
+
 def score_contig(panels, evidence, config, genetic_map, *, epsilon, emission_builder, batch_samples,
-                 map_windows=map, window_workers=1):
+                 map_windows=map, starts=None, site_direction=None, site_rate=None, baseline=None,
+                 gather=gather_sites, profile_shares=None, short_errors=None, retain_parts=None):
     """Per-sample log-likelihood differences from share zero on sampled held-out windows, each conditioned on its
-    flanks."""
+    flanks. A sparse per-sample request uses the full candidate axis with unrequested cells marked NaN,
+    with a zero-share reference for every requested sample."""
+    from . import _share_short_reads
+
     builder = emission_builder
     samples = evidence.observed.shape[0]
-    shares = np.asarray(candidates())
+    shares = np.asarray(candidates() if profile_shares is None else profile_shares)
+    requested_rows = np.ones(samples, dtype=bool) if shares.ndim == 1 else np.isfinite(shares[0])
     result = np.zeros((len(shares), samples))
-    supported = 0
-    material = tuple(_windows(panels, config))
-    columns = np.unique(np.concatenate([window[0] for window in material])) if material else np.empty(0, dtype=int)
+    supported = np.zeros(samples, dtype=np.int64)
+    widths = {k: config.share_long_read_windows if law.carry_bp is not None else 1
+              for k, law in enumerate(builder.survivals)}
+    short = short_read_rows(builder)
+    if baseline is not None:
+        # Keep phase 1 rows for the long regime even when both regimes use one window.
+        if not short.any() or (short_errors is None and (site_rate is None or not site_rate.any())):
+            return baseline
+        result[:, ~short] = np.asarray(baseline["rows"])[:, ~short]
+        supported[~short] = np.asarray(baseline["sample_windows"])[~short]
+    errors = (None if short_errors is None or not short.any() else
+              np.where(np.isfinite(short_errors), short_errors, builder.error_rate))
+    material = tuple((window, width) for width in ((1,) if baseline is not None else sorted(set(widths.values())))
+                     for window in _windows(panels, config, width, starts))
+    if retain_parts is not None and errors is not None:
+        classes = 2 * builder.minor + 3
+        cells = int(short.sum()) * sum(len(window[0]) for window, _ in material)
+        # Per cell the transition, class law and four anchored genotype terms are float64.
+        if cells * classes * (classes + 5) * 8 > _SHORT_PARTS_BYTES:
+            retain_parts = None
+    columns = (np.unique(np.concatenate([window[0] for window, _ in material]))
+               if material else np.empty(0, dtype=int))
     # The checkpoint codec reads full underlying chunks. Gather each column once
     # so the window loop can reuse the same decoded sample rows.
-    values, flags = gather_sites(evidence.likelihoods, evidence.observed, columns, slice(0, samples))
-    # Each mapper thread owns a table cache. Their combined capacity stays within the shard's table allowance.
-    tables = local()
-    cache_bytes = READ_TABLE_CACHE_BYTES // max(1, min(len(material), window_workers))
+    values, flags = gather(evidence.likelihoods, evidence.observed, columns, slice(0, samples))
+    # The window threads share one table cache under a lock (reads.build_tables), so a table built for one window is
+    # reused by the others; the cache stays within the shard's table allowance.
+    cache, cache_lock, cache_bytes = {}, Lock(), READ_TABLE_CACHE_BYTES
 
-    def score(window):
-        sites, alleles, (lo, hi) = window
-        cache = getattr(tables, "cache", None)
-        if cache is None:
-            cache = tables.cache = {}
-        values_at_window = np.zeros_like(result)
-        supported_at_window = 0
-        lookup = np.searchsorted(columns, sites)
+    def batches(item):
+        (sites, alleles, _), _ = item
         size = builder.batch_samples(sites, len(alleles), 1, False, batch_samples)
+        return tuple((item, first, min(first + size, samples)) for first in range(0, samples, size))
+
+    # One work item per (window, sample batch). The engine's thread map grows into the CPUs other tasks free, but
+    # only for queued items: with whole windows (48 per contig) the contig with the most work kept its first team
+    # while the others' CPUs idled (4.25 phase 2 profile: node core use 0.46 with every task at 0.8-0.87). Each
+    # sample's window terms are still added in window order, and no other item adds to its column.
+    work = tuple(part for item in material for part in batches(item))
+
+    def score(part):
+        ((sites, alleles, (lo, hi)), width), first, stop = part
+        values_at_batch = np.zeros((len(shares), stop - first))
+        supported_at_batch = np.zeros(stop - first, dtype=supported.dtype)
+        lookup = np.searchsorted(columns, sites)
         gaps = np.diff(builder.positions[sites], prepend=builder.positions[sites[0]]).astype(np.float64)
         redraw = _redraw(builder.positions[sites], genetic_map, config.initial_switch_rate, len(alleles))
-        for first in range(0, samples, size):
-            selection = slice(first, min(first + size, samples))
-            rows = np.arange(selection.start, selection.stop)
-            gl, observed = values[selection][:, lookup], flags[selection][:, lookup]
-            # A sample with no observation inside the window has no data to compare shares (its score would be
-            # P9's exclusion of the pair's labels as donors alone). The read state must hold over the flanks too,
-            # so bypass is decided on the whole extended window.
-            has_observations = observed[:, lo:hi].any(axis=1)
-            for library in np.unique(builder.library[rows]):
-                local = np.flatnonzero((builder.library[rows] == library) & has_observations)
-                if not len(local):
-                    continue
-                selected = rows[local]
-                use = ~builder._bypassed(selected, int(sites[0]), int(sites[-1]) + 1)
-                local, selected = local[use], selected[use]
-                if not len(selected):
-                    continue
-                law = builder.survivals[library]
-                transition, pi, own, ref_removed, alt_removed = _parts(builder, selected, sites, law, cache, cache_bytes)
-                survival = law.survival(gaps)
-                survival[0] = 1.0
-                scored = np.empty((len(shares), len(selected)))
-                with bounded_team(len(selected)):
-                    _score_window(
-                        alleles, np.ascontiguousarray(gl[local], dtype=np.float64),
-                        np.ascontiguousarray(observed[local]),
-                        own, ref_removed, alt_removed, np.ascontiguousarray(transition.transpose(1, 0, 2, 3)),
-                        np.ascontiguousarray(pi.transpose(1, 0, 2)), np.ascontiguousarray(builder.cohort[sites]),
-                        builder.error_rate[selected], survival, redraw, builder.covering[selected], shares,
-                        float(law.loss), float(epsilon), lo, hi, scored,
-                    )
-                # The outlier branch makes finite likelihoods typical, but unsupported
-                # pairs can have zero likelihood at every share and contain no comparison.
-                valid = np.isfinite(scored).all(axis=0)
-                supported_at_window += int(valid.sum())
-                values_at_window[:, selected[valid]] = scored[:, valid] - scored[0, valid]
-        return values_at_window, supported_at_window
+        window_id = array_digest(sites) if retain_parts is not None else None
+        selection = slice(first, stop)
+        rows = np.arange(selection.start, selection.stop)
+        gl, observed = values[selection][:, lookup], flags[selection][:, lookup]
+        # A sample needs a called site inside the scored window. Its read state includes the flanks,
+        # so bypass is decided on the whole extended window.
+        has_observations = observed[:, lo:hi].any(axis=1)
+        for library in np.unique(builder.library[rows]):
+            law = builder.survivals[library]
+            if widths[library] != width or (baseline is not None and law.carry_bp is not None):
+                continue
+            independent = errors is not None and law.carry_bp is None
+            resident = independent and retain_parts is not None
+            observed_rows = has_observations if resident else has_observations & requested_rows[selection]
+            local = np.flatnonzero((builder.library[rows] == library) & observed_rows)
+            if not len(local):
+                continue
+            selected = rows[local]
+            use = ~builder._bypassed(selected, int(sites[0]), int(sites[-1]) + 1)
+            local, selected = local[use], selected[use]
+            active = requested_rows[selected]
+            if not active.any():
+                continue
 
-    for rows, count in map_windows(score, material):
-        result += rows
-        supported += count
-    return dict(rows=tuple(tuple(float(v) for v in row) for row in result), windows=len(material), supported=supported)
+            def load_parts():
+                return _parts(builder, selected, sites, law, cache, cache_bytes, cache_lock,
+                              independent=independent)
+
+            if resident:
+                key = f"{window_id}/{array_digest(selected)}"
+                transition, pi, own, ref_removed, alt_removed = retain_parts(key, load_parts)
+                if not active.all():
+                    local, selected = local[active], selected[active]
+                    transition, pi, own = transition[:, active], pi[:, active], own[active]
+            else:
+                transition, pi, own, ref_removed, alt_removed = load_parts()
+            scored = np.empty((len(shares), len(selected)))
+            gl_rows = np.ascontiguousarray(gl[local], dtype=np.float64)
+            seen = np.ascontiguousarray(observed[local])
+            transitions = np.ascontiguousarray(transition.transpose(1, 0, 2, 3))
+            laws = np.ascontiguousarray(pi.transpose(1, 0, 2))
+            redraw_likelihood = background_likelihoods(gl_rows, gather_laws(builder.cohort, sites, selected))
+            donor_weights = builder.site_donor_weights(sites, alleles, selected)
+            evaluated = shares if shares.ndim == 1 else np.ascontiguousarray(shares[:, selected])
+            with bounded_team(len(selected)):
+                if independent:
+                    directions = np.full(len(sites), -1, dtype=np.int64) if site_rate is None else site_direction[sites]
+                    rates = np.zeros(len(sites)) if site_rate is None else site_rate[sites]
+                    counts = np.asarray(builder.counts[selected[:, None], sites], dtype=np.int64)
+                    donor = _share_short_reads.donor_alt(alleles, donor_weights, builder.allele_misread, len(selected))
+                    _share_short_reads.score_window(
+                        alleles, gl_rows, seen, own, transitions, laws, redraw_likelihood,
+                        builder.error_rate[selected], redraw, evaluated, float(epsilon), lo, hi, scored,
+                        builder.allele_misread, donor, counts, errors[selected], directions, rates,
+                    )
+                else:
+                    survival = law.survival(gaps)
+                    survival[0] = 1.0
+                    direction, shifts = _own_error_shifts(
+                        builder, selected, sites, site_direction, site_rate if law.carry_bp is None else None,
+                    )
+                    _score_window(
+                        alleles, gl_rows, seen, own, ref_removed, alt_removed, transitions, laws, redraw_likelihood,
+                        builder.error_rate[selected], survival, redraw, builder.covering[selected],
+                        evaluated, float(law.loss), float(epsilon), lo, hi, scored, builder.allele_misread,
+                        donor_weights, direction, shifts,
+                    )
+            # The outlier branch makes finite likelihoods typical, but unsupported
+            # pairs can have zero likelihood at every share and contain no comparison.
+            valid = np.isfinite(scored).all(axis=0)
+            supported_at_batch[selected[valid] - first] = 1
+            values_at_batch[:, selected[valid] - first] = scored[:, valid] - scored[0, valid]
+        return first, stop, values_at_batch, supported_at_batch
+
+    for first, stop, rows, count in map_windows(score, work):
+        result[:, first:stop] += rows
+        supported[first:stop] += count
+    return dict(rows=tuple(tuple(float(v) for v in row) for row in result),
+                windows=len(material) if baseline is None else baseline["windows"],
+                supported=int(supported.sum()), sample_windows=tuple(map(int, supported)),
+                library_window_widths=tuple(widths.values()), short_read_support=bool(supported[short].any()),
+                rescored_windows=len(material))

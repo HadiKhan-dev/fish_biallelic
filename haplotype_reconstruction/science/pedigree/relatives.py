@@ -19,7 +19,7 @@ from ...contracts.pedigree import PreparedComponent, RelativeContrasts
 from ...core.kernels import kernel
 from ...core.numerics import ordered_sum
 from . import resident
-from .forward import apply_bridge, apply_excursion, apply_null, model_arguments, site_likelihood
+from .forward import apply_bridge, apply_excursion, apply_null, model_arguments, pair_site_likelihood
 from .kernels.relatives import OVERLOADS
 from .parameters import PedigreeParameters
 from .read_forward import read_arguments, score_path
@@ -163,8 +163,9 @@ def _second_degree(
                     for slot in range(site_start[child, block], site_stop[child, block]):
                         site = site_index[slot]
                         first = candidate_alt[parent, site, a] if z == 1 else state_alt[a, site]
-                        x = site_likelihood(
-                            gl[child, site], coefficient[child, site], first, state_alt[b, site], mismatch
+                        x = pair_site_likelihood(
+                            gl[child, site], coefficient[child, site], first, state_alt[b, site], mismatch,
+                            a == b and a < states - 1,
                         )
                         if x <= 0.0:
                             v = -np.inf
@@ -352,7 +353,8 @@ def _full_sib(
                             site = site_index[slot]
                             f1 = candidate_alt[donor, site, a] if y1 == 1 else state_alt[a, site]
                             f2 = candidate_alt[donor, site, b] if y2 == 1 else state_alt[b, site]
-                            x = site_likelihood(gl[child, site], coefficient[child, site], f1, f2, mismatch)
+                            x = pair_site_likelihood(gl[child, site], coefficient[child, site], f1, f2, mismatch,
+                                                     a == b and a < states - 1)
                             if x <= 0.0:
                                 v = -np.inf
                                 break

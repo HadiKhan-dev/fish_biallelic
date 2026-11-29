@@ -31,6 +31,8 @@ from ...contracts.roles import require_schema
 from ...core.errors import InvariantError
 from ...core.ties import TieCensus, TieSettings
 from ...science.painting.diagnostics import ModelTrajectory, PaintingDiagnostics, summarise
+from ...science.shared.cohort import gather_laws
+from ...science.shared.observation import background_likelihoods
 from ...science.painting.emissions import ArraySource, contig_columns, gather_sites, mix_window, tempered_into
 from ...science.painting.fidelity import ChainModel
 from ...science.painting.parameters import (
@@ -63,14 +65,14 @@ class WindowEvidence:
     likelihoods: ArraySource
     observed: ArraySource
     payload_identity: str
-    cohort_frequencies: np.ndarray
+    loo_frequencies: np.ndarray
 
 
 @contextmanager
 def read_evidence(file: CheckpointFile, expected: str) -> Iterator[WindowEvidence]:
     """Verify identity before opening checked evidence windows; never mask founder QC."""
     found = read_items(
-        file, "evidence", expected, ("schema", "contig", "sample_ids", "payload_identity", "cohort_frequencies")
+        file, "evidence", expected, ("schema", "contig", "sample_ids", "payload_identity", "loo_frequencies")
     )
     if found is None:
         raise InvariantError("painting requires the evidence record")
@@ -85,7 +87,7 @@ def read_evidence(file: CheckpointFile, expected: str) -> Iterator[WindowEvidenc
             arrays["likelihoods"],
             arrays["observed"],
             payload["payload_identity"],
-            np.asarray(payload["cohort_frequencies"], dtype=np.float64),
+            np.asarray(payload["loo_frequencies"], dtype=np.float32),
         )
 
 
@@ -102,6 +104,7 @@ def windowed_emissions(
     *,
     cohort: np.ndarray,
     robustness_epsilon: float,
+    allele_misread: float = 0.0,
     site_correlation: float,
     parts: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     sample_tile: int = 1,
@@ -166,7 +169,8 @@ def windowed_emissions(
                 seen = np.ascontiguousarray(flags[first_sample:last_sample, left:right])
             else:
                 values, seen = gather_sites(likelihoods, observed, sites[left:right], selection)
-            values = mix_window(values, cohort[cohort_sites[left:right]], robustness_epsilon)
+            background = background_likelihoods(values, gather_laws(cohort, cohort_sites[left:right], selection))
+            values = mix_window(values, background, robustness_epsilon, allele_misread)
             # One kernel tempers the window into the batch's arrays: informative sites, the design
             # effect of each whole reference window and the parts' emissions, with no serial steps between them.
             tempered_into(
@@ -228,6 +232,7 @@ def run_contig(
     evidence_identity: str,
     payload_identity: str,
     robustness_epsilon: float,
+    allele_misread: float = 0.0,
     site_correlation: float,
     confidence_correlation: float | None = None,
     evidence: ContigEvidence | None = None,
@@ -238,8 +243,12 @@ def run_contig(
     emission_cache_bytes: int = EMISSION_CACHE_MAX_BYTES,
     census: bool = False,
     read_setup: Any = None,
+    reference_law: Callable | None = None,
+    donor_law: Callable | None = None,
 ) -> Painting:
-    """Resume or execute model -> continuity -> decode -> release; publish product last."""
+    """Resume or execute model -> continuity -> decode -> release; publish product last. ``reference_law`` maps the
+    evidence law to the redraw law the painting's emissions read; ``donor_law`` maps the assembly panels to the
+    foreign class's donor law built from the same posteriors (stages.painting.calibration_records)."""
     complete = {records.PAINTING: expected, records.SUMMARY: expected, records.IDENTITY: expected}
     builders: dict[str, Callable[..., Any]] = {}
 
@@ -249,17 +258,20 @@ def run_contig(
         if "builder" not in builders:
             from functools import partial
 
+            cohort = source.loo_frequencies if reference_law is None else reference_law(source.loo_frequencies)
             base = partial(
                 _at_batch_boundary,
-                partial(windowed_emissions, sample_tile=batch, cohort=source.cohort_frequencies),
+                partial(windowed_emissions, sample_tile=batch, cohort=cohort, allele_misread=allele_misread),
                 batch,
             )
             builders["builder"] = stage_builder(
-                base, file, evidence_identity, source.cohort_frequencies, confidence_correlation, parameters,
-                unit_batches=True,
+                base, file, evidence_identity, cohort, confidence_correlation, parameters,
+                unit_batches=True, allele_misread=allele_misread,
                 # the reference painting reads the label-error statistic at its own strength (deferred matrices: the
                 # fine painting never builds them)
                 label_correlation=LABEL_ERROR_CORRELATION, read_setup=read_setup,
+                donor_weights=None if donor_law is None or parameters.read_classes == 1
+                else donor_law(materialise(assembly[1], assembly[0])),
             )
         return builders["builder"]
     with claim(file, records.PAINTING, expected, blocking=False) as needed:
@@ -299,7 +311,7 @@ def run_contig(
                     census_sink=census_sink if census or ties.census is not None else None,
                     emission_builder=emission_builder(source, batch),
                     progress=_Progress(file, expected),
-                    robustness_epsilon=robustness_epsilon, site_correlation=site_correlation,
+                    robustness_epsilon=robustness_epsilon, allele_misread=allele_misread, site_correlation=site_correlation,
                     confidence_correlation=confidence_correlation,
                 )
 
@@ -332,7 +344,7 @@ def run_contig(
                             emission_builder=emission_builder(source, batch),
                             progress=_Progress(file, reference_identity), label_continuity=result.label_continuity,
                             label_errors=True,  # the painting the pedigree reads carries the label errors (A9, A10)
-                            robustness_epsilon=robustness_epsilon, site_correlation=site_correlation,
+                            robustness_epsilon=robustness_epsilon, allele_misread=allele_misread, site_correlation=site_correlation,
                             confidence_correlation=confidence_correlation,
                         )
 
@@ -391,7 +403,7 @@ def run(
         parameters,
         evidence_identity=evidence_id,
         payload_identity=payload,
-        robustness_epsilon=calibration["robustness_epsilon"],
+        robustness_epsilon=calibration["robustness_epsilon"], allele_misread=calibration["allele_misread"],
         site_correlation=calibration["path_correlation"],
         confidence_correlation=calibration["confidence_correlation"],
         ties=ties,
@@ -399,6 +411,8 @@ def run(
         max_threads=cores,
         census=ties.census is not None,
         read_setup=read_setup,
+        reference_law=lambda evidence: calibration_records.reference_law(store, reader.manifest, contig, evidence),
+        donor_law=lambda panels: calibration_records.reference_donor_law(store, reader.manifest, contig, panels),
     )
     identities = {RecordKey(contig, key): expected for key in (
         records.PAINTING, records.SUMMARY, records.IDENTITY

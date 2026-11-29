@@ -1,5 +1,7 @@
 # Local founder discovery
 
+Block and pilot fits score dosage likelihoods under the [shared observation model](observation.md), with the pilot supplying the outlier rate and the misread probability shared across fits.
+
 Discovery searches binary local founder panels under a known/unknown copying model. Fixed-K fitting and cavity scoring are separate objectives. The bounded proposal search carries ties and omissions, so a selected panel is not a proof of a global optimum. N is samples, L block sites, K founder rows, B bins and S copying states. All candidate budgets are scientific parameters, independent of execution resources.
 
 The sections below identify semantic units, not separately configurable pipeline steps. [Outputs](../user/outputs.md), [record contracts](../reference/records.md) and [costs](../developer/costs.md) describe their public boundaries.

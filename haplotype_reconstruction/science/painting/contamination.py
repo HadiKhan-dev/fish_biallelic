@@ -36,6 +36,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..shared.alleles import complement_calls
+from ..shared.observation import mix_likelihoods
 
 # Profile grid of alpha (read fraction): 0, then geometric from 1e-3 to 1/2. 1/2 is a mix-up, the identifiable limit
 # (beyond it own and foreign genotypes swap roles).
@@ -218,24 +219,31 @@ def robust_z(statistics: np.ndarray) -> np.ndarray:
     return (x - centre) / (1.4826 * mad)
 
 
-def donor_frequency(genotype_d, donor_error: float, donor_likelihoods, q) -> np.ndarray:
-    """The donor law's q at every site: phi(painted g_D); where the donor is unpainted, phi averaged over its genotype
-    posterior (its GL row with a Hardy-Weinberg prior at the cohort frequency q, the fallback of the A2 prototype)."""
+def donor_frequency(genotype_d, donor_error: float, donor_likelihoods, leave_one_out, background, *,
+                    epsilon: float, allele_misread: float) -> np.ndarray:
+    """Donor ALT-read probabilities in a common allele coding.
+
+    Use phi(g_D) at painted sites. Else average phi under the donor genotype posterior, formed from a
+    Hardy-Weinberg prior at the leave-one-out allele frequency and the shared observation likelihood of
+    the donor's raw GL. The redraw uses the scored donor's leave-one-out background likelihood.
+    """
     phi = donor_probabilities(donor_error)
     painted = genotype_d >= 0
+    unpainted = ~painted
     out = np.empty(len(genotype_d), dtype=np.float64)
     out[painted] = phi[genotype_d[painted].astype(np.int64)]
-    if (~painted).any():
-        qq = np.nan_to_num(q[~painted], nan=0.5)
+    if unpainted.any():
+        qq = np.nan_to_num(leave_one_out[unpainted], nan=0.5)
         prior = np.stack(((1.0 - qq) ** 2, 2.0 * qq * (1.0 - qq), qq**2), axis=1)
-        posterior = np.asarray(donor_likelihoods, dtype=np.float64)[~painted] * prior
+        mixed = mix_likelihoods(donor_likelihoods[None, unpainted], background[None, unpainted], epsilon, allele_misread)[0]
+        posterior = mixed * prior
         posterior /= np.maximum(posterior.sum(axis=1, keepdims=True), np.finfo(np.float64).tiny)
-        out[~painted] = posterior @ phi
+        out[unpainted] = posterior @ phi
     return out
 
 
 def corrected_likelihoods(alt_i, depth_i, error: float, heterozygote: float, alpha: float, q) -> np.ndarray:
-    """Normalised genotype likelihoods [L, 3] of library i under the contamination model (binomial own reads; the
+    """Normalised raw genotype likelihoods [L, 3] of library i under the contamination model (binomial own reads; the
     evidence read model's heterozygote overdispersion is not carried, a stated simplification for corrected libraries
     only); 1/3 each at sites without reads; q missing (no other library observed) = 1/2."""
     k = np.asarray(alt_i, dtype=np.float64)[:, None]

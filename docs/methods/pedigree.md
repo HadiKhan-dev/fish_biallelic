@@ -86,8 +86,10 @@ chains; junctions use the component's traced minimum-switch schedule; transmissi
 four-state filter; so every piece field is a sum of per-bin increments and the stacking sums pieces into units
 exactly. Retained M1 uses raw piece scores. Other identities share the child's floor
 `M0_unit + bins_unit / bins_genome * (sum_k F_k - M0_genome)`: the screen's genome floor deficit spread over all units
-by bins, so the floors of a child sum to its genome floor. This is an imputed profile, not raw M1. Per-contig
-reports (evidence summary, painted junctions) are built from the pieces before they are summed into units.
+by bins, so the floors of a child sum to its genome floor. The screen's contig floors are F_k = M0_k - t bins_k /
+bins_genome ([ps12](#ps12)), so a child's floor is M0_unit - t bins_unit / bins_genome up to rounding. This is an
+imputed profile, not raw M1. Per-contig reports (evidence summary, painted junctions) are built from the pieces before
+they are summed into units.
 
 The M2 panel holds every retained eligible pair of a child below the per-child cap, so the full fit, the unit
 omissions and the bootstrap fits all see the same complete set of two-parent configurations of retained parents; a
@@ -252,9 +254,9 @@ contig rule guarded (three contigs, 30 expected crossovers, interval at the grid
 
 Cost: frames, guard and fit in seconds to minutes on 8 cores (35 to 225 s on simulated genomes of 66 samples); memory
 O(relevant samples x S^2 x B) for the emission caches of every component, and the target test's 25-symbol emissions.
-The number of labels enters through the painting's S states. With C read classes, a frame caches 26 C²
-values for the guard. The builder computes the matrices for the bins touched by each sample batch and reads
-the contig's complete selected-site sequence for the operators between frames. The graph reads paintings on
+The number of labels enters through the painting's S states. Frames cache the fixed-width own-class matrices
+and use structured site actions for foreign-active rows. Each such frame mixes the label-pair actions on demand.
+The builder reads the contig's complete selected-site sequence for the operators between frames. The graph reads paintings on
 independent tasks and gathers frame tasks in contig, component and family order. Each target-removal decision
 requires the previous round's genome-wide evidence. The rate fit parallelises independent sequence and rate cells.
 
@@ -352,19 +354,20 @@ Exact forward-backward per sample: backward class vectors β_b(u, c) (one Hammin
 
 The read axis contains the fixed-width own classes and one foreign coordinate per emission label, including
 BACKGROUND. At component entry the own probability is exp(−m), where m is twice the product of the foreign share
-and the sample's covering depth per homologue. The remaining probability is uniform over foreign labels. For a
-library that QC A corrected, m is zero: its corrected likelihood already models its foreign reads, and the
+and the sample's covering depth per homologue. The remaining probability follows the recipient's donor weights at
+entry, which are uniform by default. A library that QC A corrected has m = 0 because its likelihood models its foreign reads, and the
 GL-anchored donor ratios would count them twice ([painting](painting.md#foreign-read-class-and-bin-operators)).
 The source chain, the child's read law and the map-scale frames read the same m. At a
 selected site with read survival phi, the foreign label persists with probability phi and arrivals follow the
-Poisson absence probability exp(−m(1−phi)). The read transfer masks the two diplotype labels as foreign destinations
-after each transition. The own and foreign coordinates carry through every bin boundary and each Hamming
+Poisson absence probability exp(−m(1−phi)). A foreign label carried by the diplotype uses the own-law marginal
+when it is named. BACKGROUND and other donors draw their alleles independently. The own and foreign
+coordinates carry through every bin boundary and each Hamming
 copying move. D5 uses the separate fixed-pair carry to set the bin correction, which enters the joint source
 likelihood once. At zero share the law and operators reduce to the own class model.
 
 Implementation: [stages/pedigree/prepare.py](../../haplotype_reconstruction/stages/pedigree/prepare.py), [science/pedigree/read_sources.py](../../haplotype_reconstruction/science/pedigree/read_sources.py), [science/pedigree/sources.py](../../haplotype_reconstruction/science/pedigree/sources.py), [science/pedigree/prepare.py](../../haplotype_reconstruction/science/pedigree/prepare.py).
 
-Parameters by name: `robustness_grid`, `emission_log_floor`, `read_classes`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `emission_log_floor`, `read_classes`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: For S labels, C own classes and L selected sites, source smoothing costs O(L S² (C² + S)) per sample.
 The backward checkpoint has O(B S² (C + S)) entries. Stored source laws have no read axis.
@@ -372,7 +375,7 @@ The backward checkpoint has O(B S² (C + S)) entries. Stored source laws have no
 <a id="ps06"></a>
 ## ps06 Transmitted-state projection: prepared laws and transmitted ALT
 
-The projection reads the prepared transmitted marginal and flows ([PS05](#ps05)) and builds the bridges ([PS07](#ps07)). Named states transmit their state ALT value unchanged, including BACKGROUND's frequency at uncalled sites. A fractional BACKGROUND frequency is conditioned on the candidate's own reads in preparation: P(a = ALT | x = BACKGROUND) = Σ_y P_b(BACKGROUND, y) Σ_c P(c at the marker's site | BACKGROUND, y) P(a = ALT | BACKGROUND, y, c, the site's reads), the class posterior from the oriented pair's entering class vector carried forward through the bin's selected sites (their class operators and tempered read factors) and β_b carried backward, and the site's configuration evidence (1 − ε) L_a κ_c(a) + ε B untempered (L the genotype likelihoods, κ the class likelihood ratio, B the cohort law). Without read state κ = 1: the mixed genotype likelihoods; the unconditioned value is kept where the denominator is nonpositive.
+The projection reads the prepared transmitted marginal and flows ([PS05](#ps05)) and builds the bridges ([PS07](#ps07)). Named states transmit their state ALT value unchanged, including BACKGROUND's frequency at uncalled sites. A fractional BACKGROUND frequency is conditioned on the candidate's own reads in preparation: P(a = ALT | x = BACKGROUND) = Σ_y P_b(BACKGROUND, y) Σ_c P(c at the marker's site | BACKGROUND, y) P(a = ALT | BACKGROUND, y, c, the site's reads), the class posterior from the oriented pair's entering class vector carried forward through the bin's selected sites (their class operators and tempered read factors) and β_b carried backward, and the site's untempered configuration evidence (1 − ε) K_d(L κ_c)(a) + ε B, with ordered allele misreads and raw cohort likelihood B. Without read state κ = 1: the mixed genotype likelihoods; the unconditioned value is kept where the denominator is nonpositive.
 
 The within-bin conditional uses the same incoming class message, site factors and exit suffix as the source.
 It averages the untempered configuration conditional under the tempered class posterior, including the foreign
@@ -380,7 +383,7 @@ coordinates. A missing marker or zero BACKGROUND marginal keeps the panel freque
 
 Implementation: [science/pedigree/read_sources.py](../../haplotype_reconstruction/science/pedigree/read_sources.py), [science/pedigree/projection.py](../../haplotype_reconstruction/science/pedigree/projection.py).
 
-Parameters by name: `robustness_grid`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters come from painting calibration, including the common epsilon.
 
 Cost and scope: O(N L S (C² + S)) for the read-conditioned BACKGROUND ALT (L the painting's selected sites; O(N M S) without read state), in preparation; the projection itself O(N B S) plus the bridges.
 
@@ -436,12 +439,13 @@ The child carries its own read class in M0, M1, M2 and the relative models. The 
 at bin boundaries through the source bridges and excursion. Each read class has the same founder movement.
 The read law starts at the first chosen marker. A gap composes the selected-site transitions up to the next
 observed marker, including unobserved selected sites. Own-origin classes have a small square block. The gap's
-foreign part uses one arrival vector, one return vector, and common diagonal and off-diagonal entries. Each
-distinct entry is rounded once to float32 for storage.
+foreign part stores arrivals from each own class to each donor label and one row shared by all foreign sources.
+A single persistence term adds to each foreign diagonal. Each distinct entry is rounded once to float32 for storage.
 
-At every observed marker the likelihood for transmitted ALT probabilities a and b is the mixed genotype
-likelihood times the read factor. The factor averages the four ordered configuration ratios with weights
-proportional to the allele configuration probability and its mixed genotype likelihood. Each own ratio uses the
+At every observed marker the likelihood for the transmitted pair is the mixed genotype likelihood times the read
+factor. Two copies of a named founder share one physical allele, including at an unresolved marker. Distinct
+named founders and each BACKGROUND copy draw independently. The read factor averages the four ordered configuration
+ratios with weights proportional to the probability of the allele configuration and its mixed genotype likelihood. Each own ratio uses the
 own count likelihood divided by its mean under the own law. Each foreign ratio uses the same GL-anchored donor
 count law as the source. The child applies its observed-marker factor once at full strength. Donor destinations
 remain available and D5 tempering is confined to the source and target-frame operators. A bypassed child
@@ -472,7 +476,7 @@ Bound M1 with called alleles exact and uncertain alleles relaxed to endpoint lik
 
 Implementation: [stages/pedigree/screen.py](../../haplotype_reconstruction/stages/pedigree/screen.py), [science/pedigree/selective_bounds.py](../../haplotype_reconstruction/science/pedigree/selective_bounds.py), [science/pedigree/certificates.py](../../haplotype_reconstruction/science/pedigree/certificates.py).
 
-Parameters by name: `log_floor`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `selective_upper_ulps`, `selective_upper_state_factor`, `selective_bound_ulps`, `certificate_gl_ulps`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(batch B S² m); O(batch·G·B·S²). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -481,11 +485,26 @@ Cost and scope: O(batch B S² m); O(batch·G·B·S²). These terms describe the 
 
 Query the complete maximal-bound tie class first, then exhaust the best frontier and floor frontier in that order. Compute retention with the dimension-fixed contiguous chromosome reduction before completing every local maximum. Apply the resulting floor profile exactly once to nonretained eligible identities. Every query verifies finite exact scores below their bounds; every unknown local cell must lie strictly below the completed local maximum. Batch width and cache lifecycle cannot change retention or the floor.
 
-The retention band is 60 T nats with T = blocks ** power, blocks = ceil(markers / `markers_per_retention_block`) and at least one, markers the chromosome's selected markers; the genome band counts the blocks of the genome's summed markers. This is 4.20's band, restored in 4.24 (owner, 26 Nov 2026). 4.21 (B2) had set T = markers ** power, a band about ten times wider, and treated it with the pair cap ([ps15](#ps15)) as a compute budget of the birth-order decision ([pd08](#pd08)). The R6 one-change replays on the same paintings showed that the band is not neutral to decisions. Under the wider band the median M2 panel was more than twice 4.20's on 13 of 15 simulated designs (std 3 against 256 pairs). The block band brings every design back to 4.20's panel size and adds true Tier B edges on backcross and longbc (+6 each), with no false edge. It also removes true parents from the M2 panels of tl (28 parent-child memberships) and zero_stress (13), and leaves their released edges unchanged. The block is a count of selected markers, not a map length: at a fixed map length T grows with marker density.
+**Retention level (4.25).** The screen anchors each child at its own null donor: the M0 configuration it already scores, both slots drawn from the leave-child-out cohort source ([ps09](#ps09)). With l_j = M1_j(c | x) - M0_j(c) the contig terms of candidate x, x keeps its raw chromosome M1 for child c when its leave-one-contig-out score sum_j l_j - min(0, min_j l_j) is at least -t (`null_anchored_retention_nats`): the genome evidence against the null donor with the candidate's most adverse contig term left out. The comparison uses exact raw scores (correctly rounded totals) and keeps ties at the cutoff. The cutoff is fixed before any query and reads neither the child's best candidate nor marker counts. The score is nondecreasing in every contig term, so the floor frontier queries every identity whose certificates' score reaches the cutoff, and no unqueried identity can be retained. The best exact total and the chromosome maxima are still certified and recorded.
+
+Every other eligible identity takes the floor profile F_j = M0_j - t bins_j / bins_genome, where bins_j counts the painting bins of the contig's scored components. Its genome sum is the cutoff, and its split over contigs is the one the stacking computes ([material units](#material-units)). The decision's floored rows and the diagnostic utilities ([ps13](#ps13)) therefore read the same profile. A floor component is a stored substitute for a screened-out identity, not an upper bound on that identity's chromosome score: it can sit on either side of the raw score it replaces.
+
+A child with no candidate at or above its cutoff retains nobody. Its M2 panel is empty, and every eligible identity enters the decision as one floored row. A child with no eligible parent keeps the -inf sentinels and has no rows.
+
+*Why leave one contig out.* The decision's bootstrap and leave-one-unit-out fits omit or down-weight regions. A candidate that the full data excludes through a single region, such as a sib's IBD0 contig, competes in those fits and keeps the identity unresolved. A floored row cannot stand in for it. In the paired decision replays of the 4.25 item 6 design, a plain genome level (L >= -60 or -150) released false Tier B edges on the parent-free f3 design that 4.24 does not. At 60 nats the leave-one-contig-out level preserved all released Tier A and Tier B edges across the 23 rel5 simulations and real TroMau. At 150 nats the true cs_tl parent stayed in the screen, but its bootstrap identity support fell from 1.000 to 0.931 and the Tier B release withheld the identity. A contig holds one or more 1-Morgan units, so the contig form approximates the leave-one-unit-out fits. Bootstrap fits that drop several units at once are not covered in principle.
+
+What the level does and does not guarantee:
+- *A conditional bound.* If the M1 and M0 contig terms were conditional factorizations of normalized joint laws of the child's observations, and M1 were the true law, Markov's inequality would give P(L <= -t) <= e^-t whatever the markers, Morgans, founders or depth. The working scores are not calibrated joint laws. Paintings, founder panels and read parameters are fitted on data that include the child, and the null also fills M1's missing slot. The score is therefore an empirical screening score, and the level is set on simulation truth.
+- *Numerical weight in the full-data fit.* An excluded identity's raw L is at most its leave-one-contig-out score, so below -t. The excluded identities' raw full-data likelihood ratios against M0 therefore total at most (N - 1) e^-t, below double-precision machine epsilon for any realistic N.
+- *What the guarantee does not cover.* A floored row still carries the decision's M0 contamination mixture and its exposure gate. A resampled fit weights the floor by the bins it keeps. An excluded identity's pairs are absent from M2 even where a known mate would raise them. Decision effects are measured by replays, not proven.
+
+The default level is 60 nats. It excludes one true foreign-read stress dyad from the screen (-60.4 nats without its worst contig). The 4.24 decision already withheld that edge. Panels shrink or stay the same on the replayed designs with sequenced parents. On real TroMau the mean retained count falls from 2.09 to 1.10 per child. On parent-free f3, leaving a contig out retains sibs that one IBD0 contig excludes. The panel grows by a factor of 2.2 and the pair cap ([ps15](#ps15)) binds for 94 children, up from 28 in 4.24.
+
+From 4.20 to 4.24 the screen kept candidates within 60 T nats of the child's *best* candidate (T = sqrt(ceil(selected markers / 100)), the 4.20 band that 4.24 restored after the R6 replays). The best candidate of a child is usually another parent-offspring relative, so that width followed the information gap between relatives rather than relatedness to the child. It also grew with marker density at a fixed map length.
 
 Implementation: [science/pedigree/selective_screen.py](../../haplotype_reconstruction/science/pedigree/selective_screen.py), [science/pedigree/selective_m1.py](../../haplotype_reconstruction/science/pedigree/selective_m1.py), [science/pedigree/m1.py](../../haplotype_reconstruction/science/pedigree/m1.py).
 
-Parameters by name: `LOG_FLOOR`, `information_tempering_power`, `markers_per_retention_block`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `null_anchored_retention_nats`, `selective_sum_ulps`, `selective_frontier_ulps`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(C·batch·N); O(C ΣR). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -494,11 +513,11 @@ Cost and scope: O(C·batch·N); O(C ΣR). These terms describe the unit’s work
 
 **Accretion:** retained with its declared behaviour; see the [accretion register](../developer/accretions.md).
 
-Compute robust diagnostic utility from tied-rank evidence and a centred softmax of floored chromosome scores with contamination and chromosome weights. The softmax is not clipped at the score floor. Rank utilities only to describe the already bounded panel, after count release and before the guard. A panel is not a utility prefix, and these utilities decide no call.
+Compute robust diagnostic utility from tied-rank evidence and a centred softmax of floored chromosome scores with contamination and chromosome weights. The softmax is each chromosome's posterior over the identities at full strength (temperature 1, as every configuration likelihood: [ps03](#ps03)); 4.25 retired the 4.20 band's temperature with the band. The softmax is not clipped at the score floor. A child that retains nobody has one common floored score per chromosome, so its utilities tie. Rank utilities only to describe the already bounded panel, after count release and before the guard. A panel is not a utility prefix, and these utilities decide no call.
 
 Implementation: [science/pedigree/panel.py](../../haplotype_reconstruction/science/pedigree/panel.py).
 
-Parameters by name: `rank_weight`, `chromosome_contamination`, `maximum_contig_weight_ratio`, `information_tempering_power`, `markers_per_retention_block`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `rank_weight`, `chromosome_contamination`, `maximum_contig_weight_ratio`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(C Σ_c n_c); O(C N²). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -598,13 +617,41 @@ likelihood O(D B) time with four states and constant workspace per dyad. Stored 
 <a id="ps20"></a>
 ## ps20 Full-marker exclusion e-value
 
-At jointly observed sites compare opposing homozygote evidence with the best Mendelian-compatible genotype pair, both scored under the observation model. Average products over the fixed bets and deduplicated whole-contig/half-overlapping windows. The genome e-value is the weighted mean sum_k w_k E_k over the analysed contigs, with w_k their configured material m_k(L_k) - m_k(0) over the total (the run map and its fallback-rate tails; L_k the last evidence position): fixed before any genotype is read, so under the scalar site-independence assumption the mean is an e-value under any dependence between contigs (linearity of conditional expectation). Uninformative contigs keep their weight; a contig without material has weight zero and no task. For certifiable dyads, release uses the genome lower endpoint. An interval straddling the threshold requires exact refinement.
+At jointly observed sites compare opposing homozygote evidence with the best Mendelian-compatible genotype pair, both scored under the observation model. Average products over the fixed bets and deduplicated whole-contig/half-overlapping windows. The genome e-value is the weighted mean sum_k w_k E_k over the analysed contigs, with w_k their configured material m_k(L_k) - m_k(0) over the total (the run map and its fallback-rate tails; L_k the last evidence position): fixed before any genotype is read, so under the site-independence and observation-model assumptions below the mean is an e-value under any dependence between contigs (linearity of conditional expectation). Uninformative contigs keep their weight; a contig without material has weight zero and no task. For certifiable dyads, release uses the genome lower endpoint. An interval straddling the threshold requires exact refinement.
 
-The site ratio (4.22 A11) uses the observation model of [observation.md](observation.md): each sample's genotype likelihoods L(g) are mixed against the site's cohort genotype frequencies q at the sample's own outlier rate e, L'(g) = (1 - e) L(g) + e q·L, the generative reading being that with probability e the cell's genotype is redrawn from q. The ratio is A'/D' with A' = (x'(0) y'(2) + x'(2) y'(0)) / 2 and D' the largest x'(g) y'(h) over Mendelian-compatible pairs (no opposite homozygotes). D' bounds the likelihood of the two cells under every parent-offspring law whose cells are redrawn independently at their rates, and A' is a density of the cells, so the site ratio has expectation at most one under that null. There is no genotype-replacement constant and no floor: the allowances are the samples' own rates, the painting calibration's per-sample point estimates (each sample's grid maximum refined between its grid neighbours by the three-point parabola in log e, clamped to them and only where concave). A calibration with a single candidate rate estimates no per-sample rates; every sample then takes the run's rate. No error control is claimed for products over dependent sites beyond the scalar site-independence assumption above. On identical inputs every site ratio is at least (1 - e_x)(1 - e_y) times the 4.21 ratio, whose allowance max(0.01, e_x + e_y) bounded the redraws from above: the statistic can add exclusions relative to 4.21. A sample whose rate sits at the top of the calibration grid has an unresolved rate (it may be larger): its dyads receive the working score with `certifiable` false and stay compatible for the count decision; the exclusion summary reports how many samples are flagged (`unresolved_rate_samples`).
+The site ratio (4.22 A11) mixes each genotype likelihood using the sample's outlier rate and
+the shared allele-misread rate. Its numerator averages the joint likelihood for the two opposite
+homozygote pairs. Its denominator is the largest joint likelihood over the seven Mendelian-compatible
+pairs. The unit-expectation bound requires normalized observation channels that factor given the
+dyad's genotypes, with the rates and redraw laws externally fixed conditional on the information used
+for that bound. Products across sites also require a conditional bound given earlier observations, as
+with independent sites under the stated model.
+
+At markers with repaint predictions, the redraw law uses the site sum minus both dyad members'
+predictions, divided by the number of other libraries. The repaint and fitted rates can still depend
+on the dyad. At uncovered markers, or with fewer than three libraries, the evidence law excludes
+only the scored sample and may include its partner's reads. This dependence can break the numerator's
+joint normalization. The threshold-crossing certificate remains a numerical bound on the score.
+A dyad with an unresolved allowance or a sample likelihood range reaching `exclusion_epsilon_flag` gets
+a working score with `certifiable` false and stays compatible for the count decision. The
+exclusion summary reports how many samples are flagged (`unresolved_rate_samples`).
+
 
 Measured on truth (lab422/r4a, 4.21 release-matrix and G1i saved roots): with independent sites and per-sample redraws, heterogeneous, clustered and misspecified arms included, no true parent was excluded among 2,556 true parent-offspring pairs, with margins unchanged from 4.21. Two departures from the cell model are not absorbed by a per-sample rate. Shared reads make runs of sites overconfident (on 30-kb simulated libraries, a few molecules from one homologue read a heterozygote as homozygous at consecutive sites), and the score then excluded 7 true parents; all were in libraries flagged for read sharing below, which never certify. A long hemizygous tract (a deletion carried by parent and child) excluded a synthetic true parent from about 435 opposite-homozygote sites over 0.7 Mb at 10.5x (4.21: about 1,260 over 1.45 Mb).
 
-The exclusion identity binds the per-sample rates, the unresolved-rate flags and the read-sharing flags.
+The exclusion identity binds the fitted rates, their likelihood ranges, the unresolved-rate flags
+and the read-sharing flags.
+
+For eligible dyads, the scorer bounds the site ratio over the two library ranges. The numerator,
+each compatible denominator product and the numerical floor are separately affine in each
+rate. Each quantity at an interior pair of rates is the same weighted interpolation of
+its values at the four corners. At every corner the numerator is at least the smallest
+corner ratio times each denominator term. Interpolating preserves each inequality, so
+the smallest corner ratio also bounds the site ratio throughout the two ranges. Sites can
+favour different corners. The scanner uses the smallest corner ratio in each bet. Bets
+increase with the ratio, and the window products and positive weighted averages preserve
+the bound. A crossing therefore holds for every pair of rates in the two ranges. The
+envelope can fall below the minimum score attained with one fixed pair across the genome.
 
 The e-value is only as valid as the plug-in rates. At confident homozygous sites an understated rate inflates the per-site null expectation by about the ratio of the true to the modelled rate; in a simulation with rates understated tenfold at depth 25, a true parent reached 9.0 nats against a 10.4-nat threshold. The rates are calibrated on the painting's sites and applied to every evidence site; that transfer is an assumption, not a measurement.
 
@@ -617,21 +664,25 @@ of 12.396 nats. The guarded scan used 3,341 CPU seconds on TroMau, or 11.37% of 
 A sample is flagged when its library has survival status `fitted` in the painting calibration's `read_libraries`
 record on any analysed contig. A dyad with either sample flagged receives the full scalar working score with
 `certifiable` false. It remains compatible for the count decision regardless of its score. Two C2 samples, in
-libraries without detected sharing, use the existing scalar e-value and certificate. Setting `[painting] read_classes = 1` explicitly bypasses read-sharing
+libraries without detected sharing, use the likelihood-range score and certificate. Setting `[painting] read_classes = 1` explicitly bypasses read-sharing
 detection. Scalar exclusion certification then depends on the configured conditional site-independence
 assumption, including when sequenced fragments span several sites. The exclusion record identity
 binds the sample flags.
 
+The site ratio, joint observation and sample-level eligibility are symmetric under swapping the two samples.
+Evaluate each requested unordered dyad once per contig. Publish both endpoints and the full jointly observed
+count in the original directed request order, with the target prefix and any guard-only suffix intact.
+
 Implementation: [stages/pedigree/exclusion.py](../../haplotype_reconstruction/stages/pedigree/exclusion.py), [science/pedigree/exclusion.py](../../haplotype_reconstruction/science/pedigree/exclusion.py), [science/pedigree/exclusion_bound.py](../../haplotype_reconstruction/science/pedigree/exclusion_bound.py).
 
-Parameters by name: `alpha`, `bet_sizes`, `window_widths_bp`; the per-sample outlier rates are the painting calibration's (`robustness_grid`). Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `alpha`, `bet_sizes`, `window_widths_bp`; painting calibration fits the per-sample outlier rates and flags ranges reaching `exclusion_epsilon_flag`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: O(D L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Cost and scope: O(U L) for the marker scan over U distinct unordered dyads and L markers. The published arrays have one entry per directed request row.
 
 <a id="ps21"></a>
 ## ps21 Completed-window exclusion certificate
 
-Visit sites in order, saving starting-window prefixes before evaluating completed windows in stable stop order. For a certifiable dyad, subtract the declared numerical guards and stop early only when the completed-window lower bound plus the contig's log weight proves the genome threshold (log w_k + log E_k >= threshold). Finish and reduce bets in the reference order when early certification is unavailable or the bound falls short. Store exact values as point intervals and certified values with an unbounded upper endpoint. Publish exclusion only when count-release target dyads exist.
+For each distinct dyad, visit sites in order, saving starting-window prefixes before evaluating completed windows in stable stop order. For a certifiable dyad, subtract the declared numerical guards and stop early only when the completed-window lower bound plus the contig's log weight proves the genome threshold (log w_k + log E_k >= threshold). Finish and reduce bets in the reference order when early certification is unavailable or the bound falls short. Reuse the resulting point interval or certified interval with an unbounded upper endpoint for each requested direction. The observed count covers the entire contig even when the certificate stops the score scan early. Publish exclusion only when count-release target dyads exist.
 
 Implementation: [science/pedigree/exclusion_bound.py](../../haplotype_reconstruction/science/pedigree/exclusion_bound.py), [science/pedigree/run.py](../../haplotype_reconstruction/science/pedigree/run.py).
 

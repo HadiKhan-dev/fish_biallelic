@@ -117,7 +117,7 @@ def publish_observation(root):
             pilots = _pilots(store, manifest)
             cells = int(sum(int(p["cells"]) for p in pilots))
             payload = dict(
-                schema=records.SCHEMA, cells=cells, grid=tuple(map(float, grid)),
+                schema=records.SCHEMA, allele_misread=observation.allele_misread, cells=cells, grid=tuple(map(float, grid)),
                 blocks={p["contig"]: tuple(p["blocks"]) for p in pilots},
             )
             if cells == 0:

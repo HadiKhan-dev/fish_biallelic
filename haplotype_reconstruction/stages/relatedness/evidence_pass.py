@@ -55,6 +55,7 @@ class EvidenceArrays:
     likelihoods: np.ndarray | CodedLikelihoods
     observed: np.ndarray | PairArray
     cohort_frequencies: np.ndarray
+    loo_frequencies: np.ndarray
     read_sharing_range: int  # bp: the contig's read-sharing range (science.evidence.read_sharing)
     read_sharing_status: str = "resolved_within"  # none_detected, resolved_within or unresolved
     read_sharing_reach: int = 0  # bp: the reach of the curve the consumers read (the widest measured when unresolved)
@@ -80,7 +81,7 @@ def _read(store: CheckpointStore, item: EvidenceInput, sample_ids: tuple[str, ..
     file = store.contig(item.contig)
     record = read_items(
         file, _EVIDENCE_KEY, item.evidence_identity,
-        ("schema", "sample_ids", "positions", "cohort_frequencies", "search_alleles_reversed"),
+        ("schema", "sample_ids", "positions", "cohort_frequencies", "loo_frequencies", "search_alleles_reversed"),
     )
     if record is None:
         raise InputError(f"relatedness needs evidence for {item.contig}")
@@ -101,7 +102,7 @@ def _read(store: CheckpointStore, item: EvidenceInput, sample_ids: tuple[str, ..
     # named compute exception (ADVICE2 14.1 item 4, which amends 11.10); the evidence record carries the status.
     return EvidenceArrays(
         names, record.payload["positions"], gl, observed, np.asarray(record.payload["cohort_frequencies"]),
-        int(sharing.range_bp) if sharing.resolved() else 0,
+        np.asarray(record.payload["loo_frequencies"]), int(sharing.range_bp) if sharing.resolved() else 0,
         str(sharing.status), int(sharing.consumer_curve()[2]),
         bool(record.payload.get("search_alleles_reversed", False)),
     )

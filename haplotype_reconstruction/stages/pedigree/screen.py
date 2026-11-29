@@ -276,6 +276,8 @@ def run(
         raise InputError("screen contig axis contains duplicates")
     n = len(eligibility.children)
     markers = np.asarray([p.informative_markers for p in informative], dtype=np.float64)
+    # Painting bins of each contig's scored components: the floor profile's contig split (the stacking's bins).
+    bins = np.asarray([sum(len(c.bin_sizes) for c in p.components) for p in informative], dtype=np.float64)
     builder = CompactBuilder(n, markers, eligibility.parents.sum(1))
     batch_counts = []
     tasks = tuple(
@@ -337,7 +339,9 @@ def run(
                     values[ix] = answers[t.key]
                 return values
 
-            batch_result = selective_m1.search_batch(upper, children, allowed, markers, parameters, exact)
+            batch_result = selective_m1.search_batch(
+                upper, children, allowed, zero[:, first:stop], bins, parameters, exact
+            )
             builder.add(batch_result)
             batch_counts.append(ScreenBatchCounts(**batch_result["counts"]))
         session.run(
@@ -522,7 +526,8 @@ def screen_derivation(
     reverse: bool | None = None,
     numerical_policy: NumericalPolicy | None = None,
 ) -> str:
-    """Bind every informative contig in order and the fixed M1 floor definition."""
+    """Bind every informative contig in order and the fixed M1 floor definition (m1.identity: the null-anchored
+    retention level)."""
     reverse = parameters.reverse_conventions if reverse is None else reverse
     inputs = {"eligibility": eligibility_identity}
     for contig, identity in prepared_identities:

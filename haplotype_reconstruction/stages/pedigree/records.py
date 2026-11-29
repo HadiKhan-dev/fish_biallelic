@@ -83,7 +83,9 @@ class PedigreeDependencies:
     veto: str = ""  # the regime whose released calls a call must also be in (both-maps route), or ""
     reference: str = ""  # the working regime, run only to count the product against it (regimes.reference_regime)
     exclusion_sharing: tuple[bool, ...] = ()
-    exclusion_rate_at_top: tuple[bool, ...] = ()  # samples whose rate sits at the calibration grid's top: withheld
+    exclusion_rate_at_top: tuple[bool, ...] = ()  # high or unresolved allowances withhold the dyad certificate
+    sample_rate_profile: tuple[tuple[float, float], ...] = ()
+    allele_misread: float = 0.0
     contamination: str = ""  # identity of the run's contamination decision (4.22 QC A; the exclusion reads it)
 
 
@@ -338,7 +340,7 @@ def bound_inputs(store: CheckpointStore, manifest: Mapping[str, Any], *,
     if family_reader is None:
         raise InvariantError("pedigree requires relatedness/families")
     _header(store.run, family_reader.key, family_reader.identity, schemas=families_records.SCHEMA)
-    rates, at_top, sharing = _exclusion_calibration(store, manifest, sample_ids, evidence_ids)
+    rates, at_top, sharing, allele_misread, rate_profile = _exclusion_calibration(store, manifest, sample_ids, evidence_ids)
     dependencies = PedigreeDependencies(
         eligibility.identity(),
         panel_identity,
@@ -346,9 +348,9 @@ def bound_inputs(store: CheckpointStore, manifest: Mapping[str, Any], *,
         tuple(prepared_ids),
         score_ids,
         evidence=tuple(evidence_ids),
-        sample_rates=rates,
+        sample_rates=rates, allele_misread=allele_misread,
         exclusion_sharing=sharing,
-        exclusion_rate_at_top=at_top,
+        exclusion_rate_at_top=at_top, sample_rate_profile=rate_profile,
         regime=classification.name,
         map_scale=scale_identity,
         veto=choice.veto_regime,
@@ -361,27 +363,30 @@ def bound_inputs(store: CheckpointStore, manifest: Mapping[str, Any], *,
 
 def _exclusion_calibration(store, manifest, sample_ids, evidence_ids):
     """Read the exclusion's allowances (4.22 A11) and fitted sharing libraries from the same calibration: each
-    sample's outlier rate and whether it sits at the top of the rate grid (unresolved: its dyads never certify).
-    A calibration with one candidate rate estimates no per-sample rates: every sample then takes the run's rate
-    (robustness_epsilon), none flagged."""
+    sample's outlier rate, conditional likelihood range, and whether it is high or unresolved.
+    With no fitted sample rates, use the working common rate and the recorded eligibility."""
     from ..painting import calibration_records
 
     reader = calibration_records.result_reader(store, manifest, product="calibration")
     if reader is None:
         raise InvariantError("pedigree exclusion requires the painting calibration's outlier rates")
     saved = read_items(store.run, reader.key, reader.identity,
-                       ("sample_rates", "sample_rate_at_top", "robustness_epsilon", "read_libraries"))
+                       ("sample_rates", "sample_rate_profile", "sample_rate_at_top", "sample_rate_unresolved",
+                        "robustness_epsilon", "read_libraries", "allele_misread"))
     if saved is None:
         raise InvariantError("pedigree exclusion requires the painting calibration's outlier rates")
     calibration = saved.payload
     rates = tuple(float(x) for x in calibration.get("sample_rates", ()))
     at_top = tuple(bool(x) for x in calibration.get("sample_rate_at_top", ()))
+    profile = tuple((float(lo), float(hi)) for lo, hi in calibration["sample_rate_profile"])
     if not rates:
-        rates, at_top = (float(calibration["robustness_epsilon"]),) * len(sample_ids), (False,) * len(sample_ids)
-    if len(rates) != len(sample_ids) or len(at_top) != len(sample_ids):
+        rates = (float(calibration["robustness_epsilon"]),) * len(sample_ids)
+    unresolved = tuple(bool(x) for x in calibration.get("sample_rate_unresolved", (False,) * len(sample_ids)))
+    if not len(rates) == len(at_top) == len(unresolved) == len(profile) == len(sample_ids):
         raise InputError("the calibration's per-sample rates do not cover the pedigree's samples")
     sharing = exclusion.sharing_samples(store, manifest, evidence_ids, calibration.get("read_libraries", ()))
-    return rates, at_top, sharing
+    withheld = tuple(high or unknown for high, unknown in zip(at_top, unresolved, strict=True))
+    return rates, withheld, sharing, float(calibration["allele_misread"]), profile
 
 
 def material_morgans(choice: Any, axis: Any, applied_morgans: float) -> tuple[float | None, float | None]:
@@ -403,6 +408,7 @@ def request_dependencies(
     if tuple(c for c, _ in inputs.evidence) != request.contigs:
         raise InputError("pedigree exclusion/observed-count evidence must cover configured contigs in order")
     weights = dict(exclusion_contigs(request))
+    prepared = dict(inputs.prepared)
     identities = (
         tuple(
             (
@@ -415,10 +421,11 @@ def request_dependencies(
                     request.contigs,
                     weights[c],
                     numerical_policy=policy,
-                    sample_rates=inputs.sample_rates,
-                    rate_at_top=inputs.exclusion_rate_at_top,
+                    sample_rates=inputs.sample_rates, allele_misread=inputs.allele_misread,
+                    sample_rate_profile=inputs.sample_rate_profile, rate_at_top=inputs.exclusion_rate_at_top,
                     sharing=inputs.exclusion_sharing,
                     contamination=inputs.contamination,
+                    prepared=prepared.get(c, ""),
                 ),
             )
             for c, identity in inputs.evidence

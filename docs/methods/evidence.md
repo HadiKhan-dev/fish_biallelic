@@ -169,11 +169,30 @@ Cost and scope: O(G I (B Q^2 + (J Q)^3 + R_B S_b)). These terms describe the uni
 
 Check minimum sample/cell and fraction-separation applicability first. Profile finite alternatives against the null, take the fixed first maximum, and form the nonnegative likelihood-ratio statistic. Flag a library inclusively at the working threshold. Record inapplicability; flagged libraries affect r5 and founder construction, not their own later phasing. Leave the reported foreign amplitude empty when its fitted mixture share is zero.
 
+For each library with an eligible cell, the report gives two working 80% power limits. At amplitude
+$a$ and foreign share $c$, let $q_b(k)$ be the fitted ordinary null law for the cell's orientation and
+depth class, $r$ its region, and $A_b(k)=1/(d_b+1)$. The null law is
+$p_{0b}=(1-\pi_r)q_b+\pi_r A_b$. Hold the fitted $\pi_r$ fixed and use
+$p_{1b}=(1-\pi_r)[(1-c)q_b+c\,\mathrm{Bin}(d_b,a)]+\pi_r A_b$.
+Sum $2w_b D_{\mathrm{KL}}(p_{1b}\,\|\,p_{0b})$ over the eligible cells, using the composite weights and
+all possible minor-read counts. The target is the noncentrality whose one-degree-of-freedom
+chi-square survival at the run's threshold equals 0.8. Find the first target crossing within
+$[a_{\min},a_{\mathrm{hi}}]$ by bisection with interval bounds, since the expected statistic can fall
+over part of that range. If the target is unattained, report the cap with its flag.
+
+For an unsequenced same-population donor, $c=c_{\mathrm{pop}}$, the contig median of each library's
+sole-carrier count divided by its eligible-cell count, omitting libraries with zero eligible cells.
+Report twice the amplitude to express the foreign read fraction under heterozygosity. For a donor
+with fixed differences in all eligible cells, use $c=1$ and report the amplitude directly. The limits
+are library-specific and uncalibrated. The working power law uses fixed nuisance fits and composite weights.
+
 Implementation: [science/evidence/quality/sample_quality.py](../../haplotype_reconstruction/science/evidence/quality/sample_quality.py).
 
 Parameters by name: `minimum_samples`, `carrier_tail_level`, `enabled`, `sample_quality`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: O(N). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Cost and scope: O(N) for the flag decisions. The detection-limit kernel scans the regional histogram once.
+It builds the null over each observed orientation and depth, then visits the full count support in the
+nonempty region groups for each bisection interval. Libraries are processed in parallel.
 
 <a id="ec15"></a>
 ## ec15 Sample QC: inherited-segment report

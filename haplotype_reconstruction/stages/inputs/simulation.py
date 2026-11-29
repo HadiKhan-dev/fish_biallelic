@@ -380,6 +380,8 @@ class SimulationSource:
         if self._identity is not None:
             return self._identity
         config = jsonable(self.config)
+        if not self.config.reads.allele_misread:
+            config["reads"].pop("allele_misread", None)
         config.pop("generating_map")
         config["design"].pop("pedigree", None)
         maps = load_genetic_maps(self.config.generating_map, self.config.generating_rate_cm_per_mb)
@@ -498,7 +500,9 @@ class SimulationSource:
                 )
             self._seed = realise_seed(self.config.seed)
             self._identity = None
-            manifest = SimulationManifest(IN_PROGRESS, self.config.seed, self._seed, self.contigs(), self.identity())
+            manifest = SimulationManifest(IN_PROGRESS, self.config.seed, self._seed, self.contigs(), self.identity(),
+                                          allele_misread=self.config.reads.allele_misread,
+                                          injected_outlier_rate=self.config.reads.injected_outlier_rate)
             store.run.put(MANIFEST, manifest.record())
         rows, maps, file_founders, populations = self._preflight
         records, order = prepare_stocks(self.config, self._seed, rows) if self.config.stocks else ((), ())
@@ -549,6 +553,8 @@ class SimulationSource:
             generated,
             stocks=tuple(r.record() for r in records),
             populations=populations,
+            allele_misread=self.config.reads.allele_misread,
+            injected_outlier_rate=self.config.reads.injected_outlier_rate,
         )
         store.run.put(MANIFEST, manifest.record())
         self._manifest = manifest
@@ -720,6 +726,7 @@ def simulation_config(settings: Any, *, realised_seed: int | None = None) -> Sim
             exogenous_alt_probability=reads.exogenous_alt_probability,
             injected_outlier_rate=reads.injected_outlier_rate,
             injected_outlier_pattern=reads.injected_outlier_pattern,
+            allele_misread=reads.allele_misread,
             uncalled_base_probability=reads.uncalled_base_probability,
         ),
     )

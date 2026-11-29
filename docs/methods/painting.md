@@ -44,7 +44,7 @@ For each sample/pair/bin, sum robust centred site logs in site order and divide 
 
 Implementation: [science/painting/emissions.py](../../haplotype_reconstruction/science/painting/emissions.py), [science/painting/hmm.py](../../haplotype_reconstruction/science/painting/hmm.py), [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py).
 
-Parameters by name: `robustness_grid`, `reference_snps_per_bin`, `emission_log_floor`, `divisor_grid`, `calibration_folds`, `INFORMATIVE_SPREAD`, `WINDOW_BYTES`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `observation_fit_folds`, `reference_snps_per_bin`, `emission_log_floor`, `divisor_grid`, `calibration_folds`, `INFORMATIVE_SPREAD`, `WINDOW_BYTES`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L_s S(S + 1)/2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -258,47 +258,57 @@ Cost and scope: O(N² B) per contig in NumPy row passes over pairs, O(P + N B) m
 
 ## Run-level painting calibration
 
-After the final assembly of every analysed contig is published, reference-resolution
-calibration fits each component for each `robustness_grid` value with r = 0 (one task per contig and value; a
-task's kernels take its fair share of the free CPUs, so one contig's fits can use a whole node).
-Each fit's score is its log-likelihood at the returned (rounded) values, one forward-backward pass after its last
-update: the support curve of the eight-update fit (4.21, ADVICE2 14.1 item 6). Once every contig's grid fits exist,
-each contig also fits the two rates at the geometric midpoints around the pooled grid maximum (a refinement step of
-its own in the graph). The run reduction sums the scores across components and contigs over the grid and its
-midpoints and selects the largest sum, with ties to the smaller rate; the estimate, its plain support set and the
-curvature read these sums only. The uncertainty's clusters are the pedigree's equal-material units
-([material units](pedigree.md#material-units), the run's `MaterialParameters`; 4.21 C10). Each fit also keeps, per
-informative component (one with an eligible sample), the per-bin terms of its log-likelihood summed over the samples
-(bin b's term is log P(x_b | x_1..x_b-1), the log normaliser of the scaled forward step, so a stretch of bins carries
-its share of the likelihood) and each bin's working-map coordinate, built as the pedigree builds its axis (the
-cumulative Haldane distance of the per-edge switch probabilities of the working map between bin centres, clipped at
-`switch_clip`). The genome axis places these components, analysed contigs in configured order and components in map
-order, at the running sum of the lengths before them (gaps add nothing) and is cut into units of `unit_morgans`
-working Morgans: a bin at a cut belongs to the unit on its right, a final piece shorter than `tail_morgans` joins the
-unit before it, empty units are omitted, units straddle components and contigs, and no chain restarts at a cut. A
-unit's curve is the sum of its bins' terms. With theta = log rate, the refined maximum's unequal-gap three-point
-derivatives give each unit's score g_u and the sum's curvature H; the variance inflation is d = max(1, J / H),
-J = U / (U - 1) sum_u (g_u - mean g)^2 over the occupied units, and the inflated support set is
-{rate : 2 [l(best) - l(rate)] <= 3.84 d} (a log-likelihood loss of at most 1.92 d nats): a support set, never an
-interval; no consumer receives an uncertainty. At fixed true parameters, conditional score increments are martingale
-differences under the model; here J / H is a working dispersion adjustment from finite differences of the
-nuisance-refitted eight-update support curve, and independent unit scores and coverage are not established. The floor d >= 1 means
-duplicated evidence keeps the set only where J / H >= 1; at the floor duplication narrows it. It is unresolved below
-`assessable_morgans` working Morgans of informative material (the axis length; no count of chromosomes, contigs or
-components enters), with one occupied unit, a boundary maximum, a non-positive curvature, two competing modes (a
-support set that is not contiguous), or an inflated set that fills the grid or touches a bound. A flat plain set is
-"not identified" and the run uses the observation pilot's rate. Each sample's own rate, the maximum of its per-sample
-terms summed over contigs (flagged at the grid's top), is published for the pedigree exclusion's per-dyad allowance
-(A11). Every rate also keeps the regime of its returned fits, so that a change of regime between rates is visible:
-the expected label changes and the error-track occupancy (the share of anchored track-bins in an error state), per
-contig and pooled. The exported `painting/calibration.json` carries the profile (estimate, boundary, sets, d, curvature H and
-score variance J, occupied units and working Morgans, uncertainty state and reason), the material units (each unit's
-working Morgans and curve over the grid), the pooled regime, every contig's rows, per-sample rows and regime rows over
-the grid and its midpoints, and the sample identifiers that label the per-sample rates. No emission cache
-crosses candidate values.
+Once all analysed contigs have final assemblies, each contig fits three reference folds with
+one third of the selected markers in each reference window hidden per fold. The reference fits
+use the same confidence divisor as the painting, the pilot outlier rate, zero allele-misread
+rate and the exact evidence leave-one-out law. The confidence divisor is set by the read-state
+configuration or selected on the scalar route before the reference folds run. The predictions
+from the three folds cover every selected marker.
+Each prediction averages the genotype laws of the founder label pairs over their held-out
+posterior masses, including the background label for error tracks.
 
-With this outlier rate fixed, each contig evaluates every `divisor_grid` value and
-`calibration_folds` fold. Fold f hides the f-th of `calibration_folds` contiguous near-equal
+At each observed cell, the joint fit uses the site's prediction for that sample in the retained
+branch and the mean prediction of the other samples in the redraw branch. It maximises the
+likelihood over one outlier rate per sample and one shared misread rate. Two scaled-logit
+L-BFGS-B fits are polished with the analytic arrowhead Newton step. With the misread rate
+fixed at the joint estimate, a one-dimensional likelihood fit estimates the common outlier rate
+used by painting. The held-out reference models are fitted once at the pilot rates.
+
+The calibration verifies both starts against the projected gradient in rate space. At an active
+bound the score may point out of the legal range. The maximum remaining absolute score per
+observed cell must be at most 10⁻⁷. The fitter compares the starts with a direct sum of cellwise
+log likelihood ratios. It flags a split as unresolved when the shared rate or a sample rate differs
+by at least 0.0001 between starts within 10⁻⁶ NLL (or 32 floating-point spacings of the pooled NLL
+if larger). A singular shared-rate direction or a best fit that fails the rate-score check also leaves
+the split unresolved. A sample with no rate information is individually unresolved. The solution
+with the better NLL supplies the working downstream rates, including a common outlier rate
+re-estimated at its shared misread rate. If no cells are observed the working rates are the pilot
+outlier rate and zero misread. Pedigree exclusion withholds certificates for affected dyads,
+and for dyads with a sample likelihood range reaching `exclusion_epsilon_flag`. Each range
+contains the rates in [0, 0.5] with `2 × ΔNLL ≤ 2.70554` from the fit at fixed misread and
+other sample rates. This nominal likelihood criterion uses the independent-cell model.
+
+For interior rates the 95% sandwich intervals cluster by genomic block within each contig,
+summing all libraries' influences within each 100- or 1,000-marker block before squaring.
+This allows shared site errors and shared reads within a block. The calculation conditions on
+the reference predictions and uses blocks as sampling units. It does not measure systematic
+errors in the reference predictions or dependence between blocks. The shared-rate standard
+error is unavailable at an active bound. The common-rate standard error is also unavailable
+at its bound. The one-sided 95% likelihood-ratio endpoint is the first inward rate with
+`2 × ΔNLL = 2.70554`, using the available parameter range if there is no crossing. The profile
+for the shared misread rate reoptimises the sample outlier rates at each trial. The common
+outlier-rate profile conditions on the fitted misread rate. A physical lower boundary includes
+zero. An interior rate’s sandwich uses the active-bound subspace when the other rate
+is on a bound. The profile endpoints have nominal coverage under the independent-cell likelihood.
+Coverage with shared reads can be far below nominal. With 60 libraries sharing one read outcome
+per block over ten independent blocks at true d = 0.01, the round-2 stress case bounds coverage
+of the misread interval above by 18.13%.
+A globally unresolved split has no sampling intervals or boundary-profile limits. The
+record still includes the conditional likelihood ranges for individual libraries.
+
+On the scalar route, each contig evaluates every `divisor_grid` value and
+`calibration_folds` fold at the pilot outlier rate, zero allele-misread rate and the exact
+evidence leave-one-out law. Fold f hides the f-th of `calibration_folds` contiguous near-equal
 parts of every reference window: those selected sites are unobserved for every sample during
 fitting and label continuity, and every window keeps the rest of its own sites. The evidence
 divisor corrects for dependence among the sites within a window, so it is tested where that
@@ -307,7 +317,7 @@ scores a window predicted from its neighbours only, and prefers no tempering at 
 and decoding-grid construction otherwise follow painting. Forward-backward then
 returns every ordered emission-label pair's posterior mass, mapping each error track
 independently to BACKGROUND. All originally observed hidden sample-site cells contribute
-log sum_ij m_ij [(1 - eps) sum_g G(g | p_i, p_j) L_g + eps/3], where L is normalized,
+log sum_ij m_ij [(1 - eps) sum_g G(g | p_i, p_j) (K_d L)_g + eps B], where L is normalized,
 p is the called allele or background frequency, and G is the independent-allele genotype
 law. This is the confidence objective: the held-out log posterior predictive density.
 It uses neither a hard decode nor a release threshold or an eligibility filter.
@@ -315,7 +325,7 @@ It uses neither a hard decode nor a release threshold or an eligibility filter.
 The same fits also give the path objective. The hidden-window component is decoded as
 painting decodes it (the label pair of each bin, before any release gate), and every
 originally observed hidden cell contributes
-log [(1 - eps) sum_g G(g | p_a, p_b) L_g + eps/3] for the decoded pair (a, b) of its bin:
+log [(1 - eps) sum_g G(g | p_a, p_b) (K_d L)_g + eps B] for the decoded pair (a, b) of its bin:
 the model's own site emission at the decoded labels.
 
 The final reduction pools both objectives over all analysed contigs and folds and chooses
@@ -355,9 +365,9 @@ pass itself; when the path strength is 0, from the path chain; otherwise a third
 per component and a second forward-backward pass runs over the path emissions rescaled to
 r = 0 (with the read state, over read matrices built at weight 1, deferred as the confidence
 matrices are). The labels, their release, the packed emissions and the published correlation
-stay at the run's two strengths. Held-out read prediction does not use label identity. It
-chooses the confidence strength and, without the read state, the path strength. With the read
-state the path divisor is fixed at 4. With h at the confidence strength,
+stay at the run's two strengths. Held-out read prediction does not use label identity. Without
+the read state it chooses both strengths; with the read state both divisors are fixed (below).
+With h at the confidence strength,
 an independent-site simulation at half depth chose divisor 4 instead of 32, and its label
 posterior sharpened on thinner data: mean u fell to 0.3 times its value while the true label
 error rose 3.8 times. At r = 0, h rose with the true label error on
@@ -368,17 +378,21 @@ each failed one of those checks on some design. h remains a working score: obser
 errors exceeded the stated ones 2.7 to 22 times on those designs, so the pedigree's allowances
 keep their floors.
 
-With the read state (`read_classes` > 1) the divisor step differs (`science/painting/read_calibration.py`).
-The path divisor is fixed at `path_divisor`. The confidence divisor is chosen from `confidence_grid`
-(1 to 16) by each sample's held-out log probability of the hidden part of every reference window
-given the rest of its data under the read-state chain, summed over folds and contigs; the choice is
-the smallest divisor whose paired difference to the best, summed over samples, is within one
-standard error. These fits run on a declared amount of genetic map, `calibration_morgans`
-(10 Morgans): the analysed contigs in configured order, whole, accumulated until their working-map
-length (between each contig's first and last evidence position) reaches the budget, or every
-contig when the run has less. The other contigs publish empty divisor records. The
-`read_confidence` record lists the material's contigs, their Morgans and the budget, and whether
-the best divisor is the grid's largest. The outlier-rate step uses every analysed contig.
+With the read state (`read_classes` > 1) both strengths are fixed (`science/painting/read_calibration.py`) and
+no divisor fits run: every analysed contig publishes an empty divisor record. The path divisor is
+`path_divisor` (4). The confidence divisor is `confidence_divisor` (8). It tempers the release posteriors,
+also those of the repainting the pedigree reads, and family phase's confidence-weighted emissions; the
+pedigree's source emissions use the path strength. Until 4.24 it was chosen per run, from
+1 to 16, by each sample's held-out log probability of a hidden third of every reference window given
+the rest of its data under the read-state chain. On simulations with known truth that criterion chose
+too small a divisor on every design with realistic artefacts or foreign reads. On a 10 kb long-read
+design it chose 1, where 4 gave a fifth of the genotype errors (85,014 to 17,532) and a seventh of the
+switches (51 to 7). Variants that hide whole
+windows or single sites chose 1 on every design. These three held-out read-prediction objectives
+reward the sharpest painting and failed as selectors for the released calls and phase; on the long-read
+design measured, the divisor acted mostly through family phase's two-parent solves. The divisor is
+therefore fixed from truth designs, as the path divisor is. The outlier-rate step uses every analysed
+contig.
 
 An inferred library whose fitted covariance curve gives zero intermittent loss gets a second check on its own
 read depths. At each adjacent spacing from 1 to 5 bp, the sum of squared depth differences divided by the sum
@@ -474,26 +488,48 @@ in the library's fitted distribution. The fine painting had zero such spans acro
 bc8, std and TroMau. The six paired reset replays agreed with their controls on released genotypes and
 switches.
 
+Libraries whose fitted overlap exceeds one half at the median evidence gap use an exponential
+carry law. The carry in base pairs minimizes the inverse-variance weighted residuals of the bin-averaged
+exponential against the read-sharing curve, keeping the fitted zero-lag loss. Its survival composes over the
+evidence grid and any selected-site subset. Short-read libraries continue to use the fitted overlap law.
+
 ### Foreign-read class and bin operators
 
 `[painting] foreign_read_share` is a fraction of reads estimated by default. A declared value in
-`[0, 1)` fixes the fraction. One foreign read retains a uniformly chosen donor label, including
-BACKGROUND, while it spans sites. The Poisson mean foreign depth is
+`[0, 1)` fixes the fraction. One foreign read retains its donor label, including BACKGROUND, while it spans sites.
+The Poisson mean foreign depth is
 $m=2\,\mathrm{share}\,\mathrm{covering}$, where covering is per homologue. At a selected-site gap with fitted
 survival $\phi$, the probability of no foreign arrival is $q=\exp[-m(1-\phi)]$. An own read state follows its
 depth-conditioned transition with probability $q$. A departing foreign state restarts at the site's own class
-law with probability $(1-\phi)q$. Arrivals and renewals choose a uniform donor.
+law with probability $(1-\phi)q$. Entry and renewal use the same donor probabilities for a recipient and site.
+The donor label is drawn from the leave-one-out cohort label law
+$w_{-n}(k)=\bigl(\sum_j z_j(k)-z_n(k)\bigr)/(N-1)$, where $z_j(k)$ is sample $j$'s mean homologue occupancy of
+label $k$ (BACKGROUND included) in the same emission-label pair posterior that the redraw law is projected from. Its
+allele marginal $\sum_k w_{-n}(k)A_{tk}$ is therefore the redraw law's leave-one-out cohort ALT frequency
+$(1+q_2-q_0)/2$ at every site: one law serves the redraw and the foreign class. The law is constant on a segment,
+the run of sites whose genotype law comes from one posterior of one bin: in the calibration and the paintings that
+read the reference law, the part of a reference window one held-out fold predicts; in a post-painting consumer, the
+painting's decoding bin. A donor already present keeps its label across a segment boundary; only new arrivals use
+the new segment's law. The calibration occupancies are stored in the assembly panel's label order, with
+each fold's label-continuity relabelling undone per atomic span. Paintings read them in their active label order.
+If refit changes a selected inference allele and the foreign class is active, repaint recalculates the held-out
+predictions on the refitted panels at the original reference-fit settings. Both the redraw and the donor
+probabilities then come from the same posterior on the refitted alleles, including when classes merge or split.
+P9, the short-read site pass and the paintings read the reference predictions. Pedigree source and child scoring,
+map frames and family phase read their painting's own law.
+The single-occupant chain approximates the Poisson foreign depth.
+At 5× total depth and 1% foreign share, the chain's stationary occupancy at a short gap is 0.0476 versus 0.0488
+under the Poisson law.
 
-The genotype likelihood anchors the foreign factor. It compares the count under a foreign base from the donor
-with the count under the sample's genotype, allowing library loss and base error. The emitting labels are
-excluded from foreign destination classes, even at unobserved sites. A mirror pair swaps the own homologue
-classes and keeps the donor coordinates fixed.
+The genotype likelihood anchors the foreign factor. A donor with a carried named label shares that physical
+founder allele, including at an unresolved site, so its factor is exactly the own factor in P9 and the own-law
+marginal in painting and pedigree. The BACKGROUND donor and any non-carried named donor draw an independent allele.
+The observation misread probability acts on every molecule before base error, and the same raw cohort redraw
+likelihood enters both the numerator and denominator. A mirror pair swaps the own homologue classes and keeps
+the donor coordinates fixed. Unobserved sites have unit factors.
 
-Only an allele the sample's genotype does not carry identifies a foreign read. Under each ordered allele
-configuration of the two homologues, a donor base with an allele that one homologue carries has ratio one: the read
-could equally be one of the sample's own reads (`read_factor.donor_ratio`, shared by the painting's site factors,
-their held-out count laws and the pedigree's read gaps). BACKGROUND's fractional allele mixes the REF and ALT
-ratios linearly. Without this rule the foreign class stood in for the own read state wherever that state is an
+Heterozygous allele configurations use a donor-neutral factor. This approximation prevents the foreign class from
+substituting for errors in the lumped read-state classes. Without this rule the foreign class stood in for the own read state wherever that state is an
 approximation: the lumped 'balanced' read class redraws its split at every site, so a long-read sample with a
 persistent uneven split (for example two reads on one homologue and six on the other across a window) was
 under-predicted at every heterozygous site, and a donor read from a label locally identical to one of the pair's
@@ -531,17 +567,14 @@ lost genotype errors (1.148 M to 0.777 M) against the double count, but their sw
 switches 25 to 100); the pedigree gained one true edge and the other 55 samples were unchanged.
 
 A bin represents the ordered product of these site operators. Each uses a small own block and a foreign update
-from persistence, a uniform arrival and a restart on departure. The forward row action walks the sites in order
+from persistence, weighted arrivals and a restart on departure. The forward row action walks the sites in order
 and the adjoint walks them in reverse. Each action takes $O(C^2+X)$ work per site for $C$ own classes and $X$
 donor labels and returns a separate log gauge. All strengths and painting grids use the same site operator.
-At zero share the site table has no foreign rows or arrival terms. Its fixed-width own-class bin product is
-compiled once and reused by the copying fits, forward–backward, and Viterbi. At positive share the extended
-bin action (own classes and donor labels) is compiled the same way in binary64, once per strength, while one
-strength's compiled actions of every sample of the component fit half the run's memory limit; larger panels, and
-actions whose rows need separate numerical gauges, use the site walk. Both routes are exact. Compiling is
-$O(C^2+X)$ per site and basis row, and each application of the compiled action costs $(C+X)^2$ against the
-walk's $O(C^2+X)$ per site. Samples that bypass the read
-state use the scalar likelihood, including their held-out count scores.
+At zero share the site table has no foreign rows or arrival terms. The fixed-width own-class bin products are
+compiled for copying fits, forward–backward and Viterbi. Positive-share builds use the site walk and can project
+its fixed-width own-to-own block for consumers that need it. The extended action takes $O(C^2+X)$ per site and
+pair and remains cubic over all label pairs. Samples that bypass the read state use the scalar likelihood,
+including their held-out count scores.
 
 Calibration replaces each hidden site's GL ratio with its normalized ALT-count probability at the observed depth.
 The own classes use their depth-conditioned count laws. A foreign class averages over which read is replaced
@@ -552,54 +585,34 @@ correction; the two actions are contracted between the visible-data forward and 
 
 ### Estimating the foreign-read share
 
-After fitting the outlier rate, the automatic calibration scores up to 48 evenly spaced reference
-windows per contig, using the reference-window boundaries of divisor calibration. It reuses
-the fitted library laws from the robustness round and scores the weight-one P9 likelihood.
-P9 carries the own split in every foreign state. Its foreign factor removes one base only in
-homozygous configurations and excludes the sample's two copied labels from donor states.
+After the joint observation fit, the automatic calibration samples up to 48 evenly spaced reference-window starts
+per contig. Short-read libraries score one reference window. Libraries using exponential survival score three
+consecutive reference windows by default (`share_long_read_windows`). Each scored span has `share_flank_windows`
+reference windows on either side, truncated at the ends of its panel. P9 uses the weight-one read likelihood,
+the jointly fitted outlier rate and allele-misread rate, and the leave-one-out reference law from calibration.
+Each foreign column carries the long-read own class.
 
-Each window is scored under the painting's own copy chain, as a prediction from its flanks:
+The ordered copy pair starts uniform at the first site of the extended window. Each track jumps independently
+at `initial_switch_rate` on the working map. The left flank propagates the whole state into the scored span.
+The right flank supplies a backward message averaged over fresh foreign occupancy to condition the copy pair
+and the own read class. Flanks use the candidate share being scored.
 
-- The window is extended by `share_flank_windows` (two) reference windows of the same panel on
-  each side, fewer at a panel's ends.
-- Over the extended window the label pair is ordered, and its two tracks change label
-  independently by the painting's jump process at its starting rate (`initial_switch_rate`, two
-  changes per Morgan per track on the working map). Across a site gap a track moves to one of the
-  other S − 1 labels, BACKGROUND included, with the painting's probability θ
-  (`painting.transitions`). The pair starts uniform at the extended window's first site.
-- The flanks are scored at the same share as the window, with the same read state.
-- The foreign occupancy is re-drawn from its stationary law at both window edges, so no foreign
-  read crosses an edge.
+With $\alpha$ the left forward state and $\beta$ the right message, the score is
 
-With α the left flank's forward message and β the right flank's backward message at share $s$,
-both marginal over foreign occupancy, the window scores
+$$\log(\alpha\, M_w(s)\, \beta) - \log(\alpha\, B_w(s)\, \beta).$$
 
-$$\log(\alpha\, M_w(s)\, \beta) - \log(\alpha\, B_w\, \beta),$$
+$B_w(s)$ starts from the same carried state and takes the same transitions with unit site factors. The foreign
+transition conserves mass and the right message is constant across foreign states. Summing over those states
+before the blank transition therefore gives the exact blank score. A sample contributes when it has a called
+site in the scored span and the read state applies to its library over the extended window.
 
-where $M_w(s)$ is the window's chain at share $s$ and $B_w$ the same copy and own-class steps with
-the window's data removed (unit factors, no foreign reads). Without flanks and switches the score
-is the block likelihood of one fixed pair under the uniform pair prior, the estimator it replaces.
-A sample is scored in a window only when it has an observation inside the window.
-The read state must hold over the whole extended window: a sample that bypasses it anywhere there
-is not scored.
+In the exponential-carry regime, an independent donor replaces one uniformly chosen called base of a homozygote.
+With depth $n$ and ALT count $a$, the likelihood of the remaining counts is the original covering-class
+likelihood times $(n-a)/(n\,p_{\rm REF})$ for a REF call removed or $a/(n\,p_{\rm ALT})$ for ALT.
+This retains the original class law. Heterozygous configurations currently use the own likelihood
+in each donor column. A carried named donor also uses the own likelihood.
 
-Why the chain and the flanks. A fixed pair per window lets the foreign class explain a crossover
-inside the window. An unpinned pair lets a homozygous pair plus a foreign read from the sample's
-own other founder explain a stretch where one homologue has few reads. The painting sees neither,
-because its pair switches along the contig and its flanks pin the pair. On saved stage-D inputs the
-fixed-pair blocks gave clean long-read simulations shares of 1.2e-4 to 4.3e-4; the chain with flanks
-gives them 0 to 8e-6. The largest residual (7.9e-6, 3.7 nats) comes from three wrong founder alleles
-in one window; the chain has no panel-error state, so a cluster of panel errors that the pinned
-pair cannot copy around still reads as foreign. On simulations with foreign reads the estimate
-falls by about a sixth (1-41 %). Only a small part of that fall is the removed artefact; most of it
-is a larger penalty per unit share in windows without foreign events, because the flanks pin a
-heterozygous label pair whose two labels are then both excluded as donors. On one design that
-differs only in its true share the estimate is close to proportional to the truth (0.34-0.44 of
-it, with no offset at zero), where the fixed-pair blocks ran at 0.41-0.69 with an offset of about
-1.2e-4. Released pedigree and phase on the foreign gate designs are unchanged at the lower
-estimates. On TroMau the estimate is unchanged.
-
-Cost. Each site's forward or backward action costs $O(X^2 C (C + X))$ per sample and share for
+In the exponential-carry regime, each site's forward or backward action costs $O(X^2 C (C + X))$ per sample and share for
 $X$ labels and $C$ own classes: every ordered pair transports the own class of every foreign column.
 That is the order of the fixed-pair block, over about five times the sites, with both flanks
 recomputed at every evaluated share. Each pair's factors come from per-site tables that do not
@@ -609,14 +622,103 @@ Each contig evaluates shares 0, 0.00001, 0.00003, 0.0001, 0.0003, 0.001, 0.003, 
 and one midpoint inside each interval. The gather sums scores by sample before pooling them.
 It refines the pooled grid maximum by golden-section search on the piecewise quadratic through
 the neighbouring evaluated knots and midpoints. Interpolation uses log share on positive intervals
-and linear share at zero. Divisor fitting and painting use the unadjusted estimate.
+and linear share at zero. Calibration reports sample-ordered empirical-Bayes medians from a point mass at
+zero and a lognormal prior. These use shape-preserving cubic interpolation through the evaluated knots and
+midpoints. Unsupported samples carry a support flag. Grid-top samples are reported as lower bounds.
+The operational share maximises the pooled likelihood of supported uncensored libraries. Those libraries
+receive that share, and all other libraries receive zero. The all-row profile remains available for diagnostics.
+QC A corrections continue to suppress the foreign class in downstream consumers.
+Shares are fractions of called reads. The simulator assigns foreign reads before mapping and evidence filtering.
+
+#### Systematic site errors in short-read libraries
+
+The one-window survival-law regime models the called reads in a homozygous cell as independent.
+Each read is foreign with probability $f_n$. Let $q_l$ be the probability of a foreign wrong call,
+obtained by averaging the painting's donor-label law at that site and applying the allele misread channel.
+At a retained homozygous configuration, the wrong-read count is binomial at observed depth with probability
+
+$$p_{nl} = (1-f_n)(e_{0,n}+s_l) + f_n q_l.$$
+
+The increment $s_l$ applies to its selected homozygous direction. The cell can contain any number of foreign
+reads. P9 multiplies the retained homozygous count term by the ratio of the new binomial likelihood to the
+evidence-error binomial likelihood. The binomial coefficient cancels. The own covering-class transport,
+ordered genotype misread and heterozygous count terms remain in the likelihood. The raw cohort redraw uses
+the evidence genotype likelihood and cohort frequencies as a separate scalar at every share and site rate.
+
+To fit the directional slab, the reference-grid decode supplies named homozygous paths. The cell likelihood
+uses the previous round's shares, own-error intercepts and flanking site rates. Libraries need a fitted short
+survival law and P9 window support. Founder-excluded, builder-corrected and grid-top censored rows do not train
+the slab. QC A follows calibration and uses the first paint. The slab fit uses the founder eligibility
+decision available at calibration. With zero allele misread and a positive raw redraw over the observed window, the binomial
+term for a called named homozygote is independent of the covering class. The same flank mass multiplies the raw
+redraw and retained count terms, so it cancels from the held-path site and count fit. With allele misread or
+without this support guarantee, the fit contracts the full covering-class messages.
+
+The contig EM estimates prevalence and directional slab masses. The directions have equal prior odds.
+A contig must clear the likelihood gain threshold and a site must have a strict directional posterior
+majority. Its correction is the conditional mean rate.
+
+With the new central site rates fixed, the held-path count step jointly maximises the conditional
+likelihood of own error and foreign share for each sample across contigs. It uses the same binomial factors
+and donor law as P9. The bounds on the own-error intercept are `share_site_error_e0_floor` and
+`share_site_error_e0_ceiling`. The count share uses P9's grid endpoints as bounds. The count fit compares
+two starts on opposite sides of 0.6% share. The second starts at low error. The highest likelihood
+must satisfy the box-constrained gradient check. A supported censored row can receive a count fit. A short-read
+row without count exposure retains the evidence error of its contig. The fitted intercept goes into the next
+P9 score, which profiles the share over all ordered label pairs. The held-path count share and the
+held-out P9 share maximise different likelihoods.
+
+The run starts with ordinary P9 maximum-likelihood shares and the evidence intercepts. It converges
+when a full round selects the same sites as the previous round, moves the pooled and every sample-wise P9 share by
+less than `share_site_error_jackknife_fraction` (default 1%) of its current delete-one-contig jackknife standard error,
+each sample's floored at the pooled one, and moves no sample onto or off the grid ceiling (a censored share leaves
+the site fit's training set). The floor is a pragmatic tolerance for degenerate jackknife fits, whose
+deleted-contig replicates all agree; with one analysed contig every standard error is zero and the shares must be
+unchanged. The test certifies the shares, the site membership and the training set only: the selected rates and own
+errors can still move slightly, and a posterior near the selection threshold could cross it in a further round. The
+first update is measured against ordinary P9.
+Once at most 10% of the samples (at least one) remain unsettled, the next round is sparse: every site and count is
+refitted, but P9 rescores only the unsettled samples and keeps the others' last rows. This rests on a heuristic, not a
+bound: a sample whose last update fell below its tolerance is expected to move little at the next site state, but a
+carried sample can move by more. A carried sample that needs a new P9 knot is rescored over its whole profile, so no
+profile mixes two fits. Before any full round follows a sparse round, whatever the reason, every carried sample is
+rescored at the sparse round's sites, and a rescored round always hands over to a full round. Each full round's site
+fit therefore enters with fresh shares for every sample, and only a full round can converge. Sparse rounds change the
+trajectory, not the stopping test: on the five saved short-read replays they reached the plain iteration's pooled
+shares, selected sites and censoring states, with per-sample shares within 4e-11, but a run with sites near the
+selection or censoring thresholds could end on a different fixed point. At most 20 sparse rounds run, and only while a full round remains under `share_site_error_rounds`, which
+caps the full rounds.
+Hard site selection can also make the iteration cycle: a site's own correction can move a share enough to drop the
+site, and the share then moves back and readmits it. The realistic TroMau simulation alternated between two selections
+for 27 rounds; from the second lap on, its shares recurred exactly, its selected rates to 1.5e-12 and its own errors to
+1.1e-13. A round recurs an earlier one when every input the next round reads agrees to floating-point precision
+(relative 1e-9, absolute 1e-12): the selected sites, the censoring states, the shares, the selected rates and the own
+errors. A recurrence at a lag of two to four rounds asks for twice-the-lag full rounds, when they fit under
+`share_site_error_rounds`; otherwise the suspicion leaves the schedule unchanged. A cycle of period p is declared when the last
+2p rounds are full and each of the last p recurs the round p before it, so that two laps read the same inputs. The run
+then stops, logs a warning with the period, and publishes that round, which is one state of the cycle. This is an
+observed recurrence within the stated precision, not a proof that the fit has no fixed point.
+The site fit uses each sample's current share. Intermediate P9 passes expand around the pooled, sample and delete-contig
+peaks. They evaluate all coarse knots to identify the same peak as the full-grid refiner, then evaluate
+the adjacent midpoints needed for refinement. Flat or tied adjacent coarse candidates can require all
+knots. The terminal pass evaluates the full grid. A contig worker can retain the fixed, evidence-anchored read-class
+operators up to a 2 GiB bound. It evaluates every requested likelihood at the current fitted error and site
+rates. Larger working sets and evicted states rebuild the operators. If the run reaches
+`share_site_error_rounds` (default ten) full rounds before the stopping test passes or a cycle is detected, it logs a
+warning and publishes the last completed round.
+
+The run-level share record stores selected positions, directions (0 for REF to ALT, 2 for ALT to REF),
+rates, directional posterior probabilities, contig slab fits, the per-sample count fits, the cycle period (0 without
+a cycle) and round diagnostics, including each round's shares and whether each share update met the tolerance.
+Long-regime profiles are carried through from the ordinary P9 fit. Repainting and family phase use their
+own observation models.
 
 ### Read-state tempering
 
 Each site's read factor is raised to the bin weight $w$, the inverse design effect. The first D5P pass uses a
 backward action to compute the untempered row sums $u_b=M_b(1)\mathbf 1$. The second carries a normalized class
 law $\alpha_b$ for each label pair across bins. It starts at the first bin's entry site, with foreign occupancy
-$1-\exp(-m)$ spread uniformly among the donors. At each bin the tempered action gives $y=\alpha_b M_b(w)$.
+$1-\exp(-m)$ spread over the donor labels by the donor law. At each bin the tempered action gives $y=\alpha_b M_b(w)$.
 The log correction $w\log(\alpha_b u_b)-\log(\sum y)$ adjusts the bin likelihood and $y/\sum y$ is the next law.
 At unit weight the correction is zero in exact arithmetic. The first pass runs over independent sample and bin
 chunks. The second pass runs over independent sample and label pairs, in bin order for each pair.
@@ -646,7 +748,7 @@ leave-one-block-out passed with 14 of 15 replicates. The prototype that correcte
 withheld the edge at confidence divisor 1, establishing the correction as the trigger.
 
 Single-value grids skip their corresponding calibration fits. The setting
-robustness_grid=(0.01,), divisor_grid=(10.9,), and both bin sizes 100 gives r=0.1 for both
+divisor_grid=(10.9,) and both bin sizes 100 gives r=0.1 for both
 strengths and reproduces the 4.19 painting.
 Every fine and reference painting depends on the final run calibration identity and
 uses the same estimates; the reference painting has its own copying-chain fit after
@@ -702,6 +804,14 @@ donor law lost pedigree edges, so without a named donor the population law corre
 **Correction.** The corrected library's likelihood rows are rebuilt from its counts under the model above (binomial own
 reads: the read model's heterozygote overdispersion is not carried for corrected libraries); unflagged libraries keep
 their rows exactly. Compute corrections in canonical search coding and return the likelihoods in input coding.
+
+An assigned donor supplies its painted genotype where both alleles are called. If a track abstains, an allele is
+uncalled, or the site falls outside the painting, average the donor's genotype-specific ALT-read probabilities under
+its genotype posterior. The posterior combines the Hardy–Weinberg prior at the leave-one-out allele frequency with
+$(1-\epsilon)(K_d L_D)(g) + \epsilon(q \cdot L_D)$, using the checked painting's $d$ and $\epsilon$ and the evidence's
+stored cohort genotype frequencies $q$ in the same coding. At $d=0$ the cohort redraw still contributes to this
+fallback. The recipient's corrected GLs remain raw for downstream observation scoring.
+
 When any library of the run is flagged, consumers read a dense projection of every contig's
 likelihoods (the flags are run-wide); otherwise their evidence path is unchanged.
 

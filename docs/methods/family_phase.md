@@ -41,10 +41,10 @@ phase-set joins are preserved. See [FP20](./phase.md#fp20).
 
 Family phase uses painting's effective foreign-read share and its full bin action
 at confidence strength. The read factors use the selected sites, QC-corrected
-genotype likelihoods and original observation flags. The component entry
+genotype likelihoods under the [shared observation model](observation.md) and original observation flags. The component entry
 uses the own law just before the first bin, or at site zero if the bin starts
-there. The entry assigns foreign mass \(1-e^{-m}\) uniformly across donor
-labels, where \(m\) is twice the share times the covering depth per homologue,
+there. The entry assigns foreign mass \(1-e^{-m}\) across donor labels by the
+painting's leave-one-out donor law, where \(m\) is twice the share times the covering depth per homologue,
 and zero for the libraries QC A corrected: their corrected likelihoods already
 model their foreign reads ([painting](painting.md#foreign-read-class-and-bin-operators)).
 Each site's P6 exclusion uses the two actual diplotype labels. Reversing the

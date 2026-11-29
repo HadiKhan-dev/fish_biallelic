@@ -8,11 +8,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ...core.errors import SettingsError
+
 
 @dataclass(frozen=True)
 class ObservationParameters:
     """The pilot that estimates the run's genotype outlier rate before discovery.
 
+    allele_misread: fixed pre-calibration probability in the retained branch. The painting calibration estimates it.
     pilot_share: the share of each analysed contig's blocks fitted by the pilot (chosen by a hash of the contig and
         block index, so the choice is reproducible and independent of run order).
     minimum_contig_blocks, minimum_run_blocks, maximum_run_blocks: bounds on the pilot's blocks (every block when a
@@ -25,6 +28,10 @@ class ObservationParameters:
     grid_points, grid_low, grid_high: the log grid of outlier rates on which unit likelihoods are evaluated.
     """
 
+    allele_misread: float = field(
+        default=0.0,
+        metadata={"units": "probability", "provenance": "Zero before the painting calibration. The held-out joint estimator supplies the downstream rate."},
+    )
     pilot_share: float = field(
         default=0.01,
         metadata={"units": "share of blocks", "provenance": "About 1 % of every analysed contig's blocks."},
@@ -58,6 +65,11 @@ class ObservationParameters:
     )
     grid_low: float = field(default=1e-7, metadata={"units": "probability", "provenance": "Lowest rate of the grid."})
     grid_high: float = field(default=0.3, metadata={"units": "probability", "provenance": "Highest rate of the grid."})
+
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.allele_misread < 0.5:
+            raise SettingsError("allele_misread must be finite and in [0, 0.5)")
 
 
 __all__ = ["ObservationParameters"]

@@ -55,8 +55,17 @@ class SimulationManifest:
 
     stocks: tuple = record_field("obs", units="1", dtype="tuple", default=())
     populations: tuple[str, ...] = record_field("obs", units="1", dtype="tuple[str, ...]", default=())
+    # The generating per-allele misread probability d_true (ReadModel.allele_misread); recorded only when set, so a
+    # simulation without misreads writes the same record as before.
+    allele_misread: float = record_field("obs", units="1", dtype="float64", default=0.0)
+    # The generating genotype redraw rate eps_true (ReadModel.injected_outlier_rate, simulation/injection.py: the
+    # cohort-law redraw of the observation model); recorded only when set.
+    injected_outlier_rate: float = record_field("obs", units="1", dtype="float64", default=0.0)
 
     def record(self) -> dict:
+        extra = {"allele_misread": float(self.allele_misread)} if self.allele_misread else {}
+        if self.injected_outlier_rate:
+            extra["injected_outlier_rate"] = float(self.injected_outlier_rate)
         return dict(
             schema=SCHEMA,
             state=self.state,
@@ -69,6 +78,7 @@ class SimulationManifest:
             generated=None if self.generated is None else self.generated.record(),
             stocks=self.stocks,
             populations=self.populations,
+            **extra,
         )
 
     @classmethod
@@ -85,6 +95,8 @@ class SimulationManifest:
             generated=None if record["generated"] is None else PedigreeTable.from_record(record["generated"]),
             stocks=tuple(record["stocks"]),
             populations=tuple(record["populations"]),
+            allele_misread=float(record.get("allele_misread", 0.0)),
+            injected_outlier_rate=float(record.get("injected_outlier_rate", 0.0)),
         )
 
     schema: int = schema_field(SCHEMA)

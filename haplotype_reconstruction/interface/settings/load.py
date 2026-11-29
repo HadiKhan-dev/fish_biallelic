@@ -613,6 +613,7 @@ def _validate_simulation(config: Settings) -> None:
     require(not reads.exogenous_read_share or (reads.exogenous_window_fraction > 0 and reads.exogenous_window_bp > 0),
             "exogenous_read_share needs positive exogenous_window_fraction and exogenous_window_bp")
     require(0 <= reads.injected_outlier_rate < 0.5, "injected_outlier_rate must be in [0, 0.5)")
+    require(0 <= reads.allele_misread < 0.5, "allele_misread must be in [0, 0.5)")
     require(reads.injected_outlier_pattern in ("uniform", "heterogeneous", "clustered", "misspecified"),
             "injected_outlier_pattern must be uniform, heterogeneous, clustered or misspecified")
     require(not reads.reference_bias or with_reads,

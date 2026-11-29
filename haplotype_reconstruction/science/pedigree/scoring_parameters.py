@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+
+from ...core.errors import SettingsError
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,32 @@ class ScoringParameters:
             ),
         },
     )
+    # The screen's retention level t (4.25, item 6). Candidate x keeps its raw M1 for child c when its
+    # leave-one-contig-out evidence against the child's null donor (the leave-child-out source above),
+    # sum_j l_j - min(0, min_j l_j) with l_j = M1_j(c | x) - M0_j(c), is at least -t; every other eligible identity
+    # takes the floor profile, whose genome sum is M0(c) - t (selective_m1.search_batch). Leaving the most adverse
+    # contig out keeps a candidate that one region excludes (a sib's IBD0 contig): the decision's bootstrap and
+    # leave-one-unit-out fits down-weight that region, and in the paired replays of the item 6 design the plain genome
+    # level (L >= -60 or -150) released false Tier B edges on the parent-free f3 design. The score is empirical:
+    # Markov's e^-t bound for a true parent would need calibrated joint laws. The selected level of 60 nats
+    # preserves the 4.24 Tier A and Tier B edges in the paired replays. At 150 nats, a true Tier B identity on
+    # cs_tl becomes unresolved despite remaining in the screen. At 60, one unreleased foreign-read stress dyad
+    # falls below the retention level. An excluded identity's raw full-data likelihood ratio against M0 is below
+    # e^-t, so their total is at most (N - 1) e^-t (docs ps12).
+    null_anchored_retention_nats: float = field(
+        default=60.0,
+        metadata={
+            "units": "nats",
+            "provenance": (
+                "PS12. The 60-nat leave-one-contig-out level preserved the released 4.24 edges. "
+                "The 150-nat replay lost one true Tier B release on cs_tl (4.25 item 6 decision replays)."
+            ),
+        },
+    )
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.null_anchored_retention_nats) or self.null_anchored_retention_nats <= 0:
+            raise SettingsError("pedigree scoring null_anchored_retention_nats must be finite and positive")
 
 
 @dataclass(frozen=True)
@@ -98,38 +127,6 @@ class PanelParameters:
             "provenance": (
                 "PS07; probability-mass cutoff 0.01 for separate named-state groups; controls bound tightness "
                 "and cost."
-            ),
-        },
-    )
-    # The retention band and the chromosome softmax temperature T = blocks ** information_tempering_power
-    # (m1.temperature, 4.20's band), blocks = ceil(selected markers / markers_per_retention_block), at least one: per
-    # chromosome its selected markers, for the genome band the genome's. The band keeps every candidate within 60 T
-    # nats of the child's best M1 (LOG_FLOOR) and, with the pair cap, bounds the M2 panel.
-    information_tempering_power: float = field(
-        default=0.5,
-        metadata={
-            "provenance": (
-                "PS07; dimensionless exponent 0.5 on the retention-block count sets the retention band's and the "
-                "chromosome softmax temperature (4.20's band, restored in 4.24: see markers_per_retention_block)."
-            ),
-        },
-    )
-    # Selected markers per retention block of the temperature above. A block of 100 selected markers (at least 10 bins
-    # at markers_per_bin = 10) counts as one unit of the band, so T grows as the square root of the blocks, not of the
-    # markers: 4.20's band. 4.21 (B2) took T = markers ** 0.5 (every selected marker a unit), a band about ten times
-    # wider; R6 (26 Nov 2026) measured its median M2 panel above twice 4.20's on 13 of 15 simulated designs (std 3 ->
-    # 256 pairs). This block size brings every design's panel back to 4.20's size, adds true Tier B edges (backcross
-    # and longbc +6 each) and no false edge, and drops true parents from the panels of tl (28) and zero_stress (13)
-    # with their released edges unchanged (owner, 26 Nov 2026). It is a marker count, not a map length: T depends on
-    # the marker density per Morgan.
-    markers_per_retention_block: int = field(
-        default=100,
-        metadata={
-            "units": "selected markers",
-            "provenance": (
-                "PS07; 100 selected markers per retention block (4.20's band; restored in 4.24 by the owner, "
-                "26 Nov 2026, after R6: 4.21's per-marker band made median M2 panels more than twice 4.20's on 13 "
-                "of 15 designs, while 4.20's band adds true Tier B edges and no false edge)."
             ),
         },
     )

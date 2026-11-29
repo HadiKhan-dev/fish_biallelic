@@ -30,9 +30,12 @@ rather than treating arbitrary combinations as interchangeable. Numerical-librar
 versions form part of a run's numerical-policy identity.
 
 The first computation may compile kernels. The cache is outside the installed
-package; it does not require write access to `site-packages`. An unavailable cache
-falls back to compilation. Use the documented execution settings for CPU and
-scratch placement; scientific behaviour is configured through TOML, not environment
-variables. See [runtime controls](../reference/environment.md).
+package; it does not require write access to `site-packages`. Compiled kernels are
+kept per host and per code version (in memory or temporary storage, under
+`[execution] scratch` when set, or under `NUMBA_CACHE_DIR`), so later runs and
+concurrent steps on the same host reuse them. Opening a cache evicts idle keys as needed
+toward a 2 GiB budget per host and cache root. An unavailable cache falls back to compilation.
+Use the documented execution settings for CPU and scratch placement. Configure scientific
+behaviour through TOML. See [runtime controls](../reference/environment.md).
 
 Continue with the [quick start](quickstart.md). Configuration files use `version = 4`.

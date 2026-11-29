@@ -12,6 +12,7 @@ import numpy as np
 from ...contracts.pedigree import ExclusionEvidence
 from ...core.errors import InputError
 from ...core.kernels import kernel
+from ..shared.observation import misread_unordered
 from .kernels.exclusion import OVERLOADS
 from .numerical_parameters import EXCLUSION_TINY
 from .workspace_parameters import EXCLUSION_DYAD_BATCH
@@ -37,18 +38,30 @@ def physical_windows(positions: np.ndarray, widths: tuple[int, ...]) -> np.ndarr
 
 
 @kernel(overloads=OVERLOADS["exclusion._ratio"], cache=True, inline="always", nogil=True)
-def _ratio(x0, x1, x2, y0, y1, y2, q0, q1, q2, ex, ey):
+def _ratio(x0, x1, x2, y0, y1, y2, bx, by, ex, ey, allele_misread=0.0):
     """A' / D' of one site observed in both samples, under the observation model (science.shared.observation).
 
-    Each cell's genotype likelihoods L(g) are mixed against the site's cohort genotype frequencies q at the sample's
-    own outlier rate e: L'(g) = (1 - e) L(g) + e B, B = q . L (with probability e the cell's genotype is redrawn from
-    q). D' = max over Mendelian-compatible genotype pairs (g, h) (no opposite homozygotes) of x'(g) y'(h) bounds the
-    likelihood of the pair's cells under every parent-offspring law whose cells are redrawn independently at their
-    rates; A' = (x'(0) y'(2) + x'(2) y'(0)) / 2 is the likelihood of opposite homozygotes observed through the same
-    redraws, a density of the cells. Hence A' / D' has expectation at most 1 under that null at every site. No
-    replacement term and no floor: the allowance is the two samples' own rates."""
-    bx = q0 * x0 + q1 * x1 + q2 * x2
-    by = q0 * y0 + q1 * y1 + q2 * y2
+    Each cell mixes the misread channel and redraw law at its own rate.
+    D' is the maximum joint density over the seven Mendelian-compatible pairs,
+    and A' is the average joint density for the opposite homozygotes. If the
+    rates, misread channel and redraw laws are fixed independently of the
+    scored observations (or fixed conditional on external information), the
+    per-library likelihoods are normalized and the two observation channels
+    factor given their genotypes. D' then dominates any compatible-pair null,
+    and integrating A' gives unit mass, so the ratio has expectation at most 1.
+    Painting laws exclude both dyad members arithmetically but can still
+    depend on them through the fitted painting. Fitted rates use observed
+    data, and the uncovered-marker evidence law can include the partner's
+    observations. The numerical certificate bounds the computed threshold
+    crossing; the null argument requires the stated assumptions.
+    """
+    x0, x1, x2 = misread_unordered(x0, x1, x2, allele_misread)
+    y0, y1, y2 = misread_unordered(y0, y1, y2, allele_misread)
+    return _mixed_ratio(x0, x1, x2, y0, y1, y2, bx, by, ex, ey)
+
+
+@kernel(overloads=OVERLOADS["exclusion._mixed_ratio"], cache=True, inline="always", nogil=True)
+def _mixed_ratio(x0, x1, x2, y0, y1, y2, bx, by, ex, ey):
     a0 = (1.0 - ex) * x0 + ex * bx
     a1 = (1.0 - ex) * x1 + ex * bx
     a2 = (1.0 - ex) * x2 + ex * bx
@@ -57,6 +70,22 @@ def _ratio(x0, x1, x2, y0, y1, y2, q0, q1, q2, ex, ey):
     b2 = (1.0 - ey) * y2 + ey * by
     compatible = max(a0 * max(b0, b1), a1 * max(b0, b1, b2), a2 * max(b1, b2))
     return (a0 * b2 + a2 * b0) / 2 / max(compatible, EXCLUSION_TINY)
+
+
+@kernel(overloads=OVERLOADS["exclusion._range_ratio"], cache=True, inline="always", nogil=True)
+def _range_ratio(x0, x1, x2, y0, y1, y2, bx, by, lo_x, hi_x, lo_y, hi_y, d):
+    """Minimum site ratio over two rate ranges at fixed d and redraw laws."""
+    x0, x1, x2 = misread_unordered(x0, x1, x2, d)
+    y0, y1, y2 = misread_unordered(y0, y1, y2, d)
+    # For each choice of denominator term the ratio is fractional-linear in
+    # either rate with the other fixed. Its minimum is at a corner. Taking the
+    # max denominator is equivalent to taking the min of these ratios.
+    return min(
+        _mixed_ratio(x0, x1, x2, y0, y1, y2, bx, by, lo_x, lo_y),
+        _mixed_ratio(x0, x1, x2, y0, y1, y2, bx, by, lo_x, hi_y),
+        _mixed_ratio(x0, x1, x2, y0, y1, y2, bx, by, hi_x, lo_y),
+        _mixed_ratio(x0, x1, x2, y0, y1, y2, bx, by, hi_x, hi_y),
+    )
 
 
 @kernel(overloads=OVERLOADS["exclusion._log_bet"], cache=True, inline="always", nogil=True)

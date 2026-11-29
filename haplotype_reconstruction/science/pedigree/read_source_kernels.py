@@ -9,6 +9,7 @@ from numba import prange
 
 from ...core.kernels import kernel
 from ..painting.api import apply_bin
+from ..shared.observation import misread_ordered, ordered_class_likelihoods
 from .kernels.preparation import OVERLOADS
 from .read_gaps import configuration_ratios, site_adjoint, site_row
 from .sources import _hamming_contract
@@ -338,10 +339,11 @@ def _oriented(
 
 
 @kernel(overloads=OVERLOADS["read_source_kernels._site_factor"], cache=True, inline="always", nogil=True)
-def _site_factor(q1, q2, raw_gl, b_cohort, kappa, epsilon, tempered, out):
+def _site_factor(q1, q2, raw_gl, b_cohort, kappa, epsilon, tempered, out, allele_misread=0.0):
     """Tempered GL-anchored factor for an observed (BACKGROUND, partner) configuration."""
     classes = out.shape[0]
     w00, w01, w10, w11 = (1.0 - q1) * (1.0 - q2), (1.0 - q1) * q2, q1 * (1.0 - q2), q1 * q2
+    w00, w01, w10, w11 = misread_ordered(w00, w01, w10, w11, allele_misread)
     g0, g1, g2 = raw_gl[0], raw_gl[1], raw_gl[2]
     mixed = (1.0 - epsilon) * (w00 * g0 + (w01 + w10) * g1 + w11 * g2) + epsilon * b_cohort
     for s in range(classes):
@@ -362,7 +364,7 @@ def _site_factor(q1, q2, raw_gl, b_cohort, kappa, epsilon, tempered, out):
 def _background_alt(
     background_law, entering, beta, has_reads, marker_gl, marker_observed, state_alt, marker_site, marker_start,
     marker_stop, site_start, site_stop, alt, composed, laws, class_lik, gl, seen, cohort, epsilon, weight,
-    counts, error, loss, survival, absent, depth, result, lost,
+    counts, error, loss, survival, absent, depth, donor_weights, result, lost, allele_misread=0.0,
 ):
     """result [N, M]: BACKGROUND's transmitted ALT probability per candidate and marker (one task per candidate and
     bin). A fractional BACKGROUND frequency q is conditioned on the candidate's reads: sum over the untransmitted
@@ -379,6 +381,7 @@ def _background_alt(
     for task in prange(candidates * bins):
         candidate = task // bins
         block = task % bins
+        recipient = 0 if len(donor_weights) == 1 else np.int64(candidate)
         first_marker = marker_start[block]
         last_marker = marker_stop[block]
         conditioned = False
@@ -437,9 +440,9 @@ def _background_alt(
             if not seen[candidate, site]:
                 continue
             g0, g1, g2 = gl[candidate, site]
-            cohort_gl[k] = cohort[site, 0] * g0 + cohort[site, 1] * g1 + cohort[site, 2] * g2
+            cohort_gl[k] = cohort[candidate, site]
             configuration_ratios(class_lik[candidate, site], laws[site, candidate], alt, site,
-                                 counts, error, loss, candidate, kappa[k])
+                                 counts, error, loss, candidate, kappa[k], allele_misread)
         numerator = np.zeros(last_marker - first_marker, dtype=np.float64)
         marginal = np.zeros(last_marker - first_marker, dtype=np.float64)
         for second in range(states):
@@ -457,17 +460,16 @@ def _background_alt(
                 else:
                     allele = 2 if q2 == q1 else -1
                 if allele < 0:
-                    _site_factor(q1, q2, gl[candidate, site], cohort_gl[k], kappa[k], epsilon, tempered, factors[k])
+                    _site_factor(q1, q2, gl[candidate, site], cohort_gl[k], kappa[k], epsilon, tempered, factors[k], allele_misread)
                 else:
                     if not computed[k, allele]:
                         _site_factor(q1, q2, gl[candidate, site], cohort_gl[k], kappa[k], epsilon, tempered,
-                                     saved[k, allele])
+                                     saved[k, allele], allele_misread)
                         computed[k, allele] = True
                     factors[k] = saved[k, allele]
             if extended:
-                # The two donor labels are excluded even at an unobserved emitting site.
-                factors[:, own + background] = 0.0
-                factors[:, own + second] = 0.0
+                if second < background:
+                    factors[:, own + second] = 1.0
                 if depth[candidate] == 0.0:
                     for k in range(count):
                         if seen[candidate, first_site + k]:
@@ -478,7 +480,8 @@ def _background_alt(
                 site = first_site + k
                 phi = survival[candidate, site] if extended else 1.0
                 q = absent[candidate, site] if extended else 1.0
-                site_row(composed[site, candidate], laws[site, candidate], phi, q, vector, work)
+                site_row(composed[site, candidate], laws[site, candidate], phi, q, donor_weights[recipient, site],
+                         vector, work)
                 top = 0.0
                 for j in range(classes):
                     work[j] *= factors[k, j]
@@ -513,10 +516,14 @@ def _background_alt(
                                 b_cohort = cohort_gl[k]
                                 value = 0.0
                                 for i in range(classes):
-                                    e00 = (1.0 - epsilon) * g0 * kappa[k, 0, i] + epsilon * b_cohort
-                                    e01 = (1.0 - epsilon) * g1 * kappa[k, 1, i] + epsilon * b_cohort
-                                    e10 = (1.0 - epsilon) * g1 * kappa[k, 2, i] + epsilon * b_cohort
-                                    e11 = (1.0 - epsilon) * g2 * kappa[k, 3, i] + epsilon * b_cohort
+                                    same_donor = extended and second < background and i == own + second
+                                    r00 = 1.0 if same_donor else kappa[k, 0, i]
+                                    r01 = 1.0 if same_donor else kappa[k, 1, i]
+                                    r10 = 1.0 if same_donor else kappa[k, 2, i]
+                                    r11 = 1.0 if same_donor else kappa[k, 3, i]
+                                    e00, e01, e10, e11 = ordered_class_likelihoods(
+                                        g0, g1, g2, r00, r01, r10, r11, b_cohort, epsilon, allele_misread,
+                                    )
                                     denominator = w00 * e00 + w01 * e01 + w10 * e10 + w11 * e11
                                     conditional = (w10 * e10 + w11 * e11) / denominator if denominator > 0.0 else q1
                                     value += forward[k, i] * vector[i] * conditional
@@ -530,7 +537,8 @@ def _background_alt(
                 q = absent[candidate, site] if extended else 1.0
                 for i in range(classes):
                     vector[i] *= factors[k, i]
-                site_adjoint(composed[site, candidate], laws[site, candidate], phi, q, vector, work)
+                site_adjoint(composed[site, candidate], laws[site, candidate], phi, q, donor_weights[recipient, site],
+                             vector, work)
                 top = np.max(work)
                 for i in range(classes):
                     vector[i] = work[i] / top if top > 0.0 else work[i]

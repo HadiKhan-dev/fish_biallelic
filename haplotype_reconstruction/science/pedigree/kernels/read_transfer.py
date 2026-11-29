@@ -10,9 +10,9 @@ _GL_ROWS = (_F64_1, types.Array(types.float64, 1, "C", readonly=True))
 OVERLOADS.update({
     "child_reads._fill": tuple(
         (_F64_4, _F64_3, _F64_4, _F64_3, _F64_2, types.float64, _I64_1, observed, _I64_1, _F32_3, _F32_3,
-         _F64_2, _F64_3, _F64_1, _F64_1, _F64_2, _F64_2)
+         _F64_2, _F64_3, _F64_1, _F64_1, _F64_2, _F64_2, _F64_3, types.float64)
         for observed in (_BOOL_2, types.Array(types.boolean, 2, "C", readonly=True))),
-    "read_transfer.read_ratio": tuple((_F64_1, _F32_3, types.int64, types.float64, types.float64, gl)
+    "read_transfer.read_ratio": tuple((_F64_1, _F32_3, types.int64, types.float64, types.float64, gl, types.boolean)
                                      for gl in _GL_ROWS),
     "read_transfer.class_transfers": tuple(
         (types.int64, types.int64, _F64_2, gl, _I64_1, _I64_2, _I64_2, _I64_1, _F32_3, _F32_3)
@@ -56,19 +56,8 @@ OVERLOADS["read_transfer._carry_bin"] = tuple(
     for cache in (types.none, types.Array(types.float64, 6, "C"))
 )
 
-OVERLOADS["read_transfer._carry_background"] = tuple(
-    (_F64_3, _F64_3, _F64_1, types.int64, types.int64, types.int64, ca, state, gl, site,
+OVERLOADS["read_transfer._carry_lanes"] = tuple(
+    (_F64_3, _F64_3, types.int64, types.int64, types.int64, ca, state, gl, site,
      _reset, _F32_3, _F32_3, *(types.int64,) * 5)
     for ca, state, gl, site, _, _ in _carry_layouts
 )
-# Every pair of an uncached structured bin in class planes: the background carrier's arguments without its factor.
-OVERLOADS["read_transfer._carry_lanes"] = tuple(
-    sig[:2] + sig[3:] for sig in OVERLOADS["read_transfer._carry_background"])
-
-# One child bin's transfers of the named-first state pairs (the child-major M1 route): transfers [C, C, S, S], bank
-# [S, S, C, C], word, factor, moved, child, block, the panel's alleles, the child's likelihoods (read-only or not) and
-# the read layout.
-OVERLOADS["read_transfer.named_transfers"] = tuple(
-    (_F64_4, _F64_4, _I64_1, _F64_1, _F64_1, types.int64, types.int64, _F64_2, gl, _I64_1, _I64_2, _I64_2, _I64_1,
-     _reset, _width, _F32_3, _F32_3)
-    for gl in (types.Array(types.float64, 3, "C", readonly=True), _F64_3))

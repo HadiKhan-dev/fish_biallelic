@@ -20,7 +20,7 @@ from ...core.concurrency import ThreadSource
 from ...core.errors import InputError
 from ..shared.material import partition_coordinates
 from .ancestry import apply_sources, composition, fit_sources, source_warnings
-from ..shared.observation import mix_likelihoods
+from ..shared.observation import background_likelihoods, mix_likelihoods
 from .parameters import FamilyParameters
 from .search import FamilyFit, fit
 from .terms import family_terms, scaled_likelihoods
@@ -56,6 +56,9 @@ class Evidence(Protocol):
 
     @property
     def cohort_frequencies(self) -> np.ndarray | None: ...
+
+    @property
+    def loo_frequencies(self) -> np.ndarray | None: ...
 
     @property
     def read_sharing_range(self) -> int: ...
@@ -145,6 +148,7 @@ def contig_terms(
     family_parameters: FamilyParameters,
     *,
     outlier_rate: float,
+    allele_misread: float = 0.0,
 ) -> ContigTerms:
     """Return C[N,M,9], logpi[M,3], logpost[N,M,3] and the family sites' working-map coordinates; mutate nothing.
 
@@ -162,7 +166,7 @@ def contig_terms(
             np.empty((n, 0, 3), dtype=np.float32), np.empty((n, 0), dtype=np.bool_),
         )
     cohort = evidence.cohort_frequencies
-    if cohort is None:
+    if cohort is None or evidence.loo_frequencies is None:
         raise InputError("relatedness needs the evidence's cohort genotype frequencies")
     # Use the contig's canonical nucleotide coding before ranking child terms
     # and drawing any two-source frequency starts. The REF/ALT swap changes
@@ -180,9 +184,10 @@ def contig_terms(
     sites = spaced_sites(np.flatnonzero(keep)[:: family_parameters.family_site_step], positions,
                          int(evidence.read_sharing_range))
     site_likelihoods = gather_likelihoods(gl, sites)
+    background = background_likelihoods(site_likelihoods, evidence.loo_frequencies[:, sites])
     if reflect:
         site_likelihoods = site_likelihoods[..., ::-1]
-    site_likelihoods = mix_likelihoods(site_likelihoods, cohort[sites], outlier_rate)
+    site_likelihoods = mix_likelihoods(site_likelihoods, background, outlier_rate, allele_misread)
     site_observed = np.asarray(observed[:, sites], dtype=np.bool_)
     child, prior, post = family_terms(site_likelihoods, site_observed, p[sites], family_parameters)
     site_positions = np.asarray(positions[sites], dtype=np.float64)

@@ -146,11 +146,12 @@ class ExclusionEvidence:
     """Full-marker exclusion of one contig (record ``pedigree/exclusion``).
 
     dyads:          int64 [D, 2] (child, candidate parent) in target order.
-    log_e:          float64 [D] exact log E, or a certified lower endpoint.
+    log_e:          float64 [D] complete score or a certified lower endpoint. Eligible dyads score the
+                    sitewise likelihood-range envelope. Withheld dyads score the fitted rates.
     log_e_upper:    optional float64 [D] upper endpoint; None means exact evidence without a separate upper endpoint.
     observed_sites: int64 [D] sites observed in both samples.
-    certifiable:    bool [D], true when neither sample belongs to a fitted sharing library and neither sample's
-                    outlier rate sits at the top of the calibration grid (4.22 A11: an unresolved rate).
+    certifiable:    bool [D], true when neither sample belongs to a fitted sharing library, has an unresolved
+                    allowance, or has a likelihood range reaching the former calibration grid's top rate.
     markers:        markers of the contig.
     """
 
@@ -1666,16 +1667,18 @@ class ChildReads:
     offsets:  int64 [N + 1] each sample's slots, child-major and in marker order over its observed markers (the order
               of forward.observed_sites); a sample without read state (deep at every site) has none.
     initial:  float64 [N, C] the class law at the component's first selected marker.
-    operator: float32 [K, C, C] the class operator into each slot from the sample's previous observed marker (from the
-              first selected marker for its first slot), composed over the selected markers between (rows: the class
-              at the earlier marker).
+    operator: float32 [K, R, D] the class operator into each slot from the sample's previous observed marker (from the
+              first selected marker for its first slot), composed over the selected markers between. Own-only gaps
+              hold a square matrix. With donor classes, the first R - 1 rows are own sources and the final row is
+              shared by all foreign sources. The first D - 1 columns are destination classes and the last column
+              holds same-label foreign persistence in its final row.
     ratio:    float32 [K, 4, C] the GL-anchored read ratio R_c(g1, g2) of each class and ordered allele configuration
               00, 01, 10, 11 (homologue 1's allele first; painting.read_factor's factor at full strength):
               [(1 - eps) L_g kappa_c(g) + eps B] / [(1 - eps) L_g + eps B], sum_c pi(c) R_c(g) = 1."""
 
     offsets: np.ndarray = record_field("state", axes=("N+1",), units="1", dtype="int64")
     initial: np.ndarray = record_field("state", axes=("N", "C"), units="probability", dtype="float64")
-    operator: np.ndarray = record_field("state", axes=("K", "C", "C"), units="probability", dtype="float32")
+    operator: np.ndarray = record_field("state", axes=("K", "R", "D"), units="probability", dtype="float32")
     ratio: np.ndarray = record_field("state", axes=("K", "4", "C"), units="1", dtype="float32")
 
     @property

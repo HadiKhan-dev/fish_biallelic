@@ -32,7 +32,7 @@ _B = types.boolean
 _F = types.float64
 
 # Bounds, unordered pairs, allele codes and probabilities, state transitions and factors.
-TAPE = types.Tuple((_I1, _I1, _I1, _I1, _I2, _F2, _F4, _F3, _F2, _F2, _B1, _F4))
+TAPE = types.Tuple((_I1, _I1, _I1, _I1, _I2, _F2, _F4, _F3, _F2, _F2, _B1, _F3, _F4))
 ALLELE_FACTOR_ROWS = 10  # Nine ordered allele-code pairs and one repeated uncalled named label.
 
 
@@ -41,14 +41,31 @@ def empty_tape():
     index = np.empty(0, dtype=np.int64)
     return (index, index, index, index, np.empty((0, 0), dtype=np.int64), np.empty((0, 0)),
             np.empty((0, 0, 0, 0)), np.empty((0, 0, 0)), np.empty((0, 0)), np.empty((0, 0)),
-            np.empty(0, dtype=np.bool_), np.empty((0, 0, 0, 0)))
+            np.empty(0, dtype=np.bool_), np.empty((0, 0, 0)), np.empty((0, 0, 0, 0)))
 
 
-@kernel(overloads=((_F4, _F3, _B2, _F2, _F3, _F2, _F, _I2, _I1, _I1, _F3, _F1, _F1, _B1, _B1, _F4),),
+def donor_arrival_weights(sites, labels, samples, weights=None):
+    """Return recipient-by-site donor probabilities, including BACKGROUND in label order.
+
+    A shared law has one recipient row. The phase 1 uniform law uses this form.
+    """
+    if weights is None:
+        return np.full((1, sites, labels), 1.0 / labels) if labels else np.empty((1, sites, 0))
+    weights = np.require(weights, dtype=np.float64, requirements=["C", "W"])
+    if weights.ndim == 2:
+        weights = weights[None, :]
+    if (weights.ndim != 3 or weights.shape[0] not in (1, samples) or weights.shape[1:] != (sites, labels)
+            or not np.all(np.isfinite(weights) & (weights >= 0.0))
+            or not np.allclose(weights.sum(axis=2), 1.0, rtol=0.0, atol=1e-12)):
+        raise ValueError("donor arrival weights must sum to one at each site in label order")
+    return weights
+
+
+@kernel(overloads=((_F4, _F3, _B2, _F2, _F3, _F2, _F, _I2, _I1, _I1, _F3, _F1, _F1, _B1, _F4, _F),),
         cache=True, parallel=True, nogil=True)
 def _site_factors(class_lik, law, seen, alt, gl, cohort, epsilon, codes, first, second, counts, error, loss,
-                  bypass, hidden, out):
-    """Build GL ratios at visible sites and normalized ALT-count probabilities at hidden sites in parallel."""
+                  bypass, out, allele_misread=0.0):
+    """Build the sites' GL ratios in parallel."""
     samples, sites, rows, width = out.shape
     own = law.shape[2]
     named = len(alt) - 1
@@ -58,35 +75,21 @@ def _site_factors(class_lik, law, seen, alt, gl, cohort, epsilon, codes, first, 
             out[s, t] = 1.0
             continue
         kappa = np.empty((4, width))
-        masked = hidden.size > 0 and hidden[t]
-        if masked:
-            outlier = 0.0
-            for c in range(own):
-                outlier += law[t, s, c] * (cohort[t, 0] * class_lik[s, t, 0, c]
-                                          + cohort[t, 1] * class_lik[s, t, 1, c]
-                                          + cohort[t, 2] * class_lik[s, t, 3, c])
-            kappa[:, :own] = class_lik[s, t]
-        else:
-            own_count_ratios(class_lik, law, s, t, kappa)
+        own_count_ratios(class_lik, law, s, t, kappa)
         if width > own:
             ref, alt_count = counts[s, t]
             depth = ref + alt_count
             e = error[s]
             for config in range(4):
                 expected = e if config == 0 else 1.0 - e if config == 3 else 0.5
-                pmf = 1.0
-                if masked and depth > 0:
-                    pmf = math.exp(math.lgamma(depth + 1.0) - math.lgamma(alt_count + 1.0)
-                                   - math.lgamma(ref + 1.0) + alt_count * math.log(expected)
-                                   + ref * math.log1p(-expected))
-                ratio_ref = donor_ratio(config, 0, alt_count, depth, e, loss[s], expected)
-                ratio_alt = donor_ratio(config, 1, alt_count, depth, e, loss[s], expected)
-                kappa[config, own] = pmf * ratio_ref
-                kappa[config, own + 1] = pmf * ratio_alt
+                ratio_ref = donor_ratio(config, 0, alt_count, depth, e, loss[s], expected, allele_misread)
+                ratio_alt = donor_ratio(config, 1, alt_count, depth, e, loss[s], expected, allele_misread)
+                kappa[config, own] = ratio_ref
+                kappa[config, own + 1] = ratio_alt
                 # BACKGROUND's fractional allele: the ratio is linear in the donor's ALT probability.
-                kappa[config, own + 2] = pmf * (alt[named, t] * ratio_alt + (1.0 - alt[named, t]) * ratio_ref)
+                kappa[config, own + 2] = alt[named, t] * ratio_alt + (1.0 - alt[named, t]) * ratio_ref
         g0, g1, g2 = gl[s, t]
-        background = cohort[t, 0] * g0 + cohort[t, 1] * g1 + cohort[t, 2] * g2
+        background = cohort[s, t]
         for row in range(rows):
             if codes.size:
                 same = row == ALLELE_FACTOR_ROWS - 1
@@ -101,13 +104,7 @@ def _site_factors(class_lik, law, seen, alt, gl, cohort, epsilon, codes, first, 
                 p, q = alt[x, t], alt[y, t]
                 same = x == y and x < named
             w00, w01, w10, w11 = configuration_weights(p, q, bool(same))
-            if masked:
-                for c in range(width):
-                    out[s, t, row, c] = (1.0 - epsilon) * (
-                        w00 * kappa[0, c] + w01 * kappa[1, c] + w10 * kappa[2, c] + w11 * kappa[3, c]
-                    ) + epsilon * outlier
-                continue
-            _untempered_ratios(kappa, g0, g1, g2, background, epsilon, w00, w01, w10, w11, out[s, t, row])
+            _untempered_ratios(kappa, g0, g1, g2, background, epsilon, w00, w01, w10, w11, out[s, t, row], allele_misread)
 
 
 @kernel(overloads=((_F4, _F2, _I1, _I1, _F4),), cache=True, parallel=True, nogil=True)
@@ -126,6 +123,22 @@ def _temper(raw, weight, starts, stops, out):
                         out[s, t, r, c] = raw[s, t, r, c] ** w
 
 
+@kernel(overloads=((_F1, _I2, _F2, _I, _I, _I, _I, _F, _F1),),
+        cache=True, inline="always", nogil=True)
+def fill_donor_factors(factor, codes, alt, x, y, site, own, exponent, weighted):
+    """Apply the shared-allele marginal for carried named donors and the independent ratio elsewhere."""
+    labels = len(weighted) - own
+    for k in range(labels):
+        if k < labels - 1 and (k == x or k == y):
+            # Zero donor factors mark an unreachable class in a mixed-depth batch.
+            value = 1.0 if factor[own] > 0.0 or factor[own + 1] > 0.0 else 0.0
+        elif codes.size:
+            value = factor[own + codes[site, k]]
+        else:
+            value = (1.0 - alt[k, site]) * factor[own] + alt[k, site] * factor[own + 1]
+        weighted[own + k] = value if exponent == 1.0 else value ** exponent
+
+
 # Compile the shared site walk once. Inlining it into both directions of each recurrence
 # exceeded the cold-signature suite's 600-second limit on the 76-core worker.
 # Callers may pass a strided input row and scratch matrix (views into larger work arrays).
@@ -133,7 +146,7 @@ def _temper(raw, weight, starts, stops, out):
                    (TAPE, _I, _I, _I, types.float64[:], _F1, types.float64[:, :], _B, _F1)), cache=True, nogil=True)
 def _walk(tape, s, p, b, v, out, work, backward, exponents):
     """Apply sites in row or column order, keeping exact support and a separate log scale."""
-    starts, stops, first, second, codes, alt, transition, law, survival, absent, bypass, factors = tape
+    starts, stops, first, second, codes, alt, transition, law, survival, absent, bypass, donors, factors = tape
     own = law.shape[2]
     width = len(v)
     labels = width - own
@@ -143,6 +156,7 @@ def _walk(tape, s, p, b, v, out, work, backward, exponents):
         return 0.0
     x, y = first[p], second[p]
     repeated_named = x == y and x < len(alt) - 1
+    recipient = 0 if len(donors) == 1 else s
     current, moved = work[0], work[1]
     current[:] = v
     lg = 0.0
@@ -161,16 +175,7 @@ def _walk(tape, s, p, b, v, out, work, backward, exponents):
         weighted = work[2]
         for j in range(own):
             weighted[j] = factor[j] if exponent == 1.0 else factor[j] ** exponent
-        for j in range(labels):
-            value = 0.0
-            if j != x and j != y:
-                if codes.size:
-                    value = factor[own + codes[t, j]]
-                else:
-                    value = (1.0 - alt[j, t]) * factor[own] + alt[j, t] * factor[own + 1]
-                if exponent != 1.0:
-                    value = value ** exponent
-            weighted[own + j] = value
+        fill_donor_factors(factor, codes, alt, x, y, t, own, exponent, weighted)
         if backward:
             for j in range(own):
                 weighted[j] *= current[j]
@@ -195,8 +200,8 @@ def _walk(tape, s, p, b, v, out, work, backward, exponents):
                     own_mass += law[t, s, j] * weighted[j]
                 for j in range(own, width):
                     weighted[j] *= current[j]
-                    foreign_mass += weighted[j]
-                arrival = (1.0 - q) * foreign_mass / labels
+                    foreign_mass += donors[recipient, t, j - own] * weighted[j]
+                arrival = (1.0 - q) * foreign_mass
                 restart = (1.0 - phi) * (q * own_mass + arrival)
                 for i in range(own):
                     moved[i] = q * moved[i] + arrival
@@ -207,12 +212,12 @@ def _walk(tape, s, p, b, v, out, work, backward, exponents):
                     own_mass += current[j]
                 for j in range(own, width):
                     foreign_mass += current[j]
-                arrival = (1.0 - q) * (own_mass + (1.0 - phi) * foreign_mass) / labels
+                arrival = (1.0 - q) * (own_mass + (1.0 - phi) * foreign_mass)
                 restart = (1.0 - phi) * q * foreign_mass
                 for j in range(own):
                     moved[j] = q * moved[j] + restart * law[t, s, j]
                 for j in range(own, width):
-                    moved[j] = phi * current[j] + arrival
+                    moved[j] = phi * current[j] + arrival * donors[recipient, t, j - own]
         if not backward:
             for j in range(width):
                 moved[j] *= weighted[j]
@@ -272,18 +277,112 @@ def apply_bin(matrix, tape, weight, s, p, b, swap, perm, v, out, work, backward)
     return log_scale
 
 
-@kernel(overloads=((_I1, _I1, _I, _I, _I, _I1),), cache=True, inline="always", nogil=True)
-def _representative_orientation(first, second, pair, representative, own, permutation):
-    """Exchange donor labels with identical bin alleles to match the representative's forbidden pair."""
-    for c in range(len(permutation)):
-        permutation[c] = c
-    x, y = own + first[pair], own + second[pair]
-    u, v = own + first[representative], own + second[representative]
-    permutation[x], permutation[u] = u, x
-    if x != y:
-        # The first swap may already have moved the second representative label.
-        source = u if v == x else v
-        permutation[y], permutation[source] = permutation[source], permutation[y]
+@kernel(overloads=((TAPE, _F2, _D5, _F3),), cache=True, parallel=True, nogil=True)
+def _compile_walk(tape, exponent, matrices, logs):
+    """The site walk's bin actions (_walk) as dense matrices: matrices[s, p, b][:, c] is the backward walk of the basis
+    vector e_c, with a common log gauge logs[s, p, b]. The backward walk of any v is then matrices[s, p, b] @ v and the
+    forward walk its transpose (the forward step is the backward step's adjoint), which is how apply_bin's dense branch
+    reads a float64 matrix. Every basis vector advances through a bin's sites together, sharing each site's factors."""
+    starts, stops, first, second, codes, alt, transition, law, survival, absent, bypass, donors, factors = tape
+    samples, pairs, bins, width, _ = matrices.shape
+    own = law.shape[2]
+    labels = width - own
+    chunks = (bins + MATRIX_CHUNK_BINS - 1) // MATRIX_CHUNK_BINS
+    for task in prange(samples * chunks):
+        s, chunk = task // chunks, task % chunks
+        recipient = 0 if len(donors) == 1 else s
+        current = np.empty((width, width))
+        moved = np.empty((width, width))
+        weighted = np.empty(width)
+        product = np.empty(width)
+        gauge = np.empty(width)
+        for b in range(chunk * MATRIX_CHUNK_BINS, min(bins, (chunk + 1) * MATRIX_CHUNK_BINS)):
+            for p in range(pairs):
+                if bypass[s]:
+                    matrices[s, p, b] = 0.0
+                    matrices[s, p, b, 0, 0] = 1.0
+                    logs[s, p, b] = 0.0
+                    continue
+                x, y = first[p], second[p]
+                repeated_named = x == y and x < len(alt) - 1
+                current[:, :] = 0.0
+                for c in range(width):
+                    current[c, c] = 1.0
+                gauge[:] = 0.0
+                start, stop = starts[b], stops[b]
+                for offset in range(stop - start):
+                    t = stop - 1 - offset
+                    power = exponent[s, b] if exponent.shape[1] == len(starts) else exponent[s, t]
+                    table = np.int64(p)
+                    if codes.size:
+                        first_code = codes[t, x]
+                        table = 3 * first_code + codes[t, y]
+                        if repeated_named and first_code == 2:
+                            table = ALLELE_FACTOR_ROWS - 1
+                    factor = factors[s, t, table]
+                    for j in range(own):
+                        weighted[j] = factor[j] if power == 1.0 else factor[j] ** power
+                    fill_donor_factors(factor, codes, alt, x, y, t, own, power, weighted)
+                    phi = survival[s, t] if labels else 0.0
+                    q = absent[s, t] if labels else 0.0
+                    for c in range(width):
+                        if gauge[c] == -np.inf:
+                            for i in range(width):
+                                moved[i, c] = 0.0
+                            continue
+                        for j in range(width):
+                            product[j] = weighted[j] * current[j, c]
+                        for i in range(own):
+                            value = 0.0
+                            for j in range(own):
+                                value += transition[t, s, i, j] * product[j]
+                            moved[i, c] = value
+                        if labels:
+                            own_mass = 0.0
+                            foreign_mass = 0.0
+                            for j in range(own):
+                                own_mass += law[t, s, j] * product[j]
+                            for j in range(own, width):
+                                foreign_mass += donors[recipient, t, j - own] * product[j]
+                            arrival = (1.0 - q) * foreign_mass
+                            restart = (1.0 - phi) * (q * own_mass + arrival)
+                            for i in range(own):
+                                moved[i, c] = q * moved[i, c] + arrival
+                            for j in range(own, width):
+                                moved[j, c] = phi * product[j] + restart
+                        top = 0.0
+                        for j in range(width):
+                            top = max(top, moved[j, c])
+                        if top == 0.0:
+                            gauge[c] = -np.inf
+                            for j in range(width):
+                                moved[j, c] = 0.0
+                        elif top < 1e-100 or top > 1e100 or offset + 1 == stop - start:
+                            gauge[c] += math.log(top)
+                            for j in range(width):
+                                moved[j, c] /= top
+                    current, moved = moved, current
+                common = -np.inf
+                for c in range(width):
+                    common = max(common, gauge[c])
+                if not math.isfinite(common):
+                    common = 0.0
+                for c in range(width):
+                    scale = math.exp(gauge[c] - common) if gauge[c] > -np.inf else 0.0
+                    for i in range(width):
+                        matrices[s, p, b, i, c] = current[i, c] * scale
+                logs[s, p, b] = common
+
+
+def dense_walk(tape, exponent):
+    """(float64[N, P, B, W, W], float64[N, P, B]): every bin action of the structured tape as a dense matrix and its
+    log gauge (_compile_walk), for consumers that apply each action many times."""
+    samples, pairs, bins = tape[12].shape[0], len(tape[2]), len(tape[0])
+    width = tape[7].shape[2] + tape[11].shape[2]
+    matrices = np.empty((samples, pairs, bins, width, width))
+    logs = np.empty((samples, pairs, bins))
+    _compile_walk(tape, np.ascontiguousarray(exponent, dtype=np.float64), matrices, logs)
+    return matrices, logs
 
 
 @kernel(overloads=((TAPE, _I2, _F4, _F3),), cache=True, parallel=True, nogil=True)
@@ -296,20 +395,13 @@ def _untempered_rows(tape, representative, rows, logs):
         s, chunk = np.int64(task // chunks), np.int64(task % chunks)
         boundary = np.ones(width)
         work = np.empty((3, width))
-        own = tape[7].shape[2]
-        permutation = np.empty(width, dtype=np.int64)
         for b in range(chunk * MATRIX_CHUNK_BINS, min(bins, (chunk + 1) * MATRIX_CHUNK_BINS)):
             for p in range(pairs):
                 r = representative[p, b] if representative.size else p
                 if r == p:
                     logs[s, p, b] = _walk(tape, s, p, b, boundary, rows[s, p, b], work, np.bool_(True), exponents)
                 else:
-                    if width > own:
-                        _representative_orientation(tape[2], tape[3], p, r, own, permutation)
-                        for c in range(width):
-                            rows[s, p, b, c] = rows[s, r, b, permutation[c]]
-                    else:
-                        rows[s, p, b] = rows[s, r, b]
+                    rows[s, p, b] = rows[s, r, b]
                     logs[s, p, b] = logs[s, r, b]
 
 
@@ -344,38 +436,25 @@ def carry_correction(matrix, tape, exponent, weight, initial, rows, logs, scale,
                     law[c] = moved[c] / tempered
 
 
-@kernel(overloads=tuple((TAPE, _F2, _I2, matrix, _F3, _B2) for matrix in (_M5, _D5)),
+@kernel(overloads=((TAPE, _F2, _I2, _M5, _F3, _B2),),
         cache=True, parallel=True, nogil=True)
 def _compile_bins(tape, exponent, representative, matrices, scales, wide_range):
     """Multiply the basis rows together, sharing each site's factors and transition coefficients."""
-    starts, stops, first, second, codes, alt, transition, law, survival, absent, bypass, factors = tape
+    starts, stops, first, second, codes, alt, transition, _, _, _, bypass, _, factors = tape
     samples, pairs, bins, width, _ = matrices.shape
-    own = law.shape[2]
-    labels = width - own
     chunks = (bins + MATRIX_CHUNK_BINS - 1) // MATRIX_CHUNK_BINS
     for task in prange(samples * chunks):
         s, chunk = task // chunks, task % chunks
         current = np.empty((width, width))
         moved = np.empty_like(current)
-        arrival = np.empty(width)
-        restart = np.empty(width)
-        own_sum = np.empty(width)
-        foreign_sum = np.empty(width)
         weighted = np.empty(width)
         row_max = np.empty(width)
         row_gauge = np.empty(width)
-        permutation = np.empty(width, dtype=np.int64)
         for b in range(chunk * MATRIX_CHUNK_BINS, min(bins, (chunk + 1) * MATRIX_CHUNK_BINS)):
             for p in range(pairs):
                 r = representative[p, b] if representative.size else p
                 if r != p:
-                    if labels:
-                        _representative_orientation(first, second, p, r, own, permutation)
-                        for i in range(width):
-                            for j in range(width):
-                                matrices[s, p, b, i, j] = matrices[s, r, b, permutation[i], permutation[j]]
-                    else:
-                        matrices[s, p, b] = matrices[s, r, b]
+                    matrices[s, p, b] = matrices[s, r, b]
                     scales[s, p, b] = scales[s, r, b]
                     continue
                 if bypass[s]:
@@ -396,53 +475,18 @@ def _compile_bins(tape, exponent, representative, matrices, scales, wide_range):
                         code = codes[t, x]
                         table = ALLELE_FACTOR_ROWS - 1 if repeated and code == 2 else 3 * code + codes[t, y]
                     factor = factors[s, t, table]
-                    for j in range(own):
+                    for j in range(width):
                         weighted[j] = factor[j] if power == 1.0 else factor[j] ** power
-                    for j in range(labels):
-                        value = 0.0
-                        if j != x and j != y:
-                            if codes.size:
-                                value = factor[own + codes[t, j]]
-                            else:
-                                value = (1.0 - alt[j, t]) * factor[own] + alt[j, t] * factor[own + 1]
-                            if power != 1.0:
-                                value = value ** power
-                        weighted[own + j] = value
-                    phi, q = 0.0, 1.0
-                    if labels:
-                        phi, q = survival[s, t], absent[s, t]
-                        arrival_factor = (1.0 - q) / labels
-                        # Column sums with the basis-row axis innermost (contiguous): each column still adds its
-                        # entries in ascending state order, so every sum is the per-column loop's.
-                        for r in range(width):
-                            own_sum[r] = 0.0
-                            foreign_sum[r] = 0.0
-                        for i in range(own):
-                            for r in range(width):
-                                own_sum[r] += current[i, r]
-                        for i in range(own, width):
-                            for r in range(width):
-                                foreign_sum[r] += current[i, r]
-                        for r in range(width):
-                            arrival[r] = arrival_factor * (own_sum[r] + (1.0 - phi) * foreign_sum[r])
-                            restart[r] = (1.0 - phi) * q * foreign_sum[r]
                     row_max[:] = 0.0
-                    for j in range(own):
+                    for j in range(width):
                         moved[j] = 0.0
-                        for i in range(own):
+                        for i in range(width):
                             coefficient = transition[t, s, i, j]
                             for r in range(width):
                                 moved[j, r] += current[i, r] * coefficient
                         for r in range(width):
                             value = moved[j, r]
-                            if labels:
-                                value = q * value + restart[r] * law[t, s, j]
                             value *= weighted[j]
-                            moved[j, r] = value
-                            row_max[r] = max(row_max[r], value)
-                    for j in range(own, width):
-                        for r in range(width):
-                            value = (phi * current[j, r] + arrival[r]) * weighted[j]
                             moved[j, r] = value
                             row_max[r] = max(row_max[r], value)
                     current, moved = moved, current
@@ -459,21 +503,10 @@ def _compile_bins(tape, exponent, representative, matrices, scales, wide_range):
                 gauge = np.max(row_gauge)
                 if not math.isfinite(gauge):
                     gauge = 0.0
-                own_support = False
                 for i in range(width):
-                    relative = row_gauge[i] - gauge
-                    if labels and math.isfinite(relative) and relative < -500.0:
-                        # A common binary64 gauge is unsuitable for these rows.
-                        wide_range[s, chunk] = True
-                    scale = math.exp(relative)
+                    scale = math.exp(row_gauge[i] - gauge)
                     for j in range(width):
-                        value = current[j, i] * scale
-                        matrices[s, p, b, i, j] = value
-                        if i < own and j < own and value > 0.0:
-                            own_support = True
-                if labels and not own_support:
-                    # The own projection has its own gauge, including for zero support.
-                    wide_range[s, chunk] = True
+                        matrices[s, p, b, i, j] = current[j, i] * scale
                 scales[s, p, b] = gauge
 
 
@@ -543,14 +576,15 @@ def _project(tape, exponent, shift, bins, representative, out, logs):
             logs[s, p, j] += shift[s, p, b]
 
 
-def site_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss, survival, depth, bypass):
+def site_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss, survival, depth, bypass,
+              allele_misread=0.0, donor_weights=None):
     """Build reusable site tables and entry laws. With no arrivals the foreign axis is empty."""
     return _make_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss, survival,
-                      depth, bypass, np.empty(0, dtype=np.bool_))
+                      depth, bypass, allele_misread, donor_weights)
 
 
 def _make_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss, survival, depth,
-               bypass, hidden):
+               bypass, allele_misread=0.0, donor_weights=None):
     transition, law, class_lik = parts
     alt = np.ascontiguousarray(alt, dtype=np.float64)
     first, second = np.triu_indices(len(alt))
@@ -562,7 +596,7 @@ def _make_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts,
     width = law.shape[2] + (3 if foreign else 0)
     raw = np.empty((len(observed), observed.shape[1], ALLELE_FACTOR_ROWS if codes.size else len(first), width))
     _site_factors(class_lik, law, observed, alt, gl, np.ascontiguousarray(cohort), float(epsilon), codes, first,
-                  second, counts, error, loss, bypass, hidden, raw)
+                  second, counts, error, loss, bypass, raw, float(allele_misread))
     entry = max(0, int(starts[0]) - 1)
     own_law = law[entry].copy()
     if foreign:
@@ -576,15 +610,17 @@ def _make_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts,
             raw[..., law.shape[2]:][unreachable[:, None] & observed] = 0.0
         q = np.exp(-depth[:, None] * (1.0 - survival))
         absence = np.exp(-depth)
-        initial = np.column_stack((absence[:, None] * own_law,
-                                   np.broadcast_to(((1.0 - absence) / len(alt))[:, None], (len(absence), len(alt)))))
+        donors = donor_arrival_weights(alt.shape[1], len(alt), len(absence), donor_weights)
+        initial = np.column_stack((absence[:, None] * own_law, (1.0 - absence[:, None]) * donors[:, entry]))
     else:
         q = np.empty((0, 0))
+        donors = np.empty((0, 0, 0))
         initial = own_law.copy()
     initial[bypass] = 0.0
     initial[bypass, 0] = 1.0
     starts, stops = np.array(starts, dtype=np.int64), np.array(stops, dtype=np.int64)
-    return (starts, stops, first, second, codes, alt, transition, law, survival, q, bypass, raw), initial, own_law
+    tape = (starts, stops, first, second, codes, alt, transition, law, survival, q, bypass, donors, raw)
+    return tape, initial, own_law
 
 
 def _tempered_tape(tape, weight):
@@ -595,16 +631,11 @@ def _tempered_tape(tape, weight):
     return tape, weight
 
 
-def _representatives(tape, *, foreign=False):
+def _representatives(tape):
     starts, stops, first, second, _, alt = tape[:6]
-    if tape[9].size and not foreign:
+    if tape[9].size:
         return np.empty((0, 0), dtype=np.int64)
-    representative = pair_representatives(alt, starts, stops, first, second)
-    if foreign:
-        # A background diagonal can share its own-class factor with an off-diagonal
-        # pair but excludes one donor instead of two. It is the final pair.
-        representative[-1] = len(first) - 1
-    return representative
+    return pair_representatives(alt, starts, stops, first, second)
 
 
 def _correction_rows(tape, initial, representative, shared):
@@ -628,29 +659,11 @@ def strength(tape, initial, weight, *, shared=None):
     shape = (len(initial), len(first), len(starts))
     shift = np.zeros(shape)
     if np.any(weight != 1.0):
-        rows, logs = _correction_rows(tape, initial, _representatives(tape, foreign=bool(tape[9].size)), shared)
+        rows, logs = _correction_rows(tape, initial, _representatives(tape), shared)
         empty = np.empty((0, 0, 0, 0, 0), dtype=np.float32)
         discarded = np.empty((0, 0, 0))
         carry_correction(empty, tempered, exponent, weight, initial, rows, logs, shift, discarded)
     return tempered, exponent, shift
-
-
-def compiled_strength(tape, initial, weight, *, shared=None):
-    """Materialize a bounded-width action once for chain fits, D5P and the path search."""
-    weight = np.ascontiguousarray(weight)
-    tempered, exponent = _tempered_tape(tape, weight)
-    shape = (len(initial), len(tape[2]), len(tape[0]))
-    width = initial.shape[1]
-    matrices = np.empty((*shape, width, width))
-    scale = np.empty(shape)
-    representative = _representatives(tape, foreign=True)
-    if not _build_bin_products(tempered, exponent, representative, matrices, scale):
-        return None
-    shift = np.zeros(shape)
-    if np.any(weight != 1.0):
-        rows, logs = _correction_rows(tape, initial, representative, shared)
-        carry_correction(matrices, empty_tape(), exponent, weight, initial, rows, logs, scale, shift)
-    return matrices, scale, shift
 
 
 def _build_bin_products(tape, exponent, representative, matrices, scale):
@@ -681,36 +694,6 @@ def compact_strength(tape, initial, weight, bins=None, *, shared=None):
         scale = np.ascontiguousarray(scale[:, :, bins])
         shift = np.ascontiguousarray(shift[:, :, bins])
     return matrices, scale, shift
-
-
-def hidden_action(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss, survival,
-                  depth, bypass, hidden, weight, shift, *, compile=True):
-    """The visible-plus-hidden action, with hidden-site PMFs at unit weight and the visible D5P correction.
-    ``compile`` False keeps a positive-share action on the site walk (ReadEmissionBuilder.compiles)."""
-    tape, initial, _ = _make_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss,
-                                  survival, depth, bypass, np.ascontiguousarray(hidden))
-    # Calibrated hidden sites use weight one independently of their bin's strength. Keep the explicit site axis
-    # distinct even for a grid with exactly one site per bin.
-    exponent = np.ones((len(observed), observed.shape[1] + len(starts)))
-    site_bins = np.repeat(np.arange(len(starts)), stops - starts)
-    exponent[:, starts[0]:stops[-1]] = np.where(
-        hidden[starts[0]:stops[-1]], 1.0, weight[:, site_bins]
-    )
-    foreign = bool(tape[9].size)
-    if compile or not foreign:
-        representative = _representatives(tape, foreign=foreign)
-        tempered, powers = _tempered_tape(tape, exponent)
-        width = initial.shape[1]
-        matrices = np.empty((*shift.shape, width, width), dtype=np.float64 if foreign else np.float32)
-        logs = np.empty_like(shift)
-        if _build_bin_products(tempered, powers, representative, matrices, logs):
-            operator = (empty_tape(), np.empty((0, 0)), initial) if foreign else None
-            return matrices, logs + shift, operator
-        del matrices
-    if not foreign:
-        matrices, logs = own_projection(tape, exponent, shift)
-        return matrices, logs, None
-    return np.empty((0, 0, 0, 0, 0), dtype=np.float32), shift, (tape, exponent, initial)
 
 
 def _projection(tape, exponent, shift, bins, representative):

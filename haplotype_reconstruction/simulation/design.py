@@ -189,6 +189,10 @@ class ReadModel:
     # Gate G1i (ADVICE2 11.4): ordered genotypes replaced before reads at this rate (per pattern: simulation/injection.py)
     injected_outlier_rate: float = record_field("obs", units="1", dtype="float64", default=0.0)
     injected_outlier_pattern: str = record_field("obs", units="1", dtype="str", default="uniform")
+    # 4.25 item 8 recovery check: each of the two alleles that generate a sample's reads at a site flips independently
+    # with this probability before the reads are drawn (the shared observation model's allele misread, K_d); the truth
+    # keeps the original alleles. Zero draws nothing.
+    allele_misread: float = record_field("obs", units="1", dtype="float64", default=0.0)
     uncalled_base_probability: float = record_field(
         "obs", units="1", dtype="float64", default=generating.UNCALLED_BASE_PROBABILITY
     )
@@ -196,6 +200,8 @@ class ReadModel:
     def __post_init__(self):
         if not 0 <= self.injected_outlier_rate < 0.5:
             raise SettingsError("injected_outlier_rate must be in [0, 0.5)")
+        if not 0 <= self.allele_misread < 0.5:
+            raise SettingsError("allele_misread must be in [0, 0.5)")
         if self.injected_outlier_pattern not in ("uniform", "heterogeneous", "clustered", "misspecified"):
             raise SettingsError("injected_outlier_pattern must be uniform, heterogeneous, clustered or misspecified")
         if self.injected_outlier_pattern == "heterogeneous" and self.injected_outlier_rate > 0.19:

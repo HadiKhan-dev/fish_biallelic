@@ -43,7 +43,7 @@ from numba import prange
 
 from ...core.errors import InvariantError
 from ...core.kernels import kernel
-from .forward import apply_bridge, apply_excursion, site_likelihood
+from .forward import apply_bridge, apply_excursion, pair_site_likelihood, site_likelihood
 from .kernels.bounds import OVERLOADS
 from .numerical_parameters import TINY as _TINY
 
@@ -96,7 +96,10 @@ def emission_bound(
                                 if y < background
                                 else (background_low[site] if j == 0 else background_high[site])
                             )
-                            value = site_likelihood(child_gl[child, site], coefficient[child, site], a, b, mismatch)
+                            value = pair_site_likelihood(
+                                child_gl[child, site], coefficient[child, site], a, b, mismatch,
+                                x == y and x < background,
+                            )
                             if value > best:
                                 best = value
                     if best <= 0.0:

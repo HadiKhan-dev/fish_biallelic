@@ -90,7 +90,8 @@ from dataclasses import replace
 
 import numpy as np
 from numba import get_num_threads, prange, types
-from scipy.stats import binom, chi2
+from scipy.optimize import brentq
+from scipy.stats import binom, chi2, ncx2
 
 from haplotype_reconstruction.contracts.evidence import InheritedSegment, SampleQualityDecision
 from haplotype_reconstruction.core import ties
@@ -100,6 +101,8 @@ from haplotype_reconstruction.core.ties import TieCount, TieCounts
 from .parameters import (
     POSITIVE_WEIGHT_FLOOR,
     REGION_SHARE_CEILING_GAP,
+    SAMPLE_DETECTION_AMPLITUDE_TOLERANCE,
+    SAMPLE_DETECTION_POWER,
     WEIGHT_DAMPING_CEILING,
     WEIGHT_DAMPING_FLOOR,
     WEIGHT_DAMPING_GROWTH,
@@ -1035,6 +1038,7 @@ def _artefact_em(F, FA, A, cls, classes, with_c, y, region_start, pb, pw, nbar, 
             types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
         ),
     ),
     cache=True,
@@ -1061,10 +1065,11 @@ def _profiles(
     mix_out,
     artefact_out,
     peak_out,
+    region_share_out,
 ):
     """Per library (a range of distinct (orientation, depth, minor reads) bins, and its region-bin pairs): the null
     maximum, and per foreign fraction the alternative maximum and its contamination share, with the artefact
-    components; mix_out holds the null's component weights (class-major; error rates, then own heterozygotes); with
+    components; mix_out holds the null's component weights (class-major; error rates, then own heterozygotes), and region_share_out holds the null's shares.
     The unsupported artefact-free branch is omitted."""
     G = len(fractions)
     E = len(errors)
@@ -1077,6 +1082,7 @@ def _profiles(
         mix_out[lib, :] = np.nan
         artefact_out[lib] = np.nan
         peak_out[lib] = np.nan
+        region_share_out[lib, :] = np.nan
         for g in range(G):
             alt_out[lib, g] = np.nan
             share_out[lib, g] = np.nan
@@ -1135,6 +1141,7 @@ def _profiles(
         for r in range(R):
             peak = max(peak, share[r])
         peak_out[lib] = peak
+        region_share_out[lib, :] = share
         kept = 0.0
         weight = 0.0
         for e in range(len(pw)):
@@ -1171,10 +1178,187 @@ def _profiles(
             for r in range(R):
                 peak = max(peak, share[r])
             peak_out[lib] = peak
+            region_share_out[lib, :] = share
             kept = 0.0
             for b in range(B):
                 kept += nbar[b]
             artefact_out[lib] = 1.0 - kept / weight if weight > 0.0 else np.nan
+
+
+def _power_noncentrality(threshold):
+    """Noncentrality whose chi-square survival at the working threshold reaches report power."""
+    if ncx2.sf(threshold, 1, 0.0) >= SAMPLE_DETECTION_POWER:
+        return 0.0
+    upper = max(threshold, 1.0)
+    while ncx2.sf(threshold, 1, upper) < SAMPLE_DETECTION_POWER:
+        upper *= 2.0
+    return brentq(lambda nc: ncx2.sf(threshold, 1, nc) - SAMPLE_DETECTION_POWER, 0.0, upper)
+
+
+@kernel(
+    overloads=((types.float64, types.float64),),
+    cache=True,
+    nogil=True,
+)
+def _relative_entropy_term(alternative, log_null):
+    """One nonnegative term of KL, including the linear terms that cancel over the support."""
+    null = math.exp(log_null)
+    if alternative == 0.0:
+        return null
+    return alternative * (math.log(alternative) - log_null) - alternative + null
+
+
+@kernel(
+    overloads=((types.float64[:, ::1], types.float64, types.float64, types.float64),),
+    cache=True,
+    nogil=True,
+)
+def _asimov_bound(law, share, lower, upper):
+    """Exact weighted 2 KL at a point, or an upper bound over an amplitude interval.
+
+    For each k, Bin(k; d, a) has its minimum at an endpoint and its maximum at k/d or an endpoint.
+    The alternative probability is affine in that binomial PMF, and each relative entropy term is convex
+    in the alternative probability. Summing the per-k maxima bounds every amplitude in the interval.
+    """
+    total = 0.0
+    for b in range(len(law)):
+        depth, minor, log_choose, mode_probability, ordinary, artefact, log_null, ordinary_share, weight = law[b]
+        base = (1.0 - share) * ordinary + artefact
+        foreign = share * ordinary_share
+        left = math.exp(log_choose + _log_binomial(minor, depth, lower))
+        term = _relative_entropy_term(base + foreign * left, log_null)
+        if upper > lower:
+            right = math.exp(log_choose + _log_binomial(minor, depth, upper))
+            term = max(term, _relative_entropy_term(base + foreign * right, log_null))
+            if lower < minor / depth < upper:
+                term = max(term, _relative_entropy_term(base + foreign * mode_probability, log_null))
+        total += weight * term
+    return 2.0 * total
+
+
+@kernel(
+    overloads=((types.float64[:, ::1], types.float64, types.float64, types.float64, types.float64),),
+    cache=True,
+    nogil=True,
+)
+def _detection_amplitude(law, share, minimum, ceiling, target):
+    """Find the first crossing by left-first bisection, pruning intervals with proven sub-target bounds."""
+    if _asimov_bound(law, share, minimum, minimum) >= target:
+        return minimum, False
+    if share == 0.0:
+        return ceiling, True
+
+    # A mixture null need not give monotone power. Search the lower half first, even if both endpoints
+    # fall below target. Stop at the amplitude resolution, returning the passing edge of the first bracket.
+    tolerance = SAMPLE_DETECTION_AMPLITUDE_TOLERANCE
+    levels = 2 + int(math.ceil(math.log2(max(1.0, (ceiling - minimum) / tolerance))))
+    pending = np.empty((levels, 2))
+    pending[0, 0], pending[0, 1] = minimum, ceiling
+    size = 1
+    while size:
+        size -= 1
+        lower, upper = pending[size]
+        if upper - lower <= tolerance:
+            if _asimov_bound(law, share, upper, upper) >= target:
+                return upper, False
+        elif _asimov_bound(law, share, lower, upper) >= target:
+            middle = (lower + upper) * 0.5
+            pending[size, 0], pending[size, 1] = middle, upper
+            pending[size + 1, 0], pending[size + 1, 1] = lower, middle
+            size += 2
+    return ceiling, True
+
+
+@kernel(
+    overloads=((
+        types.int64[::1], types.int64[::1], types.float64[::1], types.int64[::1], types.int64[:, ::1],
+        types.int64[::1], types.int64[::1], types.float64[::1], types.float64[::1], types.float64[:, ::1],
+        types.float64[:, ::1], types.float64[:, ::1], types.float64, types.float64, types.float64, types.float64,
+    ),),
+    cache=True,
+    nogil=True,
+    parallel=True,
+)
+def _detection_limits(
+    offsets, orientation, depth, labels, region_start, pair_offsets, pair_bin, pair_weight,
+    errors, balances, mix, region_share, minimum, ceiling, population_share, target,
+):
+    """Parallel over libraries. Build the full minor-count laws from the winning null fit.
+
+    Conditional on library, region, orientation and depth, every cell has the same law, so first sum their
+    composite weights. The KL then enumerates all k = 0..d once per group, including counts absent from the data.
+    """
+    n_lib = len(offsets) - 1
+    limits = np.full((n_lib, 2), np.nan)
+    capped = np.zeros((n_lib, 2), np.bool_)
+    for lib in prange(n_lib):
+        lo, hi = offsets[lib], offsets[lib + 1]
+        if lo == hi:
+            continue
+
+        # Bins from _fit are sorted by orientation, depth and observed minor count.
+        group_of_bin = np.empty(hi - lo, np.int64)
+        first_bin = np.empty(hi - lo, np.int64)
+        groups = 0
+        for b in range(lo, hi):
+            if b == lo or orientation[b] != orientation[b - 1] or depth[b] != depth[b - 1]:
+                first_bin[groups] = b
+                groups += 1
+            group_of_bin[b - lo] = groups - 1
+        starts = region_start[lib]
+        weights = np.zeros((groups, len(starts) - 1))
+        pair_start = pair_offsets[lib]
+        for r in range(len(starts) - 1):
+            for entry in range(pair_start + starts[r], pair_start + starts[r + 1]):
+                weights[group_of_bin[pair_bin[entry]], r] += pair_weight[entry]
+
+        n_rows = 0
+        for g in range(groups):
+            n_rows += (int(depth[first_bin[g]]) + 1) * np.count_nonzero(weights[g])
+        law = np.empty((n_rows, 9))
+        row = 0
+        n_errors = len(errors)
+        n_components = n_errors + len(balances)
+        for g in range(groups):
+            b = first_bin[g]
+            d = depth[b]
+            base = labels[b] * n_components
+            for count in range(int(d) + 1):
+                k = float(count)  # the declared float64 overloads of the count kernels (stage tier 01-kernels)
+                log_choose = math.lgamma(d + 1.0) - math.lgamma(k + 1.0) - math.lgamma(d - k + 1.0)
+                mode_probability = 1.0
+                if 0 < k < d:
+                    mode_probability = math.exp(log_choose + _log_binomial(k, d, k / d))
+                log_ordinary = -np.inf
+                for j in range(n_components):
+                    mass = mix[lib, base + j]
+                    if mass <= 0.0:
+                        continue
+                    if j < n_errors:
+                        log_component = _log_binomial(k, d, errors[j])
+                    else:
+                        h, rho = balances[j - n_errors]
+                        log_component = _log_beta_binomial(k, d, h if orientation[b] else 1.0 - h, rho)
+                    log_ordinary = np.logaddexp(log_ordinary, math.log(mass) + log_component)
+                log_ordinary += log_choose
+                for r in range(len(starts) - 1):
+                    if weights[g, r] == 0.0:
+                        continue
+                    pi = region_share[lib, r]
+                    artefact = pi / (d + 1.0)
+                    log_ordinary_part = math.log1p(-pi) + log_ordinary
+                    log_null = log_ordinary_part
+                    if artefact > 0.0:
+                        log_null = np.logaddexp(log_null, math.log(artefact))
+                    law[row, 0], law[row, 1], law[row, 2] = d, k, log_choose
+                    law[row, 3], law[row, 4], law[row, 5] = mode_probability, math.exp(log_ordinary_part), artefact
+                    law[row, 6], law[row, 7], law[row, 8] = log_null, 1.0 - pi, weights[g, r]
+                    row += 1
+
+        amplitude, capped[lib, 0] = _detection_amplitude(law, population_share, minimum, ceiling, target)
+        limits[lib, 0] = 2.0 * amplitude
+        limits[lib, 1], capped[lib, 1] = _detection_amplitude(law, 1.0, minimum, ceiling, target)
+    return limits, capped
 
 
 def _depth_cuts(depth, weight, classes):
@@ -1196,11 +1380,11 @@ def _classes(depth, cuts):
     return cls.astype(np.int64), max(len(labels), 1)
 
 
-def _fit(groups, regions, errors, balances, fractions, config):
+def _fit(groups, regions, errors, balances, fractions, config, minimum, ceiling, population_share, threshold):
     """Profiles of the libraries: groups holds each library's (region, orientation, depth, minor, weight) histogram
     rows, sorted by region; regions is the number of regions. Returns null[n], alternative[n, G], share[n, G], the
     null's mixture weights, the class counts, the bins (orientation, depth, minor, merged weight) and class labels of
-    each library and the null's artefact share and peak."""
+    each library, the null's artefact share and peak, and the report-only detection limits and cap flags."""
     n_lib = len(groups)
     bins, labels, counts, offsets, pair_offsets, pbs, pws = [], [], [], [0], [0], [], []
     region_start = np.zeros((n_lib, regions + 1), np.int64)
@@ -1227,17 +1411,23 @@ def _fit(groups, regions, errors, balances, fractions, config):
     alternative, share = (np.empty((n_lib, G)) for _ in range(2))
     artefact, peak = np.empty(n_lib), np.empty(n_lib)
     mix = np.empty((n_lib, int(classes.max(initial=1)) * Q))
+    offsets = np.asarray(offsets, np.int64)
+    orientation, depth, minor = column[0].astype(np.int64), column[1].astype(np.float64), column[2].astype(np.float64)
+    pair_offsets = np.asarray(pair_offsets, np.int64)
+    pair_bin = np.concatenate(pbs) if pbs else np.zeros(0, np.int64)
+    pair_weight = np.concatenate(pws) if pws else np.zeros(0)
+    region_shares = np.empty((n_lib, regions))
     _profiles(
-        np.asarray(offsets, np.int64),
-        column[0].astype(np.int64),
-        column[1].astype(np.float64),
-        column[2].astype(np.float64),
-        cls.astype(np.int64),
+        offsets,
+        orientation,
+        depth,
+        minor,
+        cls,
         classes,
         region_start,
-        np.asarray(pair_offsets, np.int64),
-        np.concatenate(pbs) if pbs else np.zeros(0, np.int64),
-        np.concatenate(pws) if pws else np.zeros(0),
+        pair_offsets,
+        pair_bin,
+        pair_weight,
         errors,
         balances,
         fractions,
@@ -1247,8 +1437,14 @@ def _fit(groups, regions, errors, balances, fractions, config):
         mix,
         artefact,
         peak,
+        region_shares,
     )
-    return null, alternative, share, mix, classes, bins, labels, artefact, peak
+    with bounded_team(n_lib):
+        limits, capped = _detection_limits(
+            offsets, orientation, depth, cls, region_start, pair_offsets, pair_bin, pair_weight,
+            errors, balances, mix, region_shares, minimum, ceiling, population_share, _power_noncentrality(threshold),
+        )
+    return null, alternative, share, mix, classes, bins, labels, artefact, peak, limits, capped
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1440,7 +1636,9 @@ def _assess(
         reason = "no eligible cells"
     else:
         grids, reason = _grids(error_rate, interval, config)
-    threshold = minimum = ceiling = None
+    threshold = minimum = ceiling = population_share = None
+    limits = np.full((n_samples, 2), np.nan)
+    capped = np.zeros((n_samples, 2), bool)
     if reason is None:
         errors, balances, fractions, minimum, ceiling = grids
         threshold = float(chi2.isf(2.0 * config.carrier_tail_level / (len(fractions) * n_samples), 1))
@@ -1449,8 +1647,14 @@ def _assess(
             tuple(column[offsets[s] : offsets[s + 1]] for column in (region, orientation, depth, minor, weight))
             for s in range(n_samples)
         ]
-        (null, alternative, alternative_share, mix, classes, bins, labels, artefact_share, artefact_peak) = _fit(
-            groups, collector.regions, errors, balances, fractions, config
+        eligible = collector.eligible > 0
+        # The segment collector uses partner == -1 for a sole carrier at the cohort carrier threshold.
+        private = np.bincount(cells[4][cells[5] == -1], minlength=n_samples)
+        population_share = float(np.median(private[eligible] / collector.eligible[eligible]))
+        (null, alternative, alternative_share, mix, classes, bins, labels, artefact_share, artefact_peak,
+         limits, capped) = _fit(
+            groups, collector.regions, errors, balances, fractions, config, minimum, ceiling, population_share,
+            threshold,
         )
         E, Q = len(errors), len(errors) + len(balances)
         for s in np.flatnonzero(np.isfinite(null)):
@@ -1491,6 +1695,11 @@ def _assess(
         error_fit=error_fit,
         artefact_share=artefact,
         artefact_peak=peak,
+        detection_limit_same_population=limits[:, 0],
+        detection_limit_divergent=limits[:, 1],
+        detection_limit_same_population_capped=capped[:, 0],
+        detection_limit_divergent_capped=capped[:, 1],
+        c_pop=population_share,
         observed_cells=collector.observed,
         eligible_cells=collector.eligible,
         eligible_windows=np.bincount(sample, weights=weight, minlength=n_samples),

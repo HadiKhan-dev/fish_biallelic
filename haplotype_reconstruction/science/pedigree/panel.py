@@ -21,7 +21,6 @@ import numpy as np
 from ...contracts.pedigree import CandidatePanel, SearchDiagnosticView
 from ...core import ties as tie_rules
 from ...core.errors import InvariantError
-from . import m1
 from .eligibility import ParentEligibility
 from .parameters import PedigreeParameters
 from .ties import tied_rank_probabilities
@@ -53,11 +52,12 @@ def robust_screen_values(
     config: PedigreeParameters,
 ) -> np.ndarray:
     """robust_screen with each child's per-chromosome M1 scores [C, P] of its eligible parents from
-    ``values_of(child, parents)`` (e.g. CompactM1.values), never a dense [C, N, N] array."""
+    ``values_of(child, parents)`` (e.g. CompactM1.values), never a dense [C, N, N] array. The softmax is each
+    chromosome's posterior over the identities at full strength (temperature 1, as every configuration likelihood:
+    ps03; 4.25 retires the 4.20 band's temperature with the band)."""
     panel = config.panel
     output = np.full((n_samples, n_samples), -np.inf, dtype=np.float64)
     weights = chromosome_weights(markers, config)
-    tempering = m1.temperature(markers, config)
     # Caller supplies the fixed genome-floor values; retained entries stay raw.
     for child in np.flatnonzero(eligibility.children):
         parents = np.flatnonzero(eligibility.parents[child])
@@ -67,7 +67,7 @@ def robust_screen_values(
         scores = values_of(child, parents)
         for contig in range(n_contigs):
             values = scores[contig]
-            centered = (values - np.max(values)) / tempering[contig]
+            centered = values - np.max(values)
             soft = np.exp(centered)
             soft /= np.sum(soft)
             soft = (1.0 - panel.chromosome_contamination) * soft + panel.chromosome_contamination / len(parents)

@@ -80,7 +80,15 @@ def run(
 
 
 def open_results(path: str | Path, *, checkpoints: str | Path | None = None) -> Results:
-    """Open typed readers for a finished or partial initialized run, without loading products."""
-    from ..results import Results
+    """Open typed readers for a finished or partial initialized run, without loading products.
 
+    The run folder's record-reuse state (``--reuse-records``) applies, as it does for the reading commands: the
+    records of reused stages are found under the sources the folder remembers, and nothing is written to the folder.
+    The state is pinned for this process, so the folder opened last decides it."""
+    from ..results import Results
+    from ..results.paths import RunPaths
+    from . import reuse
+
+    root = RunPaths.from_directory(path).checkpoints if checkpoints is None else Path(checkpoints).expanduser().resolve()
+    reuse.install(root, None, "read")
     return Results(path, checkpoints=checkpoints)

@@ -48,7 +48,7 @@ For each held-out fold, fit the other fold with the declared variational update 
 
 Implementation: [science/assembly/completion/crossfit.py](../../haplotype_reconstruction/science/assembly/completion/crossfit.py), [science/assembly/completion/dosage_statistics.py](../../haplotype_reconstruction/science/assembly/completion/dosage_statistics.py), [science/assembly/completion/observation.py](../../haplotype_reconstruction/science/assembly/completion/observation.py), [science/assembly/completion/support.py](../../haplotype_reconstruction/science/assembly/completion/support.py).
 
-Parameters by name: `max_iterations`, `minimum_iterations`, `elbo_absolute_tolerance`, `elbo_relative_tolerance`, `monotonic_tolerance`, `uniform_mix`, `log_floor`, `minimum_call_probability`, `minimum_carriers`, `UNIFORM_TOLERANCE`, `completion`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `max_iterations`, `minimum_iterations`, `elbo_absolute_tolerance`, `elbo_relative_tolerance`, `monotonic_tolerance`, `uniform_mix`, `minimum_call_probability`, `minimum_carriers`, `UNIFORM_TOLERANCE`, `completion`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L Q + sum_l (Q + C_l r_l^2)); O(N L K^2 + ...); O(N U^3). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -59,7 +59,7 @@ Compute outside-bin statistics as prefix plus suffix, assess founder separabilit
 
 Implementation: [science/assembly/completion/cavity_fill.py](../../haplotype_reconstruction/science/assembly/completion/cavity_fill.py), [science/assembly/completion/support.py](../../haplotype_reconstruction/science/assembly/completion/support.py).
 
-Parameters by name: `snps_per_bin`, `minimum_supporters`, `minimum_posterior_probability`, `uniform_mix`, `tie_tolerance`, `founder_identifiability_tolerance`, `minimum_observable_founder_separation`, `log_floor`, `completion`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `snps_per_bin`, `minimum_supporters`, `minimum_posterior_probability`, `uniform_mix`, `tie_tolerance`, `founder_identifiability_tolerance`, `minimum_observable_founder_separation`, `completion`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N K² L) scoring, with transient site tiles sized by the named storage parameter.
 
@@ -244,7 +244,7 @@ Cost and scope: O(S m K^2). These terms describe the unit’s work/storage dimen
 <a id="aj05"></a>
 ## aj05 Linker observation model (proxies, emission sites, pair codes, robust float32 logs)
 
-Build linkage proxies, selected emission sites and founder-pair codes, then float32 log emissions of the centred mixed likelihoods at the run's outlier rate against the cohort genotype law (4.21 A: no fixed robustness constant). Keep the model inputs separate from the join objective and from released hard calls. Proxy reduction is a proposal device, not replacement scientific evidence.
+Build linkage proxies, selected emission sites and founder-pair codes, then float32 log emissions of the centred mixed likelihoods under the [shared observation model](observation.md), with allele misreads in the retained branch and raw cohort likelihood in the redraw and the centering denominator. Keep the model inputs separate from the join objective and from released hard calls. Proxy reduction is a proposal device, not replacement scientific evidence.
 
 Implementation: [science/assembly/linker/emissions.py](../../haplotype_reconstruction/science/assembly/linker/emissions.py), [science/assembly/linker/proxies.py](../../haplotype_reconstruction/science/assembly/linker/proxies.py), [science/assembly/linker/em.py](../../haplotype_reconstruction/science/assembly/linker/em.py).
 

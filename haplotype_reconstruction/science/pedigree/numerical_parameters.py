@@ -83,13 +83,6 @@ class ScoringNumerics:
             ),
         },
     )
-    log_floor: float = field(
-        default=-60.0,
-        metadata={
-            "provenance": "PS11; log-relative M1 score floor of -60 nats for nonretained parent identities.",
-        },
-    )
-
     tiny: float = field(
         default=1e-280,
         metadata={
@@ -272,7 +265,6 @@ TRANSMISSION_SWITCH_FLOOR = SCORING_NUMERICS.transmission_switch_floor
 HALL_ULPS = SCORING_NUMERICS.hall_ulps
 HUB_MASS_TIE = SCORING_NUMERICS.hub_mass_tie
 SITE_POLYNOMIAL_THRESHOLD = SCORING_NUMERICS.site_polynomial_threshold
-LOG_FLOOR = SCORING_NUMERICS.log_floor
 
 TINY = SCORING_NUMERICS.tiny
 ORDER_MINIMUM_UNIT_WEIGHT = SCORING_NUMERICS.order_minimum_unit_weight

@@ -414,8 +414,8 @@ def _requested(
             cores=workers,
             file=None if contig_files is None else contig_files[c],
             identity=None if contig_files is None else dict(identities.exclusion)[c],
-            sample_rates=inputs.identities.sample_rates,
-            rate_at_top=inputs.identities.exclusion_rate_at_top,
+            sample_rates=inputs.identities.sample_rates, allele_misread=inputs.identities.allele_misread,
+            sample_rate_profile=inputs.identities.sample_rate_profile, rate_at_top=inputs.identities.exclusion_rate_at_top,
             sharing=inputs.identities.exclusion_sharing,
         )
         for c, log_weight in science.exclusion_contigs(request)
@@ -723,6 +723,8 @@ def _exclusion_task(
     file: CheckpointFile | None,
     identity: str | None,
     sample_rates: tuple[float, ...] = (),
+    sample_rate_profile: tuple[tuple[float, float], ...] = (),
+    allele_misread: float = 0.0,
     rate_at_top: tuple[bool, ...] = (),
     sharing: tuple[bool, ...] = (),
 ) -> Task:
@@ -737,7 +739,7 @@ def _exclusion_task(
             cores=cores,
             file=file,
             identity=identity,
-            sample_rates=sample_rates,
+            sample_rates=sample_rates, sample_rate_profile=sample_rate_profile, allele_misread=allele_misread,
             rate_at_top=rate_at_top,
             sharing=sharing,
         )
@@ -745,8 +747,8 @@ def _exclusion_task(
         TaskKey("pedigree", "exclusion", contig),
         exclusion.run_stored,
         args=(contig, evidence.file, evidence.identity, dyads, parameters, log_weight, sample_count),
-        kwargs=dict(file=file, identity=identity, sample_rates=tuple(sample_rates), rate_at_top=tuple(rate_at_top),
-                    sharing=sharing, correction=evidence.correction),
+        kwargs=dict(file=file, identity=identity, sample_rates=tuple(sample_rates), sample_rate_profile=sample_rate_profile,
+                    allele_misread=allele_misread, rate_at_top=tuple(rate_at_top), sharing=sharing, correction=evidence.correction),
         inputs=(RecordKey(contig, "evidence"),),
         outputs=(RecordKey(contig, exclusion.KEY),),
         resources=ResourceRequest(max_cores=cores),

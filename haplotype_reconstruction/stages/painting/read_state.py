@@ -20,7 +20,7 @@ from ...core.errors import InvariantError
 from ...engine.records import record_diagnostic
 from ...science.shared.read_loss import check_zero_loss
 from ...science.evidence.read_sharing import read_sharing
-from ...science.painting.parameters import READ_ACTION_MEMORY_FRACTION, PaintingParameters
+from ...science.painting.parameters import PaintingParameters
 from ...science.painting.read_inputs import ReadEmissionBuilder, split_minor
 from ...science.shared import reads
 from ...store.container import CheckpointFile
@@ -77,7 +77,9 @@ def _library_laws(file: CheckpointFile, evidence_identity: str, settings):
                              "read_detection, carried on the paintings' parameters)")
     info, counts, positions, depth = _count_inputs(file, evidence_identity)
     sharing = evidence_records.load_read_sharing(file, evidence_identity)
-    survival = reads.fit_survival(sharing, settings, z) if sharing is not None else reads.no_survival(settings)
+    median_gap = reads.median_evidence_gap(positions)
+    survival = (reads.fit_survival(sharing, settings, z, median_gap=median_gap)
+                if sharing is not None else reads.no_survival(settings))
     library, survivals, splits, strengths = reads.library_groups(
         depth, positions, str(info["contig"]), settings, read_sharing, z, map_work=threaded_each
     )
@@ -90,7 +92,8 @@ def _library_laws(file: CheckpointFile, evidence_identity: str, settings):
                                               sharing.edges, settings, z, map_work=threaded_each)
             laws[index] = selected
             strengths[index] = dict(strengths[index], zero_loss_check=check, applied_loss=selected.loss,
-                                    covariance_loss=law.fitted_loss)
+                                    covariance_loss=law.fitted_loss,
+                                    median_gap_survival=None if median_gap is None else float(law.overlap(median_gap)))
             if len(laws) == 1:
                 survival = selected
             else:
@@ -113,13 +116,16 @@ def contig_read_libraries(file: CheckpointFile, evidence_identity: str, paramete
                       bin_bp=None if strengths[k]["bin_bp"] is None else list(strengths[k]["bin_bp"]),
                       usable=int(strengths[k]["usable"]), applied_loss=strengths[k].get("applied_loss"),
                       covariance_loss=strengths[k].get("covariance_loss"),
-                      zero_loss_check=strengths[k].get("zero_loss_check"))
+                      zero_loss_check=strengths[k].get("zero_loss_check"), carry_bp=law.carry_bp,
+                      law="exponential" if law.carry_bp is not None else ("overlap" if law.status == "fitted" else "none"),
+                      median_gap_survival=strengths[k].get("median_gap_survival"))
                  for k, law in enumerate(laws)]
     splits = [dict(split, sizes=list(split["sizes"]), parts_max_z=list(split["parts_max_z"]),
                    parts_status=list(split["parts_status"])) for split in splits]
 
     def law_payload(law):
-        return dict(grid=law.grid, weights=law.weights, loss=law.loss, status=law.status, fitted_loss=law.fitted_loss)
+        return dict(grid=law.grid, weights=law.weights, loss=law.loss, status=law.status, fitted_loss=law.fitted_loss,
+                    carry_bp=law.carry_bp)
 
     setup = dict(
         library=library, survival=law_payload(survival),
@@ -188,7 +194,8 @@ def effective_painting(parameters: PaintingParameters, calibration) -> PaintingP
     if parameters.read_classes == 1:
         return parameters
     parameters = replace(parameters, foreign_read_share=calibration.get("foreign_read_share",
-                                                                         parameters.foreign_read_share))
+                                                                         parameters.foreign_read_share),
+                         sample_read_shares=tuple(calibration.get("sample_read_shares", ())))
     if calibration.get("read_state", READ_STATE_ON) != READ_STATE_ON:
         return replace(parameters, read_classes=1)
     # the run's family-wise detection threshold z*, which every read-state builder of the run uses
@@ -207,6 +214,8 @@ def stage_builder(
     label_correlation: float | None = None,
     read_setup=None,
     corrected_rows: tuple[int, ...] = (),
+    allele_misread: float = 0.0,
+    donor_weights: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray] | None = None,
 ) -> Callable:
     """The emission builder of one contig's painting: ``base`` unchanged when ``parameters.read_classes`` is 1 (no read
     state), else the read-state builder with 2 minor + 3 = read_classes classes over ``base``'s emissions. Its inputs
@@ -264,24 +273,10 @@ def stage_builder(
            if corrected_rows and parameters.foreign_read_share else "")
     )
     # Table chunks use the ordered map. Site kernels use the ambient team.
+    operational_share = parameters.sample_read_shares or parameters.foreign_read_share
     return ReadEmissionBuilder(base, counts, positions, survival, error_rate, covering, cohort, minor, settings,
                                confidence_correlation, library, survivals, map_work=threaded_each,
                                unit_batches=unit_batches, label_correlation=label_correlation,
-                               foreign_read_share=parameters.foreign_read_share, action_bytes=_action_bytes(),
-                               corrected_rows=corrected_rows)
-
-
-def _action_bytes() -> int | None:
-    """The compiled-action memory of this run's builders (ReadEmissionBuilder.compiles): READ_ACTION_MEMORY_FRACTION of
-    the run's memory limit (the job's memory capacity, or the configured limit when lower); None (always compile)
-    where no limit can be read. A capacity, not the live usage, so the route of a unit is the same at every point of
-    the run on one allocation."""
-    from ...engine.memory import current_governor
-    from ...engine.runtime import memory_pressure
-
-    pressure = memory_pressure()
-    limit = None if pressure is None else pressure[1]
-    governor = current_governor()
-    if governor is not None:
-        limit = governor.limit if limit is None else min(limit, governor.limit)
-    return None if limit is None else int(READ_ACTION_MEMORY_FRACTION * limit)
+                               foreign_read_share=operational_share,
+                               corrected_rows=corrected_rows, allele_misread=allele_misread,
+                               donor_weights=donor_weights)

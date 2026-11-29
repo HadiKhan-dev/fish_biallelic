@@ -1,4 +1,8 @@
-"""Assign contig owners to lanes and rebalance their CPU leases."""
+"""Assign contig owners to lanes and rebalance their CPU leases.
+
+Solo widening uses the ordinary lease when only one task can run. Contig
+lane sizing determines the number of lanes and the straggler team cap.
+"""
 
 from __future__ import annotations
 
@@ -156,11 +160,14 @@ class LaneAuthority:
         if not self.state.lock.acquire(False):
             return
         try:
-            for owner in owners:
-                if owner not in self.owners and not self._register(owner):
-                    break
+            self._announce(owners)
         finally:
             self.state.lock.release()
+
+    def _announce(self, owners: Iterable[str | None]) -> None:
+        for owner in owners:
+            if owner not in self.owners and not self._register(owner):
+                break
 
     def refresh(self) -> None:
         for index in sorted(self.owners.values()):
@@ -225,7 +232,14 @@ class LaneAuthority:
             group.admission.release()
         self.refresh()
 
-    def reconcile(self, needed: set[str | None], results: Container[TaskKey]) -> None:
+    def reconcile(
+        self, needed: set[str | None], results: Container[TaskKey], *, ready: Iterable[str | None] = ()
+    ) -> None:
+        """Retire finished owners and announce ready peers in the same lease update.
+
+        An empty lane with ready work counts as acquiring before any worker
+        can borrow the CPUs released by the preceding owner.
+        """
         if not self.state.lock.acquire(False):
             return
         try:
@@ -244,6 +258,7 @@ class LaneAuthority:
                     if self.state.proportional:
                         self.state.weights[index] = 0.0
                     del self.owners[owner]
+            self._announce(ready)
         finally:
             self.state.lock.release()
         self.refresh()

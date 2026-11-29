@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ...contracts.source import ContigReads
 from ...core.concurrency import threaded_each
-from ...engine.cpu import thread_team
+from ...engine.cpu import CpuBudget, budget_context, thread_team
 from ...science.evidence.parameters import EvidenceParameters
 from ...science.evidence.run import prepare_contig
 from ...store.protocol import NumericalPolicy, bind_payload_identity, cached_payload_identity, payload_identity
@@ -71,10 +71,18 @@ def run_contig(
         reads = source.reads(contig, team)
         ref, alt, _ = source.site_alleles(contig, reads.positions[:1])
         reversed_alleles = _search_alleles_reversed(ref, alt)
+    def cohort_windows(function, windows):
+        # The 116-library TroMau contigs used 85% of two seats in the
+        # archived exact LOO replay. Wider leases stall on tile gathering.
+        if reads.n_samples <= 128 and len(windows) <= 84:
+            with thread_team(cap=2) as width, budget_context(CpuBudget.fixed(width)):
+                return threaded_each(function, windows)
+        return threaded_each(function, windows)
+
     with thread_team(default=team):
         prepared = prepare_contig(
-            reads, parameters, team, map_work=threaded_each, reverse=source.reverse,
-            search_alleles_reversed=reversed_alleles,
+            reads, parameters, team, map_work=threaded_each, map_cohort=cohort_windows,
+            reverse=source.reverse, search_alleles_reversed=reversed_alleles,
         )
     # Pair-backed output no longer owns coded raw count rows. Release the input
     # before publication; dense fallback rows remain alive through prepared.

@@ -120,9 +120,10 @@ OVERLOADS = {
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.float64,
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            _F3, _F1, _F1, _F2, _F2, _F1,
+            _F3, _F1, _F1, _F2, _F2, _F1, _F3,
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
+            types.float64,
         ),
     ),
     "read_source_kernels._backward": tuple(
@@ -204,6 +205,7 @@ OVERLOADS = {
         types.float64,
         types.float64,
         types.Array(types.float64, 1, "C"),
+        types.float64,
     ),),
     "sources._hamming_contract": (
         (

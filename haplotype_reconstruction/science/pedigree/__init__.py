@@ -5,5 +5,5 @@ Uses science.painting.api: background_alt_frequency, state_alt_probabilities
 Uses science.painting.api: mix_window
 Uses science.painting.api: informative_sites, design_weights, swap_classes
 Uses science.painting.api: TAPE, apply_bin, empty_tape
-Uses science.painting.api: donor_ratio
+Uses science.painting.api: configuration_weights, donor_arrival_weights, donor_ratio
 """

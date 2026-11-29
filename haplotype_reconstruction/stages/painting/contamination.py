@@ -237,11 +237,14 @@ def corrected_evidence_with_rows(
 ) -> tuple[ContigEvidence, tuple[int, ...]]:
     """Return corrected evidence and the sample indices whose likelihoods were replaced.
 
-    The donor law uses the donor's painted genotype, or its likelihood row where unpainted.
+    The donor law uses the donor's painted genotype, or its likelihood row scored under the painting's
+    observation law where unpainted. The replacement rows hold raw GLs for subsequent scoring.
     Derive the evidence record identity here when correction needs it and the caller lacks it.
     """
     from ..evidence import records as evidence_records
     from . import records as painting_records
+    from ...science.shared.cohort import gather_laws, painting_cohort
+    from ...science.shared.observation import background_likelihoods
 
     _, product = decision(store, manifest)
     flagged = np.flatnonzero(np.asarray(product["flagged"], dtype=bool))
@@ -267,28 +270,35 @@ def corrected_evidence_with_rows(
         painting = painting_records.load(file, fine.identity, emissions=False)
         if painting is None:
             raise InvariantError(f"{contig}: the donor law requires the contig's painting")
+        cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
         painted = science.painted_genotypes(
             painting, np.asarray(evidence.positions), rows=donors, search_alleles_reversed=reflect,
         )
     likelihoods = np.array(gather_likelihoods(evidence.likelihoods, slice(None)), dtype=np.float64)
-    all_counts = np.asarray(
-        evidence_records.load_arrays(file, ("counts",), expected_identity=evidence_identity)["counts"]
-    )
-    for i in flagged:
-        counts = all_counts[i]
-        alt = counts[:, 0 if reflect else 1].astype(np.int64)
-        depth = counts.sum(axis=1, dtype=np.int64)
-        q = science.leave_one_out_frequency(alt, depth, fraction_sum, observed_count)
-        if donor[i] >= 0:
-            j = int(donor[i])
-            q = science.donor_frequency(
-                painted[donors.index(j)], float(product["error"][j]), likelihoods[j, :, ::genotype_step], q,
-            )
-            alpha, error = float(product["donor_alpha"][i]), float(product["donor_error"][i])
-        else:
-            alpha, error = float(product["alpha"][i]), float(product["error"][i])
-        corrected = science.corrected_likelihoods(alt, depth, error, float(product["heterozygote"][i]), alpha, q)
-        likelihoods[i] = corrected[:, ::genotype_step]
+    # Only flagged samples use counts. Keep the replacement order because a donor's fallback can read an earlier
+    # corrected likelihood row.
+    with evidence_records.open_arrays(file, ("counts",), expected_identity=evidence_identity) as arrays:
+        source = arrays["counts"]
+        columns = np.arange(source.shape[1], dtype=np.int64)
+        for i in flagged:
+            counts = source.gather(slice(i, i + 1), columns)[0]
+            alt = counts[:, 0 if reflect else 1].astype(np.int64)
+            depth = counts.sum(axis=1, dtype=np.int64)
+            q = science.leave_one_out_frequency(alt, depth, fraction_sum, observed_count)
+            if donor[i] >= 0:
+                j = int(donor[i])
+                background = background_likelihoods(
+                    likelihoods[j:j + 1], gather_laws(cohort, columns, slice(j, j + 1)),
+                )[0]
+                q = science.donor_frequency(
+                    painted[donors.index(j)], float(product["error"][j]), likelihoods[j, :, ::genotype_step], q,
+                    background, epsilon=painting.robustness_epsilon, allele_misread=painting.allele_misread,
+                )
+                alpha, error = float(product["donor_alpha"][i]), float(product["donor_error"][i])
+            else:
+                alpha, error = float(product["alpha"][i]), float(product["error"][i])
+            corrected = science.corrected_likelihoods(alt, depth, error, float(product["heterozygote"][i]), alpha, q)
+            likelihoods[i] = corrected[:, ::genotype_step]
     return replace(evidence, likelihoods=likelihoods), tuple(flagged.tolist())
 
 

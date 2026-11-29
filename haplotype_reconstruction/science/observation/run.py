@@ -20,6 +20,7 @@ from ..discovery.api import BlockEvidence, discover_block
 from ..discovery.parameters import DiscoveryParameters
 from .estimate import rate_grid
 from .parameters import ObservationParameters
+from ..shared.observation import background_likelihoods
 from .pilot import decode_units
 
 __all__ = ["PilotFit", "pilot_fit"]
@@ -53,7 +54,7 @@ def pilot_fit(
     if not evidence.informative or evidence.cohort is None:
         return empty
     rate = float(observation.strict_outlier_rate)
-    fitted = discover_block(evidence, discovery, outlier_rate=rate, threads=threads, map_work=map_work)
+    fitted = discover_block(evidence, discovery, outlier_rate=rate, allele_misread=observation.allele_misread, threads=threads, map_work=map_work)
     rows = 0 if fitted is None else int(fitted.latent.shape[0])
     if rows == 0:
         return empty
@@ -62,13 +63,14 @@ def pilot_fit(
     likelihoods = gather_likelihoods(evidence.likelihoods, slice(None))[:, kept]
     units, cells = decode_units(
         likelihoods,
-        evidence.cohort[kept],
+        background_likelihoods(likelihoods, evidence.cohort[:, kept]),
         observed,
         np.asarray(fitted.latent, np.int8),
         snps_per_bin=discovery.model.snps_per_bin,
         unknown_penalty=discovery.model.unknown_copy_penalty,
         switch_penalty=discovery.model.switch_penalty,
         decode_rate=rate,
+        allele_misread=observation.allele_misread,
         grid=grid,
     )
     enough = cells >= observation.minimum_unit_cells

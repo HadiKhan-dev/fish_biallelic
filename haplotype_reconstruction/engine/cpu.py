@@ -1,4 +1,9 @@
-"""Own CPU budgets, seats, leases and thread-local team claims."""
+"""Own CPU budgets, seats, leases and thread-local team claims.
+
+Solo widening uses a live boundary to claim free CPUs up to the task's
+maximum. A new contender can take those CPUs after the owning thread gives
+them back at a boundary. In-flight kernels and nested children retain their claims.
+"""
 
 from __future__ import annotations
 

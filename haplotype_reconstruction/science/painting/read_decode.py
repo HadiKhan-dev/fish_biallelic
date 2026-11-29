@@ -28,9 +28,15 @@ from .fidelity import (
 )
 from .read_chain import read_chain_kernel, read_viterbi_kernel, track_pair_maps
 from .read_factor import swap_classes
-from .read_operator import compiled_own_block, empty_tape, own_projection
+from .read_operator import compiled_own_block, dense_walk, empty_tape, own_projection
 
 __all__ = ["ReadEmissions", "chain_statistics", "label_paths", "decode_candidates", "release_posteriors"]
+
+# A batch whose read state carries the foreign axis keeps its bin actions as a site tape (painting.read_operator), and
+# the chain kernels walk a bin's sites for every track pair in every pass (about 100 sites a bin on the release
+# benchmark's designs). Below this size its decoders apply dense per-pair bin matrices compiled once from the same tape
+# (read_operator.dense_walk), equal to the walk up to rounding; larger batches keep the walk.
+DENSE_READ_BYTES = 16 << 30
 
 
 @dataclass(frozen=True)
@@ -131,6 +137,28 @@ class ReadEmissions:
             bypass[:] = batch.bypass
         return ReadEmissions(raw, read, log, own, self.minor, read_shift=shift, operator=operator, bypass=bypass)
 
+    @cached_property
+    def _dense(self):
+        """(read, read_log) with the foreign axis's bin actions as dense float64 matrices, or None (no tape, a
+        compiled batch, a tape whose sample axis differs from the emissions', or above DENSE_READ_BYTES)."""
+        if self.operator is None:
+            return None
+        tape, exponent, initial = self.operator
+        if not tape[0].size or tape[12].shape[0] != self.raw.shape[0]:
+            return None
+        samples, pairs, bins, width = tape[12].shape[0], len(tape[2]), len(tape[0]), initial.shape[1]
+        if samples * pairs * bins * width * width * 8 > DENSE_READ_BYTES:
+            return None
+        matrices, gauge = dense_walk(tape, exponent)
+        return matrices, self._read_log + gauge
+
+    def dense_chain_inputs(self):
+        """chain_inputs with dense bin matrices when the batch qualifies (_dense): the painting decoders' route."""
+        read, read_log, initial, perm, tape, exponent = self.chain_inputs()
+        if self._dense is not None:
+            read, read_log = self._dense
+        return read, read_log, initial, perm, tape, exponent
+
     def chain_inputs(self):
         """The bin action's storage and the track-oriented chain's full class axis."""
         if self.operator is None:
@@ -158,7 +186,7 @@ def chain_statistics(emissions: ReadEmissions, tracks, capable, theta, a, b, eli
     capable = np.ascontiguousarray(capable, dtype=np.int64)
     n_labels = len(capable)
     unordered, swap = _maps(tracks, n_labels)
-    read, logs, entry, perm, tape, exponent = emissions.chain_inputs()
+    read, logs, entry, perm, tape, exponent = emissions.dense_chain_inputs()
     result = read_chain_kernel(
         np.ascontiguousarray(structured_emissions(emissions.raw, tracks)),
         read, logs, unordered, swap, perm, entry,
@@ -180,7 +208,7 @@ def _label_paths(emissions, model, capable, reverse, tie, *, both):
     capable = np.ascontiguousarray(capable, dtype=np.int64)
     unordered, swap = _maps(tracks, len(capable))
     # the read matrices in their own bin order in both conventions (the kernel reads the mirrored bin)
-    read, logs, entry, perm, tape, exponent = emissions.chain_inputs()
+    read, logs, entry, perm, tape, exponent = emissions.dense_chain_inputs()
     if both or not reverse:
         expanded = structured_emissions(emissions.raw, tracks)
         theta = model.theta
@@ -217,12 +245,12 @@ def decode_candidates(emissions: ReadEmissions, model, capable, local_keys, name
 
 
 def release_posteriors(emissions: ReadEmissions, model, capable, paths, other_paths, public_ids, local_keys, *,
-                       errors: bool = False):
+                       errors: bool = False, genotypes=None):
     """fidelity.release_posteriors from the read-state forward-backward."""
     tracks = track_states(capable)
     *_, masses = chain_statistics(
         emissions, tracks, capable, model.theta, model.entry, model.exit,
-        np.ones(emissions.raw.shape[0], dtype=np.bool_), want_masses=True, label_masses=bool(errors),
+        np.ones(emissions.raw.shape[0], dtype=np.bool_), want_masses=True, label_masses=bool(errors), emission_masses=genotypes is not None,
     )
     width = len(capable) * len(capable)
     qf, qaf = masses_from_pairs(
@@ -231,8 +259,18 @@ def release_posteriors(emissions: ReadEmissions, model, capable, paths, other_pa
         np.left_shift(np.int64(1), other_paths.astype(np.int64)),
         np.ascontiguousarray(public_ids), np.ascontiguousarray(local_keys),
     )
-    if not errors:
-        return qf, qaf
-    u, v = label_errors(np.ascontiguousarray(masses[:, width:]), np.ascontiguousarray(paths, dtype=np.int32),
-                        np.ascontiguousarray(local_keys, dtype=np.int32))
-    return qf, qaf, u, v
+    out = (qf, qaf)
+    if errors:
+        u, v = label_errors(
+            np.ascontiguousarray(masses[:, width:2 * width]), np.ascontiguousarray(paths, dtype=np.int32),
+            np.ascontiguousarray(local_keys, dtype=np.int32),
+        )
+        out += (u, v)
+    if genotypes is not None:
+        from .donor_law import label_occupancy
+        from .genotype_laws import dosage_laws
+
+        # The redraw law's dosages and the donor law's label occupancies from the same emission-label pair masses.
+        emitted = masses[:, (1 + int(errors)) * width:]
+        out += ((dosage_laws(emitted, *genotypes), label_occupancy(emitted, len(genotypes[1])).astype(np.float32)),)
+    return out

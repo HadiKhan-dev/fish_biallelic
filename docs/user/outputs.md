@@ -434,7 +434,7 @@ fields of the linked records, in declaration order.
 | `omitted` | Object: each omitted contig and the reason |
 | `reach` | The material statement: U, the units and the regime cut values ([`TierReach`](../reference/records.md#pedigreetierreach)) |
 | `birth_order` | The birth-order layer's sweeps, the full fit's chain diagnostics (raised weight references, guarded recomputes) and how often the joint read restricted children to the consensus birth order ([`BirthOrderRecord`](../reference/records.md#pedigreebirthorderrecord)) |
-| `exclusion` | The count evidence's model and coverage: `model`, `alpha`, `unresolved_rate_samples` (samples whose outlier rate sits at the top of the calibration grid; their exclusion dyads never certify), `conditional_on_supported_edge_directions`, `candidate_dyads`, `contigs`, `status` and the further fields of [`ExclusionSummary`](../reference/records.md#pedigreeexclusionsummary) that are present |
+| `exclusion` | The count evidence's model and coverage: `model`, `alpha`, `unresolved_rate_samples` (samples whose fitted outlier rate is at least 0.03, the former grid maximum. Their exclusion dyads never certify), `conditional_on_supported_edge_directions`, `candidate_dyads`, `contigs`, `status` and the further fields of [`ExclusionSummary`](../reference/records.md#pedigreeexclusionsummary) that are present |
 | `eligibility` | The unrestricted candidate universe; it states that no sample metadata or parentage truth was used ([`EligibilityRecord`](../reference/records.md#pedigreeeligibilityrecord)) |
 | `sibling_guard` | Edges tested and withheld by the sibling-as-parent guard and the family transmission vote ([`GuardSummary`](../reference/records.md#pedigreeguardsummary)) |
 | `painted_junctions_per_morgan` | Report-only working-map painting fragmentation: `median`, `minimum`, `maximum` over samples and `definition` |
@@ -545,7 +545,7 @@ and identity columns are listed in their own sections.
 
 | Table | Columns |
 |---|---|
-| `quality/samples.csv` | `contig`, `sample`, `observed_cells`, `eligible_cells`, `eligible_windows`, `minor_cells`, `near_private_cells`, `lrt`, `foreign_fraction`, `foreign_share`, `artefact_share`, `artefact_peak`, `heterozygote_fit`, `heterozygote_dispersion`, `error_fit`, `flagged` |
+| `quality/samples.csv` | `contig`, `sample`, `observed_cells`, `eligible_cells`, `eligible_windows`, `minor_cells`, `near_private_cells`, `lrt`, `foreign_fraction`, `foreign_fraction_at_ceiling`, `detection_floor`, `detection_limit_same_population`, `detection_limit_same_population_capped`, `detection_limit_divergent`, `detection_limit_divergent_capped`, `c_pop`, `foreign_share`, `artefact_share`, `artefact_peak`, `heterozygote_fit`, `heterozygote_dispersion`, `error_fit`, `flagged` |
 | `quality/segments.csv` | `contig`, `sample`, `partner`, `start`, `end`, `events`, `cells`, `minor_read_fraction`, `partner_minor_read_fraction` |
 | `painting/sample_segments.csv` | `contig`, `sample`, `component`, `track`, `start`, `end`, `status`, `label`, `rows` |
 | `painting/label_continuity.csv` | `contig`, `component`, `atomic_span`, `position`, `row_a`, `row_b`, `score_gain_switches`, `painted_switch_change`, `winners`, `losers`, `winners_ato_b`, `winners_bto_a`, `identity` |
@@ -898,16 +898,36 @@ The approximate conditional p-value is invalid against regional depth-intensity 
 simulations with regional depth variation gave p = .0047 and .0066). The scan feeds only this report.
 See [read sharing in evidence](../methods/evidence.md#read-sharing-diagnostic).
 
-`painting/calibration.json` contains the run's `robustness_epsilon`, `divisor`, and
-`site_correlation`, the per-contig and pooled objectives, and task durations in seconds.
-`painting/calibration_robustness.csv` has `contig`, `robustness_epsilon`, `log_likelihood`,
-and `selected`. `painting/calibration_divisor.csv` has `contig`, `divisor`, `fold`,
-`log_predictive_density`, `cells`, and `selected`. The pooled rows use `contig=RUN`
-and `fold=-1`. Single-value grids skip fitting and have empty objective tables;
-the specified values still appear in the JSON and `painting_model.csv`.
+`painting/calibration.json` contains the common outlier rate (`robustness_epsilon`), the sample rates
+(`sample_rates` in `sample_ids` order), and the shared misread rate (`allele_misread`). The
+observed-information correlation (`eps_d_correlation`), the two starts and their rate-space scores,
+and the between-start agreement describe the joint fit. `sandwich` reports conditional sampling
+intervals and standard errors with all libraries clustered together by genomic block within each contig.
+`allele_misread_se` repeats the misread standard error at the 1,000-marker scale.
+`allele_misread_at_bound` and `epsilon_at_bound` flag active bounds. A boundary rate has no sandwich
+standard error. Its nominal one-sided 95% interval under the independent-cell likelihood appears
+under `boundary_profile`, with `d` for misread and `epsilon` for the common outlier rate. The endpoint
+uses `2 × ΔNLL = 2.70554`. Coverage can be far below nominal with shared reads. The round-2 stress
+case put an upper bound of 18.13% on coverage of the misread interval.
+An unresolved split (`unresolved`) keeps the better-NLL rates for downstream work. Each pair of
+endpoints in `sample_rate_profile` gives the library's conditional likelihood range at the same
+deviance, with misread and other library rates fixed. A11 requires a crossing across both
+libraries' ranges. It withholds certificates for dyads involving a library flagged in
+`sample_rate_unresolved` or `sample_rate_at_top`, which flags ranges reaching `exclusion_epsilon_flag`.
+The record also includes
+the pilot rate and reference fold timings.
+The two painting strengths (`confidence_divisor` and `path_divisor`) and their corresponding
+correlations are published with the divisor objectives and durations.
+`painting/calibration_divisor.csv` has `contig`, `divisor`, `fold`,
+`log_predictive_density`, `path_score`, `cells`, `selected` and `selected_path`. The pooled rows
+use `contig=RUN` and `fold=-1`. Only the calibration without the read state fits divisors (from
+`divisor_grid`). With the read state both divisors are fixed settings, so the divisor table has its
+header only. A single-value grid also skips fitting. The values in use always appear in the JSON
+and `painting_model.csv`.
 `painting/calibration.json` records the run's `foreign_read_share` and its mode
 under `foreign_read_share_profile`. Estimated profiles include the evaluated shares,
 pooled and per-sample log likelihood differences from zero, and contig timings.
 `painting/calibration_share.csv` presents the evaluated profiles and selected share,
 with an empty sample ID for pooled rows. A declared value has a selected row.
-`painting_model.csv` also includes `EmissionDivisor`, the run's full-reference-window divisor.
+`painting_model.csv` also includes `EmissionDivisor` and `PathDivisor`, the run's confidence and path
+divisors per full reference window.

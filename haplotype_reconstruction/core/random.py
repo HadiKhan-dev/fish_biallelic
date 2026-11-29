@@ -54,6 +54,7 @@ STREAMS = (
     "simulation.read_batch",  # reads.py: a sample's read batches after the first (seed, sample index, batch as key)
     "simulation.sample_region",  # reads.py: one stream per sample for its regional depth factors
     "simulation.injected_outliers",  # injection.py: one stream per sample from the contig's task seed (gate G1i)
+    "simulation.sample_misread",  # reads.py: per-allele misread flips, one stream per sample (4.25 item 8 recovery)
     "simulation.exogenous_reads",  # reads.py: a sample's other-species reads on one contig (contig seed, index)
     "simulation.exogenous_level",  # source.py: a sample's genome-wide exogenous share (generating seed, sample id key)
     "simulation.contamination_level",  # reads.py: a library's contamination share and donor (generating seed, id key)
@@ -118,6 +119,8 @@ def stream(name: str, *, seed: int | None = None, key: Any = _UNSET, index: int 
         return np.random.default_rng(np.random.SeedSequence([int(seed), 5_000_000, int(index)]))
     if name == "simulation.injected_outliers":
         return np.random.default_rng(np.random.SeedSequence([int(seed), 6_000_000, int(index)]))
+    if name == "simulation.sample_misread":
+        return np.random.default_rng(np.random.SeedSequence([int(seed), 6_500_000, int(index)]))
     if name == "simulation.exogenous_reads":
         # Keep this stream separate from pedigree.order.chain, which uses 8_000_000.
         return np.random.default_rng(np.random.SeedSequence([int(seed), 13_000_000, int(index)]))

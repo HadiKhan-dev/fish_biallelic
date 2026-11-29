@@ -1,5 +1,7 @@
 # Local panel selection
 
+The path search and context refits use dosage likelihoods under the [shared observation model](observation.md), with the pilot outlier rate and the shared allele-misread probability.
+
 Selection refits local copying panels with a regularised dictionary objective, then repeats the declared context rounds using assembly-derived proposals. Context can rescue a release only through its explicit witness. N is samples, L block sites, K panel rows, F context rows and S copying states. The bounded search and fixed round schedule do not establish global optimality.
 
 The sections below identify semantic units, not separately configurable pipeline steps. [Outputs](../user/outputs.md), [record contracts](../reference/records.md) and [costs](../developer/costs.md) describe their public boundaries.

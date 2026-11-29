@@ -49,6 +49,16 @@ def site_likelihood(gl, coefficient, first_alt, second_alt, mismatch):
     return 3.0 * (gl[0] * p0 + gl[1] * p1 + gl[2] * p2)
 
 
+@kernel(overloads=OVERLOADS["forward.pair_site_likelihood"], cache=True, inline="always", nogil=True)
+def pair_site_likelihood(gl, coefficient, first_alt, second_alt, mismatch, repeated_named):
+    """Condition both copies of a named founder on the same physical allele."""
+    if repeated_named and 0.0 < first_alt < 1.0:
+        ref = site_likelihood(gl, coefficient, 0.0, 0.0, mismatch)
+        alt = site_likelihood(gl, coefficient, 1.0, 1.0, mismatch)
+        return (1.0 - first_alt) * ref + first_alt * alt
+    return site_likelihood(gl, coefficient, first_alt, second_alt, mismatch)
+
+
 def child_coefficients(gl: np.ndarray, mismatch: float) -> np.ndarray:
     """float64 [N, M, 3]: L(a, b) = c0 + c1 (a + b) + c2 a b for transmitted ALT probabilities a, b."""
     g0, g1, g2 = gl[:, :, 0], gl[:, :, 1], gl[:, :, 2]
@@ -118,7 +128,8 @@ def _common_products(
                 for slot in range(site_start[child, block], site_stop[child, block]):
                     site = site_index[slot]
                     a, b = state_alt[first, site], state_alt[second, site]
-                    value = site_likelihood(child_gl[child, site], coefficient[child, site], a, b, mismatch)
+                    value = pair_site_likelihood(child_gl[child, site], coefficient[child, site], a, b, mismatch,
+                                                 first == second)
                     if value <= 0.0:
                         product = 0.0
                         break
@@ -158,12 +169,13 @@ def _fill_named_first_products(
                 stable = True
                 for slot in range(site_start[child, block], site_stop[child, block]):
                     site = site_index[slot]
-                    value = site_likelihood(
+                    value = pair_site_likelihood(
                         child_gl[child, site],
                         coefficient[child, site],
                         state_alt[first, site],
                         state_alt[second, site],
                         mismatch,
+                        first == second,
                     )
                     if value <= 0.0:
                         product = 0.0
@@ -485,22 +497,13 @@ class ChildTerms:
         self.batch = min(children, cache_children) if cache_children else children
         # the read state's class-transfer cache (class_cache): one child batch within CLASS_TRANSFER_CACHE_BYTES, the
         # batch then shared with the scalar caches; none when one child's would not fit (scored per site)
-        class_bytes = bins * states * states * self.n_classes * self.n_classes * 8 if self.n_classes > 1 else 0
-        # Only the fixed-width own block admits a class matrix per state pair. The extended
-        # chain keeps its O(C^2 + K) gap and ratio descriptors at each observed slot.
         fixed_width = self.read_operator.shape[1] == self.read_operator.shape[2]
-        self.class_cached = fixed_width and 0 < class_bytes <= CLASS_TRANSFER_CACHE_BYTES
+        class_bytes = bins * states * states * self.n_classes * self.n_classes * 8 if fixed_width and self.n_classes > 1 else 0
+        self.class_cached = 0 < class_bytes <= CLASS_TRANSFER_CACHE_BYTES
         if self.class_cached:
             self.batch = max(1, min(self.batch, CLASS_TRANSFER_CACHE_BYTES // class_bytes))
-        # Dense reuse for short structured vectors, with bounded foreign width relative to the own block.
-        # Wider chains keep structured gap actions, so the cache never adds a fourth power of founder count.
-        compact_width = self.n_classes <= 2 * self.read_operator.shape[1]
         self.trio_batch = self.batch
-        self.trio_class_cached = self.class_cached or (
-            not fixed_width and compact_width and 0 < class_bytes <= CLASS_TRANSFER_CACHE_BYTES
-        )
-        if self.trio_class_cached:
-            self.trio_batch = max(1, min(self.batch, CLASS_TRANSFER_CACHE_BYTES // class_bytes))
+        self.trio_class_cached = self.class_cached
 
     def common(self, projection: Projection, child_start: int, child_stop: int):
         """The cached emission products of a child batch, or None without a cache."""

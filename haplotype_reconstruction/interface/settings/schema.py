@@ -441,6 +441,12 @@ class SimulationReadsSection:
         "most 0.19); clustered (runs of five consecutive sites); misspecified (half forced heterozygous).",
         ("uniform", "heterogeneous", "clustered", "misspecified"),
     )
+    allele_misread: float = setting(
+        0.0, "float",
+        "Validation only: probability that each of the two alleles generating a sample's reads at a site is flipped "
+        "before the reads are drawn, independently per allele (the observation model's allele misread); truth keeps "
+        "the original alleles.",
+    )
 
 
 

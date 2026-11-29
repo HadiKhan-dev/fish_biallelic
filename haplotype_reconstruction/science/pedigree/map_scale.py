@@ -223,7 +223,7 @@ def _sum_at(shape: tuple[int, ...], index: tuple[np.ndarray, ...], values: np.nd
 
 
 def fit(frames: Frames, coordinate_maps: Mapping[int, ChromosomeGeneticMap] | None, p: MapScaleParameters,
-        material: MaterialParameters, *, positions_scale: float = 1.0) -> MapScaleFit | None:
+        material: MaterialParameters, *, positions_scale: float = 1.0, claim_threads=None) -> MapScaleFit | None:
     """Fit er on ``frames`` (positions already in the chain's coordinate: bp, or file-map pseudo-bp) and apply the
     gate. ``coordinate_maps``: per contig index, the working map that places frames on the material axis (None: the
     positions are file-map pseudo-bp, whose Morgans are position / (100 positions_scale))."""
@@ -233,6 +233,8 @@ def fit(frames: Frames, coordinate_maps: Mapping[int, ChromosomeGeneticMap] | No
     grid_fine = p.rate_grid_values()
     grid = p.error_run_grid()
     deltas = np.asarray(p.misfit_weights, dtype=np.float64)
+    if claim_threads is not None:
+        claim_threads()
     ll_p1 = frame_loglik(offsets, pos, em, entry, grid_fine, deltas)
     delta = float(deltas[argmax_refined(ll_p1.sum(axis=0), grid_fine)[1]])
     del ll_p1
@@ -247,7 +249,8 @@ def fit(frames: Frames, coordinate_maps: Mapping[int, ChromosomeGeneticMap] | No
     _unit, segment, segment_unit, units, axis_morgans = unit_segments(contig_of_frame, coordinate, offsets, material)
     starts = np.asarray(p.error_run_starts, dtype=np.float64)
     ends = np.asarray(p.error_run_ends, dtype=np.float64)
-    seg_ll = error_run_loglik(offsets, pos, em, entry, segment, int(len(segment_unit)), grid, delta, starts, ends)
+    seg_ll = error_run_loglik(offsets, pos, em, entry, segment, int(len(segment_unit)), grid, delta, starts, ends,
+                              claim_threads=claim_threads)
     seg_ll = seg_ll.reshape(seg_ll.shape[0], seg_ll.shape[1], -1)
     # segment -> sequence -> family
     seq_of_segment = np.empty(len(segment_unit), np.int64)

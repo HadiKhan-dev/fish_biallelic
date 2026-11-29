@@ -469,10 +469,28 @@ def _error_run_loglik_tiles(offsets, pos, em, entry, segment, n_segments, r_grid
     return out
 
 
-def error_run_loglik(offsets, pos, em, entry, segment, n_segments, r_grid, dl, eps_grid, xi_grid):
-    """[n_segments, R, E, X] segment log-likelihoods of _error_run_loglik_tiles, its (sequence, rate) units in
-    balanced tiles."""
-    units, tile_offsets = _tiles(np.diff(offsets), len(r_grid))
+def error_run_loglik(offsets, pos, em, entry, segment, n_segments, r_grid, dl, eps_grid, xi_grid, *,
+                     claim_threads=None):
+    """[n_segments, R, E, X] segment log-likelihoods, in balanced (sequence, rate) tiles.
+
+    A live caller can change teams between waves of independent rates. Each
+    sequence/rate retains its frame order and its original output column.
+    """
+    lengths = np.diff(offsets)
     em, operators = native_inputs(em)
-    return _error_run_loglik_tiles(offsets, pos, em, entry, segment, n_segments, r_grid, dl, eps_grid, xi_grid, units,
-                                  tile_offsets, operators)
+
+    def evaluate(rates):
+        units, tile_offsets = _tiles(lengths, len(rates))
+        return _error_run_loglik_tiles(offsets, pos, em, entry, segment, n_segments, rates, dl, eps_grid, xi_grid,
+                                      units, tile_offsets, operators)
+
+    if claim_threads is None:
+        return evaluate(r_grid)
+    # This grid held its initial team for 66 seconds in the TroMau profile. Four
+    # waves give back or reclaim CPUs within the kernel work, with many rates
+    # and sequences to fill each team's tiles.
+    parts = []
+    for rates in np.array_split(r_grid, max(1, min(4, len(r_grid)))):
+        claim_threads()
+        parts.append(evaluate(rates))
+    return np.concatenate(parts, axis=1) if len(parts) > 1 else parts[0]

@@ -124,10 +124,14 @@ def render() -> str:
     ]
     uses = {
         "SLURM_MEM_PER_NODE": "Optional memory-limit input in MiB, subordinate to validated process limits.",
-        "NUMBA_CACHE_DIR": "Explicit/inherited private compilation cache directory.",
+        "NUMBA_CACHE_DIR": (
+            "Base of the host's shared compilation cache (`<base>/<host>/<code key>`) when `[execution] scratch` is "
+            "not set; the runtime passes its chosen cache directory to workers through it."
+        ),
         "NUMBA_NUM_THREADS": "Inherited runtime team capacity.",
         "XDG_CACHE_HOME": "Persistent user cache base when supplied.",
-        "SLURM_TMPDIR": "Optional temporary cache directory when a run identifier is present.",
+        "SLURM_JOB_ID": "Present inside a Slurm job: the compilation cache may use the job's SLURM_TMPDIR.",
+        "SLURM_TMPDIR": "Job-local storage for the host's shared compilation cache inside a Slurm job.",
         "NUMBA_*": (
             "Inherited code-generation controls can change compiled code; the compilation cache keys their "
             "values. NUMBA_CACHE_DIR, NUMBA_NUM_THREADS and NUMBA_THREADING_LAYER are excluded from that key."

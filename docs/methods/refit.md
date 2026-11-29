@@ -7,11 +7,11 @@ The sections below identify semantic units, not separately configurable pipeline
 <a id="fr01"></a>
 ## fr01 Refit scoring set and founder-pair table (released labels expanded to sites, founder view, untempered robust logs)
 
-Expand released painting labels onto sites and form untempered robust genotype evidence from the founder view. Score only samples admitted by the refit rule. Sites with no scoring sample retain their alleles; painting’s tempered bin objective is not reused as the site objective.
+Expand released painting labels onto sites and form untempered genotype evidence from the founder view under the [shared observation model](observation.md), using the painting's outlier and allele-misread rates. Score only samples admitted by the refit rule. Sites with no scoring sample retain their alleles; painting’s tempered bin objective is not reused as the site objective.
 
 Implementation: [science/refit/refit.py](../../haplotype_reconstruction/science/refit/refit.py), [science/painting/release.py](../../haplotype_reconstruction/science/painting/release.py).
 
-Parameters by name: `robustness_grid`, `REFIT_TIE_QUANTUM`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `REFIT_TIE_QUANTUM`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 

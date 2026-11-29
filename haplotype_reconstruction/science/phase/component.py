@@ -109,9 +109,13 @@ class PhaseWorkspace:
     )
 
 
+from ..shared.cohort import CohortColumns, dosage_frequencies, gather_laws
+from ..shared.observation import background_likelihoods
+
+
 def component_emissions(
     inputs: PhaseComponentInputs, *, recompute: bool = False, windowed: bool = False,
-    corrected_rows: tuple[int, ...] = (),
+    corrected_rows: tuple[int, ...] = (), map_work=None,
 ) -> np.ndarray:
     """Return float64[N,S,S,M] tempered emissions; mutate no input (FP01).
 
@@ -133,14 +137,15 @@ def component_emissions(
     selected = np.searchsorted(inputs.observations.positions, painted.states.positions)
     probabilities = state_alt_probabilities(painted.states.named_alleles, painted.states.background_frequency)
     if cached is not None:
-        _fill_windowed_emissions(inputs, selected, probabilities, corrected_rows, cached)
+        _fill_windowed_emissions(inputs, selected, probabilities, corrected_rows, cached, map_work)
         return cached.reshape(samples, states, states, -1)
     if windowed:
         emissions = np.empty((samples, states**2, len(painted.bins.starts)), dtype=np.float64)
-        _fill_windowed_emissions(inputs, selected, probabilities, range(samples), emissions)
+        _fill_windowed_emissions(inputs, selected, probabilities, range(samples), emissions, map_work)
         return emissions.reshape(samples, states, states, -1)
     gl, observed = gather_sites(inputs.observations.likelihoods, inputs.observations.observed, selected)
-    gl = mix_window(gl, inputs.observations.cohort_frequencies[selected], painted.robustness_epsilon)
+    background = background_likelihoods(gl, gather_laws(inputs.observations.loo_frequencies, selected))
+    gl = mix_window(gl, background, painted.robustness_epsilon, painted.allele_misread)
     emissions = binned_emissions(
         gl,
         observed,
@@ -158,14 +163,14 @@ def component_emissions(
 
 def _fill_windowed_emissions(
     inputs: PhaseComponentInputs, selected: np.ndarray, probabilities: np.ndarray,
-    rows: tuple[int, ...] | range, emissions: np.ndarray,
+    rows: tuple[int, ...] | range, emissions: np.ndarray, map_work,
 ) -> None:
     """Fill selected rows, one sample and one run of complete reference windows at a time."""
     painted = inputs.painting
     starts, stops = painted.bins.starts, painted.bins.stops
     background = painted.states.background_frequency
     group = painted.bins_per_reference_window
-    for n in rows:
+    def fill(n):
         first = 0
         while first < len(starts):
             last = min(first + group, len(starts))
@@ -178,7 +183,10 @@ def _fill_windowed_emissions(
             gl, observed = gather_sites(
                 inputs.observations.likelihoods, inputs.observations.observed, selected[left:right], slice(n, n + 1)
             )
-            gl = mix_window(gl, inputs.observations.cohort_frequencies[selected[left:right]], painted.robustness_epsilon)
+            redraw = background_likelihoods(
+                gl, gather_laws(inputs.observations.loo_frequencies, selected[left:right], slice(n, n + 1)),
+            )
+            gl = mix_window(gl, redraw, painted.robustness_epsilon, painted.allele_misread)
             raw = binned_emissions(
                 gl,
                 observed,
@@ -195,6 +203,9 @@ def _fill_windowed_emissions(
             ]
             emissions[n : n + 1, :, first:last] = raw
             first = last
+
+    for _ in (map_work or map)(fill, rows):
+        pass
 
 
 def _solve_one(model, map_work=None):
@@ -278,7 +289,7 @@ def _uncertainty(model, inputs, site_bins, site_alleles, site_gl, site_cohort, m
     epsilon = inputs.painting.robustness_epsilon
     excluded = inputs.observations.excluded
     evidence = allele_evidence(
-        model.X, site_bins, site_alleles, site_gl, excluded, epsilon, site_cohort, map_work=map_work
+        model.X, site_bins, site_alleles, site_gl, excluded, epsilon, site_cohort, map_work=map_work, allele_misread=inputs.painting.allele_misread
     )
     prior = allele_prior(inputs.refit.prior_ones, inputs.refit.prior_called)
     return AlleleUncertainty(evidence, flip_probabilities(evidence, site_alleles, prior), prior)
@@ -366,6 +377,10 @@ def _release_work(jobs, workspace):
     return tuple(released[end - len(job) : end] for job, end in zip(jobs, ends.tolist(), strict=True))
 
 
+def _release_law(cohort, sample, left, right):
+    return dosage_frequencies(gather_laws(cohort, slice(left, right), slice(sample, sample + 1))[0])
+
+
 def _release_arguments(model, inputs, sites, breaks, uncertainty, parameters, workspace):
     """Every sample's release inputs from one fixed solve, in run order."""
     site_bins, alleles, site_gl, site_cohort = sites
@@ -379,7 +394,7 @@ def _release_arguments(model, inputs, sites, breaks, uncertainty, parameters, wo
             site_bins,
             alleles,
             site_gl[sample],
-            site_cohort,
+            partial(_release_law, site_cohort, sample),
             break_bins[sample],
             tie_cuts[sample],
             uncertainty.evidence,
@@ -390,7 +405,7 @@ def _release_arguments(model, inputs, sites, breaks, uncertainty, parameters, wo
             workspace.windowed,
             workspace.scores,
             True,
-            shared_windows=shared,
+            shared_windows=shared, allele_misread=inputs.painting.allele_misread,
         )
         values.append((model, sample, context))
     return values
@@ -418,7 +433,9 @@ def _phase_component(inputs, parameters, workspace):
     rates = edge_rates(inputs.painting, inputs.genetic_map, parameters)
 
     def solve():
-        emissions = component_emissions(inputs, windowed=workspace.windowed, corrected_rows=workspace.corrected_rows)
+        emissions = component_emissions(
+            inputs, windowed=workspace.windowed, corrected_rows=workspace.corrected_rows, map_work=workspace.map_work,
+        )
         if workspace.apply_read_state is not None:
             workspace.apply_read_state(inputs.component, emissions)
         return _solve_models(inputs, parameters, emissions, rates, workspace.map_work, workspace.concurrent)
@@ -441,7 +458,7 @@ def _phase_component(inputs, parameters, workspace):
         else workspace.prepare_likelihoods(inputs.observations, site_indices, site_bins)
     )
     # The released sites' cohort genotype frequencies: the outlier law of the release's site model (A12).
-    site_cohort = np.ascontiguousarray(inputs.observations.cohort_frequencies[site_indices], dtype=np.float64)
+    site_cohort = CohortColumns(inputs.observations.loo_frequencies, site_indices)
     # Each solve's fixed evidence chunks run concurrently; chunk boundaries, not the worker count, fix the sums.
     chunks = workspace.map_work
     uncertainty = tuple(

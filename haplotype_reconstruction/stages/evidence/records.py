@@ -49,13 +49,13 @@ __all__ = [
     "result_reader",
 ]
 EVIDENCE = "evidence"
-SCHEMA = 2
+SCHEMA = 3
 GL_FIELDS = tuple(CodedLikelihoods.__dataclass_fields__)
 GL_ARRAYS = tuple(name for name in GL_FIELDS if name != "sites")
 GL_WINDOWS = ("pairs", "values", "codes8", "codes16", "codes32", "dense")
 ARRAYS = (
     "positions", "counts", "likelihoods", "observed", "discovery_sites", "founder_excluded", "block_spans",
-    "cohort_frequencies",
+    "cohort_frequencies", "loo_frequencies",
 )
 
 
@@ -196,6 +196,7 @@ def write(
                 "founder_excluded",
                 "block_spans",
                 "cohort_frequencies",
+                "loo_frequencies",
                 "search_alleles_reversed",
             )
         }

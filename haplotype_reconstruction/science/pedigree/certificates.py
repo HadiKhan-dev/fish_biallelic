@@ -243,6 +243,11 @@ def global_common_logs(children, state_alt, gl, coefficient, indices, starts, st
                     other = state_alt[t, site]
                     if a == 0.0 or a == 1.0:
                         likelihood = site_likelihood(gl[c, site], coefficient[c, site], a, other, mismatch)
+                    elif s == t and s < k - 1:
+                        likelihood = max(
+                            site_likelihood(gl[c, site], coefficient[c, site], 0.0, 0.0, mismatch),
+                            site_likelihood(gl[c, site], coefficient[c, site], 1.0, 1.0, mismatch),
+                        )
                     else:
                         likelihood = max(
                             site_likelihood(gl[c, site], coefficient[c, site], 0.0, other, mismatch),

@@ -220,12 +220,13 @@ def frame_weights(source, emission, correction, rows, bins, labels, pair_index, 
             result[request] -= top
 
 
-@kernel(overloads=((_F4, _F3, _F2, _F2, _F2, _I1, _I1, _I1, _F4, _F3),),
+@kernel(overloads=((_F4, _F3, _F2, _F2, _F3, _F2, _I1, _I1, _I1, _F4, _F3),),
         cache=True, parallel=True, nogil=True)
-def bin_gaps(transition, law, survival, absent, initial, rows, starts, stops, out, entering):
-    """Label-free gaps and prefix marginals on every bin, including empty bins."""
+def bin_gaps(transition, law, survival, absent, donor_weights, initial, rows, starts, stops, out, entering):
+    """Emission-free gaps and prefix marginals on every bin, including empty bins."""
     for slot in prange(len(rows)):
         sample = rows[slot]
+        weights = donor_weights[0 if len(donor_weights) == 1 else sample]
         product = np.empty_like(out[slot, 0])
         work = np.empty_like(product)
         entering[slot, 0] = initial[sample]
@@ -233,7 +234,7 @@ def bin_gaps(transition, law, survival, absent, initial, rows, starts, stops, ou
             identity_gap(product)
             for site in range(starts[block], stops[block]):
                 append_site(product, transition[site, sample], law[site, sample], survival[sample, site],
-                            absent[sample, site], work)
+                            absent[sample, site], weights[site], work)
                 product, work = work, product
             out[slot, block] = product
             apply_gap(product, entering[slot, block], entering[slot, block + 1], False)
@@ -329,6 +330,98 @@ def _structured_action(inputs, frame, column, misfit, delta, row, out, vectors, 
     out[width:] = 0.0
 
 
+@kernel(overloads=((OPERATOR_INPUTS, _F4),), cache=True, parallel=True, nogil=True)
+def cache_frames(inputs, out):
+    """out[frame, 26, C, C]: every frame's symbol matrices (columns 0-24, misfit weight 0) and misfit matrix (column 25,
+    weight 1), _structured_action applied to each basis row once. Each pair's bin action runs once per basis row and is
+    added to the column it serves and to the misfit column, so frame_action's dense route ((1 - delta) symbol + delta
+    misfit, the compact branch) then serves every rate, misfit weight and nuisance cell without repeating the states^2
+    bin actions: about 23,000 structured actions per frame in the fit and 2,300 per guard round (4.24
+    cache_frames; without it a realistic design's map-scale fit ran for hours). C = out.shape[2] >= each frame's width;
+    entries beyond it stay zero. Reference: tests/unit/science/pedigree/test_map_scale_operators._one_row_at_a_time."""
+    sources, index, labels, weight, gap, compact = inputs
+    for frame in prange(len(index)):
+        sid, sample, block, dense = index[frame]
+        if sid < 0:
+            side = compact.shape[2]
+            out[frame, :, :side, :side] = compact[dense]
+            continue
+        source = sources[sid]
+        width = len(source[3])
+        own = gap.shape[1] - 1
+        states = width - own
+        symbol = np.full(states, 4, dtype=np.int64)
+        for h in range(4):
+            if 0 <= labels[frame, h] < states:
+                symbol[labels[frame, h]] = h
+        outside = states - 4
+        error = 2.0 / (states * (states + 1))
+        basis = np.zeros(width)
+        rows = np.empty((width, width))
+        for c in range(width):
+            basis[c] = 1.0
+            apply_gap(gap[frame], basis, rows[c], False)
+            basis[c] = 0.0
+        moved = np.empty(width)
+        work = np.empty((4, width))
+        for first in range(states):
+            for second in range(states):
+                low, high = min(first, second), max(first, second)
+                pair = low * states - low * (low + 1) // 2 + high
+                column = 5 * symbol[first] + symbol[second]
+                divisor = 1.0
+                if symbol[first] == 4:
+                    divisor *= outside
+                if symbol[second] == 4:
+                    divisor *= outside
+                mixture = error if first == second else 0.5 * error
+                for c in range(width):
+                    gauge = _apply_source_bin(source, sample, pair, block, first > second, rows[c], moved, work, False)
+                    scale = math.exp(weight[frame, pair] + gauge)
+                    for j in range(width):
+                        value = scale * moved[j]
+                        if divisor > 0.0:
+                            out[frame, column, c, j] += value / divisor
+                        out[frame, 25, c, j] += mixture * value
+
+
+# A joined frame set's dense matrices (cache_frames) are one allocation of 26 W^2 float64 per frame, W the widest frame
+# (5 own classes + the labels + BACKGROUND), made once per join (dense_join) and bounded: 4.24 TroMau's map-scale fit
+# peaked at 4.8 GiB with its narrower frames; 4.25's wider frames need about four times that. A join above the budget
+# keeps its structured actions (the same values, slower). Building costs O(W S^2) bin actions per frame once, against
+# O(S^2) bin actions for each of the about 23,000 applications per frame in the fit and 2,300 per guard round: above
+# O(K^3) per frame, but at K = 30 it measured 0.11 s per frame on one core (4.25 rc5 review), far below what the
+# repeated structured actions cost. 4.24 built the same dense frames (at its narrower width); item 7 dropped them and
+# the fit ran for hours. The budget bounds one live block: the guard frees each family's block before the next.
+DENSE_FRAME_BYTES = 32 * 2**30
+
+
+def dense_bytes(operators: FrameOperators, classes: int = 0) -> int:
+    """Bytes of dense_operators(operators, classes)."""
+    width = max([len(source.permutation) for source in operators.sources] + [int(operators.compact.shape[2]), classes])
+    return len(operators.index) * FRAME_COLUMNS * width * width * 8
+
+
+def dense_join(parts) -> FrameOperators | np.ndarray:
+    """join_emissions(parts), with structured frames built dense once (dense_operators) when the single dense block
+    fits DENSE_FRAME_BYTES: the block is the join's only new allocation, so the budget bounds the peak exactly. Called
+    from the consuming task's own thread, so the build uses its whole kernel team."""
+    joined = join_emissions(parts)
+    if (isinstance(joined, FrameOperators) and len(joined.sources)
+            and dense_bytes(joined) <= DENSE_FRAME_BYTES):
+        return dense_operators(joined)
+    return joined
+
+
+def dense_operators(operators: FrameOperators, classes: int = 0) -> FrameOperators:
+    """The frames as compact dense matrices built once (cache_frames), at width max(classes, the frames' widths)."""
+    widths = [len(source.permutation) for source in operators.sources] + [int(operators.compact.shape[2]), classes]
+    width = max(widths)
+    out = np.zeros((len(operators.index), FRAME_COLUMNS, width, width))
+    cache_frames(operators.native(), out)
+    return _compact_operators(out)
+
+
 @kernel(overloads=tuple((_F4, native, _I, _I, _I, _F, _F1, _F1, _F2, _F2, _B)
                         for native in (types.none, OPERATOR_INPUTS)), cache=True, inline="always", nogil=True)
 def frame_action(emissions, operators, frame, column, misfit, delta, row, out, vectors, scratch, backward):
@@ -349,175 +442,3 @@ def frame_action(emissions, operators, frame, column, misfit, delta, row, out, v
                 value += row[i] * ((1.0 - delta) * symbol + delta * noise)
             out[j] = value
         out[width:] = 0.0
-
-
-# painting.read_operator.ALLELE_FACTOR_ROWS - 1: the factor row of a repeated called named label (a unit test pins it)
-_REPEATED_CALLED_ROW = 9
-
-
-@kernel(overloads=((TAPE, _F1, _I, _I, _I, _B, _I1, _F2, _F2, _F1, _F1, _F2),), cache=True, nogil=True)
-def _forward_rows(tape, exponents, s, p, b, swap, perm, rows, out, logs, weighted, scratch):
-    """painting.read_operator.apply_bin on its tape route, forward, for every row of ``rows`` [R, W] at once: out[r]
-    and logs[r] are apply_bin's output and returned log gauge for row r (``exponents``: the sample's row of the
-    source's tempering exponents). Each row's arithmetic is apply_bin's own, in its order; only the pair's site
-    factors and their powers are formed once per site for all rows. ``weighted`` [W] and ``scratch`` [2 R, W] are
-    scratch."""
-    starts, stops, first, second, codes, alt, transition, law, survival, absent, bypass, factors = tape
-    own = law.shape[2]
-    width = rows.shape[1]
-    labels = width - own
-    R = rows.shape[0]
-    current = scratch[:R]
-    moved = scratch[R:]
-    for r in range(R):
-        for i in range(width):
-            current[r, i] = rows[r, perm[i] if swap else i]
-    if bypass[s]:
-        for r in range(R):
-            out[r, :] = 0.0
-            out[r, 0] = current[r, 0]
-            logs[r] = 0.0
-    else:
-        x, y = first[p], second[p]
-        repeated_named = x == y and x < len(alt) - 1
-        alive = np.ones(R, dtype=np.bool_)
-        for r in range(R):
-            logs[r] = 0.0
-        start, stop = starts[b], stops[b]
-        for offset in range(stop - start):
-            t = start + offset
-            exponent = exponents[b] if len(exponents) == len(starts) else exponents[t]
-            table = np.int64(p)
-            if codes.size:
-                first_code = codes[t, x]
-                table = 3 * first_code + codes[t, y]
-                if repeated_named and first_code == 2:
-                    table = _REPEATED_CALLED_ROW
-            factor = factors[s, t, table]
-            for j in range(own):
-                weighted[j] = factor[j] if exponent == 1.0 else factor[j] ** exponent
-            for j in range(labels):
-                value = 0.0
-                if j != x and j != y:
-                    if codes.size:
-                        value = factor[own + codes[t, j]]
-                    else:
-                        value = (1.0 - alt[j, t]) * factor[own] + alt[j, t] * factor[own + 1]
-                    if exponent != 1.0:
-                        value = value ** exponent
-                weighted[own + j] = value
-            phi = 0.0
-            q = 0.0
-            if labels:
-                phi = survival[s, t]
-                q = absent[s, t]
-            last = offset + 1 == stop - start
-            for r in range(R):
-                if not alive[r]:
-                    continue
-                cur = current[r]
-                mov = moved[r]
-                for j in range(own):
-                    value = 0.0
-                    for i in range(own):
-                        value += cur[i] * transition[t, s, i, j]
-                    mov[j] = value
-                if labels:
-                    own_mass = 0.0
-                    foreign_mass = 0.0
-                    for j in range(own):
-                        own_mass += cur[j]
-                    for j in range(own, width):
-                        foreign_mass += cur[j]
-                    arrival = (1.0 - q) * (own_mass + (1.0 - phi) * foreign_mass) / labels
-                    restart = (1.0 - phi) * q * foreign_mass
-                    for j in range(own):
-                        mov[j] = q * mov[j] + restart * law[t, s, j]
-                    for j in range(own, width):
-                        mov[j] = phi * cur[j] + arrival
-                for j in range(width):
-                    mov[j] *= weighted[j]
-                top = 0.0
-                for j in range(width):
-                    top = max(top, mov[j])
-                if top == 0.0:
-                    out[r, :] = 0.0
-                    alive[r] = False
-                    continue
-                if top < 1e-100 or top > 1e100 or last:
-                    logs[r] += math.log(top)
-                    for j in range(width):
-                        mov[j] /= top
-                for j in range(width):
-                    cur[j] = mov[j]
-        for r in range(R):
-            if alive[r]:
-                for j in range(width):
-                    out[r, j] = current[r, j]
-    if swap:
-        for r in range(R):
-            for i in range(width):
-                moved[r, i] = out[r, i]
-            for i in range(width):
-                out[r, i] = moved[r, perm[i]]
-
-
-@kernel(overloads=((OPERATOR_INPUTS, _F4),), cache=True, parallel=True, nogil=True)
-def cache_frames(inputs, out):
-    """The dense matrices out[frame, 26, C, C] of every frame's symbol columns and misfit: the structured
-    action (_structured_action) applied to each basis row, its sibling and misfit masses separated so that the
-    chains mix them per misfit weight (frame_action's dense route); C = out.shape[2] >= the frame's local width,
-    zero beyond it. A pair's bin action runs on all the frame's basis rows at once (_forward_rows: apply_bin's
-    arithmetic row by row); every entry sums its pairs in the same order as one row at a time."""
-    sources, index, labels, weight, gap, compact = inputs
-    width = out.shape[2]
-    for frame in prange(len(index)):
-        sid, sample, block, dense = index[frame]
-        if sid < 0:
-            side = compact.shape[2]
-            out[frame, :, :side, :side] = compact[dense]
-            continue
-        source = sources[sid]
-        matrix, tape, exponent, perm, compiled = source
-        local = len(perm)
-        states = local - (gap.shape[1] - 1)
-        symbol = np.full(states, 4, dtype=np.int64)
-        for h in range(4):
-            symbol[labels[frame, h]] = h
-        error = 2.0 / (states * (states + 1))
-        basis = np.zeros(local)
-        rows = np.empty((local, local))
-        for c in range(local):
-            basis[c] = 1.0
-            apply_gap(gap[frame], basis, rows[c], False)
-            basis[c] = 0.0
-        moved = np.empty((local, local))
-        logs = np.empty(local)
-        work = np.empty((4, local))
-        scratch = np.empty((2 * local, local))
-        # apply_bin walks the tape only for a float32 (uncompiled) source with a non-empty tape
-        walk = not compiled.size and tape[0].size > 0
-        for first in range(states):
-            for second in range(states):
-                low, high = min(first, second), max(first, second)
-                pair = low * states - low * (low + 1) // 2 + high
-                if walk:
-                    _forward_rows(tape, exponent[sample], sample, pair, block, first > second, perm, rows, moved, logs,
-                                  work[0], scratch)
-                else:
-                    for c in range(local):
-                        logs[c] = _apply_source_bin(source, sample, pair, block, first > second, rows[c], moved[c],
-                                                    work, False)
-                column = 5 * symbol[first] + symbol[second]
-                norm = 1.0
-                if symbol[first] == 4:
-                    norm *= states - 4
-                if symbol[second] == 4:
-                    norm *= states - 4
-                mixture = error if first == second else error / 2.0
-                for c in range(local):
-                    scale = math.exp(weight[frame, pair] + logs[c])
-                    for j in range(local):
-                        value = scale * moved[c, j]
-                        out[frame, column, c, j] += value / norm
-                        out[frame, 25, c, j] += mixture * value

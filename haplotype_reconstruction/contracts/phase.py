@@ -10,6 +10,7 @@ samples retain input order, and bin/site coordinates are never truth-aligned.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Protocol
 
 import numpy as np
 
@@ -41,6 +42,12 @@ __all__ = [
 ]
 
 
+class PhaseCohortSource(Protocol):
+    """Borrowed compact redraw laws on the component marker axis."""
+
+    def gather(self, samples, columns) -> np.ndarray: ...
+
+
 @dataclass(frozen=True)
 class PhaseObservations:
     """Component-local evidence, preserving the absolute site and run sample order."""
@@ -53,8 +60,8 @@ class PhaseObservations:
     )
     observed: np.ndarray = field(metadata={"role": "evidence", "axes": ("N", "L"), "units": "1", "dtype": "bool"})
     excluded: np.ndarray = field(metadata={"role": "call", "axes": ("N",), "units": "1", "dtype": "bool"})
-    cohort_frequencies: np.ndarray = field(
-        metadata={"role": "state", "axes": ("L", "3"), "units": "probability", "dtype": "float64"}
+    loo_frequencies: np.ndarray | PhaseCohortSource = field(
+        metadata={"role": "state", "axes": ("N", "L", "2"), "units": "probability", "dtype": "float64"}
     )
 
 
@@ -122,6 +129,7 @@ class PhasePainting:
     robustness_epsilon: float = field(metadata={"role": "state", "axes": (), "units": "1", "dtype": "float64"})
     emission_log_floor: float = field(metadata={"role": "state", "axes": (), "units": "nats", "dtype": "float64"})
     bins_per_reference_window: int = record_field("state", axes=(), units="bins", dtype="int64")
+    allele_misread: float = record_field("state", axes=(), units="probability", dtype="float64", default=0.0)
 
 
 @dataclass(frozen=True)

@@ -48,12 +48,14 @@ the alternatives.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 
 from ...contracts.phase import ReleaseTables, SampleRelease
 from ...contracts.roles import record_field
+from ..shared.cohort import dosage_window
 from . import release_kernels as kernels
 from .allele_evidence import own_terms
 from .model import LabelModel
@@ -74,7 +76,7 @@ class ReleaseInputs:
     site_bin: np.ndarray = record_field("state", units="1", dtype="int64", stored=False)
     site_alleles: np.ndarray = record_field("state", units="1", dtype="int8", stored=False)
     site_gl: np.ndarray = record_field("evidence", units="1", dtype="float32", stored=False)
-    site_cohort: np.ndarray = record_field("state", units="probability", dtype="float64", stored=False)
+    site_cohort: np.ndarray | Callable[[int, int], np.ndarray] = record_field("state", units="probability", dtype="float64", stored=False)
     break_bins: tuple[int, ...] = record_field("call", units="1", dtype="bin_indices", stored=False)
     tie_bins: tuple[int, ...] = record_field("call", units="1", dtype="bin_indices", stored=False)
     allele_evidence: np.ndarray = record_field("state", units="nats", dtype="float64", stored=False)
@@ -85,8 +87,12 @@ class ReleaseInputs:
     windowed: bool = record_field("diagnostic", units="1", dtype="bool", stored=False, default=True)
     scores: bool = record_field("diagnostic", units="1", dtype="bool", stored=False, default=False)
     chain: bool = record_field("diagnostic", units="1", dtype="bool", stored=False, default=True)
+    allele_misread: float = record_field("state", units="probability", dtype="float64", stored=False, default=0.0)
     # The solve's per-window contiguous copies of site_alleles and flips (shared_windows), shared by all samples.
     shared_windows: dict | None = record_field("diagnostic", units="1", dtype="dict | None", stored=False, default=None)
+
+    def __post_init__(self):
+        self.config.validate_set_posterior(self.allele_misread)
 
 
 def shared_windows(site_bin: np.ndarray, alleles: np.ndarray, flips: np.ndarray) -> dict:
@@ -188,12 +194,12 @@ def anchor_mask(pair_posterior, labels0, labels1, alleles):
     return rank[labels0][:, None] < rank[labels1][None, :]
 
 
-def _site_posteriors(post, site_bin, alleles, gl, cohort, epsilon, flips, lo=0, hi=None, shared=None):
+def _site_posteriors(post, site_bin, alleles, gl, cohort, epsilon, flips, lo=0, hi=None, shared=None, allele_misread=0.0):
     """kernels.site_posteriors over the sites [lo, hi) with the sample's flip arrays ``flips`` (flips [S, m],
     own_state [2, m], own_flip [2, m]); ``shared``: the solve's window copies of alleles and flips[0]."""
     hi = len(site_bin) if hi is None else hi
     if lo == 0 and hi == len(site_bin):
-        return kernels.site_posteriors(post, site_bin, alleles, gl, cohort, epsilon, *flips)
+        return kernels.site_posteriors(post, site_bin, alleles, gl, cohort, epsilon, *flips, allele_misread)
     window = None if shared is None else shared.get((lo, hi))
     if window is None:
         window = (np.ascontiguousarray(alleles[:, lo:hi]), np.ascontiguousarray(flips[0][:, lo:hi]))
@@ -202,10 +208,11 @@ def _site_posteriors(post, site_bin, alleles, gl, cohort, epsilon, flips, lo=0, 
         site_bin[lo:hi],
         window[0],
         gl[lo:hi],
-        np.ascontiguousarray(cohort[lo:hi]),
+        cohort,
         epsilon,
         window[1],
         *(np.ascontiguousarray(a[:, lo:hi]) for a in flips[1:]),
+        allele_misread,
     )
 
 
@@ -213,15 +220,20 @@ def sample_flips(model, n, ctx):
     """(flips [S, m], own_state [2, m], own_flip [2, m]) of sample n (kernels.site_posteriors): the solve's flip
     probabilities, with the labels of n's own MAP pair recomputed without n's reads (allele_evidence.own_terms)."""
     site_bin, alleles = ctx.site_bin, ctx.site_alleles
-    labels = np.ascontiguousarray(model.X[n][:, site_bin])
-    state, flip = own_terms(
-        labels, alleles, ctx.site_gl, ctx.robust_epsilon, bool(ctx.excluded), ctx.allele_evidence, ctx.logit_prior,
-        ctx.site_cohort,
-    )
+    state = np.empty((2, len(site_bin)), dtype=np.int64)
+    flip = np.empty((2, len(site_bin)), dtype=np.float64)
+    windows = site_windows(site_bin, window=RELEASE_WINDOW) if ctx.windowed else ((0, len(site_bin)),)
+    for left, right in windows:
+        labels = np.ascontiguousarray(model.X[n][:, site_bin[left:right]])
+        state[:, left:right], flip[:, left:right] = own_terms(
+            labels, alleles[:, left:right], ctx.site_gl[left:right], ctx.robust_epsilon,
+            bool(ctx.excluded), ctx.allele_evidence[:, left:right], ctx.logit_prior,
+            dosage_window(ctx.site_cohort, left, right), ctx.allele_misread,
+        )
     return ctx.flips, state, flip
 
 
-def _piece_orientation(lp, site_bin, alleles, gl, cohort, epsilon, flips, tau_g, lo_bin, hi_bin, windowed=True):
+def _piece_orientation(lp, site_bin, alleles, gl, cohort, epsilon, flips, tau_g, lo_bin, hi_bin, windowed=True, allele_misread=0.0):
     """set_orientation of the bins [lo_bin, hi_bin), float64 [hi_bin - lo_bin], under their label-pair posteriors
     ``lp`` [hi_bin - lo_bin, S, S] (site model: departure ``epsilon`` against ``cohort``), using whole-bin site
     windows as the workspace bound."""
@@ -234,11 +246,11 @@ def _piece_orientation(lp, site_bin, alleles, gl, cohort, epsilon, flips, tau_g,
     for left, right in site_windows(site_bin, lo, hi, window=RELEASE_WINDOW) if windowed else ((lo, hi),):
         local = site_bin[left:right] - lo_bin
         window_alleles = np.ascontiguousarray(alleles[:, left:right])
-        window_cohort = np.ascontiguousarray(cohort[left:right])
+        window_cohort = dosage_window(cohort, left, right)
         window_flips = tuple(np.ascontiguousarray(a[:, left:right]) for a in flips)
         window_gl = gl[left:right]
-        ordered = kernels.site_posteriors(lp, local, window_alleles, window_gl, window_cohort, epsilon, *window_flips)
-        label_only = kernels.site_posteriors(lp, local, window_alleles, window_gl, window_cohort, 0.0, *window_flips)
+        ordered = kernels.site_posteriors(lp, local, window_alleles, window_gl, window_cohort, epsilon, *window_flips, allele_misread)
+        label_only = kernels.site_posteriors(lp, local, window_alleles, window_gl, window_cohort, 0.0, *window_flips, allele_misread)
         values = set_orientation(ordered, label_only, local, tau_g, bins)
         orientation[local[0] : local[-1] + 1] = values[local[0] : local[-1] + 1]
     return orientation
@@ -292,7 +304,6 @@ def release_sample(model: LabelModel, n: int, ctx: ReleaseInputs, *, map_work=No
     alleles = ctx.site_alleles
     gl = ctx.site_gl
     cohort = ctx.site_cohort
-    uniform = np.full_like(cohort, 1.0 / 3.0)  # the set statistic's genotype law (config.set_site_deviation)
     flips = sample_flips(model, n, ctx)
     map0, map1 = model.X[n, 0], model.X[n, 1]
     het_bins = np.flatnonzero(map0 != map1)
@@ -349,7 +360,7 @@ def release_sample(model: LabelModel, n: int, ctx: ReleaseInputs, *, map_work=No
                     forward = kernels.forward_from(last, em, T0, T1, TG, lo, hi)
                     lp = anchored(forward, beta[lo:hi], lo, hi)
                     orientation = _piece_orientation(
-                        lp, site_bin, alleles, gl, uniform, config.set_site_deviation, flips, tau_g, lo, hi, windowed
+                        lp, site_bin, alleles, gl, None, config.set_site_deviation, flips, tau_g, lo, hi, windowed, ctx.allele_misread
                     )
                     tested = het_bins[np.searchsorted(het_bins, lo) : np.searchsorted(het_bins, hi)]
                     failing = next(
@@ -386,23 +397,25 @@ def release_sample(model: LabelModel, n: int, ctx: ReleaseInputs, *, map_work=No
 
     def release_sites(bounds):
         left, right = bounds
+        law = dosage_window(cohort, left, right)
         ordered = _site_posteriors(
-            posts, site_bin, alleles, gl, cohort, ctx.robust_epsilon, flips, left, right, shared=shared
+            posts, site_bin, alleles, gl, law, ctx.robust_epsilon, flips, left, right, shared=shared, allele_misread=ctx.allele_misread
         )
         # With no gauge partition the unanchored and ordered release use the same site posteriors.
         genotype = ordered
         if partitioned:
             genotype = _site_posteriors(
-                gposts, site_bin, alleles, gl, cohort, ctx.robust_epsilon, flips, left, right, shared=shared
+                gposts, site_bin, alleles, gl, law, ctx.robust_epsilon, flips, left, right, shared=shared, allele_misread=ctx.allele_misread
             )
         if orientation is not None and right > left:
             bins = site_bin[left:right]
             first, last = int(bins[0]), int(bins[-1]) + 1
             # Tie bridging uses the gauge set statistic: its site model and its witnesses.
+            uniform = dosage_window(None, left, right)
             oriented = _site_posteriors(
-                posts, site_bin, alleles, gl, uniform, config.set_site_deviation, flips, left, right, shared=shared
+                posts, site_bin, alleles, gl, uniform, config.set_site_deviation, flips, left, right, shared=shared, allele_misread=ctx.allele_misread
             )
-            label_only = _site_posteriors(posts, site_bin, alleles, gl, uniform, 0.0, flips, left, right, shared=shared)
+            label_only = _site_posteriors(posts, site_bin, alleles, gl, uniform, 0.0, flips, left, right, shared=shared, allele_misread=ctx.allele_misread)
             orientation[first:last] = set_orientation(oriented, label_only, bins - first, tau_g, last - first)
         kernels.site_calls(
             genotype, ordered, tau_g, tau_p, calls[left:right], undetermined[left:right],

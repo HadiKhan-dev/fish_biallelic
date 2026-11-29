@@ -235,16 +235,23 @@ class PhaseParameters:
             raise SettingsError("family_phase.set_posterior must be at least phase_posterior")
         if not 0 < self.set_site_deviation < 0.5:
             raise SettingsError("family_phase.set_site_deviation must lie strictly between 0 and 0.5")
-        ceiling = (1 - 5 * self.set_site_deviation / 6) / (1 - 2 * self.set_site_deviation / 3)
-        if not self.set_posterior < ceiling:
-            raise SettingsError(
-                f"family_phase.set_posterior must lie below {ceiling:.6f}, the orientation certainty of a fully "
-                f"determined heterozygous site at set_site_deviation {self.set_site_deviation}"
-            )
         if not self.junction_pin_nats > 0:
             raise SettingsError("family_phase.junction_pin_nats must be positive")
         if not self.gain_quantum > 0 or not self.tie_quantum >= 0:
             raise SettingsError("family_phase quanta must be positive")
+
+    def validate_set_posterior(self, allele_misread: float) -> None:
+        """Check the witness threshold under the run's observation channel."""
+        deviation = self.set_site_deviation
+        het_likelihood = (1 - allele_misread) ** 2 + allele_misread**2
+        retained = (1 - deviation) * het_likelihood
+        ceiling = (retained + deviation / 6) / (retained + deviation / 3)
+        if not self.set_posterior < ceiling:
+            raise SettingsError(
+                f"family_phase.set_posterior {self.set_posterior} must lie below {ceiling:.12g}, the orientation "
+                f"certainty of a fully determined heterozygous site at set_site_deviation {deviation} "
+                f"and allele_misread {allele_misread}"
+            )
 
     def protected_for(self, contig):
         """Closed bp intervals of ``contig`` where meiosis chains reset (reference-order breakpoints)."""

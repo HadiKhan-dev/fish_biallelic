@@ -52,7 +52,7 @@ class ContigEvidence:
         block may be shorter).
     """
 
-    schema: int = schema_field(2)
+    schema: int = schema_field(3)
     payload_identity: str = record_field("obs", dtype="str", kw_only=True)
     contig: str = record_field("obs", axes=(), units="1", dtype="str")
     sample_ids: tuple[str, ...] = record_field("obs", axes=("N",), units="1", dtype="str")
@@ -70,8 +70,11 @@ class ContigEvidence:
     cohort_frequencies: NDArray[np.float64] | None = record_field(
         "state", axes=("L", "3"), units="probability", dtype="float64", default=None, kw_only=True
     )
-    """Per-site cohort genotype frequencies (science.shared.cohort), computed once by the evidence stage: the outlier law
-    of every stage's observation model (science.shared.observation). None only on records built outside the stage."""
+    """Full founder-view genotype frequencies for the relatedness allele-frequency prior."""
+    loo_frequencies: NDArray[np.float32] | None = record_field(
+        "state", axes=("N", "L", "2"), units="probability", dtype="float32", default=None, kw_only=True
+    )
+    """Exact evidence redraw laws, storing the homozygote probabilities for each sample and site."""
 
     search_alleles_reversed: bool = record_field(
         "obs", units="1", dtype="bool", default=False, kw_only=True
@@ -95,6 +98,8 @@ class ContigEvidence:
         object.__setattr__(self, "block_spans", frozen_array(spans, np.int64))
         if self.cohort_frequencies is not None:
             object.__setattr__(self, "cohort_frequencies", frozen_array(self.cohort_frequencies, np.float64))
+        if self.loo_frequencies is not None:
+            object.__setattr__(self, "loo_frequencies", frozen_array(self.loo_frequencies, np.float32))
 
     @property
     def n_samples(self) -> int:
@@ -419,7 +424,9 @@ class SampleQualityDecision:
     heterozygote_fit (the own-heterozygote ALT
     mean at the null maximum), heterozygote_dispersion (its rho), error_fit (the mean error rate of the null's fitted
     error distribution), artefact_share (the share of eligible-cell weight the null assigns to local artefacts) and
-    artefact_peak (the null's largest regional artefact share pi_R); counts: observed_cells,
+    artefact_peak (the null's largest regional artefact share pi_R), and model-based 80% power read fractions
+    detection_limit_same_population and detection_limit_divergent (each with a cap flag). c_pop is the contig
+    median private-carrier share used for a same-population donor. Counts: observed_cells,
     eligible_cells, eligible_windows (the sum of the composite
     weights), minor_cells (eligible cells with a minor read), near_private_cells. Scalars: error_rate (e),
     heterozygote_balance (h0), balance_interval ([h_lo, h_hi]) and balance_reason (r4's reason when the interval was
@@ -444,6 +451,19 @@ class SampleQualityDecision:
     error_fit: NDArray[np.float64] = record_field("report", axes=("N",), units="1", dtype="float64")
     artefact_share: NDArray[np.float64] = record_field("report", axes=("N",), units="1", dtype="float64")
     artefact_peak: NDArray[np.float64] = record_field("report", axes=("N",), units="1", dtype="float64")
+    detection_limit_same_population: NDArray[np.float64] = record_field(
+        "report", axes=("N",), units="1", dtype="float64"
+    )
+    detection_limit_divergent: NDArray[np.float64] = record_field(
+        "report", axes=("N",), units="1", dtype="float64"
+    )
+    detection_limit_same_population_capped: NDArray[np.bool_] = record_field(
+        "report", axes=("N",), units="1", dtype="bool"
+    )
+    detection_limit_divergent_capped: NDArray[np.bool_] = record_field(
+        "report", axes=("N",), units="1", dtype="bool"
+    )
+    c_pop: float | None = record_field("report", axes=(), units="1", dtype="float | None")
     observed_cells: NDArray[np.int64] = record_field("report", axes=("N",), units="count", dtype="int64")
     eligible_cells: NDArray[np.int64] = record_field("report", axes=("N",), units="count", dtype="int64")
     eligible_windows: NDArray[np.float64] = record_field("report", axes=("N",), units="1", dtype="float64")

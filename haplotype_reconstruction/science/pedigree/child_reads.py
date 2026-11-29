@@ -11,11 +11,12 @@ G the child's scalar site likelihood (forward.site_likelihood: 3 sum_g W_g L'_g,
 W_g the product law of the ordered configuration g = (g1, g2)), and R_c(g) the GL-anchored read ratio of
 painting.read_factor at full strength,
 
-    R_c(g) = [(1 - eps) L_g kappa_c(g) + eps B] / [(1 - eps) L_g + eps B],
+    R_c(g) = [(1 - eps) K_d(L kappa_c)(g) + eps B] / [(1 - eps) (K_d L)(g) + eps B],
     kappa_c(g) = A_c(g) / sum_c' pi(c') A_c'(g),
 
-L the raw genotype likelihoods (L_01 = L_10 = the heterozygote's), B the cohort genotype law's likelihood (the outlier
-branch), A the class likelihoods of the marker's REF/ALT counts and pi the class law at the marker. sum_c pi(c) R_c = 1,
+L the raw genotype likelihoods (L_01 = L_10 = the heterozygote's), K_d the ordered per-copy misread channel,
+B = q . L the raw cohort redraw likelihood, A the class likelihoods of the marker's REF/ALT counts and pi the class
+law at the marker. sum_c pi(c) R_c = 1,
 so a chain with no read sharing (operator rows = the next marker's class law) reduces to the scalar chain at full
 strength. Between the child's observed markers the class moves by the composed operators of the painting's selected
 sites (the read state is defined on the evidence grid; unobserved markers and unselected sites only carry it). Its
@@ -37,6 +38,7 @@ from numba import prange
 from ...contracts.pedigree import ChildReads
 from ...core.errors import InvariantError
 from ...core.kernels import kernel
+from ..shared.observation import misread_unordered, ordered_class_likelihoods
 from .kernels.read_transfer import OVERLOADS
 from .read_gaps import append_site, configuration_ratios, identity_gap
 
@@ -45,11 +47,11 @@ __all__ = ["batch_reads", "join_reads", "resident_terms", "scalar_batch"]
 
 @kernel(overloads=OVERLOADS["child_reads._fill"], cache=True, parallel=True, nogil=True)
 def _fill(composed, laws, class_lik, gl, cohort, epsilon, chosen, observed, offsets, operator, ratio,
-          alt, counts, error, loss, survival, absent):
-    """Fill ``operator`` [K, C, C] and ``ratio`` [K, 4, C] (float32) of the batch's samples (prange) at their observed
+          alt, counts, error, loss, survival, absent, weights, allele_misread):
+    """Fill ``operator`` [K, R, D] and ``ratio`` [K, 4, C] (float32) of the batch's samples (prange) at their observed
     markers (``offsets`` [n + 1] each sample's slots; zero slots: no read state). ``composed`` [L, n, C, C] the class
     operators between consecutive painting sites, ``laws`` [L, n, C], ``class_lik`` [n, L, 4, C], ``gl`` [n, L, 3] raw,
-    ``cohort`` [L, 3]; ``chosen`` [M] the markers' painting sites, ``observed`` [n, M]."""
+    ``cohort`` [n, L] raw leave-one-out likelihood; ``chosen`` [M] the markers' painting sites, ``observed`` [n, M]."""
     samples = observed.shape[0]
     markers = len(chosen)
     own = laws.shape[2]
@@ -59,50 +61,51 @@ def _fill(composed, laws, class_lik, gl, cohort, epsilon, chosen, observed, offs
         slot = offsets[sample]
         if offsets[sample + 1] == slot:
             continue
-        product = np.empty((own + 1, own + 2))
+        product = np.empty((own + 1, classes + 1))
         work = np.empty_like(product)
         kappa = np.empty((4, classes))
         identity_gap(product)
         previous = chosen[0]
+        recipient_weights = weights[0 if len(weights) == 1 else np.int64(sample)]
         for marker in range(markers):
             site = chosen[marker]
             for step in range(previous + 1, site + 1):
                 phi = survival[sample, step] if donors else 1.0
                 q = absent[sample, step] if donors else 1.0
-                append_site(product, composed[step, sample], laws[step, sample], phi, q, work)
+                append_site(product, composed[step, sample], laws[step, sample], phi, q, recipient_weights[step], work)
                 product, work = work, product
             previous = site
             if not observed[sample, marker]:
                 continue
-            for i in range(own):
-                for j in range(own):
+            for i in range(operator.shape[1]):
+                for j in range(operator.shape[2]):
                     operator[slot, i, j] = product[i, j]
-            if donors:
-                for i in range(own):
-                    operator[slot, own, i] = product[own, i]
-                    operator[slot, i, own] = product[i, own] / donors
-                off = product[own, own + 1] / donors
-                operator[slot, own, own] = product[own, own] + off
-                operator[slot, own, own + 1] = off
             identity_gap(product)
             g0 = gl[sample, site, 0]
             g1 = gl[sample, site, 1]
             g2 = gl[sample, site, 2]
-            outlier = cohort[site, 0] * g0 + cohort[site, 1] * g1 + cohort[site, 2] * g2
+            outlier = cohort[sample, site]
             configuration_ratios(class_lik[sample, site], laws[site, sample], alt, site,
-                                 counts, error, loss, sample, kappa)
-            for config in range(4):
-                likelihood = g0 if config == 0 else (g2 if config == 3 else g1)
-                mixed = (1.0 - epsilon) * likelihood + epsilon * outlier
-                for c in range(classes):
-                    value = (((1.0 - epsilon) * likelihood * kappa[config, c] + epsilon * outlier) / mixed
-                             if mixed > 0.0 else 1.0)
-                    ratio[slot, config, c] = value
+                                 counts, error, loss, sample, kappa, allele_misread)
+            t0, t1, t2 = misread_unordered(g0, g1, g2, allele_misread)
+            redraw = epsilon * outlier
+            denom0 = (1.0 - epsilon) * t0 + redraw
+            denom1 = (1.0 - epsilon) * t1 + redraw
+            denom2 = (1.0 - epsilon) * t2 + redraw
+            for c in range(classes):
+                v00, v01, v10, v11 = ordered_class_likelihoods(
+                    g0, g1, g2, kappa[0, c], kappa[1, c], kappa[2, c], kappa[3, c],
+                    outlier, epsilon, allele_misread,
+                )
+                ratio[slot, 0, c] = v00 / denom0 if denom0 > 0.0 else 1.0
+                ratio[slot, 1, c] = v01 / denom1 if denom1 > 0.0 else 1.0
+                ratio[slot, 2, c] = v10 / denom1 if denom1 > 0.0 else 1.0
+                ratio[slot, 3, c] = v11 / denom2 if denom2 > 0.0 else 1.0
             slot += 1
 
 
 def batch_reads(sites, chosen: np.ndarray, observed: np.ndarray):
-    """(counts int64 [n], initial float64 [n, C], operator float32 [K, C, C], ratio float32 [K, 4, C]) of one sample
+    """(counts int64 [n], initial float64 [n, C], operator float32 [K, R, D], ratio float32 [K, 4, C]) of one sample
     batch from its per-site read parts at the painting's selected sites (``sites``: read_sources.SiteParts),
     ``chosen`` int64 [M] the selected markers' indices among those sites and ``observed`` bool [n, M] the batch's
     observed markers (PreparedComponent.observed)."""
@@ -115,7 +118,7 @@ def batch_reads(sites, chosen: np.ndarray, observed: np.ndarray):
     classes = own + donors
     counts = np.where(deep, 0, observed.sum(axis=1)).astype(np.int64)
     offsets = np.concatenate(([0], np.cumsum(counts))).astype(np.int64)
-    gap_shape = (own + 1, own + 2) if donors else (own, own)
+    gap_shape = (own + 1, classes + 1) if donors else (own, own)
     operator = np.zeros((int(offsets[-1]), *gap_shape), dtype=np.float32)
     ratio = np.empty((int(offsets[-1]), 4, classes), dtype=np.float32)
     initial = np.zeros((len(deep), classes), dtype=np.float64)
@@ -125,18 +128,21 @@ def batch_reads(sites, chosen: np.ndarray, observed: np.ndarray):
         alt = np.empty((0, 0))
         if foreign is None:
             initial[~deep] = first[~deep]
-            args = (np.empty((0, 0, 0)), np.empty(0), np.empty(0), np.empty((0, 0)), np.empty((0, 0)))
+            args = (np.empty((0, 0, 0)), np.empty(0), np.empty(0), np.empty((0, 0)), np.empty((0, 0)),
+                    np.empty((1, len(sites.laws), 0)))
         else:
             absence = np.exp(-foreign.depth[~deep])
             initial[~deep, :own] = absence[:, None] * first[~deep]
-            initial[~deep, own:] = ((1.0 - absence) / donors)[:, None]
+            weights = foreign.site_weights(len(sites.laws), donors)
+            entry_weights = weights[:, chosen[0]] if len(weights) == 1 else weights[~deep, chosen[0]]
+            initial[~deep, own:] = (1.0 - absence[:, None]) * entry_weights
             alt = np.require(sites.alt, dtype=np.float64, requirements=["C", "W"])
-            args = (foreign.counts, foreign.error, foreign.loss, foreign.survival, foreign.absent)
+            args = (foreign.counts, foreign.error, foreign.loss, foreign.survival, foreign.absent, weights)
         _fill(np.ascontiguousarray(sites.composed, dtype=np.float64),
               np.ascontiguousarray(sites.laws, dtype=np.float64),
               np.ascontiguousarray(sites.class_lik, dtype=np.float64), np.ascontiguousarray(sites.gl, dtype=np.float64),
               np.ascontiguousarray(sites.cohort, dtype=np.float64), float(sites.epsilon), chosen, observed, offsets,
-              operator, ratio, alt, *args)
+              operator, ratio, alt, *args, float(sites.allele_misread))
     return counts, initial, operator, ratio
 
 
@@ -181,10 +187,10 @@ def join_reads(
 def class_layout(operator, offsets, site_start, site_stop, classes=0):
     """Exact equality of the rounded gap rows, and the class width at each bin boundary."""
     children, bins = site_stop.shape
-    if classes == 0:
-        classes = operator.shape[1]
     stored_rows, stored_columns = operator.shape[1:]
     structured = stored_columns > stored_rows
+    if classes == 0:
+        classes = stored_columns - 1 if structured else stored_rows
     own = stored_rows - 1 if structured else stored_rows
     reset = np.empty(len(operator), np.bool_)
     width = np.ones((children, bins + 1), np.int64)
@@ -192,18 +198,21 @@ def class_layout(operator, offsets, site_start, site_stop, classes=0):
         width[child, 0] = classes
         first, stop = offsets[child], offsets[child + 1]
         for k in range(first, stop):
+            persist = np.float64(operator[k, own, classes]) if structured else 0.0
+            if classes - own > 1 and persist != 0.0:
+                reset[k] = False
+                continue
             identical = True
             for i in range(1, stored_rows):
-                for j in range(own):
-                    if operator[k, i, j] != operator[k, 0, j]:
+                for j in range(classes):
+                    value = np.float64(operator[k, i, j])
+                    if i == own and j == own:
+                        value += persist
+                    if value != operator[k, 0, j]:
                         identical = False
                         break
-                if structured and operator[k, i, own] != operator[k, 0, own]:
-                    identical = False
                 if not identical:
                     break
-            if structured and classes - own > 1 and operator[k, own, own + 1] != operator[k, 0, own]:
-                identical = False
             reset[k] = identical
         for b in range(bins):
             nxt = first + site_stop[child, b] - site_start[child, 0]
@@ -213,7 +222,7 @@ def class_layout(operator, offsets, site_start, site_stop, classes=0):
 
 
 def resident_terms(reads: ChildReads | None, children: int, site_start: np.ndarray, site_stop: np.ndarray):
-    """The child chains' read arguments (offsets int64 [N + 1], initial float64 [N, C], operator float32 [K, C, C],
+    """The child chains' read arguments (offsets int64 [N + 1], initial float64 [N, C], operator float32 [K, R, D],
     ratio float32 [K, 4, C]) of a component's ChildReads (None: one class, no slots) on the children's observed-marker
     CSR (forward.observed_sites). Owned writable copies (the kernels' declared argument types)."""
     if reads is None:

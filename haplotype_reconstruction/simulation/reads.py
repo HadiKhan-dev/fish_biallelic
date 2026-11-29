@@ -429,6 +429,20 @@ def _read_donors(g, m, which, model, cohort, contamination):
     return donor
 
 
+def misread_alleles(hap0, hap1, rate, seed, index, keep=None):
+    """The alleles that generate sample ``index``'s reads: each of its two alleles at every site flipped independently
+    with probability ``rate`` (ReadModel.allele_misread), from the sample's own stream simulation.sample_misread (so
+    the read streams are unchanged and a zero rate draws nothing). Only the sample's own reads see the flips: donors,
+    the truth and the artefact layer keep the original alleles. ``keep`` bool[L] (or None): sites left unflipped, the
+    cells whose genotype the injected redraw replaced (simulation/injection.py): in the observation model a redrawn
+    genotype's reads follow it directly, (1 - eps) (K_d L)(g) + eps B."""
+    g = stream("simulation.sample_misread", seed=seed, index=index)
+    flips = g.random((2, len(hap0))) < rate
+    if keep is not None:
+        flips &= ~np.asarray(keep, dtype=bool)[None, :]
+    return (np.where(flips[0], 1 - hap0, hap0).astype(np.int8), np.where(flips[1], 1 - hap1, hap1).astype(np.int8))
+
+
 def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer] | None = None) -> NDArray[np.integer]:
     """REF/ALT counts int64[stop - first, L, 2] of samples first..stop-1, each from its own stream
     (simulation.sample_reads, the inputs' seed and the sample's index): any partition of the samples into blocks,
@@ -452,7 +466,11 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
             # Only the increase is clipped: a configured rate above the limit is never lowered.
             model = replace(model, error_rate=min(model.error_rate * float(inputs.error_factor[i]),
                                                   max(model.error_rate, LIBRARY_ERROR_RATE_LIMIT)))
-        args = (inputs.hap0[i], inputs.hap1[i], inputs.positions, inputs.depth, model, float(inputs.factor[i]))
+        own0, own1 = inputs.hap0[i], inputs.hap1[i]
+        if inputs.model.allele_misread:
+            redrawn = None if inputs.injected is None else inputs.injected[i]
+            own0, own1 = misread_alleles(own0, own1, inputs.model.allele_misread, inputs.seed, i, keep=redrawn)
+        args = (own0, own1, inputs.positions, inputs.depth, model, float(inputs.factor[i]))
         target = inputs.site_factor
         if inputs.model.region_depth_cv:
             # The regional factors have their own stream per sample, so the reads are sampled once and a
@@ -497,7 +515,7 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
             error = _mean_other_allele_rate(model) if model.long_read_mean_bp else model.error_rate
             counts = structural_counts(
                 counts,
-                np.stack((inputs.hap0[i], inputs.hap1[i])),
+                np.stack((own0, own1)),
                 structure.present[i],
                 structure.copies[i],
                 lam,

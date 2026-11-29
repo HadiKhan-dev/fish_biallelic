@@ -1,32 +1,21 @@
 """Genome-wide consistent M1 floor, fixed before decision and resampling.
 
-Retain identities with total raw M1 >= best eligible total - 60*T(total markers).
-Retained identities keep raw chromosome scores. Every excluded identity takes
-its child's common chromosome profile, whose sum is the genome cutoff:
- f_cj = b_cj - T_j/sum(T) * (sum(b_c) - cutoff_c).
-All identity multiplicities and contamination are preserved downstream.
+Retain identities whose leave-one-contig-out score reaches the child's genome null donor M0 less t
+(ScoringParameters.null_anchored_retention_nats; 4.25 anchors the level at the child's own null slot model, not at
+its best candidate): sum_j l_j - min(0, min_j l_j) >= -t with l_j = M1_j - M0_j, i.e. the total with the identity's
+most adverse contig term left out. A candidate excluded by one region stays, so resampled fits that down-weight that
+region still see it (a plain genome level released false edges on a parent-free design in the 4.25 replays).
+Retained identities keep raw chromosome scores. Every excluded identity takes its child's common chromosome profile,
+the null donor less t spread over the contigs by their painting bins (the stacking's split, DESIGN_417 D7):
+ f_cj = M0_cj - t * bins_j / sum(bins),
+whose genome sum is the cutoff M0_c - t. All identity multiplicities and contamination are preserved downstream.
 
 Method: docs/methods/pedigree.md#candidate-panel
 """
 
 from __future__ import annotations
 
-import numpy as np
-
-# The screen's softmax cutoff, shared by ranks and every M1 consumer.
-from .numerical_parameters import LOG_FLOOR
-
-MODEL = "genome-relative-m1-floor-retained-m2-v1"
-
-
-def temperature(markers, config):
-    """The retention temperature T = blocks ** information_tempering_power (4.20's band), blocks =
-    ceil(markers / markers_per_retention_block) and at least one, markers a chromosome's selected markers
-    (PreparedChromosome.informative_markers), or their genome sum for the genome band."""
-    blocks = np.maximum(
-        np.ceil(np.asarray(markers, dtype=np.float64) / config.panel.markers_per_retention_block), 1.0
-    )
-    return blocks**config.panel.information_tempering_power
+MODEL = "null-anchored-loco-m1-floor-retained-m2-v3"
 
 
 def identity(config) -> dict:
@@ -35,7 +24,8 @@ def identity(config) -> dict:
         model=MODEL,
         chromosome_score_storage="raw",
         m2_panel="all-retained-eligible-pairs",
-        centered_log_floor=LOG_FLOOR,
-        markers_per_retention_block=config.panel.markers_per_retention_block,
-        information_tempering_power=config.panel.information_tempering_power,
+        retention_anchor="child-null-donor-m0",
+        retention_score="leave-one-contig-out",
+        null_anchored_retention_nats=config.scoring.null_anchored_retention_nats,
+        floor_contig_split="painting-bins",
     )

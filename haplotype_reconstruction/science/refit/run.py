@@ -11,7 +11,8 @@ from ...contracts.likelihoods import gather_likelihoods
 from ...contracts.refit import ComponentRefit, FounderRefit
 from ...contracts.roles import record_field
 from ...core.errors import InvariantError
-from ..shared.observation import mix_likelihoods
+from ..shared.cohort import gather_laws, painting_cohort
+from ..shared.observation import background_likelihoods, mix_likelihoods
 from .parameters import CARRIER_CLASS_EDGES, RefitParameters
 from .refit import AcceptancePriors, class_priors, refit_alleles, start_gain_histogram
 
@@ -31,11 +32,15 @@ def _components(painting: Painting, evidence: ContigEvidence, config: RefitParam
             raise InvariantError("refit requires the painted component panel")
         units.append((component, panel, panel.site_indices()))
 
+    cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
+
     def inputs(component, panel, sites):
         labels = component.site_labels(panel.positions)
         # The component's mixed likelihoods at the painting's outlier rate (science.shared.observation).
+        gl = gather_likelihoods(founder.likelihoods, sites)
         likelihoods = mix_likelihoods(
-            gather_likelihoods(founder.likelihoods, sites), founder.cohort_frequencies[sites], painting.robustness_epsilon
+            gl, background_likelihoods(gl, gather_laws(cohort, sites)), painting.robustness_epsilon,
+            painting.allele_misread,
         )
         return labels, likelihoods, np.ascontiguousarray(founder.observed[:, sites])
 

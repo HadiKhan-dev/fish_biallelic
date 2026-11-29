@@ -13,17 +13,15 @@ every unordered label pair and bin (painting.read_operator), built from
   branch) and the bins' design-effect weights (the factor's tempering, R ** w, at the path strength and, when it
   differs, the confidence strength).
 
-The path divisor is fixed. The confidence divisor is chosen by read_calibration on the read-state chain. The base
+Both divisors are fixed settings (read_calibration: PaintingParameters.path_divisor and confidence_divisor). The base
 builder serves label continuity's scalar part emissions (``parts``). The stage (stages.painting.read_state) reads
 the contig's inputs and builds this builder."""
 
 from __future__ import annotations
 
 from collections import OrderedDict
-from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
-from threading import Lock
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -33,16 +31,17 @@ from ..shared import reads
 from .emissions import contig_columns, gather_sites
 from .parameters import READ_STATE_BATCH_BYTES, READ_STATE_CACHE_BYTES, READ_TABLE_CACHE_BYTES
 from .read_decode import ReadEmissions
-from .read_factor import deep_hidden_log
+from ..shared.cohort import gather_laws
+from ..shared.observation import background_likelihoods
 from .read_operator import (
-    ALLELE_FACTOR_ROWS, compact_strength, compiled_strength, empty_tape, hidden_action,
+    ALLELE_FACTOR_ROWS, compact_strength, donor_arrival_weights,
     own_projection, site_tape, strength,
 )
 
 if TYPE_CHECKING:
     from .parameters import ReadStateParameters
 
-__all__ = ["split_minor", "design_weights", "ReadEmissionBuilder", "UNIT_MINOR"]
+__all__ = ["split_minor", "design_weights", "ReadEmissionBuilder", "UNIT_MINOR", "bind_panel_labels"]
 
 # The split-class parameter of a batch carried with one class (2 minor + 3 = 1): read_factor.swap_classes(-1) is the
 # identity on that class.
@@ -104,21 +103,27 @@ class ReadEmissionBuilder:
     a fitted foreign-read model, so the class's GL-anchored donor ratios would explain the same reads a second time.
     Their foreign class forms no donor ratio either (foreign_counts), as an uncovered row's: with no entry and no
     arrival it carries no mass, but its ratios on contaminated reads would still dominate the unreachable classes'
-    backward messages and underflow the own classes (long reads, sim_final2 chr13)."""
+    backward messages and underflow the own classes (long reads, sim_final2 chr13).
+
+    ``donor_weights`` supplies arrival probabilities as (recipient rows, selected sites, label ALT rows) ->
+    [recipients, sites, labels], with BACKGROUND last: in production the leave-one-out cohort label law
+    (science.painting.donor_law.DonorLaw) built from the same posteriors as the redraw law ``cohort``, which every
+    foreign-class consumer of the builder reads through site_donor_weights. Passing no provider gives uniform
+    arrivals (unit fixtures). Existing donor labels persist until their read leaves the covering pool. A consumer
+    painting a relabelled or refitted panel binds it first (bind_labels), so the law is read in its label order."""
 
     def __init__(self, base, counts, positions, survival: reads.ReadSurvival, error_rate, covering, cohort, minor,
                  parameters: ReadStateParameters, confidence_correlation=None, library=None, survivals=None, *,
                  cache_bytes: int = READ_STATE_CACHE_BYTES, map_work=None, unit_batches: bool = False,
-                 label_correlation=None, foreign_read_share: float = 0.0, action_bytes: int | None = None,
-                 corrected_rows=()):
+                 label_correlation=None, foreign_read_share: float | np.ndarray = 0.0,
+                 corrected_rows=(), allele_misread=0.0, donor_weights=None):
         self.base = base
-        self.foreign_read_share = float(foreign_read_share)
-        # memory for one strength's compiled actions of every sample (compiles); None: compile at every width
-        self.action_bytes = None if action_bytes is None else int(action_bytes)
+
         self.counts = counts
         self.positions = np.asarray(positions, dtype=np.int64)
         self.survival = survival
         n = counts.shape[0]
+        self.foreign_read_share = foreign_read_share
         self.library = np.zeros(n, dtype=np.int64) if library is None else np.asarray(library, dtype=np.int64)
         self.survivals = [survival] if survivals is None else [survival if v is None else v for v in survivals]
         self.error_rate = np.asarray(error_rate, dtype=np.float64)
@@ -126,6 +131,8 @@ class ReadEmissionBuilder:
         self.corrected = np.zeros(n, dtype=bool)
         self.corrected[np.asarray(corrected_rows, dtype=np.int64)] = True
         self.cohort = cohort
+        self.allele_misread = allele_misread
+        self._donor_weights = donor_weights
         self.minor = int(minor)
         self.parameters = parameters
         self._offset_widths = [
@@ -138,7 +145,6 @@ class ReadEmissionBuilder:
         self.label_correlation = label_correlation
         self.cache_bytes = int(cache_bytes)
         self._parts = OrderedDict()             # (rows, contig columns) -> (composed, laws, class_lik)
-        self._parts_lock = nullcontext()
         self._parts_bytes = 0
         self._last = None                       # (key, parts) of the latest computed batch
         self._deep = {}                         # (rows, first, last) -> bool[n]
@@ -154,26 +160,20 @@ class ReadEmissionBuilder:
         self.unit_batches = bool(unit_batches)
         self._tables = OrderedDict()            # reads.build_tables' cache, kept across the contig's batches
 
-    def share_cached_parts(self):
-        """Use one cache across the concurrent fits of a calibration fold."""
-        self._parts_lock = Lock()
+    @property
+    def foreign_read_share(self) -> bool:
+        """Whether the builder has a nonzero declared or calibrated share."""
+        return self._foreign_active
+
+    @foreign_read_share.setter
+    def foreign_read_share(self, share):
+        values = np.asarray(share, dtype=np.float64)
+        self.sample_read_share = np.broadcast_to(values, (self.counts.shape[0],))
+        self._foreign_active = bool(np.any(self.sample_read_share))
 
     def cache_statistics(self) -> dict:
         """Counters of the parts cache (diagnostic): hits, misses, stored, evicted, uncached inserts, bytes held."""
         return dict(self._statistics, bytes=self._parts_bytes, entries=len(self._parts))
-
-    def compiles(self, n_labels: int, n_bins: int) -> bool:
-        """Whether a positive-share build over ``n_bins`` bins with ``n_labels`` labels (BACKGROUND included) compiles its
-        bin actions (dense binary64 per sample, unordered label pair and bin) or keeps the site walk; both routes are
-        exact. Compiled actions are cheaper at every width measured as long as fits retain them and batches keep
-        their concurrency, which holds while one strength's actions of every sample fit ``action_bytes``
-        (parameters.READ_ACTION_MEMORY_FRACTION of the run's memory limit). The own-class route (no foreign reads)
-        always compiles its fixed-width products."""
-        if not self.foreign_read_share or self.action_bytes is None:
-            return True
-        width = 2 * self.minor + 3 + n_labels
-        pairs = n_labels * (n_labels + 1) // 2
-        return self.counts.shape[0] * pairs * n_bins * (8 * width * width + 16) <= self.action_bytes
 
     def sample_bytes(self, sites, n_labels: int, n_bins: int, confidence: bool | int, *, search: bool = True) -> int:
         """Working bytes per sample of one build over the selected contig columns ``sites`` with ``n_labels`` labels
@@ -194,20 +194,20 @@ class ReadEmissionBuilder:
         transient = (span * (4 + 5 * offsets + classes * classes) + offsets * offsets) * 8
         tracks = 2 * n_labels - 1
         history_rows = 2 if search else 1
-        if self.compiles(n_labels, n_bins):
-            foreign = bool(self.foreign_read_share)
-            width = classes + (n_labels if foreign else 0)
+        if not self.foreign_read_share:
+            width = classes
             # Strengths share the raw tape. One tempered tape and one set of D5P rows may be live
             # during a build, and the decode history is allocated afterwards.
-            factor_width = classes + (3 if foreign else 0)
-            tape_bytes = len(sites) * (ALLELE_FACTOR_ROWS * factor_width + (2 if foreign else 0)) * 8
-            cell_bytes = 8 if foreign else 4
-            matrices = (1 + int(confidence)) * pairs * n_bins * (cell_bytes * width * width + 16)
+            tape_bytes = len(sites) * ALLELE_FACTOR_ROWS * classes * 8
+            matrices = (1 + int(confidence)) * pairs * n_bins * (4 * width * width + 16)
             correction = 8 * pairs * n_bins * (width + 2)
             history = 8 * history_rows * n_bins * tracks * tracks * (width + 2)
             return int(part_bytes + max(transient, matrices + tape_bytes + correction + max(tape_bytes, history)))
         # Site walk: own-block projections, log scales, D5P shifts and transient untempered row sums.
         matrices = pairs * n_bins * ((classes * classes * 4 + 16) * (1 + int(confidence)) + classes * 8 + 8)
+        if self._donor_weights is not None:
+            # the recipient-specific donor law per site and its gathered leave-one-out terms
+            matrices += 2 * len(sites) * n_labels * 8
         width = classes + n_labels
         factor_width = classes + 3
         matrices += len(sites) * ALLELE_FACTOR_ROWS * factor_width * (2 + int(confidence)) * 8
@@ -222,10 +222,11 @@ class ReadEmissionBuilder:
         own = pairs * n_bins * (classes * classes * 4 + 16)
         if not self.foreign_read_share or n_sites is None:
             return int(own)
-        compiled = 8 * pairs * n_bins * ((classes + n_labels) ** 2 + 2) if self.compiles(n_labels, n_bins) else 0
         site_doubles = ALLELE_FACTOR_ROWS * (classes + 3) + classes * (classes + 1) + 2
+        if self._donor_weights is not None:
+            site_doubles += n_labels  # a retained tape keeps the recipient's leave-one-out arrivals per site
         tape = 8 * (pairs * n_bins + n_sites * site_doubles)
-        return int(max(compiled, tape))
+        return int(tape)
 
     def fit_bytes(self, sites, n_labels: int, n_bins: int) -> int:
         """Per-sample fit input: the bin action and the ordered scalar emissions."""
@@ -265,8 +266,7 @@ class ReadEmissionBuilder:
         tape, extended, initial = site_tape(
             *self._operator_inputs(rows, contig, gl, seen, alt_rows, robustness_epsilon, bin_starts, bin_stops)
         )
-        build = partial(self._structured, tape, extended, shared={},
-                        compile=self.compiles(len(alt_rows), len(bin_starts)))
+        build = partial(self._structured, tape, extended, shared={})
         matrices, log_scale, operator, shift = build(weight, with_shift=True)
         confidence = None
         if self.confidence_correlation is not None and float(self.confidence_correlation) != float(site_correlation):
@@ -344,39 +344,6 @@ class ReadEmissionBuilder:
             matrices, log_scale, _ = compact_strength(tape, initial, weight, bins)
         return matrices, log_scale, initial
 
-    def hidden_blocks(self, likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts,
-                      bin_stops, epsilon, weight, hidden, columns=None):
-        """The visible-plus-hidden action (matrix, log gauge, optional tape) and scalar hidden log probabilities.
-
-        The fold's hidden sites use the normalized count law at weight one. Observed holds the original flags.
-        Samples bypassing the read state keep their scalar count law in the third result (zero for other samples).
-        """
-        sites = np.asarray(sites, dtype=np.int64)
-        contig = contig_columns(sites, columns)
-        start, stop, _ = samples.indices(self.counts.shape[0])
-        rows = np.arange(start, stop)
-        gl, seen = gather_sites(likelihoods, observed, sites, samples)
-        alt_rows = np.vstack([np.asarray(alt_probability, dtype=np.float64),
-                              np.asarray(background_frequency, dtype=np.float64)[None, :]])
-        unit = self._unit_batch(rows, contig)
-        n_pairs = alt_rows.shape[0] * (alt_rows.shape[0] + 1) // 2
-        scalar = np.zeros((len(rows), n_pairs, len(bin_starts)))
-        cohort = self.cohort[contig]
-        bypassed = self._bypassed(rows, int(contig[0]), int(contig[-1]) + 1)
-        if bypassed.any():
-            counts = self.counts[np.ix_(rows[bypassed], contig)]
-            scalar[bypassed] = deep_hidden_log(counts[..., 0], counts[..., 1], self.error_rate[rows[bypassed]],
-                                                seen[bypassed], hidden, alt_rows, cohort, epsilon, bin_starts,
-                                                bin_stops)
-        if unit:
-            matrices, log_scale, _ = _unit_read_state(len(rows), n_pairs, len(bin_starts))
-            return matrices, log_scale, scalar, None
-        matrices, log_scale, operator = hidden_action(
-            *self._operator_inputs(rows, contig, gl, seen, alt_rows, epsilon, bin_starts, bin_stops),
-            hidden, weight, np.zeros_like(scalar), compile=self.compiles(alt_rows.shape[0], len(bin_starts)),
-        )
-        return matrices, log_scale, scalar, operator
-
     def site_parts(self, sites, samples, columns=None):
         """(deep bool[n], composed operators float64[L, n, C, C], class laws float64[L, n, C], class likelihoods
         float64[n, L, 4, C]) of the sample batch ``samples`` at the selected contig columns ``sites``
@@ -415,26 +382,21 @@ class ReadEmissionBuilder:
                     rows[shallow], contig, self.survivals[library])
         return deep, composed, laws, class_lik
 
-    def _structured(self, tape, initial, weight, *, with_shift=False, shared=None, compile=True):
+    def _structured(self, tape, initial, weight, *, with_shift=False, shared=None):
         if not tape[9].size:
             matrices, logs, shift = compact_strength(tape, initial, weight, shared=shared)
             operator = None
         else:
-            compiled = compiled_strength(tape, initial, weight, shared=shared) if compile else None
-            if compiled is None:
-                tempered, exponent, shift = strength(tape, initial, weight, shared=shared)
-                matrices = np.empty((0, 0, 0, 0, 0), dtype=np.float32)
-                logs, operator = shift, (tempered, exponent, initial)
-            else:
-                matrices, logs, shift = compiled
-                operator = (empty_tape(), np.empty((0, 0)), initial)
+            tempered, exponent, shift = strength(tape, initial, weight, shared=shared)
+            matrices = np.empty((0, 0, 0, 0, 0), dtype=np.float32)
+            logs, operator = shift, (tempered, exponent, initial)
         return (matrices, logs, operator, shift) if with_shift else (matrices, logs, operator)
 
     def foreign_depth(self, rows) -> np.ndarray:
         """float64[n]: the Poisson mean foreign depth m = 2 share covering of the samples ``rows`` (an index array or a
         slice), zero for QC A's corrected rows (class docstring). The painting's operators, the pedigree's read gaps
         and its map-scale frames all take it from here; each zeroes the samples that bypass the read state itself."""
-        depth = 2.0 * self.foreign_read_share * self.covering[rows]
+        depth = 2.0 * self.sample_read_share[rows] * self.covering[rows]
         depth[self.corrected[rows]] = 0.0
         return depth
 
@@ -448,6 +410,40 @@ class ReadEmissionBuilder:
         counts[self.corrected[rows]] = 0.0
         return counts
 
+    def bind_labels(self, panel, row_maps=None, *, relative=False):
+        """Read the donor law in the label order of ``panel`` from now on (science.painting.donor_law.DonorLaw.bound:
+        ``row_maps`` int[A, K] its founders' founders in the canonical panel, or, ``relative``, in the panel bound so
+        far). Returns the previous law for restore_labels; a builder without a bindable law is unchanged."""
+        previous = self._donor_weights
+        if previous is not None and hasattr(previous, "bound"):
+            from .donor_law import panel_structure
+
+            classes, columns, _, _, _ = panel_structure(panel)
+            self._donor_weights = previous.bound(classes, columns, row_maps, relative=relative)
+        return previous
+
+    def donor_label_classes(self, panel):
+        """science.painting.donor_law.DonorLaw.label_classes for ``panel`` under the current binding, or None (no
+        bindable donor law)."""
+        weights = self._donor_weights
+        if weights is None or not hasattr(weights, "label_classes"):
+            return None
+        from .donor_law import panel_structure
+
+        _, columns, _, _, _ = panel_structure(panel)
+        return weights.label_classes(columns)
+
+    def restore_labels(self, previous):
+        """Undo bind_labels (its returned law)."""
+        self._donor_weights = previous
+
+    def site_donor_weights(self, sites, alt_rows, rows):
+        """Resolve recipient-specific arrivals on this component's sites and label order."""
+        if isinstance(rows, slice):
+            rows = np.arange(*rows.indices(self.counts.shape[0]))
+        weights = None if self._donor_weights is None else self._donor_weights(rows, sites, alt_rows)
+        return donor_arrival_weights(len(sites), len(alt_rows), len(rows), weights)
+
     def _operator_inputs(self, rows, sites, gl, observed, alt_rows, epsilon, starts, stops):
         bypass, transition, law, class_lik = self.site_parts(sites, slice(rows[0], rows[-1] + 1))
         depth = self.foreign_depth(rows)
@@ -455,6 +451,7 @@ class ReadEmissionBuilder:
         counts = np.empty((0, 0, 0))
         survival = np.empty((0, 0))
         loss = np.empty(0)
+        donor_weights = None
         if np.any(depth):
             counts = self.foreign_counts(rows, sites)
             gaps = np.diff(self.positions[sites], prepend=self.positions[sites[0]]).astype(np.float64)
@@ -467,8 +464,12 @@ class ReadEmissionBuilder:
                 survival[use] = model.survival(gaps)
                 loss[use] = model.loss
             survival[:, 0] = 1.0
-        return ((transition, law, class_lik), observed, alt_rows, gl, self.cohort[sites], epsilon, starts, stops,
-                counts, self.error_rate[rows], loss, survival, depth, bypass)
+            if self._donor_weights is not None:
+                donor_weights = self.site_donor_weights(sites, alt_rows, rows)
+        background = background_likelihoods(gl, gather_laws(self.cohort, sites, rows))
+        return ((transition, law, class_lik), observed, alt_rows, gl, background, epsilon, starts, stops,
+                counts, self.error_rate[rows], loss, survival, depth, bypass,
+                self.allele_misread, donor_weights)
 
     def _unit_batch(self, rows, contig):
         """Whether the batch ``rows`` over the contig columns ``contig`` is returned with one class (unit_batches and
@@ -494,10 +495,7 @@ class ReadEmissionBuilder:
         """(composed operators [L_kept, n, C, C], class laws [L_kept, n, C], class likelihoods [n, L_kept, 4, C]) of
         the samples ``rows`` (one library, none deep) at the selected contig columns ``sites``: cached (class
         docstring), else computed."""
-        # A fold's concurrent candidates encounter the same sample batches. Share
-        # the miss as well as the cached arrays and keep LRU/table updates ordered.
-        with self._parts_lock:
-            return self._cached_parts(rows, sites, survival)
+        return self._cached_parts(rows, sites, survival)
 
     def _cached_parts(self, rows, sites, survival):
         key = (rows.tobytes(), sites.tobytes())
@@ -560,3 +558,23 @@ class ReadEmissionBuilder:
             self._statistics["stored"] += 1
         else:
             self._statistics["uncached"] += 1
+
+
+def panel_donor_classes(builder, panel):
+    """donor_label_classes on the read-state builder behind ``builder`` (functools.partial layers unwrapped), or None
+    when ``builder`` carries no read state or no bindable donor law."""
+    while isinstance(builder, partial):
+        builder = builder.func
+    if not isinstance(builder, ReadEmissionBuilder):
+        return None
+    return builder.donor_label_classes(panel)
+
+
+def bind_panel_labels(builder, panel, row_maps=None, *, relative=False):
+    """bind_labels on the read-state builder behind ``builder`` (functools.partial layers unwrapped): (read-state
+    builder, its previous law) for a later restore, or None when ``builder`` carries no read state."""
+    while isinstance(builder, partial):
+        builder = builder.func
+    if not isinstance(builder, ReadEmissionBuilder):
+        return None
+    return builder, builder.bind_labels(panel, row_maps, relative=relative)

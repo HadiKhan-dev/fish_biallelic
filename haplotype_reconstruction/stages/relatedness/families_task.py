@@ -59,6 +59,7 @@ def run(
     run_manifest = store.manifest("run")
     observation_identity = observation_records.bound_identity(store, run_manifest)
     outlier_rate = observation_records.outlier_rate_blocks(_ManifestReader(run_manifest), store)
+    allele_misread = observation_records.allele_misread()
     derivation = records.expected(
         store, manifest, product="families",
         upstream=dict(upstream_identities(inputs), observation=observation_identity),
@@ -71,7 +72,7 @@ def run(
 
         def terms_of(item, evidence):
             claim_threads()  # each contig's terms on the task's current share
-            return contig_terms(evidence, item.genetic_map, parameters, outlier_rate=outlier_rate)
+            return contig_terms(evidence, item.genetic_map, parameters, outlier_rate=outlier_rate, allele_misread=allele_misread)
 
         with thread_team(default=team):
             terms = evidence_pass(root, inputs, sample_ids, terms_of, team=team)

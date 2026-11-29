@@ -21,6 +21,7 @@ from ...engine.runtime import affinity_cpus, memory_pressure
 from ...science.painting import emissions, fidelity
 from ...science.painting.emissions import ArraySource, EmissionBuilder
 from ...science.painting.label_continuity import relabel_component
+from ...science.painting.read_inputs import bind_panel_labels
 from ...science.painting.parameters import (
     EMISSION_CACHE_MAX_BYTES, LABEL_ERROR_CORRELATION, READ_STATE_BATCH_BYTES, READ_TABLE_CACHE_BYTES, PaintingParameters,
 )
@@ -45,6 +46,12 @@ PROGRESS_BLOCK_SAMPLES = 16
 def _packed_bytes(panel, samples, config):
     states, bins = decoding_grid(panel, config)
     return 8 * samples * (states.n_states * (states.n_states + 1) // 2) * bins.n_bins
+
+
+def _compose_maps(base, row_maps):
+    """Founder maps of a panel relabelled by ``row_maps`` from one whose founders map by ``base`` (None: identity)."""
+    row_maps = np.asarray(row_maps, dtype=np.int64)
+    return row_maps if base is None else np.take_along_axis(np.asarray(base, dtype=np.int64), row_maps, axis=1)
 
 
 def _read_state(builder: Any) -> tuple[Any, np.ndarray | None]:
@@ -236,6 +243,11 @@ def decode_component(
     support = np.empty((n_samples, 2, n_bins), dtype=np.bool_)
     eligible = np.empty(n_samples, dtype=np.bool_)
     label_error = np.full((n_samples, n_bins, 3), np.nan, dtype=np.float32) if label_errors else None
+    laws = np.empty((n_samples, states.n_sites, 2), dtype=np.float32)
+    occupancy = np.empty((n_samples, n_bins, n_states), dtype=np.float32)
+    site_bin = np.repeat(np.arange(n_bins, dtype=np.int64), bins.stops - bins.starts)
+    dosage_inputs = (site_bin, np.vstack((states.alt_probability(), states.background_frequency)))
+    budget += laws.nbytes + occupancy.nbytes
     # Progress records hold fixed blocks of PROGRESS_BLOCK_SAMPLES samples, so their keys and contents do not depend on
     # the CPU-sized decode batch: a run and its shell workflow publish the same records, and a resume on another node
     # reuses every block it finds. A batch is skipped when all its samples were restored.
@@ -253,6 +265,8 @@ def decode_component(
             support[block:end], eligible[block:end] = saved["support"], saved["eligible"]
             if label_error is not None:
                 label_error[block:end] = saved["label_error"]
+            laws[block:end] = saved["genotype_laws"]
+            occupancy[block:end] = saved["label_occupancy"]
             done[block:end] = True
             saved_blocks.add(block)
         restored = {start for start in range(0, n_samples, size) if done[start : min(start + size, n_samples)].all()}
@@ -304,9 +318,10 @@ def decode_component(
             raw, batch_eligible, batch_observed, informative, states, bins, model, capable,
             local_keys, public_ids, config, reverse=reverse,
             confidence=None if confident is None else (confidence_model, confident), errors=label_errors,
-            label=label,
+            label=label, genotypes=dosage_inputs,
         )
         batch_paths, batch_masks, batch_switches, batch_qf, batch_qaf, batch_support = decoded[:6]
+        laws[start:stop], occupancy[start:stop] = decoded[-1]
         if label_error is not None:
             label_error[start:stop, :, 0] = decoded[6]
             label_error[start:stop, :, 1:] = np.transpose(decoded[7], (0, 2, 1))
@@ -335,6 +350,8 @@ def decode_component(
                         qaf=qaf[block:end],
                         support=support[block:end],
                         eligible=eligible[block:end],
+                        genotype_laws=laws[block:end],
+                        label_occupancy=occupancy[block:end],
                         **({} if label_error is None else dict(label_error=label_error[block:end])),
                     ),
                 )
@@ -356,6 +373,8 @@ def decode_component(
         qaf=qaf,
         model=model,
         label_error=label_error,
+        genotype_laws=laws,
+        label_occupancy=occupancy,
     )
 
 
@@ -414,9 +433,11 @@ def paint_chromosome(
     progress: PaintingProgress | None = None,
     label_continuity: tuple[LabelContinuity, ...] | None = None,
     robustness_epsilon: float,
+    allele_misread: float = 0.0,
     site_correlation: float,
     confidence_correlation: float | None = None,
     label_errors: bool = False,
+    label_maps: tuple[np.ndarray | None, ...] | None = None,
 ) -> Painting:
     """Label continuity, then the painting of every component of one chromosome.
 
@@ -428,10 +449,15 @@ def paint_chromosome(
     fit of the copying model at that strength gives the release posteriors, and later stages read emissions at it.
     A supplied label_continuity fixes the fine painting's
     row outcome: apply it before fitting this resolution's own chain and do not search again. ``emission_builder``
-    (None: resident tempered emissions under the evidence's own cohort law, ``evidence.cohort_frequencies``).
+    (None: resident tempered emissions under the evidence's own cohort law, ``evidence.loo_frequencies``).
+    ``label_maps``: per component, the founder row maps (int[A, K]: founder k carries founder maps[a, k] in atomic span
+    a) of ``panels`` relative to the panels the read state's donor law is stored for (None: the same founders; the
+    refit repaint passes its painting's relabelling). Every build reads the donor law in the label order of the panel
+    it paints (ReadEmissionBuilder.bind_labels), through label continuity's relabelling as well.
     """
     if emission_builder is None:
-        emission_builder = partial(emissions.tempered_emissions, cohort=evidence.cohort_frequencies)
+        emission_builder = partial(emissions.tempered_emissions, cohort=evidence.loo_frequencies,
+                                   allele_misread=allele_misread)
     likelihoods = evidence.likelihoods
     observed = evidence.observed
     epsilon = robustness_epsilon
@@ -445,9 +471,14 @@ def paint_chromosome(
         float(site_correlation), release_correlation
     )
     for component_index, panel in enumerate(panels):
+        maps = None if label_maps is None else label_maps[component_index]
         if label_continuity is not None:
             outcome = label_continuity[component_index]
-            panel = relabel_rows(panel, outcome.row_maps) if outcome.accepted else panel
+            if outcome.accepted:
+                panel = relabel_rows(panel, outcome.row_maps)
+                maps = _compose_maps(maps, outcome.row_maps)
+        # The donor law in this panel's label order for every build of the component.
+        bind_panel_labels(emission_builder, panel, maps)
         (component_likelihoods, component_observed, sites, columns), budget = _component_sources(
             panel, likelihoods, observed, panel.site_indices(), config, cache_remaining
         )
@@ -508,6 +539,8 @@ def paint_chromosome(
         elif saved is not None:
             outcome = from_payload(LabelContinuity, saved["outcome"])
             painted = relabel_rows(panel, outcome.row_maps) if outcome.accepted else panel
+            if outcome.accepted:
+                bind_panel_labels(emission_builder, painted, outcome.row_maps, relative=True)
         else:
             painted, outcome = relabel_component(
                 panel,
@@ -526,6 +559,8 @@ def paint_chromosome(
             )
             if progress is not None:
                 progress.save(f"c{component_index}/continuity", dict(outcome=to_payload(outcome)))
+            if outcome.accepted:
+                bind_panel_labels(emission_builder, painted, outcome.row_maps, relative=True)
         if label_continuity is None and outcome.accepted and read_state is not None:
             fit_emissions.pop(float(site_correlation), None)
             fit_batch, component_batch, hold_fit, fit_workspace, reuse = plan(painted)
@@ -594,6 +629,7 @@ def paint_chromosome(
         label_continuity=tuple(continuity),
         parameters=config,
         robustness_epsilon=epsilon,
+        allele_misread=allele_misread,
         emission_divisor=1.0
         + (site_correlation if confidence_correlation is None else confidence_correlation)
         * (config.reference_snps_per_bin - 1),

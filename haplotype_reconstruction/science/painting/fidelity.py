@@ -881,7 +881,7 @@ def _chain_kernel(
     # with label_masses the second half holds every label pair's mass summed over all fidelity states (an error track
     # keeps its label: the painting's label-error statistic, ADVICE2 11.1)
     faithful_mass = np.zeros(
-        (n_samples if want_masses or emission_masses else 0, n_labels * n_labels * (2 if label_masses else 1), n_bins)
+        (n_samples if want_masses or emission_masses else 0, n_labels * n_labels * (int(want_masses) + int(label_masses) + int(emission_masses)), n_bins)
     )
     bin_log_likelihood = np.zeros((n_samples if bin_likelihood else 0, n_bins))
     # Both sweeps and every sample use the same probabilities. Keep the original log-to-probability
@@ -980,14 +980,15 @@ def _chain_kernel(
                     mass = weight[p] / total
                     first, second = p // n, p % n
                     pair = labels[first] * n_labels + labels[second]
-                    if emission_masses:
-                        i = n_labels - 1 if fids[first] else labels[first]
-                        j = n_labels - 1 if fids[second] else labels[second]
-                        faithful_mass[sample, i * n_labels + j, bin_index] += mass
-                    elif fids[first] == 0 and fids[second] == 0:
+                    if want_masses and fids[first] == 0 and fids[second] == 0:
                         faithful_mass[sample, pair, bin_index] += mass
                     if label_masses:
                         faithful_mass[sample, n_labels * n_labels + pair, bin_index] += mass
+                    if emission_masses:
+                        i = n_labels - 1 if fids[first] else labels[first]
+                        j = n_labels - 1 if fids[second] else labels[second]
+                        offset = n_labels * n_labels * (int(want_masses) + int(label_masses))
+                        faithful_mass[sample, offset + i * n_labels + j, bin_index] += mass
             if bin_index == 0:
                 continue
             edge = bin_index - 1
@@ -1685,7 +1686,7 @@ def decode_candidates(
 
 
 def release_posteriors(
-    raw, model: ChainModel, capable, paths, other_paths, public_ids, local_keys, *, errors: bool = False
+    raw, model: ChainModel, capable, paths, other_paths, public_ids, local_keys, *, errors: bool = False, genotypes=None
 ):
     """qF and qAF float64[N,B], the smaller faithful Viterbi-pair mass over both conventions; with ``errors`` also the
     label-error statistic (u [N, B], v [N, 2, B]) of the released convention's labels ``paths`` (label_errors), from
@@ -1701,7 +1702,7 @@ def release_posteriors(
         model.exit,
         np.ones(raw.shape[0], dtype=np.bool_),
         want_masses=True,
-        label_masses=bool(errors),
+        label_masses=bool(errors), emission_masses=genotypes is not None,
     )
     del emissions
     width = len(capable) * len(capable)
@@ -1712,10 +1713,18 @@ def release_posteriors(
         np.ascontiguousarray(public_ids),
         np.ascontiguousarray(local_keys),
     )
-    if not errors:
-        return qf, qaf
-    u, v = label_errors(
-        np.ascontiguousarray(masses[:, width:]), np.ascontiguousarray(paths, dtype=np.int32),
-        np.ascontiguousarray(local_keys, dtype=np.int32),
-    )
-    return qf, qaf, u, v
+    out = (qf, qaf)
+    if errors:
+        u, v = label_errors(
+            np.ascontiguousarray(masses[:, width:2 * width]), np.ascontiguousarray(paths, dtype=np.int32),
+            np.ascontiguousarray(local_keys, dtype=np.int32),
+        )
+        out += (u, v)
+    if genotypes is not None:
+        from .donor_law import label_occupancy
+        from .genotype_laws import dosage_laws
+
+        # The redraw law's dosages and the donor law's label occupancies from the same emission-label pair masses.
+        emitted = masses[:, (1 + int(errors)) * width:]
+        out += ((dosage_laws(emitted, *genotypes), label_occupancy(emitted, len(genotypes[1])).astype(np.float32)),)
+    return out

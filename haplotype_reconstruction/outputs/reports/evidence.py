@@ -42,6 +42,13 @@ def sample_table(report: EvidenceDecisions, sample_ids) -> tuple[list[str], list
             _cell(samples.foreign_fraction[i], 4),
             _censored(samples, i),
             _cell(samples.minimum_fraction, 4),
+            _cell(samples.detection_limit_same_population[i], 6),
+            _cell(samples.detection_limit_same_population_capped[i], 0)
+            if np.isfinite(samples.detection_limit_same_population[i]) else "NA",
+            _cell(samples.detection_limit_divergent[i], 6),
+            _cell(samples.detection_limit_divergent_capped[i], 0)
+            if np.isfinite(samples.detection_limit_divergent[i]) else "NA",
+            _cell(samples.c_pop, 6),
             _cell(samples.foreign_share[i], 5),
             _cell(samples.artefact_share[i], 5),
             _cell(samples.artefact_peak[i], 4),
@@ -92,6 +99,11 @@ SAMPLE_COLUMNS = (
     "foreign_fraction",
     "foreign_fraction_at_ceiling",
     "detection_floor",
+    "detection_limit_same_population",
+    "detection_limit_same_population_capped",
+    "detection_limit_divergent",
+    "detection_limit_divergent_capped",
+    "c_pop",
     "foreign_share",
     "artefact_share",
     "artefact_peak",
@@ -112,6 +124,11 @@ SAMPLE_COLUMNS = (
     foreign_fraction: foreign fraction (1).
     foreign_fraction_at_ceiling: 1 when the fraction is at the model ceiling, so the true fraction is at least it (1).
     detection_floor: smallest foreign-allele amplitude tested: max(minimum fraction / 2, 2 x clean error) (1).
+    detection_limit_same_population: Library-specific foreign read fraction at 80% power under the same-population donor model, uncalibrated (1).
+    detection_limit_same_population_capped: 1 if the model power target is unattained in the amplitude range and the reported fraction is the cap (flag).
+    detection_limit_divergent: Library-specific foreign read fraction at 80% power under the fixed-difference donor model, uncalibrated (1).
+    detection_limit_divergent_capped: 1 if the model power target is unattained in the amplitude range and the reported fraction is the cap (flag).
+    c_pop: Contig median of each eligible library's sole-carrier count divided by its eligible-cell count (1).
     foreign_share: foreign share (1).
     artefact_share: artefact share (1).
     artefact_peak: artefact peak (1).

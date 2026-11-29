@@ -603,19 +603,28 @@ class _SampleBatches:
         return self._values(start, stop)[0]
 
 
-def _leftmost_equivalent_link(panel, offsets, links, perms, row_of_class, first, second, link, steps=None):
+def _leftmost_equivalent_link(panel, offsets, links, perms, row_of_class, first, second, link, steps=None,
+                              donor_classes=None):
     """The leftmost link point at which transposing classes ``first`` and ``second`` gives the same relabelled panel
     as at ``link``: walk left while, under the current labelling ``perms``, the two rows carry identical founder-axis
     data (released and inference calls, ALT probabilities, support) at every panel site between consecutive link
-    points (segment s lies between links s - 1 and s); at most ``steps`` points when given."""
+    points (segment s lies between links s - 1 and s); at most ``steps`` points when given. With a read state's donor
+    law (``donor_classes`` int[A, K], read_inputs.panel_donor_classes) the two rows must also read the same canonical
+    class's arrivals in every atomic span of the segment: otherwise the placements take different foreign arrivals
+    there and can differ in likelihood, so both stay candidates."""
     while link > 0 and (steps is None or steps > 0):
         steps = None if steps is None else steps - 1
-        start, stop = int(offsets[links[link - 1][1]]), int(offsets[links[link][1]])
+        first_span, stop_span = int(links[link - 1][1]), int(links[link][1])
+        start, stop = int(offsets[first_span]), int(offsets[stop_span])
         left = int(row_of_class[perms[link, first]])
         right = int(row_of_class[perms[link, second]])
         if not all(
             np.array_equal(getattr(panel, name)[left, start:stop], getattr(panel, name)[right, start:stop])
             for name in _SITE_FOUNDER_FIELDS
+        ):
+            break
+        if donor_classes is not None and not np.array_equal(
+            donor_classes[first_span:stop_span, left], donor_classes[first_span:stop_span, right]
         ):
             break
         link -= 1
@@ -719,6 +728,11 @@ def _relabel_linked(
         resident=resident,
     )
     spans = samples.spans
+    from .read_inputs import panel_donor_classes
+
+    # The read state's donor arrivals by row and atomic span (None without a bindable donor law): the placement walk
+    # coalesces two placements only when they take the same arrivals (_leftmost_equivalent_link).
+    donor_classes = panel_donor_classes(emission_builder, panel)
     eligible = np.empty(n_samples, dtype=np.bool_)
     for start, stop in spans:
         eligible[start:stop] = samples.eligible(start, stop)
@@ -922,7 +936,8 @@ def _relabel_linked(
             walked = []
             while (pair, link) not in leftmost:
                 left = _leftmost_equivalent_link(
-                    panel, offsets, links, perms, row_of_class, first, second, link, steps=1
+                    panel, offsets, links, perms, row_of_class, first, second, link, steps=1,
+                    donor_classes=donor_classes,
                 )
                 if left == link:
                     break
@@ -941,7 +956,8 @@ def _relabel_linked(
             first, second = (int(value) for value in pairs[pair])
             while (pair, link) not in leftmost:
                 left = _lookahead_equivalent_link(
-                    panel, offsets, links, perms, row_of_class, first, second, link, steps=1
+                    panel, offsets, links, perms, row_of_class, first, second, link, steps=1,
+                    donor_classes=donor_classes,
                 )
                 if left == link:
                     return pair, link
@@ -1114,23 +1130,32 @@ def _relabel_linked(
     if not np.array_equal(new_states.anchored, states.anchored):
         return panel, _outcome("error_capabilities_changed", after=switches_before, **counts)
     switches_after = 0
-    for start, stop in spans:
-        new_emissions, _, _ = emission_builder(
-            *samples.source(start, stop),
-            slice(start, stop),
-            new_states.alt_probability(),
-            new_states.background_frequency,
-            bins.starts,
-            bins.stops,
-            config,
-            **samples.columns(start, stop),
-        )
-        switches_after += int(
-            np.sum(
-                fidelity.painted_switches(new_emissions, model, capable, eligible[start:stop], tie=config.viterbi_tie)
+    # The read state's donor law in the candidate's label order while it is painted, then the panel's again.
+    from .read_inputs import bind_panel_labels
+
+    bound = bind_panel_labels(emission_builder, relabelled, row_maps, relative=True)
+    try:
+        for start, stop in spans:
+            new_emissions, _, _ = emission_builder(
+                *samples.source(start, stop),
+                slice(start, stop),
+                new_states.alt_probability(),
+                new_states.background_frequency,
+                bins.starts,
+                bins.stops,
+                config,
+                **samples.columns(start, stop),
             )
-        )
-        del new_emissions
+            switches_after += int(
+                np.sum(
+                    fidelity.painted_switches(new_emissions, model, capable, eligible[start:stop],
+                                              tie=config.viterbi_tie)
+                )
+            )
+            del new_emissions
+    finally:
+        if bound is not None:
+            bound[0].restore_labels(bound[1])
     if switches_after >= switches_before:
         return panel, _outcome("painted_switches_not_lowered", after=switches_before, **counts)
     return relabelled, _outcome("relabelled", after=switches_after, row_maps=row_maps, accepted=True, **counts)

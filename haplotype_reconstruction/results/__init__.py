@@ -29,7 +29,8 @@ def __getattr__(name: str):
 
 
 def open_results(path: str | Path, *, checkpoints: str | Path | None = None) -> Results:
-    """Open the versioned reader without routing through the application layer."""
+    """Open the versioned reader without routing through the application layer. It does not apply the run folder's
+    record-reuse state (``--reuse-records``): ``haplotype_reconstruction.open_results`` does."""
     from .reader import Results
 
     return Results(path, checkpoints=checkpoints)

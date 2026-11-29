@@ -128,6 +128,16 @@ reserved peaks. A task waiting for its children is suspended, while retained
 contig state has a resident token. Resources are released on success, cancellation
 and failure. A worker with live retained state cannot be recycled.
 
+**Solo widening.** When a task is the only one holding or awaiting CPUs, its
+live CPU claim can grow to its declared `max_cores` within the verified node
+budget. This applies to run-wide gathers and contig tasks. The contig-lane
+size sets the automatic lane count and caps straggler teams. A live claim can
+exceed that size. The scheduler announces ready lanes in the same update that
+retires finished ones. With peers, the ordinary lane and pool shares apply.
+A borrowing task returns excess CPUs at its next live boundary, retaining the
+CPUs its in-flight work still uses. The memory governor still admits each task,
+and the owning thread sets its Numba mask from its live claim.
+
 Science sees explicit teams and stage-owned array/window access. It does not read
 the environment, files, clocks, logs or available memory. Resident/windowed and
 dense/checkpointed routes use the same arithmetic and are tested against each

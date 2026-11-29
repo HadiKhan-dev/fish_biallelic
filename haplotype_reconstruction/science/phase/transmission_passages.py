@@ -6,6 +6,10 @@ import numpy as np
 from numba import types
 
 from ...core.kernels import kernel
+from ..shared.cohort import dosage_window
+from ..shared.observation import misread_unordered
+from .parameters import RELEASE_WINDOW
+from .window import site_windows
 
 
 @kernel(
@@ -56,13 +60,14 @@ def _tied_passages(labels, sources, parents, child):
             types.float64[:, ::1],
             types.int64[:, ::1],
             types.float64[:, ::1],
+            types.float64,
         )
         for allele_layout in ("C", "F")
     ),
     cache=True,
     nogil=True,
 )
-def _bin_evidence(labels, bins, alleles, gl, cohort, eps, flips, own_state, own_flip):
+def _bin_evidence(labels, bins, alleles, gl, cohort, eps, flips, own_state, own_flip, allele_misread=0.0):
     """Sum own-site log likelihoods for the four source pairs."""
     em = np.zeros((len(labels), 4), np.float64)
     p = np.empty((2, 2))
@@ -83,6 +88,7 @@ def _bin_evidence(labels, bins, alleles, gl, cohort, eps, flips, own_state, own_
             continue
         g0, g1, g2 = float(gl[i, 0]), float(gl[i, 1]), float(gl[i, 2])
         background = cohort[i, 0] * g0 + cohort[i, 1] * g1 + cohort[i, 2] * g2
+        g0, g1, g2 = misread_unordered(g0, g1, g2, allele_misread)
         for h in range(4):
             u, v = p[0, h // 2], p[1, h % 2]
             # Symmetric arithmetic for exact exchangeability of the two copies.
@@ -178,9 +184,18 @@ def transmission_breaks(model, child, ctx, flips):
 
     # Native release maps independent child/solve pairs in parallel. Within each
     # pair the recursions depend on adjacent bins, and passages have disjoint interiors.
-    emissions = _bin_evidence(
-        labels, ctx.site_bin, ctx.site_alleles, ctx.site_gl, ctx.site_cohort, ctx.robust_epsilon, *flips
-    )
+    emissions = np.zeros((model.B, 4), np.float64)
+    windows = site_windows(ctx.site_bin, window=RELEASE_WINDOW) if ctx.windowed else ((0, len(ctx.site_bin)),)
+    for left, right in windows:
+        if right == left:
+            continue
+        bins = ctx.site_bin[left:right]
+        first, last = int(bins[0]), int(bins[-1]) + 1
+        emissions[first:last] = _bin_evidence(
+            labels[first:last], bins - first, np.ascontiguousarray(ctx.site_alleles[:, left:right]),
+            ctx.site_gl[left:right], dosage_window(ctx.site_cohort, left, right), ctx.robust_epsilon,
+            *(np.ascontiguousarray(a[:, left:right]) for a in flips), ctx.allele_misread,
+        )
     odds = _continuation_odds(emissions, switch, labels, fitted, passages)
     posterior = ctx.config.set_posterior
     threshold = math.log(posterior / (1 - posterior))

@@ -9,22 +9,22 @@ Every deletion is decided by the ordinary count rule; there is no separate zero-
 <a id="rc01"></a>
 ## rc01 Component workspace: objective site mask, informative samples, coded leaves, map hazards, normalisers
 
-Restrict objective sites to kept sites with at least one called inference row; mark partial sites separately. Code uncalled leaves by row identity, identify informative evidence samples, and construct map hazards and count-dependent normalisers. Restrict only count-rule vectors to informative samples; total F still sums all evidence rows. An uninformative sample contributes an exact zero. A map is required and the fixed genotype-error model is checked.
+Restrict objective sites to kept sites with at least one called inference row; mark partial sites separately. Code uncalled leaves by row identity, identify informative evidence samples, and construct map hazards and count-dependent normalisers. Restrict only count-rule vectors to informative samples; total F still sums all evidence rows. An uninformative sample contributes an exact zero. A map is required. The assembly evidence view uses the centered likelihood from the [shared observation model](observation.md).
 
 Implementation: [science/assembly/refinement/capabilities.py](../../haplotype_reconstruction/science/assembly/refinement/capabilities.py), [science/assembly/refinement/costs.py](../../haplotype_reconstruction/science/assembly/refinement/costs.py), [science/assembly/refinement/component_workspace.py](../../haplotype_reconstruction/science/assembly/refinement/component_workspace.py).
 
-Parameters by name: `reset_rate`, `map_probability_floor`, `genotype_error`, `cost_scale`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `reset_rate`, `map_probability_floor`, `allele_misread`, `cost_scale`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="rc02"></a>
 ## rc02 Site log evidence and map-derived switch costs (float32 costs; reversed-orientation convention; boundary costs)
 
-Form the floored site log evidence and map-derived switch cost in the declared arithmetic order. Store the cost as float32 and promote it inside recurrences. First informative and skipped sites use positive infinity; reversed cost is the forward cost of the next informative site. Sum hazards in forward site order. Sentinel cells and exact fill memoisation must not introduce evidence or alter rounding.
+Form the centered site log evidence and map-derived switch cost in the declared arithmetic order. Store the cost as float32 and promote it inside recurrences. First informative and skipped sites use positive infinity; reversed cost is the forward cost of the next informative site. Sum hazards in forward site order. Sentinel cells and exact fill memoisation must not introduce evidence or alter rounding.
 
 Implementation: [contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py), [science/assembly/refinement/objective.py](../../haplotype_reconstruction/science/assembly/refinement/objective.py), [science/assembly/refinement/window.py](../../haplotype_reconstruction/science/assembly/refinement/window.py).
 
-Parameters by name: `genotype_error`, `reset_rate`, `map_probability_floor`, `panel`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `allele_misread`, `reset_rate`, `map_probability_floor`, `panel`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(1); O(gap). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -59,7 +59,7 @@ Construct normalised forward and backward block messages with identical site-ste
 
 Implementation: [science/assembly/refinement/messages.py](../../haplotype_reconstruction/science/assembly/refinement/messages.py).
 
-Parameters: `genotype_error` validates the fixed model. The shared emission in [science/shared/emissions.py](../../haplotype_reconstruction/science/shared/emissions.py) evaluates `max(log(0.99 * P + 0.01 / 3), -2.0)`. Refinement has no independent emission constants.
+Parameters by name: `allele_misread`. The site scores use the pilot's outlier rate and center on the raw cohort likelihood.
 
 Cost and scope: O(N L (Q + K)). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -266,7 +266,7 @@ Score every evidence sample under a per-homologue founder-switch maximum-path ch
 
 Implementation: [contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py), [science/assembly/refinement/__init__.py](../../haplotype_reconstruction/science/assembly/refinement/__init__.py), [science/assembly/refinement/objective.py](../../haplotype_reconstruction/science/assembly/refinement/objective.py), [science/assembly/refinement/parameters.py](../../haplotype_reconstruction/science/assembly/refinement/parameters.py), [science/assembly/refinement/reductions.py](../../haplotype_reconstruction/science/assembly/refinement/reductions.py), [science/assembly/refinement/fit.py](../../haplotype_reconstruction/science/assembly/refinement/fit.py).
 
-Parameters by name: `reset_rate`, `map_probability_floor`, `genotype_error`, `PAIR_TABLE_BYTES`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `reset_rate`, `map_probability_floor`, `allele_misread`, `PAIR_TABLE_BYTES`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L (Q + K)); O(N L K^2); O(threads x Q). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 

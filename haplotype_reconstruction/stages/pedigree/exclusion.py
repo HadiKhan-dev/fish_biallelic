@@ -102,21 +102,23 @@ def derivation(
     *,
     numerical_policy: NumericalPolicy | None = None,
     sample_rates: tuple[float, ...] = (),
+    sample_rate_profile: tuple[tuple[float, float], ...] = (),
+    allele_misread: float = 0.0,
     rate_at_top: tuple[bool, ...] = (),
     sharing: tuple[bool, ...] = (),
     contamination: str = "",
+    prepared: str = "",
 ) -> str:
     """Bind full evidence, ordered dyads, the configured contig axis, this contig's log weight, the samples, their
-    per-sample outlier rates (4.22 A11: the observation model's allowances), the samples whose rate sits at the top of
-    the calibration grid, the samples in fitted sharing libraries (both withhold certification) and the run's
+    per-sample outlier rates and likelihood ranges (4.22 A11), the samples with high or unresolved rates, the samples in fitted sharing libraries (both withhold certification) and the run's
     contamination decision (4.22 QC A: flagged libraries are read on corrected likelihoods)."""
     return Derivation(
         code_dependency_identity((__name__,)),
         dict(exclusion=parameters, model=exclusion_bound.MODEL, samples=sample_ids, contigs=configured_contigs,
-             log_weight=float(log_weight), sample_rates=tuple(float(x) for x in sample_rates),
-             rate_at_top=tuple(bool(x) for x in rate_at_top), sharing=sharing),
+             log_weight=float(log_weight), allele_misread=allele_misread, sample_rates=tuple(float(x) for x in sample_rates),
+             sample_rate_profile=sample_rate_profile, rate_at_top=tuple(bool(x) for x in rate_at_top), sharing=sharing),
         numerical_policy or NumericalPolicy.current(),
-        dict(evidence=evidence_identity, dyads=array_digest(dyads), contamination=contamination),
+        dict(evidence=evidence_identity, dyads=array_digest(dyads), contamination=contamination, prepared=prepared),
     ).identity
 
 
@@ -132,17 +134,23 @@ def run(
     file: CheckpointFile | None = None,
     identity: str | None = None,
     sample_rates: tuple[float, ...] = (),
+    sample_rate_profile: tuple[tuple[float, float], ...] = (),
+    allele_misread: float = 0.0,
     rate_at_top: tuple[bool, ...] = (),
     sharing: tuple[bool, ...] = (),
+    cohort=None,
 ) -> ExclusionEvidence:
     """Return scalar scores and certification eligibility in request order. ``sample_rates``: every sample's outlier
-    rate (4.22 A11); ``rate_at_top`` and ``sharing``: samples whose dyads keep a working score but never certify."""
+    rate (4.22 A11). Eligible dyads use ``sample_rate_profile`` for the score. The flags in ``rate_at_top`` and
+    ``sharing`` retain a working score and withhold certification."""
     if (file is None) != (identity is None):
         raise InputError("publication requires both file and identity")
     if len(sample_rates) != sample_count:
         raise InputError("exclusion requires one outlier rate per sample")
-    if evidence.cohort_frequencies is None:
-        raise InputError("exclusion requires the evidence's cohort genotype frequencies")
+    from ...science.shared.cohort import PaintingCohort, gather_laws
+    from ...science.shared.observation import background_likelihoods
+
+    cohort = evidence.loo_frequencies if cohort is None else cohort
     rows = np.ascontiguousarray(dyads, dtype=np.int64)
     if rows.ndim != 2 or rows.shape[1] != 2:
         raise InputError("exclusion dyads must have shape [D,2]")
@@ -157,10 +165,38 @@ def run(
         if flags:
             flagged = np.asarray(flags, dtype=np.bool_)
             certifiable &= ~(flagged[rows[:, 0]] | flagged[rows[:, 1]])
+    predictions = None
+    if isinstance(cohort, PaintingCohort):
+        if sample_count > 2 and cohort.predictions:
+            columns = np.full(evidence.n_sites, -1, dtype=np.int64)
+            start = 0
+            for piece in cohort.predictions:
+                stop = start + len(piece.sites)
+                columns[piece.sites] = np.arange(start, stop)
+                start = stop
+            if len(cohort.predictions) == 1:
+                (piece,) = cohort.predictions
+                own, sums = piece.own, piece.sums
+            else:
+                own = np.concatenate([piece.own for piece in cohort.predictions], axis=1)
+                sums = np.concatenate([piece.sums for piece in cohort.predictions], axis=0)
+            predictions = (columns, np.require(own, dtype=np.float32, requirements=("C", "W")),
+                           np.require(sums, dtype=np.float64, requirements=("C", "W")))
+        cohort = cohort.evidence
     with thread_team(default=threads):
+        gl = gather_likelihoods(evidence.likelihoods, slice(None))
+        columns = np.arange(evidence.n_sites, dtype=np.int64)
+        background = np.empty(gl.shape[:2], dtype=np.float64)
+        def project(start):
+            stop = min(start + 4096, evidence.n_sites)
+            background[:, start:stop] = background_likelihoods(
+                gl[:, start:stop], gather_laws(cohort, columns[start:stop]),
+            )
+
+        threaded_each(project, range(0, evidence.n_sites, 4096))
         product, _ = exclusion_bound.score_contig(
             contig,
-            gather_likelihoods(evidence.likelihoods, slice(None)),
+            gl,
             dense_observed(evidence.observed),
             evidence.positions,
             rows,
@@ -168,9 +204,9 @@ def run(
             log_weight,
             sample_count,
             claim_threads,  # the science's kernel boundaries re-read this task's share
-            cohort=evidence.cohort_frequencies,
-            sample_rates=np.asarray(sample_rates, dtype=np.float64),
-            certifiable=certifiable,
+            background=background,
+            sample_rates=np.asarray(sample_rates, dtype=np.float64), allele_misread=allele_misread,
+            sample_rate_profile=sample_rate_profile, certifiable=certifiable, painting_predictions=predictions,
         )
     if file is not None:
         assert identity is not None
@@ -182,7 +218,9 @@ def run_stored(
     contig: str, source: CheckpointFile, evidence_identity: str, dyads: np.ndarray,
     parameters: ExclusionParameters, log_weight: float, sample_count: int, *,
     threads: int = 1, file: CheckpointFile | None = None, identity: str | None = None,
-    sample_rates: tuple[float, ...] = (), rate_at_top: tuple[bool, ...] = (), sharing: tuple[bool, ...] = (),
+    sample_rates: tuple[float, ...] = (),
+    sample_rate_profile: tuple[tuple[float, float], ...] = (),
+    allele_misread: float = 0.0, rate_at_top: tuple[bool, ...] = (), sharing: tuple[bool, ...] = (),
     correction: tuple[str | StoreLocation, Mapping[str, Any]] | None = None,
 ) -> ExclusionEvidence:
     """Read the scalar likelihoods and observations for the requested contig; ``correction`` (root, manifest): the
@@ -194,16 +232,25 @@ def run_stored(
         if previous is not None:
             return previous
     evidence = evidence_records.load_dense(source, expected_identity=evidence_identity)
+    cohort = None
     if correction is not None:
+        from ...science.shared.cohort import painting_cohort
         from ...store.store import CheckpointStore
         from ..painting import contamination as contamination_stage
+        from ..painting import records as painting_records, repaint
 
         root, manifest = correction
+        store = CheckpointStore(root)
         evidence = contamination_stage.corrected_evidence(
-            CheckpointStore(root), manifest, contig, evidence, evidence_identity=evidence_identity
+            store, manifest, contig, evidence, evidence_identity=evidence_identity
         )
+        request = repaint.result_reader(store, manifest, product="refit_reference", contig=contig, emissions=False)
+        if request is not None:
+            painting = painting_records.load(source, request.identity, emissions=False, key=request.key)
+            cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
     return run(contig, evidence, dyads, parameters, log_weight, sample_count, threads=threads, file=file,
-               identity=identity, sample_rates=sample_rates, rate_at_top=rate_at_top, sharing=sharing)
+               identity=identity, sample_rates=sample_rates, sample_rate_profile=sample_rate_profile,
+               allele_misread=allele_misread, rate_at_top=rate_at_top, sharing=sharing, cohort=cohort)
 
 
 def task(
@@ -219,6 +266,8 @@ def task(
     cores: int = 1,
     depends_on: tuple[TaskKey, ...] = (),
     sample_rates: tuple[float, ...] = (),
+    sample_rate_profile: tuple[tuple[float, float], ...] = (),
+    allele_misread: float = 0.0,
     rate_at_top: tuple[bool, ...] = (),
     sharing: tuple[bool, ...] = (),
 ) -> Task:
@@ -229,8 +278,8 @@ def task(
         TaskKey("pedigree", "exclusion", contig),
         run,
         args=(contig, evidence, dyads, parameters, log_weight, sample_count),
-        kwargs=dict(file=file, identity=identity, sample_rates=tuple(sample_rates), rate_at_top=tuple(rate_at_top),
-                    sharing=sharing),
+        kwargs=dict(file=file, identity=identity, sample_rates=tuple(sample_rates), sample_rate_profile=sample_rate_profile,
+                    allele_misread=allele_misread, rate_at_top=tuple(rate_at_top), sharing=sharing),
         depends_on=depends_on,
         inputs=(RecordKey(contig, "evidence"),),
         outputs=(RecordKey(contig, KEY),),

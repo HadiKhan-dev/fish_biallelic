@@ -89,7 +89,7 @@ class SiteParts:
     """Per-site read-state parts of the batch at the painting's selected sites (ReadEmissionBuilder.site_parts):
     deep bool [n] (read state bypassed), composed float64 [L, n, C, C] class operators from the previous selected site,
     laws float64 [L, n, C] class laws, class_lik float64 [n, L, 4, C]; gl float64 [n, L, 3] raw genotype likelihoods,
-    seen bool [n, L] observed flags, cohort float64 [L, 3] cohort genotype law, alt float64 [S, L] label ALT
+    seen bool [n, L] observed flags, cohort float64 [n, L] raw leave-one-out background likelihood, alt float64 [S, L] label ALT
     probabilities (BACKGROUND last), weight float64 [n, B] the bins' tempering weights, site_start / site_stop int64
     [B] the bins' site ranges, epsilon the outlier rate."""
 
@@ -106,6 +106,7 @@ class SiteParts:
     site_stop: np.ndarray
     epsilon: float
     foreign: ForeignReads | None = None
+    allele_misread: float = 0.0
 
 
 def pair_features(states: int) -> tuple[np.ndarray, np.ndarray]:
@@ -225,16 +226,19 @@ def batch_laws(
         )
     foreign = sites.foreign if sites is not None else None
     if foreign is None:
-        foreign_args = (np.empty((0, 0, 0)), np.empty(0), np.empty(0), np.empty((0, 0)), np.empty((0, 0)), np.empty(0))
+        selected_count = 0 if sites is None else sites.alt.shape[1]
+        foreign_args = (np.empty((0, 0, 0)), np.empty(0), np.empty(0), np.empty((0, 0)), np.empty((0, 0)), np.empty(0),
+                        np.empty((1, selected_count, 0)))
     else:
         foreign_args = (foreign.counts, foreign.error, foreign.loss, foreign.survival, foreign.absent,
-                        _writable(foreign.depth, np.float64))
+                        _writable(foreign.depth, np.float64), foreign.site_weights(sites.alt.shape[1], len(sites.alt)))
     out["background_alt"] = np.empty((candidates, len(markers.site)), dtype=np.float64)
     lost = np.zeros((candidates, bins), dtype=np.bool_)
     _background_alt(
         background_law, entering, beta, has_reads, _writable(markers.gl, np.float64),
         _writable(markers.observed, np.bool_), _writable(markers.state_alt, np.float64),
         _writable(markers.site, np.int64), marker_start, marker_stop, *site_args, *foreign_args, out["background_alt"], lost,
+        0.0 if sites is None else float(sites.allele_misread),
     )
     if np.any(lost):
         sample, block = map(int, np.argwhere(lost)[0])
@@ -263,6 +267,7 @@ def mixed_batch_laws(emissions, transition, selector, available, markers, *, rea
             group_sites = replace(
                 sites, deep=sites.deep[rows], composed=sites.composed[:, rows], laws=sites.laws[:, rows],
                 class_lik=sites.class_lik[rows], gl=sites.gl[rows], seen=sites.seen[rows], weight=sites.weight[rows],
+                cohort=sites.cohort[rows],
             )
         laws = batch_laws(emissions[rows], transition, selector, available[rows],
                           replace(markers, gl=markers.gl[rows], observed=markers.observed[rows]),

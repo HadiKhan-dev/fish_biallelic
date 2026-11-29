@@ -21,13 +21,18 @@ Source: [`SAMPLE_COLUMNS`](../../haplotype_reconstruction/outputs/reports/eviden
 | 9 | `foreign_fraction` | foreign fraction (1). |
 | 10 | `foreign_fraction_at_ceiling` | 1 when the fraction is at the model ceiling, so the true fraction is at least it (1). |
 | 11 | `detection_floor` | smallest foreign-allele amplitude tested: max(minimum fraction / 2, 2 x clean error) (1). |
-| 12 | `foreign_share` | foreign share (1). |
-| 13 | `artefact_share` | artefact share (1). |
-| 14 | `artefact_peak` | artefact peak (1). |
-| 15 | `heterozygote_fit` | heterozygote fit (1). |
-| 16 | `heterozygote_dispersion` | heterozygote dispersion (1). |
-| 17 | `error_fit` | error fit (1). |
-| 18 | `flagged` | flagged (1). |
+| 12 | `detection_limit_same_population` | Library-specific foreign read fraction at 80% power under the same-population donor model, uncalibrated (1). |
+| 13 | `detection_limit_same_population_capped` | 1 if the model power target is unattained in the amplitude range and the reported fraction is the cap (flag). |
+| 14 | `detection_limit_divergent` | Library-specific foreign read fraction at 80% power under the fixed-difference donor model, uncalibrated (1). |
+| 15 | `detection_limit_divergent_capped` | 1 if the model power target is unattained in the amplitude range and the reported fraction is the cap (flag). |
+| 16 | `c_pop` | Contig median of each eligible library's sole-carrier count divided by its eligible-cell count (1). |
+| 17 | `foreign_share` | foreign share (1). |
+| 18 | `artefact_share` | artefact share (1). |
+| 19 | `artefact_peak` | artefact peak (1). |
+| 20 | `heterozygote_fit` | heterozygote fit (1). |
+| 21 | `heterozygote_dispersion` | heterozygote dispersion (1). |
+| 22 | `error_fit` | error fit (1). |
+| 23 | `flagged` | flagged (1). |
 
 ## quality/segments.csv
 
@@ -126,8 +131,8 @@ Source: [`MODEL_COLUMNS`](../../haplotype_reconstruction/outputs/reports/paintin
 | 11 | `error_run_bins_keeping_label` | 1 / ErrorExit; empty when ErrorExit is zero (bins). |
 | 12 | `site_correlation` | fitted within-site emission correlation (1). |
 | 13 | `robustness_epsilon` | estimated run genotype-outlier mixture mass (probability). |
-| 14 | `emission_divisor` | calibrated confidence divisor per full reference window: the strength of the release |
-| 15 | `path_divisor` | calibrated path divisor per full reference window: the strength the labels were decoded at (1). |
+| 14 | `emission_divisor` | confidence divisor per full reference window (calibrated without the read state, the fixed |
+| 15 | `path_divisor` | path divisor per full reference window (calibrated without the read state, the fixed |
 | 16 | `eligible_samples` | eligible samples (1). |
 | 17 | `continuity_budget_reached` | label continuity's search ended at its per-iteration check budget: |
 
@@ -224,17 +229,6 @@ Source: [`SAMPLE_SWITCH_COLUMNS`](../../haplotype_reconstruction/outputs/reports
 | 6 | `cohort_median_switches` | cohort median switches (1). |
 | 7 | `switches_over_cohort_median` | painted switches divided by the cohort median; NaN if median is not positive (1). |
 | 8 | `contamination_tier` | the library's contamination tier: clean, corrected or interpret_with_care (quality/ |
-
-## painting/calibration_robustness.csv
-
-Source: [`CALIBRATION_ROBUSTNESS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/painting.py).
-
-| Position | Column | Meaning and unit |
-|---|---|---|
-| 1 | `contig` | contig name or RUN for the pooled objective (text). |
-| 2 | `robustness_epsilon` | candidate genotype-outlier mass (probability). |
-| 3 | `log_likelihood` | weight-one final recorded component likelihood sum (nats). |
-| 4 | `selected` | selected run-level candidate (bool). |
 
 ## painting/calibration_divisor.csv
 

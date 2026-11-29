@@ -15,7 +15,7 @@ from ...core.kernels import kernel
 from .fidelity import _log_terms, _max_stage
 from .read_operator import TAPE, _D5, apply_bin, empty_tape
 
-__all__ = ["read_chain_kernel", "read_viterbi_kernel", "track_pair_maps"]  # _block_scores: read_calibration
+__all__ = ["read_chain_kernel", "read_viterbi_kernel", "track_pair_maps"]
 
 # Exact argument types of the kernels' call sites (core.kernels audit). TrackStates arrays are read-only.
 # Read decoding passes a writable contiguous view of theta, including for stored copying models.
@@ -40,9 +40,6 @@ _OVERLOADS = {
         (_READ[0], matrix, _F3, *_READ[1:], _F1, types.float64, types.float64, types.float64, types.int64, TAPE, _F2, types.int64)
         for matrix in (_M5, _D5)
     ),
-    "_block_scores_kernel": tuple((_F3, matrix, _F3, _F3, hidden_matrix, _F3, _I1, _B1, _I1, _F2, _I1R, _I1R, _I1R, _I1, _F1, _F1,
-                       types.float64, types.float64, _F2, TAPE, _F2, TAPE, _F2)
-                                  for matrix, hidden_matrix in ((_M5, _M5), (_M5, _D5), (_D5, _M5), (_D5, _D5))),
     "_exp_terms": ((types.float64, types.float64, _F2, _F1, _F2, _F1),),
     "_sum_stage_x": ((_F1, _I1R, _I1R, _I1R, _I1, types.float64, types.float64, _F2, _F1, _F1, _F1),),
     "_transposed_sum_x": ((_F1, _I1R, _I1R, _I1R, _I1, types.float64, types.float64, _F2, _F1, _F1, _F1),),
@@ -342,7 +339,7 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
     first_faithful = np.zeros(n_samples)
     log_likelihood = np.zeros(n_samples)
     faithful_mass = np.zeros(
-        (n_samples if want_masses or emission_masses else 0, n_labels * n_labels * (2 if label_masses else 1), n_bins)
+        (n_samples if want_masses or emission_masses else 0, n_labels * n_labels * (int(want_masses) + int(label_masses) + int(emission_masses)), n_bins)
     )
     bin_log_likelihood = np.zeros((n_samples if bin_likelihood else 0, n_bins))
     # All samples and both sweeps use the same copying coefficients for an edge.
@@ -453,14 +450,15 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
                         mass = mass_of[p] / total
                         first, second = p // n, p % n
                         pair = labels[first] * n_labels + labels[second]
-                        if emission_masses:
-                            i = n_labels - 1 if fids[first] else labels[first]
-                            j = n_labels - 1 if fids[second] else labels[second]
-                            faithful_mass[sample, i * n_labels + j, bin_index] += mass
-                        elif fids[first] == 0 and fids[second] == 0:
+                        if want_masses and fids[first] == 0 and fids[second] == 0:
                             faithful_mass[sample, pair, bin_index] += mass
                         if label_masses:
                             faithful_mass[sample, n_labels * n_labels + pair, bin_index] += mass
+                        if emission_masses:
+                            i = n_labels - 1 if fids[first] else labels[first]
+                            j = n_labels - 1 if fids[second] else labels[second]
+                            offset = n_labels * n_labels * (int(want_masses) + int(label_masses))
+                            faithful_mass[sample, offset + i * n_labels + j, bin_index] += mass
             if bin_index == 0:
                 continue
             edge = bin_index - 1
@@ -583,7 +581,7 @@ def read_viterbi_kernel(*args, tape=None, exponent=None, own_width=None, both=Fa
     direction = 2 if both else int(args[-1])
     if bypass is not None and not tape[0].size:
         # Compiled actions still need the tape's row metadata for decoding.
-        tape = (*tape[:10], bypass, tape[11])
+        tape = (*tape[:10], bypass, *tape[11:])
     paths = _read_viterbi_kernel(*args[:-1], direction, tape, exponent, own_width)
     return paths if both else paths[0]
 
@@ -893,157 +891,3 @@ def track_pair_maps(track_labels: np.ndarray, emission_label: np.ndarray, n_labe
         unordered[p] = index[(min(e1, e2), max(e1, e2))]
         swap[p] = e1 > e2
     return unordered, swap
-
-
-# the read-aware calibration's hidden-block scores (painting.read_calibration): kept with the chain kernels so the
-# painting's keyed kernel closure covers them
-def _block_scores(*args, tape=None, exponent=None, hidden_tape=None, hidden_exponent=None):
-    if tape is None:
-        tape, exponent = empty_tape(), np.empty((0, 0))
-    if hidden_tape is None:
-        hidden_tape, hidden_exponent = empty_tape(), np.empty((0, 0))
-    return _block_scores_kernel(*args, tape, exponent, hidden_tape, hidden_exponent)
-
-
-@kernel(overloads=_OVERLOADS["_block_scores_kernel"], cache=True, parallel=True, nogil=True)
-def _block_scores_kernel(emissions, read, read_log, hidden_scalar, read_hidden, read_log_hidden,
-                         pair_unordered, pair_swap, perm, read_init, labels, fids, error_of, capable,
-                         initial, theta, a, b, out, tape, exponent, hidden_tape, hidden_exponent):
-    """out[N, B] = log P(hidden block of bin | visible data) of the read-state chain (read_chain.read_chain_kernel's
-    model): emissions [N, P, B] the visible log scalar bin emissions of the track pairs, read/read_log the visible read
-    actions and their log scales per unordered label pair, hidden_scalar [N, P, B] scalar hidden log probabilities
-    for samples bypassing the read state, read_hidden/read_log_hidden the actions and scales with hidden data. With
-    pre_b the prior over (track pair, class) of bin b given the visible data before it and beta_b the backward message
-    after it: out[b] = log sum pre_b E^H_b beta_b - log sum pre_b E^V_b beta_b."""
-    n_samples, n_pairs, n_bins = emissions.shape
-    n = len(labels)
-    n_labels = len(capable)
-    n_classes = read_init.shape[1]
-    for sample in prange(n_samples):
-        pre = np.empty((n_bins, n_pairs, n_classes))
-        fwd = np.empty((n_pairs, n_classes))
-        transfer_work = np.empty((4, n_classes))
-        hidden_vector = np.empty(n_classes)
-        column = np.empty(n)
-        out_stage = np.empty(n)
-        stage = np.empty((n, n))
-        logs = np.empty(n_pairs)
-        logs_hidden = np.empty(n_pairs)
-        efid = np.empty((2, 2))
-        estat = np.empty(2)
-        per_label = np.empty(n_labels)
-        top = -np.inf
-        for p in range(n_pairs):
-            logs[p] = initial[p // n] + initial[p % n]
-            if logs[p] > top:
-                top = logs[p]
-        total = 0.0
-        for p in range(n_pairs):
-            w = np.exp(logs[p] - top)
-            for c in range(n_classes):
-                pre[0, p, c] = w * read_init[sample, c]
-                total += pre[0, p, c]
-        for p in range(n_pairs):
-            for c in range(n_classes):
-                pre[0, p, c] /= total
-        for bin_index in range(n_bins):
-            if bin_index > 0:
-                log_stay, log_move, fidelity, stationary = _log_terms(theta[bin_index - 1], n_labels, a, b)
-                stay, move = _exp_terms(log_stay, log_move, fidelity, stationary, efid, estat)
-                for c in range(n_classes):
-                    for y2 in range(n):
-                        for y1 in range(n):
-                            column[y1] = fwd[y1 * n + y2, c]
-                        _sum_stage_x(column, labels, fids, error_of, capable, stay, move, efid, estat, per_label,
-                                     out_stage)
-                        for z1 in range(n):
-                            stage[z1, y2] = out_stage[z1]
-                    for z1 in range(n):
-                        for y2 in range(n):
-                            column[y2] = stage[z1, y2]
-                        _sum_stage_x(column, labels, fids, error_of, capable, stay, move, efid, estat, per_label,
-                                     out_stage)
-                        for z2 in range(n):
-                            pre[bin_index, z1 * n + z2, c] = out_stage[z2]
-                total = 0.0
-                for p in range(n_pairs):
-                    for c in range(n_classes):
-                        total += pre[bin_index, p, c]
-                for p in range(n_pairs):
-                    for c in range(n_classes):
-                        pre[bin_index, p, c] /= total
-            top = -np.inf
-            for p in range(n_pairs):
-                u = pair_unordered[p]
-                gauge = apply_bin(read, tape, exponent, sample, u, bin_index, pair_swap[p], perm,
-                                  pre[bin_index, p], fwd[p], transfer_work, False)
-                logs[p] = emissions[sample, p, bin_index] + read_log[sample, u, bin_index] + gauge
-                top = max(top, logs[p])
-            total = 0.0
-            for p in range(n_pairs):
-                w = np.exp(logs[p] - top)
-                for j in range(n_classes):
-                    fwd[p, j] *= w
-                    total += fwd[p, j]
-            for p in range(n_pairs):
-                for j in range(n_classes):
-                    fwd[p, j] /= total
-        beta = np.ones((n_pairs, n_classes))
-        new_beta = np.empty((n_pairs, n_classes))
-        weight_c = np.empty((n_pairs, n_classes))
-        for bin_index in range(n_bins - 1, -1, -1):
-            top = -np.inf
-            top_hidden = -np.inf
-            for p in range(n_pairs):
-                u = pair_unordered[p]
-                sw = pair_swap[p]
-                gauge = apply_bin(read, tape, exponent, sample, u, bin_index, sw, perm, beta[p], weight_c[p],
-                                  transfer_work, True)
-                hidden_gauge = apply_bin(read_hidden, hidden_tape, hidden_exponent, sample, u, bin_index, sw,
-                                         perm, beta[p], hidden_vector, transfer_work, True)
-                # The hidden action is used only in the local contraction. The adjoint advances on visible data.
-                hidden_mass = 0.0
-                for i in range(n_classes):
-                    hidden_mass += pre[bin_index, p, i] * hidden_vector[i]
-                logs[p] = emissions[sample, p, bin_index] + read_log[sample, u, bin_index] + gauge
-                log_mass = math.log(hidden_mass) if hidden_mass > 0.0 else -np.inf
-                logs_hidden[p] = (emissions[sample, p, bin_index] + hidden_scalar[sample, p, bin_index]
-                                  + read_log_hidden[sample, u, bin_index] + hidden_gauge + log_mass)
-                top = max(top, logs[p])
-                top_hidden = max(top_hidden, logs_hidden[p])
-            den = 0.0
-            num = 0.0
-            for p in range(n_pairs):
-                ev = np.exp(logs[p] - top)
-                if top_hidden > -np.inf:
-                    num += np.exp(logs_hidden[p] - top_hidden)
-                for i in range(n_classes):
-                    weight_c[p, i] *= ev
-                    den += pre[bin_index, p, i] * weight_c[p, i]
-            out[sample, bin_index] = (np.log(num) + top_hidden) - (np.log(den) + top)
-            if bin_index == 0:
-                break
-            log_stay, log_move, fidelity, stationary = _log_terms(theta[bin_index - 1], n_labels, a, b)
-            stay, move = _exp_terms(log_stay, log_move, fidelity, stationary, efid, estat)
-            for c in range(n_classes):
-                for z1 in range(n):
-                    for z2 in range(n):
-                        column[z2] = weight_c[z1 * n + z2, c]
-                    _transposed_sum_x(column, labels, fids, error_of, capable, stay, move, efid, estat,
-                                      per_label, out_stage)
-                    for y2 in range(n):
-                        stage[z1, y2] = out_stage[y2]
-                for y2 in range(n):
-                    for z1 in range(n):
-                        column[z1] = stage[z1, y2]
-                    _transposed_sum_x(column, labels, fids, error_of, capable, stay, move, efid, estat,
-                                      per_label, out_stage)
-                    for y1 in range(n):
-                        new_beta[y1 * n + y2, c] = out_stage[y1]
-            total = 0.0
-            for p in range(n_pairs):
-                for c in range(n_classes):
-                    total += new_beta[p, c]
-            for p in range(n_pairs):
-                for c in range(n_classes):
-                    beta[p, c] = new_beta[p, c] / total

@@ -13,7 +13,8 @@ from numba import prange, types
 from ...contracts.likelihoods import gather_likelihoods, readonly
 from ...contracts.painting import state_alt_probabilities
 from ...core.kernels import kernel
-from ..shared.observation import mix_likelihoods
+from ..shared.cohort import gather_laws
+from ..shared.observation import background_likelihoods, mix_likelihoods
 from .parameters import EMISSION_RESCALE_BELOW, INFORMATIVE_SPREAD, PaintingParameters
 
 # Supported lazy kernel signatures.
@@ -682,10 +683,9 @@ class EmissionBuilder(Protocol):
         ...
 
 
-def mix_window(values: np.ndarray, cohort: np.ndarray, epsilon: float) -> np.ndarray:
-    """A gathered window's mixed likelihoods (1 - eps) L + eps B, B = q . L (science.shared.observation), with
-    ``cohort`` float64[L_w, 3] the cohort genotype frequencies of the window's sites."""
-    return mix_likelihoods(values, cohort, epsilon)
+def mix_window(values: np.ndarray, background: np.ndarray, epsilon: float, allele_misread: float = 0.0) -> np.ndarray:
+    """A gathered window's mixed likelihoods given its per-cell raw background likelihood."""
+    return mix_likelihoods(values, background, epsilon, allele_misread)
 
 
 def tempered_window(
@@ -753,6 +753,7 @@ def tempered_emissions(
     config: PaintingParameters,
     *,
     cohort: np.ndarray,
+    allele_misread: float = 0.0,
     robustness_epsilon: float,
     site_correlation: float,
     parts: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
@@ -768,7 +769,8 @@ def tempered_emissions(
     contig columns.
     """
     values, flags = gather_sites(cast(np.ndarray, likelihoods), cast(np.ndarray, observed), sites, samples)
-    values = mix_window(values, np.asarray(cohort)[contig_columns(sites, columns)], robustness_epsilon)
+    background = background_likelihoods(values, gather_laws(cohort, contig_columns(sites, columns), samples))
+    values = mix_window(values, background, robustness_epsilon, allele_misread)
     starts, stops = (bin_starts, bin_stops) if parts is None else parts[:2]
     raw, informative = tempered_window(
         values,

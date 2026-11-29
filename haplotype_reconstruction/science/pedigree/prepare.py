@@ -27,7 +27,8 @@ from ...contracts.pedigree import ChildReads, HammingTransition, PreparedChromos
 from ...core.errors import InputError
 from ...core.kernels import kernel
 from ..painting import api as painting_hmm
-from ..shared.observation import mix_likelihoods
+from ..shared.cohort import gather_laws, painting_cohort
+from ..shared.observation import background_likelihoods, mix_likelihoods
 from ..shared.recombination import haldane_fraction
 from . import child_reads, projection, read_sources
 from .kernels.preparation import OVERLOADS
@@ -121,6 +122,7 @@ def scalar_emissions(
     *,
     cohort: np.ndarray,
     robustness_epsilon: float,
+    allele_misread: float = 0.0,
     site_correlation: float,
     parts=None,
     columns=None,
@@ -133,7 +135,8 @@ def scalar_emissions(
     if parts is not None or columns is not None:
         raise InputError("the pedigree's source emissions take whole bins of contig columns")
     values, seen = painting_hmm.gather_sites(likelihoods, observed, sites, samples)
-    values = painting_hmm.mix_window(values, np.asarray(cohort)[sites], robustness_epsilon)
+    values = painting_hmm.mix_window(values, background_likelihoods(values, gather_laws(cohort, sites, samples)),
+                                     robustness_epsilon, allele_misread)
     emissions = painting_hmm.binned_emissions(
         values, seen, alt_probability, background_frequency, bin_starts, bin_stops, log_floor=config.emission_log_floor
     )
@@ -146,6 +149,7 @@ def scalar_emissions(
 def _site_parts(
     read_builder, evidence: ContigEvidence, sites: np.ndarray, samples: slice, informative: np.ndarray, flags,
     painted: ComponentPainting, painting_config: PaintingParameters, robustness_epsilon: float, site_correlation: float,
+    allele_misread: float,
 ) -> read_sources.SiteParts:
     """The batch's per-site read-state parts at the painting's selected sites (the within-bin class posteriors of
     BACKGROUND's transmitted allele): the builder's label-independent parts, the raw genotype likelihoods and observed
@@ -154,14 +158,16 @@ def _site_parts(
     gl, seen = painting_hmm.gather_sites(evidence.likelihoods, evidence.observed, sites, samples)
     states, bins = painted.states, painted.bins
     group = max(1, int(painting_config.reference_snps_per_bin) // int(painting_config.snps_per_bin))
+    alt = np.vstack([states.alt_probability(), np.asarray(states.background_frequency)[None, :]])
     return read_sources.SiteParts(
         deep=deep, composed=composed, laws=laws, class_lik=class_lik, gl=gl, seen=seen & flags,
-        cohort=np.asarray(evidence.cohort_frequencies)[sites],
-        alt=np.vstack([states.alt_probability(), np.asarray(states.background_frequency)[None, :]]),
+        cohort=background_likelihoods(gl, gather_laws(read_builder.cohort, sites, samples)),
+        alt=alt,
         weight=painting_hmm.design_weights(informative, bins.starts, site_correlation, group),
         site_start=np.asarray(bins.starts, dtype=np.int64), site_stop=np.asarray(bins.stops, dtype=np.int64),
         epsilon=float(robustness_epsilon),
-        foreign=foreign_reads(read_builder, sites, samples),
+        allele_misread=allele_misread,
+        foreign=foreign_reads(read_builder, sites, samples, alt),
     )
 
 
@@ -177,8 +183,11 @@ def _source_laws(
     available: np.ndarray,
     claim_threads: Callable[[], None],
     component_index: int,
+    cohort,
     site_correlation: float,
     read_builder: Callable | None = None,
+    *,
+    allele_misread: float = 0.0,
 ) -> tuple[SourceLaws, ChildReads | None]:
     """Every sample's source laws and, with the read state, its read state as a child (child_reads), one sample
     batch's emissions, read state and GL live at a time.
@@ -196,12 +205,6 @@ def _source_laws(
              for name in ("diagonal_flow", "outgoing_flow", "incoming_flow")}
     background_alt = np.empty((samples, len(markers.site)), dtype=np.float64)
     reads = []
-    # the painting's packed emissions are at its published (confidence) strength: used only when that is the
-    # requested strength and no read state is carried, otherwise rebuilt at ``site_correlation`` (path_correlation)
-    packed = (
-        painted.packed_emissions
-        if read_builder is None and site_correlation == painted.transitions.site_correlation else None
-    )
     alt_probability = states.alt_probability()
     step = _EMISSION_SAMPLE_BLOCK
     split_bypass = (read_builder is not None and not read_builder.foreign_read_share
@@ -223,13 +226,11 @@ def _source_laws(
         batch = slice(first, last)
         claim_threads()
         read = site_parts = None
-        if packed is not None:
-            emissions = painting_hmm.unpack_emissions(packed[first:last], n_states)
-        elif read_builder is None:
+        if read_builder is None:
             emissions = scalar_emissions(
                 evidence.likelihoods, evidence.observed, sites, batch, alt_probability, states.background_frequency,
-                bins.starts, bins.stops, painting_config, cohort=evidence.cohort_frequencies,
-                robustness_epsilon=robustness_epsilon, site_correlation=site_correlation,
+                bins.starts, bins.stops, painting_config, cohort=cohort,
+                robustness_epsilon=robustness_epsilon, allele_misread=allele_misread, site_correlation=site_correlation,
             )[0]
         else:
             built, flags, informative = read_builder(
@@ -244,7 +245,7 @@ def _source_laws(
                 read = built
                 site_parts = _site_parts(
                     read_builder, evidence, sites, batch, informative, flags, painted, painting_config,
-                    robustness_epsilon, site_correlation,
+                    robustness_epsilon, site_correlation, allele_misread,
                 )
                 reads.append(child_reads.batch_reads(site_parts, markers.site, markers.observed[first:last]))
             del built, flags, informative
@@ -281,6 +282,8 @@ def _prepare_component(
     claim_threads: Callable[[], None],
     *,
     contig: str = "unknown",
+    cohort,
+    allele_misread: float = 0.0,
     site_correlation: float,
     read_builder: Callable | None = None,
 ) -> PreparedComponent | None:
@@ -292,9 +295,9 @@ def _prepare_component(
         return None
     marker_sites = sites[chosen]
     # The children's and candidates' mixed likelihoods at the painting's outlier rate (science.shared.observation).
+    raw_gl = gather_likelihoods(evidence.likelihoods, marker_sites)
     gl = mix_likelihoods(
-        gather_likelihoods(evidence.likelihoods, marker_sites), evidence.cohort_frequencies[marker_sites],
-        robustness_epsilon,
+        raw_gl, background_likelihoods(raw_gl, gather_laws(cohort, marker_sites)), robustness_epsilon, allele_misread,
     )
     observed = np.ascontiguousarray(evidence.observed[:, marker_sites])
     if not np.any((gl[..., 0] != gl[..., 1]) | (gl[..., 1] != gl[..., 2])):
@@ -330,7 +333,7 @@ def _prepare_component(
     )
     laws, reads = _source_laws(
         painted, evidence, sites, markers, painting_config, robustness_epsilon, transition, theta, available,
-        claim_threads, index, site_correlation, read_builder,
+        claim_threads, index, cohort, site_correlation, read_builder, allele_misread=allele_misread,
     )
     unknown = (painted.status == _BACKGROUND_STATUS) | (painted.status == _UNANCHORED_STATUS)
     state_classes = np.where(unknown, -1, painted.classes).astype(np.int16)
@@ -380,6 +383,8 @@ def prepare_chromosome(
                          f"{painting.parameters.read_classes}); the source chain needs its read builder")
     configured = configured_morgans(chromosome_map, evidence.positions)
     site_correlation = path_correlation(painting)
+    cohort = (read_builder.cohort if read_builder is not None
+              else painting_cohort(painting, evidence.positions, evidence.loo_frequencies))
     prepared = []
     for index, painted in enumerate(painting.components):
         if painted.states.n_sites == 0 or painted.bins.n_bins == 0:
@@ -394,7 +399,7 @@ def prepare_chromosome(
             chromosome_map,
             config,
             claim_threads,
-            contig=painting.contig,
+            contig=painting.contig, cohort=cohort, allele_misread=painting.allele_misread,
             site_correlation=site_correlation,
             read_builder=read_builder,
         )

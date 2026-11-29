@@ -496,9 +496,11 @@ MODEL_COLUMNS = (
     ErrorEntry: entry probability of the copying-model error chain (1).
     ErrorExit: exit probability of the copying-model error chain (1).
     ErrorRunBinsKeepingLabel: 1 / ErrorExit; empty when ErrorExit is zero (bins).
-    EmissionDivisor: calibrated confidence divisor per full reference window: the strength of the release
-        posteriors and of the emissions later stages read (1).
-    PathDivisor: calibrated path divisor per full reference window: the strength the labels were decoded at (1).
+    EmissionDivisor: confidence divisor per full reference window (calibrated without the read state, the fixed
+        PaintingParameters.confidence_divisor with it): the strength of the release posteriors and of family phase's
+        confidence-weighted emissions (1).
+    PathDivisor: path divisor per full reference window (calibrated without the read state, the fixed
+        PaintingParameters.path_divisor with it): the strength the labels were decoded at (1).
     RobustnessEpsilon: estimated run genotype-outlier mixture mass (probability).
     SiteCorrelation: fitted within-site emission correlation (1).
     EligibleSamples: eligible samples (1).
@@ -757,7 +759,6 @@ SAMPLE_SWITCH_COLUMNS = (
 """
 
 
-CALIBRATION_ROBUSTNESS_COLUMNS = ("contig", "robustness_epsilon", "log_likelihood", "selected")
 """Columns in published order.
 
     contig: contig name or RUN for the pooled objective (text).
@@ -799,13 +800,19 @@ def _share_rows(value):
     if "shares" not in profile:
         yield "", estimate, None, False, True
         return
+    libraries = profile.get("libraries")
+    selected = tuple(row["estimate"] for row in libraries) if libraries is not None else (estimate,) * len(value["sample_ids"])
     for share, pooled, samples in zip(profile["shares"], profile["pooled"], profile["samples"], strict=True):
         grid = share in profile["grid"]
         yield "", share, pooled, grid, share == estimate
-        for sample, score in zip(value["sample_ids"], samples, strict=True):
-            yield sample, share, score, grid, share == estimate
+        for sample, score, point in zip(value["sample_ids"], samples, selected, strict=True):
+            yield sample, share, score, grid, share == point
     if estimate not in profile["shares"]:
         yield "", estimate, None, False, True
+    if libraries is not None:
+        for sample, point, row in zip(value["sample_ids"], selected, libraries, strict=True):
+            if point is not None and point not in profile["shares"]:
+                yield sample, point, row["log_likelihood_gain"], False, True
 
 
 def _sharing_diagnostic(directory, identity, compute):
@@ -836,10 +843,7 @@ def write_calibration(output, results):
         return []
     value, identity, compute = inputs
     directory = Path(output) / "painting"
-    epsilon, divisor, path = value["robustness_epsilon"], value["confidence_divisor"], value["path_divisor"]
-    robust = [(c["contig"], e, score, e == epsilon)
-              for c in value["robustness_contigs"] for e, score in c["rows"]]
-    robust.extend(("RUN", e, score, e == epsilon) for e, score in value["robustness_pooled"])
+    divisor, path = value["confidence_divisor"], value["path_divisor"]
     divisors = [(c["contig"], d, f, score, path_score, cells, d == divisor, d == path)
                 for c in value["divisor_contigs"] for d, f, score, cells, path_score in c["rows"]]
     divisors.extend(("RUN", d, -1, score, path_score, cells, d == divisor, d == path)
@@ -847,8 +851,6 @@ def write_calibration(output, results):
     record, diagnostic = _sharing_diagnostic(directory, identity, compute)
     return [
         write_json(directory / "calibration.json", {**value, diagnostic["label"]: diagnostic}),
-        write_frame(directory / "calibration_robustness.csv",
-                    pd.DataFrame(robust, columns=CALIBRATION_ROBUSTNESS_COLUMNS)),
         write_frame(directory / "calibration_divisor.csv", pd.DataFrame(divisors, columns=CALIBRATION_DIVISOR_COLUMNS)),
         write_frame(directory / "calibration_share.csv",
                     pd.DataFrame(_share_rows(value), columns=CALIBRATION_SHARE_COLUMNS)),

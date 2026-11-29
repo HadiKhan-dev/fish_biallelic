@@ -9,7 +9,7 @@ scientific results. ENG-19/27 describe the learned manifest and signature guard.
 
 from __future__ import annotations
 
-import atexit
+import errno
 import fcntl
 import hashlib
 import io
@@ -19,11 +19,11 @@ import pickle
 import re
 import shutil
 import socket
+import stat
 import sys
 import tarfile
 import tempfile
 import time
-import uuid
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -38,6 +38,10 @@ from ..store.identity import PACKAGE_ROOT, CodeIdentity, code_dependency_identit
 KEEP_KEYS = 6
 KERNEL_SCRATCH = Path("/dev/shm")
 KERNEL_SCRATCH_FREE_BYTES = 4 << 30
+# The init, evidence, relatedness and reconstruct keys occupied 282 MiB on one host in the 27 Nov 2026 fixture.
+# The budget leaves room for additional stages and code versions. When a cache is opened, prune idle keys
+# toward this per-host, per-root budget.
+KERNEL_CACHE_BYTES = 2 << 30
 _SNAPSHOT = "cache.tar"
 _MANIFEST = "manifest.pkl"
 _PACKAGE = "haplotype_reconstruction"
@@ -61,63 +65,95 @@ def _host_cpu_model() -> str:
     return " | ".join(fields.get(name, "") for name in ("vendor_id", "model name", "flags"))
 
 
-def _remove_orphaned_caches(parent: Path, host: str) -> None:
-    """Remove private run caches in ``parent`` whose creating process on this host has ended (a run killed before
-    its exit handler ran), so memory-backed caches cannot accumulate."""
-    if os.name != "posix":  # process-existence checks below are POSIX semantics
-        return
-    pattern = re.compile(r"-" + re.escape(re.sub(r"[^A-Za-z0-9_.-]", "_", host)) + r"-pid(\d+)$")
-    try:
-        entries = list(parent.iterdir())
-    except OSError:
-        return
-    for entry in entries:
-        match = pattern.search(entry.name)
-        if match is None:
-            continue
-        pid = int(match.group(1))
-        try:
-            os.kill(pid, 0)  # the creator still runs (or exists under another user)
-            continue
-        except ProcessLookupError:
-            pass
-        except OSError:
-            continue
-        shutil.rmtree(entry, ignore_errors=True)
-
-
-def _kernel_scratch(parent: str, host: str) -> tuple[Path, bool]:
-    """(directory for the automatic run-local kernel cache, whether it is private node-local memory); ``parent``
-    names this user's directory of private run caches."""
+def _kernel_scratch() -> Path:
+    """Node-local storage for the automatic kernel cache: Slurm job scratch, memory scratch with
+    KERNEL_SCRATCH_FREE_BYTES free, else temporary storage."""
     job = os.environ.get("SLURM_TMPDIR") if os.environ.get("SLURM_JOB_ID") else None
     if job:
-        return Path(job), False
+        return Path(job)
     try:
-        if os.access(KERNEL_SCRATCH, os.W_OK):
-            # Ended runs' caches are removed before the free-space test: they may be what fills the space.
-            _remove_orphaned_caches(KERNEL_SCRATCH / parent, host)
-            if shutil.disk_usage(KERNEL_SCRATCH).free >= KERNEL_SCRATCH_FREE_BYTES:
-                return KERNEL_SCRATCH, True
+        if os.access(KERNEL_SCRATCH, os.W_OK) and shutil.disk_usage(KERNEL_SCRATCH).free >= KERNEL_SCRATCH_FREE_BYTES:
+            return KERNEL_SCRATCH
     except OSError:
         pass
-    return Path(tempfile.gettempdir()), False
+    return Path(tempfile.gettempdir())
 
 
-def _batch_cache_scope() -> str | None:
-    """A scheduler job (and array task) identifier for the automatic cache directory, if any."""
-    schedulers: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-        ("slurm", "SLURM_JOB_ID", ("SLURM_ARRAY_TASK_ID",)),
-        ("pbs", "PBS_JOBID", ("PBS_ARRAY_INDEX", "PBS_ARRAYID")),
-        ("lsf", "LSB_JOBID", ("LSB_JOBINDEX",)),
-    )
-    if os.environ.get("SGE_ROOT"):
-        schedulers += (("sge", "JOB_ID", ("SGE_TASK_ID",)),)
-    for name, variable, task_variables in schedulers:
-        job = os.environ.get(variable)
-        if job:
-            task = next((os.environ[key] for key in task_variables if os.environ.get(key)), None)
-            return f"{name}-{job}" + (f"-task-{task}" if task else "")
-    return None
+def _own_directory(path: Path) -> Path:
+    """Create or adopt this user's mode-0700 directory in shared scratch (/dev/shm, /tmp). Its name is predictable and
+    its kernels are loaded as code, so a directory another user created there, or a link, is refused. The error names
+    a path that cannot be created (runtime.start keeps it as the failed namespace: kernels compile without a disk
+    cache), never the refused directory."""
+    path.mkdir(mode=0o700, exist_ok=True)
+    status = os.lstat(path)
+    if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid():
+        unusable = os.path.join(os.devnull, path.name)
+        raise PermissionError(errno.EACCES, f"{path} is not this user's own directory", unusable)
+    if stat.S_IMODE(status.st_mode) != 0o700:
+        os.chmod(path, 0o700)
+    return path
+
+
+# This process's use locks of host kernel caches: lock path -> descriptor, held (shared) until the process exits.
+_IN_USE: dict[str, int] = {}
+
+
+def _hold(lock: Path) -> None:
+    """Mark a host cache key in use by this process for its lifetime (a shared lock), and record now as its last use.
+    Waits while another process removes that key (_prune), so the caller then finds its directory absent, not
+    half-removed."""
+    if str(lock) not in _IN_USE:
+        descriptor = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+        except OSError:  # a filesystem without locks: the cache still works; _prune cannot remove keys there
+            pass
+        _IN_USE[str(lock)] = descriptor
+    os.utime(lock)
+
+
+def _cache_bytes(directory: Path) -> int:
+    total = 0
+    for parent, _, names in os.walk(directory):
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(parent, name)).st_size
+            except FileNotFoundError:
+                pass
+    return total
+
+
+def _prune(root: Path, keep: str) -> None:
+    """Remove this host's least recently used kernel caches until those left fit KERNEL_CACHE_BYTES. A key in use by
+    any process (its shared lock, _hold) is never removed; ``keep`` is this process's key. Lock files stay: removing
+    one could give two processes different locks for one key."""
+    sizes = {
+        entry.name: _cache_bytes(Path(entry.path)) for entry in os.scandir(root) if entry.is_dir(follow_symlinks=False)
+    }
+    total = sum(sizes.values())
+    if total <= KERNEL_CACHE_BYTES:
+        return
+
+    def last_use(name: str) -> float:
+        try:
+            return os.stat(root / f"{name}.lock").st_mtime
+        except FileNotFoundError:
+            return 0.0
+
+    for name in sorted((name for name in sizes if name != keep), key=last_use):
+        if total <= KERNEL_CACHE_BYTES:
+            return
+        descriptor = os.open(root / f"{name}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:  # in use (or a filesystem without locks): kept
+            os.close(descriptor)
+            continue
+        try:
+            shutil.rmtree(root / name, ignore_errors=True)
+            total -= sizes[name]
+        finally:
+            os.close(descriptor)  # releases the exclusive lock
 
 
 def cache_key(roots: Iterable[str], *, package_root: Path = PACKAGE_ROOT) -> str:
@@ -146,29 +182,32 @@ def cache_key(roots: Iterable[str], *, package_root: Path = PACKAGE_ROOT) -> str
 
 
 def cache_directory(key: str, base: str | Path | None = None) -> Path:
-    """Create a private mode-0700 namespace at the explicit runtime boundary.
+    """This host's shared kernel cache for ``key`` (code closure and CPU target: cache_key), created at the explicit
+    runtime boundary and kept for later invocations on this host.
 
-    Explicit base, Slurm scratch, memory scratch and temporary storage are tried
-    in that order. Other scheduler variables only identify the scope. Workers
-    reuse the returned path supplied by their parent. Filesystem errors propagate
-    so the boundary can fall back to lazy, uncached compilation.
+    The cache is ``<base>/<host>/<key>`` under an explicit base (``[execution] scratch``/kernels or NUMBA_CACHE_DIR),
+    else under this user's mode-0700 directory in Slurm job scratch, memory scratch or temporary storage, tried in that
+    order. Every invocation on this host with the same key reuses it, concurrent ones included: install_compile_lock
+    compiles each overload in one process and serializes each function's index saves, install_signature_guard makes a
+    wrong index entry a miss, and other code or another CPU target has another key, hence another directory. This
+    process holds the key's use lock for its lifetime; least recently used idle keys beyond KERNEL_CACHE_BYTES are
+    removed (_prune). Workers reuse the returned path supplied by their parent. Filesystem errors propagate so the
+    boundary can fall back to lazy, uncached compilation.
     """
-    host = socket.gethostname()
-    private = False
-    run = f"run-{uuid.uuid4().hex}"
+    host = re.sub(r"[^A-Za-z0-9_.-]", "_", socket.gethostname())
     if base is None:
-        parent = f"haplotype-reconstruction-numba-{os.getuid()}"
-        scratch, private = _kernel_scratch(parent, host)
-        scope = run if private else (_batch_cache_scope() or run)
-        scope = re.sub(r"[^A-Za-z0-9_.-]", "_", scope + f"-{host}" + (f"-pid{os.getpid()}" if private else ""))
-        root = scratch / parent / scope
+        root = _own_directory(_kernel_scratch() / f"haplotype-reconstruction-numba-{os.getuid()}") / host
     else:
-        root = Path(base) / re.sub(r"[^A-Za-z0-9_.-]", "_", _batch_cache_scope() or run)
+        root = Path(base) / host
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _hold(root / f"{key}.lock")
     directory = root / key
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700, exist_ok=True)
     directory.chmod(0o700)
-    if private:
-        atexit.register(shutil.rmtree, str(root), True)
+    try:
+        _prune(root, key)
+    except OSError as error:  # pruning only bounds storage
+        _LOG.warning("could not prune kernel caches in %s: %s", root, error)
     return directory
 
 
@@ -225,12 +264,15 @@ def _write_atomically(path: Path, payload: bytes) -> None:
 
 
 def _seed(cache_directory: Path, snapshot: Path) -> int:
-    """Install the snapshot's functions that the run-local cache lacks; return the files written.
+    """Install the snapshot's functions that the host cache lacks; return the files written.
 
     A function's index (``.nbi``) and data files (``.nbc``, named after the index) are installed together and
     only when no local index exists, data files first, each by an atomic rename: a reader never meets a partial
-    entry, and a local index is never mixed with another one's data files.
+    entry, and a local index is never mixed with another one's data files. Concurrent invocations share the host
+    cache, so each function is installed under its index lock (install_compile_lock's save lock): no save interleaves.
     """
+    from numba.core.compiler_lock import global_compiler_lock
+
     payload = snapshot.read_bytes()
     try:
         os.utime(snapshot)  # most recently used, for pruning
@@ -253,14 +295,18 @@ def _seed(cache_directory: Path, snapshot: Path) -> int:
         written = 0
         for (directory, base), members in functions.items():
             target = cache_directory / directory
-            if (target / f"{base}.nbi").exists():
+            index = target / f"{base}.nbi"
+            if index.exists():
                 continue
             target.mkdir(parents=True, exist_ok=True)
-            for member in sorted(members, key=lambda item: item.name.endswith(".nbi")):
-                handle = archive.extractfile(member)
-                assert handle is not None
-                _write_atomically(target / Path(member.name).name, handle.read())
-                written += 1
+            with global_compiler_lock, _compile_lock(f"{index}.lock"):
+                if index.exists():  # saved meanwhile by another process
+                    continue
+                for member in sorted(members, key=lambda item: item.name.endswith(".nbi")):
+                    handle = archive.extractfile(member)
+                    assert handle is not None
+                    _write_atomically(target / Path(member.name).name, handle.read())
+                    written += 1
     return written
 
 

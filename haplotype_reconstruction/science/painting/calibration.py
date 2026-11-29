@@ -9,17 +9,14 @@ from dataclasses import dataclass, replace
 from math import fsum
 import numpy as np
 from ...contracts.observations import gather_observed
-from ...core.errors import InvariantError
-from ...core.numerics import ordered_sum
-from ..shared.material import haldane_coordinates, partition_coordinates
-from ..shared.observation import refined_maximum
-from ..shared.recombination import haldane_fraction
+from ..shared.cohort import gather_laws
+from ..shared.observation import background_likelihoods, misread_matrix
 from . import emissions, fidelity
+from .donor_law import canonical_classes, fold_segments, label_occupancy
+from .genotype_laws import dosage_laws
 from .parameters import EMISSION_CACHE_MAX_BYTES
 from .label_continuity import relabel_component
 from .run import component_model, decoding_grid, decoding_model, _raw_batches
-from .states import build_bins, build_states
-from .transitions import edge_morgans
 
 
 @dataclass(frozen=True)
@@ -52,248 +49,26 @@ def correlation(divisor, reference_sites):
     return (float(divisor) - 1.0) / (int(reference_sites) - 1)
 
 
-def _cache_fits(panel, observed, config):
-    states, bins = decoding_grid(panel, config)
-    return (
-        observed.shape[0] * states.n_states * (states.n_states + 1) // 2 * bins.n_bins * 8 <= EMISSION_CACHE_MAX_BYTES
-    )
-
-
-def component_coordinates(panel, config, genetic_map, switch_clip) -> np.ndarray:
-    """float64 [B]: the working-map coordinate (Morgans) of each of the component's B bins at ``config``'s resolution,
-    from its first bin, built as the pedigree builds its material axis (science.pedigree.prepare and blocks): each
-    edge's meiotic switch probability is the Haldane fraction of the working-map distance between the bin centres
-    (the distances the copying model reads, transitions.edge_morgans), and the coordinate is the cumulative Haldane
-    distance of those probabilities clipped at ``switch_clip`` (the run's MaterialParameters.switch_clip;
-    science.shared.material.haldane_coordinates): the cumulative working-map distance, except at the clip. The
-    pedigree's selector floor keeps a selector's switch cost finite and is no part of a coordinate."""
-    states = build_states(panel.positions, panel.inference, panel.kept)
-    bins = build_bins(states.positions, config.snps_per_bin, config.reference_snps_per_bin)
-    return haldane_coordinates(haldane_fraction(edge_morgans(bins.centers, genetic_map)), switch_clip)
-
-
-def outlier_unit(
-    panels, evidence, config, genetic_map, epsilon, *, batch_samples, emission_builder, per_sample=False,
-    switch_clip=None,
-):
-    """The log-likelihood of the copying model at its returned fit (reference resolution, weight one), at one outlier
-    rate, summed over components. The rates of the grid are independent: the stage runs each as its own task, whose
-    kernels take the task's CPU share; outlier_scores computes them in sequence, with the same values.
-
-    With ``per_sample`` (the stage's fits) also each sample's summed terms, the returned fits' regime counts and, per
-    informative component (a fit with at least one eligible sample: the components whose likelihood enters the sum,
-    in panel order), its bins' working-map coordinates (component_coordinates, clipped at ``switch_clip``) and its
-    per-bin likelihood terms summed over the samples (ChainModel.fitted_bin_log_likelihood): the material units'
-    curves of the outlier profile (outlier_profile, ADVICE2 11.2)."""
-    reference = replace(config, snps_per_bin=config.reference_snps_per_bin)
-    scores = []
-    samples = np.zeros(evidence.likelihoods.shape[0]) if per_sample else None
-    regime = np.zeros(3)  # the returned fits' label changes, anchored faithful-state bins and anchored error-state bins
-    curves = []  # (bin coordinates, per-bin terms) of each informative component
-    for panel in panels:
-        model = component_model(
-            panel,
-            evidence.likelihoods,
-            evidence.observed,
-            panel.site_indices(),
-            reference,
-            genetic_map,
-            robustness_epsilon=epsilon,
-            site_correlation=0.0,
-            batch_samples=batch_samples,
-            cache_emissions=_cache_fits(panel, evidence.observed, reference),
-            emission_builder=emission_builder,
-            final_likelihood=True,
-        )
-        # the likelihood at the returned fit, one pass after its last update (ADVICE2 14.1 item 6)
-        scores.append(0.0 if model is None or not model.trajectory else model.fitted_log_likelihood)
-        if per_sample and model is not None and model.trajectory:
-            samples += model.fitted_sample_log_likelihood  # every component spans the whole sample axis
-            regime += np.asarray(model.fitted_counts, dtype=np.float64)
-            coordinates = component_coordinates(panel, reference, genetic_map, switch_clip)
-            terms = np.asarray(model.fitted_bin_log_likelihood, dtype=np.float64)
-            if len(coordinates) != len(terms):
-                raise InvariantError("a calibration fit's bins differ from its component's coordinates")
-            curves.append((coordinates, terms))
-    # with ``per_sample`` also each sample's summed terms (A11's per-sample rates, ADVICE2 14.1 item 9), the returned
-    # fits' regime counts (ADVICE2 11.2: per-rate switch counts and error-track occupancy) and the informative
-    # components' per-bin curves (the material units of outlier_profile)
-    if per_sample:
-        return fsum(scores), samples, tuple(float(v) for v in regime), tuple(curves)
-    return fsum(scores)
-
-
-def outlier_scores(panels, evidence, config, genetic_map, *, batch_samples, emission_builder):
-    """Per-epsilon last recorded likelihood sums at reference resolution and weight one (outlier_unit of every rate
-    of the grid, in sequence in one process)."""
-    grid = sorted(set(config.robustness_grid))
-    if len(grid) == 1:
-        return ()
-    return tuple(
-        (
-            float(epsilon),
-            outlier_unit(
-                panels, evidence, config, genetic_map, epsilon,
-                batch_samples=batch_samples, emission_builder=emission_builder,
-            ),
-        )
-        for epsilon in grid
-    )
-
-
-PLAIN_CUTOFF = 3.84
-"""Chi-square(1) 95 % point: the plain support set of the outlier profile is {eps : 2 [l(best) - l(eps)] <= 3.84}."""
-
-
-def sample_rates(grid, sample_values):
-    """A11 (ADVICE2 14.1 item 9, 23): each sample's own point estimate of the outlier rate: the rate of the grid (with
-    the midpoints) maximising its log-likelihood at the returned fit summed over contigs (``sample_values`` float64
-    [N, G]; ties to the smaller rate), refined between that maximum's grid neighbours by the three-point parabola in
-    log e (science.shared.observation.refined_maximum: clamped to the neighbours, concave only; the grid value at a
-    bound), and whether it sits at the grid's top (unresolved: the sample's rate may be larger). A working exclusion
-    score's input, not an upper limit."""
-    grid = np.asarray(grid, dtype=np.float64)
-    values = np.asarray(sample_values, dtype=np.float64).reshape(-1, len(grid))
-    best = np.argmax(values, axis=1)  # first maximum: ties to the smaller rate
-    rates = np.array([refined_maximum(grid, row, int(j)) for row, j in zip(values, best)], dtype=np.float64)
-    return rates, best == len(grid) - 1
-
-
-def midpoints(grid, values) -> tuple[float, ...]:
-    """The two rates at the geometric midpoints around the grid maximum of the pooled ``values`` (ties to the smaller
-    rate; one at a boundary maximum): the profile's refinement (ADVICE2 14.1 item 6)."""
-    grid = np.asarray(grid, dtype=np.float64)
-    j = int(np.argmax(np.asarray(values, dtype=np.float64)))
-    return tuple(float(np.sqrt(grid[k] * grid[k + 1])) for k in (j - 1, j) if 0 <= k and k + 1 < len(grid))
-
-
-def _contiguous(members) -> bool:
-    members = np.flatnonzero(members)
-    return len(members) > 0 and int(members[-1] - members[0]) + 1 == len(members)
-
-
-def material_units(components, unit_morgans, tail_morgans):
-    """The pedigree's equal-material units over the calibration's informative components (ADVICE2 11.2; owner, 16
-    Nov: map-length units as clusters, as the pedigree does, no contig minimum). ``components``: (coordinates
-    float64 [B], curves float64 [G, B]) of every informative component, the analysed contigs in configured order and
-    each contig's components in map order; coordinates from the component's first bin (component_coordinates), curves
-    each candidate rate's per-bin likelihood terms summed over the samples. As science.pedigree.regimes and blocks
-    build the genome axis, each component starts at the running sum of the working Morgans before it (gaps between
-    components and contigs add nothing), and science.shared.material.partition_coordinates cuts the axis at every
-    multiple of ``unit_morgans`` (the run's MaterialParameters): a bin exactly at a cut belongs to the unit on its
-    right, a final piece shorter than ``tail_morgans`` joins the unit before it, empty units are omitted, and units
-    straddle components and contigs. No chain restarts at a cut: a bin's term is conditional on the earlier bins of
-    its component, so a unit's sum is its stretch's share of the likelihood and the units' sums add up to the
-    pooled likelihood (to rounding). Returns (values float64 [U, G]: each occupied unit's summed terms, correctly
-    rounded; lengths: each unit's working Morgans; morgans: the axis length, the run's informative material)."""
-    if not components:
-        return np.zeros((0, 0)), (), 0.0
-    axis, curves, offset = [], [], 0.0
-    for coordinates, curve in components:
-        axis.append(offset + np.asarray(coordinates, dtype=np.float64))
-        curves.append(np.asarray(curve, dtype=np.float64))
-        offset = float(axis[-1][-1])
-    axis = np.concatenate(axis)
-    curves = np.concatenate(curves, axis=1)
-    _, units = partition_coordinates(axis, unit_morgans, tail_morgans)
-    values = np.stack([ordered_sum(curves[:, first:stop], axis=1) for first, stop, _, _ in units])
-    return values, tuple(float(length) for _, _, length, _ in units), offset
-
-
-def outlier_profile(grid, contig_values, unit_values, morgans, assessable_morgans) -> dict:
-    """The support curve of the eight-update fit over the outlier rates (ADVICE2 11.2, 14.1 item 6, 15.3 item 19):
-    ``grid`` the ascending rates (the literal grid with the two midpoints around its maximum), ``contig_values``
-    float64 [C, G] each contig's summed log-likelihood at the returned fit at every rate, ``unit_values`` float64
-    [U, G] the same likelihood split into the pedigree's equal-material units (material_units: the clusters) and
-    ``morgans`` their working Morgans, the run's informative material. The estimate is the maximum of the contigs'
-    sum (ties to the smaller rate), with its boundary state and the plain support set (cutoff 3.84); none of them
-    reads the units. With theta = log eps, at the refined maximum j and its neighbours (unequal gaps
-    h1 = theta_j - theta_{j-1}, h2 = theta_{j+1} - theta_j):
-
-        g_u = [h1^2 l_u(j+1) - h2^2 l_u(j-1) + (h2^2 - h1^2) l_u(j)] / (h1 h2 (h1 + h2))    unit score
-        H   = -2 [(l(j+1) - l(j)) / h2 - (l(j) - l(j-1)) / h1] / (h1 + h2)                  curvature of the sum
-        J   = U / (U - 1) sum_u (g_u - mean g)^2,     d = max(1, J / H)
-
-    and the inflated support set uses the cutoff 3.84 d. A unit's terms are conditional on the earlier bins of their
-    components (forward-recursion increments). At fixed true parameters, conditional score increments are martingale
-    differences under the model; here J / H is a working dispersion adjustment from finite differences of the
-    nuisance-refitted eight-update support curve: independent unit scores and coverage are not established (Sol C10
-    review 1). It is a support set, never an interval: no coverage is claimed,
-    and no consumer receives an uncertainty (the run uses the estimate). The uncertainty is unresolved (the plain set
-    then descriptive only) below ``assessable_morgans`` (the pedigree's MaterialParameters.assessable_morgans) working
-    Morgans of informative material, with one occupied unit, a maximum at the grid boundary, a non-positive
-    curvature, two competing modes (a support set that is not contiguous on the grid), or an inflated set that fills
-    the grid or touches a bound. No count of chromosomes, contigs or components enters it. A plain set covering the
-    whole grid is "not identified"."""
-    grid = np.asarray(grid, dtype=np.float64)
-    values = np.asarray(contig_values, dtype=np.float64).reshape(-1, len(grid))
-    total = values.sum(axis=0)
-    j = int(np.argmax(total))  # first maximum: ties to the smaller rate
-    best = float(total[j])
-    in_plain = 2.0 * (best - total) <= PLAIN_CUTOFF
-    plain = tuple(float(e) for e in grid[in_plain])
-    boundary = "lower" if j == 0 else "upper" if j == len(grid) - 1 else "none"
-    units = np.asarray(unit_values, dtype=np.float64).reshape(-1, len(grid))
-    clusters = units.shape[0]
-    out = dict(
-        estimate=float(grid[j]), boundary=boundary, plain_set=plain, identified=len(plain) < len(grid),
-        clusters=int(clusters), working_morgans=float(morgans), inflation=None, adjusted_set=None,
-        uncertainty="unresolved", name="support curve of the eight-update fit",
-    )
-    if boundary != "none":
-        out["reason"] = "maximum at the grid boundary"
-        return out
-    if not morgans >= assessable_morgans:
-        out["reason"] = f"below {assessable_morgans:g} working Morgans of informative material"
-        return out
-    if clusters < 2:
-        out["reason"] = "one occupied material unit"
-        return out
-    if not _contiguous(in_plain):
-        out["reason"] = "two competing modes (the plain support set is not contiguous)"
-        return out
-    theta = np.log(grid)
-    h1, h2 = theta[j] - theta[j - 1], theta[j + 1] - theta[j]
-    curvature = -2.0 * ((total[j + 1] - total[j]) / h2 - (total[j] - total[j - 1]) / h1) / (h1 + h2)
-    if not curvature > 0.0:
-        out["reason"] = "no positive curvature at the maximum"
-        return out
-    scores = (h1 * h1 * units[:, j + 1] - h2 * h2 * units[:, j - 1] + (h2 * h2 - h1 * h1) * units[:, j]) / (
-        h1 * h2 * (h1 + h2)
-    )
-    information = clusters / (clusters - 1) * float(((scores - scores.mean()) ** 2).sum())
-    inflation = max(1.0, information / curvature)
-    in_adjusted = 2.0 * (best - total) <= PLAIN_CUTOFF * inflation
-    out.update(
-        inflation=float(inflation), curvature=float(curvature), score_variance=information,
-        adjusted_set=tuple(float(e) for e in grid[in_adjusted]),
-    )
-    if in_adjusted.all() or in_adjusted[0] or in_adjusted[-1]:
-        out["reason"] = "the inflated support set fills the grid or touches a bound"
-    elif not _contiguous(in_adjusted):
-        out["reason"] = "two competing modes (the inflated support set is not contiguous)"
-    else:
-        out["uncertainty"] = "estimated"
-    return out
-
-
-def _normalised(values, cohort):
+def _normalised(values, cohort, allele_misread=0.0):
     """(gl, B): the cells' genotype likelihoods normalised to sum one (1/3 where they sum to zero) and their cohort
     likelihoods B = q . gl, ``cohort`` float64[L, 3] the sites' cohort genotype frequencies (the outlier law)."""
     total = values.sum(axis=2, keepdims=True)
     gl = np.full(values.shape, 1.0 / 3.0)
     np.divide(values, total, out=gl, where=total > 0)
-    return gl, np.einsum("nlg,lg->nl", gl, np.asarray(cohort, dtype=np.float64))
+    background = background_likelihoods(gl, cohort)
+    if allele_misread != 0.0:
+        gl = gl @ misread_matrix(allele_misread).T
+    return gl, background
 
 
-def predictive_score(mass, probabilities, values, observed, epsilon, cohort):
+def predictive_score(mass, probabilities, values, observed, epsilon, cohort, allele_misread=0.0):
     """Total proper log predictive density and observed-cell count for one hidden bin.
 
     mass is [N,S,S], including independently background-mapped error tracks;
     probabilities is [S,L] and values [N,L,3] are normalized here as in site emissions; cohort [L,3] the sites' cohort
     genotype frequencies: a cell is redrawn from them at rate epsilon (science.shared.observation).
     """
-    gl, background = _normalised(values, cohort)
+    gl, background = _normalised(values, cohort, allele_misread)
     p2 = np.einsum("nij,il,jl->nl", mass, probabilities, probabilities, optimize=True)
     ref = 1.0 - probabilities
     p0 = np.einsum("nij,il,jl->nl", mass, ref, ref, optimize=True)
@@ -302,10 +77,10 @@ def predictive_score(mass, probabilities, values, observed, epsilon, cohort):
     return float(np.log(prediction[observed]).sum()), int(np.count_nonzero(observed))
 
 
-def path_score(paths, probabilities, values, observed, epsilon, cohort):
+def path_score(paths, probabilities, values, observed, epsilon, cohort, allele_misread=0.0):
     """Total held-out log score of the decoded label pair for one hidden bin: the model's weight-one site emission at
     the pair. paths is int[N, 2] (label states of the bin), probabilities [S, L], values [N, L, 3], cohort [L, 3]."""
-    gl, background = _normalised(values, cohort)
+    gl, background = _normalised(values, cohort, allele_misread)
     first = probabilities[paths[:, 0]]
     second = probabilities[paths[:, 1]]
     p2 = first * second
@@ -371,7 +146,8 @@ def hidden_scores(mass, paths, site_bin, probabilities, gl, observed, epsilon, b
     return predictive.sum(axis=1), path.sum(axis=1), int(np.count_nonzero(observed))
 
 
-def _fold_view(states, bins, sites, evidence, fold, folds, batch_samples, emission_builder):
+def _fold_view(states, bins, sites, evidence, fold, folds, batch_samples, emission_builder, allele_misread=0.0,
+               *, collect_scores=True):
     """One fold's view of a component, read once for every divisor: the observed flags with the fold's part of every
     window hidden, the shared weight-one evidence build, the hidden sites (selected-site indices, in order) with
     their bins and evidence columns and, per sample batch, their normalised genotype likelihoods and original
@@ -384,12 +160,12 @@ def _fold_view(states, bins, sites, evidence, fold, folds, batch_samples, emissi
     hidden[hidden_columns] = True
     held = {}
     n_samples = evidence.observed.shape[0]
-    for start in range(0, n_samples, batch_samples):
+    for start in range(0, n_samples, batch_samples) if collect_scores else ():
         stop = min(start + batch_samples, n_samples)
         values, seen = emissions.gather_sites(
             evidence.likelihoods, evidence.observed, hidden_columns, slice(start, stop)
         )
-        gl, background = _normalised(values, evidence.cohort_frequencies[hidden_columns])
+        gl, background = _normalised(values, gather_laws(evidence.loo_frequencies, hidden_columns, slice(start, stop)), allele_misread)
         held[start] = (gl, seen, background)
         del values
     return (
@@ -402,9 +178,17 @@ def _fold_view(states, bins, sites, evidence, fold, folds, batch_samples, emissi
     )
 
 
-def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor):
+def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor,
+                  *, law=None, donor=None):
     """(predictive log density, path score, observed cells) of one fold view's hidden sites at one divisor: the
-    model fit, the label-continuity search, one forward-backward and decode per sample batch, and the scores."""
+    model fit, the label-continuity search, one forward-backward and decode per sample batch, and the scores.
+
+    ``law`` float32[N, H, 2]: filled with every sample's predicted genotype law at the hidden sites instead of
+    scoring. ``donor`` (with ``law``): a dict filled with the samples' label occupancies on the fold's segments, the
+    runs of hidden sites of one bin (science.painting.donor_law): ``columns`` the contig column of each segment's
+    first site, ``occupancy`` float64[N, G, S] in the assembly panel's label order (the fold's own label-continuity
+    relabelling undone per atomic span) and ``states`` S. The occupancies come from the same emission-label pair
+    masses as the genotype laws."""
     masked, shared, hidden_sites, site_bin, hidden_columns, held = view
     r = correlation(divisor, reference.reference_snps_per_bin)
     model = component_model(
@@ -420,7 +204,7 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
         cache_emissions=False,
         emission_builder=shared,
     )
-    painted, _ = relabel_component(
+    painted, continuity = relabel_component(
         panel,
         evidence.likelihoods,
         masked,
@@ -441,6 +225,14 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
         raise ValueError("label continuity changed the selected sites of a calibration component")
     tracks = fidelity.track_states(capable)
     probabilities = np.vstack((states.alt_probability(), states.background_frequency))[:, hidden_sites]
+    if donor is not None:
+        spans = np.searchsorted(np.asarray(painted.atomic_offsets, dtype=np.int64), states.site_indices[hidden_sites],
+                                side="right") - 1
+        labels = canonical_classes(states.classes, continuity.row_maps if continuity.accepted else None, spans)
+        segment_starts, segment_bins = fold_segments(site_bin, labels)
+        segment_labels = labels[segment_starts]
+        occupancy = np.empty((law.shape[0], len(segment_starts), states.n_states))
+        donor.update(columns=hidden_columns[segment_starts], occupancy=occupancy, states=states.n_states)
     scores, path_scores, cells = [], [], 0
     for raw, _, start, stop, _, batch_observed in _raw_batches(
         states, bins, evidence.likelihoods, masked, selected, reference, batch_samples, shared, epsilon, r
@@ -457,6 +249,14 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
             emission_masses=True,
         )
         del structured
+        if law is not None:
+            law[start:stop] = dosage_laws(masses, site_bin, probabilities)
+            if donor is not None:
+                picked = label_occupancy(masses, states.n_states)[:, segment_bins, :]
+                rows = occupancy[start:stop]
+                rows[:, :, -1] = picked[:, :, -1]
+                rows[:, np.arange(len(segment_bins))[:, None], segment_labels] = picked[:, :, :-1]
+            continue
         paths, *_ = fidelity.decode_candidates(
             raw,
             model,
@@ -478,14 +278,61 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
     return fsum(scores), fsum(path_scores), cells
 
 
+def reference_fold(panels, evidence, config, genetic_map, epsilon, *, fold, folds, batch_samples, reverse,
+                   emission_builder, divisor):
+    """Predict every sample's genotype law at the columns of one held-out fold: (contig columns int64[H], laws
+    float32[N, H, 2], donor dict) with the donor occupancies of the fold's segments (_divisor_unit), concatenated over
+    the components: ``columns`` int64[G], ``states`` int64[G] each segment's label count and ``occupancy``
+    float64[N, G, S_max], zero beyond a component's labels."""
+    reference = replace(config, snps_per_bin=config.reference_snps_per_bin)
+    sites, laws, donors = [], [], []
+    n_samples = evidence.observed.shape[0]
+    for panel in panels:
+        states, bins = decoding_grid(panel, reference)
+        if not bins.n_bins:
+            continue
+        columns = panel.site_indices()
+        view = _fold_view(
+            states, bins, columns, evidence, fold, folds, batch_samples, emission_builder, collect_scores=False,
+        )
+        held_columns = view[4]
+        if not len(held_columns):
+            continue
+        law = np.empty((n_samples, len(held_columns), 2), dtype=np.float32)
+        donor = {}
+        _divisor_unit(
+            panel, evidence, columns, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor, law=law,
+            donor=donor,
+        )
+        sites.append(held_columns)
+        laws.append(law)
+        donors.append(donor)
+    width = max((donor["states"] for donor in donors), default=0)
+    occupancy = np.zeros((n_samples, sum(len(donor["columns"]) for donor in donors), width))
+    at = 0
+    for donor in donors:
+        count = len(donor["columns"])
+        occupancy[:, at:at + count, :donor["states"]] = donor["occupancy"]
+        at += count
+    donor = dict(
+        columns=np.concatenate([d["columns"] for d in donors]).astype(np.int64) if donors else np.empty(0, np.int64),
+        states=np.concatenate([np.full(len(d["columns"]), d["states"], dtype=np.int64) for d in donors])
+        if donors else np.empty(0, np.int64),
+        occupancy=occupancy,
+    )
+    if not sites:
+        return np.empty(0, dtype=np.int64), np.empty((n_samples, 0, 2), dtype=np.float32), donor
+    return np.concatenate(sites), np.concatenate(laws, axis=1), donor
+
+
 def divisor_unit(
-    panels, evidence, config, genetic_map, epsilon, fold, divisor, *, batch_samples, reverse, emission_builder
+    panels, evidence, config, genetic_map, epsilon, fold, divisor, *, batch_samples, reverse, emission_builder, allele_misread=0.0
 ):
     """(predictive log density, observed cells, path score) of one fold at one divisor, summed over components.
 
-    The (fold, divisor) units of a contig are independent of one another: the stage runs each as its own one-CPU
-    task, so a contig's calibration uses as many CPUs as it has units instead of one team that idles through every
-    one-thread section. divisor_scores computes the same units in sequence, with the same values."""
+    The (fold, divisor) units of a contig are independent of one another. The stage fits one candidate this way (a
+    step command's --divisor); a fold's candidates go through divisor_scores, which computes the same units in
+    sequence on one shared fold view, with the same values."""
     reference = replace(config, snps_per_bin=config.reference_snps_per_bin)
     scores, paths, cells = [], [], 0
     for panel in panels:
@@ -494,7 +341,7 @@ def divisor_unit(
             continue
         sites = panel.site_indices()
         view = _fold_view(
-            states, bins, sites, evidence, fold, config.calibration_folds, batch_samples, emission_builder
+            states, bins, sites, evidence, fold, config.calibration_folds, batch_samples, emission_builder, allele_misread
         )
         score, path, count = _divisor_unit(
             panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor
@@ -506,7 +353,7 @@ def divisor_unit(
 
 
 def divisor_scores(panels, evidence, config, genetic_map, epsilon, *, batch_samples, reverse, emission_builder,
-                   grid=None, folds=None):
+                   grid=None, folds=None, allele_misread=0.0):
     """(divisor, fold, predictive log density, observed cells, path score), summed over components: every unit of
     divisor_unit, in sequence in one process.
 
@@ -529,7 +376,7 @@ def divisor_scores(panels, evidence, config, genetic_map, epsilon, *, batch_samp
         sites = panel.site_indices()
         for fold in folds:
             view = _fold_view(
-                states, bins, sites, evidence, fold, config.calibration_folds, batch_samples, emission_builder
+                states, bins, sites, evidence, fold, config.calibration_folds, batch_samples, emission_builder, allele_misread
             )
             for divisor in grid:
                 score, path, count = _divisor_unit(

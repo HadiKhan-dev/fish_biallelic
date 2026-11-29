@@ -47,6 +47,8 @@ class PaintingEvidence(Protocol):
     def likelihoods(self) -> ArraySource: ...
     @property
     def observed(self) -> ArraySource: ...
+    @property
+    def loo_frequencies(self) -> np.ndarray: ...
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,12 @@ class ComponentDecoding:
         "state", axes=("N", "B", "3"), dtype="float32", units="probability", default=None, kw_only=True
     )
     """(u, v_0, v_1) per sample and bin (fidelity.label_errors) of the decoded labels; None unless requested."""
+    genotype_laws: np.ndarray | None = record_field(
+        "state", axes=("N", "L", "2"), dtype="float32", units="probability", default=None, kw_only=True
+    )
+    label_occupancy: np.ndarray | None = record_field(
+        "state", axes=("N", "B", "S"), dtype="float32", units="probability", default=None, kw_only=True
+    )
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -297,6 +305,8 @@ def release_component(
         switch_counts=switch_counts,
         packed_emissions=decoding.packed_emissions,
         label_error=label_error,
+        genotype_laws=decoding.genotype_laws,
+        label_occupancy=decoding.label_occupancy,
     )
 
 
@@ -337,7 +347,7 @@ def read_decoder_for(raw):
 
 
 def decode_batch(raw, batch_eligible, batch_observed, informative, states, bins, model, capable,
-                 local_keys, public_ids, config, *, reverse, confidence=None, errors=False, label=None):
+                 local_keys, public_ids, config, *, reverse, confidence=None, errors=False, label=None, genotypes=None):
     """Compute one batch's candidate paths, release masses and direct support.
 
     ``raw`` and ``model``: emissions and copying model at the path strength (they decode). ``confidence``: None when
@@ -369,9 +379,10 @@ def decode_batch(raw, batch_eligible, batch_observed, informative, states, bins,
     chain_raw, chain_model = (raw, model) if confidence is None else (confidence[1], confidence[0])
     released = (read_decoder_for(chain_raw)).release_posteriors(
         chain_raw, chain_model, capable, batch_paths, other_paths, public_ids, local_keys,
-        errors=errors and label is None,
+        errors=errors and label is None, genotypes=genotypes,
     )
     batch_qf, batch_qaf = released[:2]
+    laws = () if genotypes is None else (released[-1],)
     if errors and label is not None:
         released = (batch_qf, batch_qaf) + tuple((read_decoder_for(label[1])).release_posteriors(
             label[1], label[0], capable, batch_paths, other_paths, public_ids, local_keys, errors=True
@@ -382,5 +393,5 @@ def decode_batch(raw, batch_eligible, batch_observed, informative, states, bins,
     )
     batch_support[~batch_eligible] = False
     if errors:
-        return batch_paths, batch_masks, batch_switches, batch_qf, batch_qaf, batch_support, released[2], released[3]
-    return batch_paths, batch_masks, batch_switches, batch_qf, batch_qaf, batch_support
+        return batch_paths, batch_masks, batch_switches, batch_qf, batch_qaf, batch_support, released[2], released[3], *laws
+    return batch_paths, batch_masks, batch_switches, batch_qf, batch_qaf, batch_support, *laws

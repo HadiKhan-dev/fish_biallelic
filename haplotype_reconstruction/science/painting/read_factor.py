@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 from numba import prange, types
 
 from ...core.kernels import kernel
+from ..shared.observation import misread_ordered
 
-__all__ = ["swap_classes", "pair_representatives", "deep_hidden_log"]
+__all__ = ["swap_classes", "pair_representatives"]
 
 
 def swap_classes(minor: int) -> np.ndarray:
@@ -35,7 +34,7 @@ _I1R = types.Array(types.int64, 1, "C", readonly=True)
 MATRIX_CHUNK_BINS = 64
 _OVERLOADS = {
     "_untempered_ratios": ((_F2, types.float64, types.float64, types.float64, types.float64, types.float64,
-                            types.float64, types.float64, types.float64, types.float64, _F1),),
+                            types.float64, types.float64, types.float64, types.float64, _F1, types.float64),),
     "_pair_representatives": (
         (_F2, _I1, _I1, _I1, _I1, _I2),
         (_F2, _I1R, _I1R, _I1, _I1, _I2),
@@ -102,17 +101,19 @@ def own_count_ratios(class_lik, law, sample, site, out):
 
 
 @kernel(overloads=((types.int64, types.int64, types.float64, types.float64, types.float64, types.float64,
-                    types.float64),), cache=True, inline="always", nogil=True)
-def donor_ratio(config, allele, alt_count, depth, error, loss, expected):
-    """The site's ratio for one covering read being a donor read carrying ``allele`` (0 REF, 1 ALT) instead of one
-    of the sample's own reads, under the ordered allele configuration ``config`` of the sample's homologues (0 = 00,
-    1 = 01, 2 = 10, 3 = 11; own per-read ALT probability ``expected``), at ``alt_count`` ALT of ``depth`` called
-    reads with per-read other-allele rate ``error`` and loss ``loss``. One (no evidence) for an allele the
-    configuration carries: such a read could equally be one of the sample's own reads, and only an allele neither
-    homologue carries identifies a foreign read (docs/methods/painting.md, Foreign reads)."""
-    if depth <= 0.0 or allele == config // 2 or allele == config % 2:
+                    types.float64, types.float64),), cache=True, inline="always", nogil=True)
+def donor_ratio(config, allele, alt_count, depth, error, loss, expected, allele_misread=0.0):
+    """GL-anchored count ratio for replacing an own base with an independent donor allele.
+
+    The configuration indexes the recipient's observed alleles. The donor's physical allele passes through
+    the same misread channel, followed by base error. Heterozygous configurations are donor-neutral.
+    A carried named label bypasses this calculation and uses the own-law marginal."""
+    if depth <= 0.0 or config == 1 or config == 2:
         return 1.0
-    donor = error + (1.0 - 2.0 * error) * allele
+    if allele_misread == 0.0 and allele == config // 2:
+        return 1.0
+    observed_alt = allele_misread + (1.0 - 2.0 * allele_misread) * allele
+    donor = error + (1.0 - 2.0 * error) * observed_alt
     called = alt_count / depth
     return loss + (1.0 - loss) * (called * donor / expected + (1.0 - called) * (1.0 - donor) / (1.0 - expected))
 
@@ -126,10 +127,11 @@ def configuration_weights(first, second, repeated_named):
 
 
 @kernel(overloads=_OVERLOADS["_untempered_ratios"], cache=True, inline="always", nogil=True)
-def _untempered_ratios(kappa, g0, g1, g2, b_cohort, epsilon, w00, w01, w10, w11, out):
+def _untempered_ratios(kappa, g0, g1, g2, b_cohort, epsilon, w00, w01, w10, w11, out, allele_misread=0.0):
     """out[C] = the site's untempered GL-anchored read factor R(s) of a pair with configuration law (w00, w01, w10,
     w11), before tempering."""
     n_classes = out.shape[0]
+    w00, w01, w10, w11 = misread_ordered(w00, w01, w10, w11, allele_misread)
     p_pair = w00 * g0 + (w01 + w10) * g1 + w11 * g2
     mixed = (1.0 - epsilon) * p_pair + epsilon * b_cohort
     for s in range(n_classes):
@@ -143,63 +145,3 @@ def _untempered_ratios(kappa, g0, g1, g2, b_cohort, epsilon, w00, w01, w10, w11,
             out[s] += wa * la * kappa[config, s]
     for s in range(n_classes):
         out[s] = ((1.0 - epsilon) * out[s] + epsilon * b_cohort) / mixed if mixed > 0.0 else 1.0
-
-
-_B1 = types.Array(types.boolean, 1, "C")
-_OVERLOADS["_deep_hidden_log"] = (
-    (_I2, _I2, _F1, _B2, _B1, _F2, _F2, types.float64, _I1, _I1, _I1, _I1, _F3),
-)
-
-
-@kernel(overloads=_OVERLOADS["_deep_hidden_log"], cache=True, parallel=True, nogil=True)
-def _deep_hidden_log(ref, alt_count, error, observed, hidden, alt, cohort, epsilon, bin_starts, bin_stops,
-                     first_label, second_label, out):
-    """out[S, U, B]: the sum over the bin's hidden observed sites of log F of a sample bypassing the read state (every
-    called depth at the deep bound: its class is 'balanced' with certainty; or a library without read sharing: each
-    read comes from either homologue independently, the same law), F = (1 - eps) sum_a W(a | x1, x2)
-    Bin(k; n, (p_g1 + p_g2) / 2) + eps sum_g q_g Bin(k; n, p_g), the balanced class's count PMF (the closed form of
-    science.shared.reads) with the per-read other-allele rate e (p_0 = e, p_1 = 1 - e, p_het = 1/2)."""
-    n_samples = ref.shape[0]
-    n_pairs = len(first_label)
-    n_labels = alt.shape[0]
-    for task in prange(n_samples * n_pairs):
-        sample = task // n_pairs
-        pair = task % n_pairs
-        x1 = first_label[pair]
-        x2 = second_label[pair]
-        same = x1 == x2 and x1 < n_labels - 1
-        e = error[sample]
-        for b in range(len(bin_starts)):
-            acc = 0.0
-            for site in range(bin_starts[b], bin_stops[b]):
-                if not hidden[site] or not observed[sample, site]:
-                    continue
-                k = alt_count[sample, site]
-                n = ref[sample, site] + k
-                log_choose = math.lgamma(n + 1.0) - math.lgamma(k + 1.0) - math.lgamma(n - k + 1.0)
-                hom0 = math.exp(log_choose + k * math.log(e) + (n - k) * math.log(1.0 - e))
-                hom1 = math.exp(log_choose + k * math.log(1.0 - e) + (n - k) * math.log(e))
-                het = math.exp(log_choose + n * math.log(0.5))
-                q1 = alt[x1, site]
-                q2 = alt[x2, site]
-                if same:
-                    pair_law = (1.0 - q1) * hom0 + q1 * hom1
-                else:
-                    pair_law = ((1.0 - q1) * (1.0 - q2) * hom0 + ((1.0 - q1) * q2 + q1 * (1.0 - q2)) * het
-                                + q1 * q2 * hom1)
-                outlier = cohort[site, 0] * hom0 + cohort[site, 1] * het + cohort[site, 2] * hom1
-                acc += math.log((1.0 - epsilon) * pair_law + epsilon * outlier)
-            out[sample, pair, b] = acc
-
-
-def deep_hidden_log(ref, alt_count, error, observed, hidden, alt, cohort, epsilon, bin_starts, bin_stops):
-    """float64[S, U, B]: the hidden blocks' log probabilities of samples bypassing the read state (_deep_hidden_log)."""
-    first, second = np.triu_indices(alt.shape[0])
-    out = np.zeros((ref.shape[0], len(first), len(bin_starts)))
-    _deep_hidden_log(np.ascontiguousarray(ref, dtype=np.int64), np.ascontiguousarray(alt_count, dtype=np.int64),
-                     np.array(error, dtype=np.float64), np.ascontiguousarray(observed),
-                     np.array(hidden, dtype=np.bool_),
-                     np.ascontiguousarray(alt), np.ascontiguousarray(cohort), float(epsilon),
-                     np.array(bin_starts, dtype=np.int64), np.array(bin_stops, dtype=np.int64), first.astype(np.int64),
-                     second.astype(np.int64), out)
-    return out

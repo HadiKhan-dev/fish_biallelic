@@ -88,6 +88,7 @@ def execute_block(
     parameters: DiscoveryParameters,
     *,
     outlier_rate: float,
+    allele_misread: float = 0.0,
     ties: TieSettings = _DEFAULT_TIES,
     diagnostics: DiagnosticOptions = _DEFAULT_DIAGNOSTICS,
     threads: int = 1,
@@ -112,7 +113,7 @@ def execute_block(
         result = discover_block(
             evidence,
             parameters,
-            outlier_rate=outlier_rate,
+            outlier_rate=outlier_rate, allele_misread=allele_misread,
             reverse=ties.reverse,
             keep=ties.keep,
             diagnostics=collector,
@@ -159,6 +160,7 @@ def discovery_tasks(
     file: CheckpointFile,
     identities: dict[str, str],
     outlier_rate: float,
+    allele_misread: float = 0.0,
     ties: TieSettings = _DEFAULT_TIES,
     diagnostics: DiagnosticOptions = _DEFAULT_DIAGNOSTICS,
     dependencies: tuple[TaskKey, ...] = (),
@@ -199,7 +201,7 @@ def discovery_tasks(
                 execute_block,
                 (file, derivation, block, parameters),
                 kwargs=dict(
-                    ties=ties, diagnostics=diagnostics, outlier_rate=outlier_rate
+                    ties=ties, diagnostics=diagnostics, outlier_rate=outlier_rate, allele_misread=allele_misread
                 ),
                 depends_on=(plan_key,),
                 inputs=(RecordKey(contig, "evidence"), RecordKey(contig, PLAN)),
@@ -268,7 +270,7 @@ def run(
         contig,
         blocks,
         resolved.parameters.discovery,
-        outlier_rate=float(observed["outlier_rate_blocks"]),
+        outlier_rate=float(observed["outlier_rate_blocks"]), allele_misread=float(observed["allele_misread"]),
         file=store.contig(contig),
         identities=discovery_records.expected(store, reader.manifest, product="discovery", contig=contig).identities,
         ties=ties,

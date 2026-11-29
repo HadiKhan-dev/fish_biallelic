@@ -91,6 +91,7 @@ def canonical_component_inputs(
     *,
     component: int,
     identities: PhaseInputIdentities,
+    cohort=None,
 ) -> PhaseComponentInputs:
     """Project identity-checked canonical records onto one component, borrowing arrays.
 
@@ -99,6 +100,7 @@ def canonical_component_inputs(
     Prior counts include every refit component, even ones without painting bins.
     """
     from ...core.errors import InvariantError
+    from ...science.shared.cohort import CohortColumns, painting_cohort
 
     validate_canonical_inputs(evidence, painting, refit, edges, genetic_map, identities)
     sample_ids = tuple(evidence.sample_ids)
@@ -112,16 +114,19 @@ def canonical_component_inputs(
     left = int(np.searchsorted(evidence.positions, source[0], side="left"))
     right = int(np.searchsorted(evidence.positions, source[-1], side="right"))
     states, bins = painted.states, painted.bins
+    columns = np.arange(left, right, dtype=np.int64)
+    if cohort is None:
+        cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
     observations = PhaseObservations(
         sample_ids,
         evidence.positions[left:right],
-        np.arange(left, right, dtype=np.int64),
+        columns,
         evidence.likelihoods[:, left:right]
         if isinstance(evidence.likelihoods, np.ndarray)
         else gather_likelihoods(evidence.likelihoods, slice(left, right)),
         evidence.observed[:, left:right],
         evidence.founder_excluded,
-        np.asarray(evidence.cohort_frequencies[left:right], dtype=np.float64),
+        CohortColumns(cohort, columns),
     )
     phase_painting = PhasePainting(
         PhaseStates(
@@ -136,10 +141,11 @@ def canonical_component_inputs(
         painted.status,
         painted.member_ids,
         painted.member_sets,
-        painted.packed_emissions,
+        None,  # painting's cache used the held-out reference law
         painting.robustness_epsilon,
         painting.parameters.emission_log_floor,
         painting.parameters.reference_snps_per_bin // painting.parameters.snps_per_bin,
+        allele_misread=painting.allele_misread,
         sample_ids=sample_ids,
         panel_inference=painted.panel.inference,
     )

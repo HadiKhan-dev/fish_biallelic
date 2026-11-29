@@ -19,6 +19,8 @@ Samples are decoded in parallel; a sample's path and sums do not depend on the o
 
 from __future__ import annotations
 
+from ..shared.observation import misread_unordered
+
 import hashlib
 import math
 
@@ -52,7 +54,7 @@ _F1 = types.Array(types.float64, 1, "C", readonly=True)
         (
             _F3, _F2, _B1, types.Array(types.int8, 2, "C", readonly=True),
             types.Array(types.int64, 1, "C", readonly=True), types.int64,
-            types.float64, types.float64, types.float64, _F1,
+            types.float64, types.float64, types.float64, types.float64, _F1,
             types.Array(types.float64, 2, "C"), types.Array(types.int64, 1, "C"),
         ),
     ),
@@ -61,8 +63,8 @@ _F1 = types.Array(types.float64, 1, "C", readonly=True)
     nogil=True,
 )
 def _decode(
-    likelihoods, cohort, observed, alleles, bin_edges, unknown_row,
-    decode_rate, unknown_penalty, switch_penalty, grid,
+    likelihoods, background_likelihoods, observed, alleles, bin_edges, unknown_row,
+    decode_rate, unknown_penalty, switch_penalty, allele_misread, grid,
     unit_ll, unit_cells,
 ):
     n_samples, n_sites, _ = likelihoods.shape
@@ -80,6 +82,13 @@ def _decode(
             unknown[state] = int(a == unknown_row) + int(b == unknown_row)
             state += 1
     for n in prange(n_samples):
+        transformed = np.empty((n_sites, 3)) if allele_misread != 0.0 else np.empty((0, 3))
+        for site in range(n_sites):
+            if observed[n, site]:
+                l0, l1, l2 = likelihoods[n, site]
+                if allele_misread != 0.0:
+                    transformed[site, 0], transformed[site, 1], transformed[site, 2] = misread_unordered(l0, l1, l2, allele_misread)
+        retained = transformed if allele_misread != 0.0 else likelihoods[n]
         emission = np.zeros((n_states, n_bins))
         for st in range(n_states):
             a = first_row[st]
@@ -90,12 +99,12 @@ def _decode(
                 for site in range(bin_edges[k], bin_edges[k + 1]):
                     if not observed[n, site]:
                         continue
-                    l0 = likelihoods[n, site, 0]
-                    l1 = likelihoods[n, site, 1]
-                    l2 = likelihoods[n, site, 2]
+                    l0 = retained[site, 0]
+                    l1 = retained[site, 1]
+                    l2 = retained[site, 2]
                     code = pair_code(alleles[a, site], alleles[b, site], same)
                     p = predictive_likelihood(l0, l1, l2, code)
-                    background = cohort[site, 0] * l0 + cohort[site, 1] * l1 + cohort[site, 2] * l2
+                    background = background_likelihoods[n, site]
                     total += math.log((1.0 - decode_rate) * p + decode_rate * background)
                     total -= unknown_penalty * unknown[st]
                 emission[st, k] = total
@@ -134,11 +143,11 @@ def _decode(
             for site in range(bin_edges[k], bin_edges[k + 1]):
                 if not observed[n, site]:
                     continue
-                l0 = likelihoods[n, site, 0]
-                l1 = likelihoods[n, site, 1]
-                l2 = likelihoods[n, site, 2]
+                l0 = retained[site, 0]
+                l1 = retained[site, 1]
+                l2 = retained[site, 2]
                 p = predictive_likelihood(l0, l1, l2, pair_code(alleles[a, site], alleles[b, site], same))
-                background = cohort[site, 0] * l0 + cohort[site, 1] * l1 + cohort[site, 2] * l2
+                background = background_likelihoods[n, site]
                 cells += 1
                 for g in range(grid.shape[0]):
                     unit_ll[n, g] += math.log((1.0 - grid[g]) * p + grid[g] * background)
@@ -147,7 +156,7 @@ def _decode(
 
 def decode_units(
     likelihoods: np.ndarray,
-    cohort: np.ndarray,
+    background: np.ndarray,
     observed: np.ndarray,
     latent: np.ndarray,
     *,
@@ -155,11 +164,12 @@ def decode_units(
     unknown_penalty: float,
     switch_penalty: float,
     decode_rate: float,
+    allele_misread: float = 0.0,
     grid: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """(unit log likelihoods float64[N, G], unit cells int64[N]) of one pilot block (module docstring).
-    ``likelihoods`` float64[N, L, 3] normalised genotype likelihoods at the block's kept sites, ``cohort`` float64[L, 3]
-    their cohort genotype frequencies, ``observed`` bool[N, L] the cells the paths read and score, ``latent``
+    ``likelihoods`` float64[N, L, 3] normalised genotype likelihoods at the block's kept sites, ``background`` float64[N, L]
+    their leave-one-out redraw likelihoods, ``observed`` bool[N, L] the cells the paths read and score, ``latent``
     int8[K, L] the fitted founders' alleles (-1 unknown). Bins are discovery's own
     (science.discovery.fixed_k.workspace.bin_layout)."""
     n_sites = likelihoods.shape[1]
@@ -178,9 +188,9 @@ def decode_units(
         return out
 
     _decode(
-        frozen(likelihoods, np.float64), frozen(cohort, np.float64), frozen(observed, np.bool_),
+        frozen(likelihoods, np.float64), frozen(background, np.float64), frozen(observed, np.bool_),
         frozen(rows, np.int8), frozen(edges, np.int64), int(latent.shape[0]),
-        float(decode_rate), float(unknown_penalty), float(switch_penalty),
+        float(decode_rate), float(unknown_penalty), float(switch_penalty), float(allele_misread),
         frozen(grid, np.float64), unit_ll, unit_cells,
     )
     return unit_ll, unit_cells

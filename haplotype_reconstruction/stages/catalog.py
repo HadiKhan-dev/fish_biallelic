@@ -117,14 +117,14 @@ STAGES = {
         status=True,
         panels=("assembly_l1", "assembly_l2", "assembly_l3", "assembly_l4", "founder_refinement"),
     ),
-    "calibration_robustness": Stage(
-        "stages.painting.calibration_tasks", "stages.painting.calibration_records", "robustness",
+    "calibration_read_setup": Stage(
+        "stages.painting.calibration_tasks", "stages.painting.calibration_records", "read_setup",
         owners=("stages.painting.calibration_tasks",),
         kernel_roots=("science.painting", "science.evidence.likelihoods"), kernels=("painting",),
         steps=("calibrate",), prefix="painting/calibration",
     ),
-    "calibration_refine": Stage(
-        "stages.painting.calibration_tasks", "stages.painting.calibration_records", "refine",
+    "calibration_reference": Stage(
+        "stages.painting.calibration_tasks", "stages.painting.calibration_records", "reference",
         owners=("stages.painting.calibration_tasks",),
         kernel_roots=("science.painting", "science.evidence.likelihoods"), kernels=("painting",),
         steps=("calibrate",), prefix="painting/calibration",
@@ -137,8 +137,11 @@ STAGES = {
     ),
     "calibration_share": Stage(
         "stages.painting.calibration_tasks", "stages.painting.calibration_records", "share",
-        owners=("stages.painting.calibration_tasks", "science.painting.share_estimator"),
-        kernel_roots=("science.painting.share_estimator", "science.evidence.likelihoods"), kernels=("painting",),
+        owners=("stages.painting.calibration_tasks", "science.painting.share_estimator",
+                "science.painting.share_site_error"),
+        kernel_roots=("science.painting.share_estimator", "science.painting.share_site_error",
+                      "science.painting._share_short_reads",
+                      "science.evidence.likelihoods"), kernels=("painting",),
         steps=("calibrate",), prefix="painting/calibration",
     ),
     "calibration_divisor_fit": Stage(

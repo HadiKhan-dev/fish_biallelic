@@ -60,17 +60,6 @@ READ_STATE_BATCH_BYTES = 16 << 30
 # value) pairs (science/shared/reads.py build_tables), kept across a contig's sample batches; about 0.5 MB per pair
 # at the deepest tables. A table is a function of its key alone, so values never depend on it.
 READ_TABLE_CACHE_BYTES = 1 << 30
-# Positive-share route choice (dimensionless fraction of the run's memory limit; read_inputs.ReadEmissionBuilder.
-# compiles): bin actions are compiled while one strength's compiled actions of every sample of a component fit this
-# fraction, so fits can retain them and batches keep their CPU-sized concurrency; beyond it the site walk (storage:
-# the site tape) is used. Both routes are exact, so the choice changes cost only, never a value beyond rounding.
-# Measured on the K ladder (lab423/paintperf): compiled actions cost less CPU than the walk at every label count to
-# 31, but their storage grows as X^2 (C + X)^2 per bin: a TroMau-sized component (116 samples, 2,900 bins) needs 24 GB
-# at 9 labels, 80 GB at 13, 200 GB at 17 and 1.6 TB at 31, where the compiled plan keeps 17 of 76 CPUs busy in its
-# fits and 6 in its decode against the walk's 72 and 41. Half the limit keeps the retained fit beside the decode
-# batches; the measured crossover on that unit lies near 21-23 labels.
-READ_ACTION_MEMORY_FRACTION = 0.5
-
 # Probability-product floor (dimensionless): fold the product into its log below this value;
 # factors below it are logged directly, so bin aggregation never underflows.
 EMISSION_RESCALE_BELOW = 1e-150
@@ -79,9 +68,9 @@ EMISSION_RESCALE_BELOW = 1e-150
 # statistic h = (u, v_0, v_1) is read from (fidelity.label_errors; the pedigree's A9, A10 and PD29 allowances). h is
 # the posterior probability that a released label is wrong, so it is read from the untempered chain: the copying
 # model fitted at r = 0 (fidelity.estimate_chain) and its label-pair masses. The run's two strengths keep
-# their roles (the path strength decodes the labels, the confidence strength gates their release). Held-out read
-# prediction ignores label identity. It chooses confidence strength and, without the read state, path strength.
-# With the read state, the path divisor is fixed at 4. Known-truth simulations (release 4.22): with h at
+# their roles (the path strength decodes the labels, the confidence strength gates their release). Without the read
+# state, held-out read prediction (which ignores label identity) chooses both strengths; with the read state both
+# divisors are fixed (path 4, confidence_divisor). Known-truth simulations (release 4.22): with h at
 # the confidence strength, an independent-site design at half depth chose divisor 4 instead of 32 and its label
 # posterior sharpened on thinner data (mean u fell x0.3 while the true label error rose x3.8); at r = 0 h rises with
 # the true error on every design tested (independent-site, short-read backcross, medium- and long-read designs at
@@ -136,6 +125,8 @@ class ReadStateParameters:
     depth_step: per-homologue covering-depth bin width on which samples share tables (reads).
     minimum_arrival_depth: smallest per-homologue covering depth of the read-arrival law (reads).
     length_grid_low_bp, length_grid_high_bp, length_grid_points: the log-spaced read-length grid of the survival fit.
+    carry_regime_survival: minimum length-mixture survival at the median evidence gap for the exponential carry fit.
+        More than half the covering reads must survive one typical evidence gap for the carry fit to apply.
     minimum_sharing_bins: measured lag bins the survival fit needs.
     sharing_detection_alpha: the run's family-wise error of read-sharing detection. A fit detects sharing when some
         usable lag bin's excess exceeds z* jackknife standard errors, z* = Phi^-1(1 - alpha / M) (Bonferroni), M every
@@ -172,6 +163,18 @@ class ReadStateParameters:
         evidence stage records no fitted rate then).
     """
 
+    carry_regime_survival: float = field(
+        default=0.5,
+        metadata={
+            "role": "state",
+            "axes": (),
+            "units": "probability",
+            "dtype": "float64",
+            "stored": True,
+            "provenance": "Item 7 length-law design. Typical gap survival was 0.19–0.35 for paired-end short "
+                          "reads and at least 0.96 for the 3–30 kb long-read controls.",
+        },
+    )
     offsets: int = field(
         default=3,
         metadata={
@@ -541,14 +544,16 @@ class PaintingParameters:
     ancestry-change rate rho and the panel-error chain's entry and exit probabilities a and b. The settings below
     are their starting values and the estimation's fixed schedule, not the values used.
 
-    divisor_grid: candidate full-reference-window evidence divisors. Two strengths are chosen from it per run, from
+    divisor_grid: without the read state (read_classes = 1, or no read sharing detected), the candidate
+        full-reference-window evidence divisors. Two strengths are chosen from it per run, from
         held-out reference windows pooled over the run (painting/calibration.py): the PATH divisor maximises the
         held-out score of the decoded label pairs and tempers the fit, the decoding and the pedigree's reading of
         the painting; the CONFIDENCE divisor maximises the held-out posterior predictive density and tempers the
         release posteriors and family phase. The correlation of a divisor is
         (divisor - 1) / (reference_snps_per_bin - 1).
-    calibration_folds: number of held-out folds; fold f hides the f-th of calibration_folds contiguous near-equal
-        parts of every reference window's selected sites, so every window is predicted from the rest of its own data.
+    calibration_folds: without the read state, the number of held-out folds of the divisor_grid calibration; fold f
+        hides the f-th of calibration_folds contiguous near-equal parts of every reference window's selected sites,
+        so every window is predicted from the rest of its own data.
     initial_switch_rate: starting value of rho, ancestry changes per Morgan per track (about two meioses since the
         founders, an F2 homologue).
     initial_error_entry: starting value of a, the per-edge probability that a faithful track of an anchored class
@@ -559,11 +564,11 @@ class PaintingParameters:
         deterministic estimator, not a convergence test; see docs/methods/painting.md for its sensitivity).
     estimate_grid: the estimates are rounded to this step in natural-log space (2^-6: about 1.6%), so
         genotype-likelihood noise far below it changes them only at a grid boundary.
-    robustness_grid: candidate genotype outlier rates: a cell's genotype is redrawn from the site's cohort genotype
-        frequencies at rate eps (science.shared.observation). Fit every component at each value; select the run-wide
-        largest sum of last-trajectory log likelihoods, with ties to the smaller value, and publish the whole profile,
-        its boundary status and its likelihood set (4.21: half-decades from 1e-6, the numerical lower bound that keeps
-        a discordant cell's cost finite, to 3e-2; ADVICE2 section 4).
+    observation_fit_folds: disjoint held-out parts per reference bin used for the joint observation fit.
+    exclusion_epsilon_flag: upper likelihood-range cutoff that withholds an A11 certificate.
+    The joint calibration fits the redraw rate of each sample and a shared allele-misread probability using
+        predictive genotype laws at held-out sites. The reported common redraw rate maximises the pooled likelihood
+        at the fitted allele-misread rate.
     snps_per_bin: target selected sites per fine bin; split each near-equal reference window
         into reference_snps_per_bin // snps_per_bin near-equal consecutive runs.
     reference_snps_per_bin: selected-site reference window; snps_per_bin must divide it.
@@ -587,6 +592,10 @@ class PaintingParameters:
     foreign_read_share: fraction of called reads assigned to the uniform-donor foreign class (dimensionless).
         The default is zero because the library's foreign share is unknown without an estimate or declaration.
         Foreign occupancy is determined by twice the share times covering depth per homologue.
+    sample_read_shares: operational foreign share in manifest sample order, if estimated by calibration.
+        Empty for the scalar route.
+    share_long_read_windows: consecutive scored reference windows for a library using exponential carry.
+        Other libraries score one reference window.
     share_flank_windows: reference windows of flank on each side of every window the automatic share estimate
         scores (painting/share_estimator.py). Each window is scored given its flanks, which pin its label pair as
         the painting's flanking sequence does; without them a homozygous pair plus a foreign read from the
@@ -595,13 +604,11 @@ class PaintingParameters:
     read_state: the read state's model constants (ReadStateParameters).
     path_divisor: with the read state (read_classes > 1), the path strength's fixed full-reference-window divisor
         (painting/read_calibration.py path_divisor); without it the path divisor is calibrated from divisor_grid.
-    confidence_grid: with the read state, the candidate confidence divisors, chosen per run by the read-aware held-out
-        score and the paired one-standard-error rule (painting/read_calibration.py); divisor_grid serves the model
-        without read state.
-    calibration_morgans: with the read state, the working-map Morgans the read-aware confidence fits run on: the
-        analysed contigs in configured order, whole, accumulated until their length (the working map between each
-        contig's first and last evidence position) reaches this budget; every analysed contig when the run has less.
-        The outlier-rate calibration and the route without read state use every analysed contig.
+    confidence_divisor: with the read state, the confidence strength's fixed full-reference-window divisor
+        (painting/read_calibration.py confidence_divisor): it tempers the release posteriors (also those of the
+        repainting the pedigree reads) and family phase's confidence-weighted emissions; the pedigree's source
+        emissions use the path strength. Without the read state the confidence divisor is calibrated from
+        divisor_grid.
     """
 
     read_classes: int = field(
@@ -624,6 +631,180 @@ class PaintingParameters:
             "dtype": "float64",
             "stored": True,
             "provenance": "Declared library contamination fraction. Zero assigns all reads to the sample by default.",
+        },
+    )
+    sample_read_shares: tuple[float, ...] = field(
+        default=(),
+        metadata={
+            "role": "state",
+            "axes": ("sample",),
+            "units": "fraction of called reads",
+            "dtype": "float64",
+            "stored": True,
+            "provenance": "Runtime calibration shares aligned to the run's sample axis. Censored and unsupported "
+                          "samples have no foreign class. Empty broadcasts the declared share.",
+        },
+    )
+    share_long_read_windows: int = field(
+        default=3,
+        metadata={
+            "role": "state",
+            "axes": (),
+            "units": "reference windows",
+            "dtype": "int64",
+            "stored": True,
+            "provenance": "Item 7 phase 1 layout table and coordinator ruling (27 Nov 2026, AGENTS §2.6). "
+                          "Three windows gave clean pooled share 0, with 0 EB and 1 MLE library above 2 nats "
+                          "(production MLE: 2). The d3p_real and ad_foreign truth ratios were 0.790 (SE 0.065) "
+                          "and 0.776 (SE 0.047), within one contig-jackknife SE of 0.80 "
+                          "(production ratios: 0.33–0.44). Four windows gave clean share 4.82e-5 "
+                          "(SE 2.12e-5), a spurious signal about 2.3 SE above zero.",
+        },
+    )
+    share_site_error_e0_floor: float = field(
+        default=1e-12,
+        metadata={
+            "role": "state",
+            "axes": (),
+            "units": "fraction of own reads",
+            "dtype": "float64",
+            "stored": True,
+            "provenance": "Numerical lower bound for the joint short-regime count likelihood in the "
+                          "28 Nov item 7s independent-read criterion. Keeps the binomial logarithm finite.",
+        },
+    )
+    share_site_error_e0_ceiling: float = field(
+        default=0.49,
+        metadata={
+            "role": "state",
+            "axes": (),
+            "units": "fraction of own reads",
+            "dtype": "float64",
+            "stored": True,
+            "provenance": "Upper bound for the own-error count intercept in the 28 Nov item 7s "
+                          "independent-read criterion. Leaves room for the directional site rate.",
+        },
+    )
+    share_site_error_rates: tuple[float, ...] = field(
+        default=(2**-10, 2**-9, 2**-8, 2**-7, 2**-6, 2**-5, 2**-4, 2**-3),
+        metadata={
+            "role": "state",
+            "axes": ("rate",),
+            "units": "fraction of own reads",
+            "dtype": "float64",
+            "stored": True,
+            "provenance": "Eight dyadic rates from the family-phase slab. The 28 Nov item 7s short-read replays "
+                          "recover the 1% arms and remove the zero-truth artefact signal.",
+        },
+    )
+    share_site_error_prevalence_prior: float = field(
+        default=1.0,
+        metadata={
+            "role": "state",
+            "axes": (),
+            "units": "Beta shape",
+            "dtype": "float64",
+            "stored": True,
+            "provenance": "Symmetric Beta prior on the per-contig prevalence. Beta(1, 1) is flat, as in the item "
+                          "7s criterion replay.",
+        },
+    )
+    share_site_error_slab_pseudocount: float = field(
+        default=1.0,
+        metadata={
+            "role": "state",
+            "axes": (),
+            "units": "equivalent site",
+            "dtype": "float64",
+            "stored": True,
+            "provenance": "One equivalent site per rate from the item 7s criterion. Direction has equal prior "
+                          "odds and shares the slab masses.",
+        },
+    )
+    share_site_error_bic_penalty: float = field(
+        default=0.5,
+        metadata={
+            "role": "state",
+            "axes": (),
+            "units": "nats per log site count",
+            "dtype": "float64",
+            "stored": True,
+            "provenance": "Family-phase and item 7s criterion. The spike-and-slab fit must beat the all-zero law "
+                          "by half the log of the number of trained sites.",
+        },
+    )
+    share_site_error_direction_posterior: float = field(
+        default=0.5,
+        metadata={
+            "role": "state",
+            "axes": (),
+            "units": "probability",
+            "dtype": "float64",
+            "stored": True,
+            "provenance": "Strict directional posterior majority, as in family phase and the item 7s criterion.",
+        },
+    )
+    share_site_error_em_rounds: int = field(
+        default=500,
+        metadata={
+            "role": "state",
+            "axes": (),
+            "units": "iterations",
+            "dtype": "int64",
+            "stored": True,
+            "provenance": "The item 7s criterion caps the dependent contig prevalence and slab EM at 500 "
+                          "updates.",
+        },
+    )
+    share_site_error_em_prevalence_tolerance: float = field(
+        default=1e-7,
+        metadata={
+            "role": "state",
+            "axes": (),
+            "units": "probability",
+            "dtype": "float64",
+            "stored": True,
+            "provenance": "The contig prevalence EM tolerance used in the item 7s criterion (28 Nov).",
+        },
+    )
+    share_site_error_em_slab_tolerance: float = field(
+        default=1e-6,
+        metadata={
+            "role": "state",
+            "axes": (),
+            "units": "probability",
+            "dtype": "float64",
+            "stored": True,
+            "provenance": "Maximum absolute slab mass update used in the item 7s criterion (28 Nov).",
+        },
+    )
+    share_site_error_jackknife_fraction: float = field(
+        default=0.01,
+        metadata={
+            "role": "state",
+            "axes": (),
+            "units": "fraction of jackknife standard error",
+            "dtype": "float64",
+            "stored": True,
+            "provenance": "A round converges when the pooled share update is below this fraction of its "
+                          "delete-one-contig jackknife standard error, every per-library update below this fraction "
+                          "of its own SE floored at the pooled one (a pragmatic tolerance for degenerate jackknife "
+                          "fits), and the selected sites equal the previous round's. The test certifies the shares "
+                          "and the site membership; the selected rates and own errors may still move slightly. The "
+                          "pooled share is unchanged at zero SE.",
+        },
+    )
+    share_site_error_rounds: int = field(
+        default=10,
+        metadata={
+            "role": "state",
+            "axes": (),
+            "units": "rounds",
+            "dtype": "int64",
+            "stored": True,
+            "provenance": "The 28 Nov coordinator ruling caps the short-read fit and rescore at ten full rounds "
+                          "(sparse rounds, share_site_error.SPARSE_ROUND_LIMIT, run only while a full round remains). "
+                          "Warn and keep the last round at the cap.",
         },
     )
     share_flank_windows: int = field(
@@ -666,34 +847,20 @@ class PaintingParameters:
                           "79, bc8 17 vs 41, tl 26 vs 58); the within-window path score failed as a selector.",
         },
     )
-    confidence_grid: tuple[float, ...] = field(
-        default=(1.0, 2.0, 4.0, 8.0, 16.0),
-        metadata={
-            "role": "state",
-            "axes": ("grid",),
-            "units": "1",
-            "dtype": "float64",
-            "stored": True,
-            "provenance": "Read-state confidence divisor candidates (4.21, from 1-64): the read-aware calibration "
-                          "chose 1-2 on every simulated design (bc8 1, tl 1, k30 1, seed 2, famhs 2) and 8 on TroMau "
-                          "(whole genome best 8; best 16 on chr19 alone); 32 and 64 were never the best or the "
-                          "choice, and leaving them out leaves every recorded choice unchanged at 5 of 7 fits per "
-                          "fold.",
-        },
-    )
-    calibration_morgans: float = field(
-        default=10.0,
+    confidence_divisor: float = field(
+        default=8.0,
         metadata={
             "role": "state",
             "axes": (),
-            "units": "Morgans",
+            "units": "1",
             "dtype": "float64",
             "stored": True,
-            "provenance": "Read-aware confidence calibration material (4.21): on the stored per-contig fits, the "
-                          "contigs in configured order reaching 10 Morgans choose what every contig chose on TroMau "
-                          "(42.5 M; 8 at every prefix), bc8 (14.7 M; 1 at every prefix) and seed (14.7 M; 2 at 11.2 M "
-                          "and at 14.7 M, 1 at 12.8 M and below 11 M, both good on truth); TroMau fits 5 of its 22 "
-                          "contigs.",
+            "provenance": (
+                "Read-state confidence strength, fixed (4.25 item 4; held-out read prediction could not select it). "
+                "Forced 1-32 on 21 known-truth designs: 8 best or within the 8-16 plateau on all but one (std_h: "
+                "16); larger values raise genotype errors on clean designs (famhs_d 0.013 / 0.018 / 0.028 % at "
+                "8 / 16 / 32) with zero false Tier B edges throughout."
+            ),
         },
     )
     divisor_grid: tuple[float, ...] = field(
@@ -788,19 +955,21 @@ class PaintingParameters:
             "stored": True,
         },
     )
-    robustness_grid: tuple[float, ...] = field(
-        default=(1e-6, 3e-6, 1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2),
+    observation_fit_folds: int = field(
+        default=3,
+        metadata={
+            "provenance": "The three disjoint held-out parts of each reference bin for the joint observation fit.",
+            "role": "state", "axes": (), "units": "folds", "dtype": "int64", "stored": True,
+        },
+    )
+    exclusion_epsilon_flag: float = field(
+        default=0.03,
         metadata={
             "provenance": (
-                "Candidate genotype outlier rates (probabilities), half-decades from the numerical bound 1e-6; "
-                "selected across the run by the sum of the components' last EM-trajectory log likelihoods, ties "
-                "to the smaller rate."
+                "The removed calibration grid's highest redraw rate. A11 continues to withhold a dyad "
+                "certificate when either sample's likelihood range reaches this value."
             ),
-            "role": "state",
-            "axes": ("grid",),
-            "units": "probability",
-            "dtype": "float64",
-            "stored": True,
+            "role": "state", "axes": (), "units": "probability", "dtype": "float64", "stored": True,
         },
     )
     snps_per_bin: int = field(
@@ -917,12 +1086,10 @@ class PaintingParameters:
     def __post_init__(self) -> None:
         if not self.divisor_grid or any(not np.isfinite(x) or x < 1 for x in self.divisor_grid):
             raise SettingsError("divisor_grid must contain finite divisors >= 1")
-        if not self.confidence_grid or any(not np.isfinite(x) or x < 1 for x in self.confidence_grid):
-            raise SettingsError("confidence_grid must contain finite divisors >= 1")
+        if not np.isfinite(self.confidence_divisor) or self.confidence_divisor < 1:
+            raise SettingsError("confidence_divisor must be a finite divisor >= 1")
         if not np.isfinite(self.path_divisor) or self.path_divisor < 1:
             raise SettingsError("path_divisor must be a finite divisor >= 1")
-        if np.isnan(self.calibration_morgans) or self.calibration_morgans <= 0:
-            raise SettingsError("calibration_morgans must be a positive number of Morgans")
         if (
             not np.isfinite(self.calibration_folds)
             or int(self.calibration_folds) != self.calibration_folds
@@ -931,8 +1098,8 @@ class PaintingParameters:
             raise SettingsError("calibration_folds must be an integer >= 2")
         if self.reference_snps_per_bin <= 1:
             raise SettingsError("reference_snps_per_bin must exceed 1")
-        if not self.robustness_grid or any(not np.isfinite(x) or not 0 <= x <= 1 for x in self.robustness_grid):
-            raise SettingsError("robustness_grid must contain finite probabilities in [0, 1]")
+        if self.observation_fit_folds < 2 or not 0 <= self.exclusion_epsilon_flag <= 0.5:
+            raise SettingsError("invalid joint observation calibration parameters")
         if self.estimation_iterations < 1:
             raise SettingsError("robustness estimation requires at least one EM update")
         if self.snps_per_bin <= 0 or self.reference_snps_per_bin <= 0:
@@ -943,6 +1110,29 @@ class PaintingParameters:
             raise SettingsError("read_classes must be 1, 3, 5, 7 or 9")
         if not 0.0 <= self.foreign_read_share < 1.0:
             raise SettingsError("painting.foreign_read_share must be in [0, 1)")
+        if int(self.share_long_read_windows) != self.share_long_read_windows or self.share_long_read_windows < 1:
+            raise SettingsError("painting.share_long_read_windows must be a positive integer")
+        if not 0 < self.share_site_error_e0_floor < self.share_site_error_e0_ceiling < 0.5:
+            raise SettingsError("painting short-read own-error bounds must satisfy 0 < floor < ceiling < 0.5")
+        if not self.share_site_error_rates or any(not 0 < rate < 0.5 for rate in self.share_site_error_rates):
+            raise SettingsError("painting.share_site_error_rates must contain positive rates below 0.5")
+        if not np.isfinite(self.share_site_error_prevalence_prior) or self.share_site_error_prevalence_prior < 1:
+            raise SettingsError("painting.share_site_error_prevalence_prior must be at least 1")
+        if not np.isfinite(self.share_site_error_slab_pseudocount) or self.share_site_error_slab_pseudocount <= 0:
+            raise SettingsError("painting.share_site_error_slab_pseudocount must be positive")
+        if not np.isfinite(self.share_site_error_bic_penalty) or self.share_site_error_bic_penalty < 0:
+            raise SettingsError("painting.share_site_error_bic_penalty must be nonnegative")
+        if not 0.5 <= self.share_site_error_direction_posterior < 1:
+            raise SettingsError("painting.share_site_error_direction_posterior must be in [0.5, 1)")
+        rounds = self.share_site_error_rounds
+        if not np.isfinite(rounds) or int(rounds) != rounds or not 1 <= rounds <= 10:
+            raise SettingsError("painting.share_site_error_rounds must be an integer in [1, 10]")
+        rounds = self.share_site_error_em_rounds
+        if not np.isfinite(rounds) or int(rounds) != rounds or rounds < 1:
+            raise SettingsError("painting.share_site_error_em_rounds must be a positive integer")
+        for name in ("jackknife_fraction", "em_prevalence_tolerance", "em_slab_tolerance"):
+            if not 0 < getattr(self, "share_site_error_" + name) < 1:
+                raise SettingsError(f"painting.share_site_error_{name} must be in (0, 1)")
         if int(self.share_flank_windows) != self.share_flank_windows or self.share_flank_windows < 0:
             raise SettingsError("painting.share_flank_windows must be an integer >= 0")
 
@@ -965,5 +1155,4 @@ __all__ = [
     "READ_STATE_CACHE_BYTES",
     "READ_STATE_BATCH_BYTES",
     "READ_TABLE_CACHE_BYTES",
-    "READ_ACTION_MEMORY_FRACTION",
 ]

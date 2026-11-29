@@ -71,12 +71,15 @@ def use_windows(samples: int, sites: int, storage: str = "auto") -> bool:
     return 24 * samples * sites > RESIDENT_EVIDENCE_BYTES if storage == "auto" else storage == "windowed"
 
 
-def _read_masks(likelihoods, observed, sites, samples, *_args, cohort, robustness_epsilon, **_kwargs):
+def _read_masks(likelihoods, observed, sites, samples, *_args, cohort, robustness_epsilon, allele_misread=0.0, **_kwargs):
     """Supply painting's read builder with its masks, reusing phase's existing scalar scores."""
     from ...science.painting.api import gather_sites, informative_sites, mix_window
+    from ...science.shared.cohort import gather_laws
+    from ...science.shared.observation import background_likelihoods
 
     gl, flags = gather_sites(likelihoods, observed, sites, samples)
-    mixed = mix_window(gl, cohort[sites], robustness_epsilon)
+    mixed = mix_window(gl, background_likelihoods(gl, gather_laws(cohort, sites, samples)),
+                       robustness_epsilon, allele_misread)
     return np.empty(0), flags, informative_sites(mixed, flags)
 
 
@@ -98,11 +101,16 @@ def read_state_builder(
     def build() -> ReadEmissionBuilder:
         from ..painting.read_state import stage_builder
 
-        cohort = evidence.cohort_frequencies
-        base = partial(_read_masks, cohort=cohort)
+        from ...science.painting.donor_law import painting_donor_law
+        from ...science.shared.cohort import painting_cohort
+
+        cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
+        base = partial(_read_masks, cohort=cohort, allele_misread=painting.allele_misread)
+        # the foreign class's donor law from the same painting posteriors as the redraw law
         builder = stage_builder(
             base, file, evidence_identity, cohort, None, painting.parameters, unit_batches=True,
             read_setup=None if read_setup is None else read_setup(), corrected_rows=corrected_rows,
+            allele_misread=painting.allele_misread, donor_weights=painting_donor_law(painting, evidence.positions),
         )
         # The native kernels run one sample-parallel batch and write the parts once. This saves CPU by
         # removing per-sample Python dispatch and the copy into a second batch.
@@ -120,7 +128,7 @@ def _calibrated_read_setup(store, manifest, contig):
     from ...store.protocol import read_items
     from ..painting import calibration_records
 
-    request = calibration_records.expected(store, manifest, product="robustness", contig=contig)
+    request = calibration_records.expected(store, manifest, product="read_setup", contig=contig)
     saved = read_items(store.contig(contig), request.key, request.identity, ("schema", "read_setup"))
     if saved is None:
         return None
@@ -172,6 +180,7 @@ def execute_contig(
     from ...science.phase.component import phase_contig
     from ...science.phase.site_error import adjust_likelihoods, fit_site_error
     from ...science.phase.window import site_windows
+    from ...science.shared.cohort import painting_cohort
     from ...store.mapped import discard_pages, mapped_array
     from .parameters import PHASE_RELEASE_BATCH
     from .records import canonical_component_inputs, validate_canonical_inputs
@@ -180,9 +189,11 @@ def execute_contig(
     windowed = use_windows(len(evidence.sample_ids), len(evidence.positions), storage)
     if windowed and root is None:
         raise InvariantError("windowed phase requires a task-owned scratch root")
+    cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
     components = tuple(
         canonical_component_inputs(
-            evidence, painting, refit, edges, genetic_map, parameters, component=index, identities=identities
+            evidence, painting, refit, edges, genetic_map, parameters, component=index, identities=identities,
+            cohort=cohort,
         )
         for index in range(len(painting.components))
     )
@@ -207,7 +218,7 @@ def execute_contig(
         eligible = ~evidence.founder_excluded
         eligible[list(corrected_rows)] = False
         site_error = fit_site_error(
-            painting, evidence.positions, evidence.counts, evidence.cohort_frequencies,
+            painting, evidence.positions, evidence.counts, cohort,
             eligible, read_model, parameters, map_work,
         )
         error, balance = read_model.error_and_heterozygote()

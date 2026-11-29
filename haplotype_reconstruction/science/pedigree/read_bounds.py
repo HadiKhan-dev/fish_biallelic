@@ -2,9 +2,10 @@
 (pair_bound) carries the read class. (The M1 screen's certificate with the read state is the exact M1:
 selective_screen.EXACT_CERTIFICATE.)
 
-Every site factor of the chains is nonnegative and multilinear in the slots' transmitted ALT probabilities:
-E_c(a, b) = G(a, b) R_c(a, b) = 3 sum_g W_g(a, b) L'_g R_c(g) (child_reads), bilinear in (a, b). Where a bound
-relaxes a slot's allele to an interval (the pair bound: BACKGROUND's in the component's range), every class entry is
+Every site factor E_c = G R_c is a nonnegative contraction of the four ordered configuration terms,
+E_c = 3 sum_g W_g L'_g R_c(g) (child_reads). A repeated named state uses the shared allele law at its fixed ALT
+probability. An independent pair is bilinear in the slots' ALT probabilities. Where a bound relaxes a slot's allele
+to an interval (the pair bound: BACKGROUND's in the component's range), every class entry is
 largest at a corner of the box, so per site
 
     rbar_c = max_corner E_c / max_corner G,
@@ -30,7 +31,7 @@ import numpy as np
 from numba import prange
 
 from ...core.kernels import kernel
-from .forward import site_likelihood
+from .forward import pair_site_likelihood
 from .kernels.bounds import OVERLOADS
 from .read_transfer import multiply_classes, read_ratio
 from .scheduling import balanced_units
@@ -39,7 +40,7 @@ __all__ = ["site_bound", "class_bound_matrices", "slot_intervals", "pair_bounds_
 
 
 @kernel(overloads=OVERLOADS["read_bounds.site_bound"], cache=True, inline="always", nogil=True)
-def site_bound(out, ratio, slot, lo1, hi1, lo2, hi2, gl, coefficient, corner):
+def site_bound(out, ratio, slot, lo1, hi1, lo2, hi2, gl, coefficient, corner, repeated_named):
     """out[C]: the read factor bound rbar_c of one site over the allele box [lo1, hi1] x [lo2, hi2] (module docstring),
     relative to max_corner G; ``corner`` [C] is a workspace."""
     classes = out.shape[0]
@@ -52,10 +53,10 @@ def site_bound(out, ratio, slot, lo1, hi1, lo2, hi2, gl, coefficient, corner):
         a = lo1 if i == 0 else hi1
         for j in range(1 + int(lo2 != hi2)):
             b = lo2 if j == 0 else hi2
-            g = site_likelihood(gl, coefficient, a, b, 0.0)
+            g = pair_site_likelihood(gl, coefficient, a, b, 0.0, repeated_named)
             if g > top:
                 top = g
-            read_ratio(corner, ratio, slot, a, b, gl)
+            read_ratio(corner, ratio, slot, a, b, gl, repeated_named)
             for c in range(classes):
                 value = g * corner[c]
                 if value > out[c]:
@@ -71,7 +72,8 @@ def class_bound_matrices(children, first_bin, stop_bin, lo1, hi1, lo2, hi2, gl, 
     class transfer bound prod_k T_k diag(rbar_k(x, y)) over the child's observed markers (the identity without any, or
     for a child without read state). lo1 / hi1 float64 [S, M] slot 1's allele interval
     of each state at each marker, lo2 / hi2 slot 2's. States whose boxes agree at every observed marker of the bin
-    (the same box word, per slot) have the same bounds: each pair of words is computed once and copied."""
+    (the same box word, per slot) can share bounds when the alleles are called. Unresolved named states keep their
+    own words, so class factors on their paired diagonal use the shared allele."""
     n = len(children)
     bins = stop_bin - first_bin
     states = lo1.shape[0]
@@ -102,7 +104,8 @@ def class_bound_matrices(children, first_bin, stop_bin, lo1, hi1, lo2, hi2, gl, 
                     same = True
                     for slot in range(first_slot, stop_slot):
                         site = site_index[slot]
-                        if lo1[x, site] != lo1[z, site] or hi1[x, site] != hi1[z, site]:
+                        a = lo1[x, site]
+                        if a != lo1[z, site] or hi1[x, site] != hi1[z, site] or 0.0 < a < 1.0:
                             same = False
                             break
                     if same:
@@ -111,7 +114,8 @@ def class_bound_matrices(children, first_bin, stop_bin, lo1, hi1, lo2, hi2, gl, 
                     same = True
                     for slot in range(first_slot, stop_slot):
                         site = site_index[slot]
-                        if lo2[x, site] != lo2[z, site] or hi2[x, site] != hi2[z, site]:
+                        a = lo2[x, site]
+                        if a != lo2[z, site] or hi2[x, site] != hi2[z, site] or 0.0 < a < 1.0:
                             same = False
                             break
                     if same:
@@ -130,7 +134,7 @@ def class_bound_matrices(children, first_bin, stop_bin, lo1, hi1, lo2, hi2, gl, 
                     k = base + slot
                     site = site_index[slot]
                     site_bound(factor, read_ratio_table, k, lo1[x, site], hi1[x, site], lo2[y, site], hi2[y, site],
-                               gl[child, site], coefficient[child, site], corner)
+                               gl[child, site], coefficient[child, site], corner, x == y and x < states - 1)
                     multiply_classes(matrix, read_operator[k], factor, work, classes, read_reset[k])
         for x in range(states):
             for y in range(states):

@@ -164,30 +164,30 @@ final assembly, then run the following rounds in order. Use the same
 commands. Evidence is produced for every configured contig. Wait for all jobs
 in a round before starting the next.
 
-1. For each analysed chromosome, run `haplotypes calibrate cross.toml --contig chrN`
-   to fit the robustness grid.
-2. For each analysed chromosome, run
-   `haplotypes calibrate cross.toml --contig chrN --stage refine`
-   to fit the rates chosen from the pooled robustness grid.
-3. Run `haplotypes calibrate cross.toml --stage outlier` once to publish the
-   run-wide outlier estimate.
-4. With `[painting] foreign_read_share = "auto"` and multiple read classes, run
+1. For each analysed chromosome, run
+   `haplotypes calibrate cross.toml --contig chrN --stage read_setup`
+   to prepare read-sharing detection and the library fits.
+2. List the fit jobs with `haplotypes calibrate cross.toml --stage divisor --list-fits`.
+   The list is empty when read-sharing detection activates the read state, and
+   both strengths come from the painting settings. Otherwise the list gives
+   the fits over `divisor_grid`. Run each with
+   `haplotypes calibrate cross.toml --contig chrN --stage divisor --fold F --divisor D`,
+   or omit `--divisor` to fit every candidate of that chromosome and fold.
+   These scalar fits use the observation pilot's outlier rate.
+3. For every analysed chromosome, run
+   `haplotypes calibrate cross.toml --contig chrN --stage divisor`.
+   This gathers finished divisor fits or publishes an empty record when there are none.
+4. For each analysed chromosome, run
+   `haplotypes calibrate cross.toml --contig chrN --stage reference`.
+   The three held-out reference folds use the painting's confidence divisor
+   and the observation pilot's outlier rate.
+5. Run `haplotypes calibrate cross.toml --stage outlier` once to publish the
+   joint fit of the sample outlier rates and the run-wide allele-misread rate,
+   and the common outlier rate at the fitted misread rate.
+6. With `[painting] foreign_read_share = "auto"` and multiple read classes, run
    `haplotypes calibrate cross.toml --contig chrN --stage share` for every
    analysed chromosome. Then run `haplotypes calibrate cross.toml --stage share`
    once to pool the likelihood profiles. A numerical share skips this round.
-5. List the fit jobs with `haplotypes calibrate cross.toml --stage divisor --list-fits`.
-   For read-state calibration, use `fold_fits` and run
-   `haplotypes calibrate cross.toml --contig chrN --stage divisor --fold F`
-   for each listed chromosome and zero-based fold. Each fold fits its candidates
-   concurrently within the listed core count, sharing one emission builder.
-   The `fits` list describes individual candidates. To run one, supply
-   `--divisor D` in addition to the chromosome and fold. Single-class
-   calibration uses these individual fits. Read-aware confidence calibration
-   uses the chromosome prefix reaching `calibration_morgans` in configured order.
-6. For every analysed chromosome, run
-   `haplotypes calibrate cross.toml --contig chrN --stage divisor`.
-   This gathers finished divisor fits and publishes an empty record for
-   chromosomes outside the read-aware calibration prefix.
 7. Run `haplotypes calibrate cross.toml` once to publish the pooled calibration.
    This command can also schedule the entire calibration on one node after assembly.
 
@@ -245,9 +245,11 @@ scheduler changes placement and timing, not scientific decisions.
 After `relatedness`, run `haplotypes reconstruct CONFIG --contig CONTIG` for each
 analysed contig to publish its final assembly, then run
 `haplotypes calibrate CONFIG --cores CORES` once. This command schedules per-contig
-outlier fits, their run reduction, hidden-window divisor fits, and the final run
-reduction. The single-node read-state graph groups candidates per contig and
-fold to share the emission builder. Completed products resume by their input identities.
+read setup and reference folds, the joint observation fit, any read-share and
+divisor fits, and the final run reduction. Without the read state, a task fits all
+divisor candidates for one contig and fold on eight CPUs. The candidates share
+the same evidence, weight-one emissions and hidden cells. Completed products
+resume by their input identities.
 After calibration, run `reconstruct --contig` again for every analysed contig to
 reuse the assembly and publish its fine/reference painting and founder-refit
 gain histogram and its contamination statistics. Continue with `pedigree`,

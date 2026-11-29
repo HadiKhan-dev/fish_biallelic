@@ -1,4 +1,9 @@
-"""Execute dependency graphs, expansions and bounded affinity sessions."""
+"""Execute dependency graphs, expansions and bounded affinity sessions.
+
+Solo widening lets the only runnable task use the node's free CPUs up to
+its declared maximum. Ready peers enter the lane accounting before it
+rebalances, and live teams return their loans at work boundaries.
+"""
 
 from __future__ import annotations
 
@@ -674,9 +679,10 @@ class _GraphRun:
 
     def refresh_lanes(self, ready):
         if self.group is not None:
-            needed = {self.owners[k] for k in (*ready, *self.running)}
+            ready_owners = dict.fromkeys(self.owners[k] for k in ready)
+            needed = ready_owners.keys() | {self.owners[k] for k in self.running}
             done = self.results.keys() if self._session is None else self.results.keys() | self._session.completed
-            self.group.authority.reconcile(needed, done)
+            self.group.authority.reconcile(needed, done, ready=ready_owners)
             # Demand uses declared widths of ready and running tasks, allowing a task that started
             # narrow to grow as peers release CPUs at their boundaries. Inner maps re-read the share.
             # Existing claims and holds protect in-flight work.
@@ -685,7 +691,6 @@ class _GraphRun:
                 owner = self.owners[k]
                 demand[owner] = min(self.cores, demand.get(owner, 0) + self.indexed[k].resources.max_cores)
             self.group.authority.limit(demand)
-            self.group.authority.announce(dict.fromkeys(self.owners[k] for k in ready))
             # Ready tasks per lane not yet started: while a lane has some, its long units may widen at runtime
             # (PoolSeat.runtime_team); the counts are a hint, refreshed every pass.
             waiting: dict[str | None, int] = {}

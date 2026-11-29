@@ -391,6 +391,12 @@ SAMPLE_MINIMUM_FOREIGN_RANGE = 1.25
 # Own-error amplitude separation factor (dimensionless); spaces the nuisance and foreign grids.
 SAMPLE_ERROR_SEPARATION = 2.0
 
+# Working noncentral chi-square power for the per-library report (probability).
+SAMPLE_DETECTION_POWER = 0.8
+
+# Width of the terminal bisection bracket (foreign-allele read fraction).
+SAMPLE_DETECTION_AMPLITUDE_TOLERANCE = 1e-6
+
 # Balance-fit reason strings identifying unresolved labelling (text); widen the private-heterozygote balance
 # interval.
 SAMPLE_AMBIGUOUS_BALANCE = ("unresolved class labelling", "no start of the balance fit")

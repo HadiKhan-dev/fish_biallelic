@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.special import expit, logsumexp
 
+from ..shared.cohort import dosage_frequencies, gather_laws
+from ..shared.observation import count_log_likelihoods, hom_log_likelihood, misread_matrix
 from .parameters import SITE_ERROR_BATCH, SITE_ERROR_BISECTIONS, SITE_ERROR_PREVALENCE_BOUNDARY
 
 
@@ -48,41 +50,13 @@ def _project(painting, positions):
     return dosage, 1 - (1 - painting.robustness_epsilon) * (1 - pair_error)
 
 
-def _hom_log_likelihood(minor, major, error):
-    return minor * np.log(error) + major * np.log1p(-error)
-
-
-def _log_likelihoods(ref, alt, error, balance, inverse):
-    """Native genotype likelihoods in log space, omitting the shared binomial coefficient."""
-    ref, alt = np.asarray(ref, dtype=np.int64), np.asarray(alt, dtype=np.int64)
-    error, balance = error[:, None], balance[:, None]
-    if inverse:
-        # The evidence model's rising products, accumulated at integer read depths.
-        depth = ref + alt
-        shifts = np.arange(depth.max()) * inverse
-
-        def prefix(mean):
-            return np.pad(np.cumsum(np.log(mean + shifts), axis=1), ((0, 0), (1, 0)))
-
-        rows = np.arange(len(error))[:, None]
-        heterozygote = (
-            prefix(balance)[rows, alt] + prefix(1 - balance)[rows, ref]
-            - np.r_[0.0, np.cumsum(np.log1p(shifts))][depth]
-        )
-    else:
-        heterozygote = _hom_log_likelihood(alt, ref, balance)
-    return np.stack(
-        (_hom_log_likelihood(alt, ref, error), heterozygote, _hom_log_likelihood(ref, alt, error)),
-        axis=-1,
-    )
-
-
-def _score(ref, alt, error, balance, inverse, painted, redraw, cohort, eligible, rates):
+def _score(ref, alt, error, balance, inverse, painted, redraw, cohort, eligible, rates, allele_misread=0.0):
     """Sum each direction/rate's marginal log likelihood ratio in sample order."""
-    raw = _log_likelihoods(ref, alt, error, balance, inverse)
-    prior = redraw[:, :, None] * cohort[None, :, :] + (1 - redraw[:, :, None]) * (
-        painted[:, :, None] == np.arange(3)
-    )
+    raw = count_log_likelihoods(ref, alt, error, balance, inverse)
+    clean = painted[:, :, None] == np.arange(3)
+    if allele_misread != 0.0:
+        clean = clean @ misread_matrix(allele_misread)
+    prior = redraw[:, :, None] * cohort + (1 - redraw[:, :, None]) * clean
     used = ((painted == 0) | (painted == 2)) & eligible[:, None] & ((ref > 0) | (alt > 0))
     prior[~used] = 1 / 3
     with np.errstate(divide="ignore"):
@@ -95,7 +69,7 @@ def _score(ref, alt, error, balance, inverse, painted, redraw, cohort, eligible,
         other = np.logaddexp(joint[:, :, 1], joint[:, :, 2 - genotype])
         for step, rate in enumerate(rates):
             excess = (error + (1 - 2 * error) * rate)[:, None]
-            adjusted = _hom_log_likelihood(minor, major, excess)
+            adjusted = hom_log_likelihood(minor, major, excess)
             ratio = np.logaddexp(other, log_prior[:, :, genotype] + adjusted) - baseline
             scores[:, side, step] = np.where(used, ratio, 0.0).sum(axis=0)
     return scores
@@ -138,7 +112,9 @@ def fit_site_error(painting, positions, counts, cohort, eligible, read_model, pa
     def score(block):
         painted, redraw = _project(painting, positions[block])
         ref, alt = counts[:, block].transpose(2, 0, 1)
-        scores = _score(ref, alt, error, balance, inverse, painted, redraw, cohort[block], eligible, rates)
+        columns = np.arange(block.start, block.stop, dtype=np.int64)
+        law = dosage_frequencies(gather_laws(cohort, columns))
+        scores = _score(ref, alt, error, balance, inverse, painted, redraw, law, eligible, rates, painting.allele_misread)
         norm = logsumexp(scores, axis=(1, 2))
         log_bayes[block] = norm - np.log(2 * len(rates))
         conditional = np.exp(scores - norm[:, None, None])
@@ -179,10 +155,10 @@ def adjust_likelihoods(output, counts, columns, direction, rate, error, balance,
     ref, alt = counts[covered].T
     if not len(ref):
         return
-    logs = _log_likelihoods(ref[None], alt[None], np.array([error]), np.array([balance]), inverse)[0]
+    logs = count_log_likelihoods(ref[None], alt[None], np.array([error]), np.array([balance]), inverse)[0]
     effective = error + (1 - 2 * error) * rate[covered]
     homozygote = direction[covered]
     minor = np.where(homozygote == 0, alt, ref)
     major = np.where(homozygote == 0, ref, alt)
-    logs[np.arange(len(logs)), homozygote] = _hom_log_likelihood(minor, major, effective)
+    logs[np.arange(len(logs)), homozygote] = hom_log_likelihood(minor, major, effective)
     output[columns[covered]] = np.exp(logs - logsumexp(logs, axis=1, keepdims=True))

@@ -26,7 +26,7 @@ from ...store.identity import code_dependency_identity
 from ...store.protocol import Derivation, NumericalPolicy, read_items, resume
 
 OBSERVATION = "observation"
-SCHEMA = 5
+SCHEMA = 6
 CODE_ROOTS = (
     "science.observation.run",
     "science.observation.estimate",
@@ -136,6 +136,11 @@ def result_reader(store, manifest, *, product: str = OBSERVATION, contig: str | 
     if not file.has(request.key):
         return None
     return request if read_items(file, request.key, request.identity, ("schema",)) is not None else None
+
+
+def allele_misread() -> float:
+    """The fixed pre-calibration rate. Downstream readers use painting calibration."""
+    return ObservationParameters().allele_misread
 
 
 def outlier_rate_blocks(reader, store) -> float:

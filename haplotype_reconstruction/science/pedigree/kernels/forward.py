@@ -345,6 +345,10 @@ OVERLOADS = {
     ),
 }
 
+OVERLOADS["forward.pair_site_likelihood"] = tuple(
+    signature + (types.boolean,) for signature in OVERLOADS["forward.site_likelihood"]
+)
+
 
 _T2_OBSERVED = {
     "forward.advance": (

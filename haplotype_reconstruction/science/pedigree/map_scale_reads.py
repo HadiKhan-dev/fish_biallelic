@@ -67,16 +67,14 @@ from .map_scale_operators import (
     FrameOperators,
     FrameSource,
     bin_gaps,
-    cache_frames,
     frame_gaps,
     frame_weights,
     join_emissions,
 )
-from .read_gaps import foreign_reads
 from ..painting import api as painting_hmm
 
 __all__ = ["FrameSites", "ContigReads", "ScalarFrames", "ReadFrames", "frame_matrices", "bin_operators",
-           "link_frames", "canonical_split", "dense_frames", "FRAME_COLUMNS"]
+           "link_frames", "canonical_split", "FRAME_COLUMNS"]
 
 FRAME_COLUMNS = 26     # 25 track-symbol pairs, then misfit
 _CLIP = 300.0          # today's overflow guard on a frame's scalar ratios (nats above the configurations' best)
@@ -277,16 +275,6 @@ def link_frames(operators, entering, slot, bins, first, em, entry):
             for i in range(C):
                 for j in range(C):
                     em[x, column, i, j] = work[i, j]
-
-
-def dense_frames(operators: FrameOperators, classes: int) -> np.ndarray:
-    """The frames' 26 matrices [n, 26, classes, classes] (map_scale_operators.cache_frames), at every width. A frame's
-    matrices cost local x states^2 bin actions once; the chains then apply them at every rate, misfit weight and
-    nuisance cell (about 23,000 actions per frame in the fit and 2,300 per guard round), where each structured action
-    repeated states^2 bin actions (on cs_tl, width 14 with 100 sites per bin, the structured gather ran for hours)."""
-    out = np.zeros((len(operators.index), FRAME_COLUMNS, classes, classes))
-    cache_frames(operators.native(), out)
-    return out
 
 
 def canonical_split(labels: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -555,13 +543,12 @@ class ReadFrames:
                     values = _scalar_matrices(emission, request_rows[deep], bins[chosen], canonical[chosen], S)
                     blocks.append((self._keys(index, rows[chosen], bins[chosen], canonical[chosen]), values))
                 if structured_links:
-                    foreign = foreign_reads(builder, columns, batch)
                     width = len(perm)
                     own = laws.shape[2]
                     batch_rows = np.asarray([batch_row[r] for r in structured_links], dtype=np.int64)
-                    operators = np.empty((len(structured_links), n_bins, own + 1, own + 2))
+                    operators = np.empty((len(structured_links), n_bins, own + 1, width + 1))
                     entering = np.empty((len(structured_links), n_bins + 1, width))
-                    bin_gaps(composed, laws, foreign.survival, foreign.absent, initial, batch_rows, starts, stops,
+                    bin_gaps(composed, laws, tape[8], tape[9], tape[11], initial, batch_rows, starts, stops,
                              operators, entering)
                     for slot, r in enumerate(structured_links):
                         links[(index, r)] = (operators[slot], entering[slot])
@@ -671,11 +658,11 @@ class ReadFrames:
         own = local_width - site.n_states
         picked = np.sort(np.concatenate(structured_indices))
         unique, slot = np.unique(rows[picked], return_inverse=True)
-        batch = np.empty((len(unique), len(site.starts), own + 1, own + 2))
+        batch = np.empty((len(unique), len(site.starts), own + 1, local_width + 1))
         entering = np.empty((len(unique), len(site.starts) + 1, local_width))
         for k, row in enumerate(unique):
             batch[k], entering[k] = self._links[index, int(row)]
-        gap = np.empty((len(picked), own + 1, own + 2))
+        gap = np.empty((len(picked), own + 1, local_width + 1))
         local_entry = np.empty((len(picked), local_width))
         # A sequence belongs to one row and uses one representation, so subsetting preserves its links.
         frame_gaps(batch, entering, slot.astype(np.int64), bins[picked], first[picked], gap, local_entry)
@@ -693,4 +680,4 @@ class ReadFrames:
             entry[dense_rows, :dense_entry.shape[1]] = dense_entry
             order = np.argsort(np.concatenate((picked, dense_rows)))
             operators = join_emissions([operators, dense])[order]
-        return dense_frames(operators, classes), entry
+        return operators, entry

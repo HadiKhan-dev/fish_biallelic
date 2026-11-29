@@ -9,7 +9,7 @@ the composed class operators of its ChildReads (child_reads), whatever the found
 act on different coordinates, so each class operator is applied at the observed marker it leads into.
 
 At an observed marker with transmitted ALT probabilities (a, b) of slots 1 and 2 (slot 1 = homologue 1) the child's
-emission is E_c(a, b) = G(a, b) R_c(a, b): G the scalar site likelihood (forward.site_likelihood) and R_c the
+emission is E_c(a, b) = G(a, b) R_c(a, b): G the scalar site likelihood (forward.pair_site_likelihood) and R_c the
 GL-anchored read ratio (child_reads). The scalar part keeps forward.py's per-bin products, caches and underflow path;
 the class part multiplies each state pair's class vector by the marker's operator and ratio (carry_bin). Each
 configuration has one likelihood, every observed marker entering once at full strength (4.22, R4 1a). Without read
@@ -29,7 +29,7 @@ from .forward import (
     _SMALLEST_NORMAL,
     ChildTerms,
     advance,
-    site_likelihood,
+    pair_site_likelihood,
 )
 from .kernels.read_chain import OVERLOADS
 from .kernels.read_movement import OVERLOADS as MOVEMENT_OVERLOADS
@@ -192,8 +192,8 @@ def _bin_products(
                 site = site_index[slot]
                 first_alt = candidate_alt[first_parent, site, first] if mode >= 1 else state_alt[first, site]
                 second_alt = candidate_alt[second_parent, site, second] if mode == 2 else state_alt[second, site]
-                value = site_likelihood(child_gl[child, site], coefficient[child, site], first_alt, second_alt,
-                                        mismatch)
+                value = pair_site_likelihood(child_gl[child, site], coefficient[child, site], first_alt, second_alt,
+                                             mismatch, first == second and first < states - 1)
                 if value <= 0.0:
                     product = 0.0
                     break
@@ -218,8 +218,9 @@ def _bin_products(
                     site = site_index[slot]
                     first_alt = candidate_alt[first_parent, site, first] if mode >= 1 else state_alt[first, site]
                     second_alt = candidate_alt[second_parent, site, second] if mode == 2 else state_alt[second, site]
-                    value = site_likelihood(
-                        child_gl[child, site], coefficient[child, site], first_alt, second_alt, mismatch
+                    value = pair_site_likelihood(
+                        child_gl[child, site], coefficient[child, site], first_alt, second_alt, mismatch,
+                        first == second and first < states - 1,
                     )
                     if value <= 0.0:
                         log_emission = -np.inf

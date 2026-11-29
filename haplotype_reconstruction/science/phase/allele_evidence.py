@@ -7,8 +7,9 @@ influence those fitted quantities. The selected allele also determines which dis
 
 - Carriers: the samples whose solved MAP label pair contains x and whose partner has a known allele (or is x),
   excluding founder-QC-excluded samples. Unobserved samples have flat likelihoods and add nothing.
-- Each carrier adds l(g1) - l(g0), with l(g) = log((1 - eps) GL(g) + eps / 3), conditioning on the selected partner
-  allele. For (x, x), the evidence compares genotypes 2 and 0 once. E(x, j) sums those terms.
+- Each carrier adds l(g1) - l(g0), with l(g) = log((1 - eps) (K_d L)(g) + eps B) and raw cohort B = q . L,
+  conditioning on the selected partner allele. For (x, x), the evidence compares genotypes 2 and 0 once. E(x, j)
+  sums those terms.
 - The released sample's direct term is removed from its own MAP labels; other labels contain no direct term from
   it. This subtraction does not remove its indirect influence on the same-data carrier/panel selection.
 - The empirical prior is the chromosome's allele-1 share among called refit row-by-site cells, clipped to
@@ -30,6 +31,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..shared.cohort import gather_laws
+from ..shared.observation import background_likelihoods, misread_matrix
 from .parameters import EVIDENCE_CHUNK, FLIP_CEILING, FLIP_NEGLIGIBLE, LOGIT_LIMIT, PRIOR_BOUNDS
 
 
@@ -40,11 +43,13 @@ def allele_prior(ones: int, called: int) -> float:
     return float(np.log(share / (1.0 - share)))
 
 
-def _robust_log(gl, cohort, eps):
-    """log of the mixed likelihoods (1 - eps) L + eps B, B = q . L (science.shared.observation); gl [..., L, 3],
+def _robust_log(gl, cohort, eps, allele_misread=0.0):
+    """log of the mixed likelihoods (1 - eps) K_d L + eps B, B = q . L (science.shared.observation); gl [..., L, 3],
     cohort [L, 3]."""
     gl = np.asarray(gl, dtype=np.float64)
-    background = np.einsum("...g,...g->...", gl, np.broadcast_to(cohort, gl.shape))
+    background = background_likelihoods(gl, cohort)
+    if allele_misread != 0.0:
+        gl = gl @ misread_matrix(allele_misread).T
     return np.log((1.0 - eps) * gl + eps * background[..., None])
 
 
@@ -73,14 +78,15 @@ def allele_evidence(
     site_gl: np.ndarray,
     excluded: np.ndarray,
     eps: float,
-    cohort: np.ndarray,
+    cohort,
     *,
     map_work=None,
+    allele_misread: float = 0.0,
 ) -> np.ndarray:
     """float64 [S, m]: E(x, j), the summed carrier evidence for allele 1 of every state at the component's released
     sites. X int64 [N, 2, B] (the solve's MAP labels), site_bin int64 [m], alleles int8 [S, m], site_gl float32
-    [N, m, 3], excluded bool [N] (kept out of the founder evidence), eps the run's outlier rate and cohort float64
-    [m, 3] the sites' cohort genotype frequencies (the outlier law).
+    [N, m, 3], excluded bool [N] (kept out of the founder evidence), eps the run's outlier rate and cohort compact
+    [N, m, 2] laws, or a source that projects them on demand.
 
     Each EVIDENCE_CHUNK of sites sums carrier terms in kernels.evidence_terms, in homologue-then-sample order.
     The kernel releases the GIL; ``map_work(function, items)`` (ordered, optional) runs disjoint fixed chunks
@@ -98,7 +104,8 @@ def allele_evidence(
     def chunk(lo: int) -> None:
         hi = min(m, lo + EVIDENCE_CHUNK)
         bins = site_bin[lo:hi]
-        lg = _robust_log(site_gl[rows, lo:hi], cohort[lo:hi], eps)
+        columns = np.arange(lo, hi)
+        lg = _robust_log(site_gl[rows, lo:hi], gather_laws(cohort, columns, rows), eps, allele_misread)
         part = np.zeros((S, hi - lo))
         evidence_terms(
             np.ascontiguousarray(X0[:, bins]),
@@ -138,6 +145,7 @@ def own_terms(
     evidence: np.ndarray,
     logit_prior: float,
     cohort: np.ndarray,
+    allele_misread: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """One sample's own pair at the released sites: (own_state int64 [2, m] (-1: none), own_flip float64 [2, m]),
     the labels of its MAP pair (labels int64 [2, m]) whose evidence holds its reads, and their flip probabilities with
@@ -153,7 +161,7 @@ def own_terms(
     cols = np.arange(m)
     a0 = alleles[labels[0], cols]
     a1 = alleles[labels[1], cols]
-    e0, v0, e1, v1 = _terms(labels[0], labels[1], a0, a1, _robust_log(gl, cohort, eps))
+    e0, v0, e1, v1 = _terms(labels[0], labels[1], a0, a1, _robust_log(gl, cohort[..., ::2], eps, allele_misread))
     for t, (lab, a, e, valid) in enumerate(((labels[0], a0, e0, v0), (labels[1], a1, e1, v1))):
         if not valid.any():
             continue

@@ -36,13 +36,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING
 
 import numpy as np
 from numba import prange, types
-from scipy.optimize import nnls
+from scipy.optimize import minimize_scalar, nnls
 from scipy.stats import binom, hypergeom, norm, poisson
 
 from ...core.concurrency import live_threads
@@ -64,6 +65,7 @@ __all__ = [
     "deep_depth",
     "deep_rows",
     "table_depth",
+    "survival_bins",
     "build_tables",
     "offset_posteriors",
     "offset_posteriors_fast",
@@ -74,6 +76,7 @@ __all__ = [
     "site_laws",
     "compose_operators",
     "class_likelihoods",
+    "split_sums",
     "class_likelihoods_fast",
     "class_likelihoods_sitewise",
     "library_groups",
@@ -85,7 +88,8 @@ class ReadSurvival:
     """A library's read-length law fitted to its read-sharing curve: phi(d) = E[(L - d)+] / E[L] (the share of a
     site's covering reads that still cover a site d bp away) and the intermittent loss delta (the share of covering
     reads without a called base at a site). ``weights`` >= 0 on ``grid`` (bp): sum_j w_j (l_j - d)+ = (1 - delta)
-    phi(d). status: 'fitted' or 'none' (no measurable sharing: independent sites)."""
+    phi(d) for the overlap fit. Libraries spanning several evidence sites use the memoryless law with mean
+    carry ``carry_bp`` instead. Status is 'fitted' or 'none' (independent sites)."""
 
     grid: np.ndarray
     weights: np.ndarray
@@ -93,7 +97,15 @@ class ReadSurvival:
     status: str
     fitted_loss: float = 0.0    # 1 - the fitted curve at d = 0, unclipped (diagnostic)
 
+    carry_bp: float | None = None
+
     def survival(self, gap) -> np.ndarray:
+        if self.carry_bp is not None:
+            return np.exp(-np.asarray(gap, dtype=np.float64) / self.carry_bp)
+        return self.overlap(gap)
+
+    def overlap(self, gap) -> np.ndarray:
+        """Survival from the fitted length mixture, also used to detect the long-read regime."""
         gap = np.asarray(gap, dtype=np.float64)
         level = float(self.weights @ self.grid)
         if self.status != "fitted" or level <= 0.0:
@@ -187,14 +199,34 @@ def family_z(alpha: float, tests: int) -> float:
     return float(norm.isf(float(alpha) / max(int(tests), 1)))
 
 
-def fit_survival(sharing, parameters: ReadStateParameters, z: float) -> ReadSurvival:
+def median_evidence_gap(positions):
+    return float(np.median(np.diff(positions))) if len(positions) > 1 else None
+
+
+def _carry_length(low, high, excess, error, level):
+    """Fit the bin-averaged exponential with a fixed zero-lag level in log length."""
+    span = high - low
+
+    def squared_error(log_length):
+        length = np.exp(log_length)
+        model = level * np.exp(-low / length) * (-np.expm1(-span / length)) / (span / length)
+        residual = (excess - model) / error
+        return float(residual @ residual)
+
+    # The prototype bounds bracket the measured lag range and allow an effectively flat survival curve.
+    fit = minimize_scalar(squared_error, bounds=(math.log(10.0), math.log(1e8)), method="bounded")
+    return math.exp(fit.x)
+
+
+def fit_survival(sharing, parameters: ReadStateParameters, z: float, *, median_gap: float | None = None) -> ReadSurvival:
     """Fit the read-length law to a ReadSharing record (science.evidence.read_sharing): every measured lag bin's signed
     estimate (``excess``) weighted by its delete-one-sample jackknife standard error, each bin's model value the
     average of (l - d)+ over its lags, non-negative least squares on the length grid. Bins beyond the published reach
     are measured too and enter as measured (the reach is a reporting limit, not zero overlap). The loss is 1 - the
     fitted curve at d = 0, clipped to [0, maximum_loss]; the unclipped value is kept as ``fitted_loss``. Sharing is
     detected when some usable bin's excess exceeds ``z`` standard errors (the run's family-wise z*, family_z); else the
-    library shows none (no_survival)."""
+    library shows none (no_survival). When the fitted overlap at the median evidence gap exceeds the regime
+    threshold, refit the carry with a memoryless survival curve and the same loss."""
     edges = np.asarray(sharing.edges, dtype=np.float64)
     excess = np.asarray(sharing.excess, dtype=np.float64)
     error = np.asarray(sharing.standard_error, dtype=np.float64)
@@ -213,7 +245,12 @@ def fit_survival(sharing, parameters: ReadStateParameters, z: float) -> ReadSurv
         return none
     # the model needs a probability: a fitted level above one (loss below zero, sampling noise on short-read libraries)
     # means no measurable loss; the unclipped value is reported (fitted_loss)
-    return ReadSurvival(grid, fitted, float(min(max(1.0 - level, 0.0), parameters.maximum_loss)), "fitted", 1.0 - level)
+    law = ReadSurvival(grid, fitted, float(min(max(1.0 - level, 0.0), parameters.maximum_loss)), "fitted", 1.0 - level)
+    if median_gap is None or law.overlap(median_gap) <= parameters.carry_regime_survival:
+        return law
+    use = usable & (np.asarray(sharing.pairs) > 0)
+    carry = _carry_length(edges[:-1][use], edges[1:][use], excess[use], error[use], 1.0 - law.loss)
+    return replace(law, carry_bp=carry)
 
 
 def split_class_map(nmax: int, minor: int) -> tuple[np.ndarray, int]:
@@ -413,19 +450,35 @@ def _table_chunk(job):
     return list(zip(transitions[count:], classes, strict=True))
 
 
+def _held_bytes(cache: dict) -> int:
+    """Bytes of the tables in a build_tables cache (survivor-law rows excluded)."""
+    return sum(sum(a.nbytes for a in pair) for key, pair in list(cache.items()) if key[0] != "rows")
+
+
+def survival_bins(gaps: np.ndarray, survival: ReadSurvival, parameters: ReadStateParameters) -> np.ndarray:
+    """int64[L]: each gap's survival bin, the log grid of 1 - phi on which build_tables shares tables (entry 0
+    belongs to no gap)."""
+    phi = survival.survival(gaps)
+    log_turnover = np.log(np.clip(1.0 - phi, parameters.survival_floor, 1.0))
+    return np.rint(log_turnover / np.log(parameters.survival_step)).astype(np.int64)
+
+
 def build_tables(gaps: np.ndarray, survival: ReadSurvival, covering: np.ndarray, nmax: int, minor: int,
                  parameters: ReadStateParameters, *, cache: dict | None = None, cache_bytes: int = 0,
-                 map_work: Callable = map) -> ReadTables:
+                 map_work: Callable = map, cache_lock: AbstractContextManager | None = None) -> ReadTables:
     """Tables for the batch: gaps (bp) between consecutive sites (entry 0 ignored), per-sample covering depth per
     homologue ``covering`` [S]. Each (survival bin, depth value) pair's tables are a function of (f, mu, nmax, minor)
     alone, and their survivor laws of (f, nmax): ``cache`` (a dict the caller owns, e.g. across a contig's sample
     batches) keeps both by those keys, and the missing ones are computed through ``map_work`` in chunks of
     TABLE_CHUNK keys (independent items; the same tables in any order or chunking). Each item writes its tables into
     the batch's stacked arrays at once (no second copy of the batch's tables); copies of the new tables then enter
-    ``cache`` while its tables stay within ``cache_bytes``."""
-    phi = survival.survival(gaps)
-    log_turnover = np.log(np.clip(1.0 - phi, parameters.survival_floor, 1.0))
-    survival_bin = np.rint(log_turnover / np.log(parameters.survival_step)).astype(np.int64)
+    ``cache`` while its tables stay within ``cache_bytes``. A cached table also serves every shallower nmax of its
+    key (its leading block: entries at covering depths up to nmax do not depend on nmax). Callers that share one
+    ``cache`` across threads pass ``cache_lock``: lookups, admission and insertion then happen under it (the table
+    work itself runs outside it), so the threads reuse each other's tables and the byte bound holds for the shared
+    cache. Tables are a function of their key alone, so sharing changes which tables are recomputed, never their
+    values."""
+    survival_bin = survival_bins(gaps, survival, parameters)
     depth_bin = np.rint(covering / parameters.depth_step).astype(np.int64)
     depth_values = np.unique(depth_bin)
     depth_index = np.searchsorted(depth_values, depth_bin)
@@ -451,24 +504,44 @@ def build_tables(gaps: np.ndarray, survival: ReadSurvival, covering: np.ndarray,
             depth_by_bin[b][j] = depth
             classes_by_bin[b][j] = classes
 
-    missing = [key for key in slots if key not in cache]
-    cached = [key for key in slots if key in cache]
-    survivals = list(dict.fromkeys(k[0] for k in missing if ("rows", k[0], int(nmax)) not in cache))
-    for f, rows in zip(survivals, map_work(partial(survivor_laws, nmax=int(nmax)), survivals), strict=True):
-        cache[("rows", f, int(nmax))] = rows
-
-    # Cache admission follows key order and the byte bound. Workers copy only
-    # the admitted entries, so the large array copies share the same team as
-    # the warm slot copies and the cold table calculations.
-    held = sum(sum(a.nbytes for a in pair) for key, pair in cache.items() if key[0] != "rows")
+    lock = nullcontext() if cache_lock is None else cache_lock
+    # A table's entries at covering depths N, N' <= nmax do not depend on nmax: the survivor, arrival and split laws
+    # are elementwise in the depths, and each entry sums over depths up to max(N, N') only. A cached deeper table of
+    # the same (survival, arrivals, minor) therefore serves its leading block, exactly the table built at nmax.
+    deepest = (deep_depth(int(minor), parameters.deep_tail) + int(parameters.offsets)
+               + int(parameters.table_depth_margin))
+    with lock:
+        source, missing = {}, []
+        for key in slots:
+            if key in cache:
+                source[key] = key
+                continue
+            f, mu, depth_limit, key_minor = key
+            for deeper in range(depth_limit + 1, deepest + 1):
+                if (f, mu, deeper, key_minor) in cache:
+                    source[key] = (f, mu, deeper, key_minor)
+                    break
+            else:
+                missing.append(key)
+        cached = [key for key in slots if key in source]
+        survivals = list(dict.fromkeys(k[0] for k in missing if ("rows", k[0], int(nmax)) not in cache))
+    laws = list(zip(survivals, map_work(partial(survivor_laws, nmax=int(nmax)), survivals), strict=True))
     table_bytes = (nmax + 1)**2 * (1 + n_classes**2) * big_depth.itemsize
-    keep = set(missing[:max(0, (cache_bytes - held) // table_bytes)])
+    with lock:
+        for f, rows in laws:
+            cache.setdefault(("rows", f, int(nmax)), rows)
+        # Cache admission follows key order and the byte bound. Workers copy only
+        # the admitted entries, so the large array copies share the same team as
+        # the warm slot copies and the cold table calculations.
+        keep = set(missing[:max(0, (cache_bytes - _held_bytes(cache)) // table_bytes)])
 
     def fill(job):
         cold, chunk = job
         if not cold:
+            width = int(nmax) + 1
             for key in chunk:
-                place(key, *cache[key])
+                depth, classes = cache[source[key]]
+                place(key, depth[:width, :width], classes[:width, :width])
             return ()
         rows = {k[0]: cache[("rows", k[0], int(nmax))] for k in chunk}
         additions = []
@@ -485,8 +558,16 @@ def build_tables(gaps: np.ndarray, survival: ReadSurvival, covering: np.ndarray,
         work.extend((cold, row[i:i + width]) for i in range(0, len(row), width))
     # Some callers supply the lazy built-in map. Collect results before mutating
     # the shared cache so every map route has the same read-only worker inputs.
-    for additions in list(map_work(fill, work)):
-        cache.update(additions)
+    results = list(map_work(fill, work))
+    with lock:
+        # Another thread may have admitted tables since ``keep`` was chosen: admit in key order while the bound holds
+        # (alone, every kept table fits, as before).
+        held = _held_bytes(cache)
+        for additions in results:
+            for key, pair in additions:
+                if key not in cache and held + table_bytes <= cache_bytes:
+                    cache[key] = pair
+                    held += table_bytes
     return ReadTables(survival_bin, depth_index, nmax, minor, depth_by_bin, classes_by_bin, int(parameters.offsets),
                       deep_depth(minor, parameters.deep_tail), float(parameters.maximum_loss),
                       (np.array(order, dtype=np.int64), big_depth, big_classes))
@@ -1377,24 +1458,40 @@ def _likelihood_inputs(ref, alt, error, posterior, tables):
             np.ascontiguousarray(conditional), cls, within, out)
 
 
-def class_likelihoods_fast(ref, alt, error, posterior, tables):
-    """Tabulate the split sums over observed count pairs, then score independent sample and site blocks."""
-    called = np.ascontiguousarray(ref + alt, dtype=np.int64)
+def split_sums(called, alt, error, offsets, tables):
+    """(slots [S, deep * deep], sums [K, offsets, 4, C]): class_likelihoods_fast's split sums, tabulated once per
+    distinct (sample, called depth, ALT count) of the shallow sites. An entry whose called depth plus offset lies
+    within the tables' depth range depends on its sample's error, the counts and the offset alone: deeper tables and
+    more offsets give the same entries."""
+    called = np.ascontiguousarray(called, dtype=np.int64)
     alt = np.ascontiguousarray(alt, dtype=np.int64)
-    n_samples, n_sites = called.shape
+    n_samples = called.shape[0]
     error = np.array(np.broadcast_to(np.asarray(error, dtype=np.float64), (n_samples,)))
-    cls, n_classes, within, law = _split_tables(tables.nmax, tables.minor)
+    cls, n_classes, within, _ = _split_tables(tables.nmax, tables.minor)
     deep = int(tables.deep)
     slots = np.zeros((n_samples, deep * deep), dtype=np.int64)
     with bounded_team(n_samples):
         _class_likelihood_slots(called, alt, slots, deep)
     rows, pairs = np.nonzero(slots)
     slots[rows, pairs] = np.arange(len(rows))
-    bases = np.zeros((len(rows), posterior.shape[2], 4, n_classes))
+    bases = np.zeros((len(rows), offsets, 4, n_classes))
     if len(rows):
         with bounded_team(len(rows)):
             _class_likelihood_bases(np.ascontiguousarray(rows), np.ascontiguousarray(pairs), error, cls, within,
                                     deep, bases)
+    return slots, bases
+
+
+def class_likelihoods_fast(ref, alt, error, posterior, tables, split=None):
+    """Tabulate the split sums over observed count pairs, then score independent sample and site blocks. ``split``:
+    split_sums of these samples over a span holding these sites, with at least the posterior's offsets."""
+    called = np.ascontiguousarray(ref + alt, dtype=np.int64)
+    alt = np.ascontiguousarray(alt, dtype=np.int64)
+    n_samples, n_sites = called.shape
+    error = np.array(np.broadcast_to(np.asarray(error, dtype=np.float64), (n_samples,)))
+    _, n_classes, _, law = _split_tables(tables.nmax, tables.minor)
+    deep = int(tables.deep)
+    slots, bases = split_sums(called, alt, error, posterior.shape[2], tables) if split is None else split
     out = np.empty((n_samples, n_sites, 4, n_classes))
     with bounded_team(n_samples * _site_blocks(n_sites)):
         _class_likelihoods_blocks(called, alt, error, np.ascontiguousarray(posterior), law, slots, bases, deep, out)
@@ -1484,6 +1581,7 @@ def library_groups(depth, positions, contig: str, parameters: ReadStateParameter
     depth = np.asarray(depth, dtype=np.float64)
     positions = np.asarray(positions, dtype=np.int64)
     threshold = float(z)
+    median_gap = median_evidence_gap(positions)
     lags = tuple(int(lag) for lag in parameters.library_lags_bp)
     gaps = np.asarray(parameters.library_gaps_bp, dtype=np.float64)
     log = []
@@ -1502,7 +1600,8 @@ def library_groups(depth, positions, contig: str, parameters: ReadStateParameter
         va, vb = np.asarray(sa.standard_error, float), np.asarray(sb.standard_error, float)
         ok = np.isfinite(ea) & np.isfinite(eb) & np.isfinite(va) & np.isfinite(vb)
         split = float(np.max(np.abs(ea - eb)[ok] / np.sqrt(va[ok] ** 2 + vb[ok] ** 2 + 1e-300))) if ok.any() else 0.0
-        fa, fb = fit_survival(sa, parameters, threshold), fit_survival(sb, parameters, threshold)
+        fa = fit_survival(sa, parameters, threshold, median_gap=median_gap)
+        fb = fit_survival(sb, parameters, threshold, median_gap=median_gap)
         difference = float(np.max(np.abs(fa.survival(gaps) - fb.survival(gaps))))
         accepted = split > threshold and difference > parameters.library_survival_tolerance
         log.append(dict(level=level, sizes=(int(len(a)), int(len(b))), z=round(split, 4),

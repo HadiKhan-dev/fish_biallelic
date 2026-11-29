@@ -64,6 +64,8 @@ def _chain_evidence(reader, store, contig: str) -> tuple[Any, Any, Any, Any]:
         request.identity,
         depth_keys,
         cohort=evidence.cohort_frequencies,
+        loo=evidence.loo_frequencies,
         outlier_rate=observation_records.outlier_rate_blocks(reader, store),
+        allele_misread=observation_records.allele_misread(),
     )
     return request, evidence, founder, source

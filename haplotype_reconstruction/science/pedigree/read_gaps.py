@@ -8,7 +8,7 @@ import numpy as np
 from numba import types
 
 from ...core.kernels import kernel
-from ..painting.api import donor_ratio
+from ..painting.api import donor_arrival_weights, donor_ratio
 
 _F1 = types.float64[::1]
 _F2 = types.float64[:, ::1]
@@ -27,9 +27,13 @@ class ForeignReads:
     survival: np.ndarray
     absent: np.ndarray
     depth: np.ndarray
+    weights: np.ndarray | None = None
+
+    def site_weights(self, sites, labels):
+        return donor_arrival_weights(sites, labels, len(self.depth), self.weights)
 
 
-def foreign_reads(builder, sites, samples):
+def foreign_reads(builder, sites, samples, alt):
     """Use the painting builder's sample/library inputs on the same selected-site grid, with its foreign depth and
     donor-ratio counts (both zero for QC A's corrected rows, ReadEmissionBuilder.foreign_depth and foreign_counts)."""
     if not builder.foreign_read_share:
@@ -50,11 +54,12 @@ def foreign_reads(builder, sites, samples):
         builder.foreign_counts(samples, sites),
         np.ascontiguousarray(builder.error_rate[samples]),
         loss, survival, np.exp(-depth[:, None] * (1.0 - survival)), depth,
+        builder.site_donor_weights(sites, alt, samples),
     )
 
 
-@kernel(overloads=((_F2, _F1, _F2, _I, _F3, _F1, _F1, _I, _F2),), cache=True, inline="always", nogil=True)
-def configuration_ratios(likelihood, law, alt, site, counts, error, loss, sample, out):
+@kernel(overloads=((_F2, _F1, _F2, _I, _F3, _F1, _F1, _I, _F2, _F),), cache=True, inline="always", nogil=True)
+def configuration_ratios(likelihood, law, alt, site, counts, error, loss, sample, out, allele_misread=0.0):
     """Own count ratios normalized by the own law, followed by the GL-anchored donor ratios."""
     own = len(law)
     for config in range(4):
@@ -69,28 +74,26 @@ def configuration_ratios(likelihood, law, alt, site, counts, error, loss, sample
         e, delta = error[sample], loss[sample]
         for config in range(4):
             expected = e if config == 0 else (1.0 - e if config == 3 else 0.5)
-            # The painting's donor ratios (painting.read_factor.donor_ratio): one for an allele the configuration
-            # carries; a donor label's fractional allele mixes the two linearly.
-            ratio_ref = donor_ratio(config, 0, alternate, depth, e, delta, expected)
-            ratio_alt = donor_ratio(config, 1, alternate, depth, e, delta, expected)
+            # A donor label's fractional allele mixes the independent REF and ALT ratios linearly.
+            ratio_ref = donor_ratio(config, 0, alternate, depth, e, delta, expected, allele_misread)
+            ratio_alt = donor_ratio(config, 1, alternate, depth, e, delta, expected, allele_misread)
             for k in range(out.shape[1] - own):
                 out[config, own + k] = alt[k, site] * ratio_alt + (1.0 - alt[k, site]) * ratio_ref
 
 
-@kernel(overloads=((_F2, _F1, _F, _F, _F1, _F1),), cache=True, inline="always", nogil=True)
-def site_row(transition, law, survival, absent, row, out):
+@kernel(overloads=((_F2, _F1, _F, _F, _F1, _F1, _F1),), cache=True, inline="always", nogil=True)
+def site_row(transition, law, survival, absent, weights, row, out):
     """One selected-site edge with no emission."""
     own = len(law)
-    donors = len(row) - own
     foreign_mass = 0.0
     arrival = 0.0
-    if donors:
+    if len(row) > own:
         own_mass = 0.0
         for c in range(own):
             own_mass += row[c]
         for c in range(own, len(row)):
             foreign_mass += row[c]
-        arrival = (1.0 - absent) * (own_mass + (1.0 - survival) * foreign_mass) / donors
+        arrival = (1.0 - absent) * (own_mass + (1.0 - survival) * foreign_mass)
     restart = (1.0 - survival) * absent * foreign_mass
     for j in range(own):
         value = 0.0
@@ -98,20 +101,19 @@ def site_row(transition, law, survival, absent, row, out):
             value += row[i] * transition[i, j]
         out[j] = absent * value + restart * law[j]
     for j in range(own, len(row)):
-        out[j] = survival * row[j] + arrival
+        out[j] = survival * row[j] + arrival * weights[j - own]
 
 
-@kernel(overloads=((_F2, _F1, _F, _F, _F1, _F1),), cache=True, inline="always", nogil=True)
-def site_adjoint(transition, law, survival, absent, column, out):
+@kernel(overloads=((_F2, _F1, _F, _F, _F1, _F1, _F1),), cache=True, inline="always", nogil=True)
+def site_adjoint(transition, law, survival, absent, weights, column, out):
     """Adjoint of one selected-site edge with no emission."""
     own = len(law)
-    donors = len(column) - own
     arrival = 0.0
     restart = 0.0
-    if donors:
+    if len(column) > own:
         for c in range(own, len(column)):
-            arrival += column[c]
-        arrival *= (1.0 - absent) / donors
+            arrival += weights[c - own] * column[c]
+        arrival *= 1.0 - absent
         for c in range(own):
             restart += law[c] * column[c]
         restart = (1.0 - survival) * (absent * restart + arrival)
@@ -126,90 +128,85 @@ def site_adjoint(transition, law, survival, absent, column, out):
 
 @kernel(overloads=((_F2,),), cache=True, inline="always", nogil=True)
 def identity_gap(gap):
-    """Initialize a gap descriptor with blocks A, e, l and scalars s, r."""
+    """The final row is shared by all foreign sources. The last column holds same-label persistence."""
     own = gap.shape[0] - 1
     gap[:] = 0.0
-    for i in range(own + 1):
+    for i in range(own):
         gap[i, i] = 1.0
+    gap[own, gap.shape[1] - 1] = 1.0
 
 
-@kernel(overloads=((_F2, _F2, _F1, _F, _F, _F2),), cache=True, inline="always", nogil=True)
-def append_site(gap, transition, law, survival, absent, out):
-    """Compose a label-free gap and one edge. Store the foreign renewal directly."""
+@kernel(overloads=((_F2, _F2, _F1, _F, _F, _F1, _F2),), cache=True, inline="always", nogil=True)
+def append_site(gap, transition, law, survival, absent, weights, out):
+    """Compose one site with a gap whose arrivals can vary by destination label."""
     own = len(law)
-    arrival = 1.0 - absent
-    renew = (1.0 - survival) * arrival
+    width = gap.shape[1] - 1
+    persist = gap[own, width]
     restart = (1.0 - survival) * absent
-    foreign = gap[own, own] + gap[own, own + 1]
     for i in range(own + 1):
         mass = 0.0
         for k in range(own):
             mass += gap[i, k]
-        entering = gap[i, own] if i < own else foreign
+        foreign = persist if i == own else 0.0
+        for j in range(own, width):
+            foreign += gap[i, j]
         for j in range(own):
             value = 0.0
             for k in range(own):
                 value += gap[i, k] * transition[k, j]
-            out[i, j] = absent * value + entering * restart * law[j]
-        if i < own:
-            out[i, own + 1] = 0.0
-            out[i, own] = mass * arrival + entering * (survival + renew)
-        else:
-            out[own, own] = gap[own, own] * survival
-            out[own, own + 1] = mass * arrival + gap[own, own] * renew + gap[own, own + 1] * (survival + renew)
+            out[i, j] = absent * value + foreign * restart * law[j]
+        arrival = (1.0 - absent) * (mass + foreign * (1.0 - survival))
+        for j in range(own, width):
+            out[i, j] = survival * gap[i, j] + arrival * weights[j - own]
+        out[i, width] = persist * survival if i == own else 0.0
 
 
 @kernel(overloads=((_F2, _F2, _F2),), cache=True, inline="always", nogil=True)
 def compose_gap(first, second, out):
-    """Compose two label-free gaps in site order."""
+    """Compose two gaps in site order; persistence carries the first gap's donor labels."""
     own = first.shape[0] - 1
-    second_foreign = second[own, own] + second[own, own + 1]
-    first_foreign = first[own, own] + first[own, own + 1]
+    width = first.shape[1] - 1
+    first_persist, second_persist = first[own, width], second[own, width]
     for i in range(own + 1):
-        entering = first[i, own] if i < own else first_foreign
-        for j in range(own + 1):
+        foreign = first_persist if i == own else 0.0
+        for j in range(own, width):
+            foreign += first[i, j]
+        for j in range(width):
             value = 0.0
             for k in range(own):
                 value += first[i, k] * second[k, j]
-            if j < own:
-                out[i, j] = value + entering * second[own, j]
-            elif i < own:
-                out[i, own + 1] = 0.0
-                out[i, own] = value + entering * second_foreign
-            else:
-                out[own, own] = first[own, own] * second[own, own]
-                out[own, own + 1] = (
-                    value + first[own, own] * second[own, own + 1] + first[own, own + 1] * second_foreign
-                )
+            out[i, j] = value + foreign * second[own, j]
+            if j >= own:
+                out[i, j] += first[i, j] * second_persist
+        out[i, width] = first_persist * second_persist if i == own else 0.0
 
 
-@kernel(overloads=((_F2, _F1, _F1, types.boolean),), cache=True, inline="always", nogil=True)
+@kernel(overloads=tuple((gap, _F1, _F1, types.boolean) for gap in (_F2, types.float32[:, ::1])),
+        cache=True, inline="always", nogil=True)
 def apply_gap(gap, vector, out, backward):
-    """Apply an unrounded gap in the row or adjoint direction."""
+    """Apply a compressed gap to a row or its adjoint to a column."""
     own = gap.shape[0] - 1
-    donors = len(vector) - own
-    foreign_mass = 0.0
-    for j in range(own, len(vector)):
-        foreign_mass += vector[j]
-    same = gap[own, own]
-    renew = gap[own, own + 1]
+    width = len(vector)
+    persist = np.float64(gap[own, width])
     if backward:
-        mean = foreign_mass / donors
-        foreign = renew * mean
+        shared = 0.0
+        for j in range(width):
+            shared += np.float64(gap[own, j]) * vector[j]
         for i in range(own):
-            value = gap[i, own] * mean
-            for j in range(own):
-                value += gap[i, j] * vector[j]
+            value = 0.0
+            for j in range(width):
+                value += np.float64(gap[i, j]) * vector[j]
             out[i] = value
-            foreign += gap[own, i] * vector[i]
+        for j in range(own, width):
+            out[j] = persist * vector[j] + shared
     else:
-        foreign = renew * foreign_mass
-        for j in range(own):
-            value = foreign_mass * gap[own, j]
+        foreign = 0.0
+        for j in range(own, width):
+            foreign += vector[j]
+        for j in range(width):
+            value = foreign * np.float64(gap[own, j])
             for i in range(own):
-                value += vector[i] * gap[i, j]
+                value += vector[i] * np.float64(gap[i, j])
+            if j >= own:
+                value += persist * vector[j]
             out[j] = value
-            foreign += vector[j] * gap[j, own]
-        foreign /= donors
-    for j in range(own, len(vector)):
-        out[j] = same * vector[j] + foreign

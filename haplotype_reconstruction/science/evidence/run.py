@@ -14,7 +14,7 @@ from haplotype_reconstruction.contracts.source import ContigReads
 from haplotype_reconstruction.core.concurrency import ThreadSource
 from haplotype_reconstruction.core.errors import InputError
 
-from ..shared.cohort import cohort_genotype_frequencies
+from ..shared.cohort import leave_one_out_frequencies
 from .blocks import _block_spans
 from .compact import build_likelihoods
 from .likelihoods import _observation_mask
@@ -34,8 +34,8 @@ class PreparedEvidence:
 
 
 def prepare_contig(
-    reads: ContigReads, config: EvidenceParameters, team: ThreadSource = 1, *, map_work=map, reverse: bool = False,
-    search_alleles_reversed: bool = False,
+    reads: ContigReads, config: EvidenceParameters, team: ThreadSource = 1, *, map_work=map, map_cohort=None,
+    reverse: bool = False, search_alleles_reversed: bool = False,
 ) -> PreparedEvidence:
     """The evidence of one contig from its allele depths.
 
@@ -90,12 +90,14 @@ def prepare_contig(
     else:
         evidence_counts, observed = counts, _observation_mask(counts)
     # the cohort of the founder view: QC-flagged libraries do not shape the outlier law
-    cohort = cohort_genotype_frequencies(
-        likelihoods, observed, kept.n_sites, excluded=founder_excluded, map_work=map_work
+    cohort, loo = leave_one_out_frequencies(
+        likelihoods, observed, kept.n_sites, excluded=founder_excluded,
+        map_work=map_work if map_cohort is None else map_cohort, full_cohort=True,
     )
     evidence = ContigEvidence(
         payload_identity="",
         cohort_frequencies=cohort,
+        loo_frequencies=loo,
         contig=contig,
         sample_ids=kept.sample_ids,
         positions=positions,

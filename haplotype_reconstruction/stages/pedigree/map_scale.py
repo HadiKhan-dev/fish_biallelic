@@ -35,7 +35,7 @@ from ...contracts.payload import from_payload, to_payload
 from ...contracts.roles import require_schema
 from ...core.concurrency import threaded_each
 from ...core.errors import InputError, InvariantError
-from ...engine.cpu import TASK_THREADS, thread_team
+from ...engine.cpu import TASK_THREADS, claim_threads, thread_team
 from ...engine.graph import Expansion, ResourceRequest, ResultRef, Task, TaskKey
 from ...engine.records import record_diagnostic
 from ...science.painting.parameters import PaintingParameters
@@ -157,6 +157,7 @@ def _component_inputs(store, manifest, contig_index, contig, rows, threads, *,
     their packed emissions (missing ones recomputed from the contig's evidence); with it, the components' frame sites
     for the read source and the painting's (parameters, outlier rate, path correlation)."""
     from ...science.pedigree.prepare import path_correlation
+    from ...science.shared.cohort import painting_cohort
     from ..painting import contamination_records, repaint
     from ..painting import records as painting_records
 
@@ -171,13 +172,6 @@ def _component_inputs(store, manifest, contig_index, contig, rows, threads, *,
         raise InputError(f"missing pedigree prerequisite {file.label}:{reader.key}")
     require_schema(saved.payload, reader.schema)
     payload = saved.payload
-    # Read-state frames do not use the painting's optional packed emissions.
-    # Calibration resolves the painting's parameters, which are stored on the product.
-    if int(payload["parameters"]["read_classes"]) == 1:
-        cache = read_items(file, reader.key + "/cache", reader.identity, ("schema", "packed_emissions"))
-        if cache is not None:
-            require_schema(cache.payload, reader.schema)
-            payload = dict(payload, packed_emissions=cache.payload["packed_emissions"])
     painting = reader.decode(payload)
     if tuple(painting.sample_ids) != tuple(manifest["sample_ids"]):
         raise InputError("painting sample axis differs from the run's")
@@ -199,21 +193,18 @@ def _component_inputs(store, manifest, contig_index, contig, rows, threads, *,
                 contig_index, comp.bins.centers, comp.local_keys, comp.eligible, comp.classes, comp.status,
                 int(comp.states.n_classes), int(comp.states.n_states), None, rows))
             continue
-        packed = comp.packed_emissions if comp.transitions.site_correlation == site_correlation else None
-        if packed is None:
-            if evidence is None:
-                evidence, _ = _frame_evidence(store, manifest, contig, evidence_identity, contamination)
-            packed = frames_science.packed_emissions(
-                comp, painting.parameters, painting.robustness_epsilon, evidence, rows, site_correlation,
-                map_work=threaded_each,
-            )
-            local = np.arange(len(rows))
-        else:
-            local = rows
+        if evidence is None:
+            evidence, _ = _frame_evidence(store, manifest, contig, evidence_identity, contamination)
+            cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
+        packed = frames_science.packed_emissions(
+            comp, painting.parameters, painting.robustness_epsilon, evidence, rows, site_correlation,
+            map_work=threaded_each, allele_misread=painting.allele_misread, cohort=cohort,
+        )
+        local = np.arange(len(rows))
         out.append(frames_science.component_input(
             contig_index, comp.bins.centers, comp.local_keys, comp.eligible, comp.classes, comp.status,
             int(comp.states.n_classes), int(comp.states.n_states), packed, rows, packed_rows=local))
-    context = (painting.parameters, float(painting.robustness_epsilon), site_correlation) if reads else None
+    context = (painting.parameters, float(painting.robustness_epsilon), site_correlation, painting.allele_misread) if reads else None
     del painting, evidence
     return out, sites, context
 
@@ -274,14 +265,23 @@ def _contig_reads(store, manifest, contig: str, context: tuple, *,
     from ..evidence import records as evidence_records
     from ..painting.read_state import stage_builder
 
-    parameters, robustness_epsilon, site_correlation = context
+    parameters, robustness_epsilon, site_correlation, allele_misread = context
     file = store.contig(contig)
     if evidence_identity is None:
         evidence_identity = evidence_records.result_reader(store, manifest, product="evidence", contig=contig).identity
     evidence, corrected_rows = _frame_evidence(store, manifest, contig, evidence_identity, contamination)
-    cohort = evidence.cohort_frequencies
-    builder = stage_builder(partial(scalar_emissions, cohort=cohort), file, evidence_identity, cohort, None,
-                            parameters, unit_batches=True, corrected_rows=corrected_rows)
+    from ...science.shared.cohort import painting_cohort
+    from ..painting import records as painting_records, repaint
+
+    request = repaint.expected(store, manifest, product="refit_reference", contig=contig)
+    painting = painting_records.load(file, request.identity, key=request.key, emissions=False)
+    from ...science.painting.donor_law import painting_donor_law
+
+    cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
+    # the foreign class's donor law from the same painting posteriors as the redraw law
+    builder = stage_builder(partial(scalar_emissions, cohort=cohort, allele_misread=allele_misread), file, evidence_identity, cohort, None,
+                            parameters, unit_batches=True, corrected_rows=corrected_rows, allele_misread=allele_misread,
+                            donor_weights=painting_donor_law(painting, evidence.positions))
     return reads_science.ContigReads(evidence, builder, parameters, robustness_epsilon, site_correlation)
 
 
@@ -369,7 +369,7 @@ def _join_frames(batches, guard_pass):
 class _Inputs:
     components: tuple[frames_science.ComponentInput, ...]
     sites: tuple[reads_science.FrameSites, ...]
-    context: tuple[PaintingParameters, float, float] | None
+    context: tuple[PaintingParameters, float, float, float] | None
     schema: int = 1
 
     def parts(self):
@@ -563,27 +563,18 @@ def _frame_tasks(root, manifest, maps, parameters, identity, inputs, samples, fa
     return Expansion(tasks, gather)
 
 
-def _dense_parts(parts):
-    """Each family's frames as dense matrices: a frame record holding structured operators (one written before
-    every width was cached at build time) is densified once here with the same construction
-    (map_scale_reads.dense_frames), so the guard and the fit never apply the structured action per grid cell."""
-    return [replace(part, symbols=reads_science.dense_frames(part.symbols, part.entry.shape[1]))
-            if isinstance(part.symbols, FrameOperators) else part for part in parts]
-
-
 def _after_frames(batches, root, manifest, maps, parameters, identity, inputs, samples, families, state,
                   iteration, maximum_cores, retained, *, threads=1, causes=None, contamination=None):
     p = parameters.map_scale
     guard_pass = iteration < p.target_iterations
     ordered = sorted((*retained, *(part for contig in batches for part in contig)),
                      key=lambda part: (part.contig, part.component, min(state.active[part.family])))
-    ordered = _dense_parts(ordered)
     # The next guard round depends on this genome-wide decision. The likelihood grids inside the guard
     # parallelise sequences and rates. The ordered frame gather, dependent guard and fit took 38.2 CPU s
     # in 5.9 wall s on TroMau and 220.3 CPU s in 21.6 wall s on famhs in the rebind replay.
     frames, em25 = _join_frames(ordered, guard_pass)
     if guard_pass:
-        updated = frames_science.target_guard(frames, em25, state, iteration, p)
+        updated = frames_science.target_guard(frames, em25, state, iteration, p, claim_threads=claim_threads)
         if updated.active != state.active:
             changed = {f for f in state.active if updated.active[f] != state.active[f]}
             # Target removal changes that family's carriers only. On tl, rebuilding all eight contigs' families
@@ -708,11 +699,13 @@ def _finish(store, identity, maps, parameters, contigs, final, guard):
     filed = tuple(c for c in contigs if maps.for_contig(c).has_map)
     free_index = {k for k, c in enumerate(contigs) if c in free}
     decision_frames = final.subset(np.asarray([c in free_index for c in final.contig], dtype=np.bool_))
-    value = science.fit(decision_frames, chromosome_maps, p, parameters.material) if free else None
+    value = (science.fit(decision_frames, chromosome_maps, p, parameters.material, claim_threads=claim_threads)
+             if free else None)
     file_value = None
     if filed:
         file_frames = frames_science.file_frames(final, chromosome_maps, set(free_index))
-        file_value = science.fit(file_frames, None, p, parameters.material, positions_scale=1e6)
+        file_value = science.fit(file_frames, None, p, parameters.material, positions_scale=1e6,
+                                 claim_threads=claim_threads)
     record = science.estimate_record(value, file_value, guard, p, working_rate=float(maps.default_rate_cm_per_mb),
                                      map_free=free, file_contigs=filed)
     publish_product(store.run, KEY, identity, record, MapScaleAdapter())

@@ -172,28 +172,24 @@ def build_graph(
     # pedigree: an excluded contig contributes evidence to relatedness only.
     calibrated = tuple(c for c in order if c in analysis.included)
     assemblies = tuple(_key("assembly", c) for c in calibrated)
-    for c in calibrated:
-        nodes.append(Node(_key("calibration_robustness", c), assemblies))
-    # the two midpoint rates around the pooled grid maximum: every contig's grid fits decide them (ADVICE2 14.1(6))
-    robustness = tuple(_key("calibration_robustness", c) for c in calibrated)
-    for c in calibrated:
-        nodes.append(Node(_key("calibration_refine", c), robustness))
-    nodes.append(Node(_key("calibration_outlier"), tuple(_key("calibration_refine", c) for c in calibrated)))
+    setups = tuple(_key("calibration_read_setup", c) for c in calibrated)
+    divisors = tuple(_key("calibration_divisor", c) for c in calibrated)
+    for c, setup, divisor in zip(calibrated, setups, divisors, strict=True):
+        nodes.append(Node(setup, assemblies))
+        dependencies = setups + (_key("observation"), _key("assembly", c))
+        if divisor_fit is not None and divisor_fit.scope == c:
+            nodes.append(Node(divisor_fit, dependencies))
+        nodes.append(Node(divisor, dependencies))
+        nodes.append(Node(_key("calibration_reference", c), assemblies + divisors + (_key("observation"),)))
+    calibration_inputs = setups + tuple(_key("calibration_reference", c) for c in calibrated)
+    nodes.append(Node(_key("calibration_outlier"), calibration_inputs))
     calibration_input = _key("calibration_outlier")
     if estimate_share:
         for c in calibrated:
             nodes.append(Node(_key("calibration_share", c), (calibration_input, _key("assembly", c))))
         calibration_input = _key("calibration_share")
         nodes.append(Node(calibration_input, tuple(_key("calibration_share", c) for c in calibrated)))
-    for c in calibrated:
-        dependencies = (calibration_input, _key("assembly", c))
-        if divisor_fit is not None and divisor_fit.scope == c:
-            nodes.append(Node(divisor_fit, dependencies))
-        # The calibrate gather and the full-run expansion share this publication.
-        nodes.append(Node(_key("calibration_divisor", c), dependencies))
-    nodes.append(
-        Node(_key("calibration"), (calibration_input,) + tuple(_key("calibration_divisor", c) for c in calibrated))
-    )
+    nodes.append(Node(_key("calibration"), (calibration_input,) + divisors))
     # the founder refit's class priors pool every analysed contig's gain histogram (ADVICE2 16.2, N0run frozen by G7')
     nodes.append(Node(_key("refit_priors"), tuple(_key("refit_histogram", c) for c in calibrated)))
     # the run's contamination decision pools every analysed contig's statistics (4.22 QC A)
@@ -316,7 +312,7 @@ def workflow_cut(
                 break
             selected |= added
     elif calibration_round:
-        stage = "calibration_" + (calibration_stage or "robustness")
+        stage = "calibration_" + (calibration_stage or "reference")
         if stage not in STAGES or step not in STAGES[stage].steps:
             raise SettingsError(f"unknown calibration stage: {calibration_stage}")
         if stage == "calibration_outlier":
@@ -361,7 +357,7 @@ def workflow_cut(
 
 # The calibration fits are independent across contigs and do not need a resident worker.
 UNPINNED_STAGES = frozenset({
-    "report", "recombination", "export", "calibration_robustness", "calibration_share",
+    "report", "recombination", "export", "calibration_read_setup", "calibration_reference", "calibration_share",
     "calibration_divisor", "calibration_divisor_fit",
 })
 

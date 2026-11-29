@@ -4,14 +4,17 @@ Owns masking, the centred observation view, float32 casting and depth-row conten
 Memory allocation/attachment and record decoding belong to the stage adapter.
 Method: docs/methods/assembly.md#evidence.
 
-Assembly scores the CENTRED view of each observed cell: L~(g) = [(1 - eps) L(g) + eps B] / B, B = sum_g q(g) L(g), the
-mixed likelihoods of the observation model (science.shared.observation; eps the run's outlier rate before the
+Assembly scores the CENTRED view of each observed cell: L~(g) = [(1 - eps) (K_d L)(g) + eps B] / B, with raw
+background B = sum_g q(g) L(g). This is the mixed likelihood of the observation model (science.shared.observation;
+eps the run's outlier rate before the
 calibration barrier, q the site's cohort genotype frequencies) divided by the cohort likelihood. A genotype law p then
 scores log sum_g p(g) L~(g), the log Bayes factor against a random member of the cohort (science.shared.emissions); a
 cell without evidence (unobserved, excluded or outside the kept sites) is exactly 1 at every genotype and scores 0.
 """
 
 from __future__ import annotations
+
+from ..shared.observation import misread_unordered
 
 import hashlib
 from dataclasses import dataclass, field, replace
@@ -29,7 +32,7 @@ from haplotype_reconstruction.core.kernels import kernel
 _READ_F64 = tuple(types.Array(types.float64, 3, "C", readonly=r) for r in (False, True))
 _READ_BOOL2 = tuple(types.Array(types.boolean, 2, "C", readonly=r) for r in (False, True))
 _READ_BOOL1 = tuple(types.Array(types.boolean, 1, "C", readonly=r) for r in (False, True))
-_READ_F64_2 = tuple(types.Array(types.float64, 2, "C", readonly=r) for r in (False, True))
+_READ_LOO = tuple(types.Array(types.float32, 3, "C", readonly=r) for r in (False, True))
 a64 = types.float64[:, :, ::1]
 a32 = types.float32[:, :, ::1]
 bo = types.boolean[:, ::1]
@@ -37,19 +40,19 @@ bo = types.boolean[:, ::1]
 
 @kernel(
     overloads=tuple(
-        (f64, b2, b1, q, types.float64, a64, a32, bo)
+        (f64, b2, b1, q, types.float64, types.float64, a64, a32, bo)
         for f64 in _READ_F64
         for b2 in _READ_BOOL2
         for b1 in _READ_BOOL1
-        for q in _READ_F64_2
+        for q in _READ_LOO
     ),
     parallel=True,
     cache=True,
     nogil=True,
 )
-def _fill_views(likelihoods, observed, kept, cohort, epsilon, neutral, scoring, seen):
+def _fill_views(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring, seen):
     """Write the float64 centred view (module docstring), its float32 copy and observed & kept in one pass over the
-    cells; cohort float64[L, 3] the sites' cohort genotype frequencies, epsilon the outlier rate."""
+    cells; cohort float32[N, L, 2] the leave-one-out homozygote frequencies, epsilon the outlier rate."""
     samples, sites, _ = likelihoods.shape
     keep = 1.0 - epsilon
     for sample in prange(samples):
@@ -64,9 +67,11 @@ def _fill_views(likelihoods, observed, kept, cohort, epsilon, neutral, scoring, 
             l0 = likelihoods[sample, site, 0]
             l1 = likelihoods[sample, site, 1]
             l2 = likelihoods[sample, site, 2]
-            background = cohort[site, 0] * l0 + cohort[site, 1] * l1 + cohort[site, 2] * l2
+            q0, q2 = np.float64(cohort[sample, site, 0]), np.float64(cohort[sample, site, 1])
+            background = q0 * l0 + ((1.0 - q0) - q2) * l1 + q2 * l2
+            retained = misread_unordered(l0, l1, l2, allele_misread)
             for genotype in range(3):
-                value = keep * likelihoods[sample, site, genotype] / background + epsilon
+                value = keep * retained[genotype] / background + epsilon
                 neutral[sample, site, genotype] = value
                 scoring[sample, site, genotype] = value
 
@@ -173,13 +178,15 @@ class AssemblyEvidence:
         counts=None,
         depth_keys=None,
         cohort,
+        loo,
         outlier_rate: float,
+        allele_misread: float = 0.0,
     ) -> AssemblyEvidence:
         """Build the exact centred views (module docstring) from normalised likelihoods, their observed flags, the
-        kept sites, the sites' cohort genotype frequencies ``cohort`` float64[L, 3] and the run's ``outlier_rate``."""
-        cohort = np.ascontiguousarray(cohort, dtype=np.float64)
+        kept sites, the compact leave-one-out laws ``loo`` and the run's ``outlier_rate``."""
+        loo = np.ascontiguousarray(loo, dtype=np.float32)
         epsilon = float(outlier_rate)
-        if cohort.shape != (likelihoods.shape[1], 3) or not 0.0 <= epsilon < 1.0:
+        if loo.shape != (*likelihoods.shape[:2], 2) or not 0.0 <= epsilon < 1.0:
             raise ValueError("assembly evidence needs every site's cohort genotype frequencies and a rate in [0, 1)")
         # The observed flags of the views are observed & kept: with every site kept they ARE the input flags, which
         # are then borrowed read-only instead of copied ([N, L] bool; 4.20 borrowed them on the same condition).
@@ -200,8 +207,9 @@ class AssemblyEvidence:
                     values,
                     np.ascontiguousarray(observed[first:stop]),
                     kept_c,
-                    cohort,
+                    loo[first:stop],
                     epsilon,
+                    allele_misread,
                     neutral[first:stop],
                     scoring[first:stop],
                     np.empty((stop - first, likelihoods.shape[1]), dtype=np.bool_) if borrow else seen[first:stop],
@@ -222,18 +230,18 @@ class AssemblyEvidence:
         scoring = np.empty(likelihoods.shape, dtype=np.float32)
         if borrow:
             # one sample-parallel call; its flags output is transient (the views keep the borrowed input flags)
-            _fill_views(likelihoods, observed, kept, cohort, epsilon, neutral, scoring, np.empty(observed.shape, np.bool_))
+            _fill_views(likelihoods, observed, kept, loo, epsilon, allele_misread, neutral, scoring, np.empty(observed.shape, np.bool_))
             seen = _borrowed(observed)
         else:
             seen = np.empty(observed.shape, dtype=np.bool_)
-            _fill_views(likelihoods, observed, kept, cohort, epsilon, neutral, scoring, seen)
+            _fill_views(likelihoods, observed, kept, loo, epsilon, allele_misread, neutral, scoring, seen)
         for array in (neutral, scoring) if borrow else (neutral, scoring, seen):
             declare_immutable(array)  # owned and filled once
         return cls(np.asarray(positions), neutral, scoring, seen, kept, str(identity), depth_keys, cohort=cohort)
 
     @classmethod
     def from_contig(
-        cls, evidence, identity: str, *, outlier_rate: float, counts=None, depth_keys=None
+        cls, evidence, identity: str, *, outlier_rate: float, allele_misread: float = 0.0, counts=None, depth_keys=None
     ) -> AssemblyEvidence:
         """Mask founder-excluded samples before hashing exact observed total depths; ``outlier_rate`` the run's rate
         before the calibration barrier."""
@@ -249,7 +257,8 @@ class AssemblyEvidence:
             counts=counts,
             depth_keys=depth_keys,
             cohort=evidence.cohort_frequencies,
-            outlier_rate=outlier_rate,
+            loo=evidence.loo_frequencies,
+            outlier_rate=outlier_rate, allele_misread=allele_misread,
         )
 
 
@@ -268,7 +277,9 @@ class AssemblyEvidenceSource:
     identity: str
     depth_keys: tuple[bytes, ...] | None
     cohort: NDArray[np.float64]
+    loo: NDArray[np.float32]
     outlier_rate: float
+    allele_misread: float = 0.0
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -282,5 +293,6 @@ class AssemblyEvidenceSource:
             self.identity,
             depth_keys=self.depth_keys,
             cohort=self.cohort,
-            outlier_rate=self.outlier_rate,
+            loo=self.loo,
+            outlier_rate=self.outlier_rate, allele_misread=self.allele_misread,
         )

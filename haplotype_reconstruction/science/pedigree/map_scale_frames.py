@@ -33,7 +33,7 @@ import numpy as np
 
 from ..painting import api as painting_hmm
 from .map_scale_chains import frame_loglik, target_loglik, target_posterior
-from .map_scale_operators import FrameOperators, full_sib, join_emissions
+from .map_scale_operators import FrameOperators, dense_join, full_sib
 from .map_scale_kernels import (
     pair_alternative_loglik,
     pair_fullsib_loglik,
@@ -103,7 +103,7 @@ class Frames:
         offsets = np.zeros(len(self.positions) + 1, np.int64)
         offsets[1:] = np.cumsum([len(p) for p in self.positions])
         pos = np.ascontiguousarray(np.concatenate(self.positions), dtype=np.float64)
-        em = join_emissions(self.emissions)
+        em = dense_join(self.emissions)
         entry = np.ascontiguousarray(np.concatenate(self.entry), dtype=np.float64)
         return offsets, pos, em, entry
 
@@ -170,9 +170,15 @@ def component_input(contig: int, centers, local_keys, eligible, classes, status,
                           np.ascontiguousarray(key), np.ascontiguousarray(keys), cand1, cand2, packed, int(n_states))
 
 
+from ..shared.cohort import gather_laws
+from ..shared.observation import background_likelihoods
+
+
 def packed_emissions(
     component, painting_parameters, robustness_epsilon, evidence, rows: np.ndarray, site_correlation: float,
     map_work=map,
+    allele_misread: float = 0.0,
+    *, cohort,
 ) -> np.ndarray:
     """Packed binned log emissions [len(rows), S (S + 1) / 2, B] of ``rows`` at ``site_correlation``, recomputed from
     the contig evidence as painting computes them (binned emissions over the component's selected sites, divided by
@@ -193,7 +199,8 @@ def packed_emissions(
     def row_emissions(k):
         row = int(rows[k])
         gl, observed = painting_hmm.gather_sites(evidence.likelihoods, evidence.observed, sites, slice(row, row + 1))
-        gl = painting_hmm.mix_window(gl, evidence.cohort_frequencies[sites], robustness_epsilon)
+        background = background_likelihoods(gl, gather_laws(cohort, sites, slice(row, row + 1)))
+        gl = painting_hmm.mix_window(gl, background, robustness_epsilon, allele_misread)
         em = painting_hmm.binned_emissions(gl, observed, alt, states.background_frequency, bins.starts, bins.stops,
                                            log_floor=painting_parameters.emission_log_floor)
         em /= painting_hmm.design_effect(
@@ -412,7 +419,8 @@ def pair_guard(components: Sequence[ComponentInput], families: Families, p: MapS
     return GuardResult(active, tuple(sorted(excluded)), (), (), counts)
 
 
-def target_guard(frames: Frames, em25s, prev: GuardResult, iteration: int, p: MapScaleParameters) -> GuardResult:
+def target_guard(frames: Frames, em25s, prev: GuardResult, iteration: int, p: MapScaleParameters, *,
+                 claim_threads=lambda: None) -> GuardResult:
     """One target test on frames of the current members, in original component and family order."""
     if not len(frames):
         return prev
@@ -427,7 +435,8 @@ def target_guard(frames: Frames, em25s, prev: GuardResult, iteration: int, p: Ma
     pos = np.ascontiguousarray(np.concatenate(frames.positions))
     entry = np.ascontiguousarray(np.concatenate(frames.entry))
     # the 25-symbol matrices are joined one family at a time (memory: 26 C^2 values per frame)
-    em5 = join_emissions(frames.emissions)
+    em5 = dense_join(frames.emissions)
+    claim_threads()
     ll4 = frame_loglik(offsets, pos, em5, entry, r_coarse, deltas)
     del em5
     famk = np.asarray(frames.family)
@@ -439,7 +448,9 @@ def target_guard(frames: Frames, em25s, prev: GuardResult, iteration: int, p: Ma
         sub_off = np.zeros(len(idx) + 1, np.int64)
         sub_off[1:] = np.cumsum([offsets[k + 1] - offsets[k] for k in idx])
         sel = np.concatenate([np.arange(offsets[k], offsets[k + 1]) for k in idx])
-        em25 = join_emissions([em25s[k] for k in idx])      # rows: sel's frames
+        em25 = None     # free the previous family's dense block first: one live block at a time
+        em25 = dense_join([em25s[k] for k in idx])      # rows: sel's frames
+        claim_threads()
         rl = target_loglik(sub_off, np.ascontiguousarray(pos[sel]), em25, np.ascontiguousarray(entry[sel]),
                            float(rf), float(deltas[di]), ein, eout)
         tn = names[idx]
@@ -455,6 +466,7 @@ def target_guard(frames: Frames, em25s, prev: GuardResult, iteration: int, p: Ma
                 local_t = np.concatenate([np.arange(sub_off[j], sub_off[j + 1]) for j in np.flatnonzero(m)])
                 so = np.zeros(int(m.sum()) + 1, np.int64)
                 so[1:] = np.cumsum([offsets[k + 1] - offsets[k] for k in idx[m]])
+                claim_threads()
                 share = float(np.mean(target_posterior(so, np.ascontiguousarray(pos[sel_t]),
                                                        em25[local_t],
                                                        np.ascontiguousarray(entry[sel_t]), float(rf),

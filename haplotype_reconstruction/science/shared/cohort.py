@@ -1,25 +1,20 @@
-"""Cohort genotype frequencies of every site: the outlier law of the observation model (4.21; science.shared.observation).
+"""Evidence and painting cohort genotype laws for the observation redraw.
 
-The observation model of every stage mixes a model's genotype law with the site's cohort
-genotype frequencies q_s: the law of a genotype drawn from the cohort at the site, without a Hardy-Weinberg assumption
-(an experimental cross is not in Hardy-Weinberg equilibrium), estimated by pseudocount-smoothed EM over the observed
-samples' normalised genotype likelihoods:
+At each site, evidence estimates an unconstrained dosage law by EM over the
+observed libraries in the founder view. The update adds COHORT_PRIOR per
+class, giving the MAP estimate under a Dirichlet(1 + COHORT_PRIOR) prior.
+The production law reruns the same update excluding each scored library,
+starting at the full-cohort solution. A library outside the founder view
+or unobserved at this site already has no contribution to remove.
 
-    q <- (sum_n post_n + a) / (n_observed + 3 a),    post_n(g) = q(g) L_n(g) / sum_h q(h) L_n(h)
-
-with a = COHORT_PRIOR pseudo-observations per genotype, started at the uniform law and iterated to COHORT_TOLERANCE (at
-most COHORT_MAX_ITERATIONS). At its fixed point this is the penalised-likelihood (MAP) estimate under a Dirichlet(a + 1)
-prior, not the exact posterior mean under Dirichlet(a): the pseudocounts keep every frequency positive (no clip) and move
-a frequency by at most 2 a / (n_observed + 3 a). Unobserved cells carry no information and are left out; a site no
-sample observes has the uniform law. The population is the caller's: the evidence stage fits q over the founder view
-(samples the evidence QC withholds from founder construction do not contribute), and every stage reads that one stored
-law, including for the withheld samples. q is an empirical-Bayes quantity that includes the scored samples: it is not an
-independent null. A sample's own contribution matters on the log scale for a genotype only it carries (with sharp
-likelihoods q = 1.5 / (N + 1.5) with it, 0.5 / (N + 0.5) without: about 1.1 nats of log B at N = 40); held-out
-scores (the observation pilot) read this q, a disclosed leak.
+A painting instead supplies its posterior dosage law for every library,
+including libraries without reads at the site. Averaging the other
+libraries' laws needs neither an evidence EM nor pseudo-counts.
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 import numpy as np
 from numba import types
@@ -28,84 +23,159 @@ from ...contracts.likelihoods import gather_likelihoods, likelihood_window_sites
 from ...contracts.observations import gather_observed
 from ...core.kernels import kernel
 
-__all__ = ["cohort_genotype_frequencies", "COHORT_PRIOR", "COHORT_MAX_ITERATIONS", "COHORT_TOLERANCE"]
-
 COHORT_PRIOR = 0.5
-"""Pseudo-observations per genotype class added at every EM update (module docstring): no class has zero frequency, so
-the outlier law needs no clip; with N observed samples a class frequency moves by at most 0.5 / (N + 1.5)."""
+"""Pseudo-observations per genotype class, preserving a positive law even with no observations."""
 COHORT_MAX_ITERATIONS = 500
-"""Upper bound on the EM updates of one site (iterations); the tolerance ends every fit first in practice."""
+"""Upper bound on the EM updates of one site (iterations)."""
 COHORT_TOLERANCE = 1e-10
-"""EM stops when the L1 change of a site's three frequencies falls below this (probability)."""
+"""Stop when the L1 change in the three probabilities falls below this value."""
 
-_F2 = types.Array(types.float64, 2, "C")
-_F3 = types.Array(types.float64, 3, "C")
+_F = types.float64
+_I = types.int64
+_F2 = types.Array(_F, 2, "C")
+_F3 = types.Array(_F, 3, "C")
 _B2 = types.Array(types.boolean, 2, "C")
+_LOO = types.Array(types.float32, 3, "A")
 
 
-@kernel(overloads=((_F3, _B2, types.float64, types.int64, types.float64, _F2),), cache=True, nogil=True)
-def _fit_sites(likelihoods, observed, prior, iterations, tolerance, out):
-    """EM of every site's genotype frequencies (likelihoods [N, W, 3], observed [N, W]) into out [W, 3]."""
-    samples, width = observed.shape
-    post = np.zeros(3)
-    for s in range(width):
-        q0 = 1.0 / 3.0
-        q1 = 1.0 / 3.0
-        q2 = 1.0 / 3.0
-        count = 0
-        for n in range(samples):
-            if observed[n, s]:
-                count += 1
-        if count == 0:
-            out[s, 0] = q0
-            out[s, 1] = q1
-            out[s, 2] = q2
-            continue
-        for _ in range(iterations):
-            post[0] = 0.0
-            post[1] = 0.0
-            post[2] = 0.0
-            for n in range(samples):
-                if not observed[n, s]:
-                    continue
-                l0 = likelihoods[n, s, 0]
-                l1 = likelihoods[n, s, 1]
-                l2 = likelihoods[n, s, 2]
-                total = l0 + l1 + l2
-                if total <= 0.0:
-                    continue
-                w0 = q0 * l0
-                w1 = q1 * l1
-                w2 = q2 * l2
-                z = w0 + w1 + w2
-                if z <= 0.0:
-                    continue
-                post[0] += w0 / z
-                post[1] += w1 / z
-                post[2] += w2 / z
-            denominator = count + 3.0 * prior
-            n0 = (post[0] + prior) / denominator
-            n1 = (post[1] + prior) / denominator
-            n2 = (post[2] + prior) / denominator
-            change = abs(n0 - q0) + abs(n1 - q1) + abs(n2 - q2)
-            q0 = n0
-            q1 = n1
-            q2 = n2
-            if change < tolerance:
+@kernel(overloads=((_F2, _I, _F, _F, _F, _F),), cache=True, nogil=True)
+def _simplex_loss(rows, count, prior, q0, q1, q2):
+    loss = -prior * (np.log(q0) + np.log(q1) + np.log(q2))
+    for n in range(count):
+        loss -= np.log(q0 * rows[n, 0] + q1 * rows[n, 1] + q2 * rows[n, 2])
+    return loss
+
+
+@kernel(overloads=((_F2, _I, _F, _F, _F, _F, _F),), cache=True, nogil=True)
+def _simplex_map(rows, count, prior, tolerance, q0, q1, q2):
+    """Damped Newton on two free probabilities of the strictly convex negative log posterior."""
+    loss = _simplex_loss(rows, count, prior, q0, q1, q2)
+    for _ in range(100):
+        h22 = prior / (q2 * q2)
+        h00, h01, h11 = prior / (q0 * q0) + h22, h22, prior / (q1 * q1) + h22
+        g0, g1 = prior / q2 - prior / q0, prior / q2 - prior / q1
+        for n in range(count):
+            l0, l1, l2 = rows[n]
+            inv = 1.0 / (q0 * l0 + q1 * l1 + q2 * l2)
+            a, b = (l0 - l2) * inv, (l1 - l2) * inv
+            g0 -= a
+            g1 -= b
+            h00 += a * a
+            h01 += a * b
+            h11 += b * b
+        determinant = h00 * h11 - h01 * h01
+        step0 = (h01 * g1 - h11 * g0) / determinant
+        step1 = (h01 * g0 - h00 * g1) / determinant
+        step2 = -step0 - step1
+        if abs(step0) + abs(step1) + abs(step2) <= tolerance:
+            return q0, q1, q2
+        scale = 1.0
+        if step0 < 0:
+            scale = min(scale, -0.99 * q0 / step0)
+        if step1 < 0:
+            scale = min(scale, -0.99 * q1 / step1)
+        if step2 < 0:
+            scale = min(scale, -0.99 * q2 / step2)
+        slope = g0 * step0 + g1 * step1
+        slack = 8 * np.finfo(np.float64).eps * max(1.0, abs(loss))
+        while scale > 1e-12:
+            p0, p1, p2 = q0 + scale * step0, q1 + scale * step1, q2 + scale * step2
+            trial = _simplex_loss(rows, count, prior, p0, p1, p2)
+            if trial <= loss + 1e-4 * scale * slope + slack:
+                q0, q1, q2, loss = p0, p1, p2, trial
                 break
-        out[s, 0] = q0
-        out[s, 1] = q1
-        out[s, 2] = q2
+            scale *= 0.5
+        else:
+            break
+    raise ValueError("evidence simplex MAP failed to converge")
 
 
-def cohort_genotype_frequencies(likelihoods, observed, n_sites: int, *, excluded=None, map_work=map) -> np.ndarray:
-    """float64 [L, 3] cohort genotype frequencies of every site (module docstring) of a dense, coded or windowed
-    likelihood source and its observation flags; ``excluded`` (bool [N]) leaves samples out (the evidence stage's
-    QC-flagged libraries: the cohort is the founder view). Windows of sites are independent and run on ``map_work``
-    (ordered; one CPU each); the values do not depend on the window size."""
+@kernel(overloads=((_F2, _I, _I, _F, _I, _F, _F, _F, _F),), cache=True, nogil=True)
+def _fit_site(rows, count, omit, prior, iterations, tolerance, q0, q1, q2):
+    """One EM trajectory on compact observed rows; omit is count for the full fit."""
+    denominator = count - (omit < count) + 3.0 * prior
+    # Swap the omitted row past the scan, then restore it for the next fit.
+    last = count - 1
+    if omit < count:
+        for g in range(3):
+            rows[omit, g], rows[last, g] = rows[last, g], rows[omit, g]
+        last -= 1
+    capped = True
+    for _ in range(iterations):
+        post0, post1, post2 = prior, prior, prior
+        for n in range(last + 1):
+            w0 = q0 * rows[n, 0]
+            w1 = q1 * rows[n, 1]
+            w2 = q2 * rows[n, 2]
+            z = w0 + w1 + w2
+            inv = 1.0 / z
+            post0 += w0 * inv
+            post1 += w1 * inv
+            post2 += w2 * inv
+        n0, n1, n2 = post0 / denominator, post1 / denominator, post2 / denominator
+        change = abs(n0 - q0) + abs(n1 - q1) + abs(n2 - q2)
+        q0, q1, q2 = n0, n1, n2
+        if change < tolerance:
+            capped = False
+            break
+    if capped:
+        q0, q1, q2 = _simplex_map(rows, last + 1, prior, tolerance, q0, q1, q2)
+    if omit < count:
+        for g in range(3):
+            rows[omit, g], rows[count - 1, g] = rows[count - 1, g], rows[omit, g]
+    return q0, q1, q2, capped
+
+
+@kernel(overloads=((_F3, _B2, _I, _F2, types.Array(_I, 1, "C")),), cache=True, nogil=True)
+def _observed_rows(likelihoods, observed, site, rows, index):
+    """Gather a site's observed rows once for all EM trajectories."""
+    count = 0
+    for n in range(len(rows)):
+        index[n] = -1
+        if observed[n, site]:
+            rows[count] = likelihoods[n, site]
+            # A zero row carries no information about the genotype probabilities.
+            if rows[count, 0] + rows[count, 1] + rows[count, 2] > 0.0:
+                index[n] = count
+                count += 1
+    return count
+
+
+@kernel(overloads=tuple((_F3, _B2, _F, _I, _F, _F2, out) for out in
+                        (types.none, _LOO, types.Array(types.float32, 3, "C"))), cache=True, nogil=True)
+def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
+    """Fill full and optional leave-one-out laws for an independent site window."""
+    samples, width = observed.shape
+    rows = np.empty((samples, 3), dtype=np.float64)
+    index = np.empty(samples, dtype=np.int64)
+    full_caps, loo_caps, loo_fits = 0, 0, 0
+    for site in range(width):
+        count = _observed_rows(likelihoods, observed, site, rows, index)
+        q0, q1, q2, capped = _fit_site(rows, count, count, prior, iterations, tolerance, 1 / 3, 1 / 3, 1 / 3)
+        full_caps += capped
+        full[site, 0], full[site, 1], full[site, 2] = q0, q1, q2
+        if loo is not None:
+            for n in range(samples):
+                if index[n] >= 0:
+                    p0, _, p2, capped = _fit_site(rows, count, index[n], prior, iterations, tolerance, q0, q1, q2)
+                    loo_caps += capped
+                else:
+                    p0, p2 = q0, q2
+                loo[n, site, 0], loo[n, site, 1] = p0, p2
+            loo_fits += count
+    return full_caps, loo_caps, loo_fits
+
+
+def _fit_sites(likelihoods, observed, prior, iterations, tolerance, out):
+    """The full-cohort EM, also used by the brute-force leave-one-out reference."""
+    _fit_window(likelihoods, observed, prior, iterations, tolerance, out, None)
+
+
+def _frequencies(likelihoods, observed, n_sites, excluded, map_work, loo, diagnostics=None):
     keep = None if excluded is None or not np.any(excluded) else ~np.asarray(excluded, dtype=np.bool_)
     width = likelihood_window_sites(likelihoods) if not isinstance(likelihoods, np.ndarray) else 4096
     windows = [(start, min(n_sites, start + width)) for start in range(0, n_sites, width)]
+    full = np.empty((n_sites, 3), dtype=np.float64)
 
     def window(bounds):
         start, stop = bounds
@@ -113,10 +183,118 @@ def cohort_genotype_frequencies(likelihoods, observed, n_sites: int, *, excluded
         gl = np.ascontiguousarray(gather_likelihoods(likelihoods, columns), dtype=np.float64)
         seen = np.ascontiguousarray(gather_observed(observed, columns), dtype=np.bool_)
         if keep is not None:
-            seen &= keep[:, None]
-        out = np.empty((stop - start, 3), dtype=np.float64)
-        _fit_sites(gl, seen, float(COHORT_PRIOR), int(COHORT_MAX_ITERATIONS), float(COHORT_TOLERANCE), out)
-        return out
+            seen = np.ascontiguousarray(seen & keep[:, None])
+        return _fit_window(
+            gl, seen, COHORT_PRIOR, COHORT_MAX_ITERATIONS, COHORT_TOLERANCE,
+            full[start:stop], None if loo is None else loo[:, start:stop],
+        )
 
-    parts = list(map_work(window, windows))
-    return np.concatenate(parts, axis=0) if parts else np.zeros((0, 3), dtype=np.float64)
+    # Workers have disjoint windows and write directly into the contig output.
+    full_caps, loo_caps, loo_fits = 0, 0, 0
+    for full_count, loo_count, fits in map_work(window, windows):
+        full_caps += full_count
+        loo_caps += loo_count
+        loo_fits += fits
+    if diagnostics is not None:
+        diagnostics.update(full_fits=n_sites, loo_fits=loo_fits, full_em_capped=full_caps, loo_em_capped=loo_caps)
+    return full
+
+
+def cohort_genotype_frequencies(likelihoods, observed, n_sites: int, *, excluded=None, map_work=map) -> np.ndarray:
+    """Full-cohort float64[L, 3] genotype law, used by reference comparisons."""
+    return _frequencies(likelihoods, observed, n_sites, excluded, map_work, None)
+
+
+def leave_one_out_frequencies(
+    likelihoods, observed, n_sites: int, *, excluded=None, map_work=map, full_cohort: bool = False,
+    diagnostics: dict | None = None,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Exact evidence leave-one-out laws float32[N, L, 2], storing dosages 0 and 2."""
+    loo = np.empty((likelihoods.shape[0], n_sites, 2), dtype=np.float32)
+    full = _frequencies(likelihoods, observed, n_sites, excluded, map_work, loo, diagnostics)
+    return (full, loo) if full_cohort else loo
+
+
+def dosage_frequencies(homozygotes: np.ndarray) -> np.ndarray:
+    """Expand the two stored homozygote probabilities in float64 at a bounded window."""
+    p0, p2 = np.moveaxis(np.asarray(homozygotes, dtype=np.float64), -1, 0)
+    return np.stack((p0, np.maximum(0.0, (1.0 - p0) - p2), p2), axis=-1)
+
+
+def dosage_window(source, left: int, right: int) -> np.ndarray:
+    """Borrow or compute a sample's three dosage columns over one window."""
+    if source is None:
+        return np.full((right - left, 3), 1.0 / 3.0)
+    if callable(source):
+        return source(left, right)
+    return np.ascontiguousarray(source[left:right])
+
+
+def gather_laws(source, columns, samples=slice(None)):
+    """Read compact dosage laws in the caller's sample and marker order."""
+    if isinstance(source, np.ndarray):
+        if isinstance(samples, slice):
+            return source[samples, columns]
+        return source[np.asarray(samples)[:, None], np.asarray(columns)[None, :]]
+    return source.gather(samples, columns)
+
+
+@dataclass(frozen=True)
+class CohortColumns:
+    """Borrow a cohort and expose a local marker axis without copying its laws."""
+
+    source: object
+    columns: np.ndarray
+
+    def gather(self, samples, columns):
+        return gather_laws(self.source, self.columns[columns], samples)
+
+
+@dataclass(frozen=True)
+class GenotypePredictions:
+    sites: np.ndarray
+    own: np.ndarray
+    sums: np.ndarray
+
+
+@dataclass(frozen=True)
+class PaintingCohort:
+    """Painting leave-one-out with the exact evidence law on uncovered markers."""
+
+    evidence: np.ndarray
+    predictions: tuple[GenotypePredictions, ...]
+
+    def gather(self, samples, columns):
+        selected = tuple(np.searchsorted(piece.sites, columns) for piece in self.predictions)
+        result = None
+        for piece, index in zip(self.predictions, selected, strict=True):
+            found = index < len(piece.sites)
+            found[found] = piece.sites[index[found]] == columns[found]
+            if not np.any(found):
+                continue
+            use = index[found]
+            own = gather_laws(piece.own, use, samples)
+            predicted = painting_leave_one_out(own, piece.sums[use], len(piece.own))
+            if np.all(found):
+                return predicted
+            if result is None:
+                result = np.array(gather_laws(self.evidence, columns, samples), dtype=np.float64, copy=True)
+            result[:, found] = predicted
+        return gather_laws(self.evidence, columns, samples) if result is None else result
+
+
+def painting_cohort(painting, evidence_positions, evidence_laws):
+    """Use the finished painting's predictions, including those of libraries without reads."""
+    pieces = tuple(
+        GenotypePredictions(
+            np.searchsorted(evidence_positions, component.states.positions), component.genotype_laws,
+            component.genotype_laws.sum(axis=0, dtype=np.float64),
+        )
+        for component in painting.components if component.genotype_laws is not None
+    )
+    return PaintingCohort(evidence_laws, pieces)
+
+
+def painting_leave_one_out(own: np.ndarray, total: np.ndarray, samples: int) -> np.ndarray:
+    """Use the sum of predicted dosage laws at each site to exclude the scored library."""
+    return (total - own) / (samples - 1)

@@ -608,7 +608,7 @@ def _phase_costs(prepared: PreparedRun, resolved: ResolvedConfiguration) -> dict
     return costs
 
 
-def _model_actions(prepared, resolved, cut, *, outputs=None, ties=None, divisor_gather=False, divisor_by_fold=None):
+def _model_actions(prepared, resolved, cut, *, outputs=None, ties=None, divisor_gather=False):
     """Bind the stage-owned factories for the selected graph cut."""
     import importlib
 
@@ -643,9 +643,7 @@ def _model_actions(prepared, resolved, cut, *, outputs=None, ties=None, divisor_
             module = importlib.import_module("haplotype_reconstruction." + STAGES[key.stage].tasks)
             bound = selected if key.stage in ANALYSIS_STAGES else context
             if key.stage == "calibration_divisor":
-                # A read-state fold shares its builder across concurrent candidate fits.
-                by_fold = True if divisor_by_fold is None else divisor_by_fold
-                actions[key] = module.task(key, bound, gather_only=divisor_gather, by_fold=by_fold)
+                actions[key] = module.task(key, bound, gather_only=divisor_gather)
             elif key.stage == "pedigree":
                 actions[key] = module.task(key, bound, gather_only=cut.step == "pedigree.gather")
             else:
@@ -936,7 +934,6 @@ def execute(
     calibration_fold: int | None = None,
     calibration_divisor: float | None = None,
     list_divisor_fits: bool = False,
-    divisor_by_fold: bool | None = None,
     tie_reverse: bool = False,
     tie_keep: tuple[str, ...] = (),
     tie_census: Path | None = None,
@@ -1002,7 +999,7 @@ def execute(
 
         assert resolved is not None
         plan = divisor_plan(location(prepared.paths.checkpoints, resolved.analysis), resolved, prepared.genetic_maps)
-        print(json.dumps(divisor_fit_plan(plan, resolved, default_by_fold=False)))
+        print(json.dumps(divisor_fit_plan(plan, resolved)))
         return RunResult("complete", "divisor", tuple(plan[2]))
     if resolved is not None:
         if command == "phase" and contig not in resolved.analysis.included:
@@ -1073,7 +1070,6 @@ def execute(
         actions = _model_actions(
             prepared, resolved, cut, outputs=output_actions, ties=ties,
             divisor_gather=command == "calibrate" and calibration_stage == "divisor",
-            divisor_by_fold=divisor_by_fold,
         )
         tasks = bind_report_tasks(bind_tasks(graph, cut, actions, completed=completed))
         # the contigs' size estimates (sites x samples) also order and weight the chromosome chains:

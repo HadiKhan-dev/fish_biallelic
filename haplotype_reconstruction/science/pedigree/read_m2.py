@@ -8,13 +8,16 @@ import numpy as np
 from numba import prange, types
 
 from ...core.kernels import bounded_team, kernel
+from ..painting.api import configuration_weights
 from .certificates import dense_bridges
 from .forward import _SMALLEST_NORMAL
 from .kernels.read_layout import _F32_3, _F64_1, _F64_2, _F64_3, _F64_4, _I64_1, _I64_2, _reset
+from .read_gaps import apply_gap
 from .read_transfer import move_gap
 
 _I = types.int64
 _BOOL_1 = types.Array(types.boolean, 1, "C")
+_BOOL_2 = types.Array(types.boolean, 2, "C")
 _RO_GL = types.Array(types.float64, 3, "C", readonly=True)
 _BRIDGES = (_F64_3,) * 5 + (_I64_2, _F64_2, types.Array(types.int8, 2, "C"))
 _NULL = (_F64_2, _F64_2, _F64_3)
@@ -53,18 +56,25 @@ def _word_codes(alt, sites, candidates, codes, founders, start, stop):
     return words, named, unique
 
 
-@kernel(overloads=((_F64_1, _F64_2, types.float64, types.float64),), inline="always")
-def _emission(out, corners, a, b):
+@kernel(overloads=((_F64_1, _F64_2, types.float64, types.float64, types.boolean),), inline="always")
+def _emission(out, corners, a, b, repeated_named):
     if (a == 0.0 or a == 1.0) and (b == 0.0 or b == 1.0):
         code = 2 * int(a) + int(b)
         for d in range(len(out)):
             out[d] = corners[code, d]
     else:
-        w00, w01 = (1.0 - a) * (1.0 - b), (1.0 - a) * b
-        w10, w11 = a * (1.0 - b), a * b
+        w00, w01, w10, w11 = configuration_weights(a, b, repeated_named)
         for d in range(len(out)):
             out[d] = (w00 * corners[0, d] + w01 * corners[1, d]
                       + w10 * corners[2, d] + w11 * corners[3, d])
+
+
+@kernel(overloads=((types.float64[:], types.float64, types.float64, types.boolean),), inline="always")
+def _scalar_emission(corners, a, b, repeated_named):
+    if (a == 0.0 or a == 1.0) and (b == 0.0 or b == 1.0):
+        return corners[2 * int(a) + int(b)]
+    w00, w01, w10, w11 = configuration_weights(a, b, repeated_named)
+    return w00 * corners[0] + w01 * corners[1] + w10 * corners[2] + w11 * corners[3]
 
 
 @kernel(overloads=((_F64_1, types.float64, types.float64),), inline="always")
@@ -110,17 +120,10 @@ def _regular(operator, base, count, classes, corners):
                     if value > 0.0:
                         small = min(small, value)
                     large = max(large, value)
-            if rows < cols:
-                own = rows - 1
-                persistence = np.float64(gap[own, own]) - np.float64(gap[own, own + 1])
-                if persistence < 0.0:
-                    return False
-                if persistence > 0.0:
-                    small = min(small, persistence)
             if not (0.0 < large < np.inf):
                 return False
             lower += min(0.0, math.log(small))
-            upper += max(0.0, math.log(large * classes))
+            upper += max(0.0, math.log(large * cols))
     # Leave headroom for normalization, rounding and the addition of selector cells.
     return lower >= -640.0 and upper <= 640.0
 
@@ -154,25 +157,11 @@ def _transpose_gap(current, moved, operator, site):
             for j in range(cols):
                 moved[i] += np.float64(gap[i, j]) * current[j]
     else:
-        own = rows - 1
-        foreign = 0.0
-        for j in range(own, len(current)):
-            foreign += current[j]
-        for i in range(own):
-            moved[i] = foreign * np.float64(gap[i, own])
-            for j in range(own):
-                moved[i] += np.float64(gap[i, j]) * current[j]
-        off = np.float64(gap[own, own + 1])
-        shared = foreign * off
-        for j in range(own):
-            shared += np.float64(gap[own, j]) * current[j]
-        persistence = np.float64(gap[own, own]) - off
-        for i in range(own, len(current)):
-            moved[i] = shared + persistence * current[i]
+        apply_gap(gap, current, moved, True)
     current[:] = moved
 
 
-_BANK = (_I64_2, _I64_2, _I64_2, _F64_1, _F64_3, _BOOL_1)
+_BANK = (_I64_2, _I64_2, _I64_2, _F64_1, _F64_3, _BOOL_1, _BOOL_2)
 _BANK_SIG = (
     _I64_2, _I64_2, _I64_1, _I64_1, _F64_2, _I64_1, _I64_1,
     _reset, _F32_3, _F32_3, *_BANK,
@@ -181,7 +170,7 @@ _BANK_SIG = (
 
 @kernel(overloads=tuple((gl, *_BANK_SIG) for gl in (_F64_3, _RO_GL)), cache=True, parallel=True, nogil=True)
 def _prepare_bank(gl, jobs, candidates, sites, offset, alt, read_offset, obs_offset, reset, operator, ratio,
-                  codes, dimensions, plans, values, corners, regular):
+                  codes, dimensions, plans, values, corners, regular, unresolved):
     """Build disjoint child-bin dictionaries and their ordered read products in parallel."""
     founders = alt.shape[0] - gl.shape[0]
     classes = ratio.shape[2]
@@ -195,19 +184,24 @@ def _prepare_bank(gl, jobs, candidates, sites, offset, alt, read_offset, obs_off
             for a in range(4):
                 g = (a + 1) // 2
                 scalar = 3.0 * gl[child, site, g]
+                factors[h, a, classes] = scalar
                 for d in range(classes if base >= 0 else 1):
                     factors[h, a, d] = scalar * np.float64(ratio[base + h, a, d]) if base >= 0 else scalar
         width = classes if base >= 0 else 1
         if not _regular(operator, base, count, width, factors):
             regular[j] = False
             continue
-        if not count:
+        begin, size, mode = plans[j]
+        if not count or mode == 0:
             continue
+        # Cache the product-law emissions by allele word. A repeated unresolved label needs its own law.
+        for label in range(founders):
+            for h in range(start, stop):
+                if 0.0 < alt[label, sites[h]] < 1.0:
+                    unresolved[j, label] = True
+                    break
         words, named, unique = _word_codes(alt, sites, candidates[j], codes[j], founders, start, stop)
         dimensions[j, 0], dimensions[j, 1] = named, unique
-        begin, size, mode = plans[j]
-        if mode == 0:
-            continue
         emission = np.empty(width)
         current, moved = np.empty(width), np.empty(width)
         # Retain one workspace across all word pairs of this child-bin.
@@ -224,7 +218,7 @@ def _prepare_bank(gl, jobs, candidates, sites, offset, alt, read_offset, obs_off
                     current[:] = 1.0
                     for h in range(count - 1, -1, -1):
                         site = sites[start + h]
-                        _emission(emission, factors[h], alt[words[a], site], alt[words[b], site])
+                        _emission(emission, factors[h], alt[words[a], site], alt[words[b], site], False)
                         for d in range(width):
                             current[d] *= emission[d]
                         _transpose_gap(current, moved, operator, base + h)
@@ -237,7 +231,7 @@ def _prepare_bank(gl, jobs, candidates, sites, offset, alt, read_offset, obs_off
                             bank[i, d] = 1.0 if i == d else 0.0
                     for h in range(count):
                         site = sites[start + h]
-                        _emission(emission, factors[h], alt[words[a], site], alt[words[b], site])
+                        _emission(emission, factors[h], alt[words[a], site], alt[words[b], site], False)
                         for d in range(enter):
                             _site_step(bank[d], moved, emission, operator, reset,
                                        base + h if base >= 0 else -1, enter if h == 0 else width,
@@ -445,12 +439,14 @@ _ROW_ARGS = (
 
 @kernel(overloads=(_ROW_ARGS,), cache=True, parallel=True, nogil=True)
 def _advance_rows(rows, parents, offsets, obs_offset, jobs, sites, read_offset, alt, reset, operator,
-                  codes, dimensions, plans, values, corners, regular, pi, initial, bridge, stay, alpha, beta,
-                  row_arm, column_arm, pivot, excursion, branch, null_diagonal, null_off, null_frequency,
+                  codes, dimensions, plans, values, corners, regular, unresolved, pi, initial, bridge, stay,
+                  alpha, beta, row_arm, column_arm, pivot, excursion, branch, null_diagonal, null_off, null_frequency,
                   first_bin, bins, piece, state, totals, pieces):
     """Independent trios, with continuous state over all stripes of their component."""
     states, classes = state.shape[1], state.shape[3]
     founders = states - 1
+    own = operator.shape[1] - 1
+    structured = operator.shape[1] != operator.shape[2]
     for r in prange(len(rows)):
         child, p, q = rows[r]
         local, slot_p, slot_q = parents[r]
@@ -491,12 +487,14 @@ def _advance_rows(rows, parents, offsets, obs_offset, jobs, sites, read_offset, 
                     v = b if b < founders else founders + slot_q
                     cell = current[a, b]
                     if stop > start:
-                        x, y = codes[j, u], codes[j, v]
                         pair = -1
-                        if x < named:
-                            pair = x * unique + y
-                        elif y < named:
-                            pair = named * unique + (x - named) * named + y
+                        repeated_named = a == b and a < founders
+                        if mode and not (repeated_named and unresolved[j, a]):
+                            x, y = codes[j, u], codes[j, v]
+                            if x < named:
+                                pair = x * unique + y
+                            elif y < named:
+                                pair = named * unique + (x - named) * named + y
                         if mode == 1 and pair >= 0:
                             table = values[begin + pair * size:begin + (pair + 1) * size]
                             for d in range(leave):
@@ -516,8 +514,17 @@ def _advance_rows(rows, parents, offsets, obs_offset, jobs, sites, read_offset, 
                                                        values[pos:pos + 4])
                                 else:
                                     site = sites[start + h]
-                                    _emission(emission[:width], corners[offsets[j] + h],
-                                              alt[word_p, site], alt[word_q, site])
+                                    first_alt, second_alt = alt[word_p, site], alt[word_q, site]
+                                    factors = corners[offsets[j] + h]
+                                    _emission(emission[:width], factors, first_alt, second_alt, repeated_named)
+                                    if carried and structured and (a < founders or b < founders):
+                                        scalar = _scalar_emission(
+                                            factors[:, classes], first_alt, second_alt, repeated_named,
+                                        )
+                                        if a < founders:
+                                            emission[own + a] = scalar
+                                        if b < founders:
+                                            emission[own + b] = scalar
                                 _site_step(cell, moved, emission, operator, reset,
                                            base + h if carried else -1, enter if h == 0 else width,
                                            leave if h == stop - start - 1 else width)
@@ -643,16 +650,22 @@ def _share_component(p, t, rows, axis, n_pieces, claim_threads):
             codes = np.empty((len(jobs), founders + parents.shape[1]), dtype=np.int64)
             dimensions = np.zeros((len(jobs), 2), dtype=np.int64)
             regular = np.ones(len(jobs), dtype=bool)
-            plans, values = _stripe_bank(jobs, np.repeat(parent_counts, width), founders, classes)
-            corners = np.empty((offsets[-1], 4, classes))
+            unresolved = np.zeros((len(jobs), founders), dtype=bool)
+            if t.read_operator.shape[1] == t.read_operator.shape[2]:
+                plans, values = _stripe_bank(jobs, np.repeat(parent_counts, width), founders, classes)
+            else:
+                # Allele words can share independent emissions, but the carried factor depends on label identity.
+                plans, values = np.zeros((len(jobs), 3), np.int64), np.empty(0)
+            corners = np.empty((offsets[-1], 4, classes + 1))
             claim_threads()
             with bounded_team(len(jobs)):
                 _prepare_bank(t.gl, jobs, candidates_here, t.site_index, offsets, alt, read_offset, obs_start,
                               t.read_reset, t.read_operator, t.read_ratio, codes, dimensions, plans, values,
-                              corners, regular)
+                              corners, regular, unresolved)
             with bounded_team(len(selected)):
                 _advance_rows(selected, parent_slots, offsets, obs_start, jobs, t.site_index, read_offset, alt,
                               t.read_reset, t.read_operator, codes, dimensions, plans, values, corners, regular,
+                              unresolved,
                               p.pi, t.read_initial, bridge, *bridge_args, t.null_diagonal, t.null_off,
                               t.null_frequency, b0, width, axis, state, totals[first:last], pieces[first:last])
         first = last

@@ -6,6 +6,7 @@ import numpy as np
 from numba import types
 
 from ...core.kernels import kernel
+from ..shared.observation import misread_unordered
 from ...core.numerics import log_add
 from .kernels import gauge_children_terms, slot_init, slot_label, slot_log_transition, subtree_terms
 from .parameters import IMPOSSIBLE_LOG_WEIGHT, POSTERIOR_LOG_FLOOR
@@ -124,6 +125,8 @@ _OVERLOADS = {
             types.float64,
             types.Array(types.float64, 2, "C", False, aligned=True),
             types.int64,
+            types.UniTuple(types.float64, 3),
+            types.float64,
         ),
     ),
     "site_posteriors": (
@@ -137,6 +140,7 @@ _OVERLOADS = {
             types.Array(types.float64, 2, "C", False, aligned=True),
             types.Array(types.int64, 2, "C", False, aligned=True),
             types.Array(types.float64, 2, "C", False, aligned=True),
+            types.float64,
         ),
         (
             types.Array(types.float64, 3, "C", False, aligned=True),
@@ -148,6 +152,7 @@ _OVERLOADS = {
             types.Array(types.float64, 2, "C", False, aligned=True),
             types.Array(types.int64, 2, "C", False, aligned=True),
             types.Array(types.float64, 2, "C", False, aligned=True),
+            types.float64,
         ),
     ),
     "site_calls": tuple(
@@ -468,14 +473,21 @@ def backward_to(beta_anchor, em, T0, T1, TG, lo, anchor, anchor_mask):
 
 
 @kernel(overloads=_OVERLOADS["_flip_pair"], cache=True, nogil=True)
-def _flip_pair(f1x, f1y, keep, epsilon, q0, q1, q2, g0, g1, g2, weight, out, i):
+def _flip_pair(f1x, f1y, keep, epsilon, q0, q1, q2, g0, g1, g2, weight, out, i, retained, allele_misread):
     """Adds weight x the ordered allele posterior of one label pair (P(homologue 0 carries allele 1) = f1x, homologue
     1: f1y), with independent per-homologue flips, given the site's reads to out[:, i] (site_posteriors' law; q0, q1,
     q2 the site's cohort genotype frequencies)."""
-    w00 = (keep * (1.0 - f1x) * (1.0 - f1y) + epsilon * q0) * g0
-    w01 = (keep * (1.0 - f1x) * f1y + epsilon * q1 / 2.0) * g1
-    w10 = (keep * f1x * (1.0 - f1y) + epsilon * q1 / 2.0) * g1
-    w11 = (keep * f1x * f1y + epsilon * q2) * g2
+    if allele_misread == 0.0:
+        w00 = (keep * (1.0 - f1x) * (1.0 - f1y) + epsilon * q0) * g0
+        w01 = (keep * (1.0 - f1x) * f1y + epsilon * q1 / 2.0) * g1
+        w10 = (keep * f1x * (1.0 - f1y) + epsilon * q1 / 2.0) * g1
+        w11 = (keep * f1x * f1y + epsilon * q2) * g2
+    else:
+        t0, t1, t2 = retained
+        w00 = keep * (1.0 - f1x) * (1.0 - f1y) * t0 + epsilon * q0 * g0
+        w01 = keep * (1.0 - f1x) * f1y * t1 + epsilon * q1 / 2.0 * g1
+        w10 = keep * f1x * (1.0 - f1y) * t1 + epsilon * q1 / 2.0 * g1
+        w11 = keep * f1x * f1y * t2 + epsilon * q2 * g2
     z = w00 + w01 + w10 + w11
     if z <= 0.0:
         return
@@ -487,7 +499,7 @@ def _flip_pair(f1x, f1y, keep, epsilon, q0, q1, q2, g0, g1, g2, weight, out, i):
 
 
 @kernel(overloads=_OVERLOADS["site_posteriors"], cache=True, nogil=True)
-def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state, own_flip):
+def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state, own_flip, allele_misread=0.0):
     """float64 [4, m]: ordered allele posteriors (00, 01, 10, 11) of each site under the release's site model.
 
     Given the bin's ordered label pair (x, y) (posterior P [B, S, S]) with panel alleles a_x, a_y (alleles [S, m]; a
@@ -529,6 +541,7 @@ def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state,
         g0 = float(gl[i, 0])
         g1 = float(gl[i, 1])
         g2 = float(gl[i, 2])
+        retained = misread_unordered(g0, g1, g2, allele_misread)
         q0 = cohort[i, 0]
         q1 = cohort[i, 1]
         q2 = cohort[i, 2]
@@ -560,7 +573,7 @@ def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state,
                 elif p != 0.0:
                     _flip_pair(
                         dx if ax == 0 else 1.0 - dx, dy if ay == 0 else 1.0 - dy, keep, epsilon, q0, q1, q2, g0, g1,
-                        g2, p, out, i
+                        g2, p, out, i, retained, allele_misread
                     )
         for x in range(S):
             dx = flip[x]
@@ -569,11 +582,15 @@ def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state,
             f1 = dx if alleles[x, i] == 0 else 1.0 - dx  # P(the flipped label's homologue carries allele 1)
             for c in range(2):
                 if side0[x, c] != 0.0:
-                    _flip_pair(f1, float(c), keep, epsilon, q0, q1, q2, g0, g1, g2, side0[x, c], out, i)
+                    _flip_pair(f1, float(c), keep, epsilon, q0, q1, q2, g0, g1, g2, side0[x, c], out, i, retained, allele_misread)
                 if side1[x, c] != 0.0:
-                    _flip_pair(float(c), f1, keep, epsilon, q0, q1, q2, g0, g1, g2, side1[x, c], out, i)
+                    _flip_pair(float(c), f1, keep, epsilon, q0, q1, q2, g0, g1, g2, side1[x, c], out, i, retained, allele_misread)
         for h in range(4):
             if mass[h] == 0.0:
+                continue
+            if allele_misread != 0.0:
+                _flip_pair(float(h // 2), float(h % 2), keep, epsilon, q0, q1, q2, g0, g1, g2,
+                           mass[h], out, i, retained, allele_misread)
                 continue
             w00 = (epsilon * q0 + (keep if h == 0 else 0.0)) * g0
             w01 = (epsilon * q1 / 2.0 + (keep if h == 1 else 0.0)) * g1

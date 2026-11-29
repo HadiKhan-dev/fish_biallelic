@@ -59,7 +59,7 @@ from ...science.selection.parameters import (
 )
 from ...science.selection.rounds import BlockSelection, BlockTask, block_task_bytes, select_task
 from ...science.selection.run import initial_tasks, round_tasks
-from ...science.shared.observation import mix_likelihoods
+from ...science.shared.observation import background_likelihoods, mix_likelihoods
 from ...store.progress import UnitProgress
 from ...store.protocol import ClaimBusy, claim
 from ...store.store import CheckpointStore
@@ -83,7 +83,7 @@ class FounderEvidence(Protocol):
     positions: np.ndarray
     likelihoods: np.ndarray | CodedLikelihoods
     observed: np.ndarray | PairArray
-    cohort_frequencies: np.ndarray
+    loo_frequencies: np.ndarray
 
 
 def _run_block(
@@ -93,6 +93,7 @@ def _run_block(
     scope: SelectionRecords | None,
     *,
     outlier_rate: float,
+    allele_misread: float = 0.0,
     reverse: bool,
     census_sink: CensusSink | None = None,
     threads: int = 1,
@@ -113,8 +114,8 @@ def _run_block(
                 evidence.likelihoods,
                 evidence.observed,
                 settings,
-                cohort=evidence.cohort_frequencies,
-                outlier_rate=outlier_rate,
+                cohort=evidence.loo_frequencies,
+                outlier_rate=outlier_rate, allele_misread=allele_misread,
                 reverse=reverse,
                 search_alleles_reversed=getattr(evidence, "search_alleles_reversed", False),
                 census_sink=census_sink,
@@ -148,6 +149,7 @@ def _run_blocks(
     scope: SelectionRecords | None,
     *,
     outlier_rate: float,
+    allele_misread: float = 0.0,
     reverse: bool,
     census_sink: CensusSink | None = None,
     threads: int = 1,
@@ -167,7 +169,7 @@ def _run_blocks(
                 settings,
                 evidence,
                 scope,
-                outlier_rate=outlier_rate,
+                outlier_rate=outlier_rate, allele_misread=allele_misread,
                 reverse=reverse,
                 census_sink=census_sink,
                 threads=max(1, int(current_budget().threads())),
@@ -204,6 +206,7 @@ def round_expansion(
     evidence: FounderEvidence,
     *,
     outlier_rate: float,
+    allele_misread: float = 0.0,
     scope: SelectionRecords | None = None,
     contig: str = "fixture",
     round_name: str = "initial",
@@ -297,7 +300,7 @@ def round_expansion(
                 _run_blocks,
                 args=(tuple(chunk), settings, evidence, scope),
                 kwargs=dict(
-                    outlier_rate=outlier_rate, reverse=reverse,
+                    outlier_rate=outlier_rate, allele_misread=allele_misread, reverse=reverse,
                     census_sink=census_sink, memo_scope=memo_scope,
                     retain_memos=retain_memos,
                 ),
@@ -336,6 +339,7 @@ def _run_refit(
     cohort: np.ndarray,
     *,
     outlier_rate: float,
+    allele_misread: float = 0.0,
     reverse: bool,
     census_sink: CensusSink | None = None,
     threads: int = 1,
@@ -350,7 +354,7 @@ def _run_refit(
                 assert saved is not None
                 return saved
             result = _run_refit(
-                task, likelihoods, observed, cohort, outlier_rate=outlier_rate,
+                task, likelihoods, observed, cohort, outlier_rate=outlier_rate, allele_misread=allele_misread,
                 reverse=reverse,
                 census_sink=census_sink, threads=threads,
             )
@@ -358,11 +362,10 @@ def _run_refit(
             return result
     # The component's mixed likelihoods (the run's outlier rate against the cohort law, science.shared.observation).
     gl = gather_likelihoods(likelihoods, task.columns)
-    local_cohort = cohort[task.columns]
+    background = background_likelihoods(gl, cohort[:, task.columns])
     if task.search_alleles_reversed:
         gl = gl[..., ::-1]
-        local_cohort = local_cohort[:, ::-1]
-    gl = mix_likelihoods(gl, local_cohort, outlier_rate)
+    gl = mix_likelihoods(gl, background, outlier_rate, allele_misread)
     seen = np.ascontiguousarray(observed[:, task.columns])
     with thread_team(default=threads):
         output = refit_component(
@@ -442,6 +445,7 @@ def context_expansion(
     parameters: SelectionParameters,
     *,
     outlier_rate: float,
+    allele_misread: float = 0.0,
     scope: SelectionRecords | None = None,
     contig: str = "fixture",
     round_name: str = "l1",
@@ -476,9 +480,9 @@ def context_expansion(
         Task(
             TaskKey("selection", f"refit:{spec.index:06d}", contig, round_name),
             _run_refit,
-            args=(spec, evidence.likelihoods, observed, evidence.cohort_frequencies),
+            args=(spec, evidence.likelihoods, observed, evidence.loo_frequencies),
             kwargs=dict(
-                outlier_rate=outlier_rate, reverse=reverse, census_sink=census_sink,
+                outlier_rate=outlier_rate, allele_misread=allele_misread, reverse=reverse, census_sink=census_sink,
                 scope=scope,
             ),
             outputs=() if scope is None else (RecordKey(contig, scope.key("refit", spec.index)),),
@@ -516,6 +520,7 @@ class SelectionSession:
     ]
     manifest: dict
     outlier_rate: float
+    allele_misread: float
     reverse: bool = False
     max_threads: int = 1
     census_sink: CensusSink | None = None
@@ -563,7 +568,7 @@ def _expand_refit(state: RoundState, assembled: AssemblyResult | AssemblyProduct
         state.evidence,
         session.genetic_map,
         session.parameters,
-        outlier_rate=session.outlier_rate,
+        outlier_rate=session.outlier_rate, allele_misread=session.allele_misread,
         scope=scope,
         contig=session.contig,
         round_name=scope.round_name,
@@ -595,7 +600,7 @@ def _expand_blocks(state: RoundState, proposals: Sequence[ContextProposal] | Non
         blocks,
         settings,
         state.evidence,
-        outlier_rate=session.outlier_rate,
+        outlier_rate=session.outlier_rate, allele_misread=session.allele_misread,
         scope=scope,
         contig=session.contig,
         round_name=scope.round_name,
@@ -792,6 +797,7 @@ def run(
         max_threads=cores,
         manifest=reader.manifest,
         outlier_rate=observation_records.outlier_rate_blocks(reader, store),
+        allele_misread=observation_records.allele_misread(),
     )
     child = selection_round_task(
         session,
