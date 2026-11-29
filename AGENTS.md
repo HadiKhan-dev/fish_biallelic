@@ -146,8 +146,31 @@ asked. Keep one unified route: remove superseded modes and relict code after the
 
 - **Validate each fix where it acts** [26 Oct]: its reproducing fixture, replays of the affected blocks or components on
   saved checkpoint inputs, competing outputs scored on common inputs, stage-level metrics. Never run the whole pipeline
-  to judge one fix: a downstream problem can make a correct fix look worse, and end-to-end runs are slow. A release
-  candidate gets exactly one end-to-end validation, once all its fixes are integrated (§5.5).
+  to judge one fix: a downstream problem can make a correct fix look worse, and end-to-end runs are slow.
+- **Validation protocol** [28 Nov]: three non-overlapping layers replace the legacy default/stage split and 24-arm
+  matrix sprawl:
+  1. **Unified test suite** (`tests/run_suite.py`, in-repo): fast scope (`--fast` or `tests/methods/<stage>`,
+     `tests/platform/`, `tests/docs/`, `tests/test_traceability.py`, zero pipeline builds, shared per-host Numba kernel
+     cache, <2 s warm per test) plus full scope (default: adds `tests/pipeline/` over a small set of shared simulated
+     runs cached once per code hash for equivalence, resume/scatter/core-count invariance, output contracts and coarse
+     truth floors). Single-node pass only; never create a second `stage` or `slow` test tier — keep tests fast, read
+     the shared runs, or move real-scale checks to the lab benchmark.
+  2. **Focused stage replays (lab):** saved-input replays where a change acts (equivalence + speed + core use for
+     speedups; estimator truth checks and stage prototypes for design changes).
+  3. **Release Benchmark (lab, once per RC):** a **7-arm standing core** (`TroMau` real data; 2 clean short-read
+     controls such as `famhs_d` and `bc8_h`/`std_h`; 2 realistic short-read such as `tromau_corrected`/`cs_tl` and
+     `f3_corrected`; 2 realistic long-read/contamination such as `d3p_famhs_real` and `ad_foreign_qc`) plus **0–4
+     temporary release-specific stress arms** targeting what changed in that release. Temporary stress arms carry a
+     mandatory sunset: drop them on the next release unless one replaces or joins the standing set explicitly.
+
+  | Change type | Fast tests (`methods`/`platform`) | Stage replay (lab) | Full suite (`run_suite.py`) | Release Benchmark | Review |
+  |---|---|---|---|---|---|
+  | Docs / non-numerical / minor bug fix | Affected folder (+ `check_docs` if docs/schema changed) | None | Only if CLI, engine, checkpoints or cross-stage contracts changed | None | None |
+  | Speedup / refactor (same science) | Affected folder | Saved-input replay of affected stage: identical decisions, faster, core use >= 0.8 | Only if kernels, engine or checkpoint layout changed | None | None |
+  | Design / model / estimator change | Affected folder + new unit tests | Estimator truth check first (if applicable), stage prototypes, K = 30 check, core use >= 0.8 | Once before RC if cross-stage behaviour changed | None during dev | One adversarial review |
+  | Patch release (fixes/speedups only) | Included in full suite | Done per item | Once on 1 full node | None for pure ops/CLI; `TroMau` + 1–2 affected arms if numerical | None beyond item checks |
+  | Numbered release (model/science changes) | Included in full suite | Done per item | Once on 1 full node | Once integrated: 7 standing + 0–4 temp stress arms vs prior release (+ 1 exclusive `TroMau` timing run if perf changed) | Done per design item |
+
 - Non-numerical changes: focused execution paths, import or syntax checks, small fixtures, schema and regression checks.
 - Numerical or scientific changes: say which results may change and why; choose metrics and a baseline (existing, or
   obtained in parallel); hold data, configuration, seeds and resources constant; compare primary and secondary metrics,
@@ -165,16 +188,21 @@ asked. Keep one unified route: remove superseded modes and relict code after the
   stability, missing-parent states, ambiguity and unresolved outcomes. Avoid circular validation; keep hypotheses
   apart from validated assignments.
 - Tests cover supported behaviour and realistic regressions, not adversarial internal states (§4.2).
-- **Tests are robust to changes too small to matter** [16 Nov]:
-  - Continuous quantities compare within a stated tolerance, well above last-bit drift and well below any meaningful
-    scale, with its rationale in a comment. This covers the continuous fields of recorded oracle pins.
+- **Tests are robust to changes too small to matter** [16 Nov, 28 Nov]:
+  - **Existing and future tests must never fail over float ULP-level differences** (rounding, FMA, SIMD, or parallel
+    reduction order). Continuous quantities compare within a stated tolerance well above last-bit drift and well below
+    any meaningful scale (typically `rtol >= 1e-9` / `atol >= 1e-10`, wider for iterative fits or whole-pipeline
+    outputs), with its rationale in a comment. Never introduce tight float assertions (`rtol < 1e-9`, `atol < 1e-10`,
+    or raw `==` / `assert_array_equal` on computed floats) in new tests. This covers the continuous fields of recorded
+    oracle pins.
   - Discrete outputs (calls, decisions, counts, indices, flags, haplotypes, pedigree, phase) compare exactly. A fixture
     whose decision sits within rounding of a threshold is replaced by one with a clear margin, or the test checks the
     margin.
   - Exact float equality only where it holds by construction (stored and read back, an unchanged copy, an
     integer-valued quantity), said in a comment.
-  - Check new or changed numerical tests under a last-bit perturbation (`NPY_DISABLE_CPU_FEATURES`, another thread
-    count or node). A test that fails only through last-bit drift is broken: fix the test, never the code.
+  - Last-bit or small ULP-level differences are never treated as test failures: if a test fails only from ULP/last-bit
+    drift, fix the test, never the code. Do not run extra perturbation or cross-architecture test passes
+    (`NPY_DISABLE_CPU_FEATURES`, a second node type or thread count) to test for it.
 - **Judge a gate by what its failure means** [22 Nov]: a preset criterion is a tool, not a verdict. A failure that
   evidence shows is noise (a near-tie at a threshold, Monte Carlo or seed variation in a target shared with the
   reference) passes: say so with the evidence and proceed without asking. Bring to the owner only a failure that is a
@@ -223,9 +251,10 @@ discovery, local selection, assembly, painting, founder refit, pedigree, family 
   compilation); `store/` (checkpoint store, codecs, code identities); `contracts/` (typed records between stages);
   `core/` (ties, numerics, digests, errors, files, random streams, kernel declarations); `interface/`; `outputs/`
   (reports, VCF export); `results/`; `evaluation/`; `simulation/`.
-- The test suite is not in the repository: the archived 4.3.0 suite (`work/archive/release_4.3.0_tests/`) with each
-  candidate tree's `tests/` overlaid, run by `claude_lab/v44lab/harness/run_suite.sh`; a tree's `tests/REMOVED.txt`
-  lists archived tests a release retires.
+- The test suite lives in `tests/` (self-contained, excluded from the installed package, run via
+  `python tests/run_suite.py`; layout: `methods/`, `platform/`, `pipeline/` over shared cached runs, `docs/`,
+  `test_traceability.py`) [28 Nov]. The legacy archived 4.3.0 tarball, per-tree overlays, `REMOVED.txt`,
+  `v44lab/harness/run_suite.sh` and separate `pytest -m stage` shards are retired as `tests/` lands in 4.25.
 - How the stages fit (`docs/methods/` documents each): relatedness estimates pairwise IBD and full-sib families from
   genotype likelihoods alone, from every contig's evidence before discovery (the relatedness barrier; shards read the
   product their preparatory run recorded); discovery is missing-aware; local selection chooses paths with assembly
@@ -504,6 +533,12 @@ not ask again and insert no separate benchmark unless a new material risk appear
   and no writes means hung: stop it through its verified process tree (§7.2), keep its log, tell its owner, requeue only
   after the cause is fixed. A stall on a paid allocation is urgent: release that allocation if no other useful work
   remains (SL4 excepted, §6.4).
+- Waiting is not running [27 Nov]. Time a task from its START (its claim and first log line), never from its submission
+  or a log file's age:
+  - A task with no claim, no running process or a scheduler line saying it waits for a worker is QUEUED. Report it as a
+    capacity or scheduling matter (priority order, reservations, claim estimates), never as slow or hung.
+  - Before reporting a slowdown or a regression, compare like with like: the same step, design and contig, timed from
+    start to end in both runs, with the node's load noted. Say "slower" only after that comparison, with its numbers.
 - An agent ending its turn while a task runs records the task, its expected completion and its progress signal; the
   coordinator resumes on completion, failure or stall and applies the start check to every run a delegated agent
   reports. "No error code" is never evidence that a task is running.
@@ -559,13 +594,11 @@ not ask again and insert no separate benchmark unless a new material risk appear
 
 - Launch a run only if a plausible outcome could change what happens next. Check the queue first: never queue a test
   whose answer, or a newer version of it, is queued or known. Never rerun checks whose code and inputs are unchanged.
-- Validate fixes with focused, bounded tests (§2.6). Broad matrices (every dataset, noise cell, reversal and renaming)
-  run once, on the final integrated candidate: the release's only end-to-end validation. Runs of the released baseline
+- Follow the validation protocol in §2.6 [28 Nov]: validate fixes where they act with focused tests and stage replays;
+  run `tests/run_suite.py` (which covers unit, platform, docs, traceability and shared-run pipeline equivalence/contracts
+  in one tier — no separate `stage` tier) and the Release Benchmark (7 standing arms + 0–4 temporary release-specific
+  stress arms, sunset after that release) once on the final integrated release candidate. Runs of the released baseline
   for the final comparison are not fix validation; say so when proposing them.
-- Run the stage tier (`pytest -m stage`, about 300 slow machinery tests on small simulations) only for a release that
-  changes kernels or their declarations, evidence storage or windows, threading, batching or worker scheduling,
-  checkpoints, resume or publication records, or the workflow and command line [8 Nov]; otherwise run the default suite
-  and the workflow receipt, and say which applies and why.
 - Cancel superseded work at once: its question is answered, or a newer candidate, tree or configuration replaces what it
   tests (a rejected candidate's matrices, a replaced tree's timings, duplicate checks). A change that forces
   revalidation cancels the old validation in the same step [21 Oct]: remove or hold its pending tasks, stop its running

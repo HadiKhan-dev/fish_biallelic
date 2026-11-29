@@ -175,3 +175,22 @@ need not load this file every session. Rules live only in `AGENTS.md`; nothing h
   mine" and never attached a worker; the session's own new host was also found without one. The owner: "this is a paid
   node for usage for our stuff, don't leave it alone", and "Add something to agents.md about how you should use all
   available nodes assigned to me unless I have explicitly told you to leave a node alone".
+- **27 Nov, evening** (§5.3, waiting is not running). Every item 8 rerun of design std_h looked stuck "over 110
+  minutes in selection" against a 17-minute norm. A check of log ages had treated queued tasks as running ones, and a
+  py-spy dump of two tasks that had started only minutes before seemed to confirm it. The coordinator reported a
+  possible regression and launched a diagnostic agent. The agent found the tasks had waited about 104-120 minutes for
+  a worker: their priority sorted behind other work, workers were reserved for whole-node tasks, and 60-minute claim
+  estimates kept out workers in their last hour. Once started they ran at the normal speed (893 s against 762 s on a
+  packed node). The owner: "Make any necessary changes to your rules so this doesn't happen again".
+- **28 Nov** (§2.6, no last-bit perturbation checks). Reviewing the validation rules, the owner cut the requirement to
+  re-check new or changed numerical tests under `NPY_DISABLE_CPU_FEATURES` or a second node type/thread count: "No need
+  to do this test, I don't give a damn about last bits changing under different CPU architectures" and "last bit or
+  small ULP level changes should not be seen as causing a test fail". Tolerances and clear-margin fixtures stay; extra
+  perturbation/cross-architecture test passes are dropped.
+- **28 Nov** (§2.6, §3.2, §5.5, rationalised validation protocol). The legacy 4.3.0 tarball + overlays + separate
+  `pytest -m stage` shards (running at 0.01-0.08 core use) and the 24-arm release matrix (9 clean designs, 10
+  long-read/foreign-read permutations carried over from feature sweeps) had grown organically into overlapping layers.
+  The owner approved a single rationalised protocol: one unified in-repo `tests/` suite (`tests/run_suite.py` with
+  `--fast` and full scopes; no second test tier), focused lab stage replays during development, and a lean Release
+  Benchmark of 7 standing arms (`TroMau`, 2 clean, 2 realistic short-read, 2 realistic long-read/contamination) plus
+  0-4 temporary release-specific stress arms that sunset after that release.
