@@ -28,17 +28,13 @@ from ...contracts.painting import Painting
 from ...contracts.roles import require_schema
 from ...core.errors import InputError, InvariantError
 from ...core.ties import TieSettings
-from ...science.painting.calibration import reference_fold
 from ...science.painting.diagnostics import summarise
-from ...science.painting.donor_law import reference_donor_law
 from ...science.painting.parameters import LABEL_ERROR_CORRELATION
-from ...science.shared.cohort import PaintingCohort
 from ...store.identity import code_dependency_identity
 from ...store.protocol import Derivation, NumericalPolicy, claim, mark_complete, resume
 from ...store.store import CheckpointStore
 from ..framework import RecordKey, ResourceRequest, Task
 from . import records
-from .calibration_tasks import gather_reference_predictions
 from .compute import paint_chromosome
 from .read_state import stage_builder
 from .tasks import WindowEvidence, _at_batch_boundary, _Progress, read_evidence, windowed_emissions
@@ -112,62 +108,6 @@ def result_reader(
     return records.Reader(request.identity, product, None, packed, key=REFIT_REFERENCE)
 
 
-def _inference_changed(original, refitted, label_maps):
-    """Detect even a removed allele, comparing each changed cell in the fine painting's label order."""
-    for panel, component, maps in zip(original, refitted, label_maps, strict=True):
-        kept = panel.kept[component.changed_sites]
-        rows = component.changed_rows[kept]
-        columns = component.changed_sites[kept]
-        if maps is None:
-            before = panel.inference[rows, columns]
-        else:
-            spans = np.searchsorted(panel.atomic_offsets, columns, side="right") - 1
-            before = panel.inference[maps[spans, rows], columns]
-        if np.any(before != component.inference[rows, columns]):
-            return True
-    return False
-
-
-def _refit_laws(panels, source, config, genetic_map, calibration, reverse, *, batch_samples: int = 1):
-    """Cross-fit both reference laws from one posterior on the refitted labels and alleles.
-
-    Reuse the run's scalar reference-fit settings. Held-out folds run concurrently on the
-    task's live CPU budget, scaling sample batches and Numba threads to each fold's share.
-    """
-    from ...engine.cpu import current_budget
-
-    folds = config.observation_fit_folds
-    budget = current_budget()
-    serial_fallback = not budget.live and budget.threads() <= 1
-
-    def predict(fold, share):
-        fold_batch = max(1, int(batch_samples)) if serial_fallback else max(1, int(share.threads()))
-        builder = partial(
-            _at_batch_boundary,
-            partial(windowed_emissions, sample_tile=fold_batch, cohort=source.loo_frequencies),
-            fold_batch,
-        )
-        sites, own, donor = reference_fold(
-            panels, source, config, genetic_map, calibration["reference_epsilon"],
-            fold=fold, folds=folds, batch_samples=fold_batch, reverse=reverse, emission_builder=builder,
-            divisor=calibration["confidence_divisor"],
-        )
-        return dict(sites=sites, own=own, donor_columns=donor["columns"],
-                    donor_states=donor["states"], donor_occupancy=donor["occupancy"])
-
-    parts: list[Any] = [None] * folds
-    for index, value in budget.concurrent(
-        [lambda share, fold=fold: predict(fold, share) for fold in range(folds)],
-        label="repaint reference laws",
-    ):
-        parts[index] = value
-    predictions, donor = gather_reference_predictions(parts, source.contig)
-    return (
-        PaintingCohort(source.loo_frequencies, (predictions,)),
-        reference_donor_law(panels, donor["donor_columns"], donor["donor_states"], donor["donor_occupancy"]),
-    )
-
-
 def run(
     root: str,
     contig: str,
@@ -211,48 +151,17 @@ def run(
             genetic_map = working_maps(store, reader.manifest, maps).for_contig(contig)
             continuity = tuple(replace(outcome, accepted=False, row_maps=None) for outcome in painted.label_continuity)
             panels = refit.panels
-            foreign_share = parameters.sample_read_shares or (parameters.foreign_read_share,)
-            label_maps = None
             batch = max(1, team, cores)
             read_setup = (
                 calibration_records.read_setup(store, reader.manifest, contig) if parameters.read_classes > 1 else None
             )
-            donor_law = None
-            refit_cohort = None
-            if parameters.read_classes > 1 and any(foreign_share):
-                from ...contracts.panels import materialise
-                from ..assembly import records as assembly_records
-
-                assembled = required_product(reader, assembly_records, "assembly", contig)
-                original = materialise(assembled.components, assembled.prepared)
-                label_maps = tuple(outcome.row_maps if outcome.accepted else None for outcome in painted.label_continuity)
-                if _inference_changed(original, refit.components, label_maps):
-                    del original, assembled
-                    # Fit both laws on the refit palette using the original raw evidence and reference-fit settings.
-                    # QC A may replace individual likelihood rows for the repaint itself.
-                    with read_evidence(file, evidence_identity) as source:
-                        likelihoods = evidence_records.load_likelihoods(file, expected_identity=evidence_identity)
-                        observed = evidence_records.load_observed(file, expected_identity=evidence_identity,
-                                                                  likelihoods=likelihoods)
-                        refit_cohort, donor_law = _refit_laws(
-                            panels, replace(source, likelihoods=likelihoods, observed=observed),
-                            resolved.parameters.painting, genetic_map, calibration, ties.reverse,
-                            batch_samples=batch,
-                        )
-                        del likelihoods, observed
-                    label_maps = None  # the new reference folds already use the refit label order
-                else:
-                    donor_law = calibration_records.reference_donor_law(store, reader.manifest, contig, original)
-                    del original, assembled
 
             def compute(source: ContigEvidence | WindowEvidence, corrected_rows: tuple[int, ...] = ()) -> Painting:
                 if source.payload_identity != payload_identity:
                     raise InvariantError("refit painting evidence payload binding differs")
-                cohort = refit_cohort
-                if cohort is None:
-                    cohort = calibration_records.reference_law(store, reader.manifest, contig, source.loo_frequencies)
-                else:
-                    cohort = replace(cohort, evidence=source.loo_frequencies)
+                # The redraw law is the run's reference law (the one foreign entry is unlabelled, so no law depends
+                # on the refit's label order).
+                cohort = calibration_records.reference_law(store, reader.manifest, contig, source.loo_frequencies)
                 return paint_chromosome(
                     panels, source, parameters, genetic_map,
                     batch_samples=batch, reverse=ties.reverse,
@@ -268,9 +177,8 @@ def run(
                         file, evidence_identity, cohort, calibration["confidence_correlation"],
                         parameters, unit_batches=True, label_correlation=LABEL_ERROR_CORRELATION, read_setup=read_setup,
                         corrected_rows=corrected_rows, allele_misread=calibration["allele_misread"],
-                        donor_weights=donor_law,
                     ),
-                    progress=_Progress(file, identity), label_continuity=continuity, label_maps=label_maps,
+                    progress=_Progress(file, identity), label_continuity=continuity,
                     label_errors=True,  # as the reference painting: the pedigree's painting carries the label errors
                     robustness_epsilon=calibration["robustness_epsilon"], allele_misread=calibration["allele_misread"],
                     site_correlation=calibration["path_correlation"],

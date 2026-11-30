@@ -271,11 +271,6 @@ class ComponentPainting:
         "state", axes=("N", "L", "2"), units="probability", dtype="float32", default=None, kw_only=True, stored=False
     )
     """Reference and ALT homozygote probabilities from the release chain's label-pair posterior."""
-    label_occupancy: NDArray[np.float32] | None = record_field(
-        "state", axes=("N", "B", "S"), units="probability", dtype="float32", default=None, kw_only=True, stored=False
-    )
-    """Each sample's mean homologue occupancy of every label (BACKGROUND last) per bin, from the same posterior: the
-    foreign class's leave-one-out donor law (science.painting.donor_law.painting_donor_law)."""
 
     """4.21 (ADVICE2 11.1), the reference paintings only: (u, v_0, v_1) per sample and bin, u the posterior probability
     that the released pair of local classes is wrong and v_t that track t's released label is wrong (dosage-aware for
@@ -608,7 +603,6 @@ def painting_to_payload(painting: Painting) -> dict[str, Any]:
         "rows": rows,
         "packed_emissions": [item.packed_emissions for item in painting.components],
         "genotype_laws": [item.genotype_laws for item in painting.components],
-        "label_occupancy": [item.label_occupancy for item in painting.components],
     }
 
 
@@ -625,14 +619,14 @@ def painting_from_payload(
     """
     require_schema(payload, 1)
     required = {"schema", "contig", "sample_ids", "parameters", "components", "label_continuity", "robustness_epsilon", "allele_misread", "emission_divisor", "path_divisor"}
-    extra = payload.keys() - required - {"rows", "packed_emissions", "genotype_laws", "label_occupancy"}
+    extra = payload.keys() - required - {"rows", "packed_emissions", "genotype_laws"}
     missing = required - payload.keys()
     if missing or extra:
         raise InvariantError(f"painting fields: missing {sorted(missing)}, unknown {sorted(extra)}")
     count = len(payload["components"])
     if len(payload["label_continuity"]) != count:
         raise InvariantError("painting label-continuity count disagrees with components")
-    for name in ("rows", "packed_emissions", "genotype_laws", "label_occupancy"):
+    for name in ("rows", "packed_emissions", "genotype_laws"):
         if name in payload and len(payload[name]) != count:
             raise InvariantError(f"painting {name} count disagrees with components")
     panels: tuple[ComponentPanel | None, ...] = (None,) * count
@@ -648,7 +642,6 @@ def painting_from_payload(
         )
     packed = payload.get("packed_emissions", (None,) * count)
     genotypes = payload.get("genotype_laws", (None,) * count)
-    occupancies = payload.get("label_occupancy", (None,) * count)
     return Painting(
         contig=payload["contig"],
         sample_ids=tuple(payload["sample_ids"]),
@@ -659,9 +652,7 @@ def painting_from_payload(
         path_divisor=float(payload["path_divisor"]),
         label_continuity=tuple(from_payload(LabelContinuity, item) for item in payload["label_continuity"]),
         components=tuple(
-            from_payload(ComponentPainting, item, derived={"panel": panel, "packed_emissions": cache, "genotype_laws": law,
-                                                            "label_occupancy": occupancy})
-            for item, panel, cache, law, occupancy in zip(payload["components"], panels, packed, genotypes, occupancies,
-                                                          strict=True)
+            from_payload(ComponentPainting, item, derived={"panel": panel, "packed_emissions": cache, "genotype_laws": law})
+            for item, panel, cache, law in zip(payload["components"], panels, packed, genotypes, strict=True)
         ),
     )

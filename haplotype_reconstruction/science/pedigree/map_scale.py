@@ -233,8 +233,7 @@ def _sum_at(shape: tuple[int, ...], index: tuple[np.ndarray, ...], values: np.nd
 
 
 def fit(frames: Frames, coordinate_maps: Mapping[int, ChromosomeGeneticMap] | None, p: MapScaleParameters,
-        material: MaterialParameters, *, positions_scale: float = 1.0, claim_threads=None,
-        dense_budget: int | None = None) -> MapScaleFit | None:
+        material: MaterialParameters, *, positions_scale: float = 1.0, claim_threads=None) -> MapScaleFit | None:
     """Fit er on ``frames`` (positions already in the chain's coordinate: bp, or file-map pseudo-bp) and apply the
     gate. ``coordinate_maps``: per contig index, the working map that places frames on the material axis (None: the
     positions are file-map pseudo-bp, whose Morgans are position / (100 positions_scale))."""
@@ -242,7 +241,7 @@ def fit(frames: Frames, coordinate_maps: Mapping[int, ChromosomeGeneticMap] | No
         return None
     if claim_threads is not None:
         claim_threads()
-    offsets, pos, em, entry = frames.stacked(dense_budget=dense_budget)
+    offsets, pos, em, entry = frames.stacked()
     grid_fine = p.rate_grid_values()
     grid = p.error_run_grid()
     deltas = np.asarray(p.misfit_weights, dtype=np.float64)

@@ -16,7 +16,7 @@ from .emissions import (
 )
 from .read_factor import configuration_weights, donor_ratio, swap_classes
 from .read_inputs import design_weights
-from .read_operator import TAPE, apply_bin, donor_arrival_weights, empty_tape
+from .read_operator import apply_bin, donor_arrival_weights
 from .states import background_alt_frequency, build_bins, build_states
 
 __all__ = [
@@ -35,7 +35,5 @@ __all__ = [
     "donor_ratio",
     "donor_arrival_weights",
     "design_weights",
-    "TAPE",
     "apply_bin",
-    "empty_tape",
 ]

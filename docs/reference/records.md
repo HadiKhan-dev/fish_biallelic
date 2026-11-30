@@ -1463,7 +1463,6 @@ Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconst
 | `packed_emissions` | `NDArray[np.float64] &#124; None` | state | ('N', 'S*(S+1)/2', 'B') | nats | float64 | False | `None` |
 | `label_error` | `NDArray[np.float32] &#124; None` | report | ('N', 'B', '3') | probability | float32 | True | `None` |
 | `genotype_laws` | `NDArray[np.float32] &#124; None` | state | ('N', 'L', '2') | probability | float32 | False | `None` |
-| `label_occupancy` | `NDArray[np.float32] &#124; None` | state | ('N', 'B', 'S') | probability | float32 | False | `None` |
 
 ## painting.RelabelMove
 

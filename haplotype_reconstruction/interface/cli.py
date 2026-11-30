@@ -113,9 +113,8 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument(
                 "--stage",
                 dest="calibration_stage",
-                choices=("read_setup", "reference", "outlier", "share", "divisor"),
+                choices=("read_setup", "reference", "outlier", "divisor"),
                 help="Calibration round (default with --contig: reference). "
-                "Use share with --contig to score one contig and without --contig to pool scores. "
                 "Outlier and the divisor inventory (--list-fits) are run-wide.",
             )
 

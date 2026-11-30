@@ -1108,9 +1108,6 @@ def execute(
             output_nodes=output_nodes,
             analysis=resolved.analysis,
             adopt_rate=resolved.parameters.relatedness.infers_rate,
-            estimate_share=(
-                resolved.parameters.estimate_foreign_read_share and resolved.parameters.painting.read_classes > 1
-            ),
             divisor_fit=divisor_fit,
         )
         reader = _analysis_reader(prepared, resolved.analysis)

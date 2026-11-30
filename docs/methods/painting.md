@@ -105,9 +105,8 @@ vector. Each destination ranks those prefixes using the copying transition and a
 operator. The reverse convention transposes both operators and contracts the original first bin against the entry
 class law.
 
-Two linear copying maxima find the leaders of total, own, foreign and individual class masses. Each destination
-scores the total, own and foreign leaders, the own-class leaders, and the foreign leader with the largest weighted
-residual. It also scores itself and the preferred prefix in the scalar copying tie band. The full marginal score
+Two linear copying maxima find the leaders of the total mass and of each class's mass. Each destination
+scores those leaders, itself and the preferred prefix in the scalar copying tie band. The full marginal score
 and declared tie preference select its parent. The largest offered mass is at least $1/D$ of the unrestricted peak
 over the previous bin's retained prefixes, where $D$ is the read class count.
 
@@ -426,7 +425,8 @@ depth. The per-library calibration report records the decision, contrasts, suppo
 The working estimate assumes local continuity of the underlying coverage intensity and a contiguous common
 footprint at very short gaps. Independent-site observations and whole-cell dropout can violate those assumptions.
 
-Whether the run uses the read state is decided from the data first (`stages/painting/read_state.py`).
+The run uses the read state when `read_classes` > 1. Which libraries share reads, and how far, is decided from the
+data (`stages/painting/read_state.py`).
 Every analysed contig's read-sharing estimate (evidence stage) is tested, and the samples are grouped
 into sequencing libraries by divisive splits tested the same way. All these tests share one
 family-wise level: a library shares reads when some lag bin's excess exceeds z* standard errors,
@@ -436,9 +436,12 @@ for the all-sample estimate and four times for each of at most 2^`library_levels
 splits (the parts' difference in both directions and each part's own estimate). Counting only the
 all-sample bins accepts a split of std's chr18 on noise. The count does not correct for the split
 being chosen from the same depths: two-means partitions of one library give contrasts above z*, and
-the material survival difference (`library_survival_tolerance`) is what rejects them. Samples in
-libraries without sharing bypass the read state; when no library of the run shares reads, the whole
-run takes `read_classes` = 1 (the calibration above and the paintings the pedigree reads). The
+the material survival difference (`library_survival_tolerance`) is what rejects them. A library
+without sharing is the zero-survival case of the same read chain, not another model: nothing is
+carried between its sites, and it has the same foreign class as every
+other library, by the same computation. No route and no shortcut depends on
+whether any library shares reads: a run in which none does takes the same calibration and fixed
+strengths as any other run with `read_classes` > 1. The
 calibration records α, M, z*, the route, each library's largest excess / SE with its signed margin
 to z*, winning lag bin and usable bins, and each candidate split's sizes, contrast and margin. The
 run log warns when a library's largest excess / SE, or a split's deciding contrast, lies within a
@@ -490,259 +493,120 @@ in the library's fitted distribution. The fine painting had zero such spans acro
 bc8, std and TroMau. The six paired reset replays agreed with their controls on released genotypes and
 switches.
 
-Libraries whose fitted overlap exceeds one half at the median evidence gap use an exponential
-carry law. The carry in base pairs minimizes the inverse-variance weighted residuals of the bin-averaged
-exponential against the read-sharing curve, keeping the fitted zero-lag loss. Its survival composes over the
-evidence grid and any selected-site subset. Short-read libraries continue to use the fitted overlap law.
+Every library with measured read sharing uses one survival law between sites, the memoryless carry
+$\phi(d)=\exp(-d/\lambda)$. The carry $\lambda$ in base pairs minimizes the inverse-variance weighted residuals of
+the bin-averaged exponential against the library's read-sharing curve, keeping the zero-lag loss of the
+length-mixture fit. The read chain is first-order, and the memoryless law is the only one whose survival composes
+over the evidence grid and any selected-site subset to the same value: the sharing it implies over a distance does
+not depend on how many sites lie in between. No threshold on the site spacing chooses a form. The law is an
+approximation of the measured curve for every library: on paired-end libraries (carry about 125 bp) it reproduces
+the survival at the usual site gap to within about a fifth and gives half the measured sharing at 300 bp; on
+30 kb libraries it is within 0.02 to 0.10 of the measured sharing from 300 bp to 30 kb. A library without measured
+sharing has survival zero at every gap.
 
-### Foreign-read class and bin operators
+### Foreign-read class
 
-`[painting] foreign_read_share` is a fraction of reads estimated by default. A declared value in
-`[0, 1)` fixes the fraction. One foreign read retains its donor label, including BACKGROUND, while it spans sites.
-The Poisson mean foreign depth is
-$m=2\,\mathrm{share}\,\mathrm{covering}$, where covering is per homologue. At a selected-site gap with fitted
-survival $\phi$, the probability of no foreign arrival is $q=\exp[-m(1-\phi)]$. An own read state follows its
-depth-conditioned transition with probability $q$. A departing foreign state restarts at the site's own class
-law with probability $(1-\phi)q$. Entry and renewal use the same donor probabilities for a recipient and site.
-The donor label is drawn from the leave-one-out cohort label law
-$w_{-n}(k)=\bigl(\sum_j z_j(k)-z_n(k)\bigr)/(N-1)$, where $z_j(k)$ is sample $j$'s mean homologue occupancy of
-label $k$ (BACKGROUND included) in the same emission-label pair posterior that the redraw law is projected from. Its
-allele marginal $\sum_k w_{-n}(k)A_{tk}$ is therefore the redraw law's leave-one-out cohort ALT frequency
-$(1+q_2-q_0)/2$ at every site: one law serves the redraw and the foreign class. The law is constant on a segment,
-the run of sites whose genotype law comes from one posterior of one bin: in the calibration and the paintings that
-read the reference law, the part of a reference window one held-out fold predicts; in a post-painting consumer, the
-painting's decoding bin. A donor already present keeps its label across a segment boundary; only new arrivals use
-the new segment's law. The calibration occupancies are stored in the assembly panel's label order, with
-each fold's label-continuity relabelling undone per atomic span. Paintings read them in their active label order.
-If refit changes a selected inference allele and the foreign class is active, repaint recalculates the held-out
-predictions on the refitted panels at the original reference-fit settings. Both the redraw and the donor
-probabilities then come from the same posterior on the refitted alleles, including when classes merge or split.
-P9, the short-read count cells and the paintings read the reference predictions. Pedigree source and child scoring,
-map frames and family phase read their painting's own law.
-The single-occupant chain approximates the Poisson foreign depth.
-At 5× total depth and 1% foreign share, the chain's stationary occupancy at a short gap is 0.0476 versus 0.0488
-under the Poisson law.
+A small share of a library's reads can come from another sample (barcode cross-talk, carry-over between runs). The
+read chain carries such a read as one further class beside the own read classes. The class is one state whatever the
+number of founders.
 
-The genotype likelihood anchors the foreign factor. A donor with a carried named label shares that physical
-founder allele, including at an unresolved site, so its factor is exactly the own factor in P9 and the own-law
-marginal in painting and pedigree. The BACKGROUND donor and any non-carried named donor draw an independent allele.
-The observation misread probability acts on every molecule before base error, and the same raw cohort redraw
-likelihood enters both the numerator and denominator. A mirror pair swaps the own homologue classes and keeps
-the donor coordinates fixed. Unobserved sites have unit factors.
+`[painting] foreign_read_share` declares the share: the fraction of a sample's reads assumed foreign, in `[0, 1)`,
+default 0.001. It is not estimated. Zero, or any value below 0.0001, removes the class. The model is intended for
+shares up to 0.0025
+(see the limitations below).
+
+**Model.** A foreign read is unlabelled. At most one occupies a site. Its allele at a site is ALT with the cohort
+ALT frequency (the BACKGROUND allele), drawn independently at every site. It persists from site to site with the
+library's read survival. The Poisson mean foreign depth is $m=2\,\mathrm{share}\,\mathrm{covering}$, where covering
+is per homologue. At a selected-site gap with fitted survival $\phi$, the probability that no foreign read arrives
+is $q=\exp[-m(1-\phi)]$. With $T$ the own classes' operator over the gap and $\pi$ the own class law at the site, the
+chain over the own classes and the foreign class $f$ is
+
+| From | To own class $j$ | To $f$ |
+|---|---|---|
+| own class $i$ | $q\,T_{ij}$ | $1-q$ |
+| $f$ | $(1-\phi)\,q\,\pi_j$ | $\phi+(1-\phi)(1-q)$ |
+
+The class law gives $f$ the probability $1-\exp(-m)$ and the own classes the rest. The single occupant approximates
+the Poisson foreign depth: at 5× total depth and a 1 % share its stationary occupancy at a short gap is 0.0476
+against 0.0488 under the Poisson law.
+
+The genotype likelihood anchors the class's site factor. The factor is the count ratio of replacing one of the
+sample's own bases by an independent donor base, averaged over which read is replaced and over the library's loss
+probability. With $p$ the cohort ALT frequency it is $p\,r_{\mathrm{ALT}}+(1-p)\,r_{\mathrm{REF}}$, the ratios of an
+ALT and a REF donor base. The observation misread probability acts on every molecule before base error, and the
+same raw cohort redraw likelihood enters the numerator and the denominator. A mirror pair swaps the own homologue
+classes and leaves the foreign class in place. Unobserved sites have unit factors.
 
 Heterozygous allele configurations use a donor-neutral factor. This approximation prevents the foreign class from
-substituting for errors in the lumped read-state classes. Without this rule the foreign class stood in for the own read state wherever that state is an
-approximation: the lumped 'balanced' read class redraws its split at every site, so a long-read sample with a
-persistent uneven split (for example two reads on one homologue and six on the other across a window) was
-under-predicted at every heterozygous site, and a donor read from a label locally identical to one of the pair's
-labels acted as one more persistent own read. Its benefit grows with the number of covered heterozygous sites, so
-it outweighed even a share of $10^{-15}$ and results jumped as the share approached zero. On famhs_d chr18 (fold 0,
-held-out score over share 0) the untempered gain was +555 nats at $10^{-15}$ and +2,746 at $10^{-7}$, almost all in
-sample-windows whose hidden heterozygous sites fall in the balanced class with an uneven split and none in windows
-the exact classes cover; with nine classes, where those splits are exact, it was 0 and +141. With the rule it is
--0.1 and +53 at five classes. Pooled over the calibration material, a share of $10^{-7}$ moved the divisor
-criterion's margin by about 580 nats instead of 21,876. A foreign read from a different haplotype still carries
-alleles the sample's genotype lacks wherever the haplotypes differ, so genuine contamination keeps its evidence.
+substituting for errors in the lumped read-state classes. Without this rule the foreign class stood in for the own
+read state wherever that state is an approximation: the lumped 'balanced' read class redraws its split at every
+site, so a long-read sample with a persistent uneven split (for example two reads on one homologue and six on the
+other across a window) was under-predicted at every heterozygous site, and a foreign read acted as one more
+persistent own read. Its benefit grows with the number of covered heterozygous sites, so it outweighed even a share
+of $10^{-15}$ and results jumped as the share approached zero. A foreign read from a different haplotype still
+carries alleles the sample's genotype lacks wherever the haplotypes differ, so genuine contamination keeps its
+evidence.
 
-The libraries that QC A corrected ([Contamination](#contamination)) carry no uniform foreign class: $m=0$ for
-them, and their foreign columns form no donor ratio, in the repaint and in every later consumer of the corrected
-likelihoods (the pedigree's source and child chains and map-scale frames, family phase). With no entry and no
-arrival those classes are unreachable, so their factor is free: it is zero at the row's observed sites in the site
-tape and in the pedigree's within-bin BACKGROUND chain, which leaves their backward messages only the own classes'
-restart. With GL-anchored donor ratios the unreachable classes dominated the max-normalised backward messages on
-long reads and underflowed the own classes to zero; with a unit factor they still set the normalisation, the own
-classes' maximum falling to $2.6\times10^{-22}$ of it. The child chains' read terms keep a unit factor: their
-products carry no gauge shared across classes. Their corrected likelihood is already a fitted foreign-read model, with
-its own $\alpha$ (0.010 to 0.24 on TroMau) and a population or donor law $q$. The anchor above assumes the
-uncontaminated binomial read law, so the class would explain the contaminant's reads a second time: at a
-contaminated site its column grows by about $(1-\alpha)+\alpha q/e$, up to about 200 for $\alpha\approx 0.2$. On
-TroMau (six corrected libraries, estimated share $1.2\times10^{-4}$) the double count moved the repaint's label
-model on all 22 contigs and fragmented the corrected libraries' paintings; the pedigree lost two parent pairs and
-released one edge whose margin came from a corrected competitor. Without the class for those rows the two parent
-pairs return, the artifact edge goes, and the repaint's label models return to 4.22's (exactly on 8 of 22 contigs,
-within a grid step on the rest). The uniform class at the run share is a nested, much smaller component of the same
-mixture, so one model per row avoids the double count. A corrected row's read state is then the own classes alone,
-as at zero share; other rows are unchanged. The correction is site by site, so it does not model a long contaminant
-read that spans many sites. On a known-truth long-read simulation with five corrected libraries (2-30 %
-contaminated) and a true share of 3e-3, the corrected libraries gained phased heterozygotes (1.38 M to 2.13 M) and
-lost genotype errors (1.148 M to 0.777 M) against the double count, but their switch errors rose (189 to 535, long
-switches 25 to 100); the pedigree gained one true edge and the other 55 samples were unchanged.
+The libraries that QC A corrected ([Contamination](#contamination)) carry no foreign depth: $m=0$ for them in the
+repaint and in every later consumer of the corrected likelihoods (the pedigree's source and child chains and
+map-scale frames, family phase). Their corrected likelihood is already a fitted foreign-read model, with its own
+$\alpha$ (0.010 to 0.24 on TroMau) and a population or donor law, so the class would explain the contaminant's reads
+a second time. With no entry and no arrival their foreign class is unreachable, and its factor is zero at the row's
+observed sites. A GL-anchored or unit factor there let the unreachable class dominate the max-normalised backward
+messages on long reads and underflowed the own classes. The correction is site by site, so it does not model a long
+contaminant read that spans many sites.
 
-A bin represents the ordered product of these site operators. Each uses a small own block and a foreign update
-from persistence, weighted arrivals and a restart on departure. The forward row action walks the sites in order
-and the adjoint walks them in reverse. Each action takes $O(C^2+X)$ work per site for $C$ own classes and $X$
-donor labels and returns a separate log gauge. All strengths and painting grids use the same site operator.
-At zero share the site table has no foreign rows or arrival terms. The fixed-width own-class bin products are
-compiled for copying fits, forward–backward and Viterbi. Positive-share builds use the site walk and can project
-its fixed-width own-to-own block for consumers that need it. The extended action takes $O(C^2+X)$ per site and
-pair and remains cubic over all label pairs. Samples that bypass the read state use the scalar likelihood,
-including their held-out count scores.
+**Computation.** The foreign class is an ordinary class of the read chain. A bin's read matrix is the ordered
+product of its sites' operators over the own classes and the foreign class, compiled once per label pair with
+distinct alleles in the bin, as at zero share. Copying fits, forward–backward, the path search, family phase and the
+pedigree's map-scale frames read the same matrices. Samples deep at every site take the one-class computation and
+use the scalar likelihood.
 
-Calibration replaces each hidden site's GL ratio with its normalized ALT-count probability at the observed depth.
-The own classes use their depth-conditioned count laws. A foreign class averages over which read is replaced
-by a donor base and over the library loss probability. The cohort outlier term uses the own-class average.
-The hidden sites have weight one. The visible and visible-plus-hidden bin actions share the visible D5P
-correction; the two actions are contracted between the visible-data forward and backward messages.
+The repaint after the founder refit reads the calibration's held-out cohort redraw law, as it does at zero share.
+4.26 re-fitted that law on the refitted panels when a positive share met changed founder alleles, to keep it
+consistent with its donor label law; with that law gone the re-fit is gone too.
 
+**What the class does.** Known-truth long-read design (30 kb reads, 5× depth, 60 samples, 8 contigs, 41.5 to 41.9
+million called genotypes, 98 true parent edges), at the default share of 0.001. "Per founder" is 4.26's model with
+one foreign state per founder label; its share was estimated, except in the first row, where 0.001 was declared.
 
-### Estimating the foreign-read share
+| True foreign share | Genotype errors: class off | 4.27 | Per founder | Correct parent edges: off | 4.27 | Per founder | CPU-hours: off | 4.27 | Per founder |
+|---|---|---|---|---|---|---|---|---|---|
+| 0 | 10,560 | 10,722 | 11,338 | 96 | 96 | 96 | 8.2 | 8.7 | 19.4 |
+| 0.03 % | 14,974 | 11,575 | 11,558 | 98 | 98 | 98 | 8.1 | 8.6 | 20.4 |
+| 0.1 % | 27,754 | 14,718 | 11,404 | 88 | 96 | 98 | 8.3 | 8.7 | 19.2 |
+| 0.25 % | 53,907 | 19,954 | 12,774 | 86 | 96 | 98 | 10.0 | 8.9 | 21.3 |
 
-After the joint observation fit, the automatic calibration estimates every library's foreign-read share in one flow:
+No run released a wrong edge. A declared share of 0.0025 gave 10,801, 11,584, 14,042 and 19,392 errors and the same
+edges. Short reads do not need the class: on a paired-end design with 0.3 % foreign reads the errors were 26,405
+without it and 26,393 with it, with the same 124 parent edges.
 
-1. Each contig builds the count cells of its short-read libraries once, on its scored reference bins.
-2. One run-level count fit, libraries first, estimates the own error of every library with cells and every contig's
-   directional site errors (next subsection). It applies to the libraries in the one-window survival-law regime.
-   Libraries using exponential survival have no cells; P9 scores them at their evidence errors with no site rates.
-3. Every contig scores every library once by P9 over the full share grid, on windows placed in its scored bins, at
-   the count fit's own errors and the contig's site rates.
-4. The pooled P9 maximum is the operational share; the library rows, support and censoring come from the P9
-   profiles.
-
-The scored bins are a sample of reference bins: `share_count_bins` (default 2,048) for the run, shared evenly among
-the analysed contigs and among each contig's panels in proportion to their bins. A panel scores its share as evenly
-spaced, non-overlapping runs of 16 consecutive bins from its first bin to its last. A panel whose share covers its
-bins is one run, and a share below two runs scores one run at the panel's middle. In every scored run P9 places
-its windows side by side, each with `share_flank_windows` reference windows of flank on either side, from the run's
-first bin: one-bin windows for short-read libraries and `share_long_read_windows` (default three) bins for libraries
-using exponential survival. A run too short for one flanked window gets one window at its middle. A run of a sampled
-panel (one with more than one run) keeps at most two of its windows, the first and the last; at the default two
-flanking windows a 16-bin run holds three one-bin windows and keeps its first and third, and holds two three-bin
-windows and keeps both. A panel scored whole keeps every window. A contig scores at most 48 windows, thinned evenly;
-TroMau scores 10 per contig and 220 in the run. The flanks are truncated at the ends of the panel. P9 uses the weight-one read
-likelihood, the jointly fitted outlier rate and allele-misread rate, and the leave-one-out reference law from
-calibration. Each foreign column carries the long-read own class.
-
-The ordered copy pair starts uniform at the first site of the extended window. Each track jumps independently
-at `initial_switch_rate` on the working map. The left flank propagates the whole state into the scored span.
-The right flank supplies a backward message averaged over fresh foreign occupancy to condition the copy pair
-and the own read class. Flanks use the candidate share being scored.
-
-With $\alpha$ the left forward state and $\beta$ the right message, the score is
-
-$$\log(\alpha\, M_w(s)\, \beta) - \log(\alpha\, B_w(s)\, \beta).$$
-
-$B_w(s)$ starts from the same carried state and takes the same transitions with unit site factors. The foreign
-transition conserves mass and the right message is constant across foreign states. Summing over those states
-before the blank transition therefore gives the exact blank score. A sample contributes when it has a called
-site in the scored span and the read state applies to its library over the extended window.
-
-In the exponential-carry regime, an independent donor replaces one uniformly chosen called base of a homozygote.
-With depth $n$ and ALT count $a$, the likelihood of the remaining counts is the original covering-class
-likelihood times $(n-a)/(n\,p_{\rm REF})$ for a REF call removed or $a/(n\,p_{\rm ALT})$ for ALT.
-This retains the original class law. Heterozygous configurations currently use the own likelihood
-in each donor column. A carried named donor also uses the own likelihood.
-
-In the one-window survival-law regime, the called reads of a retained homozygous configuration are independent and
-each is foreign with the candidate share (the count model of the next subsection). P9 multiplies the retained
-homozygous count term by the ratio of that binomial likelihood, at the count fit's own error and the site's fitted
-directional rate, to the evidence-error binomial likelihood. The binomial coefficient cancels, and the cell can
-contain any number of foreign reads. The own covering-class transport, ordered genotype misread and heterozygous
-count terms remain in the likelihood. The raw cohort redraw uses the evidence genotype likelihood and cohort
-frequencies as a separate scalar at every share and site rate. A short-read library without a count fit is scored at
-its evidence own error.
-
-In the exponential-carry regime, each site's forward or backward action costs $O(X^2 C (C + X))$ per sample and share for
-$X$ labels and $C$ own classes: every ordered pair transports the own class of every foreign column.
-That is the order of the fixed-pair block, over about five times the sites, with both flanks
-recomputed at every evaluated share. Each pair's factors come from per-site tables that do not
-depend on the pair, so memory stays $O(X^2 C X)$ per sample.
-
-Each contig evaluates shares 0, 0.00001, 0.00003, 0.0001, 0.0003, 0.001, 0.003, 0.01 and 0.03
-and one midpoint inside each interval. The gather sums scores by sample before pooling them.
-It refines the pooled grid maximum by golden-section search on the piecewise quadratic through
-the neighbouring evaluated knots and midpoints. Interpolation uses log share on positive intervals
-and linear share at zero. Calibration reports sample-ordered empirical-Bayes medians from a point mass at
-zero and a lognormal prior. These use shape-preserving cubic interpolation through the evaluated knots and
-midpoints. Unsupported samples carry a support flag. Grid-top samples are reported as lower bounds.
-The operational share maximises the pooled likelihood of supported uncensored libraries. Those libraries
-receive that share, and all other libraries receive zero. The all-row profile remains available for diagnostics.
-QC A corrections continue to suppress the foreign class in downstream consumers.
-Shares are fractions of called reads. The simulator assigns foreign reads before mapping and evidence filtering.
-
-#### Systematic site errors in short-read libraries
-
-The one-window survival-law regime models the called reads in a homozygous cell as independent.
-Each read is foreign with probability $f_n$. Let $q_l$ be the probability of a foreign wrong call,
-obtained by averaging the painting's donor-label law at that site and applying the allele misread channel.
-At a retained homozygous configuration, the wrong-read count is binomial at observed depth with probability
-
-$$p_{nl} = (1-f_n)(e_{0,n}+s_l) + f_n q_l.$$
-
-The increment $s_l$ applies to its selected homozygous direction: a REF-to-ALT site raises the wrong-read risk of
-held REF homozygotes, an ALT-to-REF site that of held ALT homozygotes.
-
-**Count cells.** Each contig builds its short-read libraries' count cells once, on its scored runs. The
-reference-grid decode supplies each library's named path. A cell is one (library, site) with called reads on a
-scored bin. It holds the REF and ALT read counts, $q_l$, and three weights normalised within the cell: the held REF
-homozygote, the held ALT homozygote and the raw cohort redraw. The weights are the cavity of the bin's window,
-flanked by `share_flank_windows` reference windows on each side, at share zero, the library's evidence own error and
-no site rates. Libraries need a fitted short survival law; founder-excluded and builder-corrected rows have no
-cells. QC A follows calibration and uses the first paint. With zero allele misread and a positive raw redraw over the
-observed window, the binomial term for a called named homozygote is independent of the covering class: the same
-flank mass multiplies the raw redraw and retained count terms, so it cancels. With allele misread or without this
-support guarantee, the cavity contracts the full covering-class messages, from read-state tables built once per run
-of consecutive bins; a scored run is cut where those tables would exceed their memory bound. A cell's likelihood
-multiplies each held homozygote's weight by the ratio of the binomial likelihood at $p_{nl}$ to the binomial
-likelihood at the evidence own error and adds the redraw weight.
-
-**Count fit.** On the fixed cells the fit alternates library count fits and contig site mixtures, libraries first.
-The first pass fits every library's own error $e_{0,n}$ and share $f_n$ by maximum likelihood over its cells on every
-contig, with no site rates. It starts from share zero and the library's evidence own error, and from a second start
-at low error on the other side of 0.6% share; the better maximum wins. Own errors lie between
-`share_site_error_e0_floor` and `share_site_error_e0_ceiling`, shares between zero and the P9 grid ceiling (0.03).
-A library at the ceiling leaves the site fit's training set. Each contig then fits its directional site mixture on
-the training libraries' cells at their current own errors and shares. EM estimates the contig's prevalence and
-directional slab masses over `share_site_error_rates`; the directions have equal prior odds. A contig must clear the
-likelihood gain threshold (`share_site_error_bic_penalty`), and a site must have a strict directional posterior
-majority above `share_site_error_direction_posterior`. Its correction is the conditional mean rate. Every later pass
-refits each library from its last values at the new site rates and refits the site mixtures. Fitting the libraries
-first lets a contaminated library's share take its foreign reads before any site fit sees them; a site mixture
-fitted at share zero takes them as site errors.
-
-The fit has settled when at most 1% of the selected (site, direction) entries changed in a pass and no library
-entered or left the training set; the count shares are not part of the rule, because P9 sets the run's shares. The
-first pass's selection counts as changed in full. The fit stops when it settles or after `share_count_passes`
-(default 20) passes, records whether it settled and logs a warning if it did not. It also reports a pooled count
-share: the one common share that maximises the training libraries' count likelihood with their own errors held,
-tabulated per contig at zero and 56 log-spaced shares from $10^{-7}$ to the grid ceiling and refined between the
-neighbours of the best one, with a delete-one-contig jackknife standard error (zero with one analysed contig). The
-pooled count share is a diagnostic; the operational share is the pooled P9 maximum.
-
-The run-level share record holds the pooled P9 profile and library rows of every library and, when any contig has
-count cells, `short_read_count_fits` (per sample: own error, count share, own-read exposure, whether the own error is
-on its floor, optimiser iterations, the count likelihood gain over share zero, whether the library left the training
-set, and its number of cells; null for a library without cells), `short_read_count_fit` (the pooled count share and
-its jackknife standard error, the passes, whether the fit settled, each pass's largest share change, selected sites,
-selection changes and libraries out of the training set, the number of cells and `share_count_bins`) and
-`site_error` (per contig the selected positions, directions with 0 for REF to ALT and 2 for ALT to REF, rates and
-directional posterior probabilities, the prevalence, the slab masses and the number of sites with training cells).
-A run of exponential-survival libraries only has no count fields. Repainting and family phase use their own
-observation models.
-
-**Limitations.** The cells are built once, at share zero and the evidence own errors, so their weights do not follow
-the fitted shares, own errors or site rates. The count fit and P9 use a sample of reference bins, and P9 scores at
-most two windows per run of a sampled panel: on the saved 116-library TroMau run the operational share was 1.83e-4
-from 220 windows, against 1.62e-4 when P9 scored 48 evenly spaced windows on each of the 22 contigs at converged own
-errors and site rates; the library shares correlated 0.9875 and the same four libraries reached the grid ceiling. The count shares
-and the P9 shares maximise different likelihoods: the count fit conditions on each library's decoded named path and
-uses its held homozygotes only, while P9 profiles the share over every ordered label pair in held-out windows. Hard
-site selection can leave a site near its threshold that another pass would move; the record states whether the fit
-settled before `share_count_passes`.
+**Limitations.**
+- The foreign allele is redrawn at every site. A long foreign read therefore pays the cohort frequency at each site
+  where it disagrees with the sample, where a model that tracked the donor's haplotype would pay once. At 0.1 % and
+  0.25 % this keeps about four fifths of the error reduction of the per-founder model, and one of 49 two-parent
+  children lost its released parents (withheld, not miscalled). In a second simulated cross of the same design the
+  two models released the same edges at both shares (errors 15,526 against 11,281 at 0.1 %, 18,737 against 11,785
+  at 0.25 %).
+- On clean data the class changed genotype errors by -1.0 % to +4.1 % against a run without it across six designs,
+  with identical pedigrees.
+- The share is declared. A share far below the truth leaves foreign reads to the own classes. Above about 0.25 %
+  of long reads the model is not adequate: prevent such contamination when the libraries are made (pooling after
+  ligation, unique dual indexes).
 
 ### Read-state tempering
 
 Each site's read factor is raised to the bin weight $w$, the inverse design effect. The first D5P pass uses a
 backward action to compute the untempered row sums $u_b=M_b(1)\mathbf 1$. The second carries a normalized class
-law $\alpha_b$ for each label pair across bins. It starts at the first bin's entry site, with foreign occupancy
-$1-\exp(-m)$ spread over the donor labels by the donor law. At each bin the tempered action gives $y=\alpha_b M_b(w)$.
+law $\alpha_b$ for each label pair across bins. It starts at the first bin's entry site, with the foreign class
+at $1-\exp(-m)$. At each bin the tempered action gives $y=\alpha_b M_b(w)$.
 The log correction $w\log(\alpha_b u_b)-\log(\sum y)$ adjusts the bin likelihood and $y/\sum y$ is the next law.
 At unit weight the correction is zero in exact arithmetic. The first pass runs over independent sample and bin
 chunks. The second pass runs over independent sample and label pairs, in bin order for each pair.
 
-The pedigree source chain and map frames receive the own-to-own projection after the extended correction.
-It retains foreign excursions within a bin. The phase likelihood uses the own classes. In divisor
-calibration the visible shift enters both block contractions, with weight
-one on the hidden sites.
+The pedigree source chain, the map frames and the phase likelihood read the same corrected bin matrices,
+foreign class included.
 
 The baseline on the nine truth designs is the D5 build, whose pedigree source chain already used the correction.
 The updated model removed a quarter to a third of long-read genotype errors (famhs 2.5x went from 1.92 M to 1.43 M,
@@ -851,7 +715,7 @@ likelihoods (the flags are run-wide); otherwise their evidence path is unchanged
 - Only genotype likelihoods are corrected: the read-state class likelihoods (painting and repaint, the pedigree's
   source chain, map-scale frames, family phase's read matrices) still read the raw counts. Validated with the read
   state on for short reads, not for long reads. The corrected libraries carry no uniform foreign-read class
-  ([Foreign-read class](#foreign-read-class-and-bin-operators)): its donor ratios assume uncorrected likelihoods.
+  ([Foreign-read class](#foreign-read-class)): its donor ratios assume uncorrected likelihoods.
 - The empirical null assumes most libraries are clean: with 45 % of a synthetic cohort contaminated 23 of 135 were
   missed, with 60 % all were.
 - The known-truth checks ran at about 10x; a clean control at 1-5x (older simulator) flagged no library.

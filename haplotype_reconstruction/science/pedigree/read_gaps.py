@@ -27,13 +27,13 @@ class ForeignReads:
     survival: np.ndarray
     absent: np.ndarray
     depth: np.ndarray
-    weights: np.ndarray | None = None
 
-    def site_weights(self, sites, labels):
-        return donor_arrival_weights(sites, labels, len(self.depth), self.weights)
+    def site_weights(self, sites):
+        """float64[1, sites, 1]: the one foreign entry's arrival weight."""
+        return donor_arrival_weights(sites)
 
 
-def foreign_reads(builder, sites, samples, alt):
+def foreign_reads(builder, sites, samples):
     """Use the painting builder's sample/library inputs on the same selected-site grid, with its foreign depth and
     donor-ratio counts (both zero for QC A's corrected rows, ReadEmissionBuilder.foreign_depth and foreign_counts)."""
     if not builder.foreign_read_share:
@@ -54,7 +54,6 @@ def foreign_reads(builder, sites, samples, alt):
         builder.foreign_counts(samples, sites),
         np.ascontiguousarray(builder.error_rate[samples]),
         loss, survival, np.exp(-depth[:, None] * (1.0 - survival)), depth,
-        builder.site_donor_weights(sites, alt, samples),
     )
 
 
@@ -74,11 +73,12 @@ def configuration_ratios(likelihood, law, alt, site, counts, error, loss, sample
         e, delta = error[sample], loss[sample]
         for config in range(4):
             expected = e if config == 0 else (1.0 - e if config == 3 else 0.5)
-            # A donor label's fractional allele mixes the independent REF and ALT ratios linearly.
+            # The one foreign entry: an unlabelled foreign read's allele follows the cohort frequency (BACKGROUND,
+            # the last allele row); its fractional allele mixes the independent REF and ALT ratios linearly.
             ratio_ref = donor_ratio(config, 0, alternate, depth, e, delta, expected, allele_misread)
             ratio_alt = donor_ratio(config, 1, alternate, depth, e, delta, expected, allele_misread)
-            for k in range(out.shape[1] - own):
-                out[config, own + k] = alt[k, site] * ratio_alt + (1.0 - alt[k, site]) * ratio_ref
+            q = alt[len(alt) - 1, site]
+            out[config, own] = q * ratio_alt + (1.0 - q) * ratio_ref
 
 
 @kernel(overloads=((_F2, _F1, _F, _F, _F1, _F1, _F1),), cache=True, inline="always", nogil=True)

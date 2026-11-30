@@ -184,13 +184,7 @@ in a round before starting the next.
 5. Run `haplotypes calibrate cross.toml --stage outlier` once to publish the
    joint fit of the sample outlier rates and the run-wide allele-misread rate,
    and the common outlier rate at the fitted misread rate.
-6. With `[painting] foreign_read_share = "auto"` and multiple read classes, run
-   `haplotypes calibrate cross.toml --contig chrN --stage share` for every
-   analysed chromosome to build the short-read libraries' count cells. Then run
-   `haplotypes calibrate cross.toml --stage share` once: it fits the count cells of
-   all contigs, scores every library on every contig and pools the likelihood
-   profiles. A numerical share skips this step.
-7. Run `haplotypes calibrate cross.toml` once to publish the pooled calibration.
+6. Run `haplotypes calibrate cross.toml` once to publish the pooled calibration.
    This command can also schedule the entire calibration on one node after assembly.
 
 Run `haplotypes reconstruct cross.toml --contig chrN` again to paint and

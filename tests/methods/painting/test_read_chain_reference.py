@@ -129,11 +129,9 @@ def test_class_batched_contractions_equal_the_per_class_stages():
     assert_allclose(stats_w, exp_stats, rtol=1e-9, atol=1e-10)
 
 
-def test_check_zero_loss_preserves_long_read_regime_and_recomputes_carry():
-    """BUG-06 regression: when check_zero_loss corrects a long-read (carry_bp is not None) library, it must keep
-    carry_bp non-None (preserving the exponential long-read regime so share calibration never treats it as short-read).
+def test_check_zero_loss_keeps_the_carry_for_the_refit():
+    """BUG-06 regression: when check_zero_loss corrects a library's loss it keeps the library's memoryless carry.
     The carry length is refitted at the corrected loss by the read state on the read-sharing curve (next test)."""
-    from haplotype_reconstruction.science.painting import share_estimator
     from haplotype_reconstruction.science.shared.read_loss import check_zero_loss
 
     rng = np.random.default_rng(42)
@@ -163,14 +161,10 @@ def test_check_zero_loss_preserves_long_read_regime_and_recomputes_carry():
     corrected, info = check_zero_loss(law, depth, np.arange(n_samples), positions, edges, params, z=2.0)
     assert info is not None and info["status"] == "corrected", f"Expected corrected, got {info}"
     assert corrected.loss > 0.05
-    assert corrected.carry_bp is not None, "BUG-06 regression: long-read library was flipped to short-read (carry_bp=None)!"
+    assert corrected.carry_bp is not None, "BUG-06 regression: the corrected law lost its carry"
     # The carry length is refitted by the caller on the library's read-sharing curve (reads.refit_carry, below);
     # check_zero_loss keeps it (the adjacent-site statistics it sees cannot place a long-read length).
     assert corrected.carry_bp == law.carry_bp  # an unchanged copy: exact by construction
-    from types import SimpleNamespace
-
-    builder = SimpleNamespace(library=np.zeros(n_samples, dtype=np.int64), survivals=(corrected,))
-    assert not np.any(share_estimator.short_read_rows(builder))
 
 
 def test_refit_carry_recovers_the_carry_at_the_corrected_level():

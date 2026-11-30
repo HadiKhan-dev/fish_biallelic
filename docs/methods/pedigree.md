@@ -145,7 +145,7 @@ process in both models, so the test does not select on a sib's crossover count).
   \((x, y)\) contributes the painting's tempered bin operator at path strength, the D5 correction for that pair,
   and the scalar bin ratio to the best of the four full-sib configurations. Clip the scalar log ratio at 300
   before adding the correction. All symbols share one scale independent of the model and the incoming row.
-  Mirror pairs exchange the own homologue classes and leave each foreign label fixed. The misfit symbol averages
+  Mirror pairs exchange the own homologue classes and leave the foreign class in place. The misfit symbol averages
   all unordered pairs and gives their two orientations equal weight. An outside symbol averages the labels
   outside the four parental labels. Two outside slots draw independently with replacement.
   Between successive frames, compose the unweighted read transitions through the strictly intervening bins.
@@ -254,8 +254,8 @@ contig rule guarded (three contigs, 30 expected crossovers, interval at the grid
 
 Cost: frames, guard and fit in seconds to minutes on 8 cores (35 to 225 s on simulated genomes of 66 samples); memory
 O(relevant samples x S^2 x B) for the emission caches of every component, and the target test's 25-symbol emissions.
-The number of labels enters through the painting's S states. Frames cache the fixed-width own-class matrices
-and use structured site actions for foreign-active rows. Each such frame mixes the label-pair actions on demand.
+The number of labels enters through the painting's S states. Frames cache fixed-width class matrices; the
+foreign class, when carried, is one of their classes.
 The builder reads the contig's complete selected-site sequence for the operators between frames. The graph reads paintings on
 independent tasks and gathers frame tasks in contig, component and family order. Each target-removal decision
 requires the previous round's genome-wide evidence. The rate fit parallelises independent sequence and rate cells.
@@ -352,16 +352,16 @@ frames take the same correction (4.22 D5P, [painting](painting.md), read-state t
 
 Exact forward-backward per sample: backward class vectors β_b(u, c) (one Hamming contraction per class, max-normalised per bin), then the transmission-oriented propagation over (x, y, c), x the transmitted homologue's label: P_{b+1}(x, y, c') = (1 − τ_b) D(x, y, c') + τ_b D(y, x, J c'), D(v, c') = Σ_{u, c} P_b(u, c) A_b(u, v) E_{b+1}(v)[c, c'] β_{b+1}(v, c') / β_b(u, c), from the homologue-symmetrised first-bin posterior, τ_b the meiotic switch probability ([PS04](#ps04)). Its class-free law is the homologue-symmetrised marginal at every bin (the selector is stationary at one half and independent of the parent's data); the transmitted marginal π and the three flows of the transmitted coordinate (same state, leaving, entering) are the class-summed scalar formulas with each class's right weights r_b(v, c) = Σ_{c'} E_{b+1}(v)[c, c'] β_{b+1}(v, c'), and are normalised with the propagated law. Preparation computes and stores, class-free: the unordered pair masses (exposure), π, the flows and BACKGROUND's transmitted ALT probability ([PS06](#ps06)); no class axis is stored. Evidence-free samples keep the uniform chain (no emission, no read state). Available samples losing supported mass raise an invariant error naming the original sample, the component and the boundary. One bounded, contiguous evidence slice supplies the painting builder at a time. A bypassed sample occupies only class zero and its source and map likelihoods reduce to the scalar model.
 
-The read axis contains the fixed-width own classes and one foreign coordinate per emission label, including
-BACKGROUND. At component entry the own probability is exp(−m), where m is twice the product of the foreign share
-and the sample's covering depth per homologue. The remaining probability follows the recipient's donor weights at
-entry, which are uniform by default. A library that QC A corrected has m = 0 because its likelihood models its foreign reads, and the
-GL-anchored donor ratios would count them twice ([painting](painting.md#foreign-read-class-and-bin-operators)).
+The read axis contains the fixed-width own classes and one foreign class
+([painting](painting.md#foreign-read-class)). At component entry the own probability is exp(−m), where m is twice
+the product of the foreign share and the sample's covering depth per homologue; the foreign class has the rest.
+A library that QC A corrected has m = 0 because its likelihood models its foreign reads, and the
+GL-anchored donor ratios would count them twice.
 The source chain, the child's read law and the map-scale frames read the same m. At a
-selected site with read survival phi, the foreign label persists with probability phi and arrivals follow the
-Poisson absence probability exp(−m(1−phi)). A foreign label carried by the diplotype uses the own-law marginal
-when it is named. BACKGROUND and other donors draw their alleles independently. The own and foreign
-coordinates carry through every bin boundary and each Hamming
+selected site with read survival phi, the foreign read persists with probability phi and arrivals follow the
+Poisson absence probability exp(−m(1−phi)). The foreign read's allele follows the cohort frequency at every site.
+The own and foreign
+classes carry through every bin boundary and each Hamming
 copying move. D5 uses the separate fixed-pair carry to set the bin correction, which enters the joint source
 likelihood once. At zero share the law and operators reduce to the own class model.
 
@@ -379,7 +379,7 @@ The projection reads the prepared transmitted marginal and flows ([PS05](#ps05))
 
 The within-bin conditional uses the same incoming class message, site factors and exit suffix as the source.
 It averages the untempered configuration conditional under the tempered class posterior, including the foreign
-coordinates. A missing marker or zero BACKGROUND marginal keeps the panel frequency.
+class. A missing marker or zero BACKGROUND marginal keeps the panel frequency.
 
 Implementation: [science/pedigree/read_sources.py](../../haplotype_reconstruction/science/pedigree/read_sources.py), [science/pedigree/projection.py](../../haplotype_reconstruction/science/pedigree/projection.py).
 
@@ -439,16 +439,15 @@ The child carries its own read class in M0, M1, M2 and the relative models. The 
 at bin boundaries through the source bridges and excursion. Each read class has the same founder movement.
 The read law starts at the first chosen marker. A gap composes the selected-site transitions up to the next
 observed marker, including unobserved selected sites. Own-origin classes have a small square block. The gap's
-foreign part stores arrivals from each own class to each donor label and one row shared by all foreign sources.
-A single persistence term adds to each foreign diagonal. Each distinct entry is rounded once to float32 for storage.
+foreign part stores the arrivals from each own class, the row of the foreign class and its persistence term.
+Each distinct entry is rounded once to float32 for storage.
 
 At every observed marker the likelihood for the transmitted pair is the mixed genotype likelihood times the read
 factor. Two copies of a named founder share one physical allele, including at an unresolved marker. Distinct
 named founders and each BACKGROUND copy draw independently. The read factor averages the four ordered configuration
 ratios with weights proportional to the probability of the allele configuration and its mixed genotype likelihood. Each own ratio uses the
 own count likelihood divided by its mean under the own law. Each foreign ratio uses the same GL-anchored donor
-count law as the source. The child applies its observed-marker factor once at full strength. Donor destinations
-remain available and D5 tempering is confined to the source and target-frame operators. A bypassed child
+count law as the source. The child applies its observed-marker factor once at full strength. D5 tempering is confined to the source and target-frame operators. A bypassed child
 stores no slots and reduces to the scalar likelihood.
 
 When the stored transition into the child's next observed marker has identical rows, its destination law is
@@ -534,8 +533,7 @@ configured contig order in float64. Full-data scoring applies at every configure
 Named founder alleles are shared by all candidate parents. The scalar bin-emission products and, for bounded
 read widths, the products of the read-class operators for unchanged state pairs can therefore be reused across
 a child's configurations. A candidate BACKGROUND state keeps its own emissions. Read-class transfer storage is
-bounded per worker. Wide foreign vectors use the structured gaps directly, so the number of foreign donors
-cannot make the cache quartic in the number of founders. The block scorer also reuses the component score
+bounded per worker. The block scorer also reuses the component score
 of each distinct configuration when unavailable parental slots map multiple rows to the same M1 or M0 chain.
 
 Implementation: [science/pedigree/pair_bound_screen.py](../../haplotype_reconstruction/science/pedigree/pair_bound_screen.py)

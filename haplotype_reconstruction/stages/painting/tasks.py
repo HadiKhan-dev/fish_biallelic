@@ -244,11 +244,9 @@ def run_contig(
     census: bool = False,
     read_setup: Any = None,
     reference_law: Callable | None = None,
-    donor_law: Callable | None = None,
 ) -> Painting:
     """Resume or execute model -> continuity -> decode -> release; publish product last. ``reference_law`` maps the
-    evidence law to the redraw law the painting's emissions read; ``donor_law`` maps the assembly panels to the
-    foreign class's donor law built from the same posteriors (stages.painting.calibration_records)."""
+    evidence law to the redraw law the painting's emissions read."""
     complete = {records.PAINTING: expected, records.SUMMARY: expected, records.IDENTITY: expected}
     builders: dict[str, Callable[..., Any]] = {}
 
@@ -270,8 +268,6 @@ def run_contig(
                 # the reference painting reads the label-error statistic at its own strength (deferred matrices: the
                 # fine painting never builds them)
                 label_correlation=LABEL_ERROR_CORRELATION, read_setup=read_setup,
-                donor_weights=None if donor_law is None or parameters.read_classes == 1
-                else donor_law(materialise(assembly[1], assembly[0])),
             )
         return builders["builder"]
     with claim(file, records.PAINTING, expected, blocking=False) as needed:
@@ -412,7 +408,6 @@ def run(
         census=ties.census is not None,
         read_setup=read_setup,
         reference_law=lambda evidence: calibration_records.reference_law(store, reader.manifest, contig, evidence),
-        donor_law=lambda panels: calibration_records.reference_donor_law(store, reader.manifest, contig, panels),
     )
     identities = {RecordKey(contig, key): expected for key in (
         records.PAINTING, records.SUMMARY, records.IDENTITY

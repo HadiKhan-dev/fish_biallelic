@@ -136,14 +136,11 @@ def read_state_builder(painting: Painting, evidence: ContigEvidence, file: Check
         return None
     from ..painting.read_state import stage_builder
 
-    from ...science.painting.donor_law import painting_donor_law
     from ...science.shared.cohort import painting_cohort
 
     cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
-    # the foreign class's donor law from the same painting posteriors as the redraw law
     return stage_builder(partial(science.scalar_emissions, cohort=cohort, allele_misread=painting.allele_misread), file, evidence_identity, cohort, None,
-                         painting.parameters, unit_batches=True, corrected_rows=corrected_rows, allele_misread=painting.allele_misread,
-                         donor_weights=painting_donor_law(painting, evidence.positions))
+                         painting.parameters, unit_batches=True, corrected_rows=corrected_rows, allele_misread=painting.allele_misread)
 
 
 @dataclass(frozen=True)

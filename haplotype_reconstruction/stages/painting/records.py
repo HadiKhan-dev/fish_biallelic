@@ -145,7 +145,7 @@ def load(
     key: str = PAINTING,
 ) -> Painting | None:
     """Read a matching product; assembly reconstructs panels, emissions adds the cache."""
-    names = ("schema", "contig", "sample_ids", "parameters", "components", "label_continuity", "genotype_laws", "label_occupancy", "robustness_epsilon", "allele_misread", "emission_divisor", "path_divisor")
+    names = ("schema", "contig", "sample_ids", "parameters", "components", "label_continuity", "genotype_laws", "robustness_epsilon", "allele_misread", "emission_divisor", "path_divisor")
     record = read_items(file, key, identity, names + (("rows",) if assembly is not None else ()))
     if record is None:
         return None
@@ -199,7 +199,7 @@ class Reader:
     def items(self) -> tuple[str, ...] | None:
         if self.product == "summary":
             return None
-        names = ("schema", "contig", "sample_ids", "parameters", "components", "label_continuity", "genotype_laws", "label_occupancy", "robustness_epsilon", "allele_misread", "emission_divisor", "path_divisor")
+        names = ("schema", "contig", "sample_ids", "parameters", "components", "label_continuity", "genotype_laws", "robustness_epsilon", "allele_misread", "emission_divisor", "path_divisor")
         return names + (("rows",) if self.assembly is not None else ())
 
     def decode(self, payload: Mapping[str, Any]) -> Painting | PaintingSummary | PaintingReport | tuple[TieSource, ...]:

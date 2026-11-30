@@ -28,11 +28,10 @@ from ...store.protocol import read_items
 from ..evidence import records as evidence_records
 
 __all__ = ["stage_builder", "contig_read_libraries", "detection_margins", "read_state_route", "run_detection",
-           "with_detection", "effective_painting", "READ_STATE_ON", "READ_STATE_NO_SHARING"]
+           "with_detection", "effective_painting", "READ_STATE_ON", "READ_STATE_ONE_CLASS"]
 
 # The run's read-state route, recorded by the calibration (painting/calibration outlier and calibration records).
 READ_STATE_ON = "on"
-READ_STATE_NO_SHARING = "off: no library shares reads"
 READ_STATE_ONE_CLASS = "off: read_classes = 1"
 
 
@@ -78,8 +77,7 @@ def _library_laws(file: CheckpointFile, evidence_identity: str, settings):
     info, counts, positions, depth = _count_inputs(file, evidence_identity)
     sharing = evidence_records.load_read_sharing(file, evidence_identity)
     median_gap = reads.median_evidence_gap(positions)
-    survival = (reads.fit_survival(sharing, settings, z, median_gap=median_gap)
-                if sharing is not None else reads.no_survival(settings))
+    survival = reads.fit_survival(sharing, settings, z) if sharing is not None else reads.no_survival(settings)
     library, survivals, splits, strengths = reads.library_groups(
         depth, positions, str(info["contig"]), settings, read_sharing, z, map_work=threaded_each
     )
@@ -92,7 +90,7 @@ def _library_laws(file: CheckpointFile, evidence_identity: str, settings):
             selected, check = check_zero_loss(law, depth, members, positions,
                                               sharing.edges, settings, z, map_work=threaded_each)
             if selected.carry_bp is not None and check is not None and check.get("status") == "corrected":
-                # The long-read carry was fitted at zero loss: refit it at the corrected loss on the curve the law was
+                # The carry was fitted at zero loss: refit it at the corrected loss on the curve the law was
                 # fitted on (the contig's for one library; a split library's own estimate, as reads.library_groups
                 # computed it).
                 own = sharing if len(laws) == 1 else read_sharing(depth[members], positions, str(info["contig"]))
@@ -100,7 +98,7 @@ def _library_laws(file: CheckpointFile, evidence_identity: str, settings):
             laws[index] = selected
             strengths[index] = dict(strengths[index], zero_loss_check=check, applied_loss=selected.loss,
                                     covariance_loss=law.fitted_loss,
-                                    median_gap_survival=None if median_gap is None else float(selected.overlap(median_gap)))
+                                    median_gap_survival=None if median_gap is None else float(selected.survival(median_gap)))
             if len(laws) == 1:
                 survival = selected
             else:
@@ -124,7 +122,7 @@ def contig_read_libraries(file: CheckpointFile, evidence_identity: str, paramete
                       usable=int(strengths[k]["usable"]), applied_loss=strengths[k].get("applied_loss"),
                       covariance_loss=strengths[k].get("covariance_loss"),
                       zero_loss_check=strengths[k].get("zero_loss_check"), carry_bp=law.carry_bp,
-                      law="exponential" if law.carry_bp is not None else ("overlap" if law.status == "fitted" else "none"),
+                      law="exponential" if law.carry_bp is not None else "none",
                       median_gap_survival=strengths[k].get("median_gap_survival"))
                  for k, law in enumerate(laws)]
     splits = [dict(split, sizes=list(split["sizes"]), parts_max_z=list(split["parts_max_z"]),
@@ -181,30 +179,20 @@ def detection_margins(contigs, detection, route: str, tolerance: float) -> tuple
     return libraries, splits, warnings
 
 
-def read_state_route(parameters: PaintingParameters, sharing) -> str:
-    """The run's read-state route from each analysed contig's sharing bit (any library 'fitted' in
-    contig_read_libraries; ``sharing``, None where not assessed): READ_STATE_ON when read_classes > 1 and some library
-    of the run shares reads; READ_STATE_NO_SHARING
-    when no library of the run does (the read model's exact limit without sharing is one read class: the run takes
-    the route without read state, calibration included); READ_STATE_ONE_CLASS when read_classes = 1."""
-    if parameters.read_classes == 1:
-        return READ_STATE_ONE_CLASS
-    return READ_STATE_ON if any(bool(s) for s in sharing) else READ_STATE_NO_SHARING
+def read_state_route(parameters: PaintingParameters) -> str:
+    """The run's read-state route: READ_STATE_ON when read_classes > 1, READ_STATE_ONE_CLASS when read_classes = 1.
+    Whether any library shares reads does not choose a route: a library without measured sharing is the
+    zero-survival case of the same chain (reads.no_survival) and takes the same computation."""
+    return READ_STATE_ONE_CLASS if parameters.read_classes == 1 else READ_STATE_ON
 
 
 def effective_painting(parameters: PaintingParameters, calibration) -> PaintingParameters:
-    """The painting parameters the run paints with: read_classes = 1 when the run calibration recorded the read state
-    off because no library shares reads (``calibration``: its payload; a record without the field is 'on'), else
-    ``parameters`` with the run's detection threshold z* (the calibration's read_detection). The paintings carry
-    them, so every consumer of a painting (the pedigree's source chain and map scale included) takes the same route
-    and the same threshold."""
+    """The painting parameters the run paints with: ``parameters`` (its declared foreign-read share included) with the
+    run's detection threshold z* (the calibration's read_detection; ``calibration``: its payload). The paintings
+    carry them, so every consumer of a painting (the pedigree's source chain and map scale included) takes the same
+    share and the same threshold."""
     if parameters.read_classes == 1:
         return parameters
-    parameters = replace(parameters, foreign_read_share=calibration.get("foreign_read_share",
-                                                                         parameters.foreign_read_share),
-                         sample_read_shares=tuple(calibration.get("sample_read_shares", ())))
-    if calibration.get("read_state", READ_STATE_ON) != READ_STATE_ON:
-        return replace(parameters, read_classes=1)
     # the run's family-wise detection threshold z*, which every read-state builder of the run uses
     return with_detection(parameters, calibration["read_detection"])
 
@@ -222,15 +210,15 @@ def stage_builder(
     read_setup=None,
     corrected_rows: tuple[int, ...] = (),
     allele_misread: float = 0.0,
-    donor_weights: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray] | None = None,
 ) -> Callable:
     """The emission builder of one contig's painting: ``base`` unchanged when ``parameters.read_classes`` is 1 (no read
     state), else the read-state builder with 2 minor + 3 = read_classes classes over ``base``'s emissions. Its inputs
     are the contig's dense counts and positions, the read-sharing record's survival fit, per-library survival fits
     when the samples form several libraries, the evidence read model's fitted per-sample error rates (the read-state
     fallback rate when the evidence stage applied its fixed model), and the samples' covering depths per homologue
-    (mean called depth / 2 / (1 - loss)). Samples of a library without read sharing (survival status 'none') and
-    samples deep at every site bypass the read state (ReadEmissionBuilder: the emission without read state exactly).
+    (mean called depth / 2 / (1 - loss)). Samples deep at every site bypass the read state (ReadEmissionBuilder: the
+    emission without read state exactly); a library without read sharing (survival status 'none') takes the same
+    chain at survival zero.
     ``unit_batches``: a batch whose every sample bypasses is carried with one class (ReadEmissionBuilder; the
     painting's and the calibration's consumers read the class count from the batch; a consumer that assumes
     read_classes classes keeps the default). ``label_correlation``: the label-error strength
@@ -272,7 +260,7 @@ def stage_builder(
         f"{[int((library == k).sum()) for k in range(len(survivals))]} (candidate splits {splits}); "
         f"{int(deep.sum())} of {len(deep)} samples deep at every site; "
         f"{int(sum((library == k).sum() for k, law in enumerate(laws) if law.status != 'fitted'))} samples in "
-        f"libraries without read sharing (both bypass the read state; detection z* {settings.detection_z:.3f}); "
+        f"libraries without read sharing (survival zero, same chain; detection z* {settings.detection_z:.3f}); "
         f"covering depth per homologue median "
         f"{float(np.median(covering)) if len(covering) else 0.0:.2f}; "
         f"foreign share {parameters.foreign_read_share:g}"
@@ -280,10 +268,9 @@ def stage_builder(
            if corrected_rows and parameters.foreign_read_share else "")
     )
     # Table chunks use the ordered map. Site kernels use the ambient team.
-    operational_share = parameters.sample_read_shares or parameters.foreign_read_share
+    operational_share = parameters.foreign_read_share
     return ReadEmissionBuilder(base, counts, positions, survival, error_rate, covering, cohort, minor, settings,
                                confidence_correlation, library, survivals, map_work=threaded_each,
                                unit_batches=unit_batches, label_correlation=label_correlation,
                                foreign_read_share=operational_share,
-                               corrected_rows=corrected_rows, allele_misread=allele_misread,
-                               donor_weights=donor_weights)
+                               corrected_rows=corrected_rows, allele_misread=allele_misread)

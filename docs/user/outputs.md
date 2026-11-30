@@ -927,13 +927,7 @@ use `contig=RUN` and `fold=-1`. Only the calibration without the read state fits
 `divisor_grid`). With the read state both divisors are fixed settings, so the divisor table has its
 header only. A single-value grid also skips fitting. The values in use always appear in the JSON
 and `painting_model.csv`.
-`painting/calibration.json` records the run's `foreign_read_share` and its mode
-under `foreign_read_share_profile`. Estimated profiles include the evaluated shares,
-pooled and per-sample log likelihood differences from zero, and contig timings.
-With short-read libraries they also include the count fit that sets the own errors and
-site rates of the P9 score: `short_read_count_fits` per library and `short_read_count_fit`
-for the run ([method](../methods/painting.md#systematic-site-errors-in-short-read-libraries)).
-`painting/calibration_share.csv` presents the evaluated profiles and selected share,
-with an empty sample ID for pooled rows. A declared value has a selected row.
+`painting/calibration.json` records the run's effective `foreign_read_share`: the declared value, or zero when it
+is below 0.0001.
 `painting_model.csv` also includes `EmissionDivisor` and `PathDivisor`, the run's confidence and path
 divisors per full reference window.

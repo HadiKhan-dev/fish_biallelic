@@ -45,11 +45,11 @@ Method: docs/methods/pedigree.md#ps05
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import numpy as np
 
-from ..painting.api import empty_tape, swap_classes
+from ..painting.api import swap_classes
 from .read_gaps import ForeignReads
 from .read_source_kernels import _background_alt, _backward, _oriented
 from .sources import SourceInferenceError
@@ -80,8 +80,8 @@ class ReadInputs:
     minor: int
 
     def chain_inputs(self):
-        return (self.read, self.read_log, self.initial, swap_classes(self.minor), empty_tape(),
-                np.empty((0, 0)))
+        own = swap_classes(self.minor)
+        return self.read, self.read_log, self.initial, np.concatenate((own, np.arange(len(own), self.initial.shape[1])))
 
 
 @dataclass(frozen=True)
@@ -160,12 +160,11 @@ def batch_laws(
         read_log = np.zeros((candidates, 1, bins), dtype=np.float64)
         initial = np.ones((candidates, 1), dtype=np.float64)
         perm = np.zeros(1, dtype=np.int64)
-        tape, exponent = empty_tape(), np.empty((0, 0))
         has_reads = np.zeros(candidates, dtype=np.bool_)
     else:
         if sites is None:
             raise ValueError("the read state's source laws need its per-site parts")
-        read_matrix, read_log, initial, perm, tape, exponent = read.chain_inputs()
+        read_matrix, read_log, initial, perm = read.chain_inputs()
         read_matrix = _writable(read_matrix, read_matrix.dtype)
         read_log = _writable(read_log, np.float64)
         initial = _writable(initial, np.float64)
@@ -176,7 +175,7 @@ def batch_laws(
         initial[~available, 0] = 1.0
     classes = initial.shape[1]
     pair_index = _pair_index(states, read_log.shape[1])
-    bin_args = (emission, read_matrix, read_log, tape, exponent, pair_index, perm, available)
+    bin_args = (emission, read_matrix, read_log, pair_index, perm, available)
     same = _writable(transition.same, np.float64)
     one = _writable(transition.one_change, np.float64)
     two = _writable(transition.two_changes, np.float64)
@@ -231,7 +230,7 @@ def batch_laws(
                         np.empty((1, selected_count, 0)))
     else:
         foreign_args = (foreign.counts, foreign.error, foreign.loss, foreign.survival, foreign.absent,
-                        _writable(foreign.depth, np.float64), foreign.site_weights(sites.alt.shape[1], len(sites.alt)))
+                        _writable(foreign.depth, np.float64), foreign.site_weights(sites.alt.shape[1]))
     out["background_alt"] = np.empty((candidates, len(markers.site)), dtype=np.float64)
     lost = np.zeros((candidates, bins), dtype=np.bool_)
     _background_alt(
@@ -247,37 +246,6 @@ def batch_laws(
             _sample_number(sample, sample_offset, sample_rows), component_index, block,
         )
     return out
-
-
-def mixed_batch_laws(emissions, transition, selector, available, markers, *, read, sites, component_index,
-                     sample_offset) -> dict[str, np.ndarray]:
-    """Use the scalar and read-state source chains on their own rows of one contiguous evidence batch."""
-    scalar = np.flatnonzero(sites.deep)
-    if not len(scalar):
-        return batch_laws(emissions, transition, selector, available, markers, read=read, sites=sites,
-                          component_index=component_index, sample_offset=sample_offset)
-    carried = np.flatnonzero(~sites.deep)
-    result: dict[str, np.ndarray] = {}
-    for rows in (scalar, carried):
-        if not len(rows):
-            continue
-        group_read = group_sites = None
-        if rows is carried:
-            group_read = ReadInputs(read.read[rows], read.read_log[rows], read.initial[rows], read.minor)
-            group_sites = replace(
-                sites, deep=sites.deep[rows], composed=sites.composed[:, rows], laws=sites.laws[:, rows],
-                class_lik=sites.class_lik[rows], gl=sites.gl[rows], seen=sites.seen[rows], weight=sites.weight[rows],
-                cohort=sites.cohort[rows],
-            )
-        laws = batch_laws(emissions[rows], transition, selector, available[rows],
-                          replace(markers, gl=markers.gl[rows], observed=markers.observed[rows]),
-                          read=group_read, sites=group_sites, component_index=component_index,
-                          sample_offset=sample_offset, sample_rows=rows)
-        for name, values in laws.items():
-            if name not in result:
-                result[name] = np.empty((len(available), *values.shape[1:]), dtype=values.dtype)
-            result[name][rows] = values
-    return result
 
 
 def _sample_number(row: int, offset: int, rows: np.ndarray | None) -> int:

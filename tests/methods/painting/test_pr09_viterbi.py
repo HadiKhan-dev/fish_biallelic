@@ -103,8 +103,8 @@ def _identity_read_batch(raw, minor=0):
     read = np.broadcast_to(np.eye(classes, dtype=np.float32), (n_samples, unordered, n_bins, classes, classes))
     return read_decode.ReadEmissions(
         raw=raw,
-        _read=np.ascontiguousarray(read),
-        _read_log=np.zeros((n_samples, unordered, n_bins)),
+        read=np.ascontiguousarray(read),
+        read_log=np.zeros((n_samples, unordered, n_bins)),
         initial=np.full((n_samples, classes), 1.0 / classes),
         minor=minor,
     )

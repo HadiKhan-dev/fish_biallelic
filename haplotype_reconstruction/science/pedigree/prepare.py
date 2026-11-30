@@ -167,7 +167,7 @@ def _site_parts(
         site_start=np.asarray(bins.starts, dtype=np.int64), site_stop=np.asarray(bins.stops, dtype=np.int64),
         epsilon=float(robustness_epsilon),
         allele_misread=allele_misread,
-        foreign=foreign_reads(read_builder, sites, samples, alt),
+        foreign=foreign_reads(read_builder, sites, samples),
     )
 
 
@@ -207,13 +207,11 @@ def _source_laws(
     reads = []
     alt_probability = states.alt_probability()
     step = _EMISSION_SAMPLE_BLOCK
-    split_bypass = (read_builder is not None and not read_builder.foreign_read_share
-                    and read_builder.unit_batches and bool(read_builder.unshared.any()))
     if read_builder is not None:
         # one batch's working set: the builder's (read matrices, parts and their transient inputs) plus the source
         # recurrence's backward vectors and entering vectors and the per-site parts it copies
         classes = int(painting_config.read_classes)
-        width = classes + n_states if read_builder.foreign_read_share else classes
+        width = classes + 1 if read_builder.foreign_read_share else classes
         recurrence = 8 * n_bins * width * (n_states * n_states + n_states) + 8 * len(sites) * (
             classes * classes + 5 * classes + 4)
         per_sample = read_builder.sample_bytes(sites, n_states, n_bins, False) + recurrence
@@ -252,7 +250,7 @@ def _source_laws(
                 )
                 reads.append(child_reads.batch_reads(site_parts, markers.site, markers.observed[first:last]))
             del built, flags, informative
-        compute = read_sources.mixed_batch_laws if split_bypass and read is not None else read_sources.batch_laws
+        compute = read_sources.batch_laws
         laws = compute(
             emissions, transition, selector, available[first:last],
             replace(markers, gl=markers.gl[first:last], observed=markers.observed[first:last]),
@@ -270,7 +268,7 @@ def _source_laws(
         return laws, None
     width = 2 * int(read_builder.minor) + 3
     if read_builder.foreign_read_share:
-        width += n_states
+        width += 1
     return laws, child_reads.join_reads(reads, width)
 
 

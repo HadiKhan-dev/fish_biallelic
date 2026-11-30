@@ -39,17 +39,16 @@ phase-set joins are preserved. See [FP20](./phase.md#fp20).
 
 ## Read-class evidence
 
-Family phase uses painting's effective foreign-read share and its full bin action
+Family phase uses painting's foreign-read share and its bin matrices
 at confidence strength. The read factors use the selected sites, QC-corrected
 genotype likelihoods under the [shared observation model](observation.md) and original observation flags. The component entry
 uses the own law just before the first bin, or at site zero if the bin starts
-there. The entry assigns foreign mass \(1-e^{-m}\) across donor labels by the
-painting's leave-one-out donor law, where \(m\) is twice the share times the covering depth per homologue,
+there. The entry gives the foreign class the probability \(1-e^{-m}\), where \(m\) is twice the share times
+the covering depth per homologue,
 and zero for the libraries QC A corrected: their corrected likelihoods already
-model their foreign reads ([painting](painting.md#foreign-read-class-and-bin-operators)).
+model their foreign reads ([painting](painting.md#foreign-read-class)).
 Each site's P6 exclusion uses the two actual diplotype labels. Reversing the
-diplotype swaps the own homologue groups and keeps each foreign donor's
-identity.
+diplotype swaps the own homologue groups and leaves the foreign class in place.
 One-class, deep and unshared rows keep their scalar scores exactly.
 
 For each candidate pair, start the normalized incoming law \(a_{1,p}\) at the
@@ -66,15 +65,6 @@ label change the new pair uses its own hypothetical prefix. Both convention
 solves, junction scoring, uncertainty and release use these emissions.
 See [FP01](./phase.md#fp01) and the [painting read-state model](./painting.md#pr09).
 
-The forward predictor applies the same formula at every share. At positive
-share, a component compiles the extended bin action in float64 when one
-strength's compiled actions of all its samples fit half the run's memory limit
-and a common numerical gauge suffices; otherwise it applies the structured site
-tape (both routes are exact).
-With \(L\) sites per bin and at most \(K+1\) labels, compiling costs
-\(O(LK^4)\) per sample and bin and each application \(O(K^2)\), against
-\(O(LK)\) per application of the site tape. The compiled action is the faster
-route while its storage, \(O(K^4)\) per sample and bin, leaves the samples'
-concurrency intact; the memory rule hands larger panels to the walk, so the
-asymptotic work stays cubic. At zero share the
-fixed own-class width gives \(O(LK^2)\) work including the bin products.
+The forward predictor applies the same formula at every share, on the painting's compiled bin matrices. With
+\(L\) sites per bin, at most \(K+1\) labels and a fixed class width, the work is \(O(LK^2)\) including the bin
+products.

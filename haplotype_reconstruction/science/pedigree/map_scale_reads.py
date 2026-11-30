@@ -31,12 +31,13 @@ Between consecutive frames at bins b' < b of one sequence the class crosses the 
 the label-free operator G = prod of the composed class operators of their sites (their alleles are not read, as the
 scalar frames skip those bins: the read factor is 1 at an unread site), folded into the later frame's matrices:
 G W_b. A sequence starts from the class law at its first frame's gap start (entry: the law at the previous frame's
-bin end, or at the frame's own bin start for a first frame); the read state's site laws satisfy laws[l] =
+bin end, or at the frame's own bin start for a first frame); the own classes' site laws satisfy laws[l] =
 laws[l - 1] T_l, so a sequence cut at its leading frames (map_scale_frames.file_frames) starts from the exact
-marginal.
+marginal. With the foreign class the site law is that of a fresh entry (occupancy 1 - exp(-m)), which the chain
+does not keep exactly, so the law entering each bin is the component's entry law carried through the bins before it.
 
 Without read state (read_classes 1) or for a sample that bypasses it (painting.read_inputs.ReadEmissionBuilder:
-deep at every site, or a library without detected read sharing) the matrices are 1 x 1, l = 0, entry 1: today's
+deep at every site) the matrices are 1 x 1, l = 0, entry 1: today's
 scalar frames exactly (C = 1 of the same kernels). Bypassed samples among read-state samples are embedded in class 0
 (the builder's own identity read state).
 
@@ -63,15 +64,6 @@ from haplotype_reconstruction.science.painting.parameters import READ_STATE_BATC
 
 from ...core.errors import InputError
 from ...core.kernels import kernel
-from .map_scale_operators import (
-    FrameOperators,
-    FrameSource,
-    bin_gaps,
-    frame_gaps,
-    frame_weights,
-    join_emissions,
-)
-from ..painting import api as painting_hmm
 
 __all__ = ["FrameSites", "ContigReads", "ScalarFrames", "ReadFrames", "frame_matrices", "bin_operators",
            "link_frames", "canonical_split", "FRAME_COLUMNS"]
@@ -385,7 +377,7 @@ class ReadFrames:
         self.batch_bytes = int(batch_bytes)
         self.concurrent = concurrent
         self._index: dict[tuple, tuple[int, int]] = {}      # (component, row, bin, canonical labels) -> block, offset
-        self._blocks: list[np.ndarray | FrameOperators] = []                   # [n, 26, C_b, C_b]
+        self._blocks: list[np.ndarray] = []                                    # [n, 26, C_b, C_b]
         self._links: dict[tuple[int, int], tuple] = {}        # (component, row) -> (operators | None, entering)
         self._classes = 1
         self._statistics = dict(loads=0, requests=0, computed=0)
@@ -481,7 +473,7 @@ class ReadFrames:
         frames_per_row = len(rows) / max(1, len(wanted))
         classes = 2 * int(builder.minor) + 3
         if builder.foreign_read_share:
-            classes += S
+            classes += 1                # the one foreign entry
         own = 8 * classes * classes * (FRAME_COLUMNS * frames_per_row + n_bins) + 8 * S * S * n_bins
         per_sample = int(builder.sample_bytes(columns, S, n_bins, False)) + int(own)
         step = max(1, min(max(16, numba.get_num_threads()), batch_bytes // max(1, per_sample)))
@@ -497,67 +489,36 @@ class ReadFrames:
             batch = slice(lo, int(samples[z - 1]) + 1)
             local = wanted[k:z]
             k = z
-            bypassed, composed, laws, _ = builder.site_parts(columns, batch)
+            bypassed, composed, laws = builder.chain_parts(columns, batch)
             batch_row = {int(r): int(s) - lo for r, s in zip(local, self.samples[local])}
             in_batch = np.flatnonzero(np.isin(rows, local))
             link_local = [int(r) for r in local if int(r) in link_set]
             request_rows = np.asarray([batch_row[int(r)] for r in rows[in_batch]], dtype=np.int64)
-            # Match the builder's resolved depth, including samples it bypasses and QC A's corrected rows. A
-            # zero-depth row keeps its own-width frames and links even if later guard passes batch it with a
-            # covered row.
-            arrivals = np.zeros(len(bypassed), dtype=bool)
-            if builder.foreign_read_share:
-                depth = builder.foreign_depth(batch)
-                arrivals = ~bypassed & (depth != 0)
             for r in link_local:
                 if bypassed[batch_row[r]]:
                     links[(index, r)] = (None, np.ones((n_bins + 1, 1)))
-
-            structured = arrivals[request_rows]
-            deep = bypassed[request_rows]
-            structured_links = [r for r in link_local if arrivals[batch_row[r]]]
-            if structured.any() or structured_links:
-                built, _, _ = builder(
-                    evidence.likelihoods, evidence.observed, columns, batch, site.alt, site.background, starts, stops,
-                    data.parameters, robustness_epsilon=data.robustness_epsilon, site_correlation=data.site_correlation,
-                )
-                read, correction, initial, perm, tape, exponent = built.chain_inputs()
-                if len(in_batch):
-                    emission = np.ascontiguousarray(built.raw[:, upper, :])
-                if structured.any():
-                    source = FrameSource(read, tape, exponent, perm)
-                    chosen = in_batch[structured]
-                    request_row = request_rows[structured]
-                    request_bins = np.ascontiguousarray(bins[chosen])
-                    request_labels = np.ascontiguousarray(canonical[chosen])
-                    weight = np.empty((len(chosen), len(first)))
-                    frame_weights(source.bin_inputs(), emission, correction, request_row, request_bins, request_labels,
-                                  pair_index, weight)
-                    refs = np.column_stack((np.zeros(len(chosen), np.int64), request_row, request_bins,
-                                            np.full(len(chosen), -1, np.int64)))
-                    values = FrameOperators((source,), refs, request_labels, weight, np.empty((len(chosen), 0, 0)),
-                                            np.empty((0, FRAME_COLUMNS, 1, 1)))
-                    blocks.append((self._keys(index, rows[chosen], request_bins, request_labels), values))
-                if deep.any():
-                    chosen = in_batch[deep]
-                    values = _scalar_matrices(emission, request_rows[deep], bins[chosen], canonical[chosen], S)
-                    blocks.append((self._keys(index, rows[chosen], bins[chosen], canonical[chosen]), values))
-                if structured_links:
-                    width = len(perm)
-                    own = laws.shape[2]
-                    batch_rows = np.asarray([batch_row[r] for r in structured_links], dtype=np.int64)
-                    operators = np.empty((len(structured_links), n_bins, own + 1, width + 1))
-                    entering = np.empty((len(structured_links), n_bins + 1, width))
-                    bin_gaps(composed, laws, tape[8], tape[9], tape[11], initial, batch_rows, starts, stops,
-                             operators, entering)
-                    for slot, r in enumerate(structured_links):
-                        links[(index, r)] = (operators[slot], entering[slot])
-                compact = ~(structured | deep)
-            else:
-                compact = np.ones(len(in_batch), dtype=bool)
-
-            if compact.any():
-                chosen = in_batch[compact]
+            own_links = [r for r in link_local if not bypassed[batch_row[r]]]
+            if own_links:
+                C = composed.shape[2]
+                batch_rows = np.asarray([batch_row[r] for r in own_links], dtype=np.int64)
+                operators = np.empty((len(own_links), n_bins, C, C))
+                bin_operators(np.require(composed, dtype=np.float64, requirements=["C", "W", "A"]), batch_rows,
+                              starts, stops, operators)
+                enter_site = np.concatenate([np.maximum(starts - 1, 0), stops[-1:] - 1])
+                carried = bool(builder.foreign_read_share)
+                for slot, r in enumerate(own_links):
+                    entering = np.ascontiguousarray(laws[enter_site, batch_row[r]], dtype=np.float64)
+                    if carried:
+                        # With the foreign class a site's class law is that of a fresh entry (foreign occupancy
+                        # 1 - exp(-m)), which the chain does not keep exactly. The law entering a later bin is the
+                        # component's entry law carried through the bins before it.
+                        for b in range(n_bins):
+                            entering[b + 1] = entering[b] @ operators[slot, b]
+                    links[(index, r)] = (operators[slot], entering)
+            # the links are done: release the chain parts before the frame matrices build their own
+            del composed, laws
+            if len(in_batch):
+                chosen = in_batch
                 selected_bins = np.unique(bins[chosen])
                 built, _, _ = builder.build_at(
                     evidence.likelihoods, evidence.observed, columns, batch, site.alt, site.background, starts,
@@ -565,8 +526,8 @@ class ReadFrames:
                     site_correlation=data.site_correlation,
                 )
                 emission = np.ascontiguousarray(built.raw[:, upper, :])
-                read, read_log, _, perm, _, _ = built.chain_inputs()
-                local_requests = request_rows[compact]
+                read, read_log, _, perm = built.chain_inputs()
+                local_requests = request_rows
                 row_bypassed = bypassed[local_requests]
                 for deep in (False, True):
                     pick = chosen[row_bypassed == deep]
@@ -580,18 +541,6 @@ class ReadFrames:
                                    np.searchsorted(selected_bins, bins[pick]),
                                    np.ascontiguousarray(canonical[pick]), out)
                     blocks.append((self._keys(index, rows[pick], bins[pick], canonical[pick]), out))
-            own_links = [r for r in link_local if not bypassed[batch_row[r]] and not arrivals[batch_row[r]]]
-            if own_links:
-                C = composed.shape[2]
-                batch_rows = np.asarray([batch_row[r] for r in own_links], dtype=np.int64)
-                operators = np.empty((len(own_links), n_bins, C, C))
-                bin_operators(np.require(composed, dtype=np.float64, requirements=["C", "W", "A"]), batch_rows,
-                              starts, stops, operators)
-                enter_site = np.concatenate([np.maximum(starts - 1, 0), stops[-1:] - 1])
-                for slot, r in enumerate(own_links):
-                    entering = np.ascontiguousarray(laws[enter_site, batch_row[r]], dtype=np.float64)
-                    links[(index, r)] = (operators[slot], entering)
-            del composed, laws
         return blocks, links
 
     def emissions(self, index: int, rows, bins, labels, first, classes: int) -> tuple[np.ndarray, np.ndarray]:
@@ -606,8 +555,6 @@ class ReadFrames:
             parts.append(self._blocks[block][located[pick, 1]])
             indices.append(pick)
         first = np.asarray(first, dtype=np.bool_)
-        if any(isinstance(part, FrameOperators) for part in parts):
-            return self._structured_emissions(index, rows, bins, labels, first, classes, parts, indices, column_map)
         em, entry = self._compact_emissions(index, rows, bins, first, parts, indices, column_map)
         width = entry.shape[1]
         if width != classes:
@@ -640,44 +587,3 @@ class ReadFrames:
         entry = np.empty((len(rows), classes))
         link_frames(operators, entering, slot.astype(np.int64), bins, first, em, entry)
         return em, entry
-
-    def _structured_emissions(self, index, rows, bins, labels, first, classes, parts, indices, column_map):
-        from dataclasses import replace
-
-        structured, structured_indices, compact, compact_indices = [], [], [], []
-        for part, pick in zip(parts, indices, strict=True):
-            if isinstance(part, FrameOperators):
-                structured.append(part)
-                structured_indices.append(pick)
-            else:
-                compact.append(part)
-                compact_indices.append(pick)
-
-        site = self.sites[index]
-        local_width = len(structured[0].sources[0].permutation)
-        own = local_width - site.n_states
-        picked = np.sort(np.concatenate(structured_indices))
-        unique, slot = np.unique(rows[picked], return_inverse=True)
-        batch = np.empty((len(unique), len(site.starts), own + 1, local_width + 1))
-        entering = np.empty((len(unique), len(site.starts) + 1, local_width))
-        for k, row in enumerate(unique):
-            batch[k], entering[k] = self._links[index, int(row)]
-        gap = np.empty((len(picked), own + 1, local_width + 1))
-        local_entry = np.empty((len(picked), local_width))
-        # A sequence belongs to one row and uses one representation, so subsetting preserves its links.
-        frame_gaps(batch, entering, slot.astype(np.int64), bins[picked], first[picked], gap, local_entry)
-        entry = np.zeros((len(rows), classes))
-        entry[picked, :local_width] = local_entry
-        order = np.argsort(np.concatenate(structured_indices))
-        operators = replace(join_emissions(structured)[order],
-                            labels=np.ascontiguousarray(labels[picked], dtype=np.int64), gap=gap)
-        if compact:
-            dense_rows = np.sort(np.concatenate(compact_indices))
-            dense, dense_entry = self._compact_emissions(
-                index, rows[dense_rows], bins[dense_rows], first[dense_rows], compact,
-                [np.searchsorted(dense_rows, pick) for pick in compact_indices], column_map[dense_rows],
-            )
-            entry[dense_rows, :dense_entry.shape[1]] = dense_entry
-            order = np.argsort(np.concatenate((picked, dense_rows)))
-            operators = join_emissions([operators, dense])[order]
-        return operators, entry

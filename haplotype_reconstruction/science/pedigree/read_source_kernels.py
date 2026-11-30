@@ -55,7 +55,7 @@ def _exclusion_sums(matrix):
 
 
 @kernel(overloads=OVERLOADS["read_source_kernels._apply_pairs"], cache=True, nogil=True)
-def _apply_pairs(emission, read, read_log, tape, exponent, pair_index, perm, available, sample, block,
+def _apply_pairs(emission, read, read_log, pair_index, perm, available, sample, block,
                  entering, out, backward, exit_weight):
     """Apply each ordered pair's bin operator with one common gauge across pairs.
 
@@ -73,9 +73,8 @@ def _apply_pairs(emission, read, read_log, tape, exponent, pair_index, perm, ava
                 row[c] = entering[c, first, second]
             if available[sample]:
                 pair = pair_index[first, second]
-                gauge = apply_bin(read, tape, exponent, sample, pair, block, first > second, perm,
-                                  row, moved, scratch, backward)
-                gauge += emission[sample, block, first, second] + read_log[sample, pair, block]
+                apply_bin(read, sample, pair, block, first > second, perm, row, moved, scratch, backward)
+                gauge = emission[sample, block, first, second] + read_log[sample, pair, block]
             else:
                 moved[:] = 0.0
                 moved[0] = row[0]
@@ -104,7 +103,7 @@ def _apply_pairs(emission, read, read_log, tape, exponent, pair_index, perm, ava
 
 
 @kernel(overloads=OVERLOADS["read_source_kernels._backward"], cache=True, parallel=True, nogil=True)
-def _backward(emission, read, read_log, tape, exponent, pair_index, perm, available, same, one, two, beta, failed):
+def _backward(emission, read, read_log, pair_index, perm, available, same, one, two, beta, failed):
     """Scaled backward messages. Hamming movement acts independently on each read class."""
     candidates, bins, states, _ = emission.shape
     classes = beta.shape[2]
@@ -116,7 +115,7 @@ def _backward(emission, read, read_log, tape, exponent, pair_index, perm, availa
         beta[candidate, bins - 1] = 1.0
         for boundary in range(bins - 2, -1, -1):
             exit_beta = beta[candidate, boundary + 1]
-            if not _apply_pairs(emission, read, read_log, tape, exponent, pair_index, perm, available,
+            if not _apply_pairs(emission, read, read_log, pair_index, perm, available,
                                 np.int64(candidate), boundary + 1, exit_beta, right, True, exit_beta):
                 valid[candidate] = False
                 failed[candidate] = boundary
@@ -213,7 +212,7 @@ def _class_flows(posterior, rho, w0, w1, w2, tau, diagonal, outgoing, incoming, 
 
 @kernel(overloads=OVERLOADS["read_source_kernels._oriented"], cache=True, parallel=True, nogil=True)
 def _oriented(
-    emission, read, read_log, tape, exponent, pair_index, perm, available, initial, same, one, two, selector,
+    emission, read, read_log, pair_index, perm, available, initial, same, one, two, selector,
     beta, pair_first, pair_second,
     pair_mass, pi, diagonal_flow, outgoing_flow, incoming_flow, background_law, entering, failed,
 ):
@@ -241,7 +240,7 @@ def _oriented(
         for i in range(classes):
             contracted[i] = symmetric_initial[i]
         exit_beta = beta[candidate, 0]
-        if not _apply_pairs(emission, read, read_log, tape, exponent, pair_index, perm, available,
+        if not _apply_pairs(emission, read, read_log, pair_index, perm, available,
                             np.int64(candidate), 0, contracted, work, False, exit_beta):
             valid[candidate] = False
             failed[candidate] = -1
@@ -268,7 +267,7 @@ def _oriented(
                 w2 = two[boundary]
                 tau = selector[boundary]
                 exit_beta = beta[candidate, block]
-                if not _apply_pairs(emission, read, read_log, tape, exponent, pair_index, perm, available,
+                if not _apply_pairs(emission, read, read_log, pair_index, perm, available,
                                     np.int64(candidate), block, exit_beta, right, True, exit_beta):
                     valid[candidate] = False
                     failed[candidate] = boundary
@@ -283,7 +282,7 @@ def _oriented(
                         supported = False
                         break
                 if not supported or not _apply_pairs(
-                    emission, read, read_log, tape, exponent, pair_index, perm, available,
+                    emission, read, read_log, pair_index, perm, available,
                     np.int64(candidate), block, contracted, work, False, exit_beta,
                 ):
                     valid[candidate] = False
@@ -468,8 +467,6 @@ def _background_alt(
                         computed[k, allele] = True
                     factors[k] = saved[k, allele]
             if extended:
-                if second < background:
-                    factors[:, own + second] = 1.0
                 if depth[candidate] == 0.0:
                     for k in range(count):
                         if seen[candidate, first_site + k]:
@@ -516,11 +513,7 @@ def _background_alt(
                                 b_cohort = cohort_gl[k]
                                 value = 0.0
                                 for i in range(classes):
-                                    same_donor = extended and second < background and i == own + second
-                                    r00 = 1.0 if same_donor else kappa[k, 0, i]
-                                    r01 = 1.0 if same_donor else kappa[k, 1, i]
-                                    r10 = 1.0 if same_donor else kappa[k, 2, i]
-                                    r11 = 1.0 if same_donor else kappa[k, 3, i]
+                                    r00, r01, r10, r11 = kappa[k, 0, i], kappa[k, 1, i], kappa[k, 2, i], kappa[k, 3, i]
                                     e00, e01, e10, e11 = ordered_class_likelihoods(
                                         g0, g1, g2, r00, r01, r10, r11, b_cohort, epsilon, allele_misread,
                                     )

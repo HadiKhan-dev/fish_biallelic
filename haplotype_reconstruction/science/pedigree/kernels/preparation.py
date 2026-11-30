@@ -2,13 +2,11 @@
 
 from numba import types
 
-from ...painting.api import TAPE
 
 _F1 = types.float64[::1]
 _F2 = types.float64[:, ::1]
 _F3 = types.float64[:, :, ::1]
 _M5 = types.float32[:, :, :, :, ::1]
-_D5 = types.float64[:, :, :, :, ::1]
 _I = types.int64
 _B = types.boolean
 _B1 = types.boolean[::1]
@@ -131,8 +129,6 @@ OVERLOADS = {
             types.Array(types.float64, 4, "C", readonly=False, aligned=True),
             matrix,
             types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            TAPE,
-            _F2,
             types.Array(types.int64, 2, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             _B1,
@@ -141,12 +137,12 @@ OVERLOADS = {
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 5, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-        ) for matrix in (_M5, _D5)
+        ) for matrix in (_M5,)
     ),
     "read_source_kernels._apply_pairs": tuple((
-        types.float64[:, :, :, ::1], matrix, _F3, TAPE, _F2,
+        types.float64[:, :, :, ::1], matrix, _F3,
         types.int64[:, ::1], types.int64[::1], _B1, _I, block, _F3, _F3, direction, _F3,
-    ) for matrix in (_M5, _D5)
+    ) for matrix in (_M5,)
       for block, direction in ((_I, _B), (_I, types.literal(True)), (_I, types.literal(False)),
                                (types.literal(0), types.literal(False)))),
     "read_source_kernels._class_flows": (
@@ -173,8 +169,6 @@ OVERLOADS = {
             types.Array(types.float64, 4, "C", readonly=False, aligned=True),
             matrix,
             types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            TAPE,
-            _F2,
             types.Array(types.int64, 2, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             _B1,
@@ -194,7 +188,7 @@ OVERLOADS = {
             types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.Array(types.float64, 4, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-        ) for matrix in (_M5, _D5)
+        ) for matrix in (_M5,)
     ),
     "read_source_kernels._site_factor": ((
         types.float64,

@@ -37,15 +37,12 @@ from ...core.concurrency import threaded_each
 from ...core.errors import InputError, InvariantError
 from ...engine.cpu import TASK_THREADS, claim_threads, thread_team
 from ...engine.graph import Expansion, ResourceRequest, ResultRef, Task, TaskKey
-from ...engine.memory import current_governor
 from ...engine.records import record_diagnostic
-from ...engine.runtime import memory_pressure
 from ...science.painting.parameters import PaintingParameters
 from ...science.pedigree import map_scale as science
 from ...science.pedigree import map_scale_frames as frames_science
-from ...science.pedigree import map_scale_operators as operators_science
 from ...science.pedigree import map_scale_reads as reads_science
-from ...science.pedigree.map_scale_operators import FrameOperators, full_sib
+from ...science.pedigree.map_scale_operators import full_sib
 from ...science.pedigree.parameters import PedigreeParameters
 from ...store.identity import code_dependency_identity
 from ...store.protocol import Derivation, NumericalPolicy, claim, publish, read_items, resume
@@ -278,13 +275,10 @@ def _contig_reads(store, manifest, contig: str, context: tuple, *,
 
     request = repaint.expected(store, manifest, product="refit_reference", contig=contig)
     painting = painting_records.load(file, request.identity, key=request.key, emissions=False)
-    from ...science.painting.donor_law import painting_donor_law
 
     cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
-    # the foreign class's donor law from the same painting posteriors as the redraw law
     builder = stage_builder(partial(scalar_emissions, cohort=cohort, allele_misread=allele_misread), file, evidence_identity, cohort, None,
-                            parameters, unit_batches=True, corrected_rows=corrected_rows, allele_misread=allele_misread,
-                            donor_weights=painting_donor_law(painting, evidence.positions))
+                            parameters, unit_batches=True, corrected_rows=corrected_rows, allele_misread=allele_misread)
     return reads_science.ContigReads(evidence, builder, parameters, robustness_epsilon, site_correlation)
 
 
@@ -298,7 +292,7 @@ class _FamilyFrames:
     target: np.ndarray
     offsets: np.ndarray
     positions: np.ndarray
-    symbols: np.ndarray | FrameOperators
+    symbols: np.ndarray
     entry: np.ndarray
 
 
@@ -337,22 +331,6 @@ def _build_contig(root, manifest, contig, components, sites, context, samples, f
     return batches
 
 
-def _dense_frame_budget() -> int:
-    """Budget for dense frame matrices sized from the run's memory governor or host available memory."""
-    governor = current_governor()
-    sample = memory_pressure()
-    candidates = [operators_science.DENSE_FRAME_BYTES]
-    if sample is not None:
-        _, capacity, available = sample
-        if available > 0:
-            candidates.append(available // 4)
-        if capacity > 0:
-            candidates.append(capacity // 4)
-    if governor is not None and governor.limit > 0:
-        candidates.append(governor.limit // 4)
-    return max(0, min(candidates))
-
-
 def _join_frames(batches, guard_pass):
     """Join ordered sequences, embedding an entirely bypassed contig in class zero of a mixed run."""
     frames = frames_science.Frames()
@@ -361,7 +339,7 @@ def _join_frames(batches, guard_pass):
 
     def fit_symbols(part):
         symbols = part.symbols
-        if isinstance(symbols, FrameOperators) or symbols.shape[1] != reads_science.FRAME_COLUMNS:
+        if symbols.shape[1] != reads_science.FRAME_COLUMNS:
             return symbols
         return full_sib(symbols)
 
@@ -593,8 +571,7 @@ def _after_frames(batches, root, manifest, maps, parameters, identity, inputs, s
     # in 5.9 wall s on TroMau and 220.3 CPU s in 21.6 wall s on famhs in the rebind replay.
     frames, em25 = _join_frames(ordered, guard_pass)
     if guard_pass:
-        updated = frames_science.target_guard(frames, em25, state, iteration, p,
-                                              claim_threads=claim_threads, dense_budget=_dense_frame_budget())
+        updated = frames_science.target_guard(frames, em25, state, iteration, p, claim_threads=claim_threads)
         if updated.active != state.active:
             changed = {f for f in state.active if updated.active[f] != state.active[f]}
             # Target removal changes that family's carriers only. On tl, rebuilding all eight contigs' families
@@ -696,8 +673,7 @@ def _after_inputs(inputs, root, manifest, maps, parameters, identity, families, 
             source = reads_science.ScalarFrames(components)
         p = parameters.map_scale
         # (component, family) items of the pair test and the frames: one CPU and one Numba thread each
-        guard = frames_science.guard(components, families, p, source, threaded_each,
-                                     claim_threads=claim_threads, dense_budget=_dense_frame_budget())
+        guard = frames_science.guard(components, families, p, source, threaded_each, claim_threads=claim_threads)
         clock.mark("guard")
         final, _ = frames_science.build_frames(components, families, guard.active, False, source, threaded_each)
         clock.mark("final frames")
@@ -720,15 +696,13 @@ def _finish(store, identity, maps, parameters, contigs, final, guard):
     filed = tuple(c for c in contigs if maps.for_contig(c).has_map)
     free_index = {k for k, c in enumerate(contigs) if c in free}
     decision_frames = final.subset(np.asarray([c in free_index for c in final.contig], dtype=np.bool_))
-    budget = _dense_frame_budget()
-    value = (science.fit(decision_frames, chromosome_maps, p, parameters.material,
-                         claim_threads=claim_threads, dense_budget=budget)
+    value = (science.fit(decision_frames, chromosome_maps, p, parameters.material, claim_threads=claim_threads)
              if free else None)
     file_value = None
     if filed:
         file_frames = frames_science.file_frames(final, chromosome_maps, set(free_index))
         file_value = science.fit(file_frames, None, p, parameters.material, positions_scale=1e6,
-                                 claim_threads=claim_threads, dense_budget=budget)
+                                 claim_threads=claim_threads)
     record = science.estimate_record(value, file_value, guard, p, working_rate=float(maps.default_rate_cm_per_mb),
                                      map_free=free, file_contigs=filed)
     publish_product(store.run, KEY, identity, record, MapScaleAdapter())

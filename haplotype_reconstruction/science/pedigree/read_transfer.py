@@ -340,7 +340,6 @@ def _carry_lanes(current, mix, child, first_source, second_source, candidate_alt
     named diagonal has a shared allele law, and each carried named donor factor is one."""
     classes, states, _ = current.shape
     cells = states * states
-    own = read_operator.shape[1] - 1
     named = states - 1
     source = current.reshape((classes, cells))
     target = mix.reshape((classes, cells))
@@ -386,27 +385,19 @@ def _carry_lanes(current, mix, child, first_source, second_source, candidate_alt
                 for cell in range(cells):
                     code = key[cell]
                     if code >= 0:
-                        donor = c - own
-                        same = 0 <= donor < named and (donor == cell // states or donor == cell % states)
-                        source[0, cell] += target[c, cell] * (1.0 if same else corners[code, c])
+                        source[0, cell] += target[c, cell] * corners[code, c]
         else:
             for c in range(classes):
                 for cell in range(cells):
                     code = key[cell]
                     if code >= 0:
-                        donor = c - own
-                        same = 0 <= donor < named and (donor == cell // states or donor == cell % states)
-                        source[c, cell] = target[c, cell] * (1.0 if same else corners[code, c])
+                        source[c, cell] = target[c, cell] * corners[code, c]
         # Pairs with a fractional allele: their own factor, the same operations per lane.
         for i in range(count):
             cell = pending[i]
             first, second = cell // states, cell % states
             read_ratio(factor, read_ratio_table, k, first_alt[first], second_alt[second], gl[child, site],
                        first == second and first < named)
-            if first < named:
-                factor[own + first] = 1.0
-            if second < named:
-                factor[own + second] = 1.0
             if width == 1:
                 mass = 0.0
                 for c in range(classes):

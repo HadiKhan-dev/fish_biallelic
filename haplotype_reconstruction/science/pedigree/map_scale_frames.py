@@ -33,7 +33,7 @@ import numpy as np
 
 from ..painting import api as painting_hmm
 from .map_scale_chains import frame_loglik, target_loglik, target_posterior
-from .map_scale_operators import FrameOperators, dense_join, full_sib
+from .map_scale_operators import full_sib, join_frames
 from .map_scale_kernels import (
     pair_alternative_loglik,
     pair_fullsib_loglik,
@@ -93,17 +93,17 @@ class Frames:
     family: list[int] = field(default_factory=list)
     target: list[int] = field(default_factory=list)
     positions: list[np.ndarray] = field(default_factory=list)
-    emissions: list[np.ndarray | FrameOperators] = field(default_factory=list)
+    emissions: list[np.ndarray] = field(default_factory=list)
     entry: list[np.ndarray] = field(default_factory=list)
 
     def __len__(self) -> int:
         return len(self.positions)
 
-    def stacked(self, *, dense_budget: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def stacked(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         offsets = np.zeros(len(self.positions) + 1, np.int64)
         offsets[1:] = np.cumsum([len(p) for p in self.positions])
         pos = np.ascontiguousarray(np.concatenate(self.positions), dtype=np.float64)
-        em = dense_join(self.emissions, full_sib_only=True, budget=dense_budget)
+        em = join_frames(self.emissions)
         entry = np.ascontiguousarray(np.concatenate(self.entry), dtype=np.float64)
         return offsets, pos, em, entry
 
@@ -421,7 +421,7 @@ def pair_guard(components: Sequence[ComponentInput], families: Families, p: MapS
 
 
 def target_guard(frames: Frames, em25s, prev: GuardResult, iteration: int, p: MapScaleParameters, *,
-                 claim_threads=lambda: None, dense_budget: int | None = None) -> GuardResult:
+                 claim_threads=lambda: None) -> GuardResult:
     """One target test on frames of the current members, in original component and family order."""
     if not len(frames):
         return prev
@@ -439,10 +439,9 @@ def target_guard(frames: Frames, em25s, prev: GuardResult, iteration: int, p: Ma
     offsets[1:] = np.cumsum([len(x) for x in frames.positions])
     pos = np.ascontiguousarray(np.concatenate(frames.positions))
     entry = np.ascontiguousarray(np.concatenate(frames.entry))
-    # Claim the live thread team before dense_join so cache_frames uses the full team, not a stale thread count.
     # Full-sib fit uses only 5 columns (5.2x smaller than 26); 25-symbol matrices are joined one family at a time.
     claim_threads()
-    em5 = dense_join(frames.emissions, full_sib_only=True, budget=dense_budget)
+    em5 = join_frames(frames.emissions)
     claim_threads()
     ll4 = frame_loglik(offsets, pos, em5, entry, r_coarse, deltas)
     del em5
@@ -456,7 +455,7 @@ def target_guard(frames: Frames, em25s, prev: GuardResult, iteration: int, p: Ma
         sel = np.concatenate([np.arange(offsets[k], offsets[k + 1]) for k in idx])
         em25 = None     # free the previous family's dense block first: one live block at a time
         claim_threads()
-        em25 = dense_join([em25s[k] for k in idx], full_sib_only=False, budget=dense_budget)      # rows: sel's frames
+        em25 = join_frames([em25s[k] for k in idx])      # rows: sel's frames
         claim_threads()
         rl = target_loglik(sub_off, np.ascontiguousarray(pos[sel]), em25, np.ascontiguousarray(entry[sel]),
                            float(rf), float(deltas[di]), ein, eout)
@@ -488,13 +487,12 @@ def target_guard(frames: Frames, em25s, prev: GuardResult, iteration: int, p: Ma
 
 
 def guard(components: Sequence[ComponentInput], families: Families, p: MapScaleParameters, source,
-          map_work=map, *, claim_threads=lambda: None, dense_budget: int | None = None) -> GuardResult:
+          map_work=map, *, claim_threads=lambda: None) -> GuardResult:
     """Run the pair test and successive target tests on the current active families."""
     state = pair_guard(components, families, p, map_work)
     for iteration in range(p.target_iterations):
         frames, em25s = build_frames(components, families, state.active, True, source, map_work)
-        updated = target_guard(frames, em25s, state, iteration, p,
-                               claim_threads=claim_threads, dense_budget=dense_budget)
+        updated = target_guard(frames, em25s, state, iteration, p, claim_threads=claim_threads)
         if updated.active == state.active:
             break
         state = updated

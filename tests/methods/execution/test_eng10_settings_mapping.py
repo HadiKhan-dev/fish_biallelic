@@ -128,13 +128,18 @@ def test_settings_reach_their_declared_stage_fields(path, tmp_path):
     configs = stage_configs(settings)
     assert configs.painting.read_classes == 7
     assert configs.painting.foreign_read_share == 0.2  # stored and read back: exact
-    assert configs.estimate_foreign_read_share is False
     assert configs.relatedness.rate_estimate == "ignore"
     assert configs.relatedness.source_populations == 2
     assert configs.pedigree.map_scale.mode == "ignore"
     assert configs.export.full_length is False
-    auto = stage_configs(load_settings(path, cwd=tmp_path))
-    assert auto.estimate_foreign_read_share is True and auto.painting.foreign_read_share == 0.0
+    # The share is declared, never estimated: without the option the setting's default applies.
+    default = stage_configs(load_settings(path, cwd=tmp_path))
+    assert default.painting.foreign_read_share == 0.001  # stored and read back: exact
+    # a declared share below the floor (0.0001) switches the foreign class off; at the floor it is kept
+    below = stage_configs(load_settings(path, overrides=["painting.foreign_read_share=0.00005"], cwd=tmp_path))
+    assert below.painting.foreign_read_share == 0.0
+    at_floor = stage_configs(load_settings(path, overrides=["painting.foreign_read_share=0.0001"], cwd=tmp_path))
+    assert at_floor.painting.foreign_read_share == 0.0001  # stored and read back: exact
 
 
 def test_random_simulation_seed_is_realised_once_and_reused(tmp_path):

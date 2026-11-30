@@ -135,7 +135,7 @@ def component_m1(
 ) -> np.ndarray:
     """M1 of ``pairs`` (child, candidate); ``products`` the scalar cache (the M1 screen's completed one,
     ChildTerms.common_null_second) and ``classes`` the class-transfer cache (ChildTerms.class_cache) of the children
-    from ``first_child`` (None: none). Foreign-active gaps use the site walk."""
+    from ``first_child`` (None: none). Gaps carrying the foreign class apply their stored gap."""
     pairs = np.ascontiguousarray(pairs, dtype=np.int64)
     model, terms, reads = model_arguments(p), terms_args(p, t), read_arguments(t)
     output = np.empty(len(pairs))

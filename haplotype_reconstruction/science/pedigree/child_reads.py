@@ -114,7 +114,7 @@ def batch_reads(sites, chosen: np.ndarray, observed: np.ndarray):
     deep = np.asarray(sites.deep, dtype=np.bool_)
     own = int(sites.laws.shape[2])
     foreign = getattr(sites, "foreign", None)
-    donors = len(sites.alt) if foreign is not None else 0
+    donors = 1 if foreign is not None else 0        # the one unlabelled foreign entry
     classes = own + donors
     counts = np.where(deep, 0, observed.sum(axis=1)).astype(np.int64)
     offsets = np.concatenate(([0], np.cumsum(counts))).astype(np.int64)
@@ -133,7 +133,7 @@ def batch_reads(sites, chosen: np.ndarray, observed: np.ndarray):
         else:
             absence = np.exp(-foreign.depth[~deep])
             initial[~deep, :own] = absence[:, None] * first[~deep]
-            weights = foreign.site_weights(len(sites.laws), donors)
+            weights = foreign.site_weights(len(sites.laws))
             entry_weights = weights[:, chosen[0]] if len(weights) == 1 else weights[~deep, chosen[0]]
             initial[~deep, own:] = (1.0 - absence[:, None]) * entry_weights
             alt = np.require(sites.alt, dtype=np.float64, requirements=["C", "W"])

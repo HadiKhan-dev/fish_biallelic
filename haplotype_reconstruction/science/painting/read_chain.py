@@ -13,7 +13,7 @@ from numba import prange, types
 
 from ...core.kernels import kernel
 from .fidelity import _log_terms, _max_stage
-from .read_operator import TAPE, _D5, apply_bin, empty_tape
+from .read_operator import apply_bin
 
 __all__ = ["read_chain_kernel", "read_viterbi_kernel", "track_pair_maps"]
 
@@ -29,16 +29,14 @@ _F3 = types.Array(types.float64, 3, "C")
 _M5 = types.Array(types.float32, 5, "C")
 _READ = (_F3, _I1, _B1, _I1, _F2, _I1R, _I1R, _I1R, _I1, _F1)    # emissions ... initial, without matrix and scale
 _OVERLOADS = {
-    "_read_chain_kernel": tuple(
-        (_READ[0], matrix, _F3, *_READ[1:], _F1, types.float64, types.float64, _B1, types.boolean, types.boolean, types.boolean, types.boolean, TAPE, _F2, types.boolean)
-        for matrix in (_M5, _D5)
+    "_read_chain_kernel": (
+        (_READ[0], _M5, _F3, *_READ[1:], _F1, types.float64, types.float64, _B1, types.boolean, types.boolean, types.boolean, types.boolean, types.boolean),
     ),
     "_log_transition": (
         (types.int64, types.int64, _I1R, _I1R, _I1, types.float64, types.float64, _F2, _F1, types.boolean),
     ),
-    "_read_viterbi_kernel": tuple(
-        (_READ[0], matrix, _F3, *_READ[1:], _F1, types.float64, types.float64, types.float64, types.int64, TAPE, _F2, types.int64)
-        for matrix in (_M5, _D5)
+    "_read_viterbi_kernel": (
+        (_READ[0], _M5, _F3, *_READ[1:], _F1, types.float64, types.float64, types.float64, types.int64, _B1),
     ),
     "_exp_terms": ((types.float64, types.float64, _F2, _F1, _F2, _F1),),
     "_sum_stage_x": ((_F1, _I1R, _I1R, _I1R, _I1, types.float64, types.float64, _F2, _F1, _F1, _F1),),
@@ -338,16 +336,14 @@ def _transposed_parts_fused(values, offset, stride, forward_edge, fwd_offset, fw
 
 # Bins in one direction share a recurrent message across track pairs. A wider retained batch allows independent
 # sample recurrences to fill the team without per-bin barriers or an additional traversal of the history.
-def read_chain_kernel(*args, tape=None, exponent=None, need_stats=True):
-    if tape is None:
-        tape, exponent = empty_tape(), np.empty((0, 0))
-    return _read_chain_kernel(*args, tape, exponent, bool(need_stats))
+def read_chain_kernel(*args, need_stats=True):
+    return _read_chain_kernel(*args, bool(need_stats))
 
 
 @kernel(overloads=_OVERLOADS["_read_chain_kernel"], cache=True, parallel=True, nogil=True)
 def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, perm, read_init, labels, fids, error_of,
                       capable, initial, theta, a, b, eligible, want_masses, emission_masses, label_masses,
-                      bin_likelihood, tape, exponent, need_stats):
+                      bin_likelihood, need_stats):
     """As fidelity._chain_kernel (same outputs), with the read classes carried. emissions [N, P, B] log scalar bin
     emissions of the track pairs (fidelity.structured_emissions of the tempered emissions); read [N, U, B, C, C] and
     read_log [N, U, B] the read matrices and their log scales per unordered LABEL pair; pair_unordered [P] / pair_swap
@@ -406,9 +402,8 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
         top = -np.inf
         for p in range(n_pairs):
             u = pair_unordered[p]
-            gauge = apply_bin(read, tape, exponent, sample, u, 0, pair_swap[p], perm, read_init[sample],
-                              forward[0, p], transfer_work, False)
-            logs[p] = emissions[sample, p, 0] + read_log[sample, u, 0] + initial[p // n] + initial[p % n] + gauge
+            apply_bin(read, sample, u, 0, pair_swap[p], perm, read_init[sample], forward[0, p], transfer_work, False)
+            logs[p] = emissions[sample, p, 0] + read_log[sample, u, 0] + initial[p // n] + initial[p % n]
             top = max(top, logs[p])
         scale = 0.0
         for p in range(n_pairs):
@@ -438,9 +433,9 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
             top = -np.inf
             for p in range(n_pairs):
                 u = pair_unordered[p]
-                gauge = apply_bin(read, tape, exponent, sample, u, bin_index, pair_swap[p], perm, pre[p],
-                                  forward[bin_index, p], transfer_work, False)
-                logs[p] = emissions[sample, p, bin_index] + read_log[sample, u, bin_index] + gauge
+                apply_bin(read, sample, u, bin_index, pair_swap[p], perm, pre[p], forward[bin_index, p],
+                          transfer_work, False)
+                logs[p] = emissions[sample, p, bin_index] + read_log[sample, u, bin_index]
                 top = max(top, logs[p])
             scale = 0.0
             for p in range(n_pairs):
@@ -500,9 +495,9 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
             top = -np.inf
             for p in range(n_pairs):
                 u = pair_unordered[p]
-                gauge = apply_bin(read, tape, exponent, sample, u, bin_index, pair_swap[p], perm, backward[p],
-                                  weight_c[p], transfer_work, True)
-                logs[p] = emissions[sample, p, bin_index] + read_log[sample, u, bin_index] + gauge
+                apply_bin(read, sample, u, bin_index, pair_swap[p], perm, backward[p], weight_c[p], transfer_work,
+                          True)
+                logs[p] = emissions[sample, p, bin_index] + read_log[sample, u, bin_index]
                 top = max(top, logs[p])
             for p in range(n_pairs):
                 e = math.exp(logs[p] - top)
@@ -602,16 +597,12 @@ def _log_transition(y, z, labels, fids, capable, log_stay, log_move, fidelity, s
     return log_move if fids[z] == 0 else -np.inf
 
 
-def read_viterbi_kernel(*args, tape=None, exponent=None, own_width=None, both=False, bypass=None):
-    if tape is None:
-        tape, exponent = empty_tape(), np.empty((0, 0))
-    if own_width is None:
-        own_width = tape[7].shape[2] if tape[0].size else args[6].shape[1]
+def read_viterbi_kernel(*args, both=False, bypass=None):
+    """``bypass`` bool[N]: the rows supported on class zero alone (None: no row)."""
     direction = 2 if both else int(args[-1])
-    if bypass is not None and not tape[0].size:
-        # Compiled actions still need the tape's row metadata for decoding.
-        tape = (*tape[:10], bypass, *tape[11:])
-    paths = _read_viterbi_kernel(*args[:-1], direction, tape, exponent, own_width)
+    if bypass is None:
+        bypass = np.zeros(0, dtype=np.bool_)
+    paths = _read_viterbi_kernel(*args[:-1], direction, np.ascontiguousarray(bypass, dtype=np.bool_))
     return paths if both else paths[0]
 
 
@@ -640,7 +631,7 @@ def _normalize_history(row):
 
 @kernel(overloads=_OVERLOADS["_read_viterbi_kernel"], cache=True, parallel=True, nogil=True)
 def _read_viterbi_kernel(emissions, read, read_log, pair_unordered, pair_swap, perm, read_init, labels, fids,
-                         error_of, capable, initial, theta, a, b, tie, direction, tape, exponent, own_width):
+                         error_of, capable, initial, theta, a, b, tie, direction, bypass):
     """Build independent edge/pair transition rows, then search over sample and direction in one team."""
     samples, pairs, bins = emissions.shape
     n = len(labels)
@@ -684,7 +675,6 @@ def _read_viterbi_kernel(emissions, read, read_log, pair_unordered, pair_swap, p
             transitions[d, edge, z, y] = _log_transition(y, z, labels, fids, capable, log_stays[edge],
                                                          log_moves[edge], fidelity, stationary, reverse)
 
-    bypass = tape[10]
     for task in prange(samples * directions):
         d, sample = task // samples, task % samples
         reverse = bool(d if directions == 2 else direction)
@@ -693,7 +683,6 @@ def _read_viterbi_kernel(emissions, read, read_log, pair_unordered, pair_swap, p
         # Decode it with the scalar tie policy even when the batch stores a wider class axis.
         bypassed = bypass.size > 0 and bypass[sample]
         width = 1 if bypassed else read_init.shape[1]
-        own = 1 if bypassed else own_width
         preference, ranks = preferences[d], rank_tables[d]
         first_bin = bins - 1 if reverse else 0
         first_emission = first_bin if original_order else 0
@@ -707,21 +696,17 @@ def _read_viterbi_kernel(emissions, read, read_log, pair_unordered, pair_swap, p
         if not reverse:
             boundary[:] = entry
         h_cache = np.empty((n_unordered, 2, width))
-        g_cache = np.empty((n_unordered, 2))
-        log_excess = np.empty((n_unordered, 2, max(0, width - own)))
         has_first = np.zeros((n_unordered, 2), dtype=np.bool_)
         for p in range(pairs):
             u = pair_unordered[p]
             sw = 1 if pair_swap[p] else 0
             if not has_first[u, sw]:
-                g_cache[u, sw] = apply_bin(read, tape, exponent, sample, u, first_bin, pair_swap[p], perm, boundary,
-                                           h_cache[u, sw], work, reverse)
+                apply_bin(read, sample, u, first_bin, pair_swap[p], perm, boundary, h_cache[u, sw], work, reverse)
                 has_first[u, sw] = True
             for c in range(width):
                 vector[p, c] = h_cache[u, sw, c]
-            log_scale = g_cache[u, sw]
             mass = _normalize_history(vector[p])
-            previous[p] = emissions[sample, p, first_emission] + read_log[sample, u, first_bin] + log_scale + _log_read_mass(mass)
+            previous[p] = emissions[sample, p, first_emission] + read_log[sample, u, first_bin] + _log_read_mass(mass)
             if not reverse:
                 previous[p] += initial[p // n] + initial[p % n]
             if reverse and bins == 1:
@@ -743,11 +728,11 @@ def _read_viterbi_kernel(emissions, read, read_log, pair_unordered, pair_swap, p
         first = np.empty((n, n))
         first_source = np.empty((n, n), dtype=np.int64)
         scalar_columns = np.empty((n, n))
-        leaders = np.empty((width + 3, pairs), dtype=np.int64)
-        peaks = np.empty((width + 3, pairs))
-        feature = np.empty((width + 3, pairs))
-        candidates = np.empty(own + 6, dtype=np.int64)
-        scores = np.empty(own + 6)
+        leaders = np.empty((width + 2, pairs), dtype=np.int64)
+        peaks = np.empty((width + 2, pairs))
+        feature = np.empty((width + 2, pairs))
+        candidates = np.empty(width + 4, dtype=np.int64)
+        scores = np.empty(width + 4)
         h = np.empty(width)
         boundary[:] = 1.0
 
@@ -766,20 +751,17 @@ def _read_viterbi_kernel(emissions, read, read_log, pair_unordered, pair_swap, p
             transition = transitions[d, edge]
 
             for p in range(pairs):
-                own_mass, foreign_mass = 0.0, 0.0
-                for c in range(own):
-                    own_mass += vector[p, c]
-                for c in range(own, width):
-                    foreign_mass += vector[p, c]
+                total = 0.0
+                for c in range(width):
+                    total += vector[p, c]
                 feature[0, p] = previous[p]
-                feature[1, p] = previous[p] + (math.log(own_mass) if own_mass > 0.0 else -np.inf)
-                feature[2, p] = previous[p] + (math.log(foreign_mass) if foreign_mass > 0.0 else -np.inf)
+                feature[1, p] = previous[p] + (math.log(total) if total > 0.0 else -np.inf)
                 for c in range(width):
                     mass = vector[p, c]
-                    feature[c + 3, p] = previous[p] + (math.log(mass) if mass > 0.0 else -np.inf)
+                    feature[c + 2, p] = previous[p] + (math.log(mass) if mass > 0.0 else -np.inf)
 
             # Two linear one-track maxima for each feature. Keep the full source pair attaining each maximum.
-            for f in range(width + 3 if width > 1 else 1):
+            for f in range(width + 2 if width > 1 else 1):
                 for y2 in range(n):
                     for y1 in range(n):
                         column[y1] = feature[f, y1 * n + y2]
@@ -803,34 +785,17 @@ def _read_viterbi_kernel(emissions, read, read_log, pair_unordered, pair_swap, p
             # When boundary is constant ones, swapping homologues simply permutes h by perm.
             sym_boundary = not (reverse and last)
             for u in range(n_unordered):
-                g_cache[u, 0] = apply_bin(read, tape, exponent, sample, u, read_bin, False, perm, boundary,
-                                          h_cache[u, 0], work, not reverse)
+                apply_bin(read, sample, u, read_bin, False, perm, boundary, h_cache[u, 0], work, not reverse)
                 if sym_boundary:
-                    g_cache[u, 1] = g_cache[u, 0]
                     for c in range(width):
                         h_cache[u, 1, c] = h_cache[u, 0, perm[c]]
                 else:
-                    g_cache[u, 1] = apply_bin(read, tape, exponent, sample, u, read_bin, True, perm, boundary,
-                                              h_cache[u, 1], work, not reverse)
-                if width > 1 and own < width:
-                    for sw in range(2):
-                        if sw == 1 and sym_boundary:
-                            for c in range(own, width):
-                                log_excess[u, 1, c - own] = log_excess[u, 0, perm[c] - own]
-                        else:
-                            minimum = h_cache[u, sw, own]
-                            for c in range(own + 1, width):
-                                if h_cache[u, sw, c] < minimum:
-                                    minimum = h_cache[u, sw, c]
-                            for c in range(own, width):
-                                coeff = h_cache[u, sw, c] - minimum
-                                log_excess[u, sw, c - own] = math.log(coeff) if coeff > 0.0 else -np.inf
+                    apply_bin(read, sample, u, read_bin, True, perm, boundary, h_cache[u, 1], work, not reverse)
 
             for p in range(pairs):
                 z1, z2 = p // n, p % n
                 u = pair_unordered[p]
                 sw = 1 if pair_swap[p] else 0
-                gauge = g_cache[u, sw]
                 hc = h_cache[u, sw]
                 scalar = p
                 floor = peaks[0, p] - tie
@@ -849,22 +814,10 @@ def _read_viterbi_kernel(emissions, read, read_log, pair_unordered, pair_swap, p
                 candidates[0], candidates[1] = p, scalar
                 count = 2
                 if width > 1:
-                    for f in range(own + 3):
+                    for f in range(width + 2):
                         y = leaders[f, p]
                         if y >= 0:
                             candidates[count] = y
-                            count += 1
-                    if own < width:
-                        best = -np.inf
-                        donor = -1
-                        for c in range(own, width):
-                            lg_coeff = log_excess[u, sw, c - own]
-                            if lg_coeff > -np.inf:
-                                value = lg_coeff + peaks[c + 3, p]
-                                if value > best:
-                                    best, donor = value, leaders[c + 3, p]
-                        if donor >= 0:
-                            candidates[count] = donor
                             count += 1
 
                 top = -np.inf
@@ -882,11 +835,11 @@ def _read_viterbi_kernel(emissions, read, read_log, pair_unordered, pair_swap, p
                         chosen, best_rank = i, rank
                 parent = candidates[chosen]
                 parents[step, p] = parent
-                current[p] = scores[chosen] + gauge + emissions[sample, p, read_bin if original_order else step] + read_log[sample, u, read_bin]
+                current[p] = scores[chosen] + emissions[sample, p, read_bin if original_order else step] + read_log[sample, u, read_bin]
                 new_live[p] = live[parent] and _dot(vector[parent], hc) > 0.0
                 if not last:
-                    apply_bin(read, tape, exponent, sample, u, read_bin, pair_swap[p], perm, vector[parent],
-                              new_vector[p], work, reverse)
+                    apply_bin(read, sample, u, read_bin, pair_swap[p], perm, vector[parent], new_vector[p], work,
+                              reverse)
                     _normalize_history(new_vector[p])
             previous, current = current, previous
             vector, new_vector = new_vector, vector
@@ -915,7 +868,7 @@ def _read_viterbi_kernel(emissions, read, read_log, pair_unordered, pair_swap, p
             if width > 1:
                 u = pair_unordered[state]
                 read_bin = bins - 1 - step if reverse else step
-                apply_bin(read, tape, exponent, sample, u, read_bin, pair_swap[state], perm, suffix, h, work,
+                apply_bin(read, sample, u, read_bin, pair_swap[state], perm, suffix, h, work,
                           not reverse)
                 largest = np.max(h)
                 if largest > 0.0:

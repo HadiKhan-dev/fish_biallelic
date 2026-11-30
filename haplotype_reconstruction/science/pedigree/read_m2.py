@@ -445,8 +445,6 @@ def _advance_rows(rows, parents, offsets, obs_offset, jobs, sites, read_offset, 
     """Independent trios, with continuous state over all stripes of their component."""
     states, classes = state.shape[1], state.shape[3]
     founders = states - 1
-    own = operator.shape[1] - 1
-    structured = operator.shape[1] != operator.shape[2]
     for r in prange(len(rows)):
         child, p, q = rows[r]
         local, slot_p, slot_q = parents[r]
@@ -517,14 +515,6 @@ def _advance_rows(rows, parents, offsets, obs_offset, jobs, sites, read_offset, 
                                     first_alt, second_alt = alt[word_p, site], alt[word_q, site]
                                     factors = corners[offsets[j] + h]
                                     _emission(emission[:width], factors, first_alt, second_alt, repeated_named)
-                                    if carried and structured and (a < founders or b < founders):
-                                        scalar = _scalar_emission(
-                                            factors[:, classes], first_alt, second_alt, repeated_named,
-                                        )
-                                        if a < founders:
-                                            emission[own + a] = scalar
-                                        if b < founders:
-                                            emission[own + b] = scalar
                                 _site_step(cell, moved, emission, operator, reset,
                                            base + h if carried else -1, enter if h == 0 else width,
                                            leave if h == stop - start - 1 else width)
@@ -551,8 +541,8 @@ def _stripe_bank(jobs, parent_counts, founders, classes):
     """Plan transfer storage in doubles. The factored representation preserves each rounded gap.
 
     Two wide axes use the emission factors and the structured gaps in observation order. A one-column
-    transfer is built by a backward sweep, so all builds and applications are at most cubic in K when
-    the foreign axis grows with K. Oversized tables still share the per-site emission corners.
+    transfer is built by a backward sweep, so all builds and applications are at most cubic in K.
+    Oversized tables still share the per-site emission corners.
     """
     count = jobs[:, 2] - jobs[:, 1]
     enter, leave = jobs[:, 3], jobs[:, 4]

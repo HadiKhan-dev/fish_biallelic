@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 
 from haplotype_reconstruction.core.errors import InvariantError
-from haplotype_reconstruction.science.painting.api import empty_tape
 from haplotype_reconstruction.science.painting.emissions import pack_emissions
 from haplotype_reconstruction.science.phase.component import component_emissions
 from haplotype_reconstruction.science.phase.read_emissions import project_read_state
@@ -161,15 +160,14 @@ def test_read_state_projection_matches_forward_predictive_reference(rng):
     first, second = np.triu_indices(S)
 
     base = fb.symmetric_emissions(rng, N, S, B)
-    matrices = rng.uniform(0.1, 1.0, size=(N, P, B, C, C))
+    matrices = rng.uniform(0.1, 1.0, size=(N, P, B, C, C)).astype(np.float32)   # the read matrices' stored type
     log_scale = rng.normal(0.0, 0.5, size=(N, P, B))
     initial = rng.dirichlet(np.ones(C), size=N)
     perm = np.arange(C, dtype=np.int64)
-    exponent = np.ones((N, B), dtype=np.float64)
     bypass = np.array([False, True, False], dtype=np.bool_)
 
     got = base.copy()
-    project_read_state(got, matrices, log_scale, initial, perm, empty_tape(), exponent, bypass)
+    project_read_state(got, matrices, log_scale, initial, perm, bypass)
 
     expected = base.copy()
     for n in range(N):
@@ -194,8 +192,8 @@ def test_read_state_projection_matches_forward_predictive_reference(rng):
     # Single read class is an exact no-op.
     one_class = base.copy()
     project_read_state(
-        one_class, np.ones((N, P, B, 1, 1)), np.ones((N, P, B)),
-        np.ones((N, 1)), np.zeros(1, dtype=np.int64), empty_tape(), exponent, np.zeros(N, dtype=np.bool_),
+        one_class, np.ones((N, P, B, 1, 1), dtype=np.float32), np.ones((N, P, B)),
+        np.ones((N, 1)), np.zeros(1, dtype=np.int64), np.zeros(N, dtype=np.bool_),
     )
     np.testing.assert_array_equal(one_class, base)
 

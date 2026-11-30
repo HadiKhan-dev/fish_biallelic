@@ -101,16 +101,14 @@ def read_state_builder(
     def build() -> ReadEmissionBuilder:
         from ..painting.read_state import stage_builder
 
-        from ...science.painting.donor_law import painting_donor_law
         from ...science.shared.cohort import painting_cohort
 
         cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
         base = partial(_read_masks, cohort=cohort, allele_misread=painting.allele_misread)
-        # the foreign class's donor law from the same painting posteriors as the redraw law
         builder = stage_builder(
             base, file, evidence_identity, cohort, None, painting.parameters, unit_batches=True,
             read_setup=None if read_setup is None else read_setup(), corrected_rows=corrected_rows,
-            allele_misread=painting.allele_misread, donor_weights=painting_donor_law(painting, evidence.positions),
+            allele_misread=painting.allele_misread,
         )
         # The native kernels run one sample-parallel batch and write the parts once. This saves CPU by
         # removing per-sample Python dispatch and the copy into a second batch.
@@ -277,8 +275,6 @@ def execute_contig(
     def apply_read_state(component: int, emissions: np.ndarray) -> None:
         assert read_builder is not None
         builder = read_builder()
-        if builder.unshared.all():
-            return
         painted = painting.components[component]
         states, bins = painted.states, painted.bins
         sites = np.searchsorted(evidence.positions, states.positions)

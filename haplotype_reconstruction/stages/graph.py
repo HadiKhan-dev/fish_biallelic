@@ -112,7 +112,6 @@ def build_graph(
     output_nodes: Sequence[Node] = (),
     analysis: AnalysisContigs | None = None,
     adopt_rate: bool = False,
-    estimate_share: bool = False,
     divisor_fit: TaskKey | None = None,
 ) -> RunGraph:
     """Carry ENG-03/05 as model edges; context assemblies share contig affinity.
@@ -183,13 +182,7 @@ def build_graph(
         nodes.append(Node(_key("calibration_reference", c), assemblies + divisors + (_key("observation"),)))
     calibration_inputs = setups + tuple(_key("calibration_reference", c) for c in calibrated)
     nodes.append(Node(_key("calibration_outlier"), calibration_inputs))
-    calibration_input = _key("calibration_outlier")
-    if estimate_share:
-        for c in calibrated:
-            nodes.append(Node(_key("calibration_share", c), (calibration_input, _key("assembly", c))))
-        calibration_input = _key("calibration_share")
-        nodes.append(Node(calibration_input, tuple(_key("calibration_share", c) for c in calibrated)))
-    nodes.append(Node(_key("calibration"), (calibration_input,) + divisors))
+    nodes.append(Node(_key("calibration"), (_key("calibration_outlier"),) + divisors))
     # the founder refit's class priors pool every analysed contig's gain histogram (ADVICE2 16.2, N0run frozen by G7')
     nodes.append(Node(_key("refit_priors"), tuple(_key("refit_histogram", c) for c in calibrated)))
     # the run's contamination decision pools every analysed contig's statistics (4.22 QC A)
@@ -319,12 +312,6 @@ def workflow_cut(
             if contig is not None:
                 raise SettingsError("calibration stage outlier is run-wide and does not accept --contig")
             target = _key(stage)
-        elif stage == "calibration_share":
-            if _key(stage) not in keys:
-                raise SettingsError("share calibration requires auto foreign_read_share and multiple read classes")
-            target = _key(stage, contig or "run")
-            if target not in keys:
-                raise SettingsError(f"{contig}: excluded from the final analysis")
         else:
             if contig is None:
                 raise SettingsError(f"calibration stage {calibration_stage} requires --contig")
@@ -358,7 +345,7 @@ def workflow_cut(
 
 # The calibration fits are independent across contigs and do not need a resident worker.
 UNPINNED_STAGES = frozenset({
-    "report", "recombination", "export", "calibration_read_setup", "calibration_reference", "calibration_share",
+    "report", "recombination", "export", "calibration_read_setup", "calibration_reference",
     "calibration_divisor", "calibration_divisor_fit",
 })
 

@@ -22,7 +22,6 @@ KEYS = dict(
     reference="painting/calibration/reference",
     reference_fold="painting/calibration/reference_fold",
     outlier="painting/calibration/outlier",
-    share="painting/calibration/share",
     divisor_fit="painting/calibration/divisor_fit",
     divisor="painting/calibration/divisor",
     calibration="painting/calibration",
@@ -99,14 +98,12 @@ def expected(store, manifest, *, product="calibration", contig=None, fold=None, 
 def _derive(manifest, contigs, inputs, code, product, contig, fold, divisor):
     """The calibration request ``product`` (expected), derived afresh."""
     params = from_payload(PaintingParameters, manifest["parameters"]["painting"])
-    auto = manifest["parameters"].get("estimate_foreign_read_share", False)
     policy = NumericalPolicy(**manifest["numerical_policy"])
 
     def identity(which, scope=None, upstream=None):
         return Derivation(
             code,
-            dict(product=which, contig=scope, contigs=contigs, parameters=params,
-                 estimate_foreign_read_share=auto if which == "calibration" else None),
+            dict(product=which, contig=scope, contigs=contigs, parameters=params),
             policy,
             dict(inputs, **(upstream or {})),
             tie_reverse=manifest["ties"]["reverse"],
@@ -141,16 +138,7 @@ def _derive(manifest, contigs, inputs, code, product, contig, fold, divisor):
         outlier = identity("outlier", upstream={**setups, **references})
         if product == "outlier":
             return Reader(outlier, KEYS["outlier"])
-        upstream = dict(outlier=outlier)
-        if auto and params.read_classes > 1:
-            share_shards = {c + "/share": identity("share", c, upstream) for c in contigs}
-            share = identity("share", upstream=dict(share_shards, **upstream))
-            if product == "share":
-                return Reader(share if contig is None else share_shards[contig + "/share"], KEYS["share"])
-            upstream["share"] = share
-        elif product == "share":
-            raise InvariantError("share estimation requires auto foreign_read_share and multiple read classes")
-        result = identity("calibration", upstream=dict(divisors, **upstream))
+        result = identity("calibration", upstream=dict(divisors, outlier=outlier))
     return Reader(result, KEYS[product])
 
 
@@ -171,18 +159,6 @@ def reference_law(store, manifest, contig, evidence):
         raise InvariantError(f"{contig}: missing reference redraw law")
     return PaintingCohort(evidence, (GenotypePredictions(**found.payload),))
 
-
-def reference_donor_law(store, manifest, contig, panels):
-    """Load the foreign class's donor law built from the same held-out fold posteriors as the reference redraw law
-    (science.painting.donor_law), in the label order of the contig's assembly ``panels``."""
-    from ...science.painting.donor_law import reference_donor_law as donor_law
-
-    request = expected(store, manifest, product="reference", contig=contig)
-    names = ("donor_columns", "donor_states", "donor_occupancy")
-    found = read_items(store.contig(contig), request.key, request.identity, names)
-    if found is None or any(name not in found.payload for name in names):
-        raise InvariantError(f"{contig}: missing reference donor law")
-    return donor_law(panels, *(found.payload[name] for name in names))
 
 
 def result_reader(store, manifest, *, product="calibration", contig=None):

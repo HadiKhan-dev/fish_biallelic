@@ -12,7 +12,6 @@ from ...contracts.observations import gather_observed
 from ..shared.cohort import gather_laws
 from ..shared.observation import background_likelihoods, misread_matrix
 from . import emissions, fidelity
-from .donor_law import canonical_classes, fold_segments, label_occupancy
 from .genotype_laws import dosage_laws
 from .parameters import EMISSION_CACHE_MAX_BYTES
 from .label_continuity import relabel_component
@@ -193,16 +192,12 @@ def _fold_view(states, bins, sites, evidence, fold, folds, batch_samples, emissi
 
 
 def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor,
-                  *, law=None, donor=None):
+                  *, law=None):
     """(predictive log density, path score, observed cells) of one fold view's hidden sites at one divisor: the
     model fit, the label-continuity search, one forward-backward and decode per sample batch, and the scores.
 
     ``law`` float32[N, H, 2]: filled with every sample's predicted genotype law at the hidden sites instead of
-    scoring. ``donor`` (with ``law``): a dict filled with the samples' label occupancies on the fold's segments, the
-    runs of hidden sites of one bin (science.painting.donor_law): ``columns`` the contig column of each segment's
-    first site, ``occupancy`` float64[N, G, S] in the assembly panel's label order (the fold's own label-continuity
-    relabelling undone per atomic span) and ``states`` S. The occupancies come from the same emission-label pair
-    masses as the genotype laws."""
+    scoring."""
     masked, shared, hidden_sites, site_bin, hidden_columns, held = view
     r = correlation(divisor, reference.reference_snps_per_bin)
     model = component_model(
@@ -239,14 +234,6 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
         raise ValueError("label continuity changed the selected sites of a calibration component")
     tracks = fidelity.track_states(capable)
     probabilities = np.vstack((states.alt_probability(), states.background_frequency))[:, hidden_sites]
-    if donor is not None:
-        spans = np.searchsorted(np.asarray(painted.atomic_offsets, dtype=np.int64), states.site_indices[hidden_sites],
-                                side="right") - 1
-        labels = canonical_classes(states.classes, continuity.row_maps if continuity.accepted else None, spans)
-        segment_starts, segment_bins = fold_segments(site_bin, labels)
-        segment_labels = labels[segment_starts]
-        occupancy = np.empty((law.shape[0], len(segment_starts), states.n_states))
-        donor.update(columns=hidden_columns[segment_starts], occupancy=occupancy, states=states.n_states)
     scores, path_scores, cells = [], [], 0
     for raw, _, start, stop, _, batch_observed in _raw_batches(
         states, bins, evidence.likelihoods, masked, selected, reference, batch_samples, shared, epsilon, r
@@ -265,11 +252,6 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
         del structured
         if law is not None:
             law[start:stop] = dosage_laws(masses, site_bin, probabilities)
-            if donor is not None:
-                picked = label_occupancy(masses, states.n_states)[:, segment_bins, :]
-                rows = occupancy[start:stop]
-                rows[:, :, -1] = picked[:, :, -1]
-                rows[:, np.arange(len(segment_bins))[:, None], segment_labels] = picked[:, :, :-1]
             continue
         paths, *_ = fidelity.decode_candidates(
             raw,
@@ -295,11 +277,9 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
 def reference_fold(panels, evidence, config, genetic_map, epsilon, *, fold, folds, batch_samples, reverse,
                    emission_builder, divisor):
     """Predict every sample's genotype law at the columns of one held-out fold: (contig columns int64[H], laws
-    float32[N, H, 2], donor dict) with the donor occupancies of the fold's segments (_divisor_unit), concatenated over
-    the components: ``columns`` int64[G], ``states`` int64[G] each segment's label count and ``occupancy``
-    float64[N, G, S_max], zero beyond a component's labels."""
+    float32[N, H, 2])."""
     reference = replace(config, snps_per_bin=config.reference_snps_per_bin)
-    sites, laws, donors = [], [], []
+    sites, laws = [], []
     n_samples = evidence.observed.shape[0]
     for panel in panels:
         states, bins = decoding_grid(panel, reference)
@@ -313,30 +293,14 @@ def reference_fold(panels, evidence, config, genetic_map, epsilon, *, fold, fold
         if not len(held_columns):
             continue
         law = np.empty((n_samples, len(held_columns), 2), dtype=np.float32)
-        donor = {}
         _divisor_unit(
             panel, evidence, columns, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor, law=law,
-            donor=donor,
         )
         sites.append(held_columns)
         laws.append(law)
-        donors.append(donor)
-    width = max((donor["states"] for donor in donors), default=0)
-    occupancy = np.zeros((n_samples, sum(len(donor["columns"]) for donor in donors), width))
-    at = 0
-    for donor in donors:
-        count = len(donor["columns"])
-        occupancy[:, at:at + count, :donor["states"]] = donor["occupancy"]
-        at += count
-    donor = dict(
-        columns=np.concatenate([d["columns"] for d in donors]).astype(np.int64) if donors else np.empty(0, np.int64),
-        states=np.concatenate([np.full(len(d["columns"]), d["states"], dtype=np.int64) for d in donors])
-        if donors else np.empty(0, np.int64),
-        occupancy=occupancy,
-    )
     if not sites:
-        return np.empty(0, dtype=np.int64), np.empty((n_samples, 0, 2), dtype=np.float32), donor
-    return np.concatenate(sites), np.concatenate(laws, axis=1), donor
+        return np.empty(0, dtype=np.int64), np.empty((n_samples, 0, 2), dtype=np.float32)
+    return np.concatenate(sites), np.concatenate(laws, axis=1)
 
 
 def divisor_unit(

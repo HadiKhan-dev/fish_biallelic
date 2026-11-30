@@ -88,8 +88,10 @@ class ReadSurvival:
     """A library's read-length law fitted to its read-sharing curve: phi(d) = E[(L - d)+] / E[L] (the share of a
     site's covering reads that still cover a site d bp away) and the intermittent loss delta (the share of covering
     reads without a called base at a site). ``weights`` >= 0 on ``grid`` (bp): sum_j w_j (l_j - d)+ = (1 - delta)
-    phi(d) for the overlap fit. Libraries spanning several evidence sites use the memoryless law with mean
-    carry ``carry_bp`` instead. Status is 'fitted' or 'none' (independent sites)."""
+    phi(d) for the overlap fit, which gives the loss. The read chain is first-order, so every fitted library's
+    survival between sites is the memoryless law with mean carry ``carry_bp`` fitted on the same curve: the only law
+    whose sharing over a distance does not depend on how many sites lie in between. Status is 'fitted' or 'none'
+    (independent sites: survival zero at every gap)."""
 
     grid: np.ndarray
     weights: np.ndarray
@@ -100,12 +102,13 @@ class ReadSurvival:
     carry_bp: float | None = None
 
     def survival(self, gap) -> np.ndarray:
-        if self.carry_bp is not None:
-            return np.exp(-np.asarray(gap, dtype=np.float64) / self.carry_bp)
-        return self.overlap(gap)
+        gap = np.asarray(gap, dtype=np.float64)
+        if self.carry_bp is None:
+            return np.zeros(gap.shape)
+        return np.exp(-gap / self.carry_bp)
 
     def overlap(self, gap) -> np.ndarray:
-        """Survival from the fitted length mixture, also used to detect the long-read regime."""
+        """The fitted length mixture's overlap curve (a diagnostic of the fit; the chain uses ``survival``)."""
         gap = np.asarray(gap, dtype=np.float64)
         level = float(self.weights @ self.grid)
         if self.status != "fitted" or level <= 0.0:
@@ -218,15 +221,15 @@ def _carry_length(low, high, excess, error, level):
     return math.exp(fit.x)
 
 
-def fit_survival(sharing, parameters: ReadStateParameters, z: float, *, median_gap: float | None = None) -> ReadSurvival:
+def fit_survival(sharing, parameters: ReadStateParameters, z: float) -> ReadSurvival:
     """Fit the read-length law to a ReadSharing record (science.evidence.read_sharing): every measured lag bin's signed
     estimate (``excess``) weighted by its delete-one-sample jackknife standard error, each bin's model value the
     average of (l - d)+ over its lags, non-negative least squares on the length grid. Bins beyond the published reach
     are measured too and enter as measured (the reach is a reporting limit, not zero overlap). The loss is 1 - the
     fitted curve at d = 0, clipped to [0, maximum_loss]; the unclipped value is kept as ``fitted_loss``. Sharing is
     detected when some usable bin's excess exceeds ``z`` standard errors (the run's family-wise z*, family_z); else the
-    library shows none (no_survival). When the fitted overlap at the median evidence gap exceeds the regime
-    threshold, refit the carry with a memoryless survival curve and the same loss."""
+    library shows none (no_survival). The memoryless carry is then fitted on the same curve at that loss
+    (refit_carry)."""
     edges = np.asarray(sharing.edges, dtype=np.float64)
     excess = np.asarray(sharing.excess, dtype=np.float64)
     error = np.asarray(sharing.standard_error, dtype=np.float64)
@@ -246,8 +249,6 @@ def fit_survival(sharing, parameters: ReadStateParameters, z: float, *, median_g
     # the model needs a probability: a fitted level above one (loss below zero, sampling noise on short-read libraries)
     # means no measurable loss; the unclipped value is reported (fitted_loss)
     law = ReadSurvival(grid, fitted, float(min(max(1.0 - level, 0.0), parameters.maximum_loss)), "fitted", 1.0 - level)
-    if median_gap is None or law.overlap(median_gap) <= parameters.carry_regime_survival:
-        return law
     return replace(law, carry_bp=refit_carry(sharing, law.loss))
 
 
@@ -1589,7 +1590,6 @@ def library_groups(depth, positions, contig: str, parameters: ReadStateParameter
     depth = np.asarray(depth, dtype=np.float64)
     positions = np.asarray(positions, dtype=np.int64)
     threshold = float(z)
-    median_gap = median_evidence_gap(positions)
     lags = tuple(int(lag) for lag in parameters.library_lags_bp)
     gaps = np.asarray(parameters.library_gaps_bp, dtype=np.float64)
     log = []
@@ -1608,8 +1608,8 @@ def library_groups(depth, positions, contig: str, parameters: ReadStateParameter
         va, vb = np.asarray(sa.standard_error, float), np.asarray(sb.standard_error, float)
         ok = np.isfinite(ea) & np.isfinite(eb) & np.isfinite(va) & np.isfinite(vb)
         split = float(np.max(np.abs(ea - eb)[ok] / np.sqrt(va[ok] ** 2 + vb[ok] ** 2 + 1e-300))) if ok.any() else 0.0
-        fa = fit_survival(sa, parameters, threshold, median_gap=median_gap)
-        fb = fit_survival(sb, parameters, threshold, median_gap=median_gap)
+        fa = fit_survival(sa, parameters, threshold)
+        fb = fit_survival(sb, parameters, threshold)
         difference = float(np.max(np.abs(fa.survival(gaps) - fb.survival(gaps))))
         accepted = split > threshold and difference > parameters.library_survival_tolerance
         log.append(dict(level=level, sizes=(int(len(a)), int(len(b))), z=round(split, 4),

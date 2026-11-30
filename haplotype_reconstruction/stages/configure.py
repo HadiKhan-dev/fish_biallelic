@@ -110,7 +110,6 @@ class StageConfigs:
     family_phase: PhaseParameters
     recombination: RecombinationParameters
     export: ExportParameters
-    estimate_foreign_read_share: bool = False
 
 
 def _quality(value: bool | str, kind: str) -> bool:
@@ -128,7 +127,7 @@ def stage_configs(settings: SettingsView) -> StageConfigs:
     from ..science.assembly.parameters import AssemblyParameters
     from ..science.discovery.parameters import DiscoveryParameters
     from ..science.evidence.parameters import EvidenceParameters
-    from ..science.painting.parameters import PaintingParameters
+    from ..science.painting.parameters import FOREIGN_READ_SHARE_FLOOR, PaintingParameters
     from ..science.pedigree.map_scale_parameters import MapScaleParameters
     from ..science.pedigree.parameters import PedigreeParameters
     from ..science.phase.parameters import PhaseParameters
@@ -153,7 +152,9 @@ def stage_configs(settings: SettingsView) -> StageConfigs:
         ordered = () if ordered is None else read_breakpoint_table(ordered).rows
     else:
         protected = ordered = ()
-    share = settings.painting.foreign_read_share
+    share = float(settings.painting.foreign_read_share)
+    if share < FOREIGN_READ_SHARE_FLOOR:
+        share = 0.0     # a negligible declared share switches the foreign class off
     return StageConfigs(
         evidence,
         DiscoveryParameters(),
@@ -161,7 +162,7 @@ def stage_configs(settings: SettingsView) -> StageConfigs:
         AssemblyParameters(),
         PaintingParameters(
             read_classes=settings.painting.read_classes,
-            foreign_read_share=0.0 if share == "auto" else share,
+            foreign_read_share=share,
         ),
         FamilyParameters(
             rate_estimate=settings.genetic_map.rate_estimate, source_populations=settings.input.source_populations
@@ -171,7 +172,6 @@ def stage_configs(settings: SettingsView) -> StageConfigs:
         PhaseParameters(protected_intervals=tuple(protected)),
         RecombinationParameters(order_breakpoints=tuple(ordered)),
         ExportParameters(full_length=settings.export.full_length),
-        estimate_foreign_read_share=share == "auto",
     )
 
 

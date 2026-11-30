@@ -94,7 +94,4 @@ def test_stage_configuration_supplies_one_record_per_stage():
     configs = stage_configs(Settings())
     for item in dataclasses.fields(StageConfigs):
         value = getattr(configs, item.name)
-        if item.name == "estimate_foreign_read_share":
-            assert isinstance(value, bool)
-        else:
-            assert dataclasses.is_dataclass(value), item.name
+        assert dataclasses.is_dataclass(value), item.name

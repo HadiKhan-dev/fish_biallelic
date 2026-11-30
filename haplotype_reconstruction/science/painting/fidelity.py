@@ -1721,10 +1721,9 @@ def release_posteriors(
         )
         out += (u, v)
     if genotypes is not None:
-        from .donor_law import label_occupancy
         from .genotype_laws import dosage_laws
 
-        # The redraw law's dosages and the donor law's label occupancies from the same emission-label pair masses.
+        # The redraw law's dosages from the emission-label pair masses.
         emitted = masses[:, (1 + int(errors)) * width:]
-        out += ((dosage_laws(emitted, *genotypes), label_occupancy(emitted, len(genotypes[1])).astype(np.float32)),)
+        out += (dosage_laws(emitted, *genotypes),)
     return out

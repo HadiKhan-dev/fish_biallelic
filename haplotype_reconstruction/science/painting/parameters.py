@@ -99,6 +99,9 @@ LABEL_ERROR_CORRELATION = 0.0
 # stand-ins for an unsequenced source (founders standing in for an outside fish) 0.079-0.213 on known truth; a
 # stand-in's donor law lost edges (96 vs 105 with the population plug-in), so a stand-in is never used. Libraries
 # above CONTAMINATION_CARE_ALPHA are corrected and reported "interpret with care" (the owner's line, 3-5 %: 5 %).
+# A declared foreign-read share below this counts as zero: the class is switched off (owner, 29 Nov 2026: below
+# 0.01 % of reads the class has nothing to protect against, and the run takes the computation without it).
+FOREIGN_READ_SHARE_FLOOR = 1e-4
 CONTAMINATION_ALPHA_FLOOR = 0.008
 CONTAMINATION_Z_FLOOR = 4.0
 CONTAMINATION_DONOR_RESIDUAL = 0.04
@@ -127,8 +130,6 @@ class ReadStateParameters:
     depth_step: per-homologue covering-depth bin width on which samples share tables (reads).
     minimum_arrival_depth: smallest per-homologue covering depth of the read-arrival law (reads).
     length_grid_low_bp, length_grid_high_bp, length_grid_points: the log-spaced read-length grid of the survival fit.
-    carry_regime_survival: minimum length-mixture survival at the median evidence gap for the exponential carry fit.
-        More than half the covering reads must survive one typical evidence gap for the carry fit to apply.
     minimum_sharing_bins: measured lag bins the survival fit needs.
     sharing_detection_alpha: the run's family-wise error of read-sharing detection. A fit detects sharing when some
         usable lag bin's excess exceeds z* jackknife standard errors, z* = Phi^-1(1 - alpha / M) (Bonferroni), M every
@@ -139,15 +140,13 @@ class ReadStateParameters:
         the calibration records z*, M, alpha, the route, each library's largest excess / SE with its signed margin,
         winning bin and usable bins, and each candidate split's contrast and margin (a run-log warning when a
         library's statistic or a split's deciding contrast is within a factor of two of z*). Else a library
-        shows no read sharing (independent sites) and its samples bypass the read state (one class: the emission
-        without read state exactly); when no library of the run shows sharing, the whole run takes read_classes = 1
-        (PaintingParameters.read_classes). Why family-wise: a fixed per-bin z of 2 over ~41 bins flags a contig
+        shows no read sharing (independent sites): it takes the same read chain at survival zero, and a run in which
+        no library shows sharing still takes the read state its read_classes sets. Why family-wise: a fixed per-bin z of 2 over ~41 bins flags a contig
         without sharing about 60 % of the time (std, simulated without sharing: 3 of 8 contigs), and the split
         tests must be counted (std chr18: a noise split at z 4.14 passes z* = 4.0 of the all-sample bins alone).
     detection_z: z*, resolved per run by the calibration (stages/painting/read_state.py run_detection) and carried on
         the paintings' parameters; None in the configuration. Without sharing the read state
-        carries nothing (with read_factor's bin-level correction exactly; the bypass is a shortcut to the same result;
-        painting/read_inputs.py ReadEmissionBuilder).
+        carries nothing between sites (painting/read_inputs.py ReadEmissionBuilder).
     maximum_loss: largest intermittent loss (probability) the model uses.
     loss_contrast_gap_bp, loss_quartet_span_bp, loss_cluster_bp: short-gap geometry and spatial block size for the
         repeated-depth moment check of a covariance fit at zero loss. The check uses the run's read-sharing multiplier
@@ -165,18 +164,6 @@ class ReadStateParameters:
         evidence stage records no fitted rate then).
     """
 
-    carry_regime_survival: float = field(
-        default=0.5,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "probability",
-            "dtype": "float64",
-            "stored": True,
-            "provenance": "Item 7 length-law design. Typical gap survival was 0.19–0.35 for paired-end short "
-                          "reads and at least 0.96 for the 3–30 kb long-read controls.",
-        },
-    )
     offsets: int = field(
         default=3,
         metadata={
@@ -546,7 +533,7 @@ class PaintingParameters:
     ancestry-change rate rho and the panel-error chain's entry and exit probabilities a and b. The settings below
     are their starting values and the estimation's fixed schedule, not the values used.
 
-    divisor_grid: without the read state (read_classes = 1, or no read sharing detected), the candidate
+    divisor_grid: without the read state (read_classes = 1), the candidate
         full-reference-window evidence divisors. Two strengths are chosen from it per run, from
         held-out reference windows pooled over the run (painting/calibration.py): the PATH divisor maximises the
         held-out score of the decoded label pairs and tempers the fit, the decoding and the pedigree's reading of
@@ -586,23 +573,17 @@ class PaintingParameters:
     label_continuity_check_budget: maximum charged candidate checks per search iteration, including tie peers.
         An undecided class withholds its repair and flags LabelContinuity.check_budget_reached.
     read_classes: read-state classes per sample (1 = no read state; 3, 5, 7, 9 = 2 minor + 3 for minor 0..3;
-        science/shared/reads.py): the painting's emissions carry each sample's reads across neighbouring sites. When
-        no library of the run shows read sharing the read model's exact limit is one class (nothing is carried
-        between sites, while the tempered class factors would still penalise heterozygous label pairs), so the run
-        takes read_classes = 1 throughout, calibration, paintings and their consumers included; the calibration
-        records the route (read_state: 'on', 'off: no library shares reads'; stages/painting/read_state.py).
-    foreign_read_share: fraction of called reads assigned to the uniform-donor foreign class (dimensionless).
-        The default is zero because the library's foreign share is unknown without an estimate or declaration.
-        Foreign occupancy is determined by twice the share times covering depth per homologue.
-    sample_read_shares: operational foreign share in manifest sample order, if estimated by calibration.
-        Empty for the scalar route.
-    share_long_read_windows: consecutive scored reference windows for a library using exponential carry.
-        Other libraries score one reference window.
-    share_flank_windows: reference windows of flank on each side of every window the automatic share estimate
-        scores (painting/share_estimator.py). Each window is scored given its flanks, which pin its label pair as
-        the painting's flanking sequence does; without them a homozygous pair plus a foreign read from the
-        sample's own other founder explains a stretch where one homologue has few reads (the 4.23 false positive
-        on clean long reads). Not a user setting.
+        science/shared/reads.py): the painting's emissions carry each sample's reads across neighbouring sites. A
+        library that shows no read sharing is the zero-survival case of the same chain: nothing is carried between
+        its sites, and it takes the same computation as every other library. The calibration records the route
+        (read_state: 'on' or
+        'off: read_classes = 1'; stages/painting/read_state.py).
+    foreign_read_share: fraction of called reads assigned to the foreign class (dimensionless): reads from another
+        sample of the cross. One declared value for every library, never estimated (the user setting defaults to
+        0.001, and a setting below FOREIGN_READ_SHARE_FLOOR arrives here as zero; this record's default of zero is
+        the class switched off). The class has one entry whatever the number
+        of founders: a foreign read is unlabelled, its allele at a site follows the cohort frequency, and it persists
+        along the library's read survival. Foreign occupancy is twice the share times covering depth per homologue.
     read_state: the read state's model constants (ReadStateParameters).
     path_divisor: with the read state (read_classes > 1), the path strength's fixed full-reference-window divisor
         (painting/read_calibration.py path_divisor); without it the path divisor is calibrated from divisor_grid.
@@ -633,197 +614,6 @@ class PaintingParameters:
             "dtype": "float64",
             "stored": True,
             "provenance": "Declared library contamination fraction. Zero assigns all reads to the sample by default.",
-        },
-    )
-    sample_read_shares: tuple[float, ...] = field(
-        default=(),
-        metadata={
-            "role": "state",
-            "axes": ("sample",),
-            "units": "fraction of called reads",
-            "dtype": "float64",
-            "stored": True,
-            "provenance": "Runtime calibration shares aligned to the run's sample axis. Censored and unsupported "
-                          "samples have no foreign class. Empty broadcasts the declared share.",
-        },
-    )
-    share_long_read_windows: int = field(
-        default=3,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "reference windows",
-            "dtype": "int64",
-            "stored": True,
-            "provenance": "Item 7 phase 1 layout table and coordinator ruling (27 Nov 2026, AGENTS §2.6). "
-                          "Three windows gave clean pooled share 0, with 0 EB and 1 MLE library above 2 nats "
-                          "(production MLE: 2). The d3p_real and ad_foreign truth ratios were 0.790 (SE 0.065) "
-                          "and 0.776 (SE 0.047), within one contig-jackknife SE of 0.80 "
-                          "(production ratios: 0.33–0.44). Four windows gave clean share 4.82e-5 "
-                          "(SE 2.12e-5), a spurious signal about 2.3 SE above zero.",
-        },
-    )
-    share_site_error_e0_floor: float = field(
-        default=1e-12,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "fraction of own reads",
-            "dtype": "float64",
-            "stored": True,
-            "provenance": "Numerical lower bound for the joint short-regime count likelihood in the "
-                          "28 Nov item 7s independent-read criterion. Keeps the binomial logarithm finite.",
-        },
-    )
-    share_site_error_e0_ceiling: float = field(
-        default=0.49,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "fraction of own reads",
-            "dtype": "float64",
-            "stored": True,
-            "provenance": "Upper bound for the own-error count intercept in the 28 Nov item 7s "
-                          "independent-read criterion. Leaves room for the directional site rate.",
-        },
-    )
-    share_site_error_rates: tuple[float, ...] = field(
-        default=(2**-10, 2**-9, 2**-8, 2**-7, 2**-6, 2**-5, 2**-4, 2**-3),
-        metadata={
-            "role": "state",
-            "axes": ("rate",),
-            "units": "fraction of own reads",
-            "dtype": "float64",
-            "stored": True,
-            "provenance": "Eight dyadic rates from the family-phase slab. The 28 Nov item 7s short-read replays "
-                          "recover the 1% arms and remove the zero-truth artefact signal.",
-        },
-    )
-    share_site_error_prevalence_prior: float = field(
-        default=1.0,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "Beta shape",
-            "dtype": "float64",
-            "stored": True,
-            "provenance": "Symmetric Beta prior on the per-contig prevalence. Beta(1, 1) is flat, as in the item "
-                          "7s criterion replay.",
-        },
-    )
-    share_site_error_slab_pseudocount: float = field(
-        default=1.0,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "equivalent site",
-            "dtype": "float64",
-            "stored": True,
-            "provenance": "One equivalent site per rate from the item 7s criterion. Direction has equal prior "
-                          "odds and shares the slab masses.",
-        },
-    )
-    share_site_error_bic_penalty: float = field(
-        default=0.5,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "nats per log site count",
-            "dtype": "float64",
-            "stored": True,
-            "provenance": "Family-phase and item 7s criterion. The spike-and-slab fit must beat the all-zero law "
-                          "by half the log of the number of trained sites.",
-        },
-    )
-    share_site_error_direction_posterior: float = field(
-        default=0.5,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "probability",
-            "dtype": "float64",
-            "stored": True,
-            "provenance": "Strict directional posterior majority, as in family phase and the item 7s criterion.",
-        },
-    )
-    share_site_error_em_rounds: int = field(
-        default=500,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "iterations",
-            "dtype": "int64",
-            "stored": True,
-            "provenance": "The item 7s criterion caps the dependent contig prevalence and slab EM at 500 "
-                          "updates.",
-        },
-    )
-    share_site_error_em_prevalence_tolerance: float = field(
-        default=1e-7,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "probability",
-            "dtype": "float64",
-            "stored": True,
-            "provenance": "The contig prevalence EM tolerance used in the item 7s criterion (28 Nov).",
-        },
-    )
-    share_site_error_em_slab_tolerance: float = field(
-        default=1e-6,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "probability",
-            "dtype": "float64",
-            "stored": True,
-            "provenance": "Maximum absolute slab mass update used in the item 7s criterion (28 Nov).",
-        },
-    )
-    share_count_bins: int = field(
-        default=2048,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "reference bins",
-            "dtype": "int64",
-            "stored": True,
-            "provenance": "Reference bins of the run on which the short-read share fit builds its count cells, "
-                          "shared evenly among the analysed contigs and scored as evenly spaced runs of "
-                          "share_site_error.COUNT_RUN_BINS consecutive bins (a contig with fewer bins scores them "
-                          "all). The count fit's cost is proportional to it and independent of genome size. Chosen "
-                          "on the saved 4.25.0 runs (29 Nov): about twice the 1,056 windows the P9 score of the "
-                          "116-library TroMau cross used; at 2,048 bins TroMau's library shares correlated 0.9985 "
-                          "with those of every bin and the whole share fit took 61 s on 112 cores.",
-        },
-    )
-    share_count_passes: int = field(
-        default=20,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "passes",
-            "dtype": "int64",
-            "stored": True,
-            "provenance": "Most alternations of the library count fits and the contig site mixtures on the fixed "
-                          "count cells (share_counts.fit). A pass costs about a second on the 116-library TroMau "
-                          "cross; its replay settled in 11 passes and the known-truth replays in 4 and 5. The fit "
-                          "records whether it settled and keeps the last pass at the cap.",
-        },
-    )
-    share_flank_windows: int = field(
-        default=2,
-        metadata={
-            "role": "state",
-            "axes": (),
-            "units": "reference windows",
-            "dtype": "int64",
-            "stored": True,
-            "provenance": "4.23 share estimate (lab423/share_fp DESIGN.md sections 3-4, saved stage-D inputs): with "
-                          "1, 2 or 3 windows per side the clean famhs_corrected arm estimates exactly 0 (against "
-                          "4.28e-4 without flanks); the foreign ad_foreign arm (true 1e-2) gives 3.34e-3, 3.59e-3 and "
-                          "3.67e-3, rising slowly toward the unflanked 4.39e-3 while the scored sites grow as 2k + 1. "
-                          "Two is the smallest width at which the foreign estimate has nearly settled.",
         },
     )
     read_state: ReadStateParameters = field(
@@ -1114,32 +904,6 @@ class PaintingParameters:
             raise SettingsError("read_classes must be 1, 3, 5, 7 or 9")
         if not 0.0 <= self.foreign_read_share < 1.0:
             raise SettingsError("painting.foreign_read_share must be in [0, 1)")
-        if int(self.share_long_read_windows) != self.share_long_read_windows or self.share_long_read_windows < 1:
-            raise SettingsError("painting.share_long_read_windows must be a positive integer")
-        if not 0 < self.share_site_error_e0_floor < self.share_site_error_e0_ceiling < 0.5:
-            raise SettingsError("painting short-read own-error bounds must satisfy 0 < floor < ceiling < 0.5")
-        if not self.share_site_error_rates or any(not 0 < rate < 0.5 for rate in self.share_site_error_rates):
-            raise SettingsError("painting.share_site_error_rates must contain positive rates below 0.5")
-        if not np.isfinite(self.share_site_error_prevalence_prior) or self.share_site_error_prevalence_prior < 1:
-            raise SettingsError("painting.share_site_error_prevalence_prior must be at least 1")
-        if not np.isfinite(self.share_site_error_slab_pseudocount) or self.share_site_error_slab_pseudocount <= 0:
-            raise SettingsError("painting.share_site_error_slab_pseudocount must be positive")
-        if not np.isfinite(self.share_site_error_bic_penalty) or self.share_site_error_bic_penalty < 0:
-            raise SettingsError("painting.share_site_error_bic_penalty must be nonnegative")
-        if not 0.5 <= self.share_site_error_direction_posterior < 1:
-            raise SettingsError("painting.share_site_error_direction_posterior must be in [0.5, 1)")
-        for name in ("share_count_bins", "share_count_passes"):
-            value = getattr(self, name)
-            if not np.isfinite(value) or int(value) != value or value < 1:
-                raise SettingsError(f"painting.{name} must be a positive integer")
-        rounds = self.share_site_error_em_rounds
-        if not np.isfinite(rounds) or int(rounds) != rounds or rounds < 1:
-            raise SettingsError("painting.share_site_error_em_rounds must be a positive integer")
-        for name in ("em_prevalence_tolerance", "em_slab_tolerance"):
-            if not 0 < getattr(self, "share_site_error_" + name) < 1:
-                raise SettingsError(f"painting.share_site_error_{name} must be in (0, 1)")
-        if int(self.share_flank_windows) != self.share_flank_windows or self.share_flank_windows < 0:
-            raise SettingsError("painting.share_flank_windows must be an integer >= 0")
 
 
 __all__ = [

@@ -92,9 +92,6 @@ class ComponentDecoding:
     genotype_laws: np.ndarray | None = record_field(
         "state", axes=("N", "L", "2"), dtype="float32", units="probability", default=None, kw_only=True
     )
-    label_occupancy: np.ndarray | None = record_field(
-        "state", axes=("N", "B", "S"), dtype="float32", units="probability", default=None, kw_only=True
-    )
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -158,7 +155,6 @@ def component_model(
     final_likelihood: bool = False,
     fit_workspace_bytes: int = READ_STATE_BATCH_BYTES,
     emission_sink: Callable | None = None,
-    dense_budget_bytes: int | None = None,
 ) -> fidelity.ChainModel | None:
     """The component's copying model (rho, a, b; painting.fidelity.estimate_chain), estimated from all its samples on
     the assembled panel, or None without bins. Label continuity then uses it unchanged: a relabelling renames states
@@ -212,38 +208,13 @@ def component_model(
         combined_eligible = (
             np.concatenate([eligible for eligible, _, _ in spans]) if combined_samples == n_samples else None
         )
-        transient = set()
-        if dense_budget_bytes is not None and combined_eligible is None and len(held) > 1:
-            # Which held batches keep compiled dense bin matrices is decided once, before the EM updates. When all fit
-            # the budget they all keep them. Otherwise, in span order, the batches that fit within the budget less one
-            # batch keep them for every update, and each other batch compiles its matrices for each update and releases
-            # them as soon as the update has used them (at most one such batch is live). Evicting the kept batches
-            # inside the updates instead recompiled every batch at every update. Every batch stays on the dense route.
-            needs = {
-                start: batch.dense_bytes + batch.estimated_dense_bytes
-                for start, batch in held.items() if hasattr(batch, "estimated_dense_bytes")
-            }
-            if sum(needs.values()) > dense_budget_bytes:
-                limit, planned = dense_budget_bytes - max(needs.values()), 0
-                for _, start, _ in spans:
-                    need = needs.get(start, 0)
-                    if not need:
-                        continue
-                    if planned + need <= limit:
-                        planned += need
-                    else:
-                        transient.add(start)
-
         def source():
             if combined_eligible is not None:
                 yield fit_buffer, combined_eligible
             else:
                 for eligible, start, stop in spans:
                     if start in held:
-                        batch = held[start]
-                        yield batch, eligible
-                        if start in transient:
-                            batch.drop_dense()
+                        yield held[start], eligible
                     else:
                         yield emissions.unpack_emissions(packed[start:stop], n_states), eligible
 
@@ -331,7 +302,6 @@ def release_component(
         packed_emissions=decoding.packed_emissions,
         label_error=label_error,
         genotype_laws=decoding.genotype_laws,
-        label_occupancy=decoding.label_occupancy,
     )
 
 
