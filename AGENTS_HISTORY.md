@@ -194,3 +194,10 @@ need not load this file every session. Rules live only in `AGENTS.md`; nothing h
   `--fast` and full scopes; no second test tier), focused lab stage replays during development, and a lean Release
   Benchmark of 7 standing arms (`TroMau`, 2 clean, 2 realistic short-read, 2 realistic long-read/contamination) plus
   0-4 temporary release-specific stress arms that sunset after that release.
+
+- **29 Nov** (§5.3, a wait ends when the task ends). A painting test folder that takes under a minute was reported as
+  running for over three minutes: the coordinator's wait loop polled for a result file that the task's wrapper never
+  wrote (a quoting slip in the submitted command), so the loop sat to its timeout after the test had finished, and the
+  same loop was then started a second time. The owner: "Why is this test taking so long to run? ... should it not just
+  take a few seconds? Why has the command been running for over 3 mins?" and "This kind of crap has happened many times
+  before as well, fix agents.md to ensure it never happens again".

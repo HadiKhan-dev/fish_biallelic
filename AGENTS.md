@@ -539,6 +539,15 @@ not ask again and insert no separate benchmark unless a new material risk appear
     capacity or scheduling matter (priority order, reservations, claim estimates), never as slow or hung.
   - Before reporting a slowdown or a regression, compare like with like: the same step, design and contig, timed from
     start to end in both runs, with the node's load noted. Say "slower" only after that comparison, with its numbers.
+- A wait ends when the task ends, never only when a file appears [29 Nov]:
+  - Wait on the task itself: `nodeq run` (it blocks and returns the exit code) for anything short, or the queue's own
+    completion record or the process's exit. A marker or result file that the task's own wrapper must write is not a
+    completion signal: if the wrapper fails to write it, the wait runs to its timeout while the work is long done.
+  - A loop that must poll a file tests, in the same condition, that the task is still queued or running, and stops with
+    what it found when the task has ended without the file.
+  - A foreground wait lasts no longer than the task's expected time plus a small margin: seconds for a test folder,
+    never minutes "to be safe". Read the log's size and last lines before waiting again.
+  - Report the task's own duration from its start and end stamps, never the wait's.
 - An agent ending its turn while a task runs records the task, its expected completion and its progress signal; the
   coordinator resumes on completion, failure or stall and applies the start check to every run a delegated agent
   reports. "No error code" is never evidence that a task is running.

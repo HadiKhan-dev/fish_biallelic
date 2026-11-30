@@ -16,6 +16,9 @@
   not depend on the slowest task: a background waiter with a deadline and a partial-completion condition ("40 of 48
   done, or 30 minutes") plus a heartbeat. If a turn must end with work running, say what will wake the session and
   when.
+- **Wait on the task, not on a file** [29 Nov]. For a short test or check use `nodeq run`, which returns the exit
+  code; never `nodeq submit` plus a loop on a file the task's wrapper is meant to write. A polling loop also stops when
+  the task has left the queue, and its timeout is the task's expected time plus a small margin (AGENTS §5.3).
 - **AskUserQuestion blocks the session with no timeout** [31 Oct]. Use it only after launching everything that can
   proceed, when the owner is evidently present (replied within minutes) and no running work will need you before they
   can answer. Otherwise ask in a normal reply with the recommended option and the 15-minute default, start a background
