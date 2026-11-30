@@ -219,6 +219,21 @@ class GeneticMapSection:
 
 
 @dataclass(frozen=True)
+class AssemblySection:
+    read_classes: int = setting(
+        1,
+        "int",
+        "Read-state classes per sample in the final assembly's tail exchange (1, 3, 5, 7 or 9, as in the "
+        "painting). 1 = off, the default. With 3 or more, after founder refinement the assembly prices every "
+        "exchange of two founder rows' tails by how well the cohort's reads fit, carrying each sample's reads "
+        "across neighbouring sites, and undoes a join the reads contradict (a chimeric founder row). For crosses "
+        "sequenced with long reads; its acceptance rule is an empirical hurdle (methods: founder refinement, "
+        "tail exchange). Cost grows as classes squared.",
+        (1, 3, 5, 7, 9),
+    )
+
+
+@dataclass(frozen=True)
 class PaintingSection:
     read_classes: int = setting(
         5,
@@ -670,6 +685,7 @@ class Settings:
     input: InputSection = section(InputSection, "Observations and contigs.")
     quality: QualitySection = section(QualitySection, "Evidence quality control and read model.")
     genetic_map: GeneticMapSection = section(GeneticMapSection, "Inference genetic map.")
+    assembly: AssemblySection = section(AssemblySection, "Founder assembly.")
     painting: PaintingSection = section(PaintingSection, "Optional painting outputs.")
     family_phase: FamilyPhaseSection = section(FamilyPhaseSection, "Family phase.")
     recombination: RecombinationSection = section(RecombinationSection, "Recombination maps.")

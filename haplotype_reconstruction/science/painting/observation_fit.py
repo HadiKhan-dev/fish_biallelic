@@ -236,15 +236,15 @@ def _polish(cells, theta):
 
 
 def _fit_start(cells, d_start, observed):
-    # The projected Newton solver uses the arrowhead curvature already computed
-    # in each pass. Retain the logit search for flat, singular or difficult starts.
+    # Return the projected Newton result when fit would call it converged and the curvature checks pass.
+    # Use the logit search for flat, singular or unconverged starts.
     initial = np.full(cells.samples, MISREAD_STARTS[0])
     with bounded_team(cells.samples):
         conditional = _profile_sample_rates(cells.coefficients, cells.offsets, initial, d_start)
     theta, evaluated, steps = _polish(cells, np.r_[conditional, d_start])
     value, gradient, (diagonal, cross, last) = evaluated
     free = observed & ~_at_bound(theta[:-1])
-    if _rate_score(cells, theta, gradient) < 1e-10 and np.all(diagonal[observed] > 0):
+    if _rate_score(cells, theta, gradient) <= RATE_SCORE_TOLERANCE and np.all(diagonal[observed] > 0):
         schur = last - np.sum(cross[free]**2 / diagonal[free])
         d = theta[-1]
         strict_bound = _at_bound(d) and gradient[-1] != 0 and _projected_gradient(d, gradient[-1]) == 0

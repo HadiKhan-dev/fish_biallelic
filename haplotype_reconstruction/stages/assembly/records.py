@@ -488,9 +488,13 @@ def decode_refined(payload: Mapping[str, Any]) -> RefinedLevel:
 
 
 def encode_product(product: AssemblyProduct) -> dict:
-    """The final product's record. ``exchange`` (stages.assembly.exchange.encode_exchange and its report): the
-    prepared rows the diplotype exchange appended after completion; the product's founder paths may point at them.
-    The completion's own record keeps the prepared panels as completion wrote them."""
+    """The final product's record. ``exchange`` (stages.assembly.exchange.encode_exchange and its reports): the
+    prepared rows the diplotype and site exchanges appended after completion. The product's founder paths may
+    point at these rows.
+
+    ``exchange["tail_origin"]`` holds one final-to-entry row map or None per component when the tail step ran.
+    The completion's own record keeps the prepared panels as completion wrote them.
+    """
     payload = dict(
         schema=SCHEMA,
         components=encode_components(product.components),
@@ -537,12 +541,17 @@ def assembly_identity(
     from haplotype_reconstruction.core.errors import InvariantError
 
     required = {"panels", "evidence", "payload", "map"}
-    if set(upstream) != required:
+    # tail_exchange: what the final role's tail exchange reads beyond these (stages.assembly.tail_exchange.
+    # source_identity); present exactly when that move is on.
+    if not required <= set(upstream) <= required | {"tail_exchange"}:
         raise InvariantError(f"assembly identity needs {sorted(required)}")
     settings = identity_value(parameters)
     if role == "context":
         settings.pop("refinement", None)
         settings.pop("minimum_levels", None)
+        settings.pop("read_classes", None)  # the tail exchange is a move of the final role only
+        if "tail_exchange" in upstream:
+            raise InvariantError("a context assembly has no tail exchange")
     elif role != "final":
         raise InvariantError(f"unknown assembly role {role!r}")
     derivation = operation_derivation(
@@ -628,6 +637,10 @@ def expected(store, manifest, *, contig, round_name=None, upstream=None, levels=
             map=map_identity(store, manifest, contig),
         )
     parameters = from_payload(AssemblyParameters, manifest["parameters"]["assembly"])
+    if round_name is None and int(parameters.read_classes) > 1 and "tail_exchange" not in upstream:
+        from .tail_exchange import source_identity
+
+        upstream = dict(upstream, tail_exchange=source_identity(store, manifest))
     root = assembly_identity(
         parameters,
         upstream,

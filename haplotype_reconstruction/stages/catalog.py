@@ -110,8 +110,9 @@ STAGES = {
             "science.assembly.kernel_inventory",
             "science.evidence.likelihoods",
             "contracts.painting",
+            "science.painting",  # the tail exchange's read model (stages.assembly.tail_exchange)
         ),
-        kernels=("assembly", "shared.emissions"),
+        kernels=("assembly", "shared.emissions", "painting"),
         steps=("reconstruct",),
         prefix="assembly",
         status=True,

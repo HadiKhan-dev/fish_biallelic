@@ -101,10 +101,10 @@ def round_identity(
             {
                 item.name: getattr(assembly_parameters, item.name)
                 for item in fields(assembly_parameters)
-                if item.name != "refinement"
+                if item.name not in ("refinement", "read_classes")  # read_classes: the final role's tail exchange
             }
             if is_dataclass(assembly_parameters)
-            else {key: value for key, value in assembly_parameters.items() if key != "refinement"}
+            else {key: value for key, value in assembly_parameters.items() if key not in ("refinement", "read_classes")}
         )
         roots.extend(
             (

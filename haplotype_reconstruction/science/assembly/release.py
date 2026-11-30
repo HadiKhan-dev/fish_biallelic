@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from functools import cache
 from typing import TYPE_CHECKING, Any, cast
 
@@ -415,6 +416,9 @@ def release_founders(
     *,
     unobserved_masks: Sequence[NDArray[np.bool_]] | None = None,
     nominal_components: Sequence[FounderComponent] | None = None,
+    source_components: Sequence[FounderComponent | None] | None = None,
+    source_rows: Sequence[NDArray[np.int32] | None] | None = None,
+    source_origin: Sequence[NDArray[np.int32] | None] | None = None,
     prepared_alleles: Sequence[NDArray[np.int8]] | None = None,
     identity_paths: Sequence[tuple[int, NDArray[np.int64], NDArray[np.int64], NDArray[np.int32]]] = (),
     refit_ambiguous_alleles: int = 0,
@@ -425,9 +429,11 @@ def release_founders(
     ``component_panels`` supplies painted rows and atomic offsets; ``panels`` supplies the
     same axes after existing export masks. Withheld counts use the original carrier masks.
     The returned segment metadata includes rows on which r5 filling must remain disabled.
+    After a tail exchange, ``source_components`` and ``source_rows`` supply the entry assembly
+    and displayed paths for family decisions. ``source_origin[k, b]`` for that component
+    gives the source displayed row carried by final displayed row k in block b.
     """
     metadata: list[dict[str, Any]]
-    nominal: ReleaseAxes | FounderComponent | NDArray[np.int32]
     paths: tuple[np.ndarray, ...] | np.ndarray
     released, counts, metadata = [], [], []
     total_breaks = total_hidden = 0
@@ -442,6 +448,11 @@ def release_founders(
         details, verification, continuation = [], [], []
         # r5 rows are disabled where a local row's content/correspondence was withheld.
         blocked = np.zeros((len(calls), panel.stop - panel.start), dtype=bool)
+        nominal_component = panel if nominal_components is None else nominal_components[source]
+        if source_components is not None and (entry_component := source_components[source]) is not None:
+            nominal_component = entry_component
+        displayed = None if source_rows is None else source_rows[source]
+        family_panel = panel if displayed is None else replace(panel, rows=displayed)
         for family_index, family in enumerate(alternatives):
             source_start, source_stop = int(family["start"]), int(family["stop"])
             lo, hi = max(panel.start, source_start), min(panel.stop, source_stop)
@@ -469,8 +480,7 @@ def release_founders(
             unknown = bool(family.get("unresolved_search", False))
             final_mismatch = False
             if not unknown and family.get("panels"):
-                nominal = panel if nominal_components is None else nominal_components[source]
-                final_rows = np.asarray(nominal.rows, dtype=np.int32)[:, lo - panel.start : hi - panel.start]
+                final_rows = np.asarray(nominal_component.rows, dtype=np.int32)[:, lo - panel.start : hi - panel.start]
                 final_key = sorted(row.tobytes() for row in final_rows)
                 final_mismatch = not any(
                     final_key
@@ -535,9 +545,9 @@ def release_founders(
                         family,
                         lo,
                         hi,
-                        panel,
+                        family_panel,
                         prepared_alleles,
-                        panel if nominal_components is None else nominal_components[source],
+                        nominal_component,
                     )
                     source_record["overflow_release"] = observation
                     cuts.update(observation.get("continuity_cuts", ()))
@@ -556,7 +566,7 @@ def release_founders(
                 for value in family["panels"]
             )
             family_cuts, intervals, bad = continuity(paths)
-            exact_masks = _terminal_anchor_masks(paths, panel, lo, hi, bad, prepared_alleles)
+            exact_masks = _terminal_anchor_masks(paths, family_panel, lo, hi, bad, prepared_alleles)
             shared_rows = None
             if (
                 prepared_alleles is not None
@@ -564,7 +574,7 @@ def release_founders(
                 and lo == source_start
                 and hi == source_stop
             ):
-                shared_rows = _terminal_shared_rows(paths, panel, lo, hi)
+                shared_rows = _terminal_shared_rows(paths, family_panel, lo, hi)
             cuts.update(lo + cut for cut in family_cuts)
             for a, b in intervals:
                 annotate(lo + a, lo + b, CONTINUITY_AMBIGUITY, boundary=True)
@@ -572,7 +582,7 @@ def release_founders(
                 block = lo + local
                 cuts.update((block, block + 1))
                 memberships = [Counter(path[:, local].tolist()) for path in paths]
-                nominal = np.asarray(panel.rows)[:, block - panel.start]
+                nominal = np.asarray(family_panel.rows)[:, block - panel.start]
                 # Varying multiplicity leaves duplicate ownership undetermined in
                 # every representative, including one with only the minimum count.
                 # Conditioning this test on the nominal count is asymmetric.
@@ -598,6 +608,12 @@ def release_founders(
                     if matched is not None and np.any(matched)
                     else EVALUATED_PREPARED_ROW_MULTIPLICITY
                 )
+        carried = None if source_origin is None else source_origin[source]
+        if carried is not None:
+            # Each block gathers from its own source slice, before final segment ordering.
+            for block, (a, b) in enumerate(zip(offsets[:-1], offsets[1:], strict=True)):
+                hidden[:, a:b] = hidden[carried[:, block], a:b]
+            blocked = np.take_along_axis(blocked, carried, axis=0)
         details.sort(
             key=lambda entry: (
                 entry["uncertainty_interval"],

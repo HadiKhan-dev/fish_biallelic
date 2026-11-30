@@ -56,6 +56,8 @@ class SettingsView(Protocol):
     @property
     def quality(self) -> Any: ...
     @property
+    def assembly(self) -> Any: ...
+    @property
     def painting(self) -> Any: ...
     @property
     def genetic_map(self) -> Any: ...
@@ -159,7 +161,7 @@ def stage_configs(settings: SettingsView) -> StageConfigs:
         evidence,
         DiscoveryParameters(),
         SelectionParameters(),
-        AssemblyParameters(),
+        AssemblyParameters(read_classes=settings.assembly.read_classes),
         PaintingParameters(
             read_classes=settings.painting.read_classes,
             foreign_read_share=share,

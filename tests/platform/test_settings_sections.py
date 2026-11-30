@@ -18,6 +18,7 @@ def config(tmp_path):
         '[execution]\ncores = 1\nmemory_limit = "256M"\nscratch = "scratch"\n'
         '[quality]\nsite_filter = "on"\nsample_filter = "off"\nread_calibration = false\n'
         '[genetic_map]\nfile = "reference.tsv"\nrate_cm_per_mb = 2.5\nrate_estimate = "ignore"\n'
+        "[assembly]\nread_classes = 5\n"
         "[painting]\nread_classes = 3\nforeign_read_share = 0.125\npair_sharing = true\n"
         '[family_phase]\nprotected_intervals = "protected.tsv"\n'
         '[recombination]\norder_breakpoints = "breakpoints.tsv"\n'
@@ -48,6 +49,7 @@ def test_run_settings_preserve_input_order_separate_output_paths_and_type_memory
 
 @pytest.mark.settings_section("quality")
 @pytest.mark.settings_section("genetic_map")
+@pytest.mark.settings_section("assembly")
 @pytest.mark.settings_section("painting")
 @pytest.mark.settings_section("family_phase")
 @pytest.mark.settings_section("recombination")
@@ -63,6 +65,7 @@ def test_independent_scientific_map_paths_and_export_switches_survive_resolution
     # Exact by construction: both TOML inputs are dyadic and stored without computation.
     assert value.genetic_map.rate_cm_per_mb == 2.5 and value.painting.foreign_read_share == 0.125
     assert value.painting.read_classes == 3 and value.painting.pair_sharing is True
+    assert value.assembly.read_classes == 5
     assert value.family_phase.protected_intervals == tmp_path / "protected.tsv"
     assert value.recombination.order_breakpoints == tmp_path / "breakpoints.tsv"
     assert value.export.enabled is True and value.export.full_length is False

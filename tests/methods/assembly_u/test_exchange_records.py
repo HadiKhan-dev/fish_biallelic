@@ -25,7 +25,7 @@ def test_later_exchange_rows_copy_prior_rows_and_have_new_private_unknowns_only_
     original = prepared_chain([[[0, -1, 1, -1], [1, 1, 0, 0]], [[1, 1, 0, 0], [0, 1, 0, 1]]])
     first = np.array([-1, 0], dtype=np.int8)
     second = np.array([-1, 1], dtype=np.int8)
-    record = encode_exchange([(0, 0, 0, 2, first), (0, 2, 2, 4, second)])
+    record = encode_exchange([(0, 0, 0, 2, -1, first), (0, 2, 2, 4, -1, second)])
     block, unaffected = apply_exchange(original, record)
     assert unaffected is original[1]
     assert_array_equal(block.inference, [[0, -1, 1, -1], [1, 1, 0, 0], [-1, 0, 1, -1], [-1, 0, -1, 1]])

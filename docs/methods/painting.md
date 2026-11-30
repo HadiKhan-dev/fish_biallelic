@@ -269,10 +269,13 @@ uses: the two homologues of one class share one allele, also where the class is 
 
 At each observed cell, the joint fit uses the site's prediction for that sample in the retained
 branch and the mean prediction of the other samples in the redraw branch. It maximises the
-likelihood over one outlier rate per sample and one shared misread rate. Two scaled-logit
-L-BFGS-B fits are polished with the analytic arrowhead Newton step. With the misread rate
-fixed at the joint estimate, a one-dimensional likelihood fit estimates the common outlier rate
-used by painting. The held-out reference models are fitted once at the pilot rates.
+likelihood over one outlier rate per sample and one shared misread rate. Both starts first run
+projected Newton with the analytic arrowhead Hessian. The fitter accepts the Newton result when it
+meets the rate-score tolerance below, every observed sample has positive curvature, and the shared
+rate is at a strict bound or passes the Schur complement check. Other starts use a scaled-logit
+L-BFGS-B search followed by Newton polishing. With the misread rate fixed at the joint estimate, a
+one-dimensional likelihood fit estimates the common outlier rate used by painting. The held-out
+reference models are fitted once at the pilot rates.
 
 The calibration verifies both starts against the projected gradient in rate space. At an active
 bound the score may point out of the legal range. The maximum remaining absolute score per

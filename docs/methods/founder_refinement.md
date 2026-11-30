@@ -82,6 +82,65 @@ component per candidate, with at most min(K - 2, 2S) anchors per run and at most
 per commitment plus one. A block holds at most 32,766 prepared rows (the int16 code of uncalled alleles): trial
 panels are built in batches within it and a commitment beyond it is an error.
 
+## site exchange
+
+Discovery can leave two recombinant rows in one block. A panel assembled from whole prepared rows then has the
+two founders' tails exchanged from a site inside that block, and samples that carry a founder straight through pay
+a switch there. Site exchange gives the objective F a way to fit those tails. It runs after the diplotype exchange
+when a component has at least two founders and more than ten objective sites.
+
+For founder rows a < b and a component site t, the trial keeps both paths before t and exchanges them from t on.
+For an interior cut, append two literal splices to the containing block. Each takes its own prepared row before
+the cut and the other founder's prepared row from the cut to the block end. Both splices read the rows present
+before the move. They copy released and inference calls, ALT probabilities, support and the latent owner IDs of
+uncalled alleles. Completion fills, released calls at sites outside the objective and shared unknown alleles
+therefore follow the donor. The final product records the source and donor row IDs and the splice range in append
+order. In later blocks the paths swap prepared rows. A cut at a block boundary swaps paths starting with that
+block and adds zero rows.
+
+The exchange record uses schema 4. Assembly records written by 4.27 are recomputed in 4.28 because their
+exchange schema is unsupported.
+
+Price all founder pairs at cuts spaced ten objective sites apart, using discovery's bin size. Backward and forward
+max-plus passes join the best suffix and prefix scores at each cut. They use the refinement window's float32 gap
+costs and float64 log emissions. Swapping the two founder labels in the suffix message prices the same coded
+panel as the built trial. Only states containing exactly one of the two labels change, including the two
+homozygotes. Each row's best three partners suffice to find the best state that avoids both labels.
+
+For each pair, group adjacent coarse cuts whose cohort gain and gain without the strongest sample both exceed
+the acceptance quantum. Check eligibility before forming the groups. Retained release families with panels
+exclude cuts strictly inside their site spans. Their first site and the boundary after their last site remain
+eligible. Equal-F families allow cuts. An interior cut also needs two free prepared-row slots. An ineligible
+objective site splits a passing group. For each eligible run of passing cuts, take the highest-gain coarse cut
+(earliest on ties) and price eligible sites in its run within ten objective sites on either side. Keep the
+highest-gain site passing both comparisons. Offer up to 2K candidates in decreasing priced gain, breaking ties
+by a, b and t.
+
+Score each offered trial exactly under F on every sample. The cohort gain and the gain after removing the
+strongest sample must both exceed the fixed-K acceptance quantum, 2^-9 nats. Commit the largest passing gain,
+breaking ties by a, b and t, then price again until nothing passes. A commitment from either exchange pass
+triggers the ordinary fixed-K fit. An iteration is published only if its fit converges within the sweep cap,
+completes without stopping at the window work limit and preserves the multiset of whole prepared-row paths
+restricted to each retained family with panels. A published fit regenerates the equal-F family. Both exchange
+passes then run again, ending when an iteration commits nothing. If a fit fails any publication condition, the
+step discards that iteration's moves, restores the previous rows and families, and ends.
+
+Let S count samples, L count component sites and K count founders. With Qc coarse and Qr refinement chunks,
+the site prices cost O(S [(Qc + Qr) L K^2 + (L / 10) K^3 + C K^2 + R K]) per round, plus request construction
+and sorting. C counts distinct refinement cuts and R counts distinct refinement cut/pair requests. Each chunk
+runs one backward and one forward pass per sample. At most 2K exact trial scores plus the baseline add
+O(S L K^3) work. Backward messages require eight bytes per cut and unordered state per active worker. The
+backward messages and the refinement request arrays are each chunked to a 1 GiB budget across all threads.
+At K = 30, L = 330,000 and 76 workers, the unchunked messages could use 86.9 GiB. Chunks hold at most 3,797 cuts
+in that case. The refinement round also keeps bookkeeping across chunks that grows with the number of eligible
+passing groups and falls outside both budgets. At K = 30 and L = 330,000, the per-group arrays have an upper
+bound of about 0.66 GiB. The chunk and sample batch boundaries preserve the sample addition order.
+
+The grid, one refinement window per eligible run and the 2K shortlist are search approximations. In a 31-site
+synthetic example with a reset probability of about 0.632 per gap, the cut at objective index 15 gains 12.35 nats
+but the grid cuts at 10 and 20 each lose 12.35 nats, so the search misses the peak. Where most of the cohort
+carries a shared crossover, F can favour the recombinant haplotype as a founder row.
+
 ## emissions
 
 See [RC02](./refinement.md#rc02) for the model, decision order, parameters and limits.
@@ -132,6 +191,103 @@ conditions.
 ## shared switch guard
 
 See [RC08](./refinement.md#rc08) for the model, decision order, parameters and limits.
+
+## tail exchange
+
+The joins and the refinement choose each founder row's path through the prepared rows by F, a max-path score in
+which every site is an independent observation of a sample's genotype. Where reads span many sites that
+independence fails in a way that matters for the joins: a sample whose reads over a stretch all come from one
+homologue repeats the same evidence at every site of the stretch, and F reads the stretch as a change of founder.
+With enough such samples F prefers a panel in which two founder rows continue each other's haplotype from some
+block on (a chimeric join), and rejects the correct panel. The final assembly therefore ends with a move that F
+does not score: after the diplotype and site exchanges, and with no further fit under F, it prices every exchange
+of two rows' tails by a read-state score of the cohort and commits the exchanges that pass
+(`science/assembly/tail_exchange.py`, `stages/assembly/tail_exchange.py`).
+
+**Score.** Per sample the hidden state at each site F scores is (founder of homologue 1, founder of homologue 2,
+read class). Between consecutive sites each homologue keeps its founder or redraws it uniformly with the
+refinement's map-derived reset probability (the transition whose stay / move ratio is F's switch cost); the read
+class moves by the library's fitted class operator, composed over the sites the sample skips, so read memory
+follows the distance actually spanned. The site factor is exp(weight x term): term = log[((1 - eps) sum over
+ordered allele configurations of w(configuration) L(configuration) kappa(configuration, class) + eps B) / B], the
+class-conditioned form of assembly's centred mixture term, without the floor (`science/painting/read_pairs.py`);
+weight is the painting's configured path strength, 1 / `path_divisor` (the move runs before the calibration). The score sums over all paths. It is a tempered
+comparison of two panels on the same evidence, not a normalised likelihood: powering the site factor loses the
+normalisation over data, and the average of the powered class factors is not the powered mixture term.
+
+The read model is the painting's builder (`ReadEmissionBuilder`), fitted from the evidence records with the run's
+read-sharing detection threshold; no calibration product is read, and the laws are those the painting will fit
+from the same records. It differs from the painting's use of that model: a fixed exponent per site (the painting
+weights bins by their informative sites and corrects for the carried class law), the pre-calibration outlier rate
+and the fixed misread rate, each sample's leave-one-out cohort law, the sample's own classes only (no foreign-read
+class), and its own class count. A library without read sharing takes memoryless operators and still enters the
+score through its site terms; a sample deep at every site has one class.
+
+**Move and acceptance.** For rows a < b and a block cut the candidate keeps both rows before the cut and exchanges
+them from the cut on. Because the founder transition is the same for every founder, the candidate's score is the
+current panel's forward message before the cut joined to its backward message after it with a and b relabelled:
+one forward and one backward pass per sample price every (cut, a, b). The candidate's mass is summed directly from
+non-negative terms, so a sample that strongly opposes a candidate enters with full precision.
+
+The score differs from F in more than the read state: it sums over founder paths at a tempered strength where F
+maximises at full strength, with no floor. Where the read state makes no difference to a candidate, that remaining
+disagreement is not better evidence than F: on real short-read data the score preferred an exchange across a
+stretch where two rows are identical that an independent pedigree phasing excludes. The move therefore requires a
+read-memory gain besides the score gain. Every candidate is priced a second time under the same chain with the read
+class drawn afresh at every site from the carried chain's class law at that site (the same marginal in both scores,
+which varies with depth and position; no read memory). A sample's read-memory gain is its score gain minus that, and
+a library without read sharing has none. It is a contrast of two panel comparisons on the same reads, and it can
+depend on read memory anywhere in the scored component, not only at the cut: redrawing the class on the edge that
+crosses the cut alone changes the gains of the two repairs measured against truth by under one nat. The gain
+therefore does not rest on reads that span the cut, and it does not say which molecules or which side carry it. A
+candidate can also pass while the memoryless score already favours it; the read-memory gain is a required addition
+to the score gain, not a replacement for it.
+
+A candidate must pass two tests. Its cohort score gain must exceed the acceptance quantum and stay positive after
+deleting its most-gaining sample (the diplotype exchange's rule). Its cohort read-memory gain must do the same and
+also exceed the log of the number of candidates the commitment is chosen among (eligible cuts times row pairs,
+about 9 nats for 400 blocks and 8 rows). That price is the code length of naming one candidate; it is a hurdle
+chosen for that reason, not a calibrated test, and without it the best of thousands of candidates passes on a
+small effect of read memory. It is fixed while a gain grows with the number of samples that share a pattern, and it
+does not cover the repetition of the search over passes, components and contigs. The largest passing score gain is committed, at the earliest
+cut of the contiguous run of passing cuts over which the two rows hold the same prepared row (the same panel); the
+scored cut is recorded beside it. The messages are then recomputed and the search repeats until none passes. A
+commitment only re-links prepared rows: no allele and no founder count changes. The count, refinement and exchange
+records of the earlier assembly steps describe the panel before this move.
+
+**Release families.** The move considers every interior block boundary, including those inside a release family's
+range. The final assembly keeps the evaluated family panels as recorded. Each component with a commitment records
+an origin map giving the entry row carried by each final row in each block, including the final canonical row
+ordering. Founder release uses this map and the painting row maps to recover the paths used for family decisions.
+It preserves the resulting continuity cuts and applies the masks and r5 vetoes to the exchanged rows.
+See [founder release](assembly.md#u16).
+
+**Parameters.** `[assembly] read_classes` (1, the default, leaves the move off; 3 switches it on). The path strength and the read-state
+settings are the painting's; they and the inputs of the detection threshold are bound in the final assembly's
+identity.
+
+**Limits.** The move repairs joins between two rows where modelling read memory changes the verdict. The exchanged
+segments come from existing rows and retain their alleles.
+Where read memory makes no difference, as across a stretch longer than the reads on which the two rows agree, the
+join is left to F. Read memory anywhere near the cut counts, not only reads that span it; only an effect above the
+candidate price can commit. The strength is an empirical choice: on known-truth long-read designs the founder errors
+removed were similar between a tenth and a half of full strength, though single moves differed, and full strength
+committed wrong exchanges. The leave-one-out tests guard against one sample tipping
+a sum, not against an error shared by several samples; they also reject an exchange only one sample supports.
+A read pattern repeated in many samples on one side of a cut (allelic imbalance, read dropout or mapping errors that
+a library shares) can therefore pass the whole rule on a wrong join: a constructed cohort of 60 samples carrying the
+same alternating read counts at adjacent sites does (read-memory gain 12.4 against a price of 8.7), although no read
+memory crosses its cut. Nor does the rule protect a link that the cohort barely determines: with the panel set to
+the true founders on 126 simulated chromosomes of 17 cohorts it committed one wrong exchange, across a
+recombination-dense chromosome end where 53 of 60 samples carry a crossover within 1.3 Mb and the score without read
+memory already favoured the exchange. On the long-read and mixed-library cohorts of the same control its first
+choice undid 78 % of 4,410 planted wrong links exactly.
+A library without read sharing cannot commit by construction; a library with short-range sharing can, where its
+read-memory gain pays the candidate price. Cost: two scorings per pass (with and without read memory), each O(S L K^2 C^2) plus
+O(S B K^3 C) for the candidates, one pass per commitment plus one; samples are processed in batches sized to a
+working target of 8 GiB (the builder's parts and depth chain, the site terms, one thread's messages). The target is
+not a ceiling: the component's site profile (5 bytes per sample and site), the refinement window and the builder's
+tables lie outside it, and a batch is never smaller than one sample.
 
 ## ties
 

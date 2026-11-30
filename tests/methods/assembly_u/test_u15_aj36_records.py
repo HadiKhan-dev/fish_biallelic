@@ -30,7 +30,9 @@ def test_stage_panels_prefer_refined_records_and_verify_the_upstream_closure(tmp
     manifest = {
         "contigs": ["c1"],
         "ties": {"reverse": False, "keep": []},
-        "parameters": {"assembly": to_payload(AssemblyParameters())},
+        # read_classes = 1: the final role's tail exchange is off, so this record test needs no painting parameters or
+        # evidence identities of other contigs in its manifest (stages.assembly.tail_exchange.source_identity)
+        "parameters": {"assembly": to_payload(AssemblyParameters(read_classes=1))},
         "numerical_policy": asdict(NumericalPolicy.current()),
     }
     upstream = dict(panels="selected-a", evidence="evidence-a", payload="source-a", map="map-a")

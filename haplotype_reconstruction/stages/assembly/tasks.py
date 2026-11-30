@@ -78,6 +78,19 @@ def run(
 
         release_resident_namespace(_CHAIN_INPUTS)  # the final assembly is the chain inputs' last consumer
     child_key = TaskKey("assembly", "compute", contig, round_name)
+    tail = None
+    if context is None and int(resolved.parameters.assembly.read_classes) > 1:
+        from dataclasses import replace
+
+        from ..assembly.tail_exchange import TailExchangeSource
+
+        painting = resolved.parameters.painting
+        # the painting's read-state settings and path strength with assembly's class count; own classes only
+        tail = TailExchangeSource(
+            root, contig,
+            replace(painting, read_classes=int(resolved.parameters.assembly.read_classes), foreign_read_share=0.0),
+            1.0 / float(painting.path_divisor),
+        )
     session = AssemblySession(
         AssemblyInputs(
             tuple(selected), view, working_maps(store, reader.manifest, maps).for_contig(contig),
@@ -87,7 +100,7 @@ def run(
         Role.FINAL if context is None else Role.CONTEXT,
         None if context is None else int(context[1:]),
         capability,
-        ties, child_key, task_cpu_ceiling(cores),
+        ties, child_key, task_cpu_ceiling(cores), tail=tail,
     )
     child = assembly_task(session)
     gather = Task(

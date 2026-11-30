@@ -124,8 +124,9 @@ def coded_leaf(panel, identity=None):
     whose unknown allele the cell is.
 
     identity: None (every row its own) or int (R, L), the latent identities of a block with exchange rows
-    (science.assembly.exchange.extended_identity): outside its run an exchange row's unknown allele is the source
-    row's, so both homologues copying "the same prepared row" there keep one latent allele (pair code 6)."""
+    (science.assembly.exchange): a diplotype row shares its source's owners outside the edited range, and a
+    splice shares its source's or donor's owners wherever it copies that row. Two homologues with the same owner
+    share one latent allele (pair code 6)."""
     if panel.rows > LEAF_ROW_CAPACITY:
         raise ValueError("a block's prepared rows exceed the int16 code of uncalled alleles")
     owner = np.arange(panel.rows, dtype=np.int16)[:, None] if identity is None else np.asarray(identity, np.int16)

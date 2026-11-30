@@ -215,6 +215,7 @@ Source: [haplotype_reconstruction/science/assembly/parameters.py](../../haplotyp
 | `gap_horizon_scale` | `3` | 1/Morgan | Inverse-Morgan scale 3 converts mean component span to the higher-level transition horizon. |
 | `recombination_tolerance` | `0.5` | dimensionless | Span budget 0.5 in the higher-level maximum-gap rule. |
 | `cost_scale` | `0.5` | dimensionless | Multiplier 0.5 in founder cost: scale times mean sites/200 times informative samples times blocks. |
+| `read_classes` | `1` | classes | Off by default: the move's acceptance rule is an empirical hurdle, and from the true panel of one simulated chromosome it committed a wrong exchange across a high-recombination chromosome end. Three classes (reads of homologue 1 only, of both, of homologue 2 only) commit the chimeric-join repairs of the long-read truth designs of release 4.28; more classes cost as their square. |
 | `linker` | `LinkerParameters()` | parameter record | Default transition-model and EM settings for the linking proxies. |
 | `join` | `JoinParameters()` | parameter record | Default endpoint-beam and certified panel-search settings. |
 | `completion` | `CompletionParameters()` | parameter record | Default cross-fit, cavity, link and occupancy settings before assembly. |

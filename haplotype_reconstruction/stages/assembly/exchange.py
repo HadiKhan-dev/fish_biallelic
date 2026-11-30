@@ -1,4 +1,4 @@
-"""Run the diplotype exchange on the refined components of a final assembly and keep its record.
+"""Run diplotype and site exchanges on the refined components of a final assembly and keep their record.
 
 Owns: execution of science.assembly.exchange on each component of the final role's last level (the refinement
 workspace and engine that score a panel exactly), the ordinary refinement fit that follows a pass with
@@ -6,11 +6,11 @@ commitments, the component's equal-F family after it, and the product's exchange
 after completion). Science decides every move; nothing here estimates an allele.
 Method: docs/methods/founder_refinement.md#diplotype-exchange.
 
-A component's step: exchange passes (science.exchange_pass: one commitment per round until none passes); after a
-pass with commitments the component gets the ordinary fixed-K fit of its level (SweepEngine.converge, with the
-polish when the run's refinement has one) on the panels that now hold the exchange rows; if that fit changes the
-panel the exchange pass runs again; the step ends when a pass commits nothing. Every commitment raises the exact
-objective by more than the acceptance quantum and the fit never lowers it, so the step ends.
+A component runs a diplotype pass and then a site pass, each committing one move per round until none passes.
+After either pass commits, the component gets the ordinary fixed-K fit of its level (SweepEngine.converge, with
+the polish when the run's refinement has one). Publication requires convergence within the sweep cap,
+completion within the window work limit, and preservation of the prepared paths of retained release
+families. Both passes run again after publication.
 
 Components are worked one after the other inside one task: every final assembly seen so far has exactly one
 component per contig (119 of 119 contigs of the 4.21 development roots), and each component's kernels use the
@@ -29,8 +29,17 @@ from numba.typed import List
 from haplotype_reconstruction.contracts.assembly import ReleaseFamily
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel
 from haplotype_reconstruction.core.errors import InvariantError
+from haplotype_reconstruction.engine.records import record_diagnostic
 from haplotype_reconstruction.science.assembly import orders
-from haplotype_reconstruction.science.assembly.exchange import exchange_pass, extended_identity, with_exchange_row
+from haplotype_reconstruction.science.assembly.exchange import (
+    exchange_pass,
+    extended_identity,
+    offers_site_exchange,
+    site_exchange_pass,
+    spliced_identity,
+    with_exchange_row,
+    with_splice_row,
+)
 from haplotype_reconstruction.science.assembly.refinement.component_workspace import (
     ComponentWorkspace,
     coded_leaf,
@@ -55,11 +64,12 @@ from haplotype_reconstruction.science.assembly.refinement.window import (
     resident_bytes,
     window_sites,
 )
+from haplotype_reconstruction.science.assembly.refinement.work_limit import WindowWorkLimit
 from haplotype_reconstruction.science.assembly.refinement.workspace import sample_ranges, sample_threads
 
 from .storage import Windows
 
-SCHEMA = 3
+SCHEMA = 4
 # The reason of an equal-F family of one fixed-K fit (count._terminal_family); such a family describes the panel
 # it was computed on and is replaced when the exchange changes that panel.
 _EQUAL_F = "same_k_equal_F"
@@ -88,9 +98,38 @@ def _workspace(panels, latent, evidence, settings: RefinementSettings) -> Compon
     )
 
 
-def has_candidates(component: FounderComponent) -> bool:
-    """Whether a component can hold an exchange candidate: a third founder row to anchor on."""
-    return int(component.founders) >= 3 and int(component.stop) > int(component.start)
+def has_candidates(component: FounderComponent, panels: Sequence[PreparedPanel]) -> bool:
+    """Whether the component can offer a diplotype or site exchange."""
+    if not panels:
+        return False
+    founders = int(component.founders)
+    return founders >= 3 or offers_site_exchange(
+        founders, sum(np.count_nonzero(panel.kept & np.any(panel.inference >= 0, axis=0)) for panel in panels)
+    )
+
+
+def _site_eligible(
+    families: Sequence[ReleaseFamily], component: FounderComponent, offsets: np.ndarray
+) -> np.ndarray:
+    """bool[L] mask excluding strict interiors of release families with panels other than equal-F."""
+    eligible = np.ones(int(offsets[-1]), dtype=bool)
+    for family in families:
+        if family.get("panels") and family.get("reason") != _EQUAL_F:
+            lo = int(family["start"]) - int(component.start)
+            hi = int(family["stop"]) - int(component.start)
+            eligible[offsets[lo] + 1 : offsets[hi]] = False
+    return eligible
+
+
+def _family_rows_changed(families, component, before, after) -> bool:
+    """Whether a retained family's multiset of whole prepared-row paths changed within its span."""
+    for family in families:
+        if family.get("panels"):
+            lo = int(family["start"]) - int(component.start)
+            hi = int(family["stop"]) - int(component.start)
+            if orders.panel_key(before[:, lo:hi]) != orders.panel_key(after[:, lo:hi]):
+                return True
+    return False
 
 
 def _empty_report(number: int, component: FounderComponent) -> dict[str, Any]:
@@ -112,7 +151,7 @@ def empty_exchange(components: Sequence[FounderComponent] | int = 0) -> dict[str
 
 
 class _ExchangeScorer:
-    """Exact per-sample panel scorer for exchange_pass without surrogate emissions, WindowSolver, or reversed Orientation."""
+    """Exact per-sample scorer for both exchange passes without surrogate emissions or a window solver."""
 
     def __init__(self, panels, latent, offsets, samples, windows, normalisers):
         self._leaves = List(
@@ -158,14 +197,18 @@ def exchange_component(
     panels: the completion's prepared panels of the component; evidence: float32 (S, L_c, 3) its centred scoring
     view (component_evidence); context, settings: those of its level's refinement; families: the release families
     lying in the component; team: the task's thread team. Exchange rows: [(component-local block, source row,
-    start, stop, alleles)] in commitment order. Without a commitment everything is returned unchanged.
+    start, stop, donor, alleles)] in commitment order. A fit that fails to converge within the sweep cap,
+    stops at the window work limit, or changes retained family paths restores the iteration's snapshot
+    and ends the step.
     """
     rows = np.ascontiguousarray(component.rows, np.int64)
     founders, blocks = rows.shape
     report = _empty_report(number, component)
     families = tuple(families)
-    if not has_candidates(component):
+    if not has_candidates(component, panels):
         return component, [], families, report
+    retained = tuple(family for family in families if family.get("reason") != _EQUAL_F)
+    active_families = families
     panels = list(panels)
     latent: list[np.ndarray | None] = [None] * blocks
     entries: list[tuple] = []
@@ -206,18 +249,40 @@ def exchange_component(
             )
             return _ExchangeScorer(trial_panels, trial_latent, offsets, samples, windows, normalisers)
 
-        live: tuple = ()
         while True:
             start = rows.copy()
+            snapshot = (panels, latent, len(entries), active_families, report["commitments"])
             rows, panels, latent, added, outcome = exchange_pass(
                 rows, panels, latent, evidence, kept, hazards, build, team
             )
             entries.extend(added)
-            passed = dict(outcome, rows_start=start.tolist(), rows_committed=rows.tolist(), polish=None)
+            rows, panels, latent, added, site_outcome = site_exchange_pass(
+                rows, panels, latent, evidence, kept, hazards, _site_eligible(active_families, component, offsets),
+                build, team,
+            )
+            for round_ in site_outcome["rounds"]:
+                for trial in round_["pricing_disagreements"]:
+                    record_diagnostic(
+                        f"[site exchange component {number} site {trial['site']} rows {trial['rows']}] "
+                        f"priced gain {trial['priced_gain']:.6g} nats "
+                        f"({trial['priced_gain_without_top']:.6g} without strongest), "
+                        f"exact gain {trial['gain']:.6g} nats ({trial['gain_without_top']:.6g} without strongest)"
+                    )
+            entries.extend(added)
+            passed = dict(
+                outcome, site_exchange=site_outcome, rows_start=start.tolist(), rows_committed=rows.tolist(),
+                polish=None,
+            )
             report["passes"].append(passed)
-            if not outcome["accepted"]:
+            commitments = len(outcome["accepted"]) + len(site_outcome["accepted"])
+            if not commitments:
                 break
-            report["commitments"] += len(outcome["accepted"])
+            report["commitments"] += commitments
+            expected = outcome["F_committed"]
+            if site_outcome["accepted"]:
+                if expected is not None and site_outcome["accepted"][0]["F_before"] < expected - floor:
+                    raise InvariantError("an exchange commitment lowered the exact objective")
+                expected = site_outcome["F_committed"]
             engine = SweepEngine(
                 _workspace(panels, latent, evidence, settings),
                 context,
@@ -231,47 +296,70 @@ def exchange_component(
                 reverse=settings.reverse,
             )
             before = float(panel_objective(np.asarray(engine.per_sample(rows, team), np.float64)))
-            if before < float(outcome["F_committed"]) - floor:
+            if before < float(expected) - floor:
                 raise InvariantError("an exchange commitment lowered the exact objective")
             label = f"exchange.polish{len(report['passes'])}"
-            from ...science.assembly.refinement.work_limit import WindowWorkLimit
-
+            reverted = None
             try:
                 with engine.component_store(*component_store_bytes(len(engine.windows.templates), founders)):
                     fit = engine.converge(rows, label, team, polish=bool(getattr(settings.config, "polish", False)))
-                    chosen, scores, live = _terminal_family(
-                        engine, [fit], fit, engine.per_sample(fit.rows, team), team
-                    )
+                    chosen, scores, live = fit, engine.per_sample(fit.rows, team), ()
+                    if fit.summary.converged:
+                        chosen, scores, live = _terminal_family(engine, [fit], fit, scores, team)
             except WindowWorkLimit:
                 passed["polish"] = dict(
-                    label=label, F_before=before, F_after=before, changed=False, converged=False, window_work_limit=True
+                    label=label, F_before=before, F_after=before, changed=False, converged=False,
+                    window_work_limit=True,
                 )
+                reverted = "window work limit"
+            else:
+                polished = np.ascontiguousarray(chosen.rows, np.int64)
+                after = float(panel_objective(np.asarray(scores, np.float64)))
+                if after < before - floor:
+                    raise InvariantError("the fit after an exchange lowered the exact objective")
+                changed = orders.panel_key(polished) != orders.panel_key(rows)
+                passed["polish"] = dict(
+                    label=label, F_before=before, F_after=after, changed=changed,
+                    converged=bool(fit.summary.converged),
+                )
+                if not fit.summary.converged:
+                    reverted = "fit did not converge"
+                elif _family_rows_changed(retained, component, start, polished):
+                    reverted = "release family rows changed"
+            if reverted is not None:
+                rows = start
+                panels, latent, entry_count, active_families, report["commitments"] = snapshot
+                del entries[entry_count:]
+                passed["reverted"] = reverted
+                discarded = [
+                    (f"diplotype row {move['v']} via {move['w']} on [{move['start']}, {move['stop']})", move)
+                    for move in outcome["accepted"]
+                ] + [
+                    (f"site rows {move['rows']} at {move['site']}", move) for move in site_outcome["accepted"]
+                ]
+                moves = ", ".join(
+                    f"{description} {move['gain']:.6g} nats ({move['gain_without_top']:.6g} without strongest)"
+                    for description, move in discarded
+                )
+                record_diagnostic(f"[exchange component {number}] reverted ({reverted}): {moves}")
                 break
-            polished = np.ascontiguousarray(chosen.rows, np.int64)
-            after = float(panel_objective(np.asarray(scores, np.float64)))
-            if after < before - floor:
-                raise InvariantError("the fit after an exchange lowered the exact objective")
-            changed = orders.panel_key(polished) != orders.panel_key(rows)
-            passed["polish"] = dict(
-                label=label, F_before=before, F_after=after, changed=bool(changed), converged=bool(fit.summary.converged)
-            )
             rows = polished
-            if not changed:
-                break
-    if not entries:
+            fresh = tuple(
+                ReleaseFamily.from_mapping(
+                    dict(
+                        family, start=int(component.start), stop=int(component.stop), source_level=int(settings.level)
+                    )
+                )
+                for family in live
+            )
+            active_families = (*retained, *fresh)
+    if not report["commitments"]:
         return component, [], families, report
     rows, _ = orders.canonical_rows(rows)
     report["rows_final"] = rows.tolist()
-    kept = tuple(family for family in families if family.get("reason") != _EQUAL_F)
-    fresh = tuple(
-        ReleaseFamily.from_mapping(
-            dict(family, start=int(component.start), stop=int(component.stop), source_level=int(settings.level))
-        )
-        for family in live
-    )
-    report["families"] = dict(replaced=len(families) - len(kept), equal_F=len(fresh))
+    report["families"] = dict(replaced=len(families) - len(retained), equal_F=len(active_families) - len(retained))
     changed_component = replace(component, rows=np.ascontiguousarray(rows, np.int32))
-    return changed_component, entries, (*kept, *fresh), report
+    return changed_component, entries, active_families, report
 
 
 def exchange_components(
@@ -294,7 +382,7 @@ def exchange_components(
     remaining = list(families)
     for number, component in enumerate(components):
         panels = tuple(prepared[component.start : component.stop])
-        if not has_candidates(component):
+        if not has_candidates(component, panels):
             result.append(component)
             reports.append(_empty_report(number, component))
             continue
@@ -303,7 +391,7 @@ def exchange_components(
         changed, added, own_after, report = exchange_component(
             number, component, panels, component_evidence(scoring, panels), contexts[number], settings, own, team
         )
-        if added:
+        if report["commitments"]:
             # the component's families, replaced in place (families are compared by identity: they hold arrays)
             held = [index for index, f in enumerate(remaining) if any(f is g for g in own)]
             position = held[0] if held else len(remaining)
@@ -311,51 +399,63 @@ def exchange_components(
             remaining[position:position] = list(own_after)
         result.append(changed)
         reports.append(report)
-        rows.extend((component.start + block, source, start, stop, alleles) for block, source, start, stop, alleles in added)
+        rows.extend(
+            (component.start + block, source, start, stop, donor, alleles)
+            for block, source, start, stop, donor, alleles in added
+        )
     record = encode_exchange(rows)
     record["report"] = dict(components=reports, commitments=sum(r["commitments"] for r in reports))
     return tuple(result), record, tuple(remaining)
 
 
-def encode_exchange(rows: Sequence[tuple[int, int, int, int, np.ndarray]]) -> dict[str, Any]:
-    """The exchange rows in commitment order, as a few arrays: per row its prepared panel, the source row it
-    copies, the block-local site range of the run and the alleles on that range. Everything a row publishes follows
-    from these and the completion's panel (science.assembly.exchange.with_exchange_row)."""
+def encode_exchange(rows: Sequence[tuple[int, int, int, int, int, np.ndarray | None]]) -> dict[str, Any]:
+    """Prepared panel, source, block-local site range and donor per row, in commitment order.
+    Only diplotype rows (donor -1) contribute cells to the flat alleles array."""
+    alleles = [np.asarray(r[5], np.int8) for r in rows if r[4] == -1]
     return dict(
         schema=SCHEMA,
         block=np.asarray([r[0] for r in rows], np.int64),
         source=np.asarray([r[1] for r in rows], np.int64),
         start=np.asarray([r[2] for r in rows], np.int64),
         stop=np.asarray([r[3] for r in rows], np.int64),
-        alleles=np.concatenate([np.asarray(r[4], np.int8) for r in rows]) if rows else np.empty(0, np.int8),
+        donor=np.asarray([r[4] for r in rows], np.int64),
+        alleles=np.concatenate(alleles) if alleles else np.empty(0, np.int8),
     )
 
 
-def exchange_rows(record: Mapping[str, Any] | None) -> list[tuple[int, int, int, int, np.ndarray]]:
-    """[(prepared panel, source row, start, stop, alleles)] of a record, in commitment order."""
-    if not record or not len(record["block"]):
+def exchange_rows(record: Mapping[str, Any] | None) -> list[tuple[int, int, int, int, int, np.ndarray | None]]:
+    """[(prepared panel, source, start, stop, donor, alleles)] in append order. Splices have no alleles payload."""
+    if not record:
         return []
     if int(record.get("schema", 0)) != SCHEMA:
         raise ValueError("unsupported exchange record")
     rows, cell = [], 0
-    for block, source, start, stop in zip(
+    for block, source, start, stop, donor in zip(
         np.asarray(record["block"]).tolist(),
         np.asarray(record["source"]).tolist(),
         np.asarray(record["start"]).tolist(),
         np.asarray(record["stop"]).tolist(),
+        np.asarray(record["donor"]).tolist(),
         strict=True,
     ):
-        rows.append((block, source, start, stop, np.asarray(record["alleles"][cell : cell + stop - start], np.int8)))
-        cell += stop - start
+        alleles = None
+        if donor == -1:
+            next_cell = cell + stop - start
+            alleles = np.asarray(record["alleles"][cell:next_cell], np.int8)
+            cell = next_cell
+        rows.append((block, source, start, stop, donor, alleles))
     return rows
 
 
 def apply_exchange(prepared: Sequence[PreparedPanel], record: Mapping[str, Any] | None) -> tuple[PreparedPanel, ...]:
     """The completion's prepared panels with the record's exchange rows appended, in commitment order (a later row
-    may copy an earlier exchange row of its block)."""
+    may use an earlier exchange row as its source or donor)."""
     panels = list(prepared)
-    for block, source, start, stop, alleles in exchange_rows(record):
-        panels[block] = with_exchange_row(panels[block], source, start, stop, alleles)
+    for block, source, start, stop, donor, alleles in exchange_rows(record):
+        if donor == -1:
+            panels[block] = with_exchange_row(panels[block], source, start, stop, alleles)
+        else:
+            panels[block] = with_splice_row(panels[block], source, donor, start, stop)
     return tuple(panels)
 
 
@@ -367,8 +467,12 @@ def latent_identities(
     (ComponentWorkspace(latent=...))."""
     counts = [panel.rows for panel in prepared]
     latent: list[np.ndarray | None] = [None] * len(counts)
-    for block, source, start, stop, _ in exchange_rows(record):
-        latent[block] = extended_identity(latent[block], counts[block], prepared[block].sites, source, start, stop)
+    for block, source, start, stop, donor, _ in exchange_rows(record):
+        sites = prepared[block].sites
+        if donor == -1:
+            latent[block] = extended_identity(latent[block], counts[block], sites, source, start, stop)
+        else:
+            latent[block] = spliced_identity(latent[block], counts[block], sites, source, donor, start, stop)
         counts[block] += 1
     return tuple(latent)
 

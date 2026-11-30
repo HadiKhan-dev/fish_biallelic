@@ -7,7 +7,7 @@ this product. Method: docs/methods/export.md (founder release).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -15,6 +15,7 @@ from haplotype_reconstruction.contracts.assembly import AssemblyProduct, Founder
 from haplotype_reconstruction.contracts.evidence import ContigEvidence
 from haplotype_reconstruction.contracts.observations import dense_observed
 from haplotype_reconstruction.contracts.painting import Painting
+from haplotype_reconstruction.contracts.panels import FounderComponent
 from haplotype_reconstruction.contracts.payload import from_payload, to_payload
 from haplotype_reconstruction.contracts.refit import FounderRefit
 from haplotype_reconstruction.core.errors import InvariantError
@@ -34,6 +35,31 @@ class ReleaseInputs:
     painting: Painting
     refit: FounderRefit
     evidence: ContigEvidence
+
+
+def _tail_release_source(
+    component: FounderComponent, panel: ReleaseAxes, origin: np.ndarray, row_maps: np.ndarray | None
+) -> tuple[FounderComponent, np.ndarray, np.ndarray]:
+    """Recover the entry paths and displayed paths, with their final-to-entry displayed row map per block."""
+    final_rows = np.asarray(component.rows)
+    founders, blocks = final_rows.shape
+    block = np.arange(blocks)
+    row = np.arange(founders, dtype=np.int32)[:, None]
+    # Painting maps each displayed row to an assembly row in the same prepared block.
+    painted_to_assembly = np.broadcast_to(row, final_rows.shape) if row_maps is None else row_maps.T
+    if (
+        (panel.start, panel.stop) != (component.start, component.stop)
+        or painted_to_assembly.shape != final_rows.shape
+        or not np.array_equal(panel.rows, final_rows[painted_to_assembly, block])
+    ):
+        raise InvariantError("refit rows disagree with the final assembly and painting row maps")
+    source = np.empty_like(final_rows)
+    source[origin, block] = final_rows
+    assembly_to_painted = np.empty_like(origin)
+    assembly_to_painted[painted_to_assembly, block] = row
+    displayed = source[painted_to_assembly, block]
+    carried = assembly_to_painted[origin[painted_to_assembly, block], block]
+    return replace(component, rows=source), displayed, carried
 
 
 def compute_release(inputs: ReleaseInputs, *, cores: int = 1) -> FounderRelease:
@@ -66,12 +92,28 @@ def compute_release(inputs: ReleaseInputs, *, cores: int = 1) -> FounderRelease:
     axes = tuple(ReleaseAxes(p.start, p.stop, p.rows, p.atomic_offsets) for p in panels)
     paths = tuple((p.start, p.positions, p.atomic_offsets, p.rows) for p in panels)
     ambiguous = sum(int(np.sum(c.released[c.changed_rows, c.changed_sites] < 0)) for c in inputs.refit.components)
+    source_components = source_rows = source_origin = None
+    origins = (inputs.assembly.exchange or {}).get("tail_origin", ())
+    if any(origin is not None for origin in origins):
+        sources = []
+        for component, panel, origin, continuity in zip(
+            inputs.assembly.components, axes, origins, inputs.painting.label_continuity, strict=True
+        ):
+            sources.append(
+                (None, None, None)
+                if origin is None
+                else _tail_release_source(component, panel, origin, continuity.row_maps if continuity.accepted else None)
+            )
+        source_components, source_rows, source_origin = zip(*sources, strict=True)
     return release_founders(
         axes,
         masked,
         alternatives,
         unobserved_masks=masks,
         nominal_components=inputs.assembly.components,
+        source_components=source_components,
+        source_rows=source_rows,
+        source_origin=source_origin,
         prepared_alleles=prepared,
         identity_paths=paths,
         refit_ambiguous_alleles=ambiguous,

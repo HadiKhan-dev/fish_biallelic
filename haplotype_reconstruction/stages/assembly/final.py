@@ -67,6 +67,9 @@ class AssemblySession:
     max_cores: int
     refine: Callable | None = None
     storage: SharedEvidence | None = None
+    # The final role's tail exchange (stages.assembly.tail_exchange.TailExchangeSource), or None (context roles,
+    # read_classes = 1).
+    tail: Any = None
 
 
 @dataclass(frozen=True)
@@ -206,8 +209,8 @@ def finish_level(
         record = replace(record, refinement=refined.summary)
     records = (*state.records, record)
     if record.stop_reason is not None and session.role is Role.FINAL:
-        # The diplotype exchange on the refined components of the last level (stages.assembly.exchange), then
-        # publication. An interrupted run resumes here from the level's refined record and runs the step again.
+        # Diplotype and site exchanges on the refined components of the last level, then publication.
+        # An interrupted run resumes here from the level's refined record and runs the step again.
         key = replace(session.parent, unit=f"{session.parent.unit}.exchange")
         task = Task(
             key,
@@ -275,7 +278,10 @@ def run_exchange(
     from .exchange import empty_exchange, exchange_components, has_candidates
     from .team import RefinementTeam
 
-    if not any(has_candidates(component) for component in components):
+    exchanging = any(
+        has_candidates(component, prepared[component.start : component.stop]) for component in components
+    )
+    if not exchanging and session.tail is None:
         return tuple(components), empty_exchange(components), tuple(alternatives)  # no evidence is attached
     parameters = session.parameters
     config = parameters.refinement
@@ -294,7 +300,30 @@ def run_exchange(
     team = RefinementTeam(cores, current_budget())
     scoring = session.inputs.evidence.scoring if session.storage is None else session.storage.scoring_ref
     with attached_scoring(scoring) as view:
-        return exchange_components(components, prepared, view, contexts, settings, alternatives, team)
+        result = (
+            exchange_components(components, prepared, view, contexts, settings, alternatives, team)
+            if exchanging
+            else (tuple(components), empty_exchange(components), tuple(alternatives))
+        )
+        if session.tail is None:
+            return result
+        # The tail exchange is the last move on the final panel: no fit under F follows it (F prefers the joins it
+        # undoes).
+        from .exchange import apply_exchange, latent_identities
+        from .tail_exchange import offers_candidates, open_read_terms, tail_exchange_components
+
+        read = open_read_terms(session.tail) if offers_candidates(result[0]) else None
+        if read is None:
+            return result
+        components, exchange, alternatives = result
+        components, report, alternatives, origins = tail_exchange_components(
+            components, apply_exchange(prepared, exchange), latent_identities(prepared, exchange), view, settings,
+            alternatives, read, session.tail.weight, team,
+        )
+        exchange = dict(exchange)
+        exchange["report"] = dict(exchange.get("report") or {}, tail_exchange=report)
+        exchange["tail_origin"] = origins
+        return tuple(components), exchange, tuple(alternatives)
 
 
 def publish_exchanged(session: AssemblySession, prepared: tuple, records: tuple, result: tuple) -> AssemblyProduct:

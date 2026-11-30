@@ -109,11 +109,13 @@ def test_auto_quality_switches_follow_the_source_kind(kind, value, expected):
         input=SimpleNamespace(kind=kind, source_populations=1),
         family_phase=defaults.family_phase,
         recombination=defaults.recombination,
+        assembly=defaults.assembly,
         painting=defaults.painting,
         genetic_map=defaults.genetic_map,
         export=defaults.export,
     )
     configs = stage_configs(settings)
+    assert configs.assembly.read_classes == defaults.assembly.read_classes == 1
     assert configs.evidence.site_quality.enabled is expected
     assert configs.evidence.sample_quality.enabled is expected
 

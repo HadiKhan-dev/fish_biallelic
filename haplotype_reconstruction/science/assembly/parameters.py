@@ -188,6 +188,10 @@ class AssemblyParameters:
         by the mean component span in Morgans times gap_horizon_scale.
     cost_scale: scale of the per-founder cost c = cost_scale x (mean sites per block / 200) x S x B
         (count_rule.criterion.founder_cost) of the join and founder refinement.
+    read_classes: read-state classes per sample of the final assembly's tail exchange (science.assembly.
+        tail_exchange; 1 = the move is off, the default; 3, 5, 7, 9 = 2 minor + 3 as in the painting). The move prices
+        every exchange of two founder rows' tails by the cohort's read-state likelihood at the painting's path
+        strength (PaintingParameters.path_divisor) and read-state settings.
     """
 
     batch_size: int = field(
@@ -231,6 +235,18 @@ class AssemblyParameters:
             "units": "dimensionless",
             ("provenance"): (
                 "Multiplier 0.5 in founder cost: scale times mean sites/200 times informative samples times blocks."
+            ),
+        },
+    )
+    read_classes: int = field(
+        default=1,
+        metadata={
+            "units": "classes",
+            "provenance": (
+                "Off by default: the move's acceptance rule is an empirical hurdle, and from the true panel of one "
+                "simulated chromosome it committed a wrong exchange across a high-recombination chromosome end. "
+                "Three classes (reads of homologue 1 only, of both, of homologue 2 only) commit the chimeric-join "
+                "repairs of the long-read truth designs of release 4.28; more classes cost as their square."
             ),
         },
     )

@@ -1,5 +1,116 @@
 # Changelog
 
+## 4.28.0 (30 November 2026)
+
+4.28 adds two moves to the end of the final assembly and lets the founder release follow them. The site exchange
+(always on) uses the assembly's own objective to repair joins that lie inside a discovery block. The read-state tail
+exchange (optional, `[assembly] read_classes = 3`) repairs joins that the reads contradict, and may now do so inside a
+recorded family of alternatives.
+
+- **Site exchange.** A discovery block can hold two founder haplotypes with exchanged tails; every later stage links
+  whole block rows, so the two founder rows stayed exchanged from a site inside that block to the end of the
+  chromosome although the assembly's objective prefers the corrected panel. The final assembly now prices the exchange
+  of every pair of founder rows' tails at every tenth objective site (one backward and one forward pass per sample,
+  exact for the objective), refines the passing cuts to the site, scores up to 2K candidates exactly and commits the
+  best that raises the objective for the cohort and without its strongest sample. A cut inside a block appends two
+  prepared rows that splice the two block rows literally (calls, probabilities, support and latent alleles of the
+  donor are carried). An iteration is published only if the fit that follows it converges, stays within its work limit
+  and leaves the rows of retained release families unchanged. [Founder refinement
+  methods](docs/methods/founder_refinement.md#site-exchange)
+- **Results at default settings** (known-truth designs, whole pipeline, 4.27 then 4.28; founder allele errors against
+  the best one-to-one match of rows to true founders; phase switch errors are events in the samples' final phase):
+
+  | Design | Founder allele errors | Sample genotype errors | Phase switch errors | Correct parent edges (missing) |
+  |---|---|---|---|---|
+  | Clean long-read half-sib control | 89,178 → 89,178 | 20,061 → 20,061 | 2 → 2 | 98 (0) → 98 (0) |
+  | Long-read half-sib cross with structure and artefacts | 120,933 → 74,187 | 29,705 → 29,779 | 43 → 38 | 98 (0) → 98 (0) |
+  | Realistic long reads, structure, artefacts; no foreign reads | 73,663 → 76,115 | 10,722 → 10,704 | 37 → 32 | 96 (2) → 98 (0) |
+  | The same with 0.03 % foreign reads | 93,724 → 80,904 | 11,575 → 11,555 | 59 → 62 | 98 (0) → 98 (0) |
+  | The same with 0.1 % foreign reads | 101,814 → 101,814 | 14,718 → 14,718 | 33 → 33 | 96 (2) → 96 (2) |
+  | The same with 0.25 % foreign reads | 98,584 → 99,902 | 19,954 → 19,954 | 28 → 28 | 96 (2) → 96 (2) |
+  | Clean short-read backcross control | 2,376 → 2,376 | 8,882 → 8,882 | 4 → 4 | 120 (0) → 120 (0) |
+  | Realistic short-read TroMau-like cross | 13,355 → 13,355 | 24,899 → 24,899 | 26 → 26 | 124 (0) → 124 (0) |
+  | The same with 0.3 % foreign reads | 13,299 → 13,299 | 26,393 → 26,393 | 117 → 117 | 124 (0) → 124 (0) |
+  | Realistic short-read low-material F3 cross | 114,568 → 114,568 | 23,569 → 23,569 | 61 → 61 | none to find → none to find |
+
+  The site exchange commits on four of the long-read designs: four exchanges on the half-sib cross with structure (one
+  chromosome 47,916 → 6,259, another 4,609 → 374), one on the design with 0.03 % foreign reads (12,820 fewer errors on
+  that chromosome) and one each on the designs without and with 0.25 % foreign reads, both at the end of a simulated
+  unlinked segment, where the count rises (by 2,452 and 1,318; see the next but one item). The design with 0.1 %
+  foreign reads commits nothing and its 16 exported files are byte-identical to 4.27's. Relationship files are
+  identical on every design but the one without foreign reads, which gains its two missing parent edges. The four
+  short-read designs are unchanged in every measure: three commit nothing and their exported files are byte-identical
+  to 4.27's; the backcross control commits one exchange on one chromosome. (The F3 design has no sequenced parent of a
+  sequenced sample, hence no parent edges.)
+- **On the real TroMau cross** the site exchange commits 25 exchanges on 9 of 22 chromosomes. In a replay of the step
+  each exchange has gaining samples in 2 to 23 of the run's inferred full-sib families, and about half have no losing
+  sample. Painted ancestry switches over the 116 samples fall from 11,053 to 10,875 (lower on every chromosome that
+  changes), crossovers assigned to the resolved parent-to-child transmissions from 827 to 796 (806 to 796 on the 65
+  transmissions both versions resolve), founder counts are unchanged, and one child that 4.27 released in Tier B at a
+  role probability of 0.79 is now withheld (the same two parents stay selected; no relationship changes). The cross
+  has no truth: these are consistency measures.
+- **What the site exchange cannot tell apart.** It follows the objective, as the joins do. Where part of a cohort
+  carries a crossover and the rest the intact haplotype, the objective takes the majority; started from the true
+  founder panels of the simulated cohorts the move makes 74 exchanges, 64 of them within 50 kb of a simulated
+  rearrangement boundary (an inversion end, a moved or unlinked segment), where the data carry no linkage on the
+  reference axis, and two on the three-generation design where one individual's descendants are the majority. Counting
+  evidence per sibling family or per parent and children instead of per sample does not separate repairs from such
+  exchanges on truth (it removes the largest repair and keeps two thirds of the harm), so the rule is the diplotype
+  exchange's: cohort gain and gain without the strongest sample.
+- **Tail exchange** (optional). After the diplotype and site exchanges, the final assembly prices exchanges of two
+  founder rows' tails at block boundaries by a read-state score of the cohort, at the painting's path strength, and
+  commits those that pass on the score gain and on the part of it that modelling read memory contributes (each above
+  the acceptance quantum and still positive without its strongest sample; the read-memory part also above the log of
+  the number of candidates). The assembly's objective treats every site as an independent observation; where a
+  sample's reads over a stretch all come from one homologue it reads the stretch as a change of founder. The
+  read-memory part is not confined to reads that span the cut, and a read pattern shared by many samples on one side
+  of a cut can pass the rule on a wrong join (a constructed case does; see the methods page): the move stays off by
+  default. In stage replays, started from the true founder panels of 126 simulated chromosomes it commits one wrong
+  exchange, and on four further long-read cohorts five exchanges, four of them repairs and one that raises the count.
+  [Founder refinement methods](docs/methods/founder_refinement.md#tail-exchange)
+- **Tail exchange inside release families.** The tail exchange may cut at any block boundary. It leaves every recorded
+  family as evaluated and records which entry row each final row carries in each block; the founder release tests
+  membership and decides cuts, masks and r5 vetoes on the rows before the exchange and carries the masks and vetoes to
+  the exchanged rows. On the clean long-read design this frees the largest founder error of the benchmark:
+
+  | Design, tail exchange on | Founder allele errors | Sample genotype errors | Phase switch errors | Correct parent edges (missing) |
+  |---|---|---|---|---|
+  | Clean long-read half-sib control | 89,178 → 24,664 | 20,061 → 20,073 | 2 → 2 | 98 (0) → 98 (0) |
+  | The same with 0.1 % foreign reads | 101,814 → 93,917 | 14,718 → 14,617 | 33 → 33 | 96 (2) → 96 (2) |
+  | The same with 0.25 % foreign reads | 98,584 → 77,939 | 19,954 → 19,971 | 28 → 28 | 96 (2) → 96 (2) |
+
+  On the clean control the tail exchange now commits the two exchanges on one chromosome that the family rule withheld
+  (67,408 → 2,894 founder allele errors there); that chromosome's continuity breaks, withheld ambiguous alleles and r5
+  vetoes are those of the run with the rule, and the relationship file is identical. The two designs with foreign
+  reads keep the one repair each that the tail exchange already made under the family rule (their relationship files
+  are identical to 4.27's); the 0.25 % row includes the site exchange's one exchange at the unlinked segment. On the
+  TroMau cross the tail exchange commits nothing with the rule lifted: all 44 exported files and the relationship file
+  equal those of the default run.
+- **Setting.** `[assembly] read_classes` (1, 3, 5, 7 or 9; default 1 = tail exchange off; 3 switches it on). The site
+  exchange has no setting.
+- **Records.** The exchange record of the final assembly is schema 4 (a donor row per appended row) and may hold
+  `tail_origin`; assembly records written by 4.27 are not read and are recomputed.
+- **What is not fixed.** A founder segment that no row holds, usually one carried by a single sample, is not a linkage
+  error and is not rebuilt. Junctions where three or more rows change founder at slightly different sites are repaired
+  only when a sequence of pair exchanges each raises the objective. The assembly's objective itself is unchanged: the
+  dependence of a sample's reads across neighbouring sites is modelled only in the optional tail exchange and in the
+  painting.
+- **Where the founder errors of 4.27 were** (lab analysis that motivated the two moves; 150 simulated chromosomes of
+  20 cohorts, every wrong junction of the assembly's panels repaired on its own and scored against truth): 33 % links
+  across a crossover or a simulated rearrangement boundary that more of the cohort carries than the true founder
+  haplotype; 27 % junctions that neither the objective nor the read-state score would relink; 17 % junctions that only
+  the read-state score relinks (a third of that inside release families); 5 % junctions the objective itself prefers
+  to relink but that lie inside one discovery block; 13 % founder stretches no row holds; 3 % errors in a founder's
+  sequence.
+- **Cost.** Site exchange: seconds per chromosome on the benchmark designs (median 1 s for the step; work per sample
+  O(L K^2 + (L / 10) K^3); message memory capped at 1 GiB for all threads). Tail exchange: two scorings of the final
+  panel per pass, seconds to tens of seconds per chromosome. On the TroMau cross the assembly's CPU time rises from
+  38.5 to 39.6 hours of about 83 for the run (25 site exchanges and the fits that follow them).
+- **Painting calibration.** Each start of the read-error fit returns its Newton solution when the fit's own
+  convergence tolerance is met (1e-7 on the rate score); the quick test used 1e-10, and a start that missed it by a
+  hair fell back to a search that could run to its 5,000-iteration cap and return to the same optimum (15 minutes on
+  the TroMau cross under 4.28's panels; 5 seconds now, rates equal within 5e-13).
+
 ## 4.27.0 (30 November 2026)
 
 4.27 replaces the foreign-read machinery with one foreign-read state at a declared share, and gives every library one
