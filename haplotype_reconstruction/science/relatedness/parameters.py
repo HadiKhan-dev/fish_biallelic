@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ..shared.copying import COPYING_RATE
+
 
 @dataclass(frozen=True)
 class FamilyParameters:
@@ -124,13 +126,17 @@ class FamilyParameters:
         },
     )
     source_switch_rate: float = field(
-        default=4.0,
+        default=4.0 * (COPYING_RATE - 1.0),
         metadata={
             "provenance": (
                 "rl21: rate per Morgan at which a sample's local ancestry state is redrawn from its genome-wide "
-                "shares along the working map (1/Morgan). An F2's state changes when either parental gamete "
-                "crossed over: 2 per Morgan, which a redraw rate of 4 gives in the heterozygous-ancestry state; "
-                "pure and first-generation samples have one state and never switch."
+                "shares along the working map (1/Morgan). Source ancestry changes only in a meiosis of a hybrid: "
+                "of the run's copying rate r (meioses between the founders and a sample, 2 for an F2) the first "
+                "is in a pure founder, leaving r - 1 per homologue. An F2's state changes when either parental "
+                "gamete crossed over, 2 (r - 1) per Morgan, which a redraw rate of 4 (r - 1) gives in the "
+                "heterozygous-ancestry state; pure and first-generation samples have one state and never switch. "
+                "An F2 assumption matched to first order in that state only (a homozygous state leaves at 3 per "
+                "Morgan under the redraw, 2 in an F2)."
             ),
         },
     )

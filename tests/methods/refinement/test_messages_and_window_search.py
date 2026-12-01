@@ -7,7 +7,6 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from haplotype_reconstruction.science.assembly.refinement import acceptance, fit, messages, seeded_search
-from haplotype_reconstruction.science.assembly.refinement.parameters import SWITCH_PENALTY
 from haplotype_reconstruction.science.assembly.refinement.proposals import WindowSolver
 from haplotype_reconstruction.science.assembly.refinement.work_limit import WindowWorkLimit
 from tests.methods.refinement import _builders as B
@@ -186,10 +185,11 @@ def test_optimistic_acceptance_stops_at_a_coarse_offer_and_guarded_replay_rescor
 
 @pytest.mark.method_unit("rs18")
 def test_weak_junction_report_excludes_decisive_losses_and_merges_adjacent_pairs():
-    gains = np.array([0.0, -0.4, -0.3, -SWITCH_PENALTY - 0.7, -0.6, 0.0])
+    penalty = 20.0  # the component surrogate's switch penalty
+    gains = np.array([0.0, -0.4, -0.3, -penalty - 0.7, -0.6, 0.0])
     pairs = np.array([[0, 0], [0, 1], [0, 1], [0, 1], [1, 2], [0, 0]])
-    direct = fit._weak_junctions(gains, pairs, False, 5)
-    reversed_ = fit._weak_junctions(gains, pairs, True, 5)
+    direct = fit._weak_junctions(gains, pairs, False, 5, penalty)
+    reversed_ = fit._weak_junctions(gains, pairs, True, 5, penalty)
     assert [(j.first, j.last, j.pair) for j in direct] == [(1, 2, (0, 1)), (4, 4, (1, 2))]
     assert [(j.first, j.last, j.pair) for j in reversed_] == [(1, 1, (1, 2)), (3, 4, (0, 1))]
     # The diagnostic reports the original maximum gain of each run of junctions.

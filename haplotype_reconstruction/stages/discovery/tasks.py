@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from ...contracts.genetic_map import GeneticMapSet
     from ..configure import ResolvedConfiguration
 
 import math
@@ -88,12 +89,15 @@ def execute_block(
     parameters: DiscoveryParameters,
     *,
     outlier_rate: float,
+    bin_reset: float,
     allele_misread: float = 0.0,
     ties: TieSettings = _DEFAULT_TIES,
     diagnostics: DiagnosticOptions = _DEFAULT_DIAGNOSTICS,
     threads: int = 1,
 ) -> DiscoveredBlock | None:
-    """Resume or compute one block; publish diagnostics before the complete scientific record."""
+    """Resume or compute one block; publish diagnostics before the complete scientific record.
+    ``bin_reset``: the block's reset probability between switching bins on the working map
+    (science.discovery.run.block_bin_reset)."""
     key = block_key(evidence.block)
     adapter = BlockAdapter()
     with claim(file, key, identity, blocking=False) as needed:
@@ -114,7 +118,7 @@ def execute_block(
         result = discover_block(
             evidence,
             parameters,
-            outlier_rate=outlier_rate, allele_misread=allele_misread,
+            outlier_rate=outlier_rate, bin_reset=bin_reset, allele_misread=allele_misread,
             reverse=ties.reverse,
             keep=ties.keep,
             diagnostics=collector,
@@ -161,6 +165,7 @@ def discovery_tasks(
     file: CheckpointFile,
     identities: dict[str, str],
     outlier_rate: float,
+    bin_resets: Sequence[float],
     allele_misread: float = 0.0,
     ties: TieSettings = _DEFAULT_TIES,
     diagnostics: DiagnosticOptions = _DEFAULT_DIAGNOSTICS,
@@ -173,11 +178,14 @@ def discovery_tasks(
     Blocks must cover its complete contiguous index domain in order, including
     uninformative blocks. Upstream evidence identity and policy are supplied by
     orchestration; task execution and completion order cannot change derivation.
+    ``bin_resets``: one reset probability per block (science.discovery.run.block_bin_reset on the working map).
     """
     if tuple(block.block for block in blocks) != tuple(range(len(blocks))):
         raise InvariantError("discovery tasks require the complete ordered block domain")
     if max_cores < 1:
         raise InvariantError("discovery max_cores must be positive")
+    if len(bin_resets) != len(blocks):
+        raise InvariantError("discovery tasks require one bin reset per block")
     plan_identity = identities[PLAN]
     plan_key = TaskKey("discovery", "plan", contig)
     tasks = [
@@ -202,7 +210,8 @@ def discovery_tasks(
                 execute_block,
                 (file, derivation, block, parameters),
                 kwargs=dict(
-                    ties=ties, diagnostics=diagnostics, outlier_rate=outlier_rate, allele_misread=allele_misread
+                    ties=ties, diagnostics=diagnostics, outlier_rate=outlier_rate, allele_misread=allele_misread,
+                    bin_reset=float(bin_resets[block.block]),
                 ),
                 depends_on=(plan_key,),
                 inputs=(RecordKey(contig, "evidence"), RecordKey(contig, PLAN)),
@@ -232,13 +241,14 @@ from ..context import StageRun
 
 
 def run(
-    root: str, contig: str, resolved: ResolvedConfiguration, ties: TieSettings, *, cores: int = 1
+    root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMapSet, ties: TieSettings, *, cores: int = 1
 ) -> Expansion:
     """Expand a contig into discovery's plan, independent block tasks and checked gather."""
     from ...engine.graph import Expansion
-    from ...science.discovery.run import block_evidence
+    from ...science.discovery.run import block_bin_reset, block_evidence
     from ..discovery.tasks import discovery_tasks
     from ..evidence import records
+    from ..relatedness.working_map import working_maps
 
     reader, store = task_inputs(root)
     from ..discovery import records as discovery_records
@@ -267,11 +277,15 @@ def run(
     from ..observation import records as observation_records
 
     observed = observation_records.load(store, reader.manifest)
+    # The working map (the configured one, or with an adopted rate the relatedness estimate as fallback rate) prices
+    # each block's switch between bins; discovery's identities bind its digest (records.expected).
+    genetic_map = working_maps(store, reader.manifest, maps).for_contig(contig)
     tasks = discovery_tasks(
         contig,
         blocks,
         resolved.parameters.discovery,
         outlier_rate=float(observed["outlier_rate_blocks"]), allele_misread=float(observed["allele_misread"]),
+        bin_resets=tuple(block_bin_reset(block, resolved.parameters.discovery, genetic_map) for block in blocks),
         file=store.contig(contig),
         identities=discovery_records.expected(store, reader.manifest, product="discovery", contig=contig).identities,
         ties=ties,
@@ -284,7 +298,7 @@ def task(key, context: StageRun) -> Task:
     """Declare discovery's production contig entry and its expanding block graph."""
     return Task(
         key, run,
-        (context.root, key.scope, context.resolved, context.ties),
+        (context.root, key.scope, context.resolved, context.maps, context.ties),
         kwargs={"cores": context.cores},
         inputs=(RecordKey(key.scope, "evidence"),),
         resources=ResourceRequest(1, context.cores),

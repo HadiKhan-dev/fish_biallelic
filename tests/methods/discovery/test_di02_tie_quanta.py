@@ -40,7 +40,7 @@ def test_block_scale_is_the_exactly_rounded_null_nll(rng, config):
 def test_every_panel_nll_is_at_most_the_block_scale(seed, config):
     rng = np.random.default_rng(seed)
     likelihoods, observed = B.random_likelihoods(rng, 8, 23, missing=0.25)
-    workspace = prepare_workspace(likelihoods, observed, config.model)
+    workspace = prepare_workspace(likelihoods, observed, config.model, bin_reset=B.BIN_RESET)
     for k in (1, 2, 4):
         cost = assign(workspace, rng.integers(0, 2, (k, 23)).astype(np.int64))[1]
         # Staying in (U, U) is always a path; 1e-9 nats covers reassociated sums.
@@ -69,7 +69,7 @@ def test_only_nll_and_sample_quanta_scale_with_evidence_magnitude():
 def test_search_keeps_the_block_quanta_of_its_null_nll(known_block, known_result, config):
     scale = B.ref_block_scale(known_block.likelihoods, known_block.observed, config.model.unknown_copy_penalty)
     assert known_result.search.tie_quantum == BlockQuanta.for_scale(scale).nll
-    workspace = prepare_workspace(known_block.likelihoods, known_block.observed, config.model)
+    workspace = prepare_workspace(known_block.likelihoods, known_block.observed, config.model, bin_reset=B.BIN_RESET)
     assert workspace.quanta == BlockQuanta.for_scale(scale)
 
 

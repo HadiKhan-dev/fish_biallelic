@@ -14,6 +14,7 @@ import numpy as np
 
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel
+from haplotype_reconstruction.science.shared.parameters import COPYING_RATE  # the references' reset rate is the run's
 
 # The centred-floor of the robust site term (science/shared/emissions.py docstring): max(log P~, -2 - log(1/3)).
 CENTRED_FLOOR = -2.0 - math.log(1.0 / 3.0)
@@ -130,7 +131,7 @@ def make_component(
 
 
 # ---------------------------------------------------------------------------------------------- references
-def reference_hazards(positions, genetic_map, reset_rate=1.0, floor=1e-15):
+def reference_hazards(positions, genetic_map, reset_rate=COPYING_RATE, floor=1e-15):
     """RC01/RC02: per physical edge (site j - 1 -> j) hazard reset_rate x Morgans, at least -log(1 - floor); 0 at j = 0."""
     out = np.zeros(len(positions))
     for j in range(1, len(positions)):
@@ -209,7 +210,7 @@ def pair_code(x, y):
     ).astype(np.int64)
 
 
-def reference_scores(synthetic_or_panels, evidence, genetic_map, rows, *, with_normaliser=True, reset_rate=1.0):
+def reference_scores(synthetic_or_panels, evidence, genetic_map, rows, *, with_normaliser=True, reset_rate=COPYING_RATE):
     """RS01 reference: per-sample max-path score of the ORDERED K x K diplotype chain, each homologue its own K-state
     chain with T = (1 - rho) I + rho / K between consecutive informative sites (uniform start 1/K per homologue),
     emissions the robust centred site terms. with_normaliser=False removes the panel-independent terms (start
@@ -251,7 +252,7 @@ def reference_scores(synthetic_or_panels, evidence, genetic_map, rows, *, with_n
     return out
 
 
-def reference_normalisers(panels, evidence, genetic_map, founders, reset_rate=1.0):
+def reference_normalisers(panels, evidence, genetic_map, founders, reset_rate=COPYING_RATE):
     """RC01: -2 log K at a sample's first informative site plus 2 log(1 - rho (1 - 1/K)) at every later one."""
     positions = np.concatenate([np.asarray(p.positions) for p in panels])
     kept, _ = objective_sites(panels)

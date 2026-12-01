@@ -11,6 +11,21 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from haplotype_reconstruction.science.shared.copying import switch_cost
+from haplotype_reconstruction.science.shared.parameters import PATH_DIVISOR
+
+
+def reset_for(penalty, k):
+    """The bin reset probability at which a k-row panel pays ``penalty`` nats per state change between bins
+    (the inverse of FixedKWorkspace.switch_cost: path divisor x the copying cost, a copy choosing among the k rows
+    and the unknown copy)."""
+    states = k + 1
+    return states / (math.exp(penalty / PATH_DIVISOR) + states - 1)
+
+
+# The tests' blocks: a two-row panel pays 10 nats per change (8.5 with one row, 11.1 with three).
+BIN_RESET = reset_for(10.0, 2)
+
 # ---------------------------------------------------------------------------------------------------------------
 # Synthetic evidence
 # ---------------------------------------------------------------------------------------------------------------
@@ -246,8 +261,8 @@ def ref_fit(likelihoods, observed, start, model, quanta, limit, schedule_reverse
     completed = 0
     while True:
         assignments, cost, slots, mask, _ = ref_assign(
-            likelihoods, observed, rows, model.unknown_copy_penalty, model.snps_per_bin, model.switch_penalty,
-            quanta.sample,
+            likelihoods, observed, rows, model.unknown_copy_penalty, model.snps_per_bin,
+            PATH_DIVISOR * switch_cost(BIN_RESET, len(rows) + 1), quanta.sample,
         )
         nll = math.fsum(cost.tolist())
         key = rows.tobytes()

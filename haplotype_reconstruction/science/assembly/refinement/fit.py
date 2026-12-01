@@ -73,7 +73,6 @@ from .parameters import (
     LONG_STRIDE,
     LONG_WINDOW,
     PAIR_TABLE_BYTES,
-    SWITCH_PENALTY,
     RefinementParameters,
 )
 from .polish_cache import GainBook, PolishShare, PolishStores, search_store_bytes
@@ -183,12 +182,13 @@ _WORK_KEYS = (
 )
 
 
-def _weak_junctions(gains, pairs, reverse, blocks):
-    """Junctions whose best suffix exchange costs less than one switch penalty, consecutive ones
-    with the same founder pair merged (exact against the final panel in the certifying sweep)."""
+def _weak_junctions(gains, pairs, reverse, blocks, penalty):
+    """Junctions whose best suffix exchange costs less than one switch penalty of the component's surrogate
+    (``penalty``, ComponentWorkspace.penalty), consecutive ones with the same founder pair merged (exact against
+    the final panel in the certifying sweep)."""
     records = []
     for p in range(1, blocks):
-        if not gains[p] > -SWITCH_PENALTY:
+        if not gains[p] > -penalty:
             continue
         junction = blocks - p if reverse else p
         records.append((junction, int(pairs[p][0]), int(pairs[p][1]), float(gains[p])))
@@ -1985,7 +1985,7 @@ class SweepEngine:
                     accepted = 1
                     accounted += actual
                 stats = dict(stats, bridge=bridge_record)
-            junctions = _weak_junctions(gains, pairs, reverse, blocks)
+            junctions = _weak_junctions(gains, pairs, reverse, blocks, self.penalty)
             entry = SweepHistory(
                 sweep=sweep,
                 reverse=bool(reverse),

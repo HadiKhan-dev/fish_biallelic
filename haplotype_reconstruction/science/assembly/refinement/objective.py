@@ -63,7 +63,6 @@ from .emissions import CENTER
 from .overloads import overloads_for
 from .window import capacity, cover, locate, site_cost, site_logs, sites_of
 
-from .parameters import SWITCH_PENALTY
 
 
 @kernel(overloads=overloads_for(__name__, "pair_code7"), inline="always", nogil=True)
@@ -797,7 +796,6 @@ def score_panel(haps, win, ranges, table_bytes, team):
 
 __all__ = [
     "CENTER",
-    "SWITCH_PENALTY",
     "pair_code7",
     "unordered_pairs",
     "pair_founders",

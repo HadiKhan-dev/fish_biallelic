@@ -1,5 +1,169 @@
 # Changelog
 
+## 4.29.0 (1 December 2026)
+
+4.29 gives every stage one model of the cost of an ancestry change. Until 4.28 the same event, a homologue changing
+the founder it copies, was priced by ten unrelated constants (model audit, section C). They are replaced by one
+copying process on the working genetic map and one declared rate. Two things outside that model change with it: the
+read-state tail exchange of 4.28 is now on by default, and the join keeps its batch-length factor as a declared
+empirical threshold. On known truth the founder panels are better as a whole (23 % fewer founder allele errors over
+28 designs); sample genotypes, phase and released relationships stay at the level of 4.28, with named losses on
+individual designs.
+
+- **The model.** A homologue copies one of K founders; across d Morgans it resets with probability
+  rho = 1 - exp(-r d) and then copies a founder drawn uniformly, so a change to a given founder costs
+  c(rho, K) = log(1 - rho (1 - 1/K)) - log(rho / K) nats. r, the copying rate, is 2 resets per Morgan per homologue:
+  the scale of an F2, whose homologues have passed through two meioses since the founders. It is a declared working
+  value, not an estimate; across a short gap a factor of two in r moves c by 0.7 nats.
+  [Genetic map methods](docs/methods/genetic_map.md#cp01)
+- **What each stage used and uses now.**
+
+  | Stage | 4.28 | 4.29 |
+  |---|---|---|
+  | Discovery, change of a sample's state between bins of a block | 10 nats | 4 c at the block's bin gap on the working map |
+  | Observation pilot (outlier rate before relatedness) | fits and decode at 10 nats | fits at discovery's cost on the configured map; decode at c |
+  | Local selection, redraw rate | 3 per Morgan | r |
+  | Join, penalty per change between bins | 20 nats up to 5,000 sites, then 20 sqrt(sites / 2,000) | 4 c at the batch's bin gap, times the same batch-length factor |
+  | Join, exploratory painting | min(penalty, 10) | half of 4 c |
+  | Join, proposal horizon | scale 3 per Morgan | r |
+  | Refinement, proposal surrogate | 20 nats | 4 c at the component's bin gap |
+  | Refinement objective, reset rate | 1 per Morgan | r |
+  | Painting, starting rate (then estimated) | 2 per Morgan | the same number (the painting's rate counts changes to another founder) |
+  | Relatedness, source-ancestry redraw rate | 4 per Morgan | 4 (r - 1), the same value |
+  | Pedigree, family phase, recombination | Haldane on the working map | unchanged |
+
+  Local selection, the refinement objective and the painting apply the model per homologue and per gap (selection
+  draws from fitted founder frequencies; the painting fits its own rate). Discovery, the join and the refinement's
+  proposal surrogate take the best path through evidence summed over the sites of each bin; they charge one scalar
+  per change of a sample's pair between bins, the same for one changed homologue and for two: 4 c at the unit's
+  typical gap between bins (the median map distance between the centres of adjacent bins, as each objective cuts
+  them). The factor 4 is the path divisor the painting already uses, now one shared constant. It is an empirical
+  multiplier: with c alone the join failed on truth, and 2, 4 and 8 times c could not be ranked, because single
+  chromosome-scale junctions decide the totals.
+- **Batch-length factor of the join.** The join's penalty keeps the factor it had: 1 up to 5,000 output sites, then
+  the square root of sites over 2,000. It is an inherited empirical threshold outside the copying model, which
+  limits the influence of evidence accumulated over a long batch; what it stands for has not been measured. Without
+  it a design with 16 founder haplotypes at 2x lost 36 % more founder alleles than 4.28 (42,675 → 58,061); with it
+  4 % more (44,337), most of the remainder on one chromosome (see the losses). Its principled form belongs with the
+  dependence of summed site evidence (audit section B). [Assembly methods](docs/methods/assembly.md#aj02)
+- **Tail exchange on by default.** `[assembly] read_classes` now defaults to 3; `read_classes = 1` switches the
+  move off (the painting's setting of the same name is separate). With the copying process's own costs the
+  assembly's site-independent objective accepts some joins that most of the cohort contradicts (on one design a
+  junction carried by 11 homologues against 24); the read-state tail exchange, which carries a sample's reads
+  across sites, undoes them. In the designs below it commits on long-read designs only (13 exchanges in the first
+  24), and none on the short-read designs or the TroMau cross; on the design with 1 % foreign reads it removes 31
+  thousand founder allele errors. It is an empirical step: it can change founder phase and,
+  through it, sample calls (in a matched comparison on the candidate before the batch-length factor, three
+  chromosomes where it repaired a founder row gained 39, 21 and 8 sample genotype errors), and release 4.28 recorded
+  three wrong joins that pass its rule: a constructed mixed-library pattern, one replay started from the true
+  panel and one from a saved panel. It costs two scorings of the final panel per pass.
+  [Founder refinement methods](docs/methods/founder_refinement.md#tail-exchange)
+- **Results on the ten standing designs** (known truth, whole pipeline, 4.28 then 4.29; founder allele errors are
+  called alleles that differ from the nearest true founder under the best one-to-one match of rows to founders;
+  phase switch errors are events in the samples' final phase, long ones in brackets; no design has an extra edge):
+
+  | Design | Founder allele errors | Sample genotype errors | Phase switch errors (long) | Correct parent edges (missing) |
+  |---|---|---|---|---|
+  | Clean long-read half-sib control | 89,178 → 21,878 | 20,061 → 19,961 | 2 (0) → 26 (4) | 98 (0) → 96 (2) |
+  | Long-read half-sib cross with structure and artefacts | 74,187 → 72,002 | 29,779 → 29,741 | 38 (9) → 37 (9) | 98 (0) → 98 (0) |
+  | Realistic long reads, structure, artefacts; no foreign reads | 76,115 → 76,699 | 10,704 → 10,596 | 32 (6) → 30 (6) | 98 (0) → 98 (0) |
+  | The same with 0.03 % foreign reads | 80,904 → 79,536 | 11,555 → 11,285 | 62 (9) → 62 (10) | 98 (0) → 98 (0) |
+  | The same with 0.1 % foreign reads | 101,814 → 76,325 | 14,718 → 14,586 | 33 (6) → 39 (10) | 96 (2) → 96 (2) |
+  | The same with 0.25 % foreign reads | 99,902 → 77,690 | 19,954 → 19,868 | 28 (6) → 30 (6) | 96 (2) → 96 (2) |
+  | Clean short-read backcross control | 2,376 → 895 | 8,882 → 8,696 | 4 (0) → 4 (0) | 120 (0) → 120 (0) |
+  | Realistic short-read TroMau-like cross | 13,355 → 13,302 | 24,899 → 24,569 | 26 (0) → 52 (0) | 124 (0) → 124 (0) |
+  | The same with 0.3 % foreign reads | 13,299 → 13,307 | 26,393 → 26,103 | 117 (0) → 117 (0) | 124 (0) → 124 (0) |
+  | Realistic short-read low-material F3 cross | 114,568 → 114,059 | 23,569 → 23,622 | 61 (6) → 41 (6) | none to find → none to find |
+
+  Totals: founder allele errors 665,698 → 545,693; sample genotype errors 190,514 → 189,027; phase switch errors
+  403 → 438 (long 42 → 51); correct parent edges 952 → 950. CPU time 148.4 → 148.9 hours.
+- **Results on eighteen further designs** (the standing long-read design with 1 % foreign reads and the contamination
+  control on; other simulation seeds of the design classes above; a design with 16 founder haplotypes at 2x where
+  neither version finds a parent edge; one extra edge on TroMau-like seed 3 in both versions):
+
+  | Design | Founder allele errors | Sample genotype errors | Phase switch errors (long) | Correct parent edges (missing) |
+  |---|---|---|---|---|
+  | Long reads with 1 % foreign reads, contamination control on | 161,176 → 18,652 | 315,002 → 319,513 | 56 (22) → 21 (19) | 25 (73) → 20 (78) |
+  | Clean long-read half-sib control, seed 2 | 125,667 → 21,307 | 13,518 → 12,757 | 9 (2) → 1 (0) | 96 (2) → 96 (2) |
+  | Clean long-read half-sib control, seed 3 | 77,122 → 75,212 | 7,313 → 7,041 | 28 (0) → 12 (0) | 98 (0) → 98 (0) |
+  | Long-read half-sib cross with structure and artefacts, seed 2 | 63,261 → 51,627 | 27,570 → 27,169 | 20 (1) → 25 (1) | 98 (0) → 98 (0) |
+  | Long-read half-sib cross with structure and artefacts, seed 3 | 36,346 → 55,712 | 31,231 → 30,906 | 91 (11) → 91 (13) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 2 | 56,984 → 55,498 | 10,213 → 9,905 | 15 (1) → 12 (2) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 3 | 43,494 → 64,208 | 11,805 → 11,615 | 75 (7) → 29 (8) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 4 | 107,415 → 63,718 | 11,069 → 10,529 | 69 (7) → 69 (6) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 5 | 63,484 → 62,039 | 12,909 → 12,874 | 12 (8) → 12 (8) | 98 (0) → 98 (0) |
+  | Clean short-read backcross control, seed 2 | 4,172 → 9,730 | 7,883 → 8,522 | 7 (1) → 7 (1) | 120 (0) → 120 (0) |
+  | Clean short-read backcross control, seed 3 | 2,926 → 3,202 | 7,122 → 7,110 | 0 (0) → 0 (0) | 120 (0) → 120 (0) |
+  | Realistic short-read TroMau-like cross, seed 2 | 6,480 → 4,316 | 28,064 → 27,901 | 140 (1) → 158 (0) | 122 (2) → 118 (6) |
+  | Realistic short-read TroMau-like cross, seed 3 | 21,522 → 31,689 | 29,950 → 29,931 | 138 (0) → 108 (0) | 108 (16) → 118 (6) |
+  | TroMau-like cross with 0.3 % foreign reads, seed 2 | 4,080 → 4,272 | 27,970 → 27,848 | 158 (1) → 158 (1) | 120 (4) → 120 (4) |
+  | Realistic short-read low-material F3 cross, seed 2 | 95,465 → 126,052 | 24,373 → 24,394 | 102 (0) → 57 (1) | none to find → none to find |
+  | Realistic short-read low-material F3 cross, seed 3 | 31,821 → 9,856 | 25,149 → 25,154 | 199 (3) → 214 (0) | none to find → none to find |
+  | Realistic short-read low-material F3 cross, seed 4 | 70,747 → 49,092 | 22,902 → 23,140 | 76 (11) → 64 (10) | none to find → none to find |
+  | Short reads, 16 founder haplotypes, 140 samples, 2x | 42,675 → 44,337 | 116,898 → 116,541 | 617 (1) → 665 (1) | none found → none found |
+
+  Totals over all 28 designs: founder allele errors 1,680,535 → 1,296,212 (−23 %); sample genotype errors 921,455 →
+  921,877; phase switch errors 2,215 → 2,141 (long 119 → 122); correct parent edges 2,349 → 2,348 (missing 365 → 366,
+  extra 1 → 1). Founder panels are better as a whole; sample genotypes, phase and released relationships are at the
+  level of 4.28, with gains and losses on individual designs. Founder allele errors move by whole junctions: one
+  changed chromosome-scale link moves a design's count by tens of thousands, in either direction.
+- **What got worse, and where it first appears.** Stage-by-stage scoring of the founder panels puts every loss in
+  the join: at level 2 or above of the hierarchy, and on the backcross design from level 1.
+  - *Founder junctions and stretches with clear support.* Long reads seed 3, one chromosome: 2,535 → 36,522 errors;
+    21 homologues carry the founders straight through and 14 the junction the panel makes (from join level 2).
+    TroMau-like seed 3, one chromosome: 16,384 → 26,232 (31 against 1 and 21 against 10 at the two junctions;
+    4.28's panel there has an extra row); sample genotype errors of that design are level and ten more parent
+    edges are correct. F3 seed 2: +1,819 and +4,834 on two chromosomes (54 against 0 and 4 against 0; join level 2,
+    in batches below 5,000 sites where the batch-length factor is 1). Backcross control seed 2, one chromosome:
+    3,946 → 9,507, stretches no row holds any more although 36 and 51 homologues carry them at their ends; 639 more
+    sample genotype errors, 622 of them in three samples. 16-haplotype design, one chromosome: 10,081 → 12,966, a
+    stretch carried by 14 samples against 6 (last join level; none of the single changes of this release restores
+    it). Long-read half-sib seed 3, one chromosome: 12,965 → 32,812; a junction that 4.28 also makes
+    (21 against 14) now carries the whole tail; the assembly's objective prefers the repair, the search does not
+    reach it.
+  - *Junctions where the cohort is split nearly evenly.* F3 seed 2, one chromosome: 493 → 24,427 (31 against 27).
+    Long reads seed 4, one chromosome: +14,116 (11 against 14) while the design as a whole improves by 43,697.
+    Which of two such linkings a panel holds changes from version to version and seed to seed.
+  - *Phase.* Clean long-read control: 24 more switch events, all in two samples at one locus, 4 of them long, with
+    fewer genotype errors than 4.28. Long reads with 0.1 % foreign reads: 6 more, 4 long. TroMau-like design: 26
+    more, all short, at five sites of one chromosome where 21 to 37 truly homozygous samples are called
+    heterozygous. 16-haplotype design: 48 more. TroMau-like seed 2: 18 more. F3 seed 3: 15 more.
+  - *True parents withheld.* Eight children whose true parents are still selected fall below the pedigree's
+    resampling threshold and lose released edges: one on the clean long-read control (bootstrap support 0.996 →
+    0.644), two on TroMau-like seed 2 (1.000 → 0.930 and 0.963 → 0.873 against a cutoff of 0.95), one on
+    TroMau-like seed 3 (which gains twelve edges elsewhere) and four on the design with 1 % foreign reads (0.77 to
+    0.83 → 0.62 to 0.69 against 0.70; 25 → 20 correct edges of 98). The direction is the same in all eight: under
+    the new costs the support of a true configuration near the cutoff falls. No wrong edge is added on any design.
+  - *Sample genotypes on the design with 1 % foreign reads.* 315,002 → 319,513 (+1.4 %), with or without the tail
+    exchange, beside 88 % fewer founder allele errors (the tail exchange accounts for 31 thousand of them).
+  - *Compute.* The 16-haplotype design costs 10 % more CPU time (100.5 → 110.9 hours).
+- **On the real TroMau cross** (no truth; consistency against 4.28). Relatedness families (73), half-sib links (164)
+  and the founder counts of all 22 chromosomes are unchanged; the tail exchange commits nothing. Released parent
+  edges: strict Tier B 58 → 59, partial Tier B 65 → 64, strict Tier A 48 → 46. One child's released parent is
+  withheld (another candidate now wins for it at a parent bootstrap of 0.54, unreleased). One child is newly
+  released with two parents (state bootstrap 0.835, parent bootstraps 0.999 and 0.836, product of ordering
+  probabilities 0.52); 4.28 already listed one of the two as a partial edge. Neither call can be checked. Assigned
+  crossovers 796 → 808 over 1,429 → 1,405 observable meioses; painted ancestry switches 10,875 → 10,914; junction
+  loci 33 → 32. On one exclusive 76-core node the run takes 5,830 s (4.28: 6,156 s); CPU 85.3 → 82.4 hours.
+- **Adopted map rate.** With `[genetic_map] rate_estimate = "adopt"` discovery is now the first consumer of the
+  working map and waits for relatedness (it used to overlap it); the observation pilot runs before relatedness and
+  prices its blocks on the configured map. A fresh run with an adopted rate (configured 2 cM/Mb, generated at 5)
+  completes: founder allele errors 13,350 → 13,288, sample genotype errors 24,883 → 24,409, phase switch errors 26 →
+  52 (the heterozygous-call sites above), all 124 parent edges.
+- **Settings and records.** New default: `[assembly] read_classes = 3`. Removed parameters: discovery's
+  `switch_penalty`, the join's `gap_horizon_scale`, and the module constants `PENALTY`, `PENALTY_FLAT_SITES`,
+  `PENALTY_REFERENCE_SITES`, `EXPLORATORY_PENALTY` and `SWITCH_PENALTY`. New: `COPYING_RATE`, `PATH_DIVISOR`
+  (shared), `EXPLORATORY_PENALTY_FRACTION`, `LENGTH_FLAT_SITES`, `LENGTH_REFERENCE_SITES`. Discovery's records bind
+  the working map and each contig's pilot fits its configured map; records written by 4.28 from the observation
+  pilot onwards are not read and are recomputed.
+- **Limits.** Each binned objective takes one penalty per unit (block, batch, component) from the median map distance
+  between its bins: a long gap or a recombination hotspot inside a unit is priced at the unit's median gap. The
+  three binned objectives are approximations of the model (one charge per changed pair; one K per unit). The copying
+  rate is declared, not estimated, before the painting. In checks with injected outliers the pilot's outlier rate
+  has a floor of about 0.0006 with nothing injected and recovers about 60 % of an injected rate, as in 4.28. The
+  batch-length factor's cut-off is computed from the mean block length times the number of blocks and can round
+  above 5,000 for a batch of exactly 5,000 sites (inherited).
+
 ## 4.28.0 (30 November 2026)
 
 4.28 adds two moves to the end of the final assembly and lets the founder release follow them. The site exchange

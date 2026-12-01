@@ -3148,7 +3148,7 @@ class WindowSolver:
     arrays: the prepared blocks' binned emissions float64 (S, R_b * (R_b + 1) // 2, bins_b) (workspace).
     context: None, or (groups, paths) of the L1 context (run.macro_context): groups[u] = (first,
     end) prepared blocks of L1 span u (fully contained spans; uncovered edges are allowed), paths[u] = int64[P_u, end -
-    first] the distinct L1 row paths offered on that span. penalty: SWITCH_PENALTY. Every solve
+    first] the distinct L1 row paths offered on that span. penalty: ComponentWorkspace.penalty. Every solve
     uses a fixed frontier and dimension-derived seeded-search storage.
     """
 

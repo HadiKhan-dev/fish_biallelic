@@ -49,7 +49,9 @@ Find the minimum whole-block state cost and retain every state within the inclus
 
 Implementation: [science/discovery/fixed_k/assign.py](../../haplotype_reconstruction/science/discovery/fixed_k/assign.py), [science/discovery/fixed_k/fit.py](../../haplotype_reconstruction/science/discovery/fixed_k/fit.py).
 
-Parameters by name: `switch_penalty`, `snps_per_bin`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+A change of a sample's diploid state between adjacent bins costs the [copying process](genetic_map.md#cp01)'s cost of a change across the block's typical gap between bins on the working map, a copy choosing among the K rows and the unknown copy, times the path divisor. One penalty is charged per change of the unordered pair, whether one copy changes or both, and the unknown copy counts as one more label: approximations of the per-homologue model. The observation pilot, which runs before relatedness, prices its blocks on the configured map; its strict fits use this cost, and its decode, which estimates the outlier rate, charges the copying cost without the path divisor.
+
+Parameters by name: `snps_per_bin`, `COPYING_RATE`, `PATH_DIVISOR`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N K² B) state comparisons on binned evidence; B is determined by the named binning parameter.
 

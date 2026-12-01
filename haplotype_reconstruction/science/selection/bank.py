@@ -253,6 +253,7 @@ def _bic_search(
     census_key=None,
     *,
     reverse: bool,
+    bin_reset: float,
     census_sink=None,
     threads: ThreadSource = 1,
 ):
@@ -268,7 +269,7 @@ def _bic_search(
     )
     if ties is not None:
         ties.note("ls.bank.completion.overflow", inside_tie=overflow > 0)
-    workspace = prepare_workspace(likelihood, observed, model, reverse=reverse, threads=threads)
+    workspace = prepare_workspace(likelihood, observed, model, bin_reset=bin_reset, reverse=reverse, threads=threads)
     quanta = workspace.quanta
     motion = NOISE_MOTION["nll"]
     collect = census_key is not None and census_enabled(sink=census_sink)
@@ -479,10 +480,14 @@ def candidate_bank(
     census_key=None,
     alternatives=(),
     reverse: bool,
+    bin_reset: float,
     census_sink=None,
     threads: ThreadSource = 1,
 ):
     """(start panels, bank rows, summary or None) of a block's path search.
+
+    ``bin_reset``: the block's reset probability between discovery's switching bins (science.discovery.api.bin_reset),
+    for the fixed-K refits of the proposals.
 
     Without proposals (the initial round) the one start is the raw latent panel and the bank its
     rows. With proposals the starts are the released cavity-best tie set over all sources (distinct
@@ -508,6 +513,7 @@ def candidate_bank(
             ties,
             census_key,
             reverse=reverse,
+            bin_reset=bin_reset,
             census_sink=census_sink,
             threads=threads,
         )

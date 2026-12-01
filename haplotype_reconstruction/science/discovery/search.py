@@ -400,6 +400,7 @@ class SearchState:
         observed: np.ndarray,
         config: DiscoveryParameters,
         *,
+        bin_reset: float,
         reverse: bool = False,
         keep: tuple[str, ...] = (),
         diagnostics: BlockDiagnostics | None = None,
@@ -421,7 +422,7 @@ class SearchState:
         self.counter = TieCounter()
         self.content = lambda solution: solution.key
         self.workspace = prepare_workspace(
-            likelihood, observed, config.model, self.quanta, reverse=reverse, threads=threads
+            likelihood, observed, config.model, self.quanta, bin_reset=bin_reset, reverse=reverse, threads=threads
         )
         self.growth = growth_inputs(likelihood, observed, self.counter, reverse=reverse, keep=keep)
         self.residual_inputs = ResidualInputs(likelihood, observed, reverse=reverse, keep=keep, diagnostics=diagnostics)
@@ -831,6 +832,7 @@ def _search(
     observed: np.ndarray,
     config: DiscoveryParameters,
     *,
+    bin_reset: float,
     reverse: bool = False,
     keep: tuple[str, ...] = (),
     diagnostics: BlockDiagnostics | None = None,
@@ -839,11 +841,12 @@ def _search(
     progress: Progress | None = None,
 ) -> BlockSearch:
     """The search of a block whose samples are in canonical order (see search_block); ``progress``: the block's
-    partial-progress capability (SearchState.run)."""
+    partial-progress capability (SearchState.run); ``bin_reset``: run.block_bin_reset."""
     forward = SearchState(
         likelihood,
         observed,
         config,
+        bin_reset=bin_reset,
         reverse=reverse,
         keep=keep,
         diagnostics=diagnostics,

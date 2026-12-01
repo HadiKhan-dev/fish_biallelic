@@ -137,8 +137,8 @@ def test_reuse_digest_is_independent_of_transport_offsets(rng, code):
 
 def test_level_one_digest_ignores_the_horizon_controls(rng, code):
     task, scoring = small_task(rng, settings=join_settings(level_one=True))
-    other = replace(task, settings=join_settings(level_one=True, gap_horizon_scale=9, recombination_tolerance=2.0))
+    other = replace(task, settings=join_settings(level_one=True, recombination_tolerance=2.0))
     assert _identity(task, scoring, code) == _identity(other, scoring, code)
     task, scoring = small_task(rng, settings=join_settings(level_one=False))
-    other = replace(task, settings=join_settings(level_one=False, gap_horizon_scale=9, recombination_tolerance=2.0))
+    other = replace(task, settings=join_settings(level_one=False, recombination_tolerance=2.0))
     assert _identity(task, scoring, code) != _identity(other, scoring, code)

@@ -22,7 +22,7 @@ def workspace_of(cells, threads=1):
     likelihoods = np.array(cells, dtype=np.float64)
     likelihoods /= likelihoods.sum(axis=2, keepdims=True)
     observed = np.ones(likelihoods.shape[:2], dtype=bool)
-    return prepare_workspace(likelihoods, observed, MODEL, threads=threads), likelihoods, observed
+    return prepare_workspace(likelihoods, observed, MODEL, threads=threads, bin_reset=B.BIN_RESET), likelihoods, observed
 
 
 def tie_prone_case(seed, k=3, sites=12):
@@ -34,7 +34,7 @@ def tie_prone_case(seed, k=3, sites=12):
     rows = np.tile(base, (k, 1)).astype(np.int64)
     for row in range(1, k):
         rows[row, rng.choice(sites, 2, replace=False)] ^= 1
-    workspace = prepare_workspace(likelihoods, observed, MODEL)
+    workspace = prepare_workspace(likelihoods, observed, MODEL, bin_reset=B.BIN_RESET)
     assignments, _, _, mask = assign(workspace, rows, with_ties=True)
     return likelihoods, observed, rows, assignments, mask
 
@@ -47,7 +47,7 @@ def test_sweep_matches_the_documented_gauss_seidel_rule(seed, schedule_reverse, 
     expected, expected_changes = B.ref_update(
         likelihoods, observed, rows, mask, MODEL.unknown_copy_penalty, 2.0**-12, schedule_reverse
     )
-    workspace = prepare_workspace(likelihoods, observed, MODEL, threads=threads)
+    workspace = prepare_workspace(likelihoods, observed, MODEL, threads=threads, bin_reset=B.BIN_RESET)
     assert workspace.quanta.h_step == 2.0**-12
     updated = rows.copy()
     changes = update_founders(workspace, updated, assignments, mask, schedule_reverse=schedule_reverse)
@@ -65,7 +65,7 @@ def test_singleton_sweep_matches_the_documented_rule(seed):
     rng = np.random.default_rng(seed)
     likelihoods, observed = B.random_likelihoods(rng, 12, 15, missing=0.1)
     rows = B.distinct_rows(rng, 4, 15)
-    workspace = prepare_workspace(likelihoods, observed, MODEL)
+    workspace = prepare_workspace(likelihoods, observed, MODEL, bin_reset=B.BIN_RESET)
     assignments, _, _, mask = assign(workspace, rows, with_ties=True)
     singleton = assignment_tie_mask(assignments, 4)
     updated = rows.copy()

@@ -70,7 +70,6 @@ def settings(*, reverse=False, paths_per_endpoint=16, count_rule=None, census=No
         JoinParameters(paths_per_endpoint=paths_per_endpoint),
         CountRuleParameters() if count_rule is None else count_rule,
         0.5,
-        3,
         0.5,
         False,
         ChromosomeGeneticMap("synthetic"),
@@ -199,6 +198,7 @@ def search_for(task, evidence, *, linkage=True, beam=None, beam_runner=None, **k
         counter=counter,
         linkage=path_linkage if linkage else None,
         tie_settings=TieSettings(reverse=task.settings.reverse),
+        genetic_map=task.settings.genetic_map,
         **kwargs,
     )
 

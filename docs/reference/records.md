@@ -164,7 +164,6 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `join` | `JoinParameters` | state | () | 1 | JoinParameters | True | `required` |
 | `count_rule` | `CountRuleParameters` | state | () | 1 | CountRuleParameters | True | `required` |
 | `cost_scale` | `float` | state | () | 1 | float64 | True | `required` |
-| `gap_horizon_scale` | `float` | state | () | 1 | float64 | True | `required` |
 | `recombination_tolerance` | `float` | state | () | 1 | float64 | True | `required` |
 | `level_one` | `bool` | state | () | 1 | bool | True | `required` |
 | `genetic_map` | `ChromosomeGeneticMap` | state | () | 1 | ChromosomeGeneticMap | True | `required` |

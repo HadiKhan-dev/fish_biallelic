@@ -16,7 +16,7 @@ pytestmark = pytest.mark.method_unit("di08")
 
 def test_unique_row_and_order_canonicalisation_of_starts():
     sim = B.simulate_block(13, n=16, length=12, k=2, depth=5.0)
-    ws = prepare_workspace(sim.likelihoods, sim.observed, FixedKModelParameters())
+    ws = prepare_workspace(sim.likelihoods, sim.observed, FixedKModelParameters(), bin_reset=B.BIN_RESET)
     r0, r1 = sim.founders[0], sim.founders[1]
     starts = [
         np.array([r1, r0, r1]),  # duplicate row + reversed order -> collapses to canonical {r0, r1}
@@ -37,7 +37,7 @@ def test_row_collapse_recurses_to_lower_k_and_records_family():
     # Every sample is a homozygote of the single founder row [0, 1, 0, 1, 0, 1].
     truth = np.array([[0, 1, 0, 1, 0, 1]], dtype=np.int64)
     sim = B.simulate_block(21, n=16, length=6, k=1, depth=8.0, founders=truth)
-    ws = prepare_workspace(sim.likelihoods, sim.observed, FixedKModelParameters())
+    ws = prepare_workspace(sim.likelihoods, sim.observed, FixedKModelParameters(), bin_reset=B.BIN_RESET)
 
     # Start with K=3 distinct rows close enough to truth that all three collapse to truth.
     start_k3 = np.array(
@@ -68,7 +68,7 @@ def test_fit_panels_carries_both_usage_tie_endpoints_in_family():
     gl = np.array([[weak1, strong0], [weak1, strong2], [strong1, strong1]], dtype=np.float64)
     obs = np.ones((3, 2), dtype=bool)
     model = FixedKModelParameters(unknown_copy_penalty=5.0)
-    ws = prepare_workspace(gl, obs, model)
+    ws = prepare_workspace(gl, obs, model, bin_reset=B.BIN_RESET)
     h0 = np.array([[0, 0], [0, 1]], dtype=np.int64)
 
     sync, refit, families = fit_panels(ws, [h0], max_iterations=10, with_families=True)
@@ -85,7 +85,7 @@ def test_fixed_point_flag_records_existing_certificate_only():
     sim = B.simulate_block(33, n=16, length=12, k=2, depth=6.0)
     model = FixedKModelParameters()
 
-    ws_cold = prepare_workspace(sim.likelihoods, sim.observed, model)
+    ws_cold = prepare_workspace(sim.likelihoods, sim.observed, model, bin_reset=B.BIN_RESET)
     sync_cold, refit_cold = fit_panels(ws_cold, [sim.founders], max_iterations=20)
     # Before fit_panels ran, the start had no certificate yet, so synchronized.fixed_point is False.
     assert not sync_cold[0].fixed_point
@@ -100,7 +100,7 @@ def test_fixed_point_flag_records_existing_certificate_only():
 
 def test_mismatched_quanta_is_refused():
     sim = B.simulate_block(4, n=8, length=8, k=2, depth=4.0)
-    ws = prepare_workspace(sim.likelihoods, sim.observed, FixedKModelParameters())
+    ws = prepare_workspace(sim.likelihoods, sim.observed, FixedKModelParameters(), bin_reset=B.BIN_RESET)
     other = BlockQuanta.for_scale(ws.quanta.scale + 1e6)
     assert other != ws.quanta
     with pytest.raises(InvariantError):

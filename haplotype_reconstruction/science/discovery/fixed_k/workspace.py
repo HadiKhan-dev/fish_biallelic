@@ -30,6 +30,8 @@ from numba import prange
 from ....core.concurrency import ThreadSource, thread_count
 from ....core.kernels import kernel
 from ....core.ties import BlockQuanta, block_scale, fixed_policy
+from ...shared.copying import switch_cost
+from ...shared.parameters import PATH_DIVISOR
 from ..parameters import FixedKModelParameters
 
 # Cache bounds by entry count (one block's search stays far below them).
@@ -459,6 +461,16 @@ def search_bytes(samples: int, sites: int, founders: int, snps_per_bin: int = 10
     return tables + patterns + caches + membership + transient
 
 
+def state_switch_cost(bin_reset: float, k: int) -> float:
+    """Nats a sample pays to change its diploid state between adjacent bins under a k-row panel
+    (docs/methods/genetic_map.md#cp01): the copying process's cost of a change at the block's bin reset, a copy
+    choosing among the k rows and the unknown copy, times the path divisor, because the fixed-K cost is a maximum
+    over paths of evidence summed over the sites of each bin. One penalty per change of the unordered pair, whether
+    one copy changes or both, and the unknown copy counted as one more label: approximations of the per-homologue
+    model."""
+    return PATH_DIVISOR * switch_cost(float(bin_reset), int(k) + 1)
+
+
 def bin_layout(n_sites: int, snps_per_bin: int) -> tuple[int, int]:
     """(snps per bin, bins): ``snps_per_bin`` sites per bin when the block has more sites than
     that, else one bin per site."""
@@ -492,6 +504,11 @@ class FixedKWorkspace:
         (the batched frontier kernels): a live caller-owned source applies its current share when read."""
         return self.threads
 
+    def switch_cost(self, k: int) -> float:
+        """Nats a sample pays to change its diploid state between adjacent bins under a k-row panel
+        (state_switch_cost at this block's bin reset)."""
+        return state_switch_cost(self.bin_reset, k)
+
     def __init__(
         self,
         likelihoods: np.ndarray,
@@ -499,11 +516,14 @@ class FixedKWorkspace:
         model: FixedKModelParameters,
         quanta: BlockQuanta | None = None,
         *,
+        bin_reset: float,
         reverse: bool = False,
         threads: ThreadSource = 1,
     ):
         """``threads``: a fixed count or caller-owned live source, read at every kernel choice so a
         block grows into CPUs its finished siblings leave.
+        ``bin_reset``: the copying process's reset probability between adjacent bins of this block
+        (science.shared.copying; run.block_bin_reset derives it from the block's sites and the working map).
         ``quanta``: the block's BlockQuanta (core.ties); None derives them from the block's null NLL. The A step
         uses ``quanta.sample``, the H step ``quanta.h_step``, cycle and duplicate resolution ``quanta.nll``.
         Every fixed-K path uses uniform evidence over its winning category's tied states."""
@@ -518,7 +538,7 @@ class FixedKWorkspace:
         self.a_policy = fixed_policy("discovery.fixed_k.a_band", self.quanta.sample, reverse=self.reverse)
         self.h_policy = fixed_policy("discovery.fixed_k.h_flip", self.quanta.h_step, reverse=self.reverse)
         self.cycle_policy = fixed_policy("discovery.fixed_k.cycle", self.quanta.nll, reverse=self.reverse)
-        self.switch_penalty = float(model.switch_penalty)
+        self.bin_reset = float(bin_reset)
         self.likelihoods = np.asarray(likelihoods, dtype=np.float64, order="C").view()
         self.observed = np.asarray(observed, dtype=np.bool_, order="C").view()
         self.uninformative = np.ascontiguousarray(~self.observed.any(axis=1))

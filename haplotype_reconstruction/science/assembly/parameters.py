@@ -180,12 +180,10 @@ class AssemblyParameters:
         a level cannot reduce the component count.
     min_boundary_informative_samples: a boundary between adjacent components becomes a phase
         break (never joined) when fewer samples are informative on both sides.
-    gap_horizon_scale: inverse-Morgan scale of the linker and beam's maximum transition
-        gap at levels >= 2: max(1, 1 + floor(recombination_tolerance /
-        (mean component span in Morgans x gap_horizon_scale))). Level 1 uses every gap.
-        This search-horizon control is independent of local selection's copying intensity.
-    recombination_tolerance: dimensionless span budget in the maximum-gap rule; divided
-        by the mean component span in Morgans times gap_horizon_scale.
+    recombination_tolerance: the linker and beam's maximum transition gap at levels >= 2 skips components while
+        the expected number of ancestry changes of a homologue across them (the copying rate x their mean span in
+        Morgans) stays within this value: max(1, 1 + floor(recombination_tolerance / (COPYING_RATE x mean
+        component span in Morgans))). Level 1 uses every gap. A proposal limit.
     cost_scale: scale of the per-founder cost c = cost_scale x (mean sites per block / 200) x S x B
         (count_rule.criterion.founder_cost) of the join and founder refinement.
     read_classes: read-state classes per sample of the final assembly's tail exchange (science.assembly.
@@ -215,18 +213,16 @@ class AssemblyParameters:
             "provenance": "A boundary with fewer than 4 informative samples on both sides is a phase break.",
         },
     )
-    gap_horizon_scale: int = field(
-        default=3,
-        metadata={
-            "units": "1/Morgan",
-            "provenance": "Inverse-Morgan scale 3 converts mean component span to the higher-level transition horizon.",
-        },
-    )
     recombination_tolerance: float = field(
         default=0.5,
         metadata={
-            'units': 'dimensionless',
-            'provenance': 'Span budget 0.5 in the higher-level maximum-gap rule.',
+            'units': 'expected ancestry changes per homologue',
+            'provenance': (
+                'Transitions at levels >= 2 skip components holding at most half an expected ancestry change '
+                '(copying rate x Morgans). A search limit; with the copying rate at 2 in place of the former fixed '
+                'scale of 3, founder allele errors of four known-truth designs moved by +0.18 % in single paired '
+                'runs (lab429, release 4.29).'
+            ),
         },
     )
     cost_scale: float = field(
@@ -239,14 +235,18 @@ class AssemblyParameters:
         },
     )
     read_classes: int = field(
-        default=1,
+        default=3,
         metadata={
             "units": "classes",
             "provenance": (
-                "Off by default: the move's acceptance rule is an empirical hurdle, and from the true panel of one "
-                "simulated chromosome it committed a wrong exchange across a high-recombination chromosome end. "
                 "Three classes (reads of homologue 1 only, of both, of homologue 2 only) commit the chimeric-join "
-                "repairs of the long-read truth designs of release 4.28; more classes cost as their square."
+                "repairs of the long-read truth designs; more classes cost as their square; 1 switches the move "
+                "off. On by default since release 4.29: with the copying process's own switch costs the "
+                "site-independent objective accepts some joins that most of the cohort contradicts (a junction "
+                "carried by 11 homologues against 24), and this move, which carries a sample's reads across "
+                "sites, undoes them on the known-truth designs. Its acceptance rule is an empirical hurdle, and "
+                "from the true panel of one simulated chromosome it committed a wrong exchange across a "
+                "high-recombination chromosome end (release 4.28)."
             ),
         },
     )
@@ -288,16 +288,22 @@ class AssemblyParameters:
 
 
 # Join search settings (docs/methods/assembly.md#aj12 through #aj29).
-# The exploratory painting caps its switch penalty to reveal coordinated switches;
-# it generates proposals only, whose acceptance uses the ordinary join penalty.
-EXPLORATORY_PENALTY = 10.0
+# Batch-length factor of the join's switch penalty (docs/methods/assembly.md#aj02): 1 while the batch's output (mean
+# block length x blocks) has at most LENGTH_FLAT_SITES sites, else sqrt(output sites / LENGTH_REFERENCE_SITES). It is
+# not part of the copying model: it limits the influence of evidence accumulated over a long batch on the choice of
+# links. An inherited empirical threshold (before 4.29 it multiplied a flat 20 nats), with the step from 1 to 1.58
+# at LENGTH_FLAT_SITES; without it founder allele errors of a design with 16 founder haplotypes at 2x rose by 36 %
+# against release 4.28, with it by 4 % (lab429). What it stands for has not been measured; its principled form
+# belongs with the dependence of summed site evidence (model audit, section B).
+LENGTH_FLAT_SITES = 5000
+LENGTH_REFERENCE_SITES = 2000
+# The exploratory painting runs at this fraction of the join's base switch penalty (before the batch-length factor)
+# to reveal coordinated switches; it generates proposals only, whose acceptance uses the ordinary join penalty.
+EXPLORATORY_PENALTY_FRACTION = 0.5
 POOL_QUOTA_DOUBLINGS = 4
 POOL_EXTENDED_DOUBLINGS = 6
 SWEEP_BACKSTOP_BASE = 100
 SWEEP_BACKSTOP_PER_ROW = 20
-PENALTY = 20.0
-PENALTY_FLAT_SITES = 5000
-PENALTY_REFERENCE_SITES = 2000
 BINS_PER_BLOCK = 20
 MIN_SITES_PER_BIN = 10
 MAX_SITES_PER_BIN = 100

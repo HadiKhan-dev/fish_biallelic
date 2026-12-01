@@ -136,7 +136,7 @@ Create join work only for multi-component batches with a usable cohort. Bind com
 
 Implementation: [science/assembly/hierarchy/batch.py](../../haplotype_reconstruction/science/assembly/hierarchy/batch.py), [science/assembly/hierarchy/level.py](../../haplotype_reconstruction/science/assembly/hierarchy/level.py).
 
-Parameters by name: `paths_per_endpoint`, `full_scores_per_kind`, `max_bins`, `tensor_budget_mb`, `gap_horizon_scale`, `recombination_tolerance`, `cost_scale`, `join`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `paths_per_endpoint`, `full_scores_per_kind`, `max_bins`, `tensor_budget_mb`, `recombination_tolerance`, `cost_scale`, `join`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N K^3); O(n q K^2 G^2); O(N m^2 K^3). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -220,11 +220,11 @@ Cost and scope: O(S L K^2). These terms describe the unit’s work/storage dimen
 <a id="aj02"></a>
 ## aj02 Join objective V_s and LL (Viterbi over unordered path pairs; uniform penalty; free start)
 
-Score unordered path pairs with a free-start Viterbi recurrence and the uniform copying penalty, then combine per-sample values in the declared reduction. This exact objective drives all same-count comparisons. Bound and removal sums retain their specifically declared forms; an approximation is not substituted at acceptance.
+Score unordered path pairs with a free-start Viterbi recurrence and the uniform copying penalty, then combine per-sample values in the declared reduction. The penalty is that of the [copying process](genetic_map.md#cp01): the path divisor times the cost of a change across the typical gap between the batch's bins on the working map, for the largest founder count of the joined components. This base penalty is the same rule at every level of the hierarchy. A batch-length factor multiplies it: 1 while the batch's output (mean block length times blocks) has at most `LENGTH_FLAT_SITES` sites, else the square root of output sites over `LENGTH_REFERENCE_SITES`. The factor is not part of the copying model: it limits the influence of evidence accumulated over a long batch on the choice of links. It is an inherited empirical threshold, with a step from 1 to 1.58 at `LENGTH_FLAT_SITES` (without it a design with 16 founder haplotypes lost a third more founder alleles than with it); what it stands for has not been measured, and its principled form belongs with the dependence of summed site evidence. The batch's size also enters through its bins: a batch whose bins are widened to stay within `max_bins` has a larger gap between bins and a smaller base penalty. The penalty is charged once per change of a sample's unordered pair between bins, whether one homologue changes or both, an approximation of the per-homologue model. This exact objective drives all same-count comparisons. Bound and removal sums retain their specifically declared forms; an approximation is not substituted at acceptance.
 
 Implementation: [science/assembly/join/objective.py](../../haplotype_reconstruction/science/assembly/join/objective.py), [science/assembly/pairs.py](../../haplotype_reconstruction/science/assembly/pairs.py).
 
-Parameters: supplied typed inputs and the stage’s [parameter record](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md). This unit has no additional independent setting.
+Parameters by name: `COPYING_RATE`, `PATH_DIVISOR`, `LENGTH_FLAT_SITES`, `LENGTH_REFERENCE_SITES`. Values and provenance are in the [generated parameter reference](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md).
 
 Cost and scope: O(S m K^2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -246,7 +246,7 @@ Trace the join painting with the declared tie band under both conventions. Gener
 
 Implementation: [science/assembly/join/objective.py](../../haplotype_reconstruction/science/assembly/join/objective.py), [science/assembly/pairs.py](../../haplotype_reconstruction/science/assembly/pairs.py).
 
-Parameters by name: `EXPLORATORY_PENALTY`, `tensor_budget_mb`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `EXPLORATORY_PENALTY_FRACTION`, `tensor_budget_mb`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(S m K^2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -286,11 +286,11 @@ Cost and scope: O(S sum_b E_b K_b^2); O(S (K_l^2 K_r + K_l K_r^2)). These terms 
 <a id="aj08"></a>
 ## aj08 Maximum transition gap (proposal horizon)
 
-Compute the maximum allowed transition gap from the declared geometric rule and use it to bound linker/beam proposals. The horizon is a search restriction; it does not censor a term of the exact join likelihood.
+Compute the maximum allowed transition gap and use it to bound linker/beam proposals: transitions may skip components while the expected resets of a homologue inside them, the [copying rate](genetic_map.md#cp01) times the mean span of the batch's components in Morgans, stay within `recombination_tolerance`. The rule reads the components' mean span and not the physical gaps between them. The horizon is a search restriction; it does not censor a term of the exact join likelihood.
 
 Implementation: [science/assembly/join/beam.py](../../haplotype_reconstruction/science/assembly/join/beam.py).
 
-Parameters by name: `gap_horizon_scale`, `recombination_tolerance`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `recombination_tolerance`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(n). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -369,7 +369,7 @@ Generate replacement, novelty, local, one-sided, splice, cycle and switch-based 
 
 Implementation: [science/assembly/join/proposals.py](../../haplotype_reconstruction/science/assembly/join/proposals.py).
 
-Parameters by name: `EXPLORATORY_PENALTY`, `full_scores_per_kind`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `EXPLORATORY_PENALTY_FRACTION`, `full_scores_per_kind`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(S m K^2); O(S m K K_b); O(S m K |C|). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 

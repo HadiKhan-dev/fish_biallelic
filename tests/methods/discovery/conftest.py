@@ -32,4 +32,4 @@ def known_result(known_block, config):
     from haplotype_reconstruction.science.discovery.run import discover_block
 
     evidence = B.block_evidence(known_block.likelihoods, known_block.observed, known_block.sample_ids)
-    return discover_block(evidence, config, outlier_rate=0.0)
+    return discover_block(evidence, config, outlier_rate=0.0, bin_reset=B.BIN_RESET)

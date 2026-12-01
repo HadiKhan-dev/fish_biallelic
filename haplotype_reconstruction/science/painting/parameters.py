@@ -8,6 +8,7 @@ import numpy as np
 
 from ...core.ties import noise_quantum
 from ...core.errors import SettingsError
+from ..shared.copying import COPYING_RATE, PATH_DIVISOR
 
 # Copying-rate bounds (per Morgan), entry/exit probability bounds and fixed search step counts.
 # A reached estimate bound is reported, not rejected: entry at 1e-6 indicates no support
@@ -629,7 +630,7 @@ class PaintingParameters:
         },
     )
     path_divisor: float = field(
-        default=4.0,
+        default=PATH_DIVISOR,
         metadata={
             "role": "state",
             "axes": (),
@@ -680,11 +681,13 @@ class PaintingParameters:
         },
     )
     initial_switch_rate: float = field(
-        default=2.0,
+        default=COPYING_RATE,
         metadata={
             "provenance": (
-                "Initial copying-change rate per track (per Morgan); starts component estimation "
-                "at two ancestry changes per Morgan."
+                "Initial copying-change rate per track (per Morgan): component estimation starts at the number of "
+                "the run's copying rate (science.shared.copying). The painting's rate counts changes to another "
+                "founder, r (1 - 1/K) under the reset model, so the start shares the number, not the scale; the "
+                "estimate replaces it."
             ),
             "role": "state",
             "axes": (),

@@ -98,7 +98,7 @@ def test_k_prior_and_set_code(k, sites):
 def panel_with_edges(seed, n=14, sites=10, k=3):
     """A realistic solution with heterozygous assignments (founder edges), from the A step of a simulated block."""
     sim = B.simulate_block(seed, n=n, length=sites, k=k, depth=5.0)
-    workspace = prepare_workspace(sim.likelihoods, sim.observed, DiscoveryParameters().model)
+    workspace = prepare_workspace(sim.likelihoods, sim.observed, DiscoveryParameters().model, bin_reset=B.BIN_RESET)
     rows = np.array(sorted(sim.founders.tolist()))
     assignments, cost, slots, mask = assign(workspace, rows, with_ties=True)
     offsets, states = compact_ties(mask)
@@ -193,7 +193,7 @@ def test_mean_field_failures_prevent_certification_but_keep_the_answer(known_blo
     config = DiscoveryParameters()
     config = replace(config, cavity=replace(config.cavity, mean_field_max_iterations=1))
     evidence = B.block_evidence(known_block.likelihoods, known_block.observed, known_block.sample_ids)
-    result = discover_block(evidence, config, outlier_rate=0.0)
+    result = discover_block(evidence, config, outlier_rate=0.0, bin_reset=B.BIN_RESET)
     assert result.founders > 0 and not result.search.unresolved
     assert "mean_field_nonconvergence" in result.search.limits
     assert not result.search.certified

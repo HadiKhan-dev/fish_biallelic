@@ -1,7 +1,7 @@
 """rl19: the published family product (family IDs canonicalised as dense ranks by smallest member, membership and
 parent/support axes aligned, half-sib table remapped and sorted), its derivation identity (bound contig and sample
 orders, parameters, tie reversal, upstream identities), its record codec and its place in the task graph (after all
-evidence; with rate_estimate = adopt each contig's initial selection waits for it, discovery never does)."""
+evidence; with rate_estimate = adopt each contig's discovery, the first map consumer, and initial selection wait for it)."""
 
 import numpy as np
 import pytest
@@ -105,7 +105,7 @@ def _node(graph, stage, contig=None, round_=None):
 
 
 @pytest.mark.parametrize("adopt", [False, True])
-def test_gather_follows_all_evidence_and_only_adopt_makes_selection_wait(adopt):
+def test_gather_follows_all_evidence_and_only_adopt_makes_the_map_consumers_wait(adopt):
     contigs = ("x", "y", "z")
     graph = build_graph(contigs, adopt_rate=adopt)
     relatedness = _node(graph, "relatedness")
@@ -114,5 +114,6 @@ def test_gather_follows_all_evidence_and_only_adopt_makes_selection_wait(adopt):
     for c in contigs:
         initial = _node(graph, "selection", c, "initial")
         assert any(d.stage == "relatedness" for d in initial.dependencies) == adopt
+        # Discovery prices a change between bins on the working map: with adopt it is the chain's first map consumer.
         discovery = [n for n in graph.nodes if n.key.stage == "discovery" and n.key.scope == c]
-        assert discovery and all(d.stage != "relatedness" for n in discovery for d in n.dependencies)
+        assert discovery and all(any(d.stage == "relatedness" for d in n.dependencies) == adopt for n in discovery)

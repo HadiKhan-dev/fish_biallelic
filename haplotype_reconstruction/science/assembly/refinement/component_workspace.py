@@ -36,7 +36,9 @@ from haplotype_reconstruction.science.shared.emissions import (
 
 from ..pairs import emission_pair_index as pair_index
 from .capabilities import EvidenceWindows
-from .objective import SWITCH_PENALTY, pair_code7
+from ...shared.copying import bin_switch_cost
+from ...shared.parameters import PATH_DIVISOR
+from .objective import pair_code7
 from .overloads import overloads_for
 from .parameters import DEFAULT_GENOTYPE_ERROR, DEFAULT_RESET_RATE, MAP_PROBABILITY_FLOOR
 from .window import (
@@ -160,6 +162,8 @@ class ComponentWorkspace:
         informative (or, degenerate, none is: every score is then 0 and every row is kept).
     bin_size: surrogate bin (sites) = max(min_sites_per_bin, ceil(L_c / max_bins)).
     emissions: per block float64 (S, R_b(R_b + 1)/2, bins_b) binned surrogate emissions.
+    penalty: the binned surrogate's uniform cost of a diplotype state change (nats): path divisor x the copying
+        process's cost of a change across the typical gap between bins.
     hazards: float64 (L_c,) physical-edge reset hazards of the genetic map (map_hazards); the windows
         and normalisers(K) derive the objective's switch costs and normalisers from them.
     """
@@ -199,7 +203,6 @@ class ComponentWorkspace:
             [coded_leaf(panel, None if latent is None else latent[block]) for block, panel in enumerate(self.panels)]
         )
         self.offsets = np.asarray([0, *np.cumsum([panel.sites for panel in self.panels])], np.int64)
-        self.penalty = SWITCH_PENALTY
         self.samples = int(evidence.shape[0])
         self.bin_size = max(int(min_sites_per_bin), math.ceil(int(self.offsets[-1]) / max_bins))
         # The objective's sites are the kept sites with at least one called
@@ -215,6 +218,16 @@ class ComponentWorkspace:
         self.emissions = self._binned_emissions()
         positions = np.concatenate([np.asarray(panel.positions, np.int64) for panel in self.panels])
         self.hazards = map_hazards(positions, genetic_map, reset_rate, map_probability_floor)
+        # The binned surrogate's uniform cost of a diplotype state change: the copying process's cost of a change
+        # across this component's typical gap between bins, at the path strength (docs/methods/genetic_map.md#cp01).
+        # It ranks offers only; acceptance uses the per-homologue costs of the map hazards.
+        self.penalty = PATH_DIVISOR * bin_switch_cost(
+            [panel.positions for panel in self.panels],
+            self.bin_size,
+            max(int(panel.rows) for panel in self.panels),
+            genetic_map,
+            reset_rate,
+        )
         self.genetic_map = genetic_map
         self.reset_rate = float(reset_rate)
         self.map_probability_floor = float(map_probability_floor)

@@ -47,14 +47,13 @@ def identity_components(prepared):
 
 
 def join_settings(*, level_one=False, reverse=False, census=None, paths_per_endpoint=16, genetic_map=None,
-                  linker=None, gap_horizon_scale=3, recombination_tolerance=0.5):
+                  linker=None, recombination_tolerance=0.5):
     """JoinSettings of a small synthetic batch."""
     return JoinSettings(
         LinkerParameters() if linker is None else linker,
         JoinParameters(paths_per_endpoint=paths_per_endpoint),
         CountRuleParameters(2000, 0.95, 0.01, 2048),
         0.5,
-        gap_horizon_scale,
         recombination_tolerance,
         level_one,
         ChromosomeGeneticMap("synthetic") if genetic_map is None else genetic_map,

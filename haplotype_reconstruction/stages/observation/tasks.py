@@ -14,7 +14,7 @@ from time import perf_counter
 import numpy as np
 
 from ...contracts.contigs import AnalysisContigs
-from ...science.discovery.run import block_evidence
+from ...science.discovery.run import block_bin_reset, block_evidence
 from ...science.observation.estimate import rate_grid, refined_maximum, two_level_rate
 from ...science.observation.pilot import pilot_block_indices
 from ...science.observation.run import pilot_fit
@@ -52,8 +52,9 @@ def pilot_counts(store, manifest, observation) -> dict[str, int]:
     return counts
 
 
-def pilot_task(root, contig, block, *, reverse=None, keep=None, threads=1):
-    """One strict pilot fit (science.observation.run.pilot_fit) of one block: (fit, seconds)."""
+def pilot_task(root, contig, block, bin_reset, *, reverse=None, keep=None, threads=1):
+    """One strict pilot fit (science.observation.run.pilot_fit) of one block: (fit, seconds). ``bin_reset``: the
+    block's reset probability between discovery's switching bins on the configured map."""
     from ...core.concurrency import threaded_each
     from ...engine.cpu import share_reader
 
@@ -69,6 +70,7 @@ def pilot_task(root, contig, block, *, reverse=None, keep=None, threads=1):
         block,
         discovery,
         observation,
+        bin_reset=float(bin_reset),
         reverse=bool(reverse),
         keep=tuple(keep),
         threads=share_reader(),
@@ -167,20 +169,24 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
     request = records.expected(store, manifest, product="fits", contig=contig)
     if resume(store.contig(contig), request.key, request.identity) is not None:
         return request.identity
-    _, observation = records.parameters(manifest)
+    discovery, observation = records.parameters(manifest)
     count = pilot_counts(store, manifest, observation)[contig]
+    # The pilot runs before relatedness: it prices a switch between bins on the configured map (with no map file,
+    # the fallback rate), whose digest its identities bind (records._identities). Discovery itself reads the working
+    # map; the cost depends on the rate through its logarithm.
+    genetic_map = maps.for_contig(contig)
     founder = required_product(reader, evidence_records, "evidence", contig).founder_view()
     chosen = pilot_block_indices(contig, len(founder.block_spans), count)
     tasks = tuple(
         Task(
             TaskKey("observation_fits", "fit", contig, f"{int(index):06d}"),
             pilot_task,
-            (root, contig, block_evidence(founder, int(index))),
+            (root, contig, block, block_bin_reset(block, discovery, genetic_map)),
             kwargs=dict(reverse=bool(ties.reverse), keep=tuple(ties.keep)),
             resources=ResourceRequest(1, max(1, cores)),
             thread_argument="threads",
         )
-        for index in chosen
+        for index, block in ((index, block_evidence(founder, int(index))) for index in chosen)
     )
     gather = Task(
         TaskKey("observation_fits", "gather", contig),

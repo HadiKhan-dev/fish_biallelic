@@ -204,7 +204,6 @@ def join_derivation(
     local, data = normalise_join(task, scoring)
     settings = identity_value(local.settings)
     if local.settings.level_one:
-        settings["gap_horizon_scale"] = None
         settings["recombination_tolerance"] = None
     parameters = dict(
         settings=settings,

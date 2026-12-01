@@ -89,7 +89,9 @@ def _identities(store, manifest) -> dict:
             tie_keep=tuple(manifest["ties"]["keep"]),
         ).identity
 
-    out = {("fits", c): identity("fits", c) for c in contigs}
+    # A contig's fits price discovery's switch between bins on that contig's configured map (tasks.run); the pooled
+    # product binds every fit and so every map.
+    out = {("fits", c): identity("fits", c, upstream={c + "/genetic_map": manifest["map_identities"][c]}) for c in contigs}
     out[(OBSERVATION, None)] = identity(OBSERVATION, upstream={f"{c}/fits": out[("fits", c)] for c in contigs})
     return out
 

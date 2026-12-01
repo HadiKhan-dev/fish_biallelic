@@ -69,6 +69,7 @@ def identities(
     blocks: int,
     evidence_identity: str,
     observation_identity: str,
+    map_identity: str,
     numerical_policy: NumericalPolicy,
     ties: TieSettings,
 ) -> dict[str, str]:
@@ -87,8 +88,8 @@ def identities(
     plain = jsonable(parameters)
     policy = jsonable(numerical_policy)
     key = (
-        json_digest([code, plain, policy]), contig, int(blocks), evidence_identity, observation_identity, ties.reverse,
-        ties.keep,
+        json_digest([code, plain, policy]), contig, int(blocks), evidence_identity, observation_identity, map_identity,
+        ties.reverse, ties.keep,
     )
     cached = _IDENTITIES.get(key)
     if cached is not None:
@@ -100,7 +101,7 @@ def identities(
             code,
             dict(discovery=plain, contig=contig, unit=unit),
             policy,
-            {"evidence": evidence_identity, "observation": observation_identity},
+            {"evidence": evidence_identity, "observation": observation_identity, "genetic_map": map_identity},
             ties.reverse,
             ties.keep,
         )))
@@ -201,6 +202,7 @@ def expected(
     """
     from ..evidence import records as evidence_records
     from ..observation import records as observation_records
+    from ..relatedness.working_map import map_identity
 
     if contig is None or contig not in manifest["contigs"]:
         raise InputError("discovery reader requires a bound contig")
@@ -223,6 +225,8 @@ def expected(
         blocks=count,
         evidence_identity=request.identity,
         observation_identity=observation_records.bound_identity(store, manifest),
+        # The working map prices a switch between bins (science.discovery.run.block_bin_reset).
+        map_identity=map_identity(store, manifest, contig),
         numerical_policy=NumericalPolicy(**manifest["numerical_policy"]),
         ties=TieSettings(reverse=bool(manifest["ties"]["reverse"]), keep=tuple(manifest["ties"]["keep"])),
     )

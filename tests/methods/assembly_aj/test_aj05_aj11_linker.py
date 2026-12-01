@@ -131,10 +131,10 @@ def test_gap_horizon_uses_component_span_and_the_genetic_map():
     default = ChromosomeGeneticMap("test", default_rate_cm_per_mb=5.0)
     explicit = ChromosomeGeneticMap("test", np.array([0, 1_000_000]), np.array([0.0, 20.0]))
     zero = ChromosomeGeneticMap("test", default_rate_cm_per_mb=0.0)
-    assert max_gap(blocks, default, 2.0, 0.045) == 4
-    assert max_gap(blocks, explicit, 2.0, 0.045) == 1
-    assert max_gap(blocks, zero, 2.0, 0.045) == len(blocks)
-    assert max_gap((component([[1]], [42]),), default, 2.0, 0.045) == 1
+    assert max_gap(blocks, default, 0.045) == 4
+    assert max_gap(blocks, explicit, 0.045) == 1
+    assert max_gap(blocks, zero, 0.045) == len(blocks)
+    assert max_gap((component([[1]], [42]),), default, 0.045) == 1
 
 
 @pytest.mark.method_unit("aj09")

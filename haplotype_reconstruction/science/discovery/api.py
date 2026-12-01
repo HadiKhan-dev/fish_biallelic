@@ -13,9 +13,11 @@ from .fixed_k.workspace import bin_layout, search_bytes
 from .panel import FixedKSolution, deduplicate, log_haplotype_set_count, panel_key, solution_tie_mask, unique_rows
 from .parameters import DiscoveryParameters
 from .release import release_alleles
-from .run import BlockEvidence, discover_block
+from .run import BlockEvidence, bin_reset, block_bin_reset, discover_block
 
 __all__ = [
+    "bin_reset",
+    "block_bin_reset",
     "prepare_workspace",
     "fit_panels",
     "search_bytes",

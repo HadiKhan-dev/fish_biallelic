@@ -1,0 +1,29 @@
+"""Constants of the founder-copying process that every stage shares (docs/methods/genetic_map.md#cp01).
+
+Declares values only; science/shared/copying.py holds the model that reads them.
+"""
+
+from __future__ import annotations
+
+__all__ = ["COPYING_RATE", "PATH_DIVISOR", "RESET_PROBABILITY_FLOOR"]
+
+# Resets per Morgan per homologue in the copying process (science/shared/copying.py): at a reset a homologue copies
+# a founder drawn uniformly, so it changes founder at r (1 - 1/K) per Morgan. One declared number for the run. 2 is
+# the scale of an F2, whose homologues have passed through two meioses since the founders; a reset is a modelling
+# device (a crossover can stay within a founder), other crosses have other histories, and cohorts mix generations.
+# The painting, which estimates its own rate of changes per component, reports what the data say (1.7 to 2.0
+# changes per Morgan on the simulated F2 designs, r of 2.0 to 2.4 at six founders). Stages before the painting read
+# the declared value: the cost of a change depends on it through its logarithm (across a short gap a factor of two
+# moves it by 0.7 nats, 2.8 in the binned objectives). Whole-pipeline runs on known truth: at 2 everywhere founder allele errors
+# move by +0.14 % against release 4.28's mixed rates, at 1 by +1.6 % (lab429, release 4.29).
+COPYING_RATE = 2.0
+# The multiplier of the cost of a change in every objective that maximises over paths of evidence summed inside
+# bins (discovery's fixed-K cost, the join, the refinement proposal surrogate), and the divisor of the painting's
+# path strength. Motivation: summed per-site evidence overstates what a stretch of sites says about a path, because
+# reads span sites. The value is empirical, from whole-pipeline runs on known-truth designs of six to eight founder
+# haplotypes: in the join the cost alone failed (one catastrophic relink) and 2, 4 and 8 times the cost could not
+# be ranked (single chromosome-scale junctions decide the totals); discovery and the surrogate were compared at 1
+# and 4 times the cost; the painting's divisor was fixed in release 4.25. One shared value (lab429, release 4.29).
+PATH_DIVISOR = 4.0
+# Lower bound of a reset probability, so that a zero map distance has a finite cost.
+RESET_PROBABILITY_FLOOR = 1e-15

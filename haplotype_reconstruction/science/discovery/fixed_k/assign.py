@@ -551,7 +551,7 @@ def assign(
         workspace.ww_total_cost,
         first,
         second,
-        workspace.switch_penalty,
+        workspace.switch_cost(k),
         k,
         workspace.n_bins,
         workspace.a_policy.quantum(),

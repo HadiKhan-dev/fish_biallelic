@@ -219,7 +219,6 @@ class JoinSettings:
     join: JoinParameters = record_field("state", dtype="JoinParameters")
     count_rule: CountRuleParameters = record_field("state", dtype="CountRuleParameters")
     cost_scale: float = record_field("state", dtype="float64")
-    gap_horizon_scale: float = record_field("state", dtype="float64")
     recombination_tolerance: float = record_field("state", dtype="float64")
     level_one: bool = record_field("state", dtype="bool")
     genetic_map: ChromosomeGeneticMap = record_field("state", dtype="ChromosomeGeneticMap")

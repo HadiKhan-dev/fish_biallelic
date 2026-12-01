@@ -27,7 +27,7 @@ def _usage_tie_data():
     strong2 = [0.001, 0.001, 0.998]
     gl = np.array([[weak1, strong0], [weak1, strong2], [strong1, strong1]], dtype=np.float64)
     obs = np.ones((3, 2), dtype=bool)
-    model = FixedKModelParameters(unknown_copy_penalty=5.0, snps_per_bin=10, switch_penalty=10.0)
+    model = FixedKModelParameters(unknown_copy_penalty=5.0, snps_per_bin=10)
     h0 = np.array([[0, 0], [0, 1]], dtype=np.int64)
     return gl, obs, model, h0
 
@@ -37,14 +37,14 @@ def _usage_tie_data():
 def test_frontier_batching_matches_scalar_fits_in_fresh_workspaces(seed, schedule_reverse):
     rng = np.random.default_rng(50 + seed)
     likelihoods, observed = B.random_likelihoods(rng, 18, 15, missing=0.15)
-    model = FixedKModelParameters(unknown_copy_penalty=0.5, snps_per_bin=5, switch_penalty=6.0)
+    model = FixedKModelParameters(unknown_copy_penalty=0.5, snps_per_bin=5)
     starts = [B.distinct_rows(rng, 3, 15) for _ in range(10)]
 
-    batched_ws = prepare_workspace(likelihoods, observed, model)
+    batched_ws = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET)
     batched = fit_starts(batched_ws, starts, max_iterations=20, with_initial=True, schedule_reverse=schedule_reverse)
 
     for start, (b_init, b_final) in zip(starts, batched, strict=True):
-        scalar_ws = prepare_workspace(likelihoods, observed, model)
+        scalar_ws = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET)
         ((s_init, s_final),) = fit_starts(
             scalar_ws, [start], max_iterations=20, with_initial=True, schedule_reverse=schedule_reverse
         )
@@ -61,10 +61,10 @@ def test_frontier_batching_matches_scalar_fits_in_fresh_workspaces(seed, schedul
 
 def test_evicted_transitions_and_fits_recompute_identically(rng):
     likelihoods, observed = B.random_likelihoods(rng, 12, 10, missing=0.1)
-    model = FixedKModelParameters(unknown_copy_penalty=0.5, snps_per_bin=4, switch_penalty=8.0)
+    model = FixedKModelParameters(unknown_copy_penalty=0.5, snps_per_bin=4)
     starts = [B.distinct_rows(rng, 2, 10) for _ in range(6)]
 
-    ws = prepare_workspace(likelihoods, observed, model)
+    ws = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET)
     first = fit_families(ws, starts, max_iterations=20)
     evals_after_first = ws.fit_schedule_counts["a_evaluations"]
     sweeps_after_first = ws.fit_schedule_counts["h_sweeps"]
@@ -94,7 +94,7 @@ def test_evicted_transitions_and_fits_recompute_identically(rng):
 
 def test_memo_keys_include_row_order_and_schedule_when_non_commuting():
     gl, observed, model, h0 = _usage_tie_data()
-    ws = prepare_workspace(gl, observed, model)
+    ws = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
 
     (r_false,) = fit_starts(ws, [h0], max_iterations=10, schedule_reverse=False)
     key = ws.state_key(h0)
@@ -116,21 +116,21 @@ def test_commuting_tied_transition_shares_both_schedules():
     model = FixedKModelParameters(unknown_copy_penalty=5.0)
     h0 = np.array([[0, 0], [0, 1]], dtype=np.int64)  # sample 0 -> (0,0), sample 1 -> (1,1)
 
-    ws = prepare_workspace(gl, obs, model)
+    ws = prepare_workspace(gl, obs, model, bin_reset=B.BIN_RESET)
     (r_false,) = fit_starts(ws, [h0], max_iterations=10, schedule_reverse=False)
     key = ws.state_key(h0)
     assert ws.fit_schedule_counts["commuting_tied_h_sweeps"] >= 1
     assert ws.cached_transition(key, schedule_reverse=False) is not None
     assert ws.cached_transition(key, schedule_reverse=True) is not None
 
-    ws_fresh = prepare_workspace(gl, obs, model)
+    ws_fresh = prepare_workspace(gl, obs, model, bin_reset=B.BIN_RESET)
     (r_true,) = fit_starts(ws_fresh, [h0], max_iterations=10, schedule_reverse=True)
     np.testing.assert_array_equal(r_false[0], r_true[0])
 
 
 def test_fixed_point_certificate_requires_both_schedules_when_endpoint_is_tied():
     gl, observed, model, h0 = _usage_tie_data()
-    ws = prepare_workspace(gl, observed, model)
+    ws = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
 
     (r_false,) = fit_starts(ws, [h0], max_iterations=10, schedule_reverse=False)
     endpoint = r_false[0]  # [[1, 0], [0, 1]], still has equal usage 3 == 3
@@ -152,12 +152,12 @@ def test_certificate_availability_does_not_change_fitted_endpoint():
     starts = [sim.founders, B.distinct_rows(np.random.default_rng(9), 3, 16)]
 
     # Warm workspace already certifies sim.founders as a fixed point.
-    ws_warm = prepare_workspace(sim.likelihoods, sim.observed, model)
+    ws_warm = prepare_workspace(sim.likelihoods, sim.observed, model, bin_reset=B.BIN_RESET)
     fit_families(ws_warm, [sim.founders], max_iterations=20)
     assert ws_warm.certifies_fixed_point(np.array(sorted(sim.founders.tolist())))
     sync_warm, refit_warm = fit_panels(ws_warm, starts, max_iterations=20)
 
-    ws_cold = prepare_workspace(sim.likelihoods, sim.observed, model)
+    ws_cold = prepare_workspace(sim.likelihoods, sim.observed, model, bin_reset=B.BIN_RESET)
     sync_cold, refit_cold = fit_panels(ws_cold, starts, max_iterations=20)
 
     assert [s.key for s in sync_warm] == [s.key for s in sync_cold]

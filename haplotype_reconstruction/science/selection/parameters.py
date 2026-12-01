@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from ...core.ties import NOISE_SCALE
+from ..shared.copying import COPYING_RATE
 
 __all__ = [
     "CHAIN_LOW",
@@ -81,10 +82,13 @@ class PathModelParameters:
         },
     )
     redraw_rate_per_morgan: float = field(
-        default=3.0,
+        default=COPYING_RATE,
         metadata={
             "units": "1/Morgan",
-            "provenance": "Copy redraw intensity 3 gives redraw probability 1-exp(-3 times interval Morgans).",
+            "provenance": (
+                "The run's copying rate (science.shared.copying): redraw probability 1 - exp(-rate x interval "
+                "Morgans)."
+            ),
         },
     )
 

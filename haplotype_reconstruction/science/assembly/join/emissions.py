@@ -33,6 +33,7 @@ import numpy as np
 from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.science.shared.copying import PATH_DIVISOR, bin_switch_cost
 from haplotype_reconstruction.science.shared.emissions import (
     CENTER,
     centred_likelihoods,
@@ -43,32 +44,49 @@ from haplotype_reconstruction.science.shared.emissions import (
 
 from ..pairs import emission_pair_index as pair_index
 from ..parameters import BINS_PER_BLOCK as _BINS_PER_BLOCK
+from ..parameters import LENGTH_FLAT_SITES as _LENGTH_FLAT_SITES
+from ..parameters import LENGTH_REFERENCE_SITES as _LENGTH_REFERENCE_SITES
 from ..parameters import MAX_SITES_PER_BIN as _MAX_SITES_PER_BIN
 from ..parameters import MIN_SITES_PER_BIN as _MIN_SITES_PER_BIN
-from ..parameters import PENALTY as _PENALTY
-from ..parameters import PENALTY_FLAT_SITES as _PENALTY_FLAT_SITES
-from ..parameters import PENALTY_REFERENCE_SITES as _PENALTY_REFERENCE_SITES
 from .kernels import overloads_for
 
 if TYPE_CHECKING:
     from haplotype_reconstruction.contracts.assembly import JoinInputs
+    from haplotype_reconstruction.contracts.panels import ComponentPanel
 
 
-# The join's switch penalty below this many output sites (L1: 10 x 200-site blocks); above it the
-# penalty grows as sqrt(sites / 2000).
 # Bin size bounds: about 20 bins per input block, between 10 and 100 sites per bin.
 
 
-def switch_penalty(site_counts: Sequence[int]) -> float:
-    """The join's penalty per change of the unordered state (nats).
+def base_switch_penalty(blocks: Sequence[ComponentPanel], bin_sites: int, genetic_map) -> float:
+    """The copying-model part of the join's penalty per change of a sample's unordered state between bins (nats).
 
-    20 while the batch's mean block length times its block count (the output length) is at most
-    5,000 sites, else 20 sqrt(output sites / 2,000). ``site_counts``: sites of each input block.
+    PATH_DIVISOR x c(rho, K): the copying process's cost of one homologue changing founder across the typical gap
+    between adjacent bins (science.shared.copying.bin_switch_cost: median map distance between the centres of the
+    batch's bins, which start anew in every block as binned_emissions lays them out; K the largest founder count
+    among the input blocks), at the path strength every path decision on summed site evidence uses. ``blocks``:
+    the batch's input components in genomic order; ``bin_sites``: the batch's sites per bin (:func:`sites_per_bin`);
+    ``genetic_map``: the contig's working map.
     """
+    founders = max(int(block.founders) for block in blocks)
+    return PATH_DIVISOR * bin_switch_cost([block.positions for block in blocks], bin_sites, founders, genetic_map)
+
+
+def length_factor(site_counts: Sequence[int]) -> float:
+    """The batch-length factor of the join's penalty (parameters.LENGTH_FLAT_SITES): 1 while the batch's output
+    (mean block length x blocks) has at most LENGTH_FLAT_SITES sites, else sqrt(output sites /
+    LENGTH_REFERENCE_SITES). An inherited empirical threshold that limits the influence of evidence accumulated over
+    a long batch; not part of the copying model."""
     output_sites = float(np.mean(site_counts)) * len(site_counts)
-    if output_sites <= _PENALTY_FLAT_SITES:
-        return _PENALTY
-    return _PENALTY * math.sqrt(output_sites / _PENALTY_REFERENCE_SITES)
+    if output_sites <= _LENGTH_FLAT_SITES:
+        return 1.0
+    return math.sqrt(output_sites / _LENGTH_REFERENCE_SITES)
+
+
+def switch_penalty(blocks: Sequence[ComponentPanel], bin_sites: int, genetic_map) -> float:
+    """The join's penalty per change of a sample's unordered state between bins (nats): base_switch_penalty x
+    length_factor of the batch's blocks."""
+    return base_switch_penalty(blocks, bin_sites, genetic_map) * length_factor([len(block.positions) for block in blocks])
 
 
 def bin_size(site_counts: Sequence[int]) -> int:
@@ -217,4 +235,4 @@ def binned_emissions(inputs: JoinInputs, sites_per_bin: int, claim: Callable[[],
     return layout
 
 
-__all__ = ["switch_penalty", "bin_size", "sites_per_bin", "EmissionLayout", "binned_emissions"]
+__all__ = ["switch_penalty", "base_switch_penalty", "length_factor", "bin_size", "sites_per_bin", "EmissionLayout", "binned_emissions"]

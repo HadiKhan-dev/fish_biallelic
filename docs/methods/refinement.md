@@ -306,7 +306,7 @@ Cost and scope: Fine/coarse template counts scale with B and context spans divid
 <a id="rs05"></a>
 ## rs05 Hybrid window search
 
-The surrogate H sums per-sample Viterbi maxima under the fixed Potts switch penalty. First try the relaxed box certificate. Otherwise run the exact frontier programme, retaining at most `HYBRID_FRONTIER` (64) partial paths, with its ordered children, bound pruning, dominance tests and canonical restricted programmes. A completed programme supplies its answer: retain an incumbent within tolerance, otherwise take the first qualifying path in incumbent-first content order.
+The surrogate H sums per-sample Viterbi maxima under one Potts switch penalty per component, the path divisor times the [copying process](genetic_map.md#cp01)'s cost of a change across the component's typical gap between bins. First try the relaxed box certificate. Otherwise run the exact frontier programme, retaining at most `HYBRID_FRONTIER` (64) partial paths, with its ordered children, bound pruning, dominance tests and canonical restricted programmes. A completed programme supplies its answer: retain an incumbent within tolerance, otherwise take the first qualifying path in incumbent-first content order.
 
 If that frontier is exceeded, use seeded search. Each relevant sample supplies its preferred whole-unit row path; score each distinct wish and all its contiguous restrictions to the incumbent. Ascend from the incumbent, the best six whole wishes and the best six distinct restrictions. Each ascent takes the best improving single-unit move, with canonical content ties, for at most 32 iterations. Samples whose relaxed upper bound cannot exceed their background-only score within the relative arithmetic margin contribute a constant and are omitted from the search. Rescore the chosen path with the ordinary H recurrence; that score alone determines whether it is an improving offer. Site-level F scoring and the acceptance guards decide acceptance. The seeded answer is a single-unit local optimum when ascent converges; the iteration limit can stop it before stationarity. Exact rescoring certifies the returned offer's score, not global optimality.
 
@@ -516,7 +516,9 @@ Report junctions whose best exchange gain is strictly above the negative weak-ju
 
 Implementation: [science/assembly/refinement/fit.py](../../haplotype_reconstruction/science/assembly/refinement/fit.py).
 
-Parameters by name: `SWITCH_PENALTY`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+The margin is the component surrogate's switch penalty: the path divisor times the [copying process](genetic_map.md#cp01)'s cost of a change across the component's typical gap between bins.
+
+Parameters by name: `COPYING_RATE`, `PATH_DIVISOR`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(B). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 

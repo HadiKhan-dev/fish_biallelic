@@ -262,7 +262,7 @@ ordering. Founder release uses this map and the painting row maps to recover the
 It preserves the resulting continuity cuts and applies the masks and r5 vetoes to the exchanged rows.
 See [founder release](assembly.md#u16).
 
-**Parameters.** `[assembly] read_classes` (1, the default, leaves the move off; 3 switches it on). The path strength and the read-state
+**Parameters.** `[assembly] read_classes` (3, the default; 1 leaves the move off). The path strength and the read-state
 settings are the painting's; they and the inputs of the detection threshold are bound in the final assembly's
 identity.
 

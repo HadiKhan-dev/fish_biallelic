@@ -35,6 +35,7 @@ Each carried core or accretion unit has one section. The [accretion register](..
 ## [Genetic coordinates](genetic_map.md)
 
 - [EC27](genetic_map.md#ec27) — Core
+- [CP01](genetic_map.md#cp01) — Core
 
 ## [Observation pilot](observation.md)
 

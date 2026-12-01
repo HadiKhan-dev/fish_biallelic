@@ -26,7 +26,7 @@ from ...core.errors import InvariantError
 from ...core.progress import Progress
 from ...core.progress import frame as progress_frame
 from ...core.ties import BOUNDARY_GUARD, TieCounter, census, census_enabled, fixed_policy, improves, tie_classes
-from ..discovery.api import DiscoveryParameters, search_bytes
+from ..discovery.api import DiscoveryParameters, bin_reset, search_bytes
 from ..shared.alleles import complement_calls
 from ..shared.observation import background_likelihoods, mix_likelihoods
 from .bank import candidate_bank
@@ -252,6 +252,8 @@ def select_block(
             census_key=census_key,
             alternatives=task.alternatives,
             reverse=reverse,
+            # Map coordinates of the block's discovery sites from the gaps between them.
+            bin_reset=bin_reset(np.concatenate(([0.0], np.cumsum(task.intervals))), discovery_config),
             census_sink=census_sink,
             # The live source, not a count read now: the bank's fixed-K kernels re-read the task's share (and so
             # its kernel team) at their own boundaries as sibling blocks finish.

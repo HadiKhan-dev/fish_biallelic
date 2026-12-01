@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from haplotype_reconstruction.core.ties import policy
+from haplotype_reconstruction.science.shared.copying import COPYING_RATE
 
 __all__ = ["RefinementParameters"]
 
@@ -47,9 +48,6 @@ CANONICAL_SKIP_RELATIVE_MARGIN = 1e-12
 # Fixed frontier and work limits for a complete component fit.
 DEFAULT_WINDOW_WORK_COEFFICIENT = 1 << 25
 
-# Uniform diplotype state-change cost of the binned surrogate (nats); exact
-# acceptance uses map-derived per-homologue costs instead.
-SWITCH_PENALTY = 20.0
 # Exact-programme frontier (kept paths) above which a template takes the seeded
 # search. In component replays of two known-truth simulations (6 and 30
 # founders) 1.05% and 3.4% of templates exceeded it, and every released panel
@@ -78,8 +76,8 @@ COARSE_STRIDE = 2
 
 # Fixed robust-emission mixture weight (probability), recorded for model validation.
 DEFAULT_GENOTYPE_ERROR = 0.01
-# Ancestry-reset opportunities per Morgan per homologue.
-DEFAULT_RESET_RATE = 1.0
+# Ancestry-reset opportunities per Morgan per homologue: the run's copying rate (science.shared.copying).
+DEFAULT_RESET_RATE = COPYING_RATE
 # Per-edge reset probability floor, keeping equal-position switch costs finite.
 MAP_PROBABILITY_FLOOR = 1e-15
 
@@ -110,7 +108,7 @@ class RefinementParameters:
         reuse labelled fixed-K fits on identical inputs and run sequentially.
     genotype_error: robust emission's uniform-genotype mixture probability (0.01):
         max(log(0.99 P + 0.01/3), -2). Recorded, not varied.
-    reset_rate: ancestry-reset opportunities per Morgan per homologue (1.0); an
+    reset_rate: ancestry-reset opportunities per Morgan per homologue (the run's copying rate, 2.0); an
         edge of d Morgans has hazard reset_rate x d (component_workspace.map_hazards).
     map_probability_floor: smallest per-edge reset probability before gap
         composition, keeping switch costs finite at equal map positions.
@@ -240,7 +238,6 @@ PARAMETER_PROVENANCE = {
     "DEFAULT_WINDOW_WORK_COEFFICIENT": (
         "Dimensionless per-template work coefficient, above twice the measured normalized-charge maximum."
     ),
-    "SWITCH_PENALTY": "Uniform diplotype state-change penalty in the binned proposal surrogate (nats).",
     "FINE_WINDOW": "Fine proposal window width (prepared blocks).",
     "FINE_STRIDE": "Fine proposal window stride (prepared blocks).",
     "COARSE_WINDOW": "Coarse proposal window width (L1 spans).",

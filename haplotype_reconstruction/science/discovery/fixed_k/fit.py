@@ -481,7 +481,7 @@ def _batched_assignments(workspace, batch):
         state_indices,
         first,
         second,
-        workspace.switch_penalty,
+        workspace.switch_cost(k),
         k,
         n_bins,
         tile_width,
@@ -1004,11 +1004,12 @@ def prepare_workspace(
     model: FixedKModelParameters,
     quanta: BlockQuanta | None = None,
     *,
+    bin_reset: float,
     reverse: bool = False,
     threads: ThreadSource = 1,
 ) -> FixedKWorkspace:
     """A block's fixed-K workspace with uniform winning-category tie evidence in every path."""
-    return FixedKWorkspace(likelihoods, observed, model, quanta, reverse=reverse, threads=threads)
+    return FixedKWorkspace(likelihoods, observed, model, quanta, bin_reset=bin_reset, reverse=reverse, threads=threads)
 
 
 __all__ = ["prepare_workspace", "fit_panels", "fit_families", "fit_starts"]

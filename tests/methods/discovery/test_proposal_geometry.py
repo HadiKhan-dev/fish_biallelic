@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+import _discovery_builders as B
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
@@ -30,7 +31,7 @@ def _two_founders():
     gl = _likelihood(dosage)
     observed = np.ones(dosage.shape, dtype=bool)
     params = DiscoveryParameters()
-    return rows, gl, observed, params, prepare_workspace(gl, observed, params.model)
+    return rows, gl, observed, params, prepare_workspace(gl, observed, params.model, bin_reset=B.BIN_RESET)
 
 
 @pytest.mark.method_unit("di11")
@@ -75,12 +76,12 @@ def test_decisive_sample_fallback_admits_the_leading_seeds_of_an_overlarge_class
     observed = np.ones(rows.shape, dtype=bool)
     base = DiscoveryParameters()
     limited = replace(base, search=replace(base.search, seed_min_cluster_size=8, data_seed_count=1))
-    result = _search(gl, observed, limited)
+    result = _search(gl, observed, limited, bin_reset=B.BIN_RESET)
     assert result.selected is not None and not result.summary.unresolved
     assert any(event["cause"] == "k1_sample_seed_tie_class_at_budget" and event["count"] == 2
                for event in result.summary.omissions)
     spacious = replace(limited, search=replace(limited.search, data_seed_count=4))
-    ws = prepare_workspace(gl, observed, spacious.model)
+    ws = prepare_workspace(gl, observed, spacious.model, bin_reset=B.BIN_RESET)
     fitted = moves.initial_solutions(ws, gl, np.ones(len(gl), dtype=bool), spacious)
     assert fitted and all(candidate.k == 1 for candidate in fitted)
 

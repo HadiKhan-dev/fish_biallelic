@@ -14,12 +14,14 @@ from ...core.concurrency import ThreadSource
 from ...core.errors import InvariantError
 from ...core.progress import Progress
 from ..shared.alleles import complement_calls
+from ..shared.copying import reset_probability, typical_bin_gap
 from ..shared.observation import background_likelihoods, mix_likelihoods
 from ...core.ties import inverse_permutation, run_sample_order
 from .diagnostics import BlockDiagnostics
 from .panel import FixedKSolution, restricted
 from .parameters import DiscoveryParameters
 from .release import DiscoveredBlock, materialise
+from .fixed_k.workspace import bin_layout
 from .search import BlockSearch, _search
 
 
@@ -80,11 +82,28 @@ def _sample_subset(solution: FixedKSolution, index: np.ndarray) -> FixedKSolutio
     return replace(restricted(solution, index), nll=solution.nll)
 
 
+def bin_reset(morgans, config: DiscoveryParameters) -> float:
+    """The copying process's reset probability between adjacent switching bins of one block (docs/methods/
+    genetic_map.md#cp01): rho = 1 - exp(-COPYING_RATE x d), d the median map distance between the centres of adjacent
+    bins, in the bins the fixed-K model uses (fixed_k.workspace.bin_layout).
+
+    morgans: float64[L] ascending map coordinates (Morgans, any origin) of the block's discovery sites."""
+    width, _ = bin_layout(len(morgans), int(config.model.snps_per_bin))
+    return reset_probability(typical_bin_gap([morgans], width))
+
+
+def block_bin_reset(evidence: BlockEvidence, config: DiscoveryParameters, genetic_map) -> float:
+    """bin_reset of one block's discovery sites on the contig's working map (a ChromosomeGeneticMap)."""
+    sites = np.asarray(evidence.positions, dtype=np.int64)[np.asarray(evidence.kept, dtype=np.bool_)]
+    return bin_reset(genetic_map.cumulative_morgans(sites), config)
+
+
 def search_block(
     likelihoods: np.ndarray,
     observed: np.ndarray,
     config: DiscoveryParameters,
     *,
+    bin_reset: float,
     sample_ids: tuple[str, ...] | None = None,
     reverse: bool = False,
     keep: tuple[str, ...] = (),
@@ -98,6 +117,7 @@ def search_block(
     Input arrays are unchanged. Per-sample solution fields return in input order;
     NLL retains the canonical-order calculation. Mismatched sample names are an
     invariant failure. Convention changes content ordering, never usage schedules.
+    ``bin_reset``: the copying process's reset probability between adjacent switching bins (block_bin_reset).
     """
     observed = np.ascontiguousarray(observed, dtype=np.bool_)
     likelihood = np.array(likelihoods, dtype=np.float64, order="C", copy=True)
@@ -116,6 +136,7 @@ def search_block(
         likelihood,
         observed,
         config,
+        bin_reset=bin_reset,
         reverse=reverse,
         keep=keep,
         diagnostics=diagnostics,
@@ -138,6 +159,7 @@ def discover_block(
     config: DiscoveryParameters,
     *,
     outlier_rate: float,
+    bin_reset: float,
     allele_misread: float = 0.0,
     reverse: bool = False,
     keep: tuple[str, ...] = (),
@@ -157,6 +179,8 @@ def discover_block(
     search and the release score every genotype law against the block's mixed likelihoods (science.shared.observation),
     so a discordant cell costs at most about -log(eps B). 0 scores the likelihoods themselves. The likelihoods are
     read at face value (no evidence scale: the owner's decision of 16 November 2026, docs/methods/observation.md).
+    ``bin_reset``: the copying process's reset probability between adjacent switching bins of this block
+    (block_bin_reset); a sample's change of diploid state between bins costs the copying process's cost at it.
     """
     if not evidence.informative:
         return None
@@ -179,6 +203,7 @@ def discover_block(
         np.ascontiguousarray(likelihoods[:, kept]),
         np.ascontiguousarray(observed[:, kept]),
         config,
+        bin_reset=bin_reset,
         sample_ids=evidence.sample_ids,
         reverse=reverse,
         keep=keep,
@@ -209,4 +234,4 @@ def discover_block(
     return product
 
 
-__all__ = ["BlockEvidence", "block_evidence", "discover_block", "search_block"]
+__all__ = ["BlockEvidence", "bin_reset", "block_bin_reset", "block_evidence", "discover_block", "search_block"]

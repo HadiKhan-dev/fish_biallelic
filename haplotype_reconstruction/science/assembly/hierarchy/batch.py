@@ -202,9 +202,7 @@ def _search(
     gap = (
         None
         if settings.level_one
-        else join_beam.max_gap(
-            inputs.blocks, settings.genetic_map, settings.gap_horizon_scale, settings.recombination_tolerance
-        )
+        else join_beam.max_gap(inputs.blocks, settings.genetic_map, settings.recombination_tolerance)
     )
     transitions = linker_em.fit_transitions(
         inputs, settings.genetic_map, max_gap=gap, config=linker_parameters, workspace=workspace, label=label
@@ -240,6 +238,7 @@ def _search(
         report_switches=report_switches,
         max_branches=max_branches,
         progress=progress,
+        genetic_map=settings.genetic_map,
     )
     return _LocalJoin(
         outcome=outcome,

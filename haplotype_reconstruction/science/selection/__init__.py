@@ -7,6 +7,7 @@ Uses science.discovery.api: CavityWorkspace
 Uses science.discovery.api: score_solutions
 Uses science.discovery.api: fit_panels
 Uses science.discovery.api: prepare_workspace
+Uses science.discovery.api: bin_reset
 Uses science.discovery.api: deduplicate
 Uses science.discovery.api: panel_key
 Uses science.discovery.api: solution_tie_mask

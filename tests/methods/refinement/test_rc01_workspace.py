@@ -101,3 +101,24 @@ def test_robust_emission_error_is_fixed():
         ComponentWorkspace(
             syn.panels, syn.evidence, min_sites_per_bin=1, max_bins=10, genetic_map=syn.genetic_map, genotype_error=0.02
         )
+
+
+def test_surrogate_penalty_is_the_path_divisor_times_the_copying_cost_at_the_bin_gap():
+    """The binned surrogate's switch penalty: path divisor x c(rho, largest row count) across the median map distance
+    between the centres of adjacent bins of the component's sites, at the workspace's reset rate."""
+    from haplotype_reconstruction.science.shared.parameters import COPYING_RATE, PATH_DIVISOR
+
+    syn = B.make_component(5, founders=4, blocks=3, sites=8, samples=4)
+    for min_sites_per_bin in (1, 4):
+        ws = B.workspace(syn, min_sites_per_bin=min_sites_per_bin)
+        centres = []  # bins start anew in every block; a bin's centre is its middle site
+        for panel in syn.panels:
+            positions = np.asarray(panel.positions)
+            for start in range(0, len(positions), ws.bin_size):
+                centres.append(positions[(start + min(start + ws.bin_size, len(positions)) - 1) // 2])
+        morgans = float(np.median([syn.genetic_map.interval_morgans(a, b) for a, b in zip(centres[:-1], centres[1:])]))
+        rho = -math.expm1(-COPYING_RATE * morgans)
+        rows = max(panel.rows for panel in syn.panels)
+        expected = PATH_DIVISOR * (math.log1p(-rho * (1.0 - 1.0 / rows)) - math.log(rho / rows))
+        # 1e-9 relative: closed-form logs of float64 values, far above rounding.
+        np.testing.assert_allclose(ws.penalty, expected, rtol=1e-9, atol=1e-10)

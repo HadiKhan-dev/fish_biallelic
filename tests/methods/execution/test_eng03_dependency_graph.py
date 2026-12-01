@@ -43,10 +43,11 @@ def test_reconstruction_chain_needs_its_own_evidence_not_relatedness(graph, cont
         assert key("relatedness") not in graph.closure([node.key])
 
 
-def test_rate_adoption_makes_the_initial_selection_read_relatedness():
+def test_rate_adoption_makes_discovery_and_the_initial_selection_read_relatedness():
     adopted = build_graph(CONTIGS, adopt_rate=True)
-    assert key("relatedness") in adopted.node(key("selection", "c1", "initial")).dependencies
-    assert key("relatedness") not in build_graph(CONTIGS).node(key("selection", "c1", "initial")).dependencies
+    for node in (key("discovery", "c1"), key("selection", "c1", "initial")):
+        assert key("relatedness") in adopted.node(node).dependencies
+        assert key("relatedness") not in build_graph(CONTIGS).node(node).dependencies
 
 
 def test_pedigree_needs_relatedness_and_every_painting(graph):

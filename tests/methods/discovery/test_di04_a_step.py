@@ -25,8 +25,8 @@ def normalised(*cells):
     return gl / gl.sum(axis=-1, keepdims=True)
 
 
-def run(likelihoods, observed, rows, model=None, reverse=False):
-    workspace = prepare_workspace(likelihoods, observed, model or FixedKModelParameters(), reverse=reverse)
+def run(likelihoods, observed, rows, model=None, reverse=False, bin_reset=B.BIN_RESET):
+    workspace = prepare_workspace(likelihoods, observed, model or FixedKModelParameters(), reverse=reverse, bin_reset=bin_reset)
     return assign(workspace, np.asarray(rows, dtype=np.int64), with_ties=True), workspace
 
 
@@ -135,19 +135,26 @@ def test_membership_follows_founders_under_row_relabelling(rng):
 
 @pytest.mark.parametrize("seed", range(3))
 def test_switching_viterbi_limits(seed):
-    """A prohibitive switch penalty gives the best whole-block state; a free switch gives each bin's best state."""
+    """A certain reset makes a switch free (each bin's best state); a rarer reset costs more, up to the cost at the
+    floor of the reset probability; every cost is the reference Viterbi's at the workspace's switch cost."""
+    # 1e-9 relative, 1e-10 absolute: sums of a few dozen logs, far above rounding and far below a decision.
+    tol = dict(rtol=1e-9, atol=1e-10)
     rng = np.random.default_rng(seed)
     likelihoods, observed = B.random_likelihoods(rng, 9, 25, missing=0.1)
     rows = rng.integers(0, 2, (3, 25)).astype(np.int64)
     emissions = B.site_log_emissions(likelihoods, observed, rows, 0.5)
     per_bin = B.binned(emissions, 5)
-    model = replace(FixedKModelParameters(), snps_per_bin=5, switch_penalty=1e9)
-    (_, never, _, _), _ = run(likelihoods, observed, rows, model)
-    np.testing.assert_allclose(never, (-emissions.sum(axis=2)).min(axis=1), **COST)
-    (_, free, _, _), _ = run(likelihoods, observed, rows, replace(model, switch_penalty=0.0))
-    np.testing.assert_allclose(free, (-per_bin).min(axis=1).sum(axis=1), **COST)
-    (_, default, _, _), _ = run(likelihoods, observed, rows, replace(model, switch_penalty=10.0))
-    assert np.all(free <= default + 1e-9) and np.all(default <= never + 1e-9)
+    model = replace(FixedKModelParameters(), snps_per_bin=5)
+    (_, free, _, _), workspace = run(likelihoods, observed, rows, model, bin_reset=1.0)
+    assert workspace.switch_cost(3) == 0.0  # by construction: 4 x (log(1 - (1 - 1/4)) - log(1/4))
+    np.testing.assert_allclose(free, (-per_bin).min(axis=1).sum(axis=1), **tol)
+    (_, default, _, _), workspace = run(likelihoods, observed, rows, model)
+    np.testing.assert_allclose(default, B.switching_viterbi_cost(per_bin, workspace.switch_cost(3)), **tol)
+    (_, rare, _, _), workspace = run(likelihoods, observed, rows, model, bin_reset=0.0)
+    assert workspace.switch_cost(3) > 120.0  # the reset probability's floor (1e-15), times the path divisor
+    np.testing.assert_allclose(rare, B.switching_viterbi_cost(per_bin, workspace.switch_cost(3)), **tol)
+    assert np.all(free <= default + 1e-9) and np.all(default <= rare + 1e-9)
+    assert np.all(rare <= (-emissions.sum(axis=2)).min(axis=1) + 1e-9)  # never switching is one of its paths
 
 
 def test_sample_without_depth_takes_both_unknown_copies(rng):
@@ -157,3 +164,51 @@ def test_sample_without_depth_takes_both_unknown_copies(rng):
     (assignments, cost, slots, mask), _ = run(likelihoods, observed, rng.integers(0, 2, (3, 5)))
     assert tuple(assignments[1]) == (3, 3) and slots[1] == 2 and cost[1] == 0.0
     assert tied_states(mask[1], 3) == {(3, 3)}
+
+
+def test_state_change_cost_is_the_copying_cost_at_the_blocks_bin_gap():
+    """A change between bins costs path divisor x c(rho, K + 1), rho from the median map distance between the centres
+    of the block's bins (one bin per site in a short block), on its discovery sites only."""
+    import math
+
+    from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
+    from haplotype_reconstruction.science.discovery.fixed_k.workspace import state_switch_cost
+    from haplotype_reconstruction.science.discovery.parameters import DiscoveryParameters
+    from haplotype_reconstruction.science.discovery.run import bin_reset, block_bin_reset
+    from haplotype_reconstruction.science.shared.parameters import COPYING_RATE, PATH_DIVISOR
+
+    # 1e-9 relative: logs and exponentials of a few float64 values, far above rounding.
+    tol = dict(rtol=1e-9, atol=1e-10)
+    config = DiscoveryParameters()
+    assert config.model.snps_per_bin == 10
+    per_bp = 5e-8  # 5 cM/Mb
+    genetic_map = ChromosomeGeneticMap("contig", default_rate_cm_per_mb=5.0)
+    rng = np.random.default_rng(0)
+
+    def rho(bp):
+        return 1.0 - math.exp(-COPYING_RATE * bp * per_bp)
+
+    def evidence(sites, kept=None):
+        likelihoods, observed = B.random_likelihoods(rng, 3, sites)
+        return B.block_evidence(likelihoods, observed, kept=kept)  # sites 100 bp apart
+
+    # 30 sites in 10-site bins: bin centres (each bin's middle site) 1,000 bp apart.
+    np.testing.assert_allclose(block_bin_reset(evidence(30), config, genetic_map), rho(1000), **tol)
+    # 25 sites: bins of 10, 10 and 5 sites, centres 1,000 and 800 bp apart: the median, 900 bp.
+    np.testing.assert_allclose(block_bin_reset(evidence(25), config, genetic_map), rho(900), **tol)
+    # A short block has one bin per site: adjacent sites, 100 bp.
+    np.testing.assert_allclose(block_bin_reset(evidence(8), config, genetic_map), rho(100), **tol)
+    # Only discovery sites count: every other site of 40 kept, so 20 sites 200 bp apart and centres 2,000 bp apart.
+    kept = np.arange(40) % 2 == 0
+    np.testing.assert_allclose(block_bin_reset(evidence(40, kept), config, genetic_map), rho(2000), **tol)
+    # The same from map coordinates (the selection bank's route).
+    np.testing.assert_allclose(bin_reset(np.arange(30) * 100 * per_bp, config), rho(1000), **tol)
+
+    reset = rho(1000)
+    for k in (1, 2, 6, 30):
+        states = k + 1
+        expected = PATH_DIVISOR * (math.log(1.0 - reset * (1.0 - 1.0 / states)) - math.log(reset / states))
+        np.testing.assert_allclose(state_switch_cost(reset, k), expected, **tol)
+    likelihoods, observed = B.random_likelihoods(rng, 4, 12)
+    workspace = prepare_workspace(likelihoods, observed, FixedKModelParameters(), bin_reset=reset)
+    assert workspace.switch_cost(3) == state_switch_cost(reset, 3)  # the workspace stores the reset and calls it

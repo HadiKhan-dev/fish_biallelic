@@ -64,7 +64,7 @@ from ..count_rule import criterion as count_criterion
 from ..count_rule import geometry as count_geometry
 from ..count_rule.parameters import BIRTH_SETS, COUNT_BACKSTOP_BASE, COUNT_BACKSTOP_PER_ROW
 from ..parameters import (
-    EXPLORATORY_PENALTY,
+    EXPLORATORY_PENALTY_FRACTION,
     IMPROVEMENT_ABSOLUTE,
     IMPROVEMENT_RELATIVE,
     MAX_BRANCHES,
@@ -409,6 +409,7 @@ class PanelSearch:
         tie_settings: ties.TieSettings = DEFAULT_TIE_SETTINGS,
         merge: Any = None,
         progress: Progress | None = None,
+        genetic_map: Any,
     ) -> None:
         self.tie_settings = tie_settings
         self.choice_plan = choice_plan
@@ -449,8 +450,11 @@ class PanelSearch:
         if not candidates:
             raise ValueError("a join needs at least one beam path")
         site_counts = [len(block.positions) for block in inputs.blocks]
-        self.penalty = emissions.switch_penalty(site_counts)
         self.sites_per_bin = emissions.sites_per_bin(site_counts, config.max_bins)
+        # The copying process's switch cost at the path strength, across this batch's bins (the base penalty), times
+        # the batch-length factor (emissions.switch_penalty).
+        self.base_penalty = emissions.base_switch_penalty(inputs.blocks, self.sites_per_bin, genetic_map)
+        self.penalty = self.base_penalty * emissions.length_factor(site_counts)
         self.cost = count_criterion.founder_cost(site_counts, self.samples, cost_scale)
         self.layout = (
             emissions.binned_emissions(inputs, self.sites_per_bin, self.claim)
@@ -1149,7 +1153,7 @@ class PanelSearch:
         proposals["replace"] = replacement_candidates(gains, eligible)
         proposals["local"] = local_candidates(fields, local)
         local_screened = len(proposals["local"])
-        exploratory = self._paint(panel, min(self.penalty, EXPLORATORY_PENALTY), reverse=convention)
+        exploratory = self._paint(panel, EXPLORATORY_PENALTY_FRACTION * self.base_penalty, reverse=convention)
         preference = np.zeros((k, k))
         pair_gain = np.zeros((k, k))
         for boundary in range(blocks - 1, 0, -1):
@@ -1699,6 +1703,7 @@ def search_panel(
     tie_settings: ties.TieSettings = DEFAULT_TIE_SETTINGS,
     replay_merge: str = "on",
     progress: Progress | None = None,
+    genetic_map: Any,
 ) -> JoinOutcome:
     """The certified panel of one joined batch.
 
@@ -1707,6 +1712,8 @@ def search_panel(
         paths of local rows (one per input component). beam_runner(quota, overrides): the
         batch's endpoint beam re-run with a base quota and per-endpoint quotas
         ({(block, row): quota}), same format (pool extension and saturation rungs).
+    genetic_map: the contig's working map (ChromosomeGeneticMap): the switch penalty is the copying process's cost
+        across this batch's bins at the path strength, times the batch-length factor (emissions.switch_penalty).
     config: JoinParameters; count_rule: CountRuleParameters; cost_scale: the per-founder cost scale
         (count_criterion.founder_cost). claim_threads binds the current team at kernel boundaries;
         map_tasks binds independent seed teams and returns results in input order. label: the census label (None:
@@ -1756,6 +1763,7 @@ def search_panel(
             tie_settings=tie_settings,
             merge=merge,
             progress=progress,
+            genetic_map=genetic_map,
         )
         shared_layout = last_search.layout
         try:
@@ -1792,7 +1800,9 @@ def search_panel(
             objective.minimum_switches(
                 *shared_layout.arrays(),
                 np.ascontiguousarray(panel, dtype=np.int64),
-                emissions.switch_penalty(site_counts),
+                emissions.switch_penalty(
+                    inputs.blocks, emissions.sites_per_bin(site_counts, config.max_bins), genetic_map
+                ),
                 int(inputs.sample_count),
             ).sum()
         )

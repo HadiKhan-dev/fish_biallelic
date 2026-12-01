@@ -25,7 +25,8 @@ class FixedKModelParameters:
     unknown_copy_penalty: nats charged per unknown copy at every observed site (lambda).
     snps_per_bin: sites per bin of the switching Viterbi cost (one bin per site when a block has
         at most this many discovery sites).
-    switch_penalty: nats per switch of a sample's diploid state between adjacent bins.
+    A switch of a sample's diploid state between adjacent bins costs the copying process's cost of a change at the
+    block's bin reset (science.shared.copying; fixed_k.workspace.FixedKWorkspace.switch_cost): no setting.
     max_iterations: coordinate-descent iterations (A step + H step) per fit.
     """
 
@@ -46,16 +47,6 @@ class FixedKModelParameters:
             "provenance": (
                 "Target sites per switching-cost bin (sites); uses one bin per site for short "
                 "blocks."
-            ),
-        },
-    )
-    switch_penalty: float = field(
-        default=10.0,
-        metadata={
-            "units": "nats per state switch between bins",
-            "provenance": (
-                "Cost of a sample diploid-state change between bins (nats per switch); "
-                "discourages within-block switching."
             ),
         },
     )

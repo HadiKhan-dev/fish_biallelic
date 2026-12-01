@@ -221,14 +221,15 @@ class GeneticMapSection:
 @dataclass(frozen=True)
 class AssemblySection:
     read_classes: int = setting(
-        1,
+        3,
         "int",
         "Read-state classes per sample in the final assembly's tail exchange (1, 3, 5, 7 or 9, as in the "
-        "painting). 1 = off, the default. With 3 or more, after founder refinement the assembly prices every "
-        "exchange of two founder rows' tails by how well the cohort's reads fit, carrying each sample's reads "
-        "across neighbouring sites, and undoes a join the reads contradict (a chimeric founder row). For crosses "
-        "sequenced with long reads; its acceptance rule is an empirical hurdle (methods: founder refinement, "
-        "tail exchange). Cost grows as classes squared.",
+        "painting). 3 is the default; 1 switches the move off. With 3 or more, after founder refinement the "
+        "assembly prices every exchange of two founder rows' tails by how well the cohort's reads fit, carrying "
+        "each sample's reads across neighbouring sites, and undoes a join the reads contradict (a chimeric "
+        "founder row). The assembly's objective counts every site as an independent observation; this move is "
+        "where the dependence of a sample's reads across sites enters. Its acceptance rule is an empirical "
+        "hurdle (methods: founder refinement, tail exchange). Cost grows as classes squared.",
         (1, 3, 5, 7, 9),
     )
 

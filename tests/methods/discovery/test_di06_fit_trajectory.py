@@ -45,7 +45,7 @@ def _six_cycle_evidence(bg_offsets=(0.5, 0.5, 0.5)):
         ]
     )
     observed = np.ones((4, 3), dtype=bool)
-    model = FixedKModelParameters(unknown_copy_penalty=1.0, snps_per_bin=10, switch_penalty=10.0)
+    model = FixedKModelParameters(unknown_copy_penalty=1.0, snps_per_bin=10)
     return gl, observed, model
 
 
@@ -69,7 +69,7 @@ def _usage_tie_fixture():
         dtype=np.float64,
     )
     observed = np.ones((3, 2), dtype=bool)
-    model = FixedKModelParameters(unknown_copy_penalty=5.0, snps_per_bin=10, switch_penalty=10.0)
+    model = FixedKModelParameters(unknown_copy_penalty=5.0, snps_per_bin=10)
     h0 = np.array([[0, 0], [0, 1]], dtype=np.int64)
     return gl, observed, model, h0
 
@@ -80,8 +80,8 @@ def _usage_tie_fixture():
 def test_fit_starts_matches_reference_trajectory(seed, k, schedule_reverse):
     rng = np.random.default_rng(100 * seed + k)
     likelihoods, observed = B.random_likelihoods(rng, 10, 12, missing=0.15)
-    model = FixedKModelParameters(unknown_copy_penalty=0.5, snps_per_bin=4, switch_penalty=5.0)
-    workspace = prepare_workspace(likelihoods, observed, model)
+    model = FixedKModelParameters(unknown_copy_penalty=0.5, snps_per_bin=4)
+    workspace = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET)
     starts = [B.distinct_rows(rng, k, 12) for _ in range(4)]
 
     results = fit_starts(workspace, starts, max_iterations=25, schedule_reverse=schedule_reverse)
@@ -99,7 +99,7 @@ def test_fit_starts_matches_reference_trajectory(seed, k, schedule_reverse):
 def test_zero_max_iterations_is_assignment_only(rng):
     likelihoods, observed = B.random_likelihoods(rng, 8, 10, missing=0.1)
     model = FixedKModelParameters()
-    workspace = prepare_workspace(likelihoods, observed, model)
+    workspace = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET)
     start = B.distinct_rows(rng, 2, 10)
 
     (result,) = fit_starts(workspace, [start], max_iterations=0)
@@ -109,7 +109,7 @@ def test_zero_max_iterations_is_assignment_only(rng):
         start,
         model.unknown_copy_penalty,
         model.snps_per_bin,
-        model.switch_penalty,
+        workspace.switch_cost(len(start)),
         workspace.quanta.sample,
     )
     np.testing.assert_array_equal(result[0], start)
@@ -122,7 +122,7 @@ def test_zero_max_iterations_is_assignment_only(rng):
 
 def test_trajectory_cap_stops_at_max_iterations_without_certifying():
     gl, observed, model = _six_cycle_evidence()
-    workspace = prepare_workspace(gl, observed, model)
+    workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
     start = np.array([[1, 0, 0]], dtype=np.int64)
 
     for limit, expected_row in [(1, [1, 1, 0]), (2, [0, 1, 0]), (3, [0, 1, 1])]:
@@ -142,7 +142,7 @@ def test_trajectory_cap_stops_at_max_iterations_without_certifying():
 
 def test_cycle_returns_first_visited_tied_best_state_unconverged():
     gl, observed, model = _six_cycle_evidence(bg_offsets=(0.5, 0.5, 0.5))
-    workspace = prepare_workspace(gl, observed, model)
+    workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
     start = np.array([[1, 0, 0]], dtype=np.int64)
 
     (result,) = fit_starts(workspace, [start], max_iterations=20)
@@ -164,7 +164,7 @@ def test_cycle_returns_first_visited_tied_best_state_unconverged():
 def test_cycle_returns_unique_best_state_independent_of_limit_parity(limit):
     # Breaking the 3-way symmetry makes [1, 1, 0] strictly lowest-NLL in the 6-cycle by >= 0.1 nats.
     gl, observed, model = _six_cycle_evidence(bg_offsets=(0.4, 0.5, 0.6))
-    workspace = prepare_workspace(gl, observed, model)
+    workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
     for start_row in ([1, 0, 0], [0, 1, 0], [0, 0, 1]):
         start = np.array([start_row], dtype=np.int64)
         (result,) = fit_starts(workspace, [start], max_iterations=limit)
@@ -175,7 +175,7 @@ def test_cycle_returns_unique_best_state_independent_of_limit_parity(limit):
 
 def test_usage_tie_row_order_changes_single_schedule_trajectory():
     gl, observed, model, h0 = _usage_tie_fixture()
-    workspace = prepare_workspace(gl, observed, model)
+    workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
 
     (forward_a,) = fit_starts(workspace, [h0], max_iterations=10, schedule_reverse=False)
     (forward_b,) = fit_starts(workspace, [h0[::-1]], max_iterations=10, schedule_reverse=False)
@@ -190,7 +190,7 @@ def test_usage_tie_row_order_changes_single_schedule_trajectory():
 
 def test_fit_families_carries_both_usage_schedules_only_when_tied():
     gl, observed, model, h0 = _usage_tie_fixture()
-    workspace = prepare_workspace(gl, observed, model)
+    workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
 
     (family,) = fit_families(workspace, [h0], max_iterations=10)
     assert len(family) == 2
@@ -204,7 +204,7 @@ def test_fit_families_carries_both_usage_schedules_only_when_tied():
     }
 
     # Reordering input rows to fit_families canonicalises the start and yields the exact same family.
-    ws2 = prepare_workspace(gl, observed, model)
+    ws2 = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
     (family_perm,) = fit_families(ws2, [h0[::-1]], max_iterations=10)
     assert [panel_key(item[0]) for item in family_perm] == keys
 
@@ -214,7 +214,7 @@ def test_fit_families_skips_second_schedule_without_usage_tie():
     gl, observed, model, h0 = _usage_tie_fixture()
     gl_untied = np.concatenate([gl, gl[:1]], axis=0)
     obs_untied = np.ones((4, 2), dtype=bool)
-    workspace = prepare_workspace(gl_untied, obs_untied, model)
+    workspace = prepare_workspace(gl_untied, obs_untied, model, bin_reset=B.BIN_RESET)
 
     (family,) = fit_families(workspace, [h0], max_iterations=10)
     assert len(family) == 1

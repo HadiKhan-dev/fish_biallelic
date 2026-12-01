@@ -7,6 +7,7 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from haplotype_reconstruction.contracts.assembly import JoinInputs
+from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.science.assembly.count_rule.geometry import RowGeometry
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.join.alternatives import observed_plateau_family
@@ -56,6 +57,7 @@ def make_search(dosages=((0, 0),) * 6 + ((2, 2),) * 6, *, paths=PATHS, runner=No
         count_rule_config=CountRuleParameters(),
         cost_scale=0.2,
         linkage=linkage,
+        genetic_map=ChromosomeGeneticMap("contig"),
     )
 
 

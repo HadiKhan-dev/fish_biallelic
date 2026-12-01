@@ -55,10 +55,10 @@ def test_per_sample_cost_matches_the_documented_emissions(penalty, sites, snps_p
     model = replace(FixedKModelParameters(), unknown_copy_penalty=penalty, snps_per_bin=snps_per_bin)
     likelihoods, observed = B.random_likelihoods(rng, 7, sites, missing=0.2)
     rows = rng.integers(0, 2, (k, sites)).astype(np.int64)
-    workspace = prepare_workspace(likelihoods, observed, model)
+    workspace = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET)
     assignments, cost, slots = assign(workspace, rows)
     expected = B.ref_assign(
-        likelihoods, observed, rows, penalty, snps_per_bin, model.switch_penalty, workspace.quanta.sample
+        likelihoods, observed, rows, penalty, snps_per_bin, workspace.switch_cost(k), workspace.quanta.sample
     )
     np.testing.assert_allclose(cost, expected[1], **COST)
     np.testing.assert_array_equal(assignments, expected[0])
@@ -70,11 +70,11 @@ def test_missing_cells_contribute_zero(rng, config):
     observed[2] = False
     likelihoods[2] = 1.0 / 3.0
     rows = rng.integers(0, 2, (3, 14)).astype(np.int64)
-    base = assign(prepare_workspace(likelihoods, observed, config.model), rows, with_ties=True)
+    base = assign(prepare_workspace(likelihoods, observed, config.model, bin_reset=B.BIN_RESET), rows, with_ties=True)
     noisy = likelihoods.copy()
     noise = rng.uniform(1e-4, 1.0, noisy.shape)
     noisy[~observed] = (noise / noise.sum(axis=2, keepdims=True))[~observed]
-    moved = assign(prepare_workspace(noisy, observed, config.model), rows, with_ties=True)
+    moved = assign(prepare_workspace(noisy, observed, config.model, bin_reset=B.BIN_RESET), rows, with_ties=True)
     for left, right in zip(base, moved, strict=True):
         # Identical tables by construction (unobserved cells never enter): exact equality.
         np.testing.assert_array_equal(left, right)
@@ -91,7 +91,7 @@ def test_h_step_costs_are_capped_at_the_all_unknown_cost(config):
     likelihoods = np.vstack([confident[None, None, :], np.tile(weak, (4, 1, 1))])
     likelihoods /= likelihoods.sum(axis=2, keepdims=True)
     observed = np.ones((5, 1), dtype=bool)
-    workspace = prepare_workspace(likelihoods, observed, config.model)
+    workspace = prepare_workspace(likelihoods, observed, config.model, bin_reset=B.BIN_RESET)
     rows = np.zeros((1, 1), dtype=np.int64)
     assignments = np.zeros((5, 2), dtype=np.int64)
     mask = assignment_tie_mask(assignments, 1)
@@ -113,7 +113,7 @@ def test_unknown_partner_costs_are_capped_too(config):
     likelihoods = np.array([[[1e-9, 1e-9, 1.0]]] + [[[0.4, 0.3, 0.3]]] * 3)
     likelihoods /= likelihoods.sum(axis=2, keepdims=True)
     observed = np.ones((4, 1), dtype=bool)
-    workspace = prepare_workspace(likelihoods, observed, config.model)
+    workspace = prepare_workspace(likelihoods, observed, config.model, bin_reset=B.BIN_RESET)
     rows = np.ones((1, 1), dtype=np.int64)
     assignments = np.array([[0, 1], [0, 0], [0, 0], [0, 0]])
     mask = assignment_tie_mask(assignments, 1)

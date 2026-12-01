@@ -53,7 +53,8 @@ The sections below identify semantic units, not separately configurable pipeline
 ## ob01 Strict fits and the one-rate estimate
 
 Fit every pilot block with all cells at the strict outlier rate, decode each sample's Viterbi path under discovery's
-binned switching model, and on the decoded known-state cells of each sample block sum log[(1 - e) P + e B] over the
+binned switching model (a change between bins at the [copying process](genetic_map.md#cp01)'s cost, without the path
+divisor of the fit), and on the decoded known-state cells of each sample block sum log[(1 - e) P + e B] over the
 rate grid (P the decoded state's likelihood against the misread projection of the raw GLs, B the raw cohort likelihood), one unit per sample block. The
 run's rate is the maximum of the units' sum, refined between the grid maximum's neighbours by the vertex in log e of
 the parabola through the three grid points (clipped to the neighbours' bracket; ties to the smaller rate), at least

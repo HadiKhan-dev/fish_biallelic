@@ -119,8 +119,9 @@ def build_graph(
     The initial selection has no context. L1 and L2 contexts consume the previous
     round. Final assembly consumes L2 and releases its founder-view workspace.
     Caller-supplied export/report nodes carry their own declared dependencies.
-    With ``adopt_rate`` (rate_estimate = adopt) the working map is a relatedness product (rl20): each contig's initial selection, the first
-    map consumer of its chain, also consumes relatedness. Without it no map consumer waits for relatedness.
+    With ``adopt_rate`` (rate_estimate = adopt) the working map is a relatedness product (rl20): each contig's
+    discovery, the first map consumer of its chain, and its initial selection also consume relatedness. Without it
+    no map consumer waits for relatedness.
     """
     order = tuple(contigs)
     if len(set(order)) != len(order) or "run" in order:
@@ -137,7 +138,8 @@ def build_graph(
     piloted = tuple(c for c in order if c in analysis.included)
     evidence_keys = tuple(_key("evidence", e) for e in piloted)
     for c in piloted:
-        nodes.append(Node(_key("observation_fits", c), evidence_keys))
+        # The pilot prices discovery's switch between bins on the configured map (it runs before relatedness).
+        nodes.append(Node(_key("observation_fits", c), evidence_keys, (f"map:{c}",)))
     observation = _key("observation")
     nodes.append(Node(observation, tuple(_key("observation_fits", c) for c in piloted)))
     relatedness = _key("relatedness")
@@ -150,7 +152,9 @@ def build_graph(
         maps = (f"map:{c}",)
         nodes.extend(
             (
-                Node(discovery, (ev, observation)),
+                # Discovery prices a switch between bins on the working map (science.discovery.run.block_bin_reset): it is
+                # the first map consumer of the contig's chain.
+                Node(discovery, (ev, observation, relatedness) if adopt_rate else (ev, observation), maps),
                 Node(initial, (discovery, ev, relatedness) if adopt_rate else (discovery, ev), maps),
                 Node(context1, (initial, ev), maps),
                 Node(l1, (discovery, initial, context1), maps),

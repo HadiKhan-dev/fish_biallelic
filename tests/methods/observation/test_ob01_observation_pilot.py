@@ -455,7 +455,7 @@ def test_ob01_pilot_fit_uninformative_returns_empty():
         loo_frequencies=None,
     )
     obs = ObservationParameters(grid_points=9)
-    fit = pilot_fit(block_evidence(ce, 0), DiscoveryParameters(), obs)
+    fit = pilot_fit(block_evidence(ce, 0), DiscoveryParameters(), obs, bin_reset=1e-4)
     assert fit.block == 0
     assert fit.cells == 0
     assert fit.rows == 0

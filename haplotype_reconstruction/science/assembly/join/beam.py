@@ -37,6 +37,7 @@ from haplotype_reconstruction.contracts.panels import ComponentPanel
 from haplotype_reconstruction.contracts.roles import record_field
 from haplotype_reconstruction.core import ties
 from haplotype_reconstruction.core.ties import count_vector_classes, motion, quantum
+from haplotype_reconstruction.science.shared.parameters import COPYING_RATE
 
 from ..linker.em import Transitions
 from ..orders import path_class_order, path_codes
@@ -492,13 +493,15 @@ def endpoint_beam(
     return _ordered_archive(archive, num_blocks, tie_settings=tie_settings)
 
 
-def max_gap(blocks: Sequence[ComponentPanel], genetic_map, gap_horizon_scale, tolerance) -> int:
+def max_gap(blocks: Sequence[ComponentPanel], genetic_map, tolerance) -> int:
     """The beam's (and linker's) maximum transition gap of a batch at levels >= 2 (the span-based horizon).
 
-    scaled span = mean component span in Morgans x gap_horizon_scale (the map's interval
-    distance when available, else span bp x fallback rate). The search horizon is
-    max(1, 1 + floor(tolerance / scaled span)); all blocks when the scaled span is zero,
-    1 when no component spans two sites. This is a proposal limit, not a copying rate.
+    A homologue changes ancestry COPYING_RATE times per Morgan (science.shared.copying), so a mean component holds
+    COPYING_RATE x its mean span in Morgans expected resets (the map's interval distance when available, else span
+    bp x fallback rate). Transitions may skip components while the expected resets inside the skipped components
+    stay within ``tolerance``: max(1, 1 + floor(tolerance / expected resets per component)); all blocks when the
+    expectation is zero, 1 when no component spans two sites. The rule reads the mean span of the batch's components
+    and not the physical gaps between them. It limits proposals; accepted joins are scored by the join objective.
     """
     spans = [block.positions[-1] - block.positions[0] for block in blocks if len(block.positions) > 1]
     if not spans:
@@ -509,12 +512,12 @@ def max_gap(blocks: Sequence[ComponentPanel], genetic_map, gap_horizon_scale, to
             for block in blocks
             if len(block.positions) > 1
         ]
-        scaled_span = np.mean(morgans) * gap_horizon_scale
+        expected_changes = np.mean(morgans) * COPYING_RATE
     else:
-        scaled_span = np.mean(spans) * genetic_map.fallback_rate_per_bp * gap_horizon_scale
-    if scaled_span <= 0:
+        expected_changes = np.mean(spans) * genetic_map.fallback_rate_per_bp * COPYING_RATE
+    if expected_changes <= 0:
         return len(blocks)
-    return max(1, 1 + int(math.floor(tolerance / scaled_span)))
+    return max(1, 1 + int(math.floor(tolerance / expected_changes)))
 
 
 __all__ = ["CartesianBeamFamily", "path_linkage", "endpoint_beam", "max_gap"]

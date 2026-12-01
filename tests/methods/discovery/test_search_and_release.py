@@ -57,7 +57,7 @@ def test_cavity_refresh_prefers_nearest_count_and_charges_only_a_novel_score(mon
     gl, observed = _strong_ref()
     config = DiscoveryParameters()
     config = replace(config, search=replace(config.search, exact_score_backstop_base=1, exact_score_backstop_per_founder=0))
-    state = SearchState(gl, observed, config)
+    state = SearchState(gl, observed, config, bin_reset=builders.BIN_RESET)
     one = _panel([np.zeros(8, dtype=int)], cost=4.0)
     two = _panel([np.zeros(8, dtype=int), np.ones(8, dtype=int)], cost=5.0,
                  assignments=((0, 0), (0, 0), (0, 0), (1, 1)))
@@ -82,7 +82,7 @@ def test_cavity_refresh_prefers_nearest_count_and_charges_only_a_novel_score(mon
 @pytest.mark.method_unit("di23")
 def test_other_counts_can_bridge_the_score_class_but_only_selected_count_wins():
     gl, observed = _strong_ref()
-    state = SearchState(gl, observed, DiscoveryParameters())
+    state = SearchState(gl, observed, DiscoveryParameters(), bin_reset=builders.BIN_RESET)
     q = state.quanta.nll
 
     def score(rows, value):
@@ -106,7 +106,7 @@ def test_expansion_backstop_preserves_the_incumbent_and_reports_ranked_omission(
     gl, observed = _strong_ref()
     base = DiscoveryParameters()
     cfg = replace(base, search=replace(base.search, expansion_backstop_base=1, expansion_backstop_per_founder=0))
-    searched = _search(gl, observed, cfg)
+    searched = _search(gl, observed, cfg, bin_reset=builders.BIN_RESET)
     assert searched.selected is not None and searched.selected.k == 1
     assert_array_equal(searched.selected.haplotypes, np.zeros((1, 8), dtype=int))
     summary = searched.summary
@@ -165,23 +165,24 @@ def test_checked_block_receipt_resumes_and_binds_evidence_and_observation(tmp_pa
     evidence = builders.block_evidence(gl, observed)
     config = DiscoveryParameters()
     inputs = dict(contig="c1", blocks=1, evidence_identity="evidence-v1", observation_identity="obs-v1",
-                  numerical_policy=NumericalPolicy.current(), ties=tasks._DEFAULT_TIES)
+                  map_identity="map-v1", numerical_policy=NumericalPolicy.current(), ties=tasks._DEFAULT_TIES)
     ids = records.identities(config, **inputs)
     assert ids != records.identities(config, **{**inputs, "observation_identity": "obs-v2"})
     assert ids != records.identities(config, **{**inputs, "evidence_identity": "evidence-v2"})
+    assert ids != records.identities(config, **{**inputs, "map_identity": "map-v2"})  # the working map prices a switch
     file = CheckpointFile(tmp_path / "c1.ckpt", name="c1", kind="contig")
     key = records.block_key(0)
     tasks.publish_plan(file, ids[records.PLAN], 1)
-    first = tasks.execute_block(file, ids[key], evidence, config, outlier_rate=0.0)
+    first = tasks.execute_block(file, ids[key], evidence, config, outlier_rate=0.0, bin_reset=builders.BIN_RESET)
     assert first is not None
     assert resume(file, records.diagnostic_key(0), ids[key]) is not None
     receipts = tasks.complete_contig_receipt(file, "c1", ids)
     assert set(receipts.values()) == set(ids.values())
     monkeypatch.setattr(tasks, "discover_block", lambda *a, **kw: pytest.fail("the completed block was recomputed"))
-    resumed = tasks.execute_block(file, ids[key], evidence, config, outlier_rate=0.0)
+    resumed = tasks.execute_block(file, ids[key], evidence, config, outlier_rate=0.0, bin_reset=builders.BIN_RESET)
     assert_array_equal(resumed.calls, first.calls)
     with pytest.raises(CheckpointMismatch):
-        tasks.execute_block(file, "different-identity", evidence, config, outlier_rate=0.0)
+        tasks.execute_block(file, "different-identity", evidence, config, outlier_rate=0.0, bin_reset=builders.BIN_RESET)
 
 
 @pytest.mark.method_unit("di29")
@@ -190,8 +191,8 @@ def test_convention_reversal_and_census_keep_a_clear_founder_call():
     evidence = builders.block_evidence(gl, observed, sample_ids=("x", "b", "a", "d"))
     config = DiscoveryParameters(release=ReleaseRuleParameters(min_supporters=2, min_call_probability=0.85))
     collector = BlockDiagnostics(DiagnosticOptions(clique_statistics=True))
-    default = discover_block(evidence, config, outlier_rate=0.0)
-    reverse = discover_block(evidence, config, outlier_rate=0.0, reverse=True, diagnostics=collector)
+    default = discover_block(evidence, config, outlier_rate=0.0, bin_reset=builders.BIN_RESET)
+    reverse = discover_block(evidence, config, outlier_rate=0.0, reverse=True, diagnostics=collector, bin_reset=builders.BIN_RESET)
     assert default is not None and reverse is not None
     assert_array_equal(default.calls, np.zeros((1, 8), dtype=np.int8))
     assert_array_equal(reverse.calls, default.calls)

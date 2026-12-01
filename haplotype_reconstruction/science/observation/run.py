@@ -20,6 +20,7 @@ from ..discovery.api import BlockEvidence, discover_block
 from ..discovery.parameters import DiscoveryParameters
 from .estimate import rate_grid
 from .parameters import ObservationParameters
+from ..shared.copying import switch_cost
 from ..shared.observation import background_likelihoods
 from .pilot import decode_units
 
@@ -44,13 +45,16 @@ def pilot_fit(
     discovery: DiscoveryParameters,
     observation: ObservationParameters,
     *,
+    bin_reset: float,
     reverse: bool = False,
     keep: tuple[str, ...] = (),
     threads: ThreadSource = 1,
     map_work=map,
 ) -> PilotFit:
     """The strict fit of one block at ``observation.strict_outlier_rate``, decoded under discovery's binned switching
-    model (science.observation.pilot.decode_units)."""
+    model (science.observation.pilot.decode_units). ``bin_reset``: the block's reset probability between discovery's
+    switching bins (science.discovery.run.block_bin_reset): the fit charges discovery's cost at it, the decode the
+    copying cost without the path divisor."""
     grid = rate_grid(observation.grid_low, observation.grid_high, observation.grid_points)
     empty = PilotFit(evidence.block, np.zeros((0, len(grid))), np.zeros(len(grid)), 0)
     if not evidence.informative or evidence.cohort is None:
@@ -60,6 +64,7 @@ def pilot_fit(
         evidence,
         discovery,
         outlier_rate=rate,
+        bin_reset=bin_reset,
         allele_misread=observation.allele_misread,
         reverse=reverse,
         keep=keep,
@@ -79,7 +84,12 @@ def pilot_fit(
         np.asarray(fitted.latent, np.int8),
         snps_per_bin=discovery.model.snps_per_bin,
         unknown_penalty=discovery.model.unknown_copy_penalty,
-        switch_penalty=discovery.model.switch_penalty,
+        # The decode estimates a rate, it does not choose between panels: it charges the copying process's cost of a
+        # change itself (a copy choosing among the fitted rows and the unknown copy), without the path divisor of
+        # discovery's fit. At the fit's cost the decode absorbs fewer discordant cells in a change of state and the
+        # estimate about doubles, away from the painting calibration's later estimates on known-truth designs
+        # (lab429, release 4.29).
+        switch_penalty=switch_cost(bin_reset, rows + 1),
         decode_rate=rate,
         allele_misread=observation.allele_misread,
         grid=grid,

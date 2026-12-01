@@ -86,7 +86,7 @@ def test_initial_bank_deduplicates_rows_but_keeps_distinct_start_mass():
     gl, observed = _ref_evidence(4, 3)
     start = np.array([a, b, a])
     starts, rows, summary = bank.candidate_bank(
-        gl, observed, start, (), DiscoveryParameters(), CandidateBankParameters(), reverse=False,
+        gl, observed, start, (), DiscoveryParameters(), CandidateBankParameters(), reverse=False, bin_reset=1e-4,
         alternatives=(start[::-1], np.array([b, a, b])),
     )
     assert len(starts) == 2 and summary is None
@@ -117,7 +117,7 @@ def test_bank_uses_each_releases_own_latent_row_and_deduplicates_complete_starts
     chosen = [SimpleNamespace(haplotypes=np.array([[1, 1, 0]]))]
     monkeypatch.setattr(bank, "_bic_search", lambda *args, **kwargs: (chosen, ((called, latent), (called, latent)), "BIC"))
     starts, rows, summary = bank.candidate_bank(
-        gl, observed, own, (called,), DiscoveryParameters(), CandidateBankParameters(), reverse=False,
+        gl, observed, own, (called,), DiscoveryParameters(), CandidateBankParameters(), reverse=False, bin_reset=1e-4,
     )
     assert summary == "BIC"
     assert len(starts) == 1
