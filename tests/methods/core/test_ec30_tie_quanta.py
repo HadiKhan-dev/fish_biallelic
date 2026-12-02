@@ -81,16 +81,22 @@ def test_block_quanta_are_built_once_per_scale():
         assert getattr(floors, kind) == ties.QUANTUM_KINDS[kind][0]
 
 
-@pytest.mark.parametrize("penalty", [0.0, 0.7])
-def test_block_scale_is_the_null_nll_over_observed_cells(rng, penalty):
+@pytest.mark.parametrize("fair", [True, False])
+def test_block_scale_is_the_null_nll_over_observed_cells(rng, fair):
     gl = np.exp(rng.normal(0.0, 3.0, size=(7, 30, 3)))
-    gl[0, 0] = 0.0  # a cell with no likelihood: floored at the smallest positive double, not infinite
+    gl[0, 0] = 0.0  # a cell with no likelihood: floored at 1e-300, not infinite
+    gl[1, 0] = [4e-300, 0.0, 1.0]  # a raw zero beside a positive value: the floor applies before mixing
     observed = rng.random((7, 30)) > 0.3
     observed[0, 0] = True
-    maximum = np.maximum(gl.max(axis=2), np.finfo(np.float64).tiny)
-    want = float(np.sum(-np.log(maximum)[observed])) + 2.0 * penalty * observed.sum()
-    # a sum of ~150 terms of O(1-700) nats: 1e-12 relative is above summation-order drift
-    np.testing.assert_allclose(ties.block_scale(gl, observed, penalty), want, rtol=1e-9)
+    observed[1, 0] = True
+    # cohort homozygote shares (q0, q2) per cell: the fair allele law (1/4, 1/4) or arbitrary shares
+    cohort = np.full((7, 30, 2), 0.25) if fair else np.ascontiguousarray(rng.dirichlet((2.0, 2.0, 2.0), (7, 30))[..., [0, 2]])
+    q0, q2 = cohort[..., 0], cohort[..., 1]
+    floored = np.maximum(gl, 1e-300)  # the fit's floors: each genotype likelihood, then the cell's mixture
+    mixture = q0 * floored[..., 0] + (1.0 - q0 - q2) * floored[..., 1] + q2 * floored[..., 2]
+    want = float(np.sum(-np.log(np.maximum(mixture, 1e-300))[observed]))
+    # a sum of ~150 terms of O(1-700) nats: 1e-9 relative is far above summation-order drift
+    np.testing.assert_allclose(ties.block_scale(gl, observed, cohort), want, rtol=1e-9)
     assert gl[0, 0].tolist() == [0.0, 0.0, 0.0]  # inputs unchanged
 
 

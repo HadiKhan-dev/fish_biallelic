@@ -166,7 +166,7 @@ def component_model(
     before label continuity unless ``emission_sink`` retains the read-state batches for decoding.
     ``fit_workspace_bytes`` limits the forward history when coalescing compiled actions."""
     n_samples = likelihoods.shape[0]
-    states = build_states(panel.positions, panel.inference, panel.kept)
+    states = build_states(panel.positions, panel.inference, panel.kept, panel.cohort_alt)
     bins = build_bins(states.positions, config.snps_per_bin, config.reference_snps_per_bin)
     if bins.n_bins == 0:
         return None
@@ -228,6 +228,7 @@ def component_model(
         error_capable(states),
         edge_morgans(bins.centers, genetic_map),
         config, site_correlation=site_correlation, final_likelihood=final_likelihood,
+        edge_bp=np.diff(np.asarray(bins.centers, dtype=np.float64)),
     )
 
 
@@ -307,7 +308,7 @@ def release_component(
 
 def decoding_grid(panel, config):
     """Construct the component's state and bin axes before decoding."""
-    states = build_states(panel.positions, panel.inference, panel.kept)
+    states = build_states(panel.positions, panel.inference, panel.kept, panel.cohort_alt)
     bins = build_bins(states.positions, config.snps_per_bin, config.reference_snps_per_bin)
     if states.n_states > MAXIMUM_MASK_STATES:
         raise InvariantError(f"painting interval masks require S <= {MAXIMUM_MASK_STATES}; got {states.n_states}")
@@ -322,8 +323,8 @@ def decoding_model(states, bins, evidence_sites, genetic_map, model):
         edge_morgans(bins.centers, genetic_map),
         n_states,
         model.rate,
-        error_entry=model.entry,
-        error_exit=model.exit,
+        error_share=model.share,
+        error_rate=model.error_rate,
         site_correlation=model.site_correlation,
     )
     local_keys = local_allele_keys(states.named_alleles, bins)

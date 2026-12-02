@@ -21,7 +21,7 @@ def _inputs(seed, capable, n_samples=3, n_bins=9, spread=3.0):
     n_labels = len(capable)
     raw = rng.normal(0.0, spread, size=(n_samples, n_labels * n_labels, n_bins))
     raw = 0.5 * (raw + raw.reshape(n_samples, n_labels, n_labels, n_bins).swapaxes(1, 2).reshape(raw.shape))
-    theta = rng.uniform(0.01, 0.3, size=n_bins - 1)
+    theta = B.random_transition(rng, n_labels, n_bins - 1)  # reset process with a random destination law
     return raw, theta
 
 
@@ -47,11 +47,12 @@ def test_track_state_layout():
 def test_initial_law_is_the_stationary_fidelity_law():
     capable = np.array([1, 0, 1, 0])
     tracks = fidelity.track_states(capable)
-    a, b = 0.02, 0.3
-    initial = fidelity.initial_log(tracks, capable, a, b)
-    error = a / (a + b)
+    error = 0.02 / (0.02 + 0.3)  # the stationary error share
+    destination = np.array([0.3, 0.25, 0.4, 0.05])  # BACKGROUND last
+    initial = fidelity.initial_log(tracks, capable, error, destination)
     np.testing.assert_allclose(
-        initial, np.log([1 - error, 1.0, 1 - error, 1.0, error, error]), rtol=1e-9, atol=1e-10
+        initial, np.log([1 - error, 1.0, 1 - error, 1.0, error, error]) + np.log(destination[tracks.labels]),
+        rtol=1e-9, atol=1e-10,
     )
 
 
@@ -77,7 +78,8 @@ def test_forward_backward_matches_dense_reference(capable, seed):
     a, b = 0.03, 0.25
     tracks = fidelity.track_states(capable)
     out = fidelity.chain_statistics(
-        fidelity.structured_emissions(raw, tracks), tracks, capable, theta, a, b, np.ones(raw.shape[0], bool),
+        fidelity.structured_emissions(raw, tracks), tracks, capable, *B.chain_args(theta, a, b, len(capable)),
+        np.ones(raw.shape[0], bool), B.destination_of(theta, len(capable)),
         want_masses=True, label_masses=True, bin_likelihood=True,
     )
     changes, log_likelihood, masses, bin_terms = out[0], out[9], out[10], out[11]
@@ -115,7 +117,7 @@ def test_emission_masses_map_error_tracks_to_background():
     tracks = fidelity.track_states(capable)
     emissions = fidelity.structured_emissions(raw, tracks)
     eligible = np.ones(raw.shape[0], bool)
-    *_, labelled = fidelity.chain_statistics(emissions, tracks, capable, theta, 0.03, 0.25, eligible,
+    *_, labelled = fidelity.chain_statistics(emissions, tracks, capable, *B.chain_args(theta, 0.03, 0.25, len(capable)), eligible, B.destination_of(theta, len(capable)),
                                              want_masses=False, emission_masses=True)
     n_labels = 3
     for sample in range(raw.shape[0]):
@@ -134,8 +136,8 @@ def test_samples_are_independent_and_ineligible_samples_are_empty():
     tracks = fidelity.track_states(capable)
     emissions = fidelity.structured_emissions(raw, tracks)
     eligible = np.array([True, False, True, True])
-    batch = fidelity.chain_statistics(emissions, tracks, capable, theta, 0.03, 0.25, eligible, want_masses=True)
-    alone = fidelity.chain_statistics(emissions[2:3], tracks, capable, theta, 0.03, 0.25, np.ones(1, bool),
+    batch = fidelity.chain_statistics(emissions, tracks, capable, *B.chain_args(theta, 0.03, 0.25, len(capable)), eligible, B.destination_of(theta, len(capable)), want_masses=True)
+    alone = fidelity.chain_statistics(emissions[2:3], tracks, capable, *B.chain_args(theta, 0.03, 0.25, len(capable)), np.ones(1, bool), B.destination_of(theta, len(capable)),
                                       want_masses=True)
     for index in (0, 9, 10):
         # A sample's arithmetic does not depend on the other samples of its batch (same kernel, same order).
@@ -150,12 +152,12 @@ def test_scaling_is_consistent_across_bins():
     raw, theta = _inputs(6, capable, n_samples=1)
     tracks = fidelity.track_states(capable)
     eligible = np.ones(1, bool)
-    base = fidelity.chain_statistics(fidelity.structured_emissions(raw, tracks), tracks, capable, theta, 0.05,
-                                     0.3, eligible, want_masses=True)
+    base = fidelity.chain_statistics(fidelity.structured_emissions(raw, tracks), tracks, capable,
+                                     *B.chain_args(theta, 0.05, 0.3, len(capable)), eligible, B.destination_of(theta, len(capable)), want_masses=True)
     shifted = raw.copy()
     shifted[:, :, 4] += 250.0
-    moved = fidelity.chain_statistics(fidelity.structured_emissions(shifted, tracks), tracks, capable, theta, 0.05,
-                                      0.3, eligible, want_masses=True)
+    moved = fidelity.chain_statistics(fidelity.structured_emissions(shifted, tracks), tracks, capable,
+                                      *B.chain_args(theta, 0.05, 0.3, len(capable)), eligible, B.destination_of(theta, len(capable)), want_masses=True)
     np.testing.assert_allclose(moved[9][0] - base[9][0], 250.0, rtol=0, atol=1e-8)
     np.testing.assert_allclose(moved[10], base[10], rtol=0, atol=1e-10)
     np.testing.assert_allclose(moved[0], base[0], rtol=0, atol=1e-10)
@@ -165,7 +167,7 @@ def test_scaling_is_consistent_across_bins():
 def test_decoded_labels_never_include_error_states(reverse):
     capable = np.array([1, 1, 0])
     raw, theta = _inputs(7, capable)
-    model = fidelity.ChainModel(rate=1.0, entry=0.05, exit=0.3, site_correlation=0.0, theta=theta)
+    model = B.chain_model(theta, 0.05, 0.3, len(capable))
     paths = fidelity.label_paths(raw, model, capable, reverse=reverse)
     assert paths.shape == (raw.shape[0], 2, raw.shape[2])
     assert paths.min() >= 0 and paths.max() < len(capable)

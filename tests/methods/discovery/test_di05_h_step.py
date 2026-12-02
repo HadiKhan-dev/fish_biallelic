@@ -45,7 +45,7 @@ def tie_prone_case(seed, k=3, sites=12):
 def test_sweep_matches_the_documented_gauss_seidel_rule(seed, schedule_reverse, threads):
     likelihoods, observed, rows, assignments, mask = tie_prone_case(seed)
     expected, expected_changes = B.ref_update(
-        likelihoods, observed, rows, mask, MODEL.unknown_copy_penalty, 2.0**-12, schedule_reverse
+        likelihoods, observed, rows, mask, None, 2.0**-12, schedule_reverse
     )
     workspace = prepare_workspace(likelihoods, observed, MODEL, threads=threads, bin_reset=B.BIN_RESET)
     assert workspace.quanta.h_step == 2.0**-12
@@ -70,7 +70,7 @@ def test_singleton_sweep_matches_the_documented_rule(seed):
     singleton = assignment_tie_mask(assignments, 4)
     updated = rows.copy()
     changes = update_founders(workspace, updated, assignments, singleton)
-    expected, expected_changes = B.ref_update(likelihoods, observed, rows, singleton, 0.5, workspace.quanta.h_step)
+    expected, expected_changes = B.ref_update(likelihoods, observed, rows, singleton, None, workspace.quanta.h_step)
     np.testing.assert_array_equal(updated, expected)
     assert changes == expected_changes
 

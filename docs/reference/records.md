@@ -1432,12 +1432,11 @@ Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconst
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
 | `n_states` | `int` | state | () | 1 | int | True | `required` |
-| `log_same` | `NDArray[np.float64]` | state | ('B-1',) | nats | float64 | True | `required` |
-| `log_one` | `NDArray[np.float64]` | state | ('B-1',) | nats | float64 | True | `required` |
-| `log_two` | `NDArray[np.float64]` | state | ('B-1',) | nats | float64 | True | `required` |
+| `reset` | `NDArray[np.float64]` | state | ('B-1',) | probability | float64 | True | `required` |
+| `destination` | `NDArray[np.float64]` | state | ('S',) | probability | float64 | True | `required` |
 | `switch_rate` | `float` | state | () | Morgan^-1 | float64 | True | `0.0` |
-| `error_entry` | `float` | state | () | probability | float64 | True | `0.0` |
-| `error_exit` | `float` | state | () | probability | float64 | True | `0.0` |
+| `error_share` | `float` | state | () | probability | float64 | True | `0.0` |
+| `error_rate` | `float` | state | () | per bp | float64 | True | `0.0` |
 | `site_correlation` | `float` | state | () | 1 | float | True | `0.0` |
 
 ## painting.ComponentPainting
@@ -1505,7 +1504,7 @@ Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconst
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
 | `__payload_custom__` | `ClassVar[bool]` | — | () | 1 | See type | True | `True` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
+| `schema` | `int` | diagnostic | () | 1 | int | True | `PAINTING_SCHEMA` |
 | `contig` | `str` | obs | () | 1 | str | True | `required` |
 | `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | True | `required` |
 | `components` | `tuple[ComponentPainting, ...]` | call | ('C',) | 1 | ComponentPainting | True | `required` |
@@ -1535,7 +1534,7 @@ Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconst
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
+| `schema` | `int` | diagnostic | () | 1 | int | True | `PAINTING_SUMMARY_SCHEMA` |
 | `contig` | `str` | report | () | 1 | str | True | `required` |
 | `samples` | `int` | report | () | 1 | int | True | `required` |
 | `components` | `tuple[ComponentShape, ...]` | report | () | 1 | tuple[ComponentShape, ...] | True | `required` |
@@ -1636,6 +1635,7 @@ Source: [haplotype_reconstruction/contracts/panels.py](../../haplotype_reconstru
 | `break_before` | `str &#124; None` | call | () | 1 | str &#124; None | False | `None` |
 | `break_after` | `str &#124; None` | call | () | 1 | str &#124; None | False | `None` |
 | `count_call` | `CountCall &#124; None` | call | () | 1 | CountCall &#124; None | False | `None` |
+| `cohort_alt` | `NDArray[np.float64] &#124; None` | state | ('L',) | probability | float64 &#124; None | False | `None` |
 
 ## panels.LocalPanel
 
@@ -2832,9 +2832,8 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `same` | `np.ndarray` | state | ('B-1',) | 1 | float64 | True | `required` |
-| `one_change` | `np.ndarray` | state | ('B-1',) | 1 | float64 | True | `required` |
-| `two_changes` | `np.ndarray` | state | ('B-1',) | 1 | float64 | True | `required` |
+| `reset` | `np.ndarray` | state | ('B-1',) | probability | float64 | True | `required` |
+| `destination` | `np.ndarray` | state | ('S',) | probability | float64 | True | `required` |
 
 ## pedigree.SourceLaws
 
@@ -2881,6 +2880,9 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `selector_fallback_bp` | `np.ndarray &#124; None` | state | ('B-1',) | bp | float64 | True | `None` |
 | `label_error` | `np.ndarray &#124; None` | state | ('N', 'B', '3') | probability | float32 | True | `None` |
 | `child_reads` | `ChildReads &#124; None` | state | () | 1 | ChildReads &#124; None | True | `None` |
+| `background_frequency` | `np.ndarray &#124; None` | state | ('M',) | probability | float64 | True | `None` |
+| `panel_error_share` | `float` | state | () | probability | float64 | True | `0.0` |
+| `panel_error_edges` | `np.ndarray &#124; None` | state | ('B-1', '2') | probability | float64 | True | `None` |
 
 ## pedigree.PreparedChromosome
 
@@ -2894,7 +2896,7 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `omitted_reason` | `str &#124; None` | state | () | 1 | str &#124; None | True | `None` |
 | `configured_morgans` | `float` | state | () | Morgans | float64 | True | `float('nan')` |
 | `search_alleles_reversed` | `bool` | obs | () | 1 | bool | True | `False` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `7` |
+| `schema` | `int` | diagnostic | () | 1 | int | True | `8` |
 
 ## pedigree.ChromosomeScores
 
@@ -3120,7 +3122,8 @@ Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruc
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `log_same` | `np.ndarray` | state | ('M-1',) | nats | float64 | True | `required` |
+| `reset` | `np.ndarray` | state | ('M-1',) | probability | float64 | True | `required` |
+| `destination` | `np.ndarray` | state | ('S',) | probability | float64 | True | `required` |
 | `site_correlation` | `float` | state | () | 1 | float64 | True | `required` |
 
 ## phase.PhasePainting
@@ -3164,10 +3167,11 @@ Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruc
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `theta_l` | `np.ndarray` | state | ('M-1',) | probability | float64 | True | `required` |
+| `reset` | `np.ndarray` | state | ('M-1',) | probability | float64 | True | `required` |
 | `theta_m` | `np.ndarray` | state | ('M-1',) | probability | float64 | True | `required` |
 | `alpha` | `np.ndarray` | state | ('M-1',) | probability | float64 | True | `required` |
 | `beta` | `np.ndarray` | state | ('M-1',) | probability | float64 | True | `required` |
+| `destination` | `np.ndarray &#124; None` | state | ('S',) | probability | float64 &#124; None | True | `None` |
 
 ## phase.PhaseMap
 

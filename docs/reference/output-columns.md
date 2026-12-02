@@ -125,16 +125,15 @@ Source: [`MODEL_COLUMNS`](../../haplotype_reconstruction/outputs/reports/paintin
 | 5 | `bins` | bins (1). |
 | 6 | `states` | states (1). |
 | 7 | `error_capable_classes` | error capable classes (1). |
-| 8 | `switch_rate_per_morgan` | biological switch rate per Morgan (Morgan^-1). |
-| 9 | `error_entry` | entry probability of the copying-model error chain (1). |
-| 10 | `error_exit` | exit probability of the copying-model error chain (1). |
-| 11 | `error_run_bins_keeping_label` | 1 / ErrorExit; empty when ErrorExit is zero (bins). |
-| 12 | `site_correlation` | fitted within-site emission correlation (1). |
-| 13 | `robustness_epsilon` | estimated run genotype-outlier mixture mass (probability). |
-| 14 | `emission_divisor` | confidence divisor per full reference window (calibrated without the read state, the fixed |
-| 15 | `path_divisor` | path divisor per full reference window (calibrated without the read state, the fixed |
-| 16 | `eligible_samples` | eligible samples (1). |
-| 17 | `continuity_budget_reached` | label continuity's search ended at its per-iteration check budget: |
+| 8 | `reset_rate_per_morgan` | the copying process's estimated reset rate per Morgan per track (Morgan^-1). |
+| 9 | `error_share` | the panel-error chain's stationary share of anchored track length in error runs (1). |
+| 10 | `error_run_mean_bp` | the mean length of an error run that keeps its label, 1 / ((1 - share) x rate); empty without an |
+| 11 | `site_correlation` | fitted within-site emission correlation (1). |
+| 12 | `robustness_epsilon` | estimated run genotype-outlier mixture mass (probability). |
+| 13 | `emission_divisor` | confidence divisor per full reference window (calibrated without the read state, the fixed |
+| 14 | `path_divisor` | path divisor per full reference window (calibrated without the read state, the fixed |
+| 15 | `eligible_samples` | eligible samples (1). |
+| 16 | `continuity_budget_reached` | label continuity's search ended at its per-iteration check budget: |
 
 ## painting/founder_support.csv
 

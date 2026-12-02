@@ -6,6 +6,8 @@ not clear the decision tolerance; accept only a real selection improvement; freq
 steps leaves no proposal; a fit with snaps is not a conditional fixed point.
 """
 
+import math
+
 import numpy as np
 import pytest
 
@@ -46,10 +48,12 @@ def test_uninformed_alleles_snap_to_the_claiming_founder():
     np.testing.assert_array_equal(fit.panel, truth)
     assert fit.context_snaps == 2
     assert not fit.converged
-    _claimed, free, code = context.claims(fit.panel)
-    assert (free, code) == (1, 0.0)  # row 0 now an exact copy of its founder
+    _claimed, free, description = context.claims(fit.panel)
+    # row 0 now an exact copy of its founder (edit code 0): the description is the one free row's own code
+    assert free == 1
+    np.testing.assert_allclose(description, fit.panel.shape[1] * math.log(2.0), rtol=1e-9)
     np.testing.assert_allclose(
-        fit.selected_selection, fit.log_likelihood + regularizer(fit.panel, fit.frequencies, 1, 0.0), rtol=1e-9
+        fit.selected_selection, fit.log_likelihood + regularizer(fit.panel, fit.frequencies, description), rtol=1e-9
     )
 
 
@@ -81,3 +85,27 @@ def test_no_snap_when_the_data_outweigh_the_code_saving():
     fit, _context = _fit(truth, d, founder)
     assert fit.context_snaps == 0
     np.testing.assert_array_equal(fit.panel, truth)
+
+
+def test_a_snap_is_bounded_by_the_data_gain_not_the_free_rows_prior():
+    """A claimed row's own code is not part of the description, so a snap's bound is the exact data gain plus the
+    edit-code saving. Row 01 (site 1 ALT on strong evidence, site 0 without data, where the context-free fit leaves
+    the cohort's more frequent allele), context founder 11, cohort ALT frequencies 0.05 and 0.01: the founder claims
+    the row (log 3 nats of edit code against 4.7 nats as a free row), and snapping site 0 to the founder's call gains
+    log 3 nats (log V(2, 1) - log V(2, 0)); the free-row prior's change (log 0.05 / 0.95, about -2.9 nats) must not
+    block it."""
+    from haplotype_reconstruction.science.selection.path_model import PreparedBlock
+
+    n, length = 6, 2
+    gl = np.full((n, length, 3), 1.0 / 3.0)
+    gl[:, 1] = [1e-6, 1e-6, 1.0 - 2e-6]  # every sample reads ALT/ALT at site 1
+    observed = np.zeros((n, length), dtype=bool)
+    observed[:, 1] = True
+    f = np.array([0.05, 0.01])
+    cohort = np.ascontiguousarray(np.broadcast_to(np.stack([(1 - f) ** 2, f**2], axis=-1), (n, length, 2)))
+    prepared = PreparedBlock(gl, observed, np.full(length - 1, 1e-4), 2.0, 0.01, cohort=cohort)
+    context = ContextFounders(np.array([[1, 1]]), site_frequency=prepared.site_frequency)
+    selection = lambda p, fr, ll: ll + coded_regularizer(p, fr, context)  # noqa: E731
+    fit = fit_fixed(np.array([[0, 1]]), None, prepared, CONFIG, selection=selection, context=context)
+    np.testing.assert_array_equal(fit.panel, [[1, 1]])
+    assert fit.context_snaps == 1

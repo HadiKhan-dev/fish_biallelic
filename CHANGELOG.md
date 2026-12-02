@@ -1,5 +1,161 @@
 # Changelog
 
+## 4.30.0 (2 December 2026)
+
+4.30 gives every stage one model of a stretch of a sample copy that the panel does not explain (model audit,
+section D). Until 4.29 that object had a different law and different constants in each stage: a free allele at half
+a nat per site and a per-cell cost cap in discovery's fit, a fair coin in its cavity score and in local selection,
+a fair coin per site for a founder row, and four unrelated tract and failure processes downstream. They are replaced
+by one law, the cohort's alleles, read at three levels, and three declared processes; the painting's BACKGROUND
+label becomes that unexplained copy, its panel-error chain becomes the tract process in base pairs, and the pedigree's
+parent scoring gains the stretch state it lacked. On the eleven standing simulated designs sample genotype errors
+fall 8 % and correct parent edges rise from 970 to 981 with no false edge; founder allele errors rise 2 % and phase
+switch errors rise from 459 to 577, most of it one design's founder refinement; on the real TroMau cross 7 Tier B
+edges are added to the 59 of 4.29, none lost. CPU time rises 5 % on the standing designs and falls 2 % on TroMau.
+
+- **The law.** An allele that is not otherwise known is ALT with the site's cohort ALT allele frequency, from the
+  same leave-one-out cohort genotype law the cell redraw has used since 4.21. A cell reads it when its genotype is
+  redrawn; a sample copy that no panel row explains reads it for each of its alleles (two such copies of one sample
+  draw the cohort genotype itself: a wholly unexplained sample is a random member of the cohort); a founder row
+  reads it for each of its alleles, so a panel of K rows costs the rows' codes minus log K!. A founder row and an
+  unexplained copy are one object, a haplotype the panel does or does not yet hold: with one law a row is worth
+  adding from two carrier copies on, at any allele frequency. An allele of a row that no observed carrier bears on
+  is priced at the cohort's more frequent allele. [Observation methods](docs/methods/observation.md#ux01)
+- **What each stage used and uses now.**
+
+  | Stage | 4.29 | 4.30 |
+  |---|---|---|
+  | Discovery fit, unknown copy | chooses its allele at 0.5 nats per site; every cell cost capped at the two-unknown cost | allele drawn from the cohort; no cap; prior odds log((1 - w) / (K w)) per unknown copy where a state begins, times the path divisor |
+  | Discovery cavity score | fair-coin allele; mass 0.02, a quarter of it on two unknown copies; set code log C(2^L, K) | cohort law; mass w per copy, copies independent; set code under the cohort law |
+  | Observation pilot decode | fair-coin allele plus 0.5 nats per unknown copy and site | cohort law; the prior odds without the path divisor |
+  | Local selection | fair-coin allele at mass 0.01; dictionary code log C(2^L, free) | cohort law at mass w; description under the cohort law, context claims matched against row-specific free costs |
+  | Assembly linker, error tract | share 1 %, 20 kb | share 0.1 %, 20 kb |
+  | Painting, BACKGROUND label | one of S equal labels (mass 1/S, 0.11 at eight founders); the panel's call frequency | the unexplained copy: the copying process resets onto it with probability w, onto each founder class with (1 - w) / C; the cohort law. The label chain starts at this stationary law |
+  | Painting, panel-error chain | entry and exit per bin edge, whatever its length; own starting values | the same tract process in base pairs (share and rate per bp, exact per edge length: the share is stationary on every edge); starts from the declared tract, then estimated per component |
+  | Pedigree source chains and projection | uniform label transition and diplotype prior; BACKGROUND at the panel's call frequency in the projection | the painting's label process and its stationary law; BACKGROUND's law the painting's |
+  | Family phase, free labels | uniform | the painting's label process; a not-a-copy stretch draws its label from the destination law |
+  | Pedigree parent scoring (M0, M1, M2) | per-site mismatch only; the painting's panel-error state left out | each candidate's transmitted law carries the failure process and the painting's estimated panel-error chain: a stretch the child does not share with a parent is an unexplained copy |
+  | Pedigree, relationship failure region | 0.1 per Morgan, 0.05 Morgan | 0.2 per Morgan, 0.0025 Morgan |
+  | Family phase, not-a-copy state | 1e-8 per bp, 50 kb | the same failure process, on the working map |
+
+  w, the mass of an unexplained copy, is 0.01. The three processes are declared working values in
+  `science/shared/parameters.py`, not estimates.
+- **No cost cap in discovery.** The H step and the allele release capped a cell's cost at the cost of two unknown
+  copies. Under the cohort law that cap removes the evidence of confident cells wherever the cohort is nearly fixed
+  (a constructed block: 497 of 800 alleles called, 146 of them wrong, with the cap; 800 and none wrong without).
+  It is removed; a cell's robustness is its redraw. With uncapped costs the fit's two steps descend one objective
+  and no fit is known to cycle (none in 44,000 random small fits); the cycle rule stays as a guard.
+- **What the measurements say.** On 30 known-truth runs of 4.29 every unexplained stretch of a sample copy is a
+  panel error shared by all carriers of a founder (10^-5 to 10^-3 of copy-windows, about 1 % at 16 founder
+  haplotypes, runs of about 25 kb); none is specific to one sample. Parent-child painted incompatibility has 0.01
+  to 0.035 runs per edge per Morgan, of 4 to 30 kb. The declared failure process is more frequent than that because
+  the not-a-copy state also absorbs panel misfit: at the measured rate sample genotype errors rose by 3 % on a
+  long-read design, and megabase-long failures were worse still.
+- **The painting's BACKGROUND needs mass and law together.** The cohort law alone, on a BACKGROUND label with the
+  mass of one label in S, withheld two true parent edges of the short-read design; at the unexplained copy's mass it
+  is the same object as everywhere else. The painting report's model columns are now `reset_rate_per_morgan`,
+  `error_share` and `error_run_mean_bp`.
+- **Not changed.** The fair coin of an uncalled panel allele in the assembly's pair codes and in the painting, the
+  selection bank's BIC term, the join's carrier rule and the K prior belong to audit section E.
+- **Simulator.** `injected_outlier_pattern = "stretch"` injects sample-specific unexplained stretches of one
+  homologue (runs of mean 200 sites, alleles from the cohort frequency) for validation.
+  [Simulation methods](docs/methods/simulation.md)
+- **Removed.** `unknown_copy_penalty`, `unknown_prior_mass`, `double_unknown_fraction`, `not_copy_rate_per_bp`,
+  `not_copy_mean_bp`, the painting's `initial_error_entry`, `initial_error_exit`, `ENTRY_BOUNDS` and `EXIT_BOUNDS`
+  (internal model constants; no user setting changes). The painting report's model columns `switch_rate_per_morgan`,
+  `error_entry`, `error_exit` and `error_run_bins_keeping_label` become `reset_rate_per_morgan`, `error_share` and
+  `error_run_mean_bp`. Records of earlier versions cannot be resumed (painting payload schema 2, prepared pedigree
+  schema 9, solved phase units schema 2).
+
+- **Results on the eleven standing designs** (known truth, whole pipeline, 4.29 then 4.30; founder allele errors are
+  called alleles that differ from the nearest true founder under the best one-to-one match of rows to founders;
+  phase switch errors are events in the samples' final phase, long ones in brackets; no design has an extra edge):
+
+  | Design | Founder allele errors | Sample genotype errors | Phase switch errors (long) | Correct parent edges (missing) |
+  |---|---|---|---|---|
+  | Clean long-read half-sib control | 21,878 → 22,937 | 19,961 → 21,503 | 26 (4) → 10 (4) | 96 (2) → 98 (0) |
+  | Long-read half-sib cross with structure and artefacts | 72,002 → 71,765 | 29,741 → 30,085 | 37 (9) → 34 (8) | 98 (0) → 98 (0) |
+  | Realistic long reads, structure, artefacts; no foreign reads | 76,699 → 77,304 | 10,596 → 11,167 | 30 (6) → 16 (6) | 98 (0) → 98 (0) |
+  | The same with 0.03 % foreign reads | 79,536 → 80,009 | 11,285 → 11,690 | 62 (10) → 68 (9) | 98 (0) → 98 (0) |
+  | The same with 0.1 % foreign reads | 76,325 → 76,663 | 14,586 → 14,794 | 39 (10) → 39 (9) | 96 (2) → 98 (0) |
+  | The same with 0.25 % foreign reads | 77,690 → 77,974 | 19,868 → 21,653 | 30 (6) → 33 (7) | 96 (2) → 98 (0) |
+  | Long reads with 1 % foreign reads, contamination control on | 18,652 → 29,650 | 319,513 → 270,218 | 21 (19) → 121 (22) | 20 (78) → 33 (65) |
+  | Clean short-read backcross control | 895 → 814 | 8,696 → 8,839 | 4 (0) → 4 (0) | 120 (0) → 120 (0) |
+  | Realistic short-read TroMau-like cross | 13,302 → 13,198 | 24,569 → 26,139 | 52 (0) → 68 (0) | 124 (0) → 120 (4) |
+  | The same with 0.3 % foreign reads | 13,307 → 13,410 | 26,103 → 28,096 | 117 (0) → 117 (0) | 124 (0) → 120 (4) |
+  | Realistic short-read low-material F3 cross | 114,059 → 114,071 | 23,622 → 23,862 | 41 (6) → 67 (7) | none to find → none to find |
+
+  Totals: founder allele errors 564,345 → 577,795; sample genotype errors 508,540 → 468,046; phase switch errors
+  459 → 577 (long 70 → 72); correct parent edges 970 → 981. CPU time 164.3 → 172.8 hours.
+- **Results on twenty further designs** (two TroMau-like crosses with sample-specific stretches, other simulation seeds
+  of the design classes above, designs with 16 and 24 founder haplotypes at 2x where neither version finds a parent
+  edge; one extra edge on TroMau-like seed 3 in both versions):
+
+  | Design | Founder allele errors | Sample genotype errors | Phase switch errors (long) | Correct parent edges (missing) |
+  |---|---|---|---|---|
+  | TroMau-like cross with sample-specific stretches on 0.2 % of each homologue | 13,616 → 13,313 | 24,817 → 26,947 | 97 (1) → 162 (0) | 6 (118) → 34 (90) |
+  | TroMau-like cross with sample-specific stretches on 1 % of each homologue | 13,565 → 13,438 | 24,674 → 26,308 | 100 (0) → 56 (2) | 0 (124) → 3 (121) |
+  | Clean long-read half-sib control, seed 2 | 21,307 → 45,666 | 12,757 → 12,804 | 1 (0) → 1 (1) | 96 (2) → 96 (2) |
+  | Clean long-read half-sib control, seed 3 | 75,212 → 75,210 | 7,041 → 7,699 | 12 (0) → 52 (0) | 98 (0) → 96 (2) |
+  | Long-read half-sib cross with structure and artefacts, seed 2 | 51,627 → 51,154 | 27,169 → 27,572 | 25 (1) → 27 (1) | 98 (0) → 98 (0) |
+  | Long-read half-sib cross with structure and artefacts, seed 3 | 55,712 → 23,425 | 30,906 → 31,581 | 91 (13) → 111 (10) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 2 | 55,498 → 55,941 | 9,905 → 10,606 | 12 (2) → 15 (1) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 3 | 64,208 → 57,247 | 11,615 → 12,503 | 29 (8) → 79 (13) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 4 | 63,718 → 85,998 | 10,529 → 11,146 | 69 (6) → 81 (6) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 5 | 62,039 → 102,023 | 12,874 → 12,831 | 12 (8) → 12 (8) | 98 (0) → 98 (0) |
+  | Clean short-read backcross control, seed 2 | 9,730 → 4,537 | 8,522 → 8,029 | 7 (1) → 7 (1) | 120 (0) → 120 (0) |
+  | Clean short-read backcross control, seed 3 | 3,202 → 4,629 | 7,110 → 7,569 | 0 (0) → 0 (0) | 120 (0) → 120 (0) |
+  | Realistic short-read TroMau-like cross, seed 2 | 4,316 → 6,654 | 27,901 → 30,006 | 158 (0) → 188 (1) | 118 (6) → 122 (2) |
+  | Realistic short-read TroMau-like cross, seed 3 | 31,689 → 20,484 | 29,931 → 31,857 | 108 (0) → 152 (0) | 118 (6) → 108 (16) |
+  | TroMau-like cross with 0.3 % foreign reads, seed 2 | 4,272 → 5,217 | 27,848 → 30,326 | 158 (1) → 150 (1) | 120 (4) → 118 (6) |
+  | Realistic short-read low-material F3 cross, seed 2 | 126,052 → 124,207 | 24,394 → 24,515 | 57 (1) → 65 (1) | none to find → none to find |
+  | Realistic short-read low-material F3 cross, seed 3 | 9,856 → 9,881 | 25,154 → 25,113 | 214 (0) → 154 (0) | none to find → none to find |
+  | Realistic short-read low-material F3 cross, seed 4 | 49,092 → 60,908 | 23,140 → 22,974 | 64 (10) → 103 (15) | none to find → none to find |
+  | Short reads, 16 founder haplotypes, 140 samples, 2x | 44,337 → 47,759 | 116,541 → 116,524 | 665 (1) → 585 (1) | none found → none found |
+  | Short reads, 24 founder haplotypes | 59,936 → 67,437 | 123,278 → 126,314 | 938 (0) → 786 (0) | none found → none found |
+
+  Totals: founder allele errors 818,984 → 875,128; sample genotype errors 586,106 → 603,224; phase switch errors
+  2,817 → 2,786 (long 53 → 62); correct parent edges 1,384 → 1,405. CPU time 749.6 → 721.5 hours.
+
+- **What got worse, and where it first appears** (each loss located by stage; runs of the candidate without the
+  painting, phase and pedigree changes separate their share from the discovery and selection changes):
+  - *Short-read designs, sample genotype errors +6 to +9 %.* The founder refit flips correct founder alleles at the
+    simulator's hard sites (on one chromosome of the TroMau-like cross, 13 sites where 55 to 62 true heterozygotes are
+    reported homozygous); the panel reaching the refit is right there and 4.29's was wrong. The refit's redraw law is
+    the painting of the panel it refits; the cure is a miss process in the observation model (audit section A).
+  - *Phase switch errors.* The long-read design with 1 % foreign reads: 21 → 121, one founder-refinement decision on
+    one chromosome moved by small selection differences. The realistic short-read designs: +16 to +44; the clean
+    long-read control's seed 3: 12 → 52, one 90-kb segment in one family. These rises are mostly present in the
+    candidate without the painting, phase and pedigree changes (TroMau-like cross 56 of 68, its seeds 2 and 3 and the
+    long-read control's seed 3 all of them): they come from the discovery and selection changes.
+  - *Founder allele errors at 16 and 24 founder haplotypes* (+5 to +13 %). Through assembly level 3 the 24-haplotype
+    panels are better than 4.29's (64,605 against 78,916 errors); the final founder refinement then repairs fewer
+    chimeric junctions (it adds charges, 18,539 → 22,028, where 4.29's removed them, 31,804 → 15,061). The same
+    refinement fragility as the 1 % foreign-read design, upstream of the painting.
+  - *Founder allele errors.* One junction per affected design, made at assembly levels 2 to 4 from panels as good as
+    4.29's: the clean short-read control (chromosome 18), the 1 % foreign-read design (chromosome 18), the clean
+    long-read control's seed 2 (chromosome 2, 10,609 → 38,817). A near-tie decided by the assembly objective's
+    site-independent evidence (audit section B); 4.29's own seeds swing by 20,000 to 30,000 the same way.
+  - *The painting, phase and pedigree changes themselves.* On the realistic long-read designs sample genotype errors
+    rise 5 to 7 %: the family phase now releases cells it used to withhold (BACKGROUND no longer holds a ninth of the
+    label mass); on the clean long-read control short wrong-label segments of the family phase add 0.0014 % of
+    calls. On the TroMau-like cross two children fall under the release cutoffs of the low-material regime (state
+    margins 9.1 and 37.8 nats kept; bootstrap support 0.75 and 0.93); on its seed 2 the same changes release two
+    more edges.
+- **Sample-specific stretches.** On TroMau-like crosses where every sample carries stretches of mean 200 sites on
+  0.2 % or 1 % of each homologue, correct parent edges rise from 6 to 34 and from 0 to 3 of 124 with no false edge.
+  At 1 % most children remain unresolved: the parent signal over the no-parent model is about 40 nats per child on
+  clean data, and some 260 stretches per child make any per-stretch difference decide.
+- **On the real TroMau cross** (no truth; consistency against 4.29). Tier B edges 59 → 66: every edge of 4.29 is kept
+  and the 7 new ones run in the existing direction; resolved meioses 1,405 → 1,515; crossovers 808 → 927 (955
+  expected from the map); painted switches 10,914 → 10,781.
+- **Cost.** CPU time on the real TroMau cross 82.4 → 80.5 hours (painting +16 %, repaint +28 %, assembly −8 %); on the
+  standing designs +5 %; core use of the changed stages is unchanged (painting 0.77, pedigree 0.64, phase 0.64). Peak
+  memory per painting task is within a fifth of 4.29's (16 founder haplotypes: 34 GiB against 35): the read state's
+  compact site factors gain a fourth allele code for BACKGROUND's own law (17 rows per site whatever the number of
+  founders), without which BACKGROUND's cohort law would have fallen back to one row per label pair (five times the
+  painting's memory at 24 founder haplotypes).
+
 ## 4.29.0 (1 December 2026)
 
 4.29 gives every stage one model of the cost of an ancestry change. Until 4.28 the same event, a homologue changing

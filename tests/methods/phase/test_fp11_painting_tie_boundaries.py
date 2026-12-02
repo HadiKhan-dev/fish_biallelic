@@ -47,7 +47,7 @@ def _painting(member_ids, member_sets, *, local_keys=None, eligible=None, n_clas
         PhasePainting(
             states,
             PhaseBins(starts, stops, centers, edges),
-            PhaseTransitions(np.zeros(max(0, B - 1)), 0.0),
+            PhaseTransitions(np.full(max(0, B - 1), 1e-15), np.full(S, 1.0 / S), 0.0),
             np.asarray(local_keys, dtype=np.int32),
             np.asarray(eligible, dtype=bool),
             member_ids.copy(),
@@ -132,7 +132,7 @@ def test_unknown_pair_tie_and_ineligible_or_empty_painting():
     empty = PhasePainting(
         PhaseStates(np.empty(0, dtype=np.int64), np.empty((1, 0), dtype=np.int8), ((0,),), np.empty(0), 2),
         PhaseBins(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty(0), np.array([100], dtype=np.int64)),
-        PhaseTransitions(np.empty(0), 0.0),
+        PhaseTransitions(np.empty(0), np.full(2, 0.5), 0.0),
         np.empty((0, 2), dtype=np.int32),
         np.array([True]),
         np.empty((1, 2, 0), dtype=np.int32),

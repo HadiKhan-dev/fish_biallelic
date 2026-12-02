@@ -404,8 +404,8 @@ def make_component_painting(
     classes: np.ndarray | None = None,
     switch_counts: Sequence[int] | None = None,
     switch_rate: float = 2.0,
-    error_entry: float = 0.01,
-    error_exit: float = 0.25,
+    error_share: float = 0.01,
+    error_rate: float = 1e-4,
     site_correlation: float = 0.1,
 ) -> ComponentPainting:
     """Build a minimal ComponentPainting matching the given panel and bin edges."""
@@ -437,12 +437,11 @@ def make_component_painting(
         n_edges = max(0, n_bins - 1)
     transitions = PaintingTransitions(
         n_states=k + 1,
-        log_same=np.full(n_edges, -0.05, dtype=np.float64),
-        log_one=np.full(n_edges, -3.5, dtype=np.float64),
-        log_two=np.full(n_edges, -7.0, dtype=np.float64),
+        reset=np.full(n_edges, 0.05, dtype=np.float64),
+        destination=np.full(k + 1, 1.0 / (k + 1), dtype=np.float64),
         switch_rate=switch_rate,
-        error_entry=error_entry,
-        error_exit=error_exit,
+        error_share=error_share,
+        error_rate=error_rate,
         site_correlation=site_correlation,
     )
     cls_arr = np.asarray(labels, dtype=np.int32) if classes is None else np.asarray(classes, dtype=np.int32)

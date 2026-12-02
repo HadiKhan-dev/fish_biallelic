@@ -242,7 +242,7 @@ def test_component_emissions_scales_cleanly_with_K(K):
     painting = PhasePainting(
         states,
         PhaseBins(starts, stops, centers, edges),
-        PhaseTransitions(np.full(B - 1, -0.02), 0.1),
+        PhaseTransitions(np.full(B - 1, 0.01), np.full(S, 1.0 / S), 0.1),
         np.tile(np.arange(S, dtype=np.int32), (B, 1)),
         np.ones(N, dtype=bool),
         np.zeros((N, 2, B), dtype=np.int32),

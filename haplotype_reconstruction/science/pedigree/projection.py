@@ -604,14 +604,108 @@ def informative_marker_counts(
     return cumulative[:, bin_stop] - cumulative[:, bin_start]
 
 
-def marker_state_alt(named_alleles: np.ndarray) -> np.ndarray:
-    """float64 [S, M]: ALT probability of each state at each marker, the class's call or BACKGROUND's frequency where
-    uncalled, BACKGROUND (last) its frequency (painting.states.background_alt_frequency of the markers' calls)."""
-    background = background_alt_frequency(named_alleles)
+def marker_state_alt(named_alleles: np.ndarray, background: np.ndarray | None = None) -> np.ndarray:
+    """float64 [S, M]: ALT probability of each state at each marker: a class's call, or the frequency of the markers'
+    calls where it is uncalled (painting.states.background_alt_frequency); BACKGROUND (last) its own law,
+    ``background`` float64 [M] (the painting's PaintingStates.background_frequency at the markers: the cohort ALT
+    frequency), or the frequency of the markers' calls when None."""
+    fill = background_alt_frequency(named_alleles)
     state_alt = np.empty((named_alleles.shape[0] + 1, named_alleles.shape[1]), dtype=np.float64)
-    state_alt[:-1] = state_alt_probabilities(named_alleles, background)
-    state_alt[-1] = background
+    state_alt[:-1] = state_alt_probabilities(named_alleles, fill)
+    state_alt[-1] = fill if background is None else np.asarray(background, dtype=np.float64)
     return state_alt
+
+
+def failure_joint(selector: np.ndarray, rate: float, length: float) -> tuple:
+    """The painting-failure process F (science.shared.parameters: entry ``rate`` per Morgan, mean ``length`` Morgans)
+    on the selector's Haldane distances d_b = -log(1 - 2 tau_b) / 2, as a stationary two-state chain's edge joint
+    (P(off, off), P(off, on), P(on, off), P(on, on)) [B-1] and its stationary share p = lam / (lam + mu):
+    z_b = 1 - exp(-(lam + mu) d_b), entry p z_b, exit (1 - p) z_b."""
+    lam, mu = float(rate), 1.0 / float(length)
+    p = lam / (lam + mu)
+    tau = np.minimum(np.asarray(selector, dtype=np.float64), 0.5)
+    with np.errstate(divide="ignore"):  # a half-switch edge (tau = 1/2) is infinitely long: z = 1, the stationary law
+        distance = -0.5 * np.log1p(-2.0 * tau)
+    z = np.clip(-np.expm1(-(lam + mu) * distance), 0.0, 1.0)
+    return chain_joint(p, p * z, (1.0 - p) * z)
+
+
+def chain_joint(share: float, entry: np.ndarray, exit_: np.ndarray) -> tuple:
+    """(P(off, off), P(off, on), P(on, off), P(on, on)) per edge of a stationary two-state chain with share ``share``
+    and per-edge entry and exit probabilities ((1 - share) entry = share exit)."""
+    entry, exit_ = np.asarray(entry, dtype=np.float64), np.asarray(exit_, dtype=np.float64)
+    share = float(share)
+    return (1.0 - share) * (1.0 - entry), (1.0 - share) * entry, share * exit_, share * (1.0 - exit_), share
+
+
+def either_joint(first: tuple, second: tuple) -> tuple:
+    """The edge joint and share of 'either process on' for two independent indicator chains: every event is a sum of
+    positive products of the two chains' events (no differences of masses near one, so rare switches keep their
+    relative precision); share 1 - (1 - p1)(1 - p2)."""
+    off_off = on_on = off_on = on_off = 0.0
+    for x, a in enumerate(first[:4]):          # 0 off-off, 1 off-on, 2 on-off, 3 on-on
+        for y, b in enumerate(second[:4]):
+            before = x >= 2 or y >= 2
+            after = x in (1, 3) or y in (1, 3)
+            product = a * b
+            if before and after:
+                on_on = on_on + product
+            elif before:
+                on_off = on_off + product
+            elif after:
+                off_on = off_on + product
+            else:
+                off_off = off_off + product
+    share = first[4] + second[4] - first[4] * second[4]
+    return off_off, off_on, on_off, on_on, share
+
+
+def transmission_unexplained(
+    pi: np.ndarray, diagonal: np.ndarray, outgoing: np.ndarray, incoming: np.ndarray, background_alt: np.ndarray,
+    background_law: np.ndarray, bin_sizes: np.ndarray, joint: tuple[np.ndarray, ...],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """The transmitted laws (pi [N, B, S], flows [N, B-1, S], BACKGROUND's ALT [N, M]) with an independent,
+    stationary unexplained-stretch indicator mixed in: while it is on, the copy a parent transmits is an unexplained
+    copy, the transmitted state BACKGROUND with its law ``background_law`` [M] (the cohort's) in place of the
+    candidate's read-conditioned one. ``joint`` = (off-off, off-on, on-off, on-on) [B-1] and the share p, the
+    indicator's edge joint and stationary share
+    (failure_joint, chain_joint, either_joint); p = off-on + on-on its share.
+
+    With k = off-off, e = off-on, l = on-off, u = on-on and pi_b, pi_b+1 the parent's marginals at the edge's bins,
+    the observed state's law and adjacent flows are exactly (s != BG unless stated):
+        pi'(s) = (1 - p) pi(s) + p [s = BG]
+        d'(s)  = k d(s) + [s = BG] (u + e pi_b(BG) + l pi_b+1(BG))
+        o'(s)  = k o(s) + e pi_b(s),      o'(BG) = k o(BG) + l sum_{s != BG} pi_b+1(s)
+        i'(s)  = k i(s) + l pi_b+1(s),    i'(BG) = k i(BG) + e sum_{s != BG} pi_b(s)
+    (d' + o' = pi'_b and d' + i' = pi'_b+1 because the indicator is stationary, e = l), and BACKGROUND's transmitted
+    ALT at a marker of bin b is ((1 - p) pi_b(BG) q + p q_cohort) / pi'_b(BG). The projection's bridges are built
+    from these laws as from any, so a stretch the child does not share with a candidate costs the process's entry and
+    staying, not each site's mismatch."""
+    # the founder masses are summed, not taken as 1 - pi(BG): a source concentrated on BACKGROUND keeps founder mass
+    # far below the resolution of that difference, and the BACKGROUND cross-flows must match the founders' exactly
+    # (the bridge's Hall loads are relative to the flows' total)
+    keep, enter, leave, stay = (np.asarray(x, dtype=np.float64)[None, :, None] for x in joint[:4])
+    p = float(joint[4])
+    if p == 0.0:  # no unexplained stretch: the parent's own laws, unchanged
+        return pi.copy(), diagonal.copy(), outgoing.copy(), incoming.copy(), background_alt.copy()
+    background = pi.shape[2] - 1
+    before, after = pi[:, :-1], pi[:, 1:]
+    new_diagonal = keep * diagonal
+    new_outgoing = keep * outgoing + enter * before
+    new_incoming = keep * incoming + leave * after
+    bg_before, bg_after = before[..., background], after[..., background]
+    k, e, l, u = keep[..., 0], enter[..., 0], leave[..., 0], stay[..., 0]
+    new_diagonal[..., background] += u + e * bg_before + l * bg_after
+    new_outgoing[..., background] = k * outgoing[..., background] + l * after[..., :background].sum(axis=-1)
+    new_incoming[..., background] = k * incoming[..., background] + e * before[..., :background].sum(axis=-1)
+    new_pi = (1.0 - p) * pi
+    new_pi[..., background] += p
+    marker_bin = np.repeat(np.arange(len(bin_sizes)), np.asarray(bin_sizes, dtype=np.int64))
+    parent_weight = (1.0 - p) * pi[:, marker_bin, background]
+    new_alt = (parent_weight * background_alt + p * np.asarray(background_law, dtype=np.float64)[None, :]) / (
+        parent_weight + p
+    )
+    return new_pi, new_diagonal, new_outgoing, new_incoming, new_alt
 
 
 def project(
@@ -621,13 +715,19 @@ def project(
     bridge_tolerance: float,
     bridge_max_iterations: int,
     reverse: bool,
+    failure_rate: float,
+    failure_length: float,
 ) -> Projection:
-    """Projected model of one component from its prepared source laws (PreparedComponent.sources)."""
+    """Projected model of one component from its prepared source laws (PreparedComponent.sources), with the
+    unexplained-stretch processes mixed into every candidate's transmitted law (transmission_unexplained): the
+    painting-failure process F (``failure_rate``, ``failure_length``) and the painting's own estimated panel-error
+    chain of this component (PreparedComponent.panel_error_share, panel_error_edges), either one on."""
     laws = component.sources
     candidates, bins, states = laws.pi.shape
     bin_stop = np.cumsum(component.bin_sizes).astype(np.int64)
     bin_start = bin_stop - component.bin_sizes
-    state_alt = marker_state_alt(component.named_alleles)
+    # BACKGROUND's law is the painting's (the unexplained copy's cohort law), as in the source chains (prepare)
+    state_alt = marker_state_alt(component.named_alleles, component.background_frequency)
     gl, observed = component.genotype_likelihoods, component.observed
     selector = np.broadcast_to(component.selector_switch_probability, (candidates, bins - 1)).copy()
     excursion = np.zeros((candidates, bins - 1), dtype=np.float64)
@@ -641,14 +741,19 @@ def project(
         excursion = selector * (1.0 - np.minimum(1.0, adjacent / source_gap_support_sites))
     # Named classes transmit their panel allele (BACKGROUND's frequency where uncalled), never conditioned;
     # BACKGROUND's probability is conditioned on the candidate's own reads in preparation.
+    # the transmitted laws with the painting-failure process (new writable arrays; the stored ones are read-only views)
+    joint = failure_joint(component.selector_switch_probability, failure_rate, failure_length)
+    if component.panel_error_edges is not None:
+        edges = np.asarray(component.panel_error_edges, dtype=np.float64)
+        joint = either_joint(joint, chain_joint(float(component.panel_error_share), edges[:, 0], edges[:, 1]))
+    pi, diagonal_flow, outgoing, incoming, background_alt = transmission_unexplained(
+        np.asarray(laws.pi, dtype=np.float64), np.asarray(laws.diagonal_flow, dtype=np.float64),
+        np.asarray(laws.outgoing_flow, dtype=np.float64), np.asarray(laws.incoming_flow, dtype=np.float64),
+        np.asarray(laws.background_alt, dtype=np.float64), state_alt[-1], component.bin_sizes, joint,
+    )
     candidate_alt = np.empty((candidates, component.informative_markers, states), dtype=np.float64)
     candidate_alt[:] = state_alt.T[None]
-    candidate_alt[:, :, -1] = laws.background_alt
-    # writable copies: the stored arrays are read-only views, the kernels' declared arguments writable
-    pi = np.array(laws.pi, dtype=np.float64)
-    diagonal_flow = np.array(laws.diagonal_flow, dtype=np.float64)
-    outgoing = np.array(laws.outgoing_flow, dtype=np.float64)
-    incoming = np.array(laws.incoming_flow, dtype=np.float64)
+    candidate_alt[:, :, -1] = background_alt
     diagnostics = np.full((candidates, bins - 1, 2), np.nan)
     stay, alpha, beta, row_arm, column_arm, branch, pivot, valid = _bridges(
         pi,

@@ -6,8 +6,8 @@ winning category. Homozygous states count once in evidence and twice in usage.
 For founder k at site l the cost of allele 0 and 1 is summed over
 its carriers, in ascending sample order within each bucket: homozygous carriers (genotype 0 vs
 2), carriers with a known partner j (genotype H[j, l] vs H[j, l] + 1, reading partners already
-updated in this sweep) and carriers with an unknown copy (the row-unknown costs); every cost is
-capped at the cell's unknown-unknown cost. The allele changes when the two sums differ by at
+updated in this sweep) and carriers with an unknown copy (the row-unknown costs: that copy's allele drawn from
+the cohort). No cost is capped. The allele changes when the two sums differ by at
 least the block's ``h_step`` tie quantum (ties keep the current allele).
 Sites are independent, so the sweep runs site-parallel
 (several threads) or founder-outer over site-contiguous tables (one thread) with the same terms

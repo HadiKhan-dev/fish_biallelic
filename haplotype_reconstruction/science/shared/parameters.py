@@ -5,7 +5,10 @@ Declares values only; science/shared/copying.py holds the model that reads them.
 
 from __future__ import annotations
 
-__all__ = ["COPYING_RATE", "PATH_DIVISOR", "RESET_PROBABILITY_FLOOR"]
+__all__ = [
+    "COPYING_RATE", "PATH_DIVISOR", "RESET_PROBABILITY_FLOOR", "UNEXPLAINED_COPY_MASS", "TRACT_SHARE", "TRACT_LENGTH_BP",
+    "FAILURE_RATE", "FAILURE_LENGTH",
+]
 
 # Resets per Morgan per homologue in the copying process (science/shared/copying.py): at a reset a homologue copies
 # a founder drawn uniformly, so it changes founder at r (1 - 1/K) per Morgan. One declared number for the run. 2 is
@@ -27,3 +30,17 @@ COPYING_RATE = 2.0
 PATH_DIVISOR = 4.0
 # Lower bound of a reset probability, so that a zero map distance has a finite cost.
 RESET_PROBABILITY_FLOOR = 1e-15
+
+# --- The unexplained stretch (model audit section D, release 4.30; science/shared/misfit.py) ---------------------
+# Stationary probability that a sample copy is unexplained by the panel as a LABEL of the copying process (an absent
+# haplotype): read by discovery's cavity score and by local selection; a sample's two copies are independent.
+UNEXPLAINED_COPY_MASS = 0.01
+# A TRACT: a stretch over which a row is locally wrong for a copy while its label continues. Stationary share of a
+# copy's length inside tracts and their mean length (bp): read by the assembly linker, and the starting values of the
+# painting's estimate of the same process.
+TRACT_SHARE = 0.001
+TRACT_LENGTH_BP = 20000.0
+# A painting FAILURE: a stretch over which a painted homologue is not its relative's. Entry rate per Morgan of the
+# working map and mean length (Morgans): read by the pedigree's relationship model and by the family phase.
+FAILURE_RATE = 0.2
+FAILURE_LENGTH = 0.0025

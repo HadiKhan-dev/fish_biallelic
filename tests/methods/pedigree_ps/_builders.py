@@ -25,16 +25,13 @@ from haplotype_reconstruction.science.pedigree.parameters import PedigreeParamet
 
 
 # --------------------------------------------------------------------------------------------------- builders
-def hamming(bins: int, states: int, rng, *, stay: float = 0.6) -> HammingTransition:
-    """A valid painting transition: per boundary, one and two changes drawn small, same = the remainder, so that
-    same + 2 (S - 1) one + (S - 1)^2 two = 1 and same > one > two (a copying chain)."""
+def hamming(bins: int, states: int, rng, *, uniform: bool = False) -> HammingTransition:
+    """A valid painting copying transition: per boundary a reset probability drawn in [0.05, 0.4], and a destination
+    law (random and non-uniform, BACKGROUND last; uniform with ``uniform``)."""
     boundaries = max(bins - 1, 0)
-    free = 1.0 - stay
-    split = rng.uniform(0.6, 0.9, size=boundaries)
-    one = free * split / (2 * (states - 1))
-    two = free * (1 - split) / ((states - 1) ** 2)
-    same = 1.0 - 2 * (states - 1) * one - (states - 1) ** 2 * two
-    return HammingTransition(same, one, two)
+    reset = rng.uniform(0.05, 0.4, size=boundaries)
+    destination = np.full(states, 1.0 / states) if uniform else rng.dirichlet(np.full(states, 2.0))
+    return HammingTransition(reset, destination)
 
 
 def log_emissions(rng, n: int, states: int, bins: int, scale: float = 2.0) -> np.ndarray:
@@ -129,16 +126,16 @@ def ordered_pairs(states: int) -> np.ndarray:
 
 
 def hamming_matrix(transition: HammingTransition, boundary: int, states: int) -> np.ndarray:
-    """Dense S^2 x S^2 ordered-diplotype transition: same / one change / two changes."""
-    pairs = ordered_pairs(states)
-    changes = (pairs[:, None, 0] != pairs[None, :, 0]).astype(int) + (pairs[:, None, 1] != pairs[None, :, 1])
-    values = np.array([transition.same[boundary], transition.one_change[boundary], transition.two_changes[boundary]])
-    return values[changes]
+    """Dense S^2 x S^2 ordered-diplotype transition (index first * S + second): the product of two tracks, each
+    T[i, k] = (1 - reset) [i == k] + reset destination[k] (painting.transitions)."""
+    reset = float(transition.reset[boundary])
+    single = (1.0 - reset) * np.eye(states) + reset * np.asarray(transition.destination)[None, :]
+    return np.kron(single, single)
 
 
 def source_reference(emissions_n: np.ndarray, transition: HammingTransition, selector: np.ndarray, states: int):
-    """Brute-force source laws of ONE sample from log emissions [S*S, B] (uniform diplotype prior, Hamming
-    transition), with an independent meiotic selector (stationary at 1/2, switch probability tau_b).
+    """Brute-force source laws of ONE sample from log emissions [S*S, B] (first-bin diplotype prior the stationary
+    law, the destination law on each homologue; the copying transition), with an independent meiotic selector (stationary at 1/2, switch probability tau_b).
 
     Returns (posterior [B, S, S] of the ordered diplotype, pi [B, S], joint transmitted [B-1, S, S])."""
     bins = emissions_n.shape[1]
@@ -146,7 +143,8 @@ def source_reference(emissions_n: np.ndarray, transition: HammingTransition, sel
     e = np.exp(emissions_n - emissions_n.max(axis=0, keepdims=True))  # [S*S, B], per-bin constants cancel
     alpha = np.empty((bins, size))
     beta = np.empty((bins, size))
-    a = np.full(size, 1.0 / size) * e[:, 0]
+    destination = np.asarray(transition.destination, dtype=np.float64)
+    a = np.kron(destination, destination) * e[:, 0]
     alpha[0] = a / a.sum()
     mats = [hamming_matrix(transition, b, states) for b in range(bins - 1)]
     for b in range(1, bins):
@@ -211,10 +209,8 @@ def dense_bridge(p, candidate: int, boundary: int) -> np.ndarray:
 def null_kernel(transition: HammingTransition, theta: float, boundary: int, states: int, frequency: np.ndarray):
     """S x S null-slot kernel (ChildTerms): keep with diagonal - off of the single-homologue copying kernel mixed
     with the meiotic selector, otherwise redraw from ``frequency`` (the child's null frequency at bin b + 1)."""
-    same, one, two = transition.same[boundary], transition.one_change[boundary], transition.two_changes[boundary]
-    diagonal = (1 - theta) * (same + (states - 1) * one) + theta / states
-    off = (1 - theta) * (one + (states - 1) * two) + theta / states
-    return (diagonal - off) * np.eye(states) + states * off * frequency[None, :]
+    keep = (1 - theta) * (1.0 - float(transition.reset[boundary]))  # no selector switch and no copying reset
+    return keep * np.eye(states) + (1 - keep) * frequency[None, :]
 
 
 def null_frequency(pi: np.ndarray, available: np.ndarray, prior: float) -> np.ndarray:

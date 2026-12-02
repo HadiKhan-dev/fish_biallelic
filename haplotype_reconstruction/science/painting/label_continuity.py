@@ -28,8 +28,9 @@ where G_s is the max-product forward message into the bin holding j (every bin
 to its left, with the current labels), L_s and P_s are that bin's emissions on
 its sites left and right of j, and B_s is the backward message from that bin
 (every bin to its right). Backward messages of the relabelled panel are the
-current ones renamed by t, and the Hamming transition is invariant when both
-of its arguments are renamed, so V_s(t) is the exact best-path score of the
+current ones renamed by t, and the copying transition is invariant when both
+of its arguments are renamed (t permutes founder classes, whose destination
+mass is equal; BACKGROUND is never renamed), so V_s(t) is the exact best-path score of the
 relabelled panel under that process: paths re-optimise on both sides, and a
 switch that sat anywhere inside a stretch of identical rows vanishes when the
 relabelling makes the haplotype continuous. Gains are measured in units u of
@@ -100,21 +101,12 @@ _OVERLOADS = {
     "_link_messages": (
         (
             types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.int64,
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.int64,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=True, aligned=True),
-            types.int64,
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
         ),
     ),
     "_relabelled_emissions": (
@@ -174,15 +166,18 @@ def _centre(values):
 
 
 @kernel(overloads=_OVERLOADS["_link_messages"], cache=True, parallel=True, nogil=True)
-def _link_messages(emissions, log_same, log_one, log_two, n_states, slot_of_bin, n_slots):
+def _link_messages(emissions, log_stay, log_move, n_states, slot_of_bin, n_slots, log_destination):
     """Max-product forward messages into, and backward messages from, chosen bins.
 
     forward[s, k] = max over paths through bins < b of their score plus the
-    transition into each state of b (zero for the first bin); backward[s, k] =
+    transition into each state of b (for the first bin the chain's stationary prior, log pi_i + log pi_j for the
+    ordered pair (i, j), ``log_destination`` float64[S] the destination law's logs); backward[s, k] =
     max over continuations after b of their transitions and emissions. Both
     exclude bin b's own emission and are centred per bin; the centring
     constants cancel in every gain because one link combines one forward and
     one backward message for the identity and every relabelling alike.
+    ``log_stay``, ``log_move`` float64[B - 1, S]: per edge the logs of a track staying on each label and of moving
+    into it (painting.transitions; hmm.reset_max_values).
     """
     n_samples, n_diplotypes, n_bins = emissions.shape
     forward = np.zeros((n_samples, n_slots, n_diplotypes))
@@ -190,30 +185,18 @@ def _link_messages(emissions, log_same, log_one, log_two, n_states, slot_of_bin,
     for sample in prange(n_samples):
         alpha = np.empty(n_diplotypes)
         message = np.empty(n_diplotypes)
-        row_first = np.empty(n_states)
-        row_second = np.empty(n_states)
-        column_first = np.empty(n_states)
-        column_second = np.empty(n_states)
-        row_first_column = np.empty(n_states, dtype=np.int64)
-        column_first_row = np.empty(n_states, dtype=np.int64)
+        stage = np.empty(n_diplotypes)
         for state in range(n_diplotypes):
-            alpha[state] = emissions[sample, state, 0]
+            stage[state] = log_destination[state // n_states] + log_destination[state % n_states]
+        _centre(stage)
+        if slot_of_bin[0] >= 0:
+            for state in range(n_diplotypes):
+                forward[sample, slot_of_bin[0], state] = stage[state]
+        for state in range(n_diplotypes):
+            alpha[state] = stage[state] + emissions[sample, state, 0]
         _centre(alpha)
         for bin_index in range(1, n_bins):
-            hmm.hamming_max_values(
-                alpha,
-                log_same[bin_index - 1],
-                log_one[bin_index - 1],
-                log_two[bin_index - 1],
-                n_states,
-                message,
-                row_first,
-                row_second,
-                column_first,
-                column_second,
-                row_first_column,
-                column_first_row,
-            )
+            hmm.reset_max_values(alpha, log_stay[bin_index - 1], log_move[bin_index - 1], n_states, False, stage, message)
             _centre(message)
             slot = slot_of_bin[bin_index]
             if slot >= 0:
@@ -231,22 +214,9 @@ def _link_messages(emissions, log_same, log_one, log_two, n_states, slot_of_bin,
             if bin_index > 0:
                 for state in range(n_diplotypes):
                     message[state] = emissions[sample, state, bin_index] + beta[state]
-                # The Hamming transition is symmetric, so the backward step uses
-                # the same max-product contraction.
-                hmm.hamming_max_values(
-                    message,
-                    log_same[bin_index - 1],
-                    log_one[bin_index - 1],
-                    log_two[bin_index - 1],
-                    n_states,
-                    beta,
-                    row_first,
-                    row_second,
-                    column_first,
-                    column_second,
-                    row_first_column,
-                    column_first_row,
-                )
+                # the backward step: the transposed transition (a move term goes with the label moved into)
+                hmm.reset_max_values(message, log_stay[bin_index - 1], log_move[bin_index - 1], n_states, True, stage,
+                                     beta)
                 _centre(beta)
     return forward, backward
 
@@ -442,7 +412,7 @@ def relabel_component(
     ``evidence_sites`` int64[L] the evidence index of each panel position; ``model`` the component's copying model
     (painting.run.component_model; required for a nonempty linked search).
     """
-    states = build_states(panel.positions, panel.inference, panel.kept)
+    states = build_states(panel.positions, panel.inference, panel.kept, panel.cohort_alt)
     classes = states.classes
     anchored = states.anchored
     movable = [index for index, members in enumerate(classes) if len(members) == 1 and anchored[index]]
@@ -736,6 +706,12 @@ def _relabel_linked(
     capable = np.concatenate((np.asarray(states.anchored, dtype=np.int64), np.zeros(1, dtype=np.int64)))
     # u: the log-probability cost of one track change against staying, median over bin edges.
     unit = transitions.switch_unit()
+    track = transitions.track()
+    with np.errstate(divide="ignore"):  # a zero probability is a log of -inf, an impossible move
+        log_stay = np.ascontiguousarray(np.log(track[:, 0, :]))
+        log_move = np.ascontiguousarray(np.log(track[:, 1, :]))
+    # the first bin's prior: the label chain's stationary law (the destination law on each track)
+    log_destination = np.ascontiguousarray(np.log(np.asarray(transitions.destination, dtype=np.float64)))
 
     # A link's messages live at the bin holding its first right-hand site.
     bin_of_site = np.repeat(np.arange(n_bins, dtype=np.int64), bins.stops - bins.starts)
@@ -800,12 +776,12 @@ def _relabel_linked(
         )
         forward, backward = _link_messages(
             emissions,
-            transitions.log_same,
-            transitions.log_one,
-            transitions.log_two,
+            log_stay,
+            log_move,
             n_states,
             slot_of_bin,
             len(slot_bins),
+            log_destination,
         )
         del emissions
         return _link_scores(
@@ -1109,7 +1085,7 @@ def _relabel_linked(
     relabelled = relabel_rows(panel, row_maps)
 
     # Verify with the painting functions on the relabelled panel itself.
-    new_states = build_states(relabelled.positions, relabelled.inference, relabelled.kept)
+    new_states = build_states(relabelled.positions, relabelled.inference, relabelled.kept, relabelled.cohort_alt)
     if new_states.classes != classes or not np.array_equal(new_states.site_indices, site_indices):
         return panel, _outcome("trajectory_classes_changed", after=switches_before, **counts)
     if not np.array_equal(new_states.anchored, states.anchored):

@@ -126,7 +126,7 @@ def test_raw_alleles_use_signed_odds_and_count_each_informative_sample_once():
     observed = np.array([[True, True, False], [True, True, False], [True, False, False]])
     haplotypes = np.array([[1, 1, 1]])
     rule = ReleaseRuleParameters(min_supporters=3, min_call_probability=0.85)
-    prob, support, calls = release_alleles(gl, haplotypes, np.zeros((3, 2), dtype=int), observed, 5.0, rule)
+    prob, support, calls = release_alleles(gl, haplotypes, np.zeros((3, 2), dtype=int), observed, None, rule)
     assert_array_equal(support, [[3, 2, 0]])
     assert_array_equal(calls, [[1, -1, -1]])
     odds = (0.9 + 0.001) / (0.1 + 0.001)

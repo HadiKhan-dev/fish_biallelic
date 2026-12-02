@@ -1,7 +1,7 @@
 """Raw-discovery allele release and the stage product of one block.
 
 The selected panel's hard rows are latent: they are what local selection fits from. Its
-*released* alleles carry a capped fixed-assignment pseudo-probability and are called only where
+*released* alleles carry a fixed-assignment pseudo-probability and are called only where
 that probability reaches ``ReleaseRuleParameters.min_call_probability`` with at least
 ``min_supporters`` informative carriers. The same rule releases the candidate bank's source
 endpoints in local selection (selection/bank.py), whose calls form the path-search start.
@@ -22,6 +22,7 @@ from ...core.ties import BlockQuanta, fixed_policy
 from .diagnostics import BlockDiagnostics
 from .panel import assignment_tie_mask, known_content_key, solution_tie_mask, state_layout, unknown_alleles
 from .panel import state_membership as _state_membership
+from ..shared.misfit import cohort_law
 from .parameters import DiscoveryParameters, ReleaseRuleParameters
 from .search import BlockSearch, SearchSummary
 
@@ -34,7 +35,7 @@ def release_alleles(
     haplotypes: np.ndarray,
     assignments: np.ndarray,
     observed: np.ndarray,
-    unknown_copy_penalty: float,
+    cohort: np.ndarray | None,
     rule: ReleaseRuleParameters,
     quanta: BlockQuanta | None = None,
     tie_mask: np.ndarray | None = None,
@@ -43,19 +44,20 @@ def release_alleles(
 
     likelihoods: float64[N, L, 3] normalised GLs (unobserved cells are ignored); haplotypes:
     int[K, L] binary rows; assignments: int[N, 2] sorted row pairs, K = unknown copy; observed:
-    bool[N, L]. Costs follow the H step's buckets (homozygous carriers, carriers with a known
-    partner, carriers with an unknown partner) capped per cell at the unknown-unknown cost; a
-    carrier whose capped costs for allele 0 and 1 differ by more than the ``cell`` tie quantum
+    bool[N, L]; cohort: float[N, L, 2] the cells' cohort homozygote shares (the unexplained copy's law,
+    science.shared.misfit; None = the uniform allele law). Costs follow the H step's buckets (homozygous carriers,
+    carriers with a known partner, carriers with an unknown partner), uncapped; a
+    carrier whose costs for allele 0 and 1 differ by more than the ``cell`` tie quantum
     (quanta: the block's BlockQuanta; default the floors) is an informative supporter.
     Tied states supplied by ``tie_mask`` share evidence uniformly. The cell band applies
     before weighting and a sample counts at most once per founder/site. Returns
     (alt_probability float64[K, L], supporters int64[K, L], calls int8[K, L]); log pseudo-odds
     NLL(0) - NLL(1) > 0 favour ALT.
     """
-    return _release(likelihoods, haplotypes, assignments, observed, unknown_copy_penalty, rule, quanta, tie_mask)[:3]
+    return _release(likelihoods, haplotypes, assignments, observed, cohort, rule, quanta, tie_mask)[:3]
 
 
-def _release(likelihoods, haplotypes, assignments, observed, unknown_copy_penalty, rule, quanta=None, tie_mask=None):
+def _release(likelihoods, haplotypes, assignments, observed, cohort, rule, quanta=None, tie_mask=None):
     """release_alleles plus (contributions evaluated, contributions strictly inside the cell band)."""
     cell = fixed_policy(
         "discovery.release.cell",
@@ -72,7 +74,7 @@ def _release(likelihoods, haplotypes, assignments, observed, unknown_copy_penalt
         np.ascontiguousarray(likelihoods, dtype=np.float64),
         np.ascontiguousarray(haplotypes, dtype=np.int64),
         np.ascontiguousarray(observed, dtype=np.bool_),
-        float(unknown_copy_penalty),
+        cohort_law(cohort, np.shape(likelihoods)[:2]),
         int(rule.min_supporters),
         float(rule.min_call_probability),
         float(cell),
@@ -136,7 +138,7 @@ _LIKELIHOOD_FLOOR = 1e-300
             numba.types.Array(numba.float64, 3, "C", readonly=False),
             numba.types.Array(numba.int64, 2, "C", readonly=False),
             numba.types.Array(numba.boolean, 2, "C", readonly=False),
-            numba.float64,
+            numba.types.Array(numba.float64, 3, "C", readonly=False),
             numba.int64,
             numba.float64,
             numba.float64,
@@ -149,7 +151,7 @@ _LIKELIHOOD_FLOOR = 1e-300
             numba.types.Array(numba.float64, 3, "C", readonly=False),
             numba.types.Array(numba.int64, 2, "C", readonly=True),
             numba.types.Array(numba.boolean, 2, "C", readonly=False),
-            numba.float64,
+            numba.types.Array(numba.float64, 3, "C", readonly=False),
             numba.int64,
             numba.float64,
             numba.float64,
@@ -167,7 +169,7 @@ def _release_kernel(
     likelihoods,
     haplotypes,
     observed,
-    penalty,
+    cohort,
     min_supporters,
     min_call_probability,
     cell_tie,
@@ -198,7 +200,12 @@ def _release_kernel(
                 g0 = g0 if g0 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
                 g1 = g1 if g1 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
                 g2 = g2 if g2 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
-                cost_cap = -math.log(max(g0, g1, g2)) + 2.0 * penalty
+                q0 = cohort[sample, site, 0]
+                q2 = cohort[sample, site, 1]
+                q1 = 1.0 - q0 - q2
+                if q1 < 0.0:
+                    q1 = 0.0
+                frequency = q2 + 0.5 * q1
                 if partner == founder:
                     cost0 = -math.log(g0)
                     cost1 = -math.log(g2)
@@ -207,9 +214,9 @@ def _release_kernel(
                     cost0 = -math.log(g0 if partner_allele == 0 else g1)
                     cost1 = -math.log(g1 if partner_allele == 0 else g2)
                 else:
-                    cost0 = -math.log(max(g0, g1)) + penalty
-                    cost1 = -math.log(max(g1, g2)) + penalty
-                contribution = min(cost0, cost_cap) - min(cost1, cost_cap)
+                    cost0 = -math.log((1.0 - frequency) * g0 + frequency * g1)
+                    cost1 = -math.log((1.0 - frequency) * g1 + frequency * g2)
+                contribution = cost0 - cost1
                 evaluated[founder] += 1
                 if abs(contribution) > cell_tie:
                     evidence += weights[member] * contribution
@@ -305,6 +312,7 @@ def materialise(
     search: BlockSearch,
     config: DiscoveryParameters,
     diagnostics: BlockDiagnostics | None = None,
+    cohort: np.ndarray | None = None,
 ) -> DiscoveredBlock:
     """The DiscoveredBlock of a searched block: the selected panel released by the raw rule.
 
@@ -340,7 +348,7 @@ def materialise(
         solution.haplotypes,
         solution.assignments,
         observed_kept,
-        config.model.unknown_copy_penalty,
+        None if cohort is None else np.ascontiguousarray(cohort[:, kept]),
         config.release,
         solution.quanta,
         mask,
@@ -375,7 +383,7 @@ def materialise(
             panel.haplotypes,
             panel.assignments,
             observed_kept,
-            config.model.unknown_copy_penalty,
+            None if cohort is None else np.ascontiguousarray(cohort[:, kept]),
             config.release,
             panel.quanta,
             panel_mask,

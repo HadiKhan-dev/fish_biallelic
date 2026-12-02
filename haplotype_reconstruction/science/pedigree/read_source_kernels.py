@@ -12,7 +12,7 @@ from ..painting.api import apply_bin
 from ..shared.observation import misread_ordered, ordered_class_likelihoods
 from .kernels.preparation import OVERLOADS
 from .read_gaps import configuration_ratios, site_adjoint, site_row
-from .sources import _hamming_contract
+from .sources import reset_backward, reset_forward
 
 
 @kernel(overloads=OVERLOADS["read_source_kernels._exclusion_sums"], cache=True, nogil=True)
@@ -103,8 +103,9 @@ def _apply_pairs(emission, read, read_log, pair_index, perm, available, sample, 
 
 
 @kernel(overloads=OVERLOADS["read_source_kernels._backward"], cache=True, parallel=True, nogil=True)
-def _backward(emission, read, read_log, pair_index, perm, available, same, one, two, beta, failed):
-    """Scaled backward messages. Hamming movement acts independently on each read class."""
+def _backward(emission, read, read_log, pair_index, perm, available, move, keep, beta, failed):
+    """Scaled backward messages. The copying movement (sources.reset_backward; ``move`` [B-1, S], ``keep`` [B-1])
+    acts independently on each read class."""
     candidates, bins, states, _ = emission.shape
     classes = beta.shape[2]
     valid = np.ones(candidates, dtype=np.bool_)
@@ -112,6 +113,7 @@ def _backward(emission, read, read_log, pair_index, perm, available, same, one, 
         right = np.empty((classes, states, states))
         rows = np.empty(states)
         columns = np.empty(states)
+        move_row = np.empty(states)
         beta[candidate, bins - 1] = 1.0
         for boundary in range(bins - 2, -1, -1):
             exit_beta = beta[candidate, boundary + 1]
@@ -120,10 +122,10 @@ def _backward(emission, read, read_log, pair_index, perm, available, same, one, 
                 valid[candidate] = False
                 failed[candidate] = boundary
                 break
+            for label in range(states):
+                move_row[label] = move[boundary, label]
             for i in range(classes):
-                _hamming_contract(
-                    right[i], same[boundary], one[boundary], two[boundary], beta[candidate, boundary, i], rows, columns
-                )
+                reset_backward(right[i], move_row, keep[boundary], beta[candidate, boundary, i], rows, columns)
             maximum = np.max(beta[candidate, boundary])
             if maximum <= 0.0 or not np.isfinite(maximum):
                 valid[candidate] = False
@@ -134,24 +136,24 @@ def _backward(emission, read, read_log, pair_index, perm, available, same, one, 
 
 
 @kernel(overloads=OVERLOADS["read_source_kernels._class_flows"], cache=True, nogil=True)
-def _class_flows(posterior, rho, w0, w1, w2, tau, diagonal, outgoing, incoming, contracted):
+def _class_flows(posterior, rho, move, keep, tau, diagonal, outgoing, incoming, contracted):
     """One read class of a boundary: adds its transmitted-coordinate flows to ``diagonal`` / ``outgoing`` /
     ``incoming`` [S] and writes ``contracted`` [S, S] = sum_u A(u, v) P(u, c) / beta(u, c) (the propagation's input).
-    ``posterior`` [S, S] the oriented law's class slice, ``rho`` [S, S] the class's right weights r(v, c), whose Hamming
-    contraction is beta(u, c) up to the boundary's scale. Returns False when a state with mass has no support."""
+    ``posterior`` [S, S] the oriented law's class slice, ``rho`` [S, S] the class's right weights r(v, c), whose
+    contraction is beta(u, c) up to the boundary's scale. A(u -> v) = T(u1 -> v1) T(u2 -> v2) with one track's
+    T = keep I + 1 move^T (sources.reset_backward; keep = 1 - reset, move = reset x destination law). The transmitted
+    coordinate stays the first homologue with probability 1 - tau and switches to the second with tau. Every flow is
+    a sum of non-negative terms (leave-one-out sums, no differences). Returns False when a state with mass has no
+    support."""
     states = posterior.shape[0]
-    row_rho = np.sum(rho, axis=1)
-    column_rho = np.sum(rho, axis=0)
-    rho_row_without, rho_column_without, rho_complement = _exclusion_sums(rho)
+    row_weighted = np.empty(states)  # a[v1] = sum_v2 move[v2] r[v1, v2]
+    column_weighted = np.empty(states)  # b[v2] = sum_v1 move[v1] r[v1, v2]
+    beta = np.empty((states, states), dtype=np.float64)
+    reset_backward(rho, move, keep, beta, row_weighted, column_weighted)
     scaled = np.empty((states, states), dtype=np.float64)
     for first in range(states):
         for second in range(states):
-            cell = rho[first, second]
-            denominator = (
-                w0 * cell
-                + w1 * (rho_row_without[first, second] + rho_column_without[first, second])
-                + w2 * rho_complement[first, second]
-            )
+            denominator = beta[first, second]
             if denominator <= 0.0 or not np.isfinite(denominator):
                 # a class without continuation carries no mass (its backward vector is zero)
                 if posterior[first, second] != 0.0:
@@ -159,66 +161,98 @@ def _class_flows(posterior, rho, w0, w1, w2, tau, diagonal, outgoing, incoming, 
                 scaled[first, second] = 0.0
             else:
                 scaled[first, second] = posterior[first, second] / denominator
+    row_scaled = np.sum(scaled, axis=1)
+    # leave-one-out sums: of move[v] a[v] over v != s, of row_scaled over rows != t, of scaled over rows != t per
+    # column, of move[v1] r[v1, v2] over v1 != s per column, of move[v2] r[v1, v2] over v2 != s per row
+    weighted_a = np.empty(states)
+    for label in range(states):
+        weighted_a[label] = move[label] * row_weighted[label]
+    other_a = _leave_one_out(weighted_a)
+    other_rows = _leave_one_out(row_scaled)
+    _, scaled_column_without, _ = _exclusion_sums(scaled)
+    moved_columns = np.empty((states, states))
+    moved_rows = np.empty((states, states))
     for first in range(states):
-        direct_same = 0.0
-        swapped_same = 0.0
-        outgoing_direct = 0.0
-        outgoing_swapped = 0.0
-        swap_change_base = w1 * rho_row_without[first, first] + w2 * rho_complement[first, first]
         for second in range(states):
-            u = scaled[first, second]
-            direct_same += u * (w1 * row_rho[first] + (w0 - w1) * rho[first, second])
-            if second == first:
-                swapped_same += u * (w1 * column_rho[first] + (w0 - w1) * rho[first, first])
-            else:
-                swapped_same += u * (w2 * column_rho[first] + (w1 - w2) * rho[first, first])
-            direct_change = w1 * rho_column_without[first, second] + w2 * rho_complement[first, second]
-            swap_change = swap_change_base
-            if second != first:
-                swap_change += (w0 - w1) * rho[first, second] + (w1 - w2) * rho_column_without[first, second]
-            outgoing_direct += u * direct_change
-            outgoing_swapped += u * swap_change
-        diagonal[first] += (1.0 - tau) * direct_same + tau * swapped_same
-        outgoing[first] += (1.0 - tau) * outgoing_direct + tau * outgoing_swapped
-    scaled_row_without, scaled_column_without, scaled_complement = _exclusion_sums(scaled)
-    for destination in range(states):
-        other_source_total = 0.0
-        for other in range(states):
-            other_source_total += scaled_column_without[destination, other]
-        direct_incoming = w2 * row_rho[destination] * other_source_total
-        correction = 0.0
-        for other in range(states):
-            correction += rho[destination, other] * scaled_column_without[destination, other]
-        direct_incoming += (w1 - w2) * correction
-        swapped_incoming = 0.0
-        for source in range(states):
-            if source == destination:
+            moved_columns[first, second] = move[first] * rho[first, second]
+            moved_rows[first, second] = move[second] * rho[first, second]
+    _, moved_column_without, _ = _exclusion_sums(moved_columns)
+    moved_row_without, _, _ = _exclusion_sums(moved_rows)
+    keep2 = keep * keep
+    for s in range(states):
+        stay_s = keep + move[s]
+        # direct: the transmitted coordinate is the first homologue at both bins
+        inner = 0.0
+        out_direct = 0.0
+        for second in range(states):
+            u = scaled[s, second]
+            inner += u * rho[s, second]
+            out_direct += u * (other_a[s] + keep * moved_column_without[s, second])
+        same_direct = stay_s * (row_weighted[s] * row_scaled[s] + keep * inner)
+        # swapped: the first homologue at b, the second at b + 1
+        to_s = column_weighted[s] + keep * rho[s, s]  # sum_v1 T(s -> v1) r[v1, s]
+        same_swapped = to_s * (move[s] * row_scaled[s] + keep * scaled[s, s])
+        away = 0.0  # sum_v1 move[v1] (sum_v2 != s move[v2] r[v1, v2])
+        for v1 in range(states):
+            away += move[v1] * moved_row_without[v1, s]
+        out_swapped = 0.0
+        for second in range(states):
+            u = scaled[s, second]
+            term = away + keep * moved_row_without[s, s]
+            if second != s:
+                term += keep * (column_weighted[second] + keep * rho[s, second])
+            out_swapped += u * term
+        diagonal[s] += (1.0 - tau) * same_direct + tau * same_swapped
+        outgoing[s] += (1.0 - tau) * out_direct + tau * out_swapped
+    for t in range(states):
+        # direct incoming: from a first homologue u1 != t into v1 = t
+        inner = 0.0
+        for second in range(states):
+            inner += scaled_column_without[t, second] * rho[t, second]
+        in_direct = move[t] * (row_weighted[t] * other_rows[t] + keep * inner)
+        # swapped incoming: from u1 != t into v2 = t
+        in_swapped = 0.0
+        for first in range(states):
+            if first == t:
                 continue
-            source_to_destination = scaled[source, destination]
-            source_other = scaled_row_without[source, destination]
-            swapped_incoming += column_rho[destination] * (
-                w1 * source_to_destination + w2 * source_other
-            ) + rho[source, destination] * ((w0 - w1) * source_to_destination + (w1 - w2) * source_other)
-        incoming[destination] += (1.0 - tau) * direct_incoming + tau * swapped_incoming
-    for first in range(states):
-        for second in range(states):
-            contracted[first, second] = (
-                w0 * scaled[first, second]
-                + w1 * (scaled_row_without[first, second] + scaled_column_without[first, second])
-                + w2 * scaled_complement[first, second]
-            )
+            to_t = column_weighted[t] + keep * rho[first, t]
+            in_swapped += to_t * (move[t] * row_scaled[first] + keep * scaled[first, t])
+        incoming[t] += (1.0 - tau) * in_direct + tau * in_swapped
+    rows = np.empty(states)
+    columns = np.empty(states)
+    reset_forward(scaled, move, keep, contracted, rows, columns)
     return True
+
+
+@kernel(overloads=OVERLOADS["read_source_kernels._leave_one_out"], cache=True, inline="always", nogil=True)
+def _leave_one_out(values):
+    """out[i] = sum_{j != i} values[j] by prefix and suffix sums (no difference of totals)."""
+    n = len(values)
+    prefix = np.empty(n + 1)
+    suffix = np.empty(n + 1)
+    prefix[0] = 0.0
+    for i in range(n):
+        prefix[i + 1] = prefix[i] + values[i]
+    suffix[n] = 0.0
+    for i in range(n - 1, -1, -1):
+        suffix[i] = suffix[i + 1] + values[i]
+    out = np.empty(n)
+    for i in range(n):
+        out[i] = prefix[i] + suffix[i + 1]
+    return out
 
 
 @kernel(overloads=OVERLOADS["read_source_kernels._oriented"], cache=True, parallel=True, nogil=True)
 def _oriented(
-    emission, read, read_log, pair_index, perm, available, initial, same, one, two, selector,
+    emission, read, read_log, pair_index, perm, available, initial, move, keep, selector, destination,
     beta, pair_first, pair_second,
     pair_mass, pi, diagonal_flow, outgoing_flow, incoming_flow, background_law, entering, failed,
 ):
     """The transmission-oriented propagation of every candidate (prange) and its class-free outputs: pair_mass
     [N, B, F], pi [N, B, S], the flows [N, B-1, S], background_law [N, B, S] = P_b(x = BACKGROUND, y) and entering
     [N, B, C, S] the class vector entering bin b of the oriented pair (BACKGROUND, y) (any positive scale per y).
+    The first bin's diplotype prior is the copying process's stationary law, ``destination`` [S] on each homologue
+    (the reset process's destination law, painting.transitions.destination_law).
     Returns valid bool [N]; ``failed`` [N] the boundary where mass was lost (-1 the first bin)."""
     candidates, bins, states, _ = emission.shape
     classes = initial.shape[1]
@@ -234,6 +268,7 @@ def _oriented(
         diagonal = np.empty(states, dtype=np.float64)
         outgoing = np.empty(states, dtype=np.float64)
         incoming = np.empty(states, dtype=np.float64)
+        move_row = np.empty(states, dtype=np.float64)
         symmetric_initial = np.empty(classes, dtype=np.float64)
         for i in range(classes):
             symmetric_initial[i] = 0.5 * (initial[candidate, i] + initial[candidate, perm[i]])
@@ -251,7 +286,8 @@ def _oriented(
         for j in range(classes):
             for first in range(states):
                 for second in range(states):
-                    value = 0.5 * (work[j, first, second] + work[perm[j], second, first])
+                    value = (0.5 * (work[j, first, second] + work[perm[j], second, first])
+                             * destination[first] * destination[second])
                     law[j, first, second] = value
                     total += value
         if total <= 0.0 or not np.isfinite(total):
@@ -262,9 +298,9 @@ def _oriented(
         for block in range(bins):
             if block > 0:
                 boundary = block - 1
-                w0 = same[boundary]
-                w1 = one[boundary]
-                w2 = two[boundary]
+                for label in range(states):
+                    move_row[label] = move[boundary, label]
+                keep_b = keep[boundary]
                 tau = selector[boundary]
                 exit_beta = beta[candidate, block]
                 if not _apply_pairs(emission, read, read_log, pair_index, perm, available,
@@ -277,7 +313,7 @@ def _oriented(
                 incoming[:] = 0.0
                 supported = True
                 for i in range(classes):
-                    if not _class_flows(law[i], right[i], w0, w1, w2, tau, diagonal, outgoing, incoming,
+                    if not _class_flows(law[i], right[i], move_row, keep_b, tau, diagonal, outgoing, incoming,
                                         contracted[i]):
                         supported = False
                         break

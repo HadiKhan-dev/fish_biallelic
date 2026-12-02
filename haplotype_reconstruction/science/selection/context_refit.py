@@ -36,6 +36,7 @@ from ..assembly.api import (
     summarize_sites,
 )
 from ..shared.alleles import complement_calls
+from ..shared.misfit import cohort_law
 from .diagnostics import CensusSink
 from .fit import unique_rows
 from .parameters import BACKGROUND_COUNT_BAND, HALF_CENSUS_WINDOW, ContextRefitParameters, SelectionParameters
@@ -56,20 +57,23 @@ RefitOutputs = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, RefitReport
 RefitFinished = tuple[int, list[ContextProposal], int, int, int, int, RefitReport]
 
 
-# Per site, a copy state's allele probability is 0 or 1 (a called founder) or the site
-# background (an uncalled founder or the background state): codes 0, 1, 2. The emission term of
-# a state pair depends only on its unordered code pair, terms 0-5 for (0, 0), (0, 1), (0, 2),
-# (1, 1), (1, 2), (2, 2), or, for a founder paired with itself (both copies one founder), on its
-# code: terms 6, 7, 8.
-_EMISSION_TERMS = 9
-_TERM_LOW = (0, 0, 0, 1, 1, 2)
-_TERM_HIGH = (0, 1, 2, 1, 2, 2)
-_CODE_PAIR_TERM = (0, 1, 2, 1, 3, 4, 2, 4, 5)
+# Per site, a copy state's allele probability is 0 or 1 (a called founder), the site's panel-call frequency (an
+# uncalled founder) or the cell's cohort ALT frequency (the background state, a copy no founder explains: the
+# unexplained copy's law, science.shared.misfit): codes 0, 1, 2, 3. The emission term of a state pair depends only
+# on its unordered code pair, terms 0-9 for (0, 0), (0, 1), (0, 2), (0, 3), (1, 1), (1, 2), (1, 3), (2, 2), (2, 3),
+# (3, 3), or, for a founder paired with itself (both copies one founder), on its code: terms 10, 11, 12. Two
+# background copies, term 9, draw the cohort genotype itself.
+_EMISSION_TERMS = 13
+_TERM_LOW = (0, 0, 0, 0, 1, 1, 1, 2, 2, 3)
+_TERM_HIGH = (0, 1, 2, 3, 1, 2, 3, 2, 3, 3)
+_CODE_PAIR_TERM = (0, 1, 2, 3, 1, 4, 5, 6, 2, 5, 7, 8, 3, 6, 8, 9)
+_SELF_TERM = 10
+_BACKGROUND_PAIR_TERM = 9
 
 
-@kernel(overloads=((types.int64, types.float64),), cache=True, inline="always", nogil=True)
-def _code_probability(code, background):
-    return background if code == 2 else float(code)
+@kernel(overloads=((types.int64, types.float64, types.float64),), cache=True, inline="always", nogil=True)
+def _code_probability(code, uncalled, unexplained):
+    return unexplained if code == 3 else (uncalled if code == 2 else float(code))
 
 
 @kernel(
@@ -78,6 +82,7 @@ def _code_probability(code, background):
             types.Array(types.int8, 2, "C", readonly=frozen),
             types.Array(types.float64, 3, "C", readonly=False),
             types.Array(types.boolean, 2, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
             types.Array(types.int64, 1, "C", readonly=frozen),
             types.Array(types.int64, 1, "C", readonly=frozen),
         )
@@ -87,11 +92,13 @@ def _code_probability(code, background):
     parallel=True,
     nogil=True,
 )
-def _emission_grid(h, gl, observed, starts, stops):
+def _emission_grid(h, gl, observed, cohort, starts, stops):
     """Per sample and bin, the summed log emission of every copy-state pair (sites added in
-    ascending order); the per-site background ALT frequency (1 + called ALT) / (2 + called). ``gl`` are the
-    component's mixed likelihoods (the run's outlier rate against the cohort law, science.shared.observation), so a
-    copy-state pair's site term is log[(1 - eps) P + eps B] up to the cell's own constant (the row's sum)."""
+    ascending order); the per-site ALT frequency of an uncalled founder allele, (1 + called ALT) / (2 + called).
+    ``gl`` are the component's mixed likelihoods (the run's outlier rate against the cohort law,
+    science.shared.observation), so a copy-state pair's site term is log[(1 - eps) P + eps B] up to the cell's own
+    constant (the row's sum). ``cohort`` float64[N, L, 2]: the cells' cohort homozygote shares (q0, q2), the law of
+    the background state: one background copy is ALT with q2 + q1 / 2, two draw the genotype (q0, q1, q2)."""
     n, length, _ = gl.shape
     k = len(h)
     s = k + 1
@@ -109,7 +116,7 @@ def _emission_grid(h, gl, observed, starts, stops):
                 code[i, site] = h[i, site]
             else:
                 code[i, site] = 2
-        code[k, site] = 2
+        code[k, site] = 3
         background[site] = (1.0 + alt) / (2.0 + called)
         informative[site] = called > 0
     width = 0
@@ -125,16 +132,24 @@ def _emission_grid(h, gl, observed, starts, stops):
                     continue
                 e = gl[sample, site]
                 total = e.sum()
+                q0 = cohort[sample, site, 0]
+                q2 = cohort[sample, site, 1]
+                q1 = max(0.0, 1.0 - q0 - q2)
+                unexplained = q2 + 0.5 * q1
                 for term in range(_EMISSION_TERMS):
-                    if term < 6:
+                    if term == _BACKGROUND_PAIR_TERM:
+                        p0 = q0
+                        p1 = q1
+                        p2 = q2
+                    elif term < _SELF_TERM:
                         # Symmetric in the two copies (IEEE products commute).
-                        qi = _code_probability(_TERM_LOW[term], background[site])
-                        qj = _code_probability(_TERM_HIGH[term], background[site])
+                        qi = _code_probability(_TERM_LOW[term], background[site], unexplained)
+                        qj = _code_probability(_TERM_HIGH[term], background[site], unexplained)
                         p0 = (1 - qi) * (1 - qj)
                         p2 = qi * qj
                         p1 = 1 - p0 - p2
                     else:
-                        qi = _code_probability(term - 6, background[site])
+                        qi = _code_probability(term - _SELF_TERM, background[site], unexplained)
                         p0 = 1 - qi
                         p1 = 0.0
                         p2 = qi
@@ -146,7 +161,10 @@ def _emission_grid(h, gl, observed, starts, stops):
                     for site in range(start, stop):
                         if not observed[sample, site] or not informative[site]:
                             continue
-                        term = 6 + code[i, site] if i == j and i < k else pair_term[3 * code[i, site] + code[j, site]]
+                        if i == j and i < k:
+                            term = _SELF_TERM + code[i, site]
+                        else:
+                            term = pair_term[4 * code[i, site] + code[j, site]]
                         value += terms[site - start, term]
                     emission[sample, b, i, j] = value
                     emission[sample, b, j, i] = value
@@ -284,7 +302,7 @@ def _carrier_weights(weights, intervals_morgans, rate, background_mass, count_ba
             types.Array(types.float64, 3, "C", readonly=False),
             types.Array(types.boolean, 2, "C", readonly=False),
             types.Array(types.float64, 3, "A", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
             types.int64,
             types.int64,
             types.float64,
@@ -307,7 +325,7 @@ def _refit_sites(
     gl,
     observed,
     cavity,
-    background,
+    cohort,
     start,
     stop,
     threshold,
@@ -327,7 +345,7 @@ def _refit_sites(
     band = settings[SETTING_HALF_BAND]
     for site in prange(start, stop):
         q, count, mass, shell, info, boundary, inside = site_release_marginals(
-            gl[:, site], observed[:, site], cavity, background[site], settings
+            gl[:, site], observed[:, site], cavity, cohort[:, site], settings
         )
         probabilities[:, site] = q
         supporters[:, site] = np.maximum(count, mass)
@@ -412,6 +430,7 @@ def refit_component(
     unknown_mass: float,
     census_key: str | None = None,
     *,
+    cohort: np.ndarray | None = None,
     reverse: bool,
     census_sink: CensusSink | None = None,
     claim_threads: Callable[[], object] = lambda: None,
@@ -419,11 +438,14 @@ def refit_component(
     """(refitted calls, ALT posterior, carrier support, per-bin MAP background-copy counts
     (N, B), site-posterior report, released) of one component's founders ``h`` over its blocks' sites; the refitted
     calls are the refit's releases where it released (``released``, bool) and ``h`` elsewhere.
+    ``cohort`` float[N, L, 2]: the cells' cohort homozygote shares in the coding of ``gl``, the law of the
+    background state (a copy no founder explains; science.shared.misfit); None = the uniform allele law.
     ``census_key``: the component's key for the valley census of its carrier probabilities near
     1/2 (diagnostics only). ``claim_threads``: the caller's kernel boundary, called before each kernel (the caller's
     CPU share is re-read there; results do not depend on it)."""
     claim_threads()
-    cavity, background = _emission_grid(h, gl, observed, starts, stops)
+    law = cohort_law(cohort, gl.shape[:2])
+    cavity, _uncalled = _emission_grid(h, gl, observed, law, starts, stops)
     claim_threads()
     slots = _carrier_weights(cavity, intervals_morgans, float(rate), float(unknown_mass), BACKGROUND_COUNT_BAND)
     if census_key is not None and census_enabled(census_sink):
@@ -458,7 +480,7 @@ def refit_component(
             gl,
             observed,
             cavity[:, b],
-            background,
+            law,
             starts[b],
             stops[b],
             float(config.posterior_threshold),

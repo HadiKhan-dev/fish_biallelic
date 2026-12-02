@@ -324,7 +324,7 @@ Cost and scope: O(B). These terms describe the unit's work/storage dimensions; i
 <a id="ps05"></a>
 ## ps05 Source chain with the painting's read state
 
-Every sample as a candidate parent is an HMM over (ordered diplotype u, read class c), S² C states, read at the painting's path strength on its reference grid. From (u, c) at bin b to (v, c') at bin b + 1 the weight is A_b(u, v) E_{b+1}(v)[c, c'], E_b(v)[c, c'] = exp(e_b(v) + l_b(v)) M_b(v)[c, c']: A_b the painting's label-level Hamming transition, e_b the tempered scalar bin emission, M_b the bin's read matrix and l_b its log scale (the class at the previous bin's last selected site carried through the bin's sites to the class at its last site; the first bin starts from the first site's class law). An ordered v with v1 > v2 reads the unordered pair's matrix with both class indices permuted by J (the homologue swap of the classes), so the chain is invariant under (a, b, c) ↔ (b, a, J c). Without read state (`read_classes` = 1, or a sample deep at every site) C = 1 and M = 1: the scalar chain, through the same kernels. The diplotype prior is uniform; the painting's panel-error state is left out.
+Every sample as a candidate parent is an HMM over (ordered diplotype u, read class c), S² C states, read at the painting's path strength on its reference grid. From (u, c) at bin b to (v, c') at bin b + 1 the weight is A_b(u, v) E_{b+1}(v)[c, c'], E_b(v)[c, c'] = exp(e_b(v) + l_b(v)) M_b(v)[c, c']: A_b the painting's label-level copying transition (each track resets with the painting's reset probability onto a label drawn from the destination law, BACKGROUND at the unexplained copy's mass), e_b the tempered scalar bin emission, M_b the bin's read matrix and l_b its log scale (the class at the previous bin's last selected site carried through the bin's sites to the class at its last site; the first bin starts from the first site's class law). An ordered v with v1 > v2 reads the unordered pair's matrix with both class indices permuted by J (the homologue swap of the classes), so the chain is invariant under (a, b, c) ↔ (b, a, J c). Without read state (`read_classes` = 1, or a sample deep at every site) C = 1 and M = 1: the scalar chain, through the same kernels. The first bin's diplotype prior is that process's stationary law, the destination law on each homologue; the painting's panel-error state is left out.
 
 The read matrix tempers each site's per-class read factor with the bin's weight w, f_l(c) = R_l(c)^w.
 The untempered factors average to one over the site's class law, Σ_c π_l(c) R_l(c) = 1. By Jensen's inequality the
@@ -350,7 +350,7 @@ state) and bc8 at 2.5x released none (120 with the correction). Long reads kept 
 scalar source chain loses entirely (famhs 0 of 98). The painting, its calibration, family phase and the map-scale
 frames take the same correction (4.22 D5P, [painting](painting.md), read-state tempering).
 
-Exact forward-backward per sample: backward class vectors β_b(u, c) (one Hamming contraction per class, max-normalised per bin), then the transmission-oriented propagation over (x, y, c), x the transmitted homologue's label: P_{b+1}(x, y, c') = (1 − τ_b) D(x, y, c') + τ_b D(y, x, J c'), D(v, c') = Σ_{u, c} P_b(u, c) A_b(u, v) E_{b+1}(v)[c, c'] β_{b+1}(v, c') / β_b(u, c), from the homologue-symmetrised first-bin posterior, τ_b the meiotic switch probability ([PS04](#ps04)). Its class-free law is the homologue-symmetrised marginal at every bin (the selector is stationary at one half and independent of the parent's data); the transmitted marginal π and the three flows of the transmitted coordinate (same state, leaving, entering) are the class-summed scalar formulas with each class's right weights r_b(v, c) = Σ_{c'} E_{b+1}(v)[c, c'] β_{b+1}(v, c'), and are normalised with the propagated law. Preparation computes and stores, class-free: the unordered pair masses (exposure), π, the flows and BACKGROUND's transmitted ALT probability ([PS06](#ps06)); no class axis is stored. Evidence-free samples keep the uniform chain (no emission, no read state). Available samples losing supported mass raise an invariant error naming the original sample, the component and the boundary. One bounded, contiguous evidence slice supplies the painting builder at a time. A bypassed sample occupies only class zero and its source and map likelihoods reduce to the scalar model.
+Exact forward-backward per sample: backward class vectors β_b(u, c) (one reset contraction per class, O(S²), max-normalised per bin), then the transmission-oriented propagation over (x, y, c), x the transmitted homologue's label: P_{b+1}(x, y, c') = (1 − τ_b) D(x, y, c') + τ_b D(y, x, J c'), D(v, c') = Σ_{u, c} P_b(u, c) A_b(u, v) E_{b+1}(v)[c, c'] β_{b+1}(v, c') / β_b(u, c), from the homologue-symmetrised first-bin posterior, τ_b the meiotic switch probability ([PS04](#ps04)). Its class-free law is the homologue-symmetrised marginal at every bin (the selector is stationary at one half and independent of the parent's data); the transmitted marginal π and the three flows of the transmitted coordinate (same state, leaving, entering) are the class-summed scalar formulas with each class's right weights r_b(v, c) = Σ_{c'} E_{b+1}(v)[c, c'] β_{b+1}(v, c'), and are normalised with the propagated law. Preparation computes and stores, class-free: the unordered pair masses (exposure), π, the flows and BACKGROUND's transmitted ALT probability ([PS06](#ps06)); no class axis is stored. Evidence-free samples keep the prior chain (no emission, no read state), stationary at the destination law. Available samples losing supported mass raise an invariant error naming the original sample, the component and the boundary. One bounded, contiguous evidence slice supplies the painting builder at a time. A bypassed sample occupies only class zero and its source and map likelihoods reduce to the scalar model.
 
 The read axis contains the fixed-width own classes and one foreign class
 ([painting](painting.md#foreign-read-class)). At component entry the own probability is exp(−m), where m is twice
@@ -361,7 +361,7 @@ The source chain, the child's read law and the map-scale frames read the same m.
 selected site with read survival phi, the foreign read persists with probability phi and arrivals follow the
 Poisson absence probability exp(−m(1−phi)). The foreign read's allele follows the cohort frequency at every site.
 The own and foreign
-classes carry through every bin boundary and each Hamming
+classes carry through every bin boundary and each
 copying move. D5 uses the separate fixed-pair carry to set the bin correction, which enters the joint source
 likelihood once. At zero share the law and operators reduce to the own class model.
 
@@ -375,7 +375,9 @@ The backward checkpoint has O(B S² (C + S)) entries. Stored source laws have no
 <a id="ps06"></a>
 ## ps06 Transmitted-state projection: prepared laws and transmitted ALT
 
-The projection reads the prepared transmitted marginal and flows ([PS05](#ps05)) and builds the bridges ([PS07](#ps07)). Named states transmit their state ALT value unchanged, including BACKGROUND's frequency at uncalled sites. A fractional BACKGROUND frequency is conditioned on the candidate's own reads in preparation: P(a = ALT | x = BACKGROUND) = Σ_y P_b(BACKGROUND, y) Σ_c P(c at the marker's site | BACKGROUND, y) P(a = ALT | BACKGROUND, y, c, the site's reads), the class posterior from the oriented pair's entering class vector carried forward through the bin's selected sites (their class operators and tempered read factors) and β_b carried backward, and the site's untempered configuration evidence (1 − ε) K_d(L κ_c)(a) + ε B, with ordered allele misreads and raw cohort likelihood B. Without read state κ = 1: the mixed genotype likelihoods; the unconditioned value is kept where the denominator is nonpositive.
+The projection reads the prepared transmitted marginal and flows ([PS05](#ps05)), mixes in the painting-failure process, and builds the bridges ([PS07](#ps07)) from the mixed laws.
+
+**Unexplained stretches in the transmitted law.** A stretch of a child's homologue that is not a copy of its parent (a sample-specific stretch, or one that either painting has wrong) would otherwise be charged site by site in M1 and M2, against an M0 whose null slot can draw it from the population at no such cost. Two independent stationary processes say how such a stretch arises, and the transmitted state is an unexplained copy (BACKGROUND with the cohort law) while either is on: the run's shared painting-failure process F ([the unexplained copy](observation.md#ux01): entry `failure_region_rate` per Morgan of the working map, mean length `failure_region_length` Morgans, on the selector's Haldane distances; the relationship model's [PD28](#pd28) and the family phase's), and the painting's own estimated panel-error chain of the component (share and per-bp rate, [painting pr06](painting.md#pr06)), the state the source chains leave out. With the indicator's edge joint (off-off k, off-on e, on-off l, on-on u; share p = e + u) the mixed law and its flows are exact: π′(s) = (1 − p) π(s) + p [s = BACKGROUND]; the diagonal flow k d(s), plus u + e π_b(BG) + l π_{b+1}(BG) for BACKGROUND; the outgoing flow k o(s) + e π_b(s), and k o(BG) + l (1 − π_{b+1}(BG)) for BACKGROUND; the incoming flow k i(s) + l π_{b+1}(s), and k i(BG) + e (1 − π_b(BG)) for BACKGROUND. BACKGROUND's transmitted ALT at a marker is the posterior mixture ((1 − p) π_b(BG) q + p q_cohort) / π′_b(BG). Every consumer (the null frequencies, the screen's bounds, M1, M2, the relative proxies, the exclusion) reads the mixed projection; no state is added and the cost is O(N B S).
 
 The within-bin conditional uses the same incoming class message, site factors and exit suffix as the source.
 It averages the untempered configuration conditional under the tempered class posterior, including the foreign
@@ -383,7 +385,7 @@ class. A missing marker or zero BACKGROUND marginal keeps the panel frequency.
 
 Implementation: [science/pedigree/read_sources.py](../../haplotype_reconstruction/science/pedigree/read_sources.py), [science/pedigree/projection.py](../../haplotype_reconstruction/science/pedigree/projection.py).
 
-Parameters come from painting calibration, including the common epsilon.
+Parameters come from painting calibration, including the common epsilon; the failure process reads `failure_region_rate` and `failure_region_length` ([PD28](#pd28)).
 
 Cost and scope: O(N L S (C² + S)) for the read-conditioned BACKGROUND ALT (L the painting's selected sites; O(N M S) without read state), in preparation; the projection itself O(N B S) plus the bridges.
 
@@ -794,8 +796,8 @@ unit's robust orientation log odds are
 capped at ln((1 + pi)/(1 − pi)). epsilon follows the relationship model's two-state failure process on the
 working map ([PD28](#pd28)): failure regions start at lambda = `failure_region_rate` per Morgan and end at
 mu = 1/`failure_region_length` per Morgan; from its stationary law the probability that a region touches a unit of L
-working Morgans is epsilon(L) = 1 − mu/(lambda + mu) exp(−lambda L) (a 1-Morgan unit: 0.0997). With rho = 1 a
-1-Morgan unit is capped at 2.95 nats; with rho = 0.76, a typical value on low-coverage simulated paintings, at 1.68.
+working Morgans is epsilon(L) = 1 − mu/(lambda + mu) exp(−lambda L) (a 1-Morgan unit: 0.182 at the shared failure process, 0.2 per Morgan and 0.0025 Morgan; [the unexplained copy](observation.md#ux01)). With rho = 1 a
+1-Morgan unit is capped at 2.30 nats; with rho = 0.76, a typical value on low-coverage simulated paintings, at 1.46.
 Scope of epsilon: it protects against the short painting failures of the relationship model only. The optional
 window cap bounds a chromosome-wide failure's votes without counting chromosomes: with `window_morgans` W > 0 the
 units are grouped into consecutive windows of W working Morgans along the unit axis and each window's summed log
@@ -1218,7 +1220,7 @@ painting error can show infeasibility only where the chance law permits it. N em
 `P(1|previous 1)=s`, and `P(1|previous 0)=min(1−1e−6,(1−q_t)(1−s)/q_t)`.
 Use a scaled forward sum and accumulate natural log likelihoods. The four processes, in stored order, are
 FEASIBLE (`failure_region_rate`, `1/failure_region_length`), FS-like (4/3,4), D2-like (2,2), and NEVER (always N).
-Rates are per Morgan; the failure length is in Morgans. FS-like and D2-like rates match the occupancy and mean
+Rates are per Morgan; the failure length is in Morgans. The FEASIBLE process is the run's shared painting-failure process (`FAILURE_RATE`, `FAILURE_LENGTH`; [the unexplained copy](observation.md#ux01)), the one the family phase reads for its not-a-copy state. FS-like and D2-like rates match the occupancy and mean
 flux of the biological processes, not their tract-length laws. With bin-specific q_t the chance chain is not
 stationary at q_t; q_t supplies its first-bin law and the specified conditional transition. Independent components and contigs contribute additively
 before the process comparison in [PD23](#pd23).
@@ -1350,7 +1352,7 @@ interchangeable).
 
 With d_u = l_PAR,u - l_ALT,u, ALT the better of REL and UNR summed over the edge's segments, the statistic is the
 sum of PD06's robust per-unit log odds of d_u with the PD28 painting-failure probability of the segment's length
-(0.0997 and a cap of 2.95 nats for 1 Morgan; shorter segments have larger caps). The edge is withheld when the
+(0.182 and a cap of 2.30 nats for 1 Morgan; shorter segments have larger caps). The edge is withheld when the
 statistic is below -`withholding_score` (the guard's, ln 1000). A withheld edge has the guard's consequences (calls
 of the child unresolved in both tiers, count bounds [survivors, 2]); its vote is `call = withheld`,
 `withholding_basis = transmission`, `withdrawal_iteration` one more than the guard's passes. The vote runs once:

@@ -202,8 +202,10 @@ class ReadModel:
             raise SettingsError("injected_outlier_rate must be in [0, 0.5)")
         if not 0 <= self.allele_misread < 0.5:
             raise SettingsError("allele_misread must be in [0, 0.5)")
-        if self.injected_outlier_pattern not in ("uniform", "heterogeneous", "clustered", "misspecified"):
-            raise SettingsError("injected_outlier_pattern must be uniform, heterogeneous, clustered or misspecified")
+        if self.injected_outlier_pattern not in ("uniform", "heterogeneous", "clustered", "misspecified", "stretch"):
+            raise SettingsError(
+                "injected_outlier_pattern must be uniform, heterogeneous, clustered, misspecified or stretch"
+            )
         if self.injected_outlier_pattern == "heterogeneous" and self.injected_outlier_rate > 0.19:
             raise SettingsError("heterogeneous injected_outlier_rate must be at most 0.19 (heavy samples at 10 r / 1.9)")
         if not 0 < self.error_rate < 0.5:

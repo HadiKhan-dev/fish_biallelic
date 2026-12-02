@@ -145,6 +145,43 @@ def test_balance_and_library_specific_errors_keep_depth_and_follow_sample_identi
     assert not full.missed.any()
 
 
+def test_stretch_pattern_replaces_runs_of_one_homologue_from_the_cohort_allele_law():
+    # Unexplained stretches (model audit section D): each homologue independently, geometric runs of mean
+    # STRETCH_SITES, alleles inside drawn from the cohort ALT frequency; everything outside the mask is untouched.
+    from haplotype_reconstruction.simulation.injection import STRETCH_SITES
+
+    n, sites, rate = 60, 40_000, 0.02
+    names = tuple(f"sample_{i}" for i in range(n))
+    rng = np.random.default_rng(11)
+    frequency = np.repeat([0.1, 0.5, 0.9, 0.0], sites // 4)
+    h0 = (rng.random((n, sites)) < frequency).astype(np.int8)
+    h1 = (rng.random((n, sites)) < frequency).astype(np.int8)
+    a, b, marked = inject(h0, h1, rate, "stretch", 5, names)
+    assert_array_equal(a[~marked], h0[~marked])
+    assert_array_equal(b[~marked], h1[~marked])
+    # A share of about `rate` of each homologue lies in a stretch (2.4 million cells per homologue; runs of 200
+    # sites make the count far noisier than a binomial: 240 expected runs, relative SD about 9 %).
+    assert 1.5 * rate < marked.mean() < 2.5 * rate
+    lengths = []
+    for row in marked:
+        boundaries = np.flatnonzero(np.diff(np.r_[False, row, False]))
+        lengths.extend(stop - start for start, stop in zip(boundaries[::2], boundaries[1::2], strict=True) if stop < sites)
+    assert 0.75 * STRETCH_SITES < np.mean(lengths) < 1.4 * STRETCH_SITES
+    # Inside the mask a monomorphic site stays monomorphic (the draw follows the cohort frequency, here exactly 0)...
+    monomorphic = slice(3 * sites // 4, sites)
+    assert not a[:, monomorphic].any() and not b[:, monomorphic].any()
+    # ... and a polymorphic site's replaced alleles follow its frequency, not the homologue they replace: among
+    # marked cells of the 0.1-frequency quarter the ALT share of the two homologues together stays near 0.1.
+    low = slice(0, sites // 4)
+    share = (a[:, low][marked[:, low]].mean() + b[:, low][marked[:, low]].mean()) / 2.0
+    assert 0.07 < share < 0.13
+    # Deterministic in the seed and sample order; a zero rate draws nothing.
+    again = inject(h0, h1, rate, "stretch", 5, names)
+    assert_array_equal(again[0], a)
+    assert_array_equal(again[2], marked)
+    assert not inject(h0, h1, 0.0, "stretch", 5, names)[2].any()
+
+
 @pytest.mark.parametrize("pattern", ["uniform", "heterogeneous", "clustered", "misspecified"])
 def test_outlier_patterns_preserve_unmarked_haplotypes_and_make_supported_replacements(pattern):
     n, sites = 80, 420

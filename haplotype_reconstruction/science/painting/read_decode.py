@@ -112,9 +112,10 @@ def _maps(tracks, n_labels):
     return unordered, swap
 
 
-def chain_statistics(emissions: ReadEmissions, tracks, capable, theta, a, b, eligible, *, want_masses=False,
-                     emission_masses=False, label_masses=False, bin_likelihood=False, need_stats=True):
-    """fidelity.chain_statistics with the read classes carried (same outputs)."""
+def chain_statistics(emissions: ReadEmissions, tracks, capable, transition, fidelity_edges, share, eligible, destination, *,
+                     want_masses=False,
+                     emission_masses=False, label_masses=False, bin_likelihood=False, need_stats=True, stays=False):
+    """fidelity.chain_statistics with the read classes carried (same outputs); ``transition`` float64[B - 1, 2, S]."""
     capable = np.ascontiguousarray(capable, dtype=np.int64)
     n_labels = len(capable)
     unordered, swap = _maps(tracks, n_labels)
@@ -122,12 +123,14 @@ def chain_statistics(emissions: ReadEmissions, tracks, capable, theta, a, b, eli
     result = read_chain_kernel(
         np.ascontiguousarray(structured_emissions(emissions.raw, tracks)),
         read, logs, unordered, swap, perm, entry,
-        tracks.labels, tracks.fidelity, tracks.error_of, capable, initial_log(tracks, capable, a, b),
-        np.require(theta, dtype=np.float64, requirements=("C", "W")), float(a), float(b),
+        tracks.labels, tracks.fidelity, tracks.error_of, capable, initial_log(tracks, capable, share, destination),
+        np.require(transition, dtype=np.float64, requirements=("C", "W")),
+        np.require(fidelity_edges, dtype=np.float64, requirements=("C", "W")), float(share),
         np.ascontiguousarray(eligible, dtype=np.bool_), bool(want_masses), bool(emission_masses), bool(label_masses),
         bool(bin_likelihood), need_stats=bool(need_stats),
     )
-    return result if bin_likelihood else result[:11]
+    out = result[:12] if bin_likelihood else result[:11]
+    return out + (result[12],) if stays else out
 
 
 def label_paths(emissions: ReadEmissions, model: ChainModel, capable, *, reverse: bool, tie: float = VITERBI_TIE):
@@ -143,15 +146,16 @@ def _label_paths(emissions, model, capable, reverse, tie, *, both):
     read, logs, entry, perm = emissions.chain_inputs()
     if both or not reverse:
         expanded = structured_emissions(emissions.raw, tracks)
-        theta = model.theta
+        transition, fidelity_edges = model.transition, model.fidelity
     else:
         expanded = structured_emissions(emissions.raw, tracks, reverse=True)
-        theta = model.theta[::-1]
+        transition, fidelity_edges = model.transition[::-1], model.fidelity[::-1]
     states = read_viterbi_kernel(
         np.ascontiguousarray(expanded), np.ascontiguousarray(read), np.ascontiguousarray(logs), unordered, swap,
         perm, entry, tracks.labels, tracks.fidelity,
-        tracks.error_of, capable, initial_log(tracks, capable, model.entry, model.exit),
-        np.require(theta, dtype=np.float64, requirements=("C", "W")), float(model.entry), float(model.exit), float(tie), bool(reverse),
+        tracks.error_of, capable, initial_log(tracks, capable, model.share, model.destination),
+        np.require(transition, dtype=np.float64, requirements=("C", "W")),
+        np.require(fidelity_edges, dtype=np.float64, requirements=("C", "W")), float(model.share), float(tie), bool(reverse),
         both=both, bypass=emissions.bypass,
     )
     labels = np.ascontiguousarray(tracks.labels, dtype=np.int64)
@@ -181,8 +185,8 @@ def release_posteriors(emissions: ReadEmissions, model, capable, paths, other_pa
     """fidelity.release_posteriors from the read-state forward-backward."""
     tracks = track_states(capable)
     *_, masses = chain_statistics(
-        emissions, tracks, capable, model.theta, model.entry, model.exit,
-        np.ones(emissions.raw.shape[0], dtype=np.bool_), want_masses=True, label_masses=bool(errors),
+        emissions, tracks, capable, model.transition, model.fidelity, model.share,
+        np.ones(emissions.raw.shape[0], dtype=np.bool_), model.destination, want_masses=True, label_masses=bool(errors),
         emission_masses=genotypes is not None, need_stats=False,
     )
     width = len(capable) * len(capable)

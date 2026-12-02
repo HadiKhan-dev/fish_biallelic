@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 from haplotype_reconstruction.core.ties import WIDE_CLASS_QUANTA as WIDE_CLASS_QUANTA
 
+from ..shared.parameters import TRACT_LENGTH_BP, TRACT_SHARE
 from .completion.parameters import CompletionParameters
 from .count_rule.parameters import CountRuleParameters
 from .refinement.parameters import RefinementParameters
@@ -53,7 +54,7 @@ class LinkerParameters:
         },
     )
     error_fraction: float = field(
-        default=0.01,
+        default=TRACT_SHARE,
         metadata={
             "role": "state", "axes": (), "dtype": "float64", "stored": True,
             "units": "probability",
@@ -61,7 +62,7 @@ class LinkerParameters:
         },
     )
     error_tract_bp: float = field(
-        default=20000.0,
+        default=TRACT_LENGTH_BP,
         metadata={
             'role': 'state',
             'axes': (),

@@ -5,12 +5,14 @@ so one workspace serves every fit of a block search (thousands of starts). Missi
 depth) contribute nothing: zero log emissions, zero unknown-copy cost, and a sample without any
 observed site is forced to the unknown-unknown state.
 
-Per-site costs of a sample s at site l (lambda = unknown_copy_penalty), GL the block's mixed likelihoods (the
-run's outlier rate against the cohort law, science.shared.observation, so every GL is positive and no floor applies):
+Per-site costs of a sample s at site l, GL the block's mixed likelihoods (the run's outlier rate against the
+cohort law, science.shared.observation, so every GL is positive and no floor applies), (q0, q1, q2) the cell's
+leave-one-out cohort genotype shares and f = q2 + q1 / 2 their ALT allele frequency (the unexplained copy's law,
+science.shared.misfit):
 * genotype g: -log GL[s, l, g] (``log_probs`` holds the logarithm);
-* both copies unknown: the best genotype plus 2 lambda (``cost_ww``), the per-cell cap of the
-  H step's costs;
-* one known copy with allele h and one unknown copy: the best genotype in {h, h + 1} plus lambda.
+* both copies unknown: -log(q0 GL[0] + q1 GL[1] + q2 GL[2]) (``cost_ww``), the cell under the cohort genotype law;
+* one known copy with allele h and one unknown copy: -log((1 - f) GL[h] + f GL[h + 1]).
+An unknown copy also pays its prior odds against a row once, where a state holding it begins (``unknown_entry``).
 
 The A step's binned emissions are contracted per (bin, within-bin allele pattern) of a row or of
 a row pair (bitwise AND): ``PatternTables`` fills a pattern's three contraction rows the first
@@ -31,6 +33,7 @@ from ....core.concurrency import ThreadSource, thread_count
 from ....core.kernels import kernel
 from ....core.ties import BlockQuanta, block_scale, fixed_policy
 from ...shared.copying import switch_cost
+from ...shared.misfit import cohort_law
 from ...shared.parameters import PATH_DIVISOR
 from ..parameters import FixedKModelParameters
 
@@ -42,35 +45,26 @@ TRANSITION_CACHE_ENTRIES = 16384
 _PATTERN_INITIAL_SLOTS = 64
 
 
+_COHORT = numba.types.Array(numba.float64, 3, "C", readonly=False)
+
+
 @kernel(
-    overloads=(
+    overloads=tuple(
         (
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.types.Array(numba.boolean, 2, "C", readonly=False),
-            numba.float64,
-        ),
-        (
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.types.Array(numba.boolean, 2, "C", readonly=True),
-            numba.float64,
-        ),
-        (
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.types.Array(numba.boolean, 2, "C", readonly=False),
-            numba.float64,
-        ),
-        (
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.types.Array(numba.boolean, 2, "C", readonly=True),
-            numba.float64,
-        ),
+            numba.types.Array(numba.float64, 3, "C", readonly=gl_readonly),
+            numba.types.Array(numba.boolean, 2, "C", readonly=mask_readonly),
+            _COHORT,
+        )
+        for gl_readonly in (False, True)
+        for mask_readonly in (False, True)
     ),
     cache=True,
     parallel=True,
     nogil=True,
 )
-def _observed_log_emissions(likelihoods, observed, penalty):
-    """log GL at observed cells (0 elsewhere) and the unknown-unknown cost per cell (0 at unobserved cells). GL are
+def _observed_log_emissions(likelihoods, observed, cohort):
+    """log GL at observed cells (0 elsewhere) and the unknown-unknown cost per cell (0 at unobserved cells): minus
+    the log of the cell's likelihood under the cohort genotype law (cohort[s, l] = its two homozygote shares). GL are
     the block's mixed likelihoods (module docstring): positive."""
     n, length, _ = likelihoods.shape
     log_probs = np.empty((n, length, 3), dtype=np.float64)
@@ -83,14 +77,18 @@ def _observed_log_emissions(likelihoods, observed, penalty):
                 log_probs[s, l, 2] = 0.0
                 cost_ww[s, l] = 0.0
                 continue
-            maximum = -math.inf
+            q0 = cohort[s, l, 0]
+            q2 = cohort[s, l, 1]
+            q1 = 1.0 - q0 - q2
+            if q1 < 0.0:
+                q1 = 0.0
+            mixture = 0.0
             for genotype in range(3):
                 value = likelihoods[s, l, genotype]
-                log_value = math.log(value if value > 1e-300 else 1e-300)
-                log_probs[s, l, genotype] = log_value
-                if log_value > maximum:
-                    maximum = log_value
-            cost_ww[s, l] = -maximum + 2.0 * penalty
+                value = value if value > 1e-300 else 1e-300
+                log_probs[s, l, genotype] = math.log(value)
+                mixture += (q0 if genotype == 0 else (q1 if genotype == 1 else q2)) * value
+            cost_ww[s, l] = -math.log(mixture if mixture > 1e-300 else 1e-300)
     return log_probs, cost_ww
 
 
@@ -100,23 +98,25 @@ def _observed_log_emissions(likelihoods, observed, penalty):
             numba.types.Array(numba.float64, 2, "C", readonly=False),
             numba.types.Array(numba.float64, 3, "C", readonly=False),
             numba.types.Array(numba.boolean, 2, "C", readonly=False),
-            numba.float64,
+            _COHORT,
         ),
         (
             numba.types.Array(numba.float64, 2, "C", readonly=False),
             numba.types.Array(numba.float64, 3, "C", readonly=False),
             numba.types.Array(numba.boolean, 2, "C", readonly=True),
-            numba.float64,
+            _COHORT,
         ),
     ),
     cache=True,
     parallel=True,
     nogil=True,
 )
-def _capped_update_costs(cost_ww, log_probs, observed, penalty):
-    """The H step's capped costs: per genotype (N, L, 3) and per known-allele of a row paired
-    with an unknown copy (N, L, 2), each capped at the cell's unknown-unknown cost; the
-    unknown-unknown total per sample (summed left to right)."""
+def _update_costs(cost_ww, log_probs, observed, cohort):
+    """The H step's costs: per genotype (N, L, 3) minus the cell's log likelihood, and per known allele of a row
+    paired with an unknown copy (N, L, 2) minus the log of the cell's likelihood with that copy's allele drawn from
+    the cohort; the unknown-unknown total per sample (summed left to right). No cap: a cell's robustness is its
+    redraw in the mixed likelihoods (a cap at the unknown-unknown cost would remove the evidence of confident cells
+    wherever the cohort is nearly fixed)."""
     n, length = cost_ww.shape
     ww_total = np.empty(n, dtype=np.float64)
     genotype_cost = np.empty((n, length, 3), dtype=np.float64)
@@ -124,25 +124,19 @@ def _capped_update_costs(cost_ww, log_probs, observed, penalty):
     for s in prange(n):
         total = 0.0
         for l in range(length):
-            cap = cost_ww[s, l]
-            total += cap
+            total += cost_ww[s, l]
             lp0 = log_probs[s, l, 0]
             lp1 = log_probs[s, l, 1]
             lp2 = log_probs[s, l, 2]
             for genotype in range(3):
-                value = -log_probs[s, l, genotype]
-                if value > cap:
-                    value = cap
-                genotype_cost[s, l, genotype] = value
-            best0 = lp0 if lp0 > lp1 else lp1
-            best1 = lp1 if lp1 > lp2 else lp2
-            penalty_here = penalty if observed[s, l] else 0.0
-            value0 = -best0 + penalty_here
-            value1 = -best1 + penalty_here
-            if value0 > cap:
-                value0 = cap
-            if value1 > cap:
-                value1 = cap
+                genotype_cost[s, l, genotype] = -log_probs[s, l, genotype]
+            if observed[s, l]:
+                f = cohort[s, l, 1] + 0.5 * max(0.0, 1.0 - cohort[s, l, 0] - cohort[s, l, 1])
+                value0 = -math.log((1.0 - f) * math.exp(lp0) + f * math.exp(lp1))
+                value1 = -math.log((1.0 - f) * math.exp(lp1) + f * math.exp(lp2))
+            else:
+                value0 = 0.0
+                value1 = 0.0
             unknown_cost[s, l, 0] = value0
             unknown_cost[s, l, 1] = value1
         ww_total[s] = total
@@ -182,14 +176,14 @@ def _ww_bin_emissions(cost_ww, snps_per_bin, n_bins):
         (
             numba.types.Array(numba.float64, 3, "C", readonly=False),
             numba.types.Array(numba.boolean, 2, "C", readonly=False),
-            numba.float64,
+            _COHORT,
             numba.int64,
             numba.int64,
         ),
         (
             numba.types.Array(numba.float64, 3, "C", readonly=False),
             numba.types.Array(numba.boolean, 2, "C", readonly=True),
-            numba.float64,
+            _COHORT,
             numba.int64,
             numba.int64,
         ),
@@ -198,13 +192,14 @@ def _ww_bin_emissions(cost_ww, snps_per_bin, n_bins):
     parallel=True,
     nogil=True,
 )
-def _binned_contraction_inputs(log_probs, observed, penalty, snps_per_bin, n_bins):
+def _binned_contraction_inputs(log_probs, observed, cohort, snps_per_bin, n_bins):
     """Panel-independent inputs of the A step's binned emissions.
 
     With a_g = log_probs[s, l, g], a row-pair state (i, j) emits at a site
     a0 + (a1 - a0)(H_i + H_j) + (a0 - 2 a1 + a2) H_i H_j, and a row-unknown state (k, U) emits
-    m01 + (m12 - m01) H_k - lambda (m01 = max(a0, a1), m12 = max(a1, a2); lambda only at
-    observed cells). Per (sample, bin): C0b = sum a0, kW_Cb = sum m01 - lambda x observed sites;
+    m01 + (m12 - m01) H_k, with m01 = log((1 - f) exp(a0) + f exp(a1)) and m12 = log((1 - f) exp(a1) + f exp(a2))
+    the unknown copy's allele drawn from the cohort (f = its leave-one-out ALT frequency at the cell; both 0 at an
+    unobserved cell). Per (sample, bin): C0b = sum a0, kW_Cb = sum m01;
     per (bin, site in bin, sample): diff1 = a1 - a0, w = a0 - 2 a1 + a2, kWdiff = m12 - m01
     (zero beyond the last site).
     """
@@ -218,24 +213,26 @@ def _binned_contraction_inputs(log_probs, observed, penalty, snps_per_bin, n_bin
         for s in range(n):
             c0 = 0.0
             cm01 = 0.0
-            observed_count = 0
             for t in range(snps_per_bin):
                 l = b * snps_per_bin + t
                 if l < length:
                     a0 = log_probs[s, l, 0]
                     a1 = log_probs[s, l, 1]
                     a2 = log_probs[s, l, 2]
-                    m01 = a0 if a0 > a1 else a1
-                    m12 = a1 if a1 > a2 else a2
+                    if observed[s, l]:
+                        f = cohort[s, l, 1] + 0.5 * max(0.0, 1.0 - cohort[s, l, 0] - cohort[s, l, 1])
+                        m01 = math.log((1.0 - f) * math.exp(a0) + f * math.exp(a1))
+                        m12 = math.log((1.0 - f) * math.exp(a1) + f * math.exp(a2))
+                    else:
+                        m01 = 0.0
+                        m12 = 0.0
                     diff1[b, t, s] = a1 - a0
                     w[b, t, s] = a0 - 2.0 * a1 + a2
                     kw_diff[b, t, s] = m12 - m01
                     c0 += a0
                     cm01 += m01
-                    if observed[s, l]:
-                        observed_count += 1
             c0b[s, b] = c0
-            kw_cb[s, b] = cm01 - observed_count * penalty
+            kw_cb[s, b] = cm01
     return c0b, diff1, w, kw_cb, kw_diff
 
 
@@ -504,6 +501,14 @@ class FixedKWorkspace:
         (the batched frontier kernels): a live caller-owned source applies its current share when read."""
         return self.threads
 
+    def unknown_entry(self, k: int) -> float:
+        """Nats a state pays for each unknown copy it holds at the first bin, and at a change for each unknown copy
+        it holds beyond its source's (fixed_k.assign): the unknown copy's prior odds against one of the k rows, log((1 - w) / (k w)) at the copy's mass w
+        (FixedKModelParameters.unknown_copy_mass), times the path divisor like the cost of a change. The copying
+        process resets to a row with probability (1 - w) / k each and to no row with w; 0 once a row is the rarer."""
+        w = self.unknown_copy_mass
+        return PATH_DIVISOR * max(0.0, math.log((1.0 - w) / (int(k) * w)))
+
     def switch_cost(self, k: int) -> float:
         """Nats a sample pays to change its diploid state between adjacent bins under a k-row panel
         (state_switch_cost at this block's bin reset)."""
@@ -517,6 +522,7 @@ class FixedKWorkspace:
         quanta: BlockQuanta | None = None,
         *,
         bin_reset: float,
+        cohort: np.ndarray | None = None,
         reverse: bool = False,
         threads: ThreadSource = 1,
     ):
@@ -529,11 +535,14 @@ class FixedKWorkspace:
         Every fixed-K path uses uniform evidence over its winning category's tied states."""
         self.reverse = bool(reverse)
         self._threads = threads if callable(threads) else int(threads)
-        self.penalty = float(model.unknown_copy_penalty)
+        # The unexplained copy's law (science.shared.misfit): the cells' leave-one-out cohort homozygote shares in the
+        # block's allele frame; None = no cohort law supplied, the uniform allele law (1/4, 1/2, 1/4).
+        self.cohort = cohort_law(cohort, likelihoods.shape[:2])
+        self.unknown_copy_mass = float(model.unknown_copy_mass)
         self.quanta = (
             quanta
             if quanta is not None
-            else BlockQuanta.for_scale(block_scale(likelihoods, observed, model.unknown_copy_penalty))
+            else BlockQuanta.for_scale(block_scale(likelihoods, observed, self.cohort))
         )
         self.a_policy = fixed_policy("discovery.fixed_k.a_band", self.quanta.sample, reverse=self.reverse)
         self.h_policy = fixed_policy("discovery.fixed_k.h_flip", self.quanta.h_step, reverse=self.reverse)
@@ -544,10 +553,10 @@ class FixedKWorkspace:
         self.uninformative = np.ascontiguousarray(~self.observed.any(axis=1))
         n, length, _ = likelihoods.shape
         self.log_probs, self.cost_ww = _observed_log_emissions(
-            np.ascontiguousarray(likelihoods, dtype=np.float64), self.observed, self.penalty
+            np.ascontiguousarray(likelihoods, dtype=np.float64), self.observed, self.cohort
         )
-        self.ww_total_cost, genotype_cost, unknown_cost = _capped_update_costs(
-            self.cost_ww, self.log_probs, self.observed, self.penalty
+        self.ww_total_cost, genotype_cost, unknown_cost = _update_costs(
+            self.cost_ww, self.log_probs, self.observed, self.cohort
         )
         # Each fractional H term is a weighted average of these costs. Twice their
         # largest magnitude bounds the rounded term, including its arithmetic rounding.
@@ -562,7 +571,7 @@ class FixedKWorkspace:
         self.snps_per_bin, self.n_bins = bin_layout(length, int(model.snps_per_bin))
         self.ww_bin_emissions = _ww_bin_emissions(self.cost_ww, self.snps_per_bin, self.n_bins)
         (self.c0b, diff1, w, self.kw_cb, kw_diff) = _binned_contraction_inputs(
-            self.log_probs, self.observed, self.penalty, self.snps_per_bin, self.n_bins
+            self.log_probs, self.observed, self.cohort, self.snps_per_bin, self.n_bins
         )
         self.patterns = PatternTables(diff1, w, kw_diff)
         # Evidence views and prepared tables are immutable for the workspace lifetime.

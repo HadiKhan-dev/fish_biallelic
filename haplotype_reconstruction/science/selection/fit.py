@@ -78,7 +78,7 @@ def _tied_move(panel, frequencies, moves, workspace, objective):
         if has_duplicate_rows(trial):
             continue
         score = workspace.state(trial, frequencies, COUNTS)["log_likelihood"]
-        gain = score + regularizer(trial, frequencies) - objective
+        gain = score + regularizer(trial, frequencies, site_frequency=workspace.prepared.site_frequency) - objective
         candidates.append((gain, founder, changed, trial, score))
     if not candidates:
         return "collision"
@@ -272,7 +272,7 @@ def _batch_escape(panel, frequencies, exact, tolerance, workspace, objective):
         trial[rows, chosen] = 1 - trial[rows, chosen]
         if not has_duplicate_rows(trial):
             trial_score = workspace.state(trial, frequencies, COUNTS)["log_likelihood"]
-            if trial_score + regularizer(trial, frequencies) - objective >= target:
+            if trial_score + regularizer(trial, frequencies, site_frequency=workspace.prepared.site_frequency) - objective >= target:
                 return trial, trial_score
         chosen = chosen[: len(chosen) // 2]
     return None
@@ -353,7 +353,10 @@ def _context_snaps(panel, frequencies, score, workspace, context, selection, sea
         )
 
     for _ in range(backstop):
-        exact = workspace.state(panel, frequencies, EXACT)["conditional_flip_gains"]
+        # A snap edits a row that a context founder claims: in the matching that bounds its gain the row stays
+        # claimed, so its own (free-row) code is not part of the description and the founder prior's change
+        # cancels. The bound is the exact data gain plus the edit-code saving (acceptance is by the exact objective).
+        exact = workspace.state(panel, frequencies, EXACT)["data_conditional_flip_gains"]
         distance = context._columns(panel)
         # Flips making two rows equal: row pairs at Hamming distance one, at their differing site.
         collide = set()
@@ -444,7 +447,7 @@ def fit_fixed(
     # Every likelihood evaluation computes, in the same pass, the statistics its next use needs: every joint step's
     # E-step includes the expected flip gains (FLIPS), which decide the next update.
     score = workspace.state(panel, frequencies, COUNTS)["log_likelihood"]
-    objective = score + regularizer(panel, frequencies)
+    objective = score + regularizer(panel, frequencies, site_frequency=prepared.site_frequency)
     best = None
     if selection is not None:
         best = (selection(panel, frequencies, score), panel.copy(), frequencies.copy(), score, -1)
@@ -478,7 +481,7 @@ def fit_fixed(
                     trial[mask] = 1 - trial[mask]
                     if not has_duplicate_rows(trial):
                         trial_score = workspace.state(trial, trial_frequencies, FLIPS)["log_likelihood"]
-                        trial_objective = trial_score + regularizer(trial, trial_frequencies)
+                        trial_objective = trial_score + regularizer(trial, trial_frequencies, site_frequency=prepared.site_frequency)
                         if trial_objective >= objective - tolerance:
                             panel, frequencies, score, objective = (
                                 trial,
@@ -521,7 +524,7 @@ def fit_fixed(
                     founder, changed, trial, trial_score = choice
                 assert trial_score is not None  # Each accepted/tied trial carries its COUNTS score.
                 panel, score = trial, trial_score
-                objective = trial_score + regularizer(trial, frequencies)
+                objective = trial_score + regularizer(trial, frequencies, site_frequency=prepared.site_frequency)
                 if best is not None:
                     assert selection is not None  # The best record exists only with this objective.
                     value = selection(panel, frequencies, score)
@@ -537,7 +540,7 @@ def fit_fixed(
         trial_frequencies = _map_frequencies(state, len(panel))
         level = EXACT if (update or len(panel) <= EXACT_FIRST_UPDATE_MAX_K) else FLIPS
         trial_score = workspace.state(panel, trial_frequencies, level)["log_likelihood"]
-        trial_objective = trial_score + regularizer(panel, trial_frequencies)
+        trial_objective = trial_score + regularizer(panel, trial_frequencies, site_frequency=prepared.site_frequency)
         frequency_gain = 0.0
         if trial_objective >= objective - tolerance:
             frequency_gain = trial_objective - objective
@@ -598,7 +601,7 @@ def fit_fixed(
             trial_score = workspace.state(trial, frequencies, COUNTS)["log_likelihood"]
         assert trial_score is not None  # Each accepted/tied trial carries its COUNTS score.
         panel, score = trial, trial_score
-        objective = trial_score + regularizer(trial, frequencies)
+        objective = trial_score + regularizer(trial, frequencies, site_frequency=prepared.site_frequency)
         if best is not None:
             assert selection is not None  # The best record exists only with this objective.
             value = selection(panel, frequencies, score)
@@ -620,7 +623,7 @@ def fit_fixed(
                 tolerance,
                 search_config.update_backstop(len(panel), panel.shape[1]),
             )
-            objective = score + regularizer(panel, frequencies)
+            objective = score + regularizer(panel, frequencies, site_frequency=prepared.site_frequency)
     snaps = snap_ties = 0
     if selection is not None and context is not None and len(context):
         snapped = _context_snaps(panel, frequencies, score, workspace, context, selection, search_config)
@@ -629,7 +632,7 @@ def fit_fixed(
             converged = False
             if endpoint_selection is None:
                 endpoint_selection = selection(panel, frequencies, score)
-            objective = score + regularizer(panel, frequencies)
+            objective = score + regularizer(panel, frequencies, site_frequency=prepared.site_frequency)
     allele_probability, occupancy = posteriors(workspace.state(panel, frequencies, EXACT), panel)
     # Canonical row order on output (the likelihood and the objective are invariant to it).
     order = canonical_order(panel)

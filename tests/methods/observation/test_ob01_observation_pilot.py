@@ -179,7 +179,8 @@ def _reference_decode_units(
     latent: np.ndarray,
     *,
     snps_per_bin: int,
-    unknown_penalty: float,
+    cohort: np.ndarray,
+    unknown_entry: float,
     switch_penalty: float,
     decode_rate: float,
     allele_misread: float,
@@ -234,26 +235,42 @@ def _reference_decode_units(
                 for s in range(int(edges[b_idx]), int(edges[b_idx + 1])):
                     if not observed[n, s]:
                         continue
-                    c = code_of(int(rows[a, s]), int(rows[b, s]), same)
-                    p = float(pred_weights[c] @ retained[s])
+                    q0, q2 = float(cohort[n, s, 0]), float(cohort[n, s, 1])
+                    q1 = 1.0 - q0 - q2
+                    f = q2 + 0.5 * q1  # the cohort ALT allele frequency
+                    l0, l1, l2 = (float(x) for x in retained[s])
+                    if n_unknown[st] == 2:
+                        # two unexplained copies: the genotype drawn from the cohort genotype law
+                        p = q0 * l0 + q1 * l1 + q2 * l2
+                    elif n_unknown[st] == 1:
+                        # a fitted row beside one unexplained copy; an uncalled allele of the row is a fair coin
+                        h = int(rows[a, s])
+                        with_ref, with_alt = (1.0 - f) * l0 + f * l1, (1.0 - f) * l1 + f * l2
+                        p = with_ref if h == 0 else (with_alt if h == 1 else 0.5 * (with_ref + with_alt))
+                    else:
+                        c = code_of(int(rows[a, s]), int(rows[b, s]), same)
+                        p = float(pred_weights[c] @ retained[s])
                     tot += math.log((1.0 - decode_rate) * p + decode_rate * float(background[n, s]))
-                    tot -= unknown_penalty * float(n_unknown[st])
                 emission[st, b_idx] = tot
 
         # Viterbi DP (ties favour staying in the same state, or earlier state on switches).
-        score = emission[:, 0].copy()
+        # A state pays its unknown copies' prior odds against a row where it begins: at the first bin all of them, at
+        # a switch those beyond its source's (a continuing unknown copy pays nothing again). Plain maximum over every
+        # source, ties to the earliest; staying wins ties.
+        score = emission[:, 0] - unknown_entry * n_unknown
         back = np.zeros((n_bins, n_states), dtype=np.int64)
         for b_idx in range(1, n_bins):
-            best = int(np.argmax(score))
-            switched = score[best] - switch_penalty
             new_score = np.empty(n_states, dtype=np.float64)
             for st in range(n_states):
-                if score[st] >= switched:
+                values = score - switch_penalty - unknown_entry * np.maximum(n_unknown[st] - n_unknown, 0)
+                source = int(np.argmax(values))
+                enter = values[source]
+                if score[st] >= enter:
                     back[b_idx, st] = st
                     new_score[st] = score[st] + emission[st, b_idx]
                 else:
-                    back[b_idx, st] = best
-                    new_score[st] = switched + emission[st, b_idx]
+                    back[b_idx, st] = source
+                    new_score[st] = enter + emission[st, b_idx]
             score = new_score
         path = np.empty(n_bins, dtype=np.int64)
         path[-1] = int(np.argmax(score))
@@ -288,7 +305,7 @@ def test_ob01_decode_units_agrees_with_reference_and_sample_order_invariance(rng
     likelihoods = np.empty((n_samples, n_sites, 3), dtype=np.float64)
     for n in range(n_samples):
         if n == n_samples - 1:
-            # Opposite of all founder alleles -> forces unknown-state decoding when unknown_penalty is small.
+            # Opposite of all founder alleles -> decoded as two unexplained copies there.
             likelihoods[n] = np.array([0.001, 0.001, 0.998])
             latent[:, :10] = 0
         else:
@@ -306,7 +323,8 @@ def test_ob01_decode_units_agrees_with_reference_and_sample_order_invariance(rng
 
     kwargs = dict(
         snps_per_bin=5,
-        unknown_penalty=0.5,
+        cohort=np.ascontiguousarray(np.stack((q[..., 0], q[..., 2]), axis=-1)),  # the cells' cohort homozygote shares
+        unknown_entry=1.3,
         switch_penalty=4.0,
         decode_rate=1e-6,
         allele_misread=allele_misread,
@@ -323,7 +341,8 @@ def test_ob01_decode_units_agrees_with_reference_and_sample_order_invariance(rng
 
     # Sample-order independence: permuting samples permutes outputs identically.
     perm = rng.permutation(n_samples)
-    ll_p, cells_p = decode_units(likelihoods[perm], bg[perm], observed[perm], latent, **kwargs)
+    permuted = dict(kwargs, cohort=kwargs["cohort"][perm])
+    ll_p, cells_p = decode_units(likelihoods[perm], bg[perm], observed[perm], latent, **permuted)
     assert np.array_equal(cells_p, cells[perm])
     np.testing.assert_allclose(ll_p, ll[perm], rtol=1e-9, atol=1e-10)
 
@@ -339,7 +358,8 @@ def test_ob01_decode_units_k_scaling(rng, k_founders):
 
     ll, cells = decode_units(
         likelihoods, bg, observed, latent,
-        snps_per_bin=8, unknown_penalty=5.0, switch_penalty=4.0, decode_rate=1e-6, grid=grid,
+        snps_per_bin=8, cohort=np.full((n_samples, n_sites, 2), 0.3), unknown_entry=math.log(0.99 / (k_founders * 0.01)),
+        switch_penalty=4.0, decode_rate=1e-6, grid=grid,
     )
     assert ll.shape == (n_samples, len(grid))
     assert cells.shape == (n_samples,)

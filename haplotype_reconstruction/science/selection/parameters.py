@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 
 from ...core.ties import NOISE_SCALE
 from ..shared.copying import COPYING_RATE
+from ..shared.parameters import UNEXPLAINED_COPY_MASS
 
 __all__ = [
     "CHAIN_LOW",
@@ -75,7 +76,7 @@ class PathModelParameters:
     """
 
     unknown_mass: float = field(
-        default=0.01,
+        default=UNEXPLAINED_COPY_MASS,
         metadata={
             "units": "probability",
             "provenance": "Fixed unknown-state prior mass 0.01 permits unexplained founder copies.",

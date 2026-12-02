@@ -1,7 +1,9 @@
 """A step: every sample's best diploid state for a fixed panel H.
 
 States: row pairs (i, j), i <= j, row-major; a row with an unknown copy (k, U), k ascending; both copies
-unknown (U, U). A state's cost is minus its summed binned log emission (uncapped). The tie band is [cheapest,
+unknown (U, U). A state's cost is minus its summed binned log emission, plus the entry cost of its unknown copies (the copy's prior
+odds against a row, FixedKWorkspace.unknown_entry) at the first bin; in the switching Viterbi a change pays it for
+each unknown copy the new state holds beyond its source's. The tie band is [cheapest,
 cheapest + the block's ``sample`` tie quantum]: costs that differ by rounding or perturbation-level amounts do
 not decide. Inside the band the category with the fewest unknown copies wins (row pairs, then (k, U), then (U,
 U)). The sample receives the multiset intersection of the founder pairs of that category's tied states; a copy
@@ -194,6 +196,7 @@ def band_meet(state_cost, threshold, first, second, n_pairs, k):
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.float64,
+            numba.float64,
             numba.int64,
             numba.int64,
             numba.types.Array(numba.float64, 2, "C", readonly=False),
@@ -224,6 +227,7 @@ def _assign_sample(
     first,
     second,
     penalty,
+    unknown_entry,
     k,
     n_bins,
     founder_diff1,
@@ -272,6 +276,8 @@ def _assign_sample(
         total = 0.0
         for b in range(n_bins):
             e = kw_cb[s, b] + kw_diff_table[b, row_slots[row, b], s]
+            if b == 0:
+                e -= unknown_entry  # the unknown copy's prior odds against a row, paid where the state begins
             emissions[state, b] = e
             total += e
         state_cost[state] = -total
@@ -280,9 +286,10 @@ def _assign_sample(
         state += 1
     for b in range(n_bins):
         emissions[state, b] = ww_bin_emissions[s, b]
-    state_cost[state] = ww_total_cost[s]
-    if ww_total_cost[s] < best_cost:
-        best_cost = ww_total_cost[s]
+    emissions[state, 0] -= 2.0 * unknown_entry
+    state_cost[state] = ww_total_cost[s] + 2.0 * unknown_entry
+    if state_cost[state] < best_cost:
+        best_cost = state_cost[state]
     # Keep the category preference and whole-block cost band. Evidence is uniform over
     # this category's complete tied set; the meet is only a compact proposal summary.
     a0, a1, category, _ = band_meet(state_cost, best_cost + tie, first, second, n_pairs, k)
@@ -294,19 +301,33 @@ def _assign_sample(
     for st in range(lo, hi):
         if state_cost[st] <= best_cost + tie:
             mask[s, st] = 1
-    # Viterbi forward over bins, in place in the dead first emission column.
+    # Viterbi forward over bins, in place in the dead first emission column. Entering a state costs the change,
+    # plus the unknown copy's prior odds for each unknown copy it holds beyond its source's: an unknown copy that
+    # continues through a change of the other copy pays nothing again (sources grouped by their unknown copies).
     for b in range(1, n_bins):
-        best_previous = -np.inf
+        best0 = -np.inf
+        best1 = -np.inf
+        best2 = -np.inf
         for st in range(n_states):
-            if emissions[st, 0] > best_previous:
-                best_previous = emissions[st, 0]
-        switch_base = best_previous - penalty
+            value = emissions[st, 0]
+            if st < n_pairs:
+                if value > best0:
+                    best0 = value
+            elif st < n_pairs + k:
+                if value > best1:
+                    best1 = value
+            elif value > best2:
+                best2 = value
+        enter0 = max(best0, max(best1, best2)) - penalty
+        enter1 = max(best0 - unknown_entry, max(best1, best2)) - penalty
+        enter2 = max(best0 - 2.0 * unknown_entry, max(best1 - unknown_entry, best2)) - penalty
         for st in range(n_states):
             stay = emissions[st, 0]
-            if stay > switch_base:
+            enter = enter0 if st < n_pairs else (enter1 if st < n_pairs + k else enter2)
+            if stay > enter:
                 emissions[st, 0] = stay + emissions[st, b]
             else:
-                emissions[st, 0] = switch_base + emissions[st, b]
+                emissions[st, 0] = enter + emissions[st, b]
     best_final = -np.inf
     for st in range(n_states):
         if emissions[st, 0] > best_final:
@@ -329,6 +350,7 @@ def _assign_sample(
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.float64,
+            numba.float64,
             numba.int64,
             numba.int64,
             numba.float64,
@@ -345,6 +367,7 @@ def _assign_sample(
             numba.types.Array(numba.float64, 1, "C", readonly=True),
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.float64,
             numba.float64,
             numba.int64,
             numba.int64,
@@ -368,6 +391,7 @@ def _assign_parallel(
     first,
     second,
     penalty,
+    unknown_entry,
     k,
     n_bins,
     tie,
@@ -396,6 +420,7 @@ def _assign_parallel(
             first,
             second,
             penalty,
+            unknown_entry,
             k,
             n_bins,
             founder_diff1,
@@ -425,6 +450,7 @@ def _assign_parallel(
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.float64,
+            numba.float64,
             numba.int64,
             numba.int64,
             numba.float64,
@@ -442,6 +468,7 @@ def _assign_parallel(
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.float64,
+            numba.float64,
             numba.int64,
             numba.int64,
             numba.float64,
@@ -458,6 +485,7 @@ def _assign_parallel(
             numba.types.Array(numba.float64, 1, "C", readonly=True),
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.float64,
             numba.float64,
             numba.int64,
             numba.int64,
@@ -480,6 +508,7 @@ def assign_serial(
     first,
     second,
     penalty,
+    unknown_entry,
     k,
     n_bins,
     tie,
@@ -510,6 +539,7 @@ def assign_serial(
             first,
             second,
             penalty,
+            unknown_entry,
             k,
             n_bins,
             founder_diff1,
@@ -552,6 +582,7 @@ def assign(
         first,
         second,
         workspace.switch_cost(k),
+        workspace.unknown_entry(k),
         k,
         workspace.n_bins,
         workspace.a_policy.quantum(),
@@ -578,6 +609,7 @@ def assign(
             numba.types.Array(numba.float64, 1, "C", readonly=True),
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.float64,
             numba.int64,
             numba.int64,
             numba.float64,
@@ -588,7 +620,7 @@ def assign(
     nogil=True,
 )
 def _tie_mask_kernel(
-    c0b, diff1_table, w_table, kw_cb, kw_diff_table, row_slots, pair_slots, ww_total_cost, first, second, k, n_bins, tie
+    c0b, diff1_table, w_table, kw_cb, kw_diff_table, row_slots, pair_slots, ww_total_cost, first, second, unknown_entry, k, n_bins, tie
 ):
     """uint8[N, states]: 1 at the winning category's tied states of every sample (the set T whose meet band_meet
     assigns), with the A step's state costs (the same expressions in the same order, so the same band)."""
@@ -616,13 +648,16 @@ def _tie_mask_kernel(
         for row in range(k):
             total = 0.0
             for b in range(n_bins):
-                total += kw_cb[s, b] + kw_diff_table[b, row_slots[row, b], s]
+                e = kw_cb[s, b] + kw_diff_table[b, row_slots[row, b], s]
+                if b == 0:
+                    e -= unknown_entry
+                total += e
             state_cost[n_pairs + row] = -total
             if -total < best_cost:
                 best_cost = -total
-        state_cost[n_states - 1] = ww_total_cost[s]
-        if ww_total_cost[s] < best_cost:
-            best_cost = ww_total_cost[s]
+        state_cost[n_states - 1] = ww_total_cost[s] + 2.0 * unknown_entry
+        if state_cost[n_states - 1] < best_cost:
+            best_cost = state_cost[n_states - 1]
         threshold = best_cost + tie
         for category in range(3):
             lo = 0 if category == 0 else (n_pairs if category == 1 else n_pairs + k)
@@ -660,6 +695,7 @@ def tie_mask(workspace: FixedKWorkspace, haplotypes: np.ndarray) -> np.ndarray:
         workspace.ww_total_cost,
         first,
         second,
+        workspace.unknown_entry(k),
         k,
         workspace.n_bins,
         workspace.a_policy.quantum(),

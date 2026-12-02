@@ -92,9 +92,11 @@ class PhaseBins:
 
 @dataclass(frozen=True)
 class PhaseTransitions:
-    """The recorded painting copying-process factors consumed by phase."""
+    """The recorded painting copying-process factors consumed by phase: per bin edge the probability that a track
+    resets, the destination law of a reset (BACKGROUND last) and the emissions' site correlation."""
 
-    log_same: np.ndarray = field(metadata={"role": "state", "axes": ("M-1",), "units": "nats", "dtype": "float64"})
+    reset: np.ndarray = field(metadata={"role": "state", "axes": ("M-1",), "units": "probability", "dtype": "float64"})
+    destination: np.ndarray = field(metadata={"role": "state", "axes": ("S",), "units": "probability", "dtype": "float64"})
     site_correlation: float = field(metadata={"role": "state", "axes": (), "units": "1", "dtype": "float64"})
 
 
@@ -144,12 +146,15 @@ class PhaseRefit:
 
 @dataclass(frozen=True)
 class PhaseRates:
-    """Named per-bin-edge probabilities; storage never precedes their decisions."""
+    """Named per-bin-edge probabilities; storage never precedes their decisions. reset: a label track resets (the
+    painting's copying process, its destination law in ``destination`` [S]; None = uniform)."""
 
-    theta_l: np.ndarray = record_field("state", axes=("M-1",), units="probability", dtype="float64")
+    reset: np.ndarray = record_field("state", axes=("M-1",), units="probability", dtype="float64")
     theta_m: np.ndarray = record_field("state", axes=("M-1",), units="probability", dtype="float64")
     alpha: np.ndarray = record_field("state", axes=("M-1",), units="probability", dtype="float64")
     beta: np.ndarray = record_field("state", axes=("M-1",), units="probability", dtype="float64")
+    destination: np.ndarray | None = record_field("state", axes=("S",), units="probability", dtype="float64 | None",
+                                                  default=None)
 
 
 @dataclass(frozen=True)

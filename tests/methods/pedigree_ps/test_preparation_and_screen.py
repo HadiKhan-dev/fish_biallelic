@@ -103,8 +103,10 @@ def test_projection_transmits_named_and_conditioned_background_laws_on_their_own
     component = builders.component(
         seed=6, n=3, states=3, bins=2, per_bin=2, named=named,
     )
+    # without the painting-failure process the projection transmits the prepared laws themselves
     projected = projection.project(component, source_gap_support_sites=0, bridge_tolerance=2e-13,
-                                   bridge_max_iterations=128, reverse=False)
+                                   bridge_max_iterations=128, reverse=False, failure_rate=0.0,
+                                   failure_length=0.0025)
     background = np.array([0.5, 2 / 3, 0.5, 1 / 3])
     expected = np.where(named >= 0, named, background)
     # The uncalled named-state law uses the shared background frequency, with a margin for arithmetic.
@@ -222,3 +224,19 @@ def test_piece_identity_binds_placement_and_scoring_parameters_and_ignores_relea
     assert scores.derivation(changed, "prepared", "screen", candidates, a) != base
     release_changed = replace(config, release=replace(config.release, minimum_informative_units=2.0))
     assert scores.derivation(release_changed, "prepared", "screen", candidates, a) == base
+
+
+@pytest.mark.method_unit("ps22")
+@pytest.mark.parametrize("name,value", [("failure_region_rate", 0.4), ("failure_region_length", 0.005)])
+def test_the_transmitted_failure_process_is_bound_by_every_scoring_identity(name, value):
+    """Sol R3 #2: the projection mixes the failure process into every transmitted law, so the screen, its bounds and
+    the contig scores must change identity with either setting, the prepared inputs held fixed."""
+    config = builders.parameters()
+    changed = replace(config, relationship=replace(config.relationship, **{name: value}))
+    candidates = CandidatePanel(np.array([[0, 1, 2]]), np.zeros((3, 3)))
+    a = SimpleNamespace(offset=0.5, last=2, cuts=np.array([[0, 0, 2]]))
+    prepared = (("c1", "prepared-1"),)
+    assert screen.screen_derivation(changed, "eligible", prepared) != screen.screen_derivation(config, "eligible", prepared)
+    assert screen.bound_derivation(changed, "prepared", "screen") != screen.bound_derivation(config, "prepared", "screen")
+    assert (scores.derivation(changed, "prepared", "screen", candidates, a)
+            != scores.derivation(config, "prepared", "screen", candidates, a))

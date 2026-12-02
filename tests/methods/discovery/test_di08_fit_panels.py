@@ -67,7 +67,7 @@ def test_fit_panels_carries_both_usage_tie_endpoints_in_family():
     strong2 = [0.001, 0.001, 0.998]
     gl = np.array([[weak1, strong0], [weak1, strong2], [strong1, strong1]], dtype=np.float64)
     obs = np.ones((3, 2), dtype=bool)
-    model = FixedKModelParameters(unknown_copy_penalty=5.0)
+    model = FixedKModelParameters(unknown_copy_mass=1e-6)
     ws = prepare_workspace(gl, obs, model, bin_reset=B.BIN_RESET)
     h0 = np.array([[0, 0], [0, 1]], dtype=np.int64)
 

@@ -445,9 +445,7 @@ class ChildTerms:
         gl: np.ndarray,
         observed: np.ndarray,
         selector_switch_probability: np.ndarray,
-        same: np.ndarray,
-        one: np.ndarray,
-        two: np.ndarray,
+        keep: np.ndarray,
         null_prior_samples: float,
         reads: ChildReads | None = None,
     ):
@@ -464,12 +462,13 @@ class ChildTerms:
         )
         self.mismatch = float(mismatch)
         selector = np.broadcast_to(selector_switch_probability, (children, bins - 1))
-        self.null_diagonal = np.ascontiguousarray(
-            (1.0 - selector) * (same[None, :] + (states - 1) * one[None, :]) + selector / states
-        )
-        self.null_off = np.ascontiguousarray(
-            (1.0 - selector) * (one[None, :] + (states - 1) * two[None, :]) + selector / states
-        )
+        # The null slot's transmitted state keeps its label when neither the selector switches nor the copying
+        # process resets (``keep`` [B-1] = 1 - reset, painting.transitions), else draws the destination from the
+        # null frequency (apply_null): persistence (1 - tau) keep, off = (1 - persistence) / S, diagonal =
+        # persistence + off (rows sum to one).
+        persistence = (1.0 - selector) * np.asarray(keep, dtype=np.float64)[None, :]
+        self.null_off = np.ascontiguousarray((1.0 - persistence) / states)
+        self.null_diagonal = np.ascontiguousarray(persistence + self.null_off)
         # Persistence weight keep = diagonal - off >= 0: a saturated kernel (theoretically diagonal == off: no
         # persistence) can round a few ULP below zero; that rounding is clipped to zero persistence (diagonal = off =
         # 1 / S, rows summing to one), a materially negative keep is an error. The certificate needs keep >= 0.

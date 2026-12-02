@@ -185,8 +185,8 @@ Source: [haplotype_reconstruction/science/assembly/parameters.py](../../haplotyp
 |---|---|---|---|
 | `max_sites` | `2000` | sites/component | At most 2000 usable proxy sites per component, bounding each gap fit scan. |
 | `max_iterations` | `50` | updates/gap fit | At most 50 EM updates per gap fit; convergence may stop earlier. |
-| `error_fraction` | `0.01` | probability | Stationary error-tract copying fraction 0.01 in the within-block model. |
-| `error_tract_bp` | `20000.0` | bp | Mean error-tract length 20000 bp in the within-block quality process. |
+| `error_fraction` | `TRACT_SHARE` | probability | Stationary error-tract copying fraction 0.01 in the within-block model. |
+| `error_tract_bp` | `TRACT_LENGTH_BP` | bp | Mean error-tract length 20000 bp in the within-block quality process. |
 | `min_log_probability` | `-10.0` | nats | Transition log floor -10 before row renormalisation, retaining support for every edge. |
 | `pseudo_count` | `0.1` | expected edge counts | Add 0.1 to each edge count before normalising the transition row. |
 | `uniform_mix` | `0.01` | probability | Mix each fitted transition row with uniform weight 0.01 to retain robust support. |
@@ -344,7 +344,7 @@ Source: [haplotype_reconstruction/science/discovery/parameters.py](../../haploty
 
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
-| `unknown_copy_penalty` | `0.5` | nats per unknown copy per observed site | Penalty for an unexplained sample copy at an observed site (nats per copy per site); allows evidence unsupported by a panel row. |
+| `unknown_copy_mass` | `UNEXPLAINED_COPY_MASS` | probability per copy | The run's mass of an unexplained copy (science.shared.parameters.UNEXPLAINED_COPY_MASS): a state pays the copy's prior odds against a row where it begins (fixed_k.workspace.unknown_entry). |
 | `snps_per_bin` | `10` | sites per bin | Target sites per switching-cost bin (sites); uses one bin per site for short blocks. |
 | `max_iterations` | `50` | A+H iterations per fit | Maximum assignment-plus-founder coordinate iterations per fit (iterations); bounds a fixed-K fit. |
 ## science.discovery.parameters — CavityScoreParameters
@@ -354,8 +354,7 @@ Source: [haplotype_reconstruction/science/discovery/parameters.py](../../haploty
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
 | `state_concentration` | `0.5` | Dirichlet concentration alpha | Diploid-state Dirichlet concentration alpha (dimensionless); smooths fixed-assignment state frequencies. |
-| `unknown_prior_mass` | `0.02` | prior mass omega of states with an unknown copy | Prior mass on row-unknown and unknown-unknown states (probability); permits copies unexplained by the fitted rows. |
-| `double_unknown_fraction` | `0.25` | share delta of omega on (U,U) | Share of unknown-state mass placed on the unknown-unknown state (fraction); divides that prior mass between one and two unknown copies. |
+| `unknown_copy_mass` | `UNEXPLAINED_COPY_MASS` | probability per copy | The run's mass of an unexplained copy (science.shared.parameters.UNEXPLAINED_COPY_MASS); the two copies of a sample are independent. |
 | `mean_field_max_iterations` | `100` | sweeps per held-out site solve and start | Maximum sweeps per held-out-site solve and start (sweeps); bounds each mean-field optimization. |
 | `mean_field_tolerance` | `1e-10` | max probability change; also endpoint-equivalence scale | Maximum probability-change stopping tolerance and endpoint-equivalence scale (probability); resolves both solver convergence and predictive-mode classes at the same scale. |
 | `likelihood_floor` | `1e-300` | probability floor before log | Minimum predictive likelihood before logarithms (probability); keeps cavity scores finite. |
@@ -384,7 +383,7 @@ Source: [haplotype_reconstruction/science/discovery/parameters.py](../../haploty
 
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
-| `min_call_probability` | `0.85` | pseudo-probability | Minimum capped fixed-assignment allele pseudo-probability (probability); with carrier support, gates raw-discovery allele release. |
+| `min_call_probability` | `0.85` | pseudo-probability | Minimum fixed-assignment allele pseudo-probability (probability); with carrier support, gates raw-discovery allele release. |
 | `min_supporters` | `2` | informative carriers (either direction) | Minimum informative founder carriers in either direction (samples); supplements the allele pseudo-probability gate. |
 ## science.discovery.parameters — SearchParameters
 
@@ -654,12 +653,13 @@ Source: [haplotype_reconstruction/science/painting/parameters.py](../../haplotyp
 
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
-| `RATE_BOUNDS` | `(0.01, 1000.0)` | See model | Copying-rate bounds (per Morgan), entry/exit probability bounds and fixed search step counts. A reached estimate bound is reported, not rejected: entry at 1e-6 indicates no support for error runs under this model and estimation schedule, not a test of their absence. |
-| `ENTRY_BOUNDS` | `(1e-06, 0.5)` | See model | Scientific settings of the painting stage (label continuity, then component painting). |
-| `EXIT_BOUNDS` | `(0.001, 0.999)` | See model | Scientific settings of the painting stage (label continuity, then component painting). |
+| `RATE_BOUNDS` | `(0.01, 1000.0)` | See model | Reset-rate bounds (per Morgan), the panel-error chain's bounds (stationary error share; total rate per bp) and fixed search step counts. A reached estimate bound is reported, not rejected: a share at 1e-6 indicates no support for error runs under this model and estimation schedule, not a test of their absence. The total-rate bounds put its inverse, the chain's length scale, between 10 bp and 100 Mb (an error run's mean length is 1 / ((1 - share) rate)). |
+| `SHARE_BOUNDS` | `(1e-06, 0.5)` | See model | Scientific settings of the painting stage (label continuity, then component painting). |
+| `ERROR_RATE_BOUNDS` | `(1e-08, 0.1)` | See model | Scientific settings of the painting stage (label continuity, then component painting). |
 | `RATE_GRID_POINTS` | `241` | See model | Scientific settings of the painting stage (label continuity, then component painting). |
 | `GOLDEN_STEPS` | `60` | See model | Scientific settings of the painting stage (label continuity, then component painting). |
-| `EM_DECREASE_RELATIVE` | `1e-09` | See model | Fail-fast tolerance of the copying-model EM (fidelity.estimate_chain; relative to &#124;log-likelihood&#124;, plus nats): an update may lower the log-likelihood of the tempered emissions by at most EM_DECREASE_RELATIVE x &#124;log-likelihood&#124; + EM_DECREASE_NATS. The emissions do not depend on (rho, a, b) and neither M-step lowers its part of the expected complete-data log-likelihood, so in exact arithmetic the log-likelihood never falls; a larger fall means a numerically corrupted E-step, which the fit must not return (4.23: the TroMau label-strength fits fell by 1,288 to 4,204 nats per contig, 1.2e-4 to 3.9e-4 relative, and collapsed to a boundary point). Rounding: the falls of 8,700 recorded fits of the 4.23 runs were at most 2.8e-9 nats (5.6e-16 relative, the last bits of a 4e6-nat sum); the relative bound is 1e6 times that and 1e5 times below the smallest corrupted fall. |
+| `FIDELITY_RATE_STARTS` | `8` | See model | Deterministic starts of the panel-error M-step's local search (fidelity.fidelity_update): log-spaced total rates across ERROR_RATE_BOUNDS at the previous share, beside the previous values and the moment start. At a saturated rate (every edge's switch probability 1) the objective is flat in the rate, so a search from there alone cannot move. |
+| `EM_DECREASE_RELATIVE` | `1e-09` | See model | Fail-fast tolerance of the copying-model EM (fidelity.estimate_chain; relative to &#124;log-likelihood&#124;, plus nats): an update may lower the log-likelihood of the tempered emissions by at most EM_DECREASE_RELATIVE x &#124;log-likelihood&#124; + EM_DECREASE_NATS. The emissions do not depend on (r, share, rate) and neither M-step lowers its part of the expected complete-data log-likelihood, so in exact arithmetic the log-likelihood never falls; a larger fall means a numerically corrupted E-step, which the fit must not return (4.23: the TroMau label-strength fits fell by 1,288 to 4,204 nats per contig, 1.2e-4 to 3.9e-4 relative, and collapsed to a boundary point). Rounding: the falls of 8,700 recorded fits of the 4.23 runs were at most 2.8e-9 nats (5.6e-16 relative, the last bits of a 4e6-nat sum); the relative bound is 1e6 times that and 1e5 times below the smallest corrupted fall. |
 | `EM_DECREASE_NATS` | `1e-06` | See model | Absolute floor of that tolerance (nats), for a log-likelihood near zero: rounding of a sum of that size is far smaller (2.8e-9 nats at 4e6 nats above). |
 | `MINIMUM_SWITCH_PROBABILITY` | `1e-15` | See model | Smallest switch probability of a bin edge. Two bin centres inside a cold interval of the map (equal cumulative cM) are 0 Morgans apart; they keep a negligible chance to switch instead of none, so every transition weight stays finite (Viterbi, posteriors and pedigree's chains use the logs). Such edges carry no information about rho (painting.fidelity.rate_update leaves them out). |
 | `INFORMATIVE_SPREAD` | `16.0 * np.finfo(np.float64).eps` | See model | Normalized-GL spread threshold (probability) and Viterbi predecessor tie quantum (nats). |
@@ -727,9 +727,7 @@ Source: [haplotype_reconstruction/science/painting/parameters.py](../../haplotyp
 | `confidence_divisor` | `8.0` | 1 | Read-state confidence strength, fixed (4.25 item 4; held-out read prediction could not select it). Forced 1-32 on 21 known-truth designs: 8 best or within the 8-16 plateau on all but one (std_h: 16); larger values raise genotype errors on clean designs (famhs_d 0.013 / 0.018 / 0.028 % at 8 / 16 / 32) with zero false Tier B edges throughout. |
 | `divisor_grid` | `(1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0)` | 1 | Full-reference evidence divisors; choose the pooled held-out posterior predictive maximum. |
 | `calibration_folds` | `3` | folds | Hide every kth selected-site reference window in one of k deterministic folds. |
-| `initial_switch_rate` | `COPYING_RATE` | Morgan^-1 | Initial copying-change rate per track (per Morgan): component estimation starts at the number of the run's copying rate (science.shared.copying). The painting's rate counts changes to another founder, r (1 - 1/K) under the reset model, so the start shares the number, not the scale; the estimate replaces it. |
-| `initial_error_entry` | `0.001` | probability | Initial faithful-to-panel-error entry probability per edge (probability); starts component chain estimation. |
-| `initial_error_exit` | `0.25` | probability | Initial panel-error exit probability per edge (probability); starts the mean label-preserving error-run length at four bins. |
+| `initial_switch_rate` | `COPYING_RATE` | Morgan^-1 | Initial copying-change rate per track (per Morgan): component estimation starts at the number of the run's copying rate (science.shared.copying), the reset rate r of the painting's label process (a reset may copy the same label); the estimate replaces it. |
 | `estimation_iterations` | `8` | count | Fixed EM updates of the copying rate and error chain (iterations); defines a deterministic truncated estimator. |
 | `estimate_grid` | `2.0 ** (-6)` | nats | Rounding step for estimated parameters (natural-log units); limits sensitivity to genotype-likelihood noise below the grid scale. |
 | `observation_fit_folds` | `3` | folds | The three disjoint held-out parts of each reference bin for the joint observation fit. |
@@ -981,8 +979,8 @@ Source: [haplotype_reconstruction/science/pedigree/relationship_parameters.py](.
 
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
-| `failure_region_rate` | `0.1` | 1/Morgan | PD28; one observed painting failure in fourteen Morgans motivates 0.1 regions per Morgan. |
-| `failure_region_length` | `0.05` | Morgan | PD28; observed painting failures span 4–8 cM, shorter than full-sib IBD0 segments. |
+| `failure_region_rate` | `FAILURE_RATE` | 1/Morgan | PD28; the run's shared painting-failure process (science.shared.parameters.FAILURE_RATE), the one the family phase reads for its not-a-copy state. |
+| `failure_region_length` | `FAILURE_LENGTH` | Morgan | PD28; the run's shared painting-failure length (science.shared.parameters.FAILURE_LENGTH, 0.25 cM), far shorter than full-sib IBD0 segments. |
 | `isolated_error` | `0.001` | probability/bin | PD28; scale 1-q per bin; at most 0.03% wrong bins; no uninformative-bin penalty. 4.21 (ADVICE2 11.1): the FLOOR of the per-unit, per-bin error min(1/2, max(0.001, sum of the members' u)), u the reference painting's probability that a member's released pair is wrong. |
 | `withholding_score` | `float(np.log(1000.0))` | nats | PD23; log(1000) survives higher-prior sensitivity; with the 4.18 priors one top-band witness withholds only with a pair margin below -2.31 nats. |
 | `sibship_prior` | `(0.67, 0.96, 0.99)` | probability | PD28 / DESIGN_417 D5; full-sib shares of the guard's witness occurrences in three support bands, support on pooled Morgan-weighted 1-M units, pooled over three known-truth sets (4,159 occurrences, 73 runs; run-bootstrap intervals 0.54-0.79, 0.91-0.98, 0.97-1.00); every held-out fit changed no guard decision (RELCAL). |
@@ -1061,8 +1059,8 @@ Source: [haplotype_reconstruction/science/phase/parameters.py](../../haplotype_r
 
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
-| `not_copy_rate_per_bp` | `1e-08` | per bp | FP02; rate 1e-8 per bp for a linked homologue entering the free not-a-copy state. |
-| `not_copy_mean_bp` | `50000.0` | bp | FP02; mean not-a-copy run length 50000 bp sets the exit rate. |
+| `failure_rate` | `FAILURE_RATE` | 1/Morgan | FP02; the run's painting-failure rate (science.shared.parameters.FAILURE_RATE): a linked homologue enters the free not-a-copy state at this rate per Morgan of the working map. |
+| `failure_length` | `FAILURE_LENGTH` | Morgan | FP02; the run's painting-failure length (science.shared.parameters.FAILURE_LENGTH): mean not-a-copy run, which sets the exit rate. |
 | `max_sweeps` | `30` | passes | FP07-FP08; cap of 30 block-sweep passes; reaching it retains the current valid state as unsettled. |
 | `gain_quantum` | `1e-06` | nats | FP07; strict minimum accepted local objective gain of 1e-6 nats. |
 | `tie_quantum` | `1e-09` | nats | FP04; absolute Viterbi tie band 1e-9 nats, preferring the incumbent then the explicit index convention. |
@@ -1085,8 +1083,7 @@ Source: [haplotype_reconstruction/science/phase/parameters.py](../../haplotype_r
 |---|---|---|---|
 | `LABEL_SWITCH_MINIMUM` | `1e-15` | See model | Fixed probability floors and log-weight guards for transitions and release (FP02, FP14, FP15, FP21). |
 | `MEIOSIS_SWITCH_MINIMUM` | `1e-12` | See model | Family-phase model, solver and release constants. |
-| `NOT_COPY_ENTRY_MINIMUM` | `1e-12` | See model | Family-phase model, solver and release constants. |
-| `NOT_COPY_EXIT_MINIMUM` | `1e-06` | See model | Family-phase model, solver and release constants. |
+| `NOT_COPY_TRANSITION_MINIMUM` | `1e-12` | See model | Lower bound of the not-a-copy process's transition scale z = 1 - exp(-(lambda + mu) d) across an edge, so that a zero map distance keeps finite log weights; entry and exit share it, so their ratio stays the stationary one. |
 | `MEIOSIS_RESET_TOLERANCE` | `1e-12` | See model | Family-phase model, solver and release constants. |
 | `FLIP_NEGLIGIBLE` | `1e-15` | See model | Family-phase model, solver and release constants. |
 | `FLIP_CEILING` | `0.5` | See model | Family-phase model, solver and release constants. |
@@ -1229,7 +1226,7 @@ Source: [haplotype_reconstruction/science/selection/parameters.py](../../haploty
 
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
-| `unknown_mass` | `0.01` | probability | Fixed unknown-state prior mass 0.01 permits unexplained founder copies. |
+| `unknown_mass` | `UNEXPLAINED_COPY_MASS` | probability | Fixed unknown-state prior mass 0.01 permits unexplained founder copies. |
 | `redraw_rate_per_morgan` | `COPYING_RATE` | 1/Morgan | The run's copying rate (science.shared.copying): redraw probability 1 - exp(-rate x interval Morgans). |
 ## science.selection.parameters — PathSearchParameters
 
@@ -1340,6 +1337,11 @@ Source: [haplotype_reconstruction/science/shared/parameters.py](../../haplotype_
 | `COPYING_RATE` | `2.0` | See model | Resets per Morgan per homologue in the copying process (science/shared/copying.py): at a reset a homologue copies a founder drawn uniformly, so it changes founder at r (1 - 1/K) per Morgan. One declared number for the run. 2 is the scale of an F2, whose homologues have passed through two meioses since the founders; a reset is a modelling device (a crossover can stay within a founder), other crosses have other histories, and cohorts mix generations. The painting, which estimates its own rate of changes per component, reports what the data say (1.7 to 2.0 changes per Morgan on the simulated F2 designs, r of 2.0 to 2.4 at six founders). Stages before the painting read the declared value: the cost of a change depends on it through its logarithm (across a short gap a factor of two moves it by 0.7 nats, 2.8 in the binned objectives). Whole-pipeline runs on known truth: at 2 everywhere founder allele errors move by +0.14 % against release 4.28's mixed rates, at 1 by +1.6 % (lab429, release 4.29). |
 | `PATH_DIVISOR` | `4.0` | See model | The multiplier of the cost of a change in every objective that maximises over paths of evidence summed inside bins (discovery's fixed-K cost, the join, the refinement proposal surrogate), and the divisor of the painting's path strength. Motivation: summed per-site evidence overstates what a stretch of sites says about a path, because reads span sites. The value is empirical, from whole-pipeline runs on known-truth designs of six to eight founder haplotypes: in the join the cost alone failed (one catastrophic relink) and 2, 4 and 8 times the cost could not be ranked (single chromosome-scale junctions decide the totals); discovery and the surrogate were compared at 1 and 4 times the cost; the painting's divisor was fixed in release 4.25. One shared value (lab429, release 4.29). |
 | `RESET_PROBABILITY_FLOOR` | `1e-15` | See model | Lower bound of a reset probability, so that a zero map distance has a finite cost. |
+| `UNEXPLAINED_COPY_MASS` | `0.01` | See model | --- The unexplained stretch (model audit section D, release 4.30; science/shared/misfit.py) --------------------- Stationary probability that a sample copy is unexplained by the panel as a LABEL of the copying process (an absent haplotype): read by discovery's cavity score and by local selection; a sample's two copies are independent. |
+| `TRACT_SHARE` | `0.001` | See model | A TRACT: a stretch over which a row is locally wrong for a copy while its label continues. Stationary share of a copy's length inside tracts and their mean length (bp): read by the assembly linker, and the starting values of the painting's estimate of the same process. |
+| `TRACT_LENGTH_BP` | `20000.0` | See model | Constants of the founder-copying process that every stage shares (docs/methods/genetic_map.md#cp01). |
+| `FAILURE_RATE` | `0.2` | See model | A painting FAILURE: a stretch over which a painted homologue is not its relative's. Entry rate per Morgan of the working map and mean length (Morgans): read by the pedigree's relationship model and by the family phase. |
+| `FAILURE_LENGTH` | `0.0025` | See model | Constants of the founder-copying process that every stage shares (docs/methods/genetic_map.md#cp01). |
 ## simulation.parameters
 
 Source: [haplotype_reconstruction/simulation/parameters.py](../../haplotype_reconstruction/simulation/parameters.py).

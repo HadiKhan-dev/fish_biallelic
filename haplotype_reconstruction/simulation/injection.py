@@ -15,7 +15,12 @@ Patterns (``ReadModel.injected_outlier_pattern``) at the setting r:
 * clustered: runs of five consecutive sites start with probability r / 5 per sample and site; each site of a run is
   replaced by its own independent draw. Away from the contig ends a site is replaced with probability
   1 - (1 - r / 5) ** 5, slightly below r;
-* misspecified: as uniform, but half of the replacements are forced heterozygous ((0, 1) or (1, 0) at 1 / 2 each).
+* misspecified: as uniform, but half of the replacements are forced heterozygous ((0, 1) or (1, 0) at 1 / 2 each);
+* stretch: unexplained stretches of one homologue (model audit section D, release 4.30). Each of a sample's two
+  homologues independently starts a stretch at a site with probability r / STRETCH_SITES; its length is geometric
+  with mean STRETCH_SITES sites; inside it that homologue's allele at every site is an independent draw from the
+  cohort's ALT allele frequency there (the other homologue is untouched). About a share r of each homologue's sites
+  lies in a stretch. The mask marks the cells with a stretch on either homologue.
 
 Every sample draws from its own stream (simulation.injected_outliers, the contig seed and the sample's index in the
 call), and the law is that of the samples passed. The whole analysed cohort is therefore injected in one call (as
@@ -33,8 +38,9 @@ from numpy.typing import NDArray
 
 from ..core.random import stream
 
-PATTERNS = ("uniform", "heterogeneous", "clustered", "misspecified")
+PATTERNS = ("uniform", "heterogeneous", "clustered", "misspecified", "stretch")
 RUN_SITES = 5  # the clustered pattern's run length (sites)
+STRETCH_SITES = 200  # the stretch pattern's mean run length (sites): one discovery block
 HETEROGENEOUS_SHARE = 10  # one sample in this many is at ten times the low rate
 HETEROGENEOUS_FACTOR = 10.0
 HETEROGENEOUS_DIVISOR = 1.9  # r_low = r / 1.9: mean (9 r_low + 10 r_low) / 10 = r when exactly a tenth is heavy
@@ -76,8 +82,20 @@ def inject(
         return out0, out1, mask
     law = ordered_law(hap0, hap1)
     low = rate / HETEROGENEOUS_DIVISOR
+    alt_frequency = (hap0.astype(np.int64).sum(axis=0) + hap1.astype(np.int64).sum(axis=0)) / max(2 * samples, 1)
     for n in range(samples):
         rng = stream("simulation.injected_outliers", seed=seed, index=n)
+        if pattern == "stretch":
+            for out in (out0, out1):  # the two homologues independently, in this fixed order
+                starts = np.flatnonzero(rng.random(sites) < rate / STRETCH_SITES)
+                lengths = rng.geometric(1.0 / STRETCH_SITES, size=len(starts))
+                hit = np.zeros(sites, dtype=np.bool_)
+                for s, length in zip(starts, lengths):
+                    hit[s : s + int(length)] = True
+                at = np.flatnonzero(hit)
+                out[n, at] = (rng.random(len(at)) < alt_frequency[at]).astype(np.int8)
+                mask[n, at] = True
+            continue
         if pattern == "clustered":
             starts = np.flatnonzero(rng.random(sites) < rate / RUN_SITES)
             hit = np.zeros(sites, dtype=np.bool_)

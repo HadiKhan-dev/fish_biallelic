@@ -208,6 +208,7 @@ def select_block(
     settings: tuple[SelectionParameters, DiscoveryParameters, float],
     *,
     reverse: bool,
+    cohort: np.ndarray | None = None,
     census_sink=None,
     threads: int | Callable[[], int] = 1,
     progress: Progress | None = None,
@@ -229,10 +230,11 @@ def select_block(
         config.model.unknown_mass,
         threads=threads,
         block_id=task.label or str(task.block),
+        cohort=cohort,
     )
     incumbent = task.incumbent
     census_key = task.label or None
-    context = None if task.founders is None else ContextFounders(task.founders)
+    context = None if task.founders is None else ContextFounders(task.founders, site_frequency=prepared.site_frequency)
     tolerance = config.search.decision_tolerance
     saved = None if progress is None else progress.take("block")
     if saved is not None:
@@ -252,6 +254,7 @@ def select_block(
             census_key=census_key,
             alternatives=task.alternatives,
             reverse=reverse,
+            cohort=cohort,
             # Map coordinates of the block's discovery sites from the gaps between them.
             bin_reset=bin_reset(np.concatenate(([0.0], np.cumsum(task.intervals))), discovery_config),
             census_sink=census_sink,
@@ -471,6 +474,10 @@ def select_task(
         local_gl = mix_likelihoods(local_gl, background_likelihoods(local_gl, cohort[:, block.columns]), outlier_rate, allele_misread)
     local_observed = np.asarray(observed[:, block.columns], dtype=bool, order="C")
     local_gl[~local_observed] = 1.0 / 3.0
+    # The unexplained copy's law of the bank's fixed-K refits (science.shared.misfit), in the block's allele frame.
+    local_cohort = None if cohort is None else np.ascontiguousarray(cohort[:, block.columns], dtype=np.float64)
+    if local_cohort is not None and search_alleles_reversed:
+        local_cohort = np.ascontiguousarray(local_cohort[..., ::-1])
     # The candidate bank, GEM and consensus release see the same allele-byte
     # order under REF/ALT exchange. The cross-round memo stays in this coding.
     if search_alleles_reversed:
@@ -497,6 +504,7 @@ def select_task(
         local_observed,
         settings,
         reverse=reverse,
+        cohort=local_cohort,
         census_sink=census_sink,
         threads=threads,
         progress=progress,

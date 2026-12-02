@@ -237,6 +237,12 @@ class ComponentPanel:
     count_call: CountCall | None = record_field(
         "call", axes=(), units="1", dtype="CountCall | None", stored=False, default=None
     )
+    # float64[L] the sites' cohort ALT allele frequency, the law of a copy that is no class of the panel (the
+    # painting's BACKGROUND state; science.shared.misfit). Attached by the painting stage (science.painting.states.
+    # with_cohort); None = not attached, the painting then falls back to the frequency of the panel's own calls.
+    cohort_alt: NDArray[np.float64] | None = record_field(
+        "state", axes=("L",), units="probability", dtype="float64 | None", stored=False, default=None
+    )
 
     def __post_init__(self) -> None:
         for name in (

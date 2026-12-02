@@ -85,9 +85,12 @@ def test_class_batched_contractions_equal_the_per_class_stages():
     forward_edge = rng.random(fwd_offset + n * fwd_stride)
     columns = np.array([[values[offset + y * stride + c] for y in range(n)] for c in range(classes)])
     fwd_cols = np.array([[forward_edge[fwd_offset + y * fwd_stride + c] for y in range(n)] for c in range(classes)])
-    log_stay, log_move, fid_log, stat_log = fidelity._log_terms(0.03, lab, 0.02, 0.3)
-    efid, estat = np.empty((2, 2)), np.empty(2)
-    stay, move = read_chain._exp_terms(log_stay, log_move, fid_log, stat_log, efid, estat)
+    # one edge of the reset process (reset 0.03 onto a random destination law) and of the panel-error chain
+    destination = rng.dirichlet(np.ones(lab))
+    stay, move = 1.0 - 0.03 * (1.0 - destination), 0.03 * destination
+    a, b = 0.02, 0.3
+    efid = np.array([[1.0 - a, a], [b, 1.0 - b]])
+    estat = np.array([b / (a + b), a / (a + b)])
     args = (labels, fids, error_of, capable, stay, move, efid, estat)
 
     out = np.full(2 + n * classes, np.nan)
@@ -108,7 +111,8 @@ def test_class_batched_contractions_equal_the_per_class_stages():
     assert_array_equal(untouched, np.full(4 + n * classes, -999.0))
     assert_allclose(stats_nw, stats_w, rtol=1e-9, atol=1e-10)
 
-    exp_stats = np.zeros(7)
+    exp_stats = np.zeros(8)  # ... and the expected tracks staying on BACKGROUND (the reset rate's M-step)
+    background = lab - 1
     for c in range(classes):
         expected = np.empty(n)
         read_chain._sum_stage_x(columns[c], *args, np.empty(lab), expected)
@@ -126,6 +130,8 @@ def test_class_batched_contractions_equal_the_per_class_stages():
         exp_stats[4] += float(a @ want[3])                                # run_ends
         exp_stats[5] += float(a[fids == 0] @ want[4][fids == 0])          # keep_faithful
         exp_stats[6] += float(a[fids == 1] @ want[4][fids == 1])          # keep_error
+        on_background = (labels == background) & (fids == 0)
+        exp_stats[7] += float(a[on_background] @ (stay[background] * columns[c][on_background]))  # stays_background
     assert_allclose(stats_w, exp_stats, rtol=1e-9, atol=1e-10)
 
 

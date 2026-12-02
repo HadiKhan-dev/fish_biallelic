@@ -39,6 +39,7 @@ Each carried core or accretion unit has one section. The [accretion register](..
 
 ## [Observation pilot](observation.md)
 
+- [UX01](observation.md#ux01) — Core
 - [OB01](observation.md#ob01) — Core
 
 ## [Relatedness](relatedness.md)

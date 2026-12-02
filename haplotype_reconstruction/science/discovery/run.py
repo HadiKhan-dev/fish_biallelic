@@ -104,6 +104,7 @@ def search_block(
     config: DiscoveryParameters,
     *,
     bin_reset: float,
+    cohort: np.ndarray | None = None,
     sample_ids: tuple[str, ...] | None = None,
     reverse: bool = False,
     keep: tuple[str, ...] = (),
@@ -113,6 +114,8 @@ def search_block(
     progress: Progress | None = None,
 ) -> BlockSearch:
     """Search neutralised float64[N,L,3] evidence in the explicit canonical sample order.
+    ``cohort``: float[N, L, 2] the cells' leave-one-out cohort homozygote shares in the likelihoods' allele frame, the
+    unexplained copy's law (science.shared.misfit); None = the uniform allele law.
 
     Input arrays are unchanged. Per-sample solution fields return in input order;
     NLL retains the canonical-order calculation. Mismatched sample names are an
@@ -132,11 +135,13 @@ def search_block(
     if order is not None:
         likelihood = np.ascontiguousarray(likelihood[order])
         observed = np.ascontiguousarray(observed[order])
+        cohort = None if cohort is None else np.ascontiguousarray(np.asarray(cohort)[order])
     result = _search(
         likelihood,
         observed,
         config,
         bin_reset=bin_reset,
+        cohort=cohort,
         reverse=reverse,
         keep=keep,
         diagnostics=diagnostics,
@@ -199,11 +204,16 @@ def discover_block(
         likelihoods = likelihoods[..., ::-1]
     kept = evidence.kept
     observed = dense_observed(evidence.observed)
+    # The unexplained copy's law in the search's allele frame (homozygote shares swap with the alleles).
+    cohort = None if evidence.cohort is None else np.asarray(evidence.cohort, dtype=np.float64)
+    if cohort is not None and evidence.search_alleles_reversed:
+        cohort = cohort[..., ::-1]
     result = search_block(
         np.ascontiguousarray(likelihoods[:, kept]),
         np.ascontiguousarray(observed[:, kept]),
         config,
         bin_reset=bin_reset,
+        cohort=None if cohort is None else np.ascontiguousarray(cohort[:, kept]),
         sample_ids=evidence.sample_ids,
         reverse=reverse,
         keep=keep,
@@ -222,6 +232,7 @@ def discover_block(
         result,
         config,
         diagnostics,
+        cohort,
     )
     if evidence.search_alleles_reversed:
         product = replace(

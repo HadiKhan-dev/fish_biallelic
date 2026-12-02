@@ -28,7 +28,7 @@ Proposal order does not use rounding-level differences, perturbation-level diffe
 similarities use one fixed summation order and are exactly symmetric. Consensus and dosage rows treat values
 within the ``probability`` quantum of 1/2 as exactly 1/2 (population ALT fraction, then REF); gauge rewires
 need a gain above the ``nll`` quantum. Data births rank samples by tie classes of excess NLL (kind ``sample``;
-an all-unknown sample's excess is exactly 2 lambda n_obs), then observed sites, then canonical sample order,
+an all-unknown sample's excess is exactly its all-unknown path cost above its genotype oracle), then observed sites, then canonical sample order,
 consuming tied samples as whole groups. Replacements follow births in tie-class order.
 """
 
@@ -992,8 +992,8 @@ def data_births(
     The parent is first refitted to its complete schedule family (unless the workspace
     certified both schedules fixed). Parent/sample pairs with depth are ranked together by excess NLL over their
     genotype oracle in tie classes (kind
-    ``sample``; an excess within the quantum of an all-unknown sample's exact value 2 lambda n_obs
-    is that value, so mathematically equal excesses are equal), then observed sites, then
+    ``sample``; an excess within the quantum of an all-unknown sample's exact value (its cells under the cohort
+    law plus the entry of two unknown copies, less the oracle) is that value, so mathematically equal excesses are equal), then observed sites, then
     canonical sample order (data_birth_order). Each sample contributes both winning-class extremal dosage families: K
     subtraction seeds
     clip(dosage - row, 0, 1) and a direct dosage seed row for each, deduplicated before admission. Tie groups are
@@ -1021,7 +1021,10 @@ def data_births(
     excess = np.concatenate([np.maximum(parent.per_sample_cost - growth.oracle_nll, 0.0) for parent in parents])
     observed_sites = np.tile(growth.observed_sites, len(parents))
     active = np.tile(growth.active, len(parents))
-    unknown_excess = 2.0 * workspace.penalty * observed_sites.astype(np.float64)
+    # A wholly unexplained sample's cost above its genotype oracle: the A step's cost of the all-unknown path, its
+    # cells under the cohort law (science.shared.misfit) plus the entry of its two unknown copies.
+    unknown_path = workspace.ww_total_cost + 2.0 * workspace.unknown_entry(parent_k)
+    unknown_excess = np.tile(np.maximum(unknown_path - growth.oracle_nll, 0.0), len(parents))
     excess = np.where(np.abs(excess - unknown_excess) <= quantum, unknown_excess, excess)
     order, groups, classes = data_birth_order(
         excess, observed_sites, np.flatnonzero(active), quantum, reverse=workspace.reverse

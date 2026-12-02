@@ -36,18 +36,18 @@ Cost and scope: O(N L K^2); O(K S). These terms describe the unit’s work/stora
 <a id="ls03"></a>
 ## ls03 Regularised objective J (dictionary code, K prior, frequency shrinkage)
 
-Add the dictionary code, founder-count prior and frequency shrinkage to the likelihood. At fixed count without context, the dictionary term is constant; different counts or claimable context rows must be compared with the full selection objective. A likelihood gain alone is insufficient.
+Add the description code, founder-count prior and frequency shrinkage to the likelihood. Without context the description is the code of the panel's rows as an unordered set of haplotypes drawn from the cohort: each row's alleles under the block's cohort ALT frequencies, minus log K! ([the unexplained copy](observation.md#ux01): a founder row and an unexplained sample copy read one law). An allele the data do not determine is priced at the cohort's more frequent allele: the prior's log odds enter the one-bit gains, so the fit moves an undetermined allele there. Different counts or claimable context rows must be compared with the full selection objective. A likelihood gain alone is insufficient.
 
 Implementation: [science/selection/objective.py](../../haplotype_reconstruction/science/selection/objective.py).
 
 Parameters: supplied typed inputs and the stage’s [parameter record](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md). This unit has no additional independent setting.
 
-Cost and scope: O(K). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Cost and scope: O(K L) without context (the rows' codes). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="ls04"></a>
 ## ls04 Context dictionary code: shortest description (edit-ball code, matching of every size)
 
-Compute edit-ball costs for context founders against panel rows, solve minimum-cost matchings for every matching size, then choose the largest size within the description tie tolerance. Canonicalise content for released matching pairs. Matching order and the selection of size are separate rules.
+Compute edit-ball costs for context founders against panel rows. A row is either claimed by a founder (its edit-ball code) or free (its own code under the cohort law, n free rows minus log n!). The shortest description for every number of claims is a minimum-cost matching with row-specific free costs: it runs on the transformed claim costs, edit code minus the row's own code plus the block's largest possible row code (never negative), with the dictionary term -log n! - (rows - n) x that ceiling. Choose the largest number of claims within the description tie tolerance. Canonicalise content for released matching pairs. Matching order and the selection of size are separate rules.
 
 Cache exact descriptions by panel content within each context, independently of frequencies; the bounded memo clears and recomputes exact values when full. One residual-network matching pass on the incumbent supplies exact one-row drop and add sensitivities for screening. This preserves the shortest-description rule, including duplicate context claimers and the description tie band.
 
@@ -226,7 +226,7 @@ Fit discovery-derived sources, reuse complete endpoint keys, and select cavity-b
 
 Implementation: [science/selection/bank.py](../../haplotype_reconstruction/science/selection/bank.py).
 
-Parameters by name: `max_iterations`, `unknown_copy_penalty`, `cavity`, `release`, `improvement`, `WIDE_CLASS_QUANTA`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `max_iterations`, `unknown_copy_mass`, `cavity`, `release`, `improvement`, `WIDE_CLASS_QUANTA`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: Fixed-count discovery fits and cavity scores for every admitted source; cost is bounded by source/start budgets.
 
@@ -325,7 +325,7 @@ Cost and scope: O(K_c L_c log K_c). These terms describe the unit’s work/stora
 <a id="ls27"></a>
 ## ls27 Context-refit bin HMM: emission grid and cavity weights
 
-Construct pair emissions in ascending site order, centre/exponentiate each bin and normalise forward/backward recurrences. Compute cavity weights on this same grid. Background-count summaries are diagnostic; no memory route may change the recurrence or candidate set.
+Construct pair emissions in ascending site order, centre/exponentiate each bin and normalise forward/backward recurrences. A called founder emits its allele, an uncalled founder allele the frequency of the panel's calls at the site, and the background state [the unexplained copy](observation.md#ux01)'s law at its mass `unknown_mass`: one background copy is ALT with the cell's cohort ALT frequency, two draw the cohort genotype. Compute cavity weights on this same grid. Background-count summaries are diagnostic; no memory route may change the recurrence or candidate set.
 
 Implementation: [science/selection/context_refit.py](../../haplotype_reconstruction/science/selection/context_refit.py).
 

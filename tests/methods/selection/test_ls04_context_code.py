@@ -1,11 +1,13 @@
 """LS04: context dictionary code, the shortest description (docs/methods/selection.md#ls04).
 
 Spec: a context founder claiming a panel row costs the edit-ball code log V(n_f, d), V(n, d) = sum_{j<=d} C(n, j),
-over its n_f called sites (d differing called sites); minimum-cost matchings of every size; the size is the largest
-within the description tie tolerance (DESCRIPTION_TIE relative, scaled by max(1, |code|)) of the shortest total
-(edit codes + dictionary term of the free rows); matched pairs are canonical in content; founders with equal rows are
-separate claimers; exact descriptions are cached by panel content, the bounded memo clearing and recomputing exact
-values when full; one residual-network matching pass on the incumbent gives exact one-row drop and add descriptions.
+over its n_f called sites (d differing called sites); a free row costs its own code as a haplotype drawn from the
+cohort (its alleles under the block's cohort ALT frequencies), n free rows minus log n!; the description of a panel is
+the cheapest assignment of rows to claims or freedom for every number of claims; the number is the largest within the
+description tie tolerance (DESCRIPTION_TIE relative, scaled by max(1, |code|)) of the shortest total; matched pairs
+are canonical in content; founders with equal rows are separate claimers; exact descriptions are cached by panel
+content, the bounded memo clearing and recomputing exact values when full; one residual-network matching pass on the
+incumbent gives exact one-row drop and add descriptions.
 """
 
 import itertools
@@ -67,22 +69,28 @@ def test_matching_costs_are_minimum_for_every_size(seed):
         np.testing.assert_allclose(sum(cost[f, r] for f, r in enumerate(assignment) if r >= 0), total, rtol=1e-9)
 
 
-def _brute_description(founders, panel):
-    """(free rows, edit code) of the documented shortest description by enumeration of every partial matching."""
+def _brute_description(founders, panel, site_frequency=None):
+    """(free rows, description in nats) of the documented shortest description, by enumeration of every partial
+    matching of founders to rows: the matched pairs' edit codes plus the free rows' own codes minus log(free!)."""
     called = founders >= 0
     keep = called.any(axis=1)
     founders, called = founders[keep], called[keep]
     k, length = panel.shape
-    if not len(founders):
-        return k, 0.0
+    own = B.row_codes(panel, site_frequency)
     n_called = called.sum(axis=1)
     distance = ((founders[:, None, :] != panel[None, :, :]) & called[:, None, :]).sum(axis=2)
-    cost = np.array([[_ball(int(n_called[f]), int(distance[f, r])) for r in range(k)] for f in range(len(founders))])
-    codes = _brute_matchings(cost)
-    totals = [codes[m] + B.log_set_count(length, k - m) for m in range(len(codes))]
+    totals = []
+    for m in range(min(len(founders), k) + 1):
+        value = math.inf
+        for chosen in itertools.combinations(range(len(founders)), m):
+            for rows in itertools.permutations(range(k), m):
+                edits = sum(_ball(int(n_called[f]), int(distance[f, r])) for f, r in zip(chosen, rows))
+                free_rows = [r for r in range(k) if r not in rows]
+                value = min(value, edits + sum(own[r] for r in free_rows) - math.lgamma(len(free_rows) + 1.0))
+        totals.append(value)
     best = min(totals)
     m = max(size for size, total in enumerate(totals) if total <= best + DESCRIPTION_TIE * max(1.0, abs(best)))
-    return k - m, codes[m]
+    return k - m, totals[m]
 
 
 def _random_context(rng, k, f_count, length, missing=0.2):
@@ -94,25 +102,51 @@ def _random_context(rng, k, f_count, length, missing=0.2):
     return founders, panel
 
 
+@pytest.mark.parametrize("law", ["fair", "cohort"])
 @pytest.mark.parametrize("seed", range(8))
-def test_claims_give_the_shortest_description(seed):
+def test_claims_give_the_shortest_description(seed, law):
     rng = np.random.default_rng(10 + seed)
     k, f_count, length = int(rng.integers(1, 5)), int(rng.integers(1, 5)), int(rng.integers(4, 9))
     founders, panel = _random_context(rng, k, f_count, length)
-    claimed, free, code = ContextFounders(founders).claims(panel)
-    expected_free, expected_code = _brute_description(founders, panel)
+    site_frequency = None if law == "fair" else rng.uniform(0.05, 0.95, length)
+    claimed, free, description = ContextFounders(founders, site_frequency=site_frequency).claims(panel)
+    expected_free, expected = _brute_description(founders, panel, site_frequency)
     assert free == expected_free
     assert int(claimed.sum()) == k - free
-    np.testing.assert_allclose(code, expected_code, rtol=1e-9, atol=1e-10)
+    # sums of a few logs of O(1-10): 1e-9 relative is far above rounding
+    np.testing.assert_allclose(description, expected, rtol=1e-9, atol=1e-10)
+
+
+def test_a_rare_row_is_claimed_where_a_common_row_is_left_free():
+    """Row-specific free costs: two rows, each two edits from the one founder. The row of common alleles is cheap to
+    leave free (6.5 nats), the row with six rare alleles is not (18.3 nats), so the founder claims the latter:
+    3.6 + 6.5 nats against 3.6 + 18.3 the other way and 24.1 with both rows free."""
+    length = 12
+    site_frequency = np.full(length, 0.95)
+    founder = np.ones((1, length), dtype=np.int64)
+    founder[0, 4:8] = -1  # uncalled sites cost a claim nothing
+    common = np.ones(length, dtype=np.int64)
+    common[:2] = 0
+    rare = common.copy()
+    rare[4:8] = 0
+    panel = np.vstack([common, rare])
+    context = ContextFounders(founder, site_frequency=site_frequency)
+    claimed, free, description = context.claims(panel)
+    expected_free, expected = _brute_description(founder, panel, site_frequency)
+    assert free == expected_free == 1
+    np.testing.assert_allclose(description, expected, rtol=1e-9)
+    np.testing.assert_allclose(description, _ball(8, 2) - 2 * math.log(0.05) - 10 * math.log(0.95), rtol=1e-9)
+    assert claimed.tolist() == [False, True]
+    assert [tuple(int(x) for x in pair) for pair in context.matched(panel)] == [(0, 1)]
 
 
 def test_description_tie_prefers_the_larger_matching():
-    """A founder claiming the complement of its fully called row pays n log 2, exactly the dictionary code of one free
-    row of length n: the tie goes to the claim."""
+    """A founder claiming the complement of its fully called row pays n log 2, exactly the code of one free row of n
+    fair alleles: the tie goes to the claim."""
     founder = np.array([[0, 1, 1, 0, 1, 0, 0, 1]])
     panel = 1 - founder
     claimed, free, code = ContextFounders(founder).claims(panel)
-    assert edit_ball_code(8, 8) == B.log_set_count(8, 1)  # an exact tie of the two descriptions (same float)
+    assert edit_ball_code(8, 8) == 8 * math.log(2.0)  # the whole space, returned exactly: a tie with the free row
     assert claimed.tolist() == [True] and free == 0
     assert code == 8 * math.log(2.0)
 

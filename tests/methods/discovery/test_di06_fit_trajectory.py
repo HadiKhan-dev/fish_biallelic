@@ -7,7 +7,12 @@ import numpy as np
 import pytest
 
 import _discovery_builders as B
-from haplotype_reconstruction.science.discovery.fixed_k.fit import fit_families, fit_starts, prepare_workspace
+from haplotype_reconstruction.science.discovery.fixed_k.fit import (
+    _best_cycle_state,
+    fit_families,
+    fit_starts,
+    prepare_workspace,
+)
 from haplotype_reconstruction.science.discovery.panel import panel_key
 from haplotype_reconstruction.science.discovery.parameters import FixedKModelParameters
 
@@ -25,13 +30,12 @@ def _norm_gl(log_weights):
     return probs / probs.sum(axis=-1, keepdims=True)
 
 
-def _six_cycle_evidence(bg_offsets=(0.5, 0.5, 0.5)):
-    """4 samples x 3 sites, K=1, penalty=1.0: exact 6-cycle [1,0,0]->[1,1,0]->[0,1,0]->[0,1,1]->[0,0,1]->[1,0,1]->[1,0,0].
-
-    At penalty=1.0 (cost_ww = -log(max GL) + 2.0), the three cyclic samples have a strong 1 (10 nats, capped +2),
-    weak 1 (1.5 nats, uncapped +1.5), and mid 0 (2.5 nats, capped -2), and sample 3 is an always-active weak-0
-    background (capped -bg_offsets[l]). Every assignment margin is >= 2 nats and every H-step margin is >= 0.4 nats.
-    """
+def _cyclic_evidence(bg_offsets=(0.5, 0.5, 0.5)):
+    """4 samples x 3 sites, K=1: three samples whose cells are cyclic shifts of one another over the sites (a strong
+    ALT, a weak ALT and a middling REF cell) and one weak-REF background sample with per-site offsets. With equal
+    offsets the block is invariant under the cyclic shift of sites and samples, so the rows [1, 1, 0], [0, 1, 1],
+    [1, 0, 1] have one NLL, as have [1, 0, 0], [0, 1, 0], [0, 0, 1]. (Before 4.30 the H step's cost cap made the map
+    cycle through these six states; without the cap the map is a coordinate descent and reaches a fixed point.)"""
     strong1 = [-10.0, -10.0, 0.0]
     weak1 = [-1.5, -1.5, 0.0]
     mid0 = [0.0, -2.5, -2.5]
@@ -45,8 +49,20 @@ def _six_cycle_evidence(bg_offsets=(0.5, 0.5, 0.5)):
         ]
     )
     observed = np.ones((4, 3), dtype=bool)
-    model = FixedKModelParameters(unknown_copy_penalty=1.0, snps_per_bin=10)
+    model = FixedKModelParameters(snps_per_bin=10)
     return gl, observed, model
+
+
+SIX_STATES = ([1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 1, 1], [0, 0, 1], [1, 0, 1])
+
+
+def _state_nll(gl, observed, model, workspace, row):
+    """The reference NLL of the one-row panel ``row``."""
+    cost = B.ref_assign(
+        gl, observed, np.array([row], dtype=np.int64), None, model.snps_per_bin, workspace.switch_cost(1),
+        workspace.quanta.sample, workspace.unknown_entry(1),
+    )[1]
+    return math.fsum(cost.tolist())
 
 
 def _usage_tie_fixture():
@@ -69,7 +85,7 @@ def _usage_tie_fixture():
         dtype=np.float64,
     )
     observed = np.ones((3, 2), dtype=bool)
-    model = FixedKModelParameters(unknown_copy_penalty=5.0, snps_per_bin=10)
+    model = FixedKModelParameters(unknown_copy_mass=1e-6, snps_per_bin=10)
     h0 = np.array([[0, 0], [0, 1]], dtype=np.int64)
     return gl, observed, model, h0
 
@@ -80,7 +96,7 @@ def _usage_tie_fixture():
 def test_fit_starts_matches_reference_trajectory(seed, k, schedule_reverse):
     rng = np.random.default_rng(100 * seed + k)
     likelihoods, observed = B.random_likelihoods(rng, 10, 12, missing=0.15)
-    model = FixedKModelParameters(unknown_copy_penalty=0.5, snps_per_bin=4)
+    model = FixedKModelParameters(snps_per_bin=4)
     workspace = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET)
     starts = [B.distinct_rows(rng, k, 12) for _ in range(4)]
 
@@ -107,10 +123,11 @@ def test_zero_max_iterations_is_assignment_only(rng):
         likelihoods,
         observed,
         start,
-        model.unknown_copy_penalty,
+        None,
         model.snps_per_bin,
         workspace.switch_cost(len(start)),
         workspace.quanta.sample,
+        workspace.unknown_entry(len(start)),
     )
     np.testing.assert_array_equal(result[0], start)
     np.testing.assert_array_equal(result[1], ref_assign)
@@ -120,57 +137,82 @@ def test_zero_max_iterations_is_assignment_only(rng):
     np.testing.assert_allclose(result[5], math.fsum(ref_cost.tolist()), **COST)
 
 
-def test_trajectory_cap_stops_at_max_iterations_without_certifying():
-    gl, observed, model = _six_cycle_evidence()
-    workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
-    start = np.array([[1, 0, 0]], dtype=np.int64)
+# A seed whose start needs five H steps to reach its fixed point (found by trying seeds 0, 1, ...).
+TRAJECTORY_SEED, TRAJECTORY_STEPS = 1, 5
 
-    for limit, expected_row in [(1, [1, 1, 0]), (2, [0, 1, 0]), (3, [0, 1, 1])]:
+
+def _slow_start():
+    """A block and a 3-row start whose trajectory needs TRAJECTORY_STEPS H steps to reach its fixed point (the test
+    checks it)."""
+    rng = np.random.default_rng(TRAJECTORY_SEED)
+    likelihoods, observed = B.random_likelihoods(rng, 12, 16, missing=0.15)
+    return likelihoods, observed, FixedKModelParameters(snps_per_bin=4), B.distinct_rows(rng, 3, 16)
+
+
+def test_trajectory_cap_stops_at_max_iterations_without_certifying():
+    gl, observed, model, start = _slow_start()
+    workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
+    *_, status = B.ref_fit(gl, observed, start, model, workspace.quanta, limit=25)
+    assert status == "fixed_point"
+    for limit in range(1, TRAJECTORY_STEPS):
         (result,) = fit_starts(workspace, [start], max_iterations=limit)
         ref_rows, ref_assign, ref_cost, ref_slots, ref_nll, status = B.ref_fit(
             gl, observed, start, model, workspace.quanta, limit=limit
         )
         assert status == "limit"
-        np.testing.assert_array_equal(result[0], np.array([expected_row]))
         np.testing.assert_array_equal(result[0], ref_rows)
         np.testing.assert_array_equal(result[1], ref_assign)
         np.testing.assert_array_equal(result[3], ref_slots)
         assert result[4] == limit
         np.testing.assert_allclose(result[5], ref_nll, **COST)
         assert not workspace.certifies_fixed_point(result[0])
+    (result,) = fit_starts(workspace, [start], max_iterations=25)
+    assert workspace.certifies_fixed_point(result[0]) and result[4] < 25
 
 
-def test_cycle_returns_first_visited_tied_best_state_unconverged():
-    gl, observed, model = _six_cycle_evidence(bg_offsets=(0.5, 0.5, 0.5))
+def test_the_uncapped_map_descends_to_a_fixed_point_on_the_former_cycle_fixture():
+    for offsets in ((0.5, 0.5, 0.5), (0.4, 0.5, 0.6)):
+        gl, observed, model = _cyclic_evidence(offsets)
+        workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
+        for row in SIX_STATES:
+            start = np.array([row], dtype=np.int64)
+            (result,) = fit_starts(workspace, [start], max_iterations=20)
+            ref_rows, _assign, _cost, _slots, ref_nll, status = B.ref_fit(
+                gl, observed, start, model, workspace.quanta, limit=20
+            )
+            assert status == "fixed_point" and result[4] < 20
+            np.testing.assert_array_equal(result[0], ref_rows)
+            np.testing.assert_allclose(result[5], ref_nll, **COST)
+            assert workspace.certifies_fixed_point(result[0])
+            # a coordinate descent: the endpoint is no worse than the start
+            assert result[5] <= _state_nll(gl, observed, model, workspace, row) + 1e-9
+
+
+@pytest.mark.parametrize("offsets", [(0.5, 0.5, 0.5), (0.4, 0.5, 0.6)])
+@pytest.mark.parametrize("first", range(6))
+def test_cycle_guard_returns_the_lowest_nll_state_first_visited_within_the_quantum(offsets, first):
+    """The guard for a repeated state (no cycle is known without the cost cap: 44,000 random small fits and the
+    former cycle fixtures all reach fixed points; the H step on tied states is still not a proven descent): among
+    the cycle's states, in the order visited, the lowest NLL wins and NLLs within the block's nll quantum keep the
+    earlier state."""
+    gl, observed, model = _cyclic_evidence(offsets)
     workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
-    start = np.array([[1, 0, 0]], dtype=np.int64)
-
-    (result,) = fit_starts(workspace, [start], max_iterations=20)
-    ref_rows, ref_assign, ref_cost, ref_slots, ref_nll, status = B.ref_fit(
-        gl, observed, start, model, workspace.quanta, limit=20
-    )
-    assert status == "cycle"
-    # [1, 1, 0], [0, 1, 1], [1, 0, 1] tie at minimum NLL; [1, 1, 0] is visited first from [1, 0, 0].
-    np.testing.assert_array_equal(result[0], np.array([[1, 1, 0]]))
-    np.testing.assert_array_equal(result[0], ref_rows)
-    np.testing.assert_array_equal(result[1], ref_assign)
-    np.testing.assert_array_equal(result[3], ref_slots)
-    assert result[4] == 20  # unconverged cycle reports max_iterations
-    np.testing.assert_allclose(result[5], ref_nll, **COST)
-    assert not workspace.certifies_fixed_point(result[0])
-
-
-@pytest.mark.parametrize("limit", [8, 9, 15, 20])
-def test_cycle_returns_unique_best_state_independent_of_limit_parity(limit):
-    # Breaking the 3-way symmetry makes [1, 1, 0] strictly lowest-NLL in the 6-cycle by >= 0.1 nats.
-    gl, observed, model = _six_cycle_evidence(bg_offsets=(0.4, 0.5, 0.6))
-    workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
-    for start_row in ([1, 0, 0], [0, 1, 0], [0, 0, 1]):
-        start = np.array([start_row], dtype=np.int64)
-        (result,) = fit_starts(workspace, [start], max_iterations=limit)
-        np.testing.assert_array_equal(result[0], np.array([[1, 1, 0]]))
-        assert result[4] == limit
-        assert not workspace.certifies_fixed_point(result[0])
+    order = [SIX_STATES[(first + step) % 6] for step in range(6)]
+    keys = [workspace.state_key(np.array([row], dtype=np.int64)) for row in order]
+    key, record = _best_cycle_state(workspace, keys)
+    nll = [_state_nll(gl, observed, model, workspace, row) for row in order]
+    best = 0
+    for index in range(1, 6):
+        if nll[index] < nll[best] - workspace.quanta.nll:
+            best = index
+    assert key == keys[best]
+    np.testing.assert_allclose(record[3], nll[best], **COST)
+    if offsets == (0.5, 0.5, 0.5):
+        # the symmetric block: three states share the lowest NLL, and the first of them visited is returned
+        lowest = [index for index in range(6) if nll[index] <= min(nll) + workspace.quanta.nll]
+        assert len(lowest) == 3 and best == lowest[0]
+    else:
+        assert sum(value <= min(nll) + workspace.quanta.nll for value in nll) == 1
 
 
 def test_usage_tie_row_order_changes_single_schedule_trajectory():

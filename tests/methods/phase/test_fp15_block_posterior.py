@@ -22,7 +22,7 @@ ATOL = 1e-10
 def _setup(seed, reverse=False):
     rng = np.random.default_rng(seed)
     E = fb.symmetric_emissions(rng, len(PEDIGREE), S, B, scale=1.5)
-    rates = fb.random_rates(rng, B)
+    rates = fb.random_rates(rng, B, S)
     X, V = fb.random_state(rng, PEDIGREE, S, B, not_copy=0.2)
     model = fb.label_model(E, PEDIGREE, rates, reverse=reverse)
     model.X[:], model.V[:] = X, V

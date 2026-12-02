@@ -19,7 +19,8 @@ It is never floored: the class ratio is defined against the unfloored mixture, a
 reward a contradicted pair under a one-homologue class.
 
 Codes: 3 * first + second with 0, 1 the called alleles and 2 an uncalled allele (one half each), and code 9 for two
-copies of one uncalled allele (read_operator.ALLELE_FACTOR_ROWS). The first allele is homologue 1's, the homologue
+copies of one uncalled allele (the layout of the painting's compact site factors, read_operator, without its fourth
+code for BACKGROUND). The first allele is homologue 1's, the homologue
 the read classes are oriented to (reads.split_class_map)."""
 
 from __future__ import annotations

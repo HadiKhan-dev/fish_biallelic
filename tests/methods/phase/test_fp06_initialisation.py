@@ -17,11 +17,15 @@ PEDIGREE = [[-1, -1], [-1, -1], [0, 1], [2, -1], [-1, -1]]
 
 
 def _free_viterbi(E_n, rates, S):
-    """Brute-force argmax of a free sample's own terms over all label-path pairs (vectorised)."""
+    """Brute-force argmax of a free sample's own terms over all label-path pairs (vectorised): the destination law's
+    initial term and, per edge, stay 1 - r (1 - pi_x) or move into x with r pi_x (uniform pi without a law)."""
     B = E_n.shape[-1]
     paths = np.asarray(list(itertools.product(range(S), repeat=B)))  # [P, B]
-    lstay, lmove = np.log1p(-rates.theta_l), np.log(rates.theta_l / (S - 1))
-    trans = np.where(paths[:, 1:] == paths[:, :-1], lstay, lmove).sum(axis=1)  # [P]
+    pi = np.full(S, 1.0 / S) if rates.destination is None else np.asarray(rates.destination)
+    r = np.asarray(rates.reset)[None, :]
+    target = paths[:, 1:]
+    lstay, lmove = np.log1p(-r * (1 - pi[target])), np.log(r * pi[target])
+    trans = np.where(paths[:, 1:] == paths[:, :-1], lstay, lmove).sum(axis=1) + np.log(pi[paths[:, 0]])  # [P]
     emission = E_n[paths[:, None, :], paths[None, :, :], np.arange(B)].sum(axis=2)  # [P, P]
     total = emission + trans[:, None] + trans[None, :]
     i, j = np.unravel_index(np.argmax(total), total.shape)

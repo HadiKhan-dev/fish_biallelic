@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from tests.methods.painting import _builders as B
 from haplotype_reconstruction.science.painting import fidelity, hmm
 
 pytestmark = pytest.mark.method_unit("pr10")
@@ -109,8 +110,7 @@ def test_painted_switches_take_the_fewer_of_both_conventions(rng):
     capable = np.array([1, 0, 1, 0])
     raw = rng.normal(0.0, 3.0, size=(4, 16, 10))
     raw = 0.5 * (raw + raw.reshape(4, 4, 4, 10).swapaxes(1, 2).reshape(raw.shape))
-    model = fidelity.ChainModel(rate=1.0, entry=0.03, exit=0.3, site_correlation=0.0,
-                                theta=rng.uniform(0.05, 0.3, size=9))
+    model = B.chain_model(rng.uniform(0.05, 0.3, size=9), 0.03, 0.3, len(capable))
     eligible = np.array([True, True, False, True])
     counts = fidelity.painted_switches(raw, model, capable, eligible)
     expected = np.minimum(

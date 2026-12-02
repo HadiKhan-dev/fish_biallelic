@@ -23,7 +23,7 @@ def _inputs(seed, capable, n_samples=3, n_bins=8, spread=4.0):
     n_labels = len(capable)
     raw = rng.normal(0.0, spread, size=(n_samples, n_labels * n_labels, n_bins))
     raw = 0.5 * (raw + raw.reshape(n_samples, n_labels, n_labels, n_bins).swapaxes(1, 2).reshape(raw.shape))
-    theta = rng.uniform(0.02, 0.3, size=n_bins - 1)
+    theta = B.random_transition(rng, n_labels, n_bins - 1, low=0.02)  # reset process, random destination law
     return raw, theta
 
 
@@ -36,8 +36,8 @@ def test_both_conventions_reach_the_exact_maximum(capable, seed):
     raw, theta = _inputs(seed, capable)
     a, b = 0.04, 0.3
     tracks = fidelity.track_states(capable)
-    states = fidelity.viterbi_track_states(fidelity.structured_emissions(raw, tracks), tracks, capable, theta, a, b)
-    model = fidelity.ChainModel(rate=1.0, entry=a, exit=b, site_correlation=0.0, theta=theta)
+    states = fidelity.viterbi_track_states(fidelity.structured_emissions(raw, tracks), tracks, capable, *B.chain_args(theta, a, b, len(capable)), B.destination_of(theta, len(capable)))
+    model = B.chain_model(theta, a, b, len(capable))
     for sample in range(raw.shape[0]):
         best = B.dense_viterbi_score(raw[sample], capable, theta, a, b)
         # The default convention's track-state path is an exact maximum of the path score.
@@ -65,7 +65,7 @@ def _ambiguous_stretch(n_bins=8, low=-20.0):
 def test_equal_score_switch_placements_follow_the_traceback_convention():
     raw = _ambiguous_stretch()
     capable = np.zeros(3, dtype=np.int64)
-    model = fidelity.ChainModel(rate=1.0, entry=0.05, exit=0.3, site_correlation=0.0, theta=np.full(7, 0.05))
+    model = B.chain_model(np.full(7, 0.05), 0.05, 0.3, len(capable))
     switch_edges = {}
     for reverse in (False, True):
         labels = fidelity.label_paths(raw, model, capable, reverse=reverse)[0]
@@ -85,7 +85,7 @@ def test_flat_evidence_ties_take_the_declared_final_state():
     # smallest final index, the mirrored convention the largest.
     capable = np.zeros(4, dtype=np.int64)
     raw = np.zeros((1, 16, 6))
-    model = fidelity.ChainModel(rate=1.0, entry=0.05, exit=0.3, site_correlation=0.0, theta=np.full(5, 0.1))
+    model = B.chain_model(np.full(5, 0.1), 0.05, 0.3, len(capable))
     forward = fidelity.label_paths(raw, model, capable, reverse=False)[0]
     mirrored = fidelity.label_paths(raw, model, capable, reverse=True)[0]
     np.testing.assert_array_equal(forward, np.zeros((2, 6), dtype=np.int32))
@@ -120,12 +120,12 @@ def test_read_state_without_read_evidence_is_the_scalar_chain(capable, seed):
     batch = _identity_read_batch(raw)
     tracks = fidelity.track_states(capable)
     eligible = np.ones(raw.shape[0], bool)
-    scalar = fidelity.chain_statistics(fidelity.structured_emissions(raw, tracks), tracks, capable, theta, a, b,
-                                       eligible, want_masses=True)
-    carried = read_decode.chain_statistics(batch, tracks, capable, theta, a, b, eligible, want_masses=True)
+    scalar = fidelity.chain_statistics(fidelity.structured_emissions(raw, tracks), tracks, capable,
+                                       *B.chain_args(theta, a, b, len(capable)), eligible, B.destination_of(theta, len(capable)), want_masses=True)
+    carried = read_decode.chain_statistics(batch, tracks, capable, *B.chain_args(theta, a, b, len(capable)), eligible, B.destination_of(theta, len(capable)), want_masses=True)
     np.testing.assert_allclose(carried[9], scalar[9], rtol=1e-9, atol=1e-7)  # float32 operators: 1e-7 nats
     np.testing.assert_allclose(carried[10], scalar[10], rtol=0, atol=1e-6)
-    model = fidelity.ChainModel(rate=1.0, entry=a, exit=b, site_correlation=0.0, theta=theta)
+    model = B.chain_model(theta, a, b, len(capable))
     for reverse in (False, True):
         labels = read_decode.label_paths(batch, model, capable, reverse=reverse)
         for sample in range(raw.shape[0]):
@@ -145,17 +145,16 @@ def _two_bin_operands(seed, n_labels=3, classes=3):
     read = rng.uniform(0.01, 1.0, size=(1, unordered, 2, classes, classes)).astype(np.float32)
     logs = rng.normal(0.0, 0.5, size=(1, unordered, 2))
     initial = rng.dirichlet(np.ones(classes))[None, :]
-    theta = np.array([0.3])
+    table, fid, share = B.chain_args(np.array([0.3]), 0.05, 0.3, n_labels)
     operands = (emissions, read, logs, pairs, swap, swap_classes((classes - 3) // 2), initial, tracks.labels,
-                tracks.fidelity, tracks.error_of, capable, fidelity.initial_log(tracks, capable, 0.05, 0.3), theta,
-                0.05, 0.3, 1e-8)
+                tracks.fidelity, tracks.error_of, capable, fidelity.initial_log(tracks, capable, share, B.destination_of(table, n_labels)), table,
+                fid, share, 1e-8)
     return operands
 
 
 def _exact_scores(operands, n_labels):
     emissions, read, logs, pairs, swap, perm, initial = operands[:7]
-    theta = operands[12][0]
-    stay, move = 1 - theta, theta / (n_labels - 1)
+    stay, move = operands[12][0, 0, 0], operands[12][0, 1, 0]  # the uniform destination law's stay and move
     scores = {}
     n_pairs = n_labels * n_labels
     for source, target in itertools.product(range(n_pairs), repeat=2):

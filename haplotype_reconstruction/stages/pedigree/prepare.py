@@ -40,9 +40,9 @@ KEY = "pedigree/prepared"
 
 
 class PreparedAdapter:
-    """Schema-8 source laws and structured child gaps, with the contig's compact layout header."""
+    """Schema-9 source laws, structured child gaps and BACKGROUND's law, with the contig's compact layout header."""
 
-    schema = 8
+    schema = 9
 
     def encode(self, value: PreparedChromosome) -> Mapping[str, Any]:
         payload = to_payload(value)
@@ -56,7 +56,7 @@ class PreparedAdapter:
         require_schema(payload, self.schema)
         names = {f.name for f in fields(PreparedChromosome)}
         data = {k: v for k, v in payload.items() if k in names}
-        # The contract's dataclass still describes the schema-7 payload. This adapter owns
+        # The contract's dataclass has its own schema number. This adapter owns
         # the on-disk version and selects the structured gap representation before decoding.
         data["schema"] = PreparedChromosome.schema
         return replace(from_payload(PreparedChromosome, data), schema=self.schema)

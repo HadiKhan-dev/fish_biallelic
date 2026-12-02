@@ -110,7 +110,7 @@ Cost and scope: m is the number of free founder alleles. BP costs O(N m²) per i
 <a id="u10"></a>
 ## u10 Founder alleles: context-refit site posterior with background state
 
-Use exact site enumeration within its ceiling and the uncertain-core route beyond it, with the context model’s background state and prior. Return count and posterior carrier mass separately. The caller applies its conservative support band; a mass exactly at the threshold is not silently rounded into a supporter.
+Use exact site enumeration within its ceiling and the uncertain-core route beyond it, with the context model’s background state and prior. The background state is a copy no founder explains and reads [the unexplained copy](observation.md#ux01)'s law per sample: one background copy is ALT with the sample's cohort ALT frequency, two draw the cohort genotype. Return count and posterior carrier mass separately. The caller applies its conservative support band; a mass exactly at the threshold is not silently rounded into a supporter.
 
 Implementation: [science/assembly/alleles/parameters.py](../../haplotype_reconstruction/science/assembly/alleles/parameters.py), [science/assembly/alleles/site_posterior.py](../../haplotype_reconstruction/science/assembly/alleles/site_posterior.py).
 
@@ -264,7 +264,7 @@ Cost and scope: O(S E C + E K^2). These terms describe the unit’s work/storage
 <a id="aj06"></a>
 ## aj06 Linker within-block scan (one-switch ordered-pair chain x error-tract CTMC)
 
-Scan the ordered-pair copying model with its one-switch and error-tract process. Use the scaled route when its numerical guards hold, otherwise rescore the same model in log space. A constant finite prior may use the declared offset shortcut. Numerical fallback does not truncate candidate states.
+Scan the ordered-pair copying model with its one-switch and error-tract process. The tract is the run's shared tract process ([the unexplained copy](observation.md#ux01)): share `TRACT_SHARE` of a copy's length, mean length `TRACT_LENGTH_BP`. Use the scaled route when its numerical guards hold, otherwise rescore the same model in log space. A constant finite prior may use the declared offset shortcut. Numerical fallback does not truncate candidate states.
 
 Implementation: [science/assembly/linker/scan.py](../../haplotype_reconstruction/science/assembly/linker/scan.py).
 

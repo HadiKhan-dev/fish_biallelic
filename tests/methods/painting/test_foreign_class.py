@@ -94,3 +94,32 @@ def test_bin_matrices_are_the_ordered_site_products(foreign):
         # a sample without foreign depth cannot reach the class: no entry mass, no arrival
         assert entry[3, OWN] == 0.0
         np.testing.assert_array_equal(matrices[3][..., :OWN, OWN], 0.0)
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_compact_site_factors_equal_the_per_pair_factors(foreign, monkeypatch):
+    """The compact tape (ALLELE_FACTOR_ROWS rows per site: REF, ALT, the site's uncalled named fill, BACKGROUND's own
+    law) gives the same bin matrices as one factor row per label pair, with BACKGROUND's law different from the fill
+    (4.30: the cohort ALT frequency against the panel's call frequency). Its size does not grow with the labels."""
+    p = _parts(11, named=6)
+    count = p["alt"].shape[1]
+    fill = p["rng"].uniform(0.1, 0.9, count)
+    called = p["rng"].integers(0, 3, size=(6, count))                     # 0, 1 or uncalled (the site's fill)
+    alt = np.where(called == 2, fill[None, :], called).astype(float)
+    alt[0, 0] = alt[1, 0] = fill[0]                                       # two uncalled named alleles at one site
+    alt = np.vstack((alt, p["rng"].uniform(0.05, 0.95, count)))           # BACKGROUND: its own fractional law
+    chain = read_operator.foreign_chain(p["transition"], p["law"], p["survival"], p["depth"]) if foreign else None
+    arguments = ((p["transition"], p["law"], p["class_lik"]), p["observed"], alt, p["gl"], p["background"], 0.01,
+                 p["starts"], p["stops"], p["counts"] if foreign else np.empty((0, 0, 0)), p["error"],
+                 p["loss"] if foreign else np.empty(0), p["depth"], p["bypass"], 0.0, chain)
+    compact, entry = read_operator.site_tape(*arguments)
+    assert compact[4].size and compact[9].shape[2] == read_operator.ALLELE_FACTOR_ROWS
+    monkeypatch.setattr(read_operator, "_compact_codes", lambda a: np.empty((0, 0), dtype=np.int64))
+    full, _ = read_operator.site_tape(*arguments)
+    assert full[4].size == 0 and full[9].shape[2] == 7 * 8 // 2
+    weight = np.ones((len(entry), len(p["starts"])))
+    a, la = read_operator.bin_matrices(compact, entry, weight)
+    b, lb = read_operator.bin_matrices(full, entry, weight)
+    # the same products in the same order from the same factor values: equal to float32 storage (1e-6 relative)
+    np.testing.assert_allclose(a.astype(np.float64) * np.exp(la)[..., None, None],
+                               b.astype(np.float64) * np.exp(lb)[..., None, None], rtol=1e-6, atol=1e-30)

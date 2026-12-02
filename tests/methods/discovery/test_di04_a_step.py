@@ -43,7 +43,9 @@ def test_assignment_matches_the_documented_band_rule(seed, k):
     likelihoods, observed = B.random_likelihoods(rng, 8, sites, missing=0.25)
     rows = rng.integers(0, 2, (k, sites)).astype(np.int64)
     (assignments, cost, slots, mask), workspace = run(likelihoods, observed, rows)
-    expected = B.ref_assign(likelihoods, observed, rows, 0.5, 10, 10.0, workspace.quanta.sample)
+    expected = B.ref_assign(
+        likelihoods, observed, rows, None, 10, 10.0, workspace.quanta.sample, workspace.unknown_entry(len(rows))
+    )
     np.testing.assert_array_equal(assignments, expected[0])
     np.testing.assert_allclose(cost, expected[1], **COST)
     np.testing.assert_array_equal(slots, expected[2])
@@ -108,9 +110,10 @@ def test_states_inside_the_sample_band_are_tied(epsilon, tied):
 @pytest.mark.parametrize("delta,category", [(3e-5, 0), (1e-3, 1)])
 def test_fewer_unknown_copies_win_inside_the_band_under_either_convention(delta, category, reverse):
     """K = 1, one site: (0, U) costs delta nats less than (0, 0). Inside the band the row pair still wins; the
-    preference is a model rule, so reversed conventions keep it."""
-    penalty = FixedKModelParameters().unknown_copy_penalty
-    likelihoods = normalised([[1.0, np.exp(penalty + delta), 1e-9]])
+    preference is a model rule, so reversed conventions keep it. (0, U) costs -log((GL0 + GL1) / 2) plus the unknown
+    copy's entry cost, so GL1 / GL0 = 2 exp(entry + delta) - 1 puts it delta below (0, 0)."""
+    entry = B.unknown_entry(FixedKModelParameters(), 1)
+    likelihoods = normalised([[1.0, 2.0 * np.exp(entry + delta) - 1.0, 1e-9]])
     (assignments, _, slots, _), _ = run(likelihoods, np.ones((1, 1), dtype=bool), [[0]], reverse=reverse)
     assert slots[0] == category
     assert tuple(assignments[0]) == ((0, 0) if category == 0 else (0, 1))
@@ -135,26 +138,33 @@ def test_membership_follows_founders_under_row_relabelling(rng):
 
 @pytest.mark.parametrize("seed", range(3))
 def test_switching_viterbi_limits(seed):
-    """A certain reset makes a switch free (each bin's best state); a rarer reset costs more, up to the cost at the
-    floor of the reset probability; every cost is the reference Viterbi's at the workspace's switch cost."""
+    """A certain reset makes a switch free: only the entry cost of the unknown copies of the state entered remains.
+    A rarer reset costs more, up to the cost at the floor of the reset probability; every cost is the reference
+    Viterbi's at the workspace's switch cost and entry costs."""
     # 1e-9 relative, 1e-10 absolute: sums of a few dozen logs, far above rounding and far below a decision.
     tol = dict(rtol=1e-9, atol=1e-10)
     rng = np.random.default_rng(seed)
     likelihoods, observed = B.random_likelihoods(rng, 9, 25, missing=0.1)
     rows = rng.integers(0, 2, (3, 25)).astype(np.int64)
-    emissions = B.site_log_emissions(likelihoods, observed, rows, 0.5)
+    emissions = B.site_log_emissions(likelihoods, observed, rows)
     per_bin = B.binned(emissions, 5)
     model = replace(FixedKModelParameters(), snps_per_bin=5)
+    entry = B.unknown_entry(model, 3) * B.unknown_copies(3)
     (_, free, _, _), workspace = run(likelihoods, observed, rows, model, bin_reset=1.0)
     assert workspace.switch_cost(3) == 0.0  # by construction: 4 x (log(1 - (1 - 1/4)) - log(1/4))
-    np.testing.assert_allclose(free, (-per_bin).min(axis=1).sum(axis=1), **tol)
+    assert workspace.unknown_entry(3) == B.unknown_entry(model, 3) > 0.0  # the same closed form of stored constants
+    np.testing.assert_allclose(free, B.switching_viterbi_cost(per_bin, 0.0, entry), **tol)
+    known = entry == 0.0
+    # among known pairs a free switch takes each bin's best state; unknown copies can only lower the cost
+    assert np.all(free <= (-per_bin[:, known]).min(axis=1).sum(axis=1) + 1e-9)
     (_, default, _, _), workspace = run(likelihoods, observed, rows, model)
-    np.testing.assert_allclose(default, B.switching_viterbi_cost(per_bin, workspace.switch_cost(3)), **tol)
+    np.testing.assert_allclose(default, B.switching_viterbi_cost(per_bin, workspace.switch_cost(3), entry), **tol)
     (_, rare, _, _), workspace = run(likelihoods, observed, rows, model, bin_reset=0.0)
     assert workspace.switch_cost(3) > 120.0  # the reset probability's floor (1e-15), times the path divisor
-    np.testing.assert_allclose(rare, B.switching_viterbi_cost(per_bin, workspace.switch_cost(3)), **tol)
+    np.testing.assert_allclose(rare, B.switching_viterbi_cost(per_bin, workspace.switch_cost(3), entry), **tol)
     assert np.all(free <= default + 1e-9) and np.all(default <= rare + 1e-9)
-    assert np.all(rare <= (-emissions.sum(axis=2)).min(axis=1) + 1e-9)  # never switching is one of its paths
+    # never switching is one of its paths: the state's cells plus its entry cost
+    assert np.all(rare <= (-emissions.sum(axis=2) + entry[None, :]).min(axis=1) + 1e-9)
 
 
 def test_sample_without_depth_takes_both_unknown_copies(rng):

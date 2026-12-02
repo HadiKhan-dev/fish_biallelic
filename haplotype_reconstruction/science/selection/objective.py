@@ -5,11 +5,11 @@ Method: docs/methods/selection.md#ls03.
 Selection.objective.description prefers the largest matching within its relative band;
 matching relaxations are strict and canonical matching order is a stated rule, never reversed.
 
-regularizer(panel, f) = -log C(2^L, free) - claimed_code - log K - log(K + 1)
-                        + (1/K) sum_a log(K f_a)
-The dictionary term codes the ``free`` rows as new arbitrary binary haplotypes; rows claimed by
-the assembled context's founders are coded by reference to their founder plus their edits
-(``ContextFounders``). The frequency term is a shrinkage penalty centred at uniform frequencies
+regularizer(panel, f) = -description - log K - log(K + 1) + (1/K) sum_a log(K f_a)
+The description codes a free row as a new haplotype drawn from the cohort (its alleles under the block's cohort
+ALT frequencies, the law of the unexplained copy: science.shared.misfit), n free rows as an unordered set
+(-log n!); rows claimed by the assembled context's founders are coded by reference to their founder plus their
+edits (``ContextFounders``). The frequency term is a shrinkage penalty centred at uniform frequencies
 (zero there). This is a regularised best-panel objective, not a Bayesian posterior over K.
 """
 
@@ -24,7 +24,7 @@ from numpy.typing import NDArray
 
 from ...contracts.selection import PathFit
 from ...core.kernels import kernel
-from ..discovery.api import log_haplotype_set_count
+from ..shared.misfit import row_code, set_code
 from .parameters import DESCRIPTION_MEMO_ENTRIES, DESCRIPTION_TIE, MATCHING_SLACK
 
 # Exact Numba argument types observed at the immutable public boundaries.
@@ -42,24 +42,55 @@ __all__ = [
 
 
 def regularizer(
-    panel: NDArray[np.int64], frequencies: NDArray[np.float64], free: int | None = None, claimed_code: float = 0.0
+    panel: NDArray[np.int64],
+    frequencies: NDArray[np.float64],
+    description: float | None = None,
+    *,
+    site_frequency: NDArray[np.float64] | None = None,
 ) -> float:
     """Return the fixed-K founder prior and description penalty in nats.
 
     ``panel`` is a distinct binary int64[K, L] dictionary with K > 0;
     ``frequencies`` is a positive normalized float64[K] vector in the same row
-    order. ``free`` counts rows charged the dictionary code (default K), while
-    ``claimed_code`` is the context description cost in nats. The returned
-    log-prior includes the K prior and uniform-centred frequency shrinkage.
-    Inputs are neither normalized nor mutated here.
+    order. ``description`` is the panel's description in nats: None = every row is a new row, the code of the
+    unordered set of rows under the cohort law (science.shared.misfit.set_code at ``site_frequency`` float64[L], the
+    block's cohort ALT frequencies; None = 1/2 at every site); otherwise a context description from ContextFounders
+    or ContextScreen (the free rows' codes and the claimed rows' edit codes). The returned log-prior includes the K
+    prior and uniform-centred frequency shrinkage. Inputs are neither normalized nor mutated here.
     """
     k, length = panel.shape
-    free = k if free is None else int(free)
-    dictionary = float(log_haplotype_set_count(length, free)) if free else 0.0
-    value = -dictionary - float(claimed_code) - math.log(k) - math.log(k + 1)
+    if description is None:
+        description = set_code(panel, _site_frequency(site_frequency, length))
+    value = -float(description) - math.log(k) - math.log(k + 1)
     # Shrinkage centred at uniform; its MAP extra counts total one.
     value += float(np.log(k * frequencies).sum() / k)
     return value
+
+
+def _site_frequency(site_frequency, length: int) -> NDArray[np.float64]:
+    """The block's cohort ALT frequencies, or 1/2 at every site when none is given."""
+    if site_frequency is None:
+        return np.full(int(length), 0.5)
+    frequency = np.asarray(site_frequency, dtype=np.float64)
+    if not np.all((frequency > 0.0) & (frequency < 1.0)):
+        # a row code is then infinite and the transformed matching undefined; the cohort law is smoothed, so a
+        # stage never passes an endpoint (science.shared.cohort)
+        raise ValueError("site frequencies of the description must lie strictly between 0 and 1")
+    return frequency
+
+
+def _row_ceiling(frequency: NDArray[np.float64]) -> float:
+    """The largest code a row of the block can have: the rarer allele at every site (nats)."""
+    return float(-np.minimum(np.log(frequency), np.log1p(-frequency)).sum())
+
+
+def _free_dictionary(rows: int, ceiling: float) -> NDArray[np.float64]:
+    """dictionary[n], n = 0..rows free rows of a ``rows``-row panel, in the units of the transformed claim costs
+    (edit code - the row's own code + ceiling): choosing n free rows of ``rows`` adds -log n! and returns the
+    ceiling of each of the rows - n claimed ones. The panel's description is then the sum of its rows' codes plus
+    the transformed claim costs plus this term."""
+    n = np.arange(rows + 1, dtype=np.float64)
+    return np.asarray([-math.lgamma(value + 1.0) for value in n]) - (rows - n) * float(ceiling)
 
 
 class ContextFounders:
@@ -82,8 +113,15 @@ class ContextFounders:
 
     """
 
-    def __init__(self, founders: NDArray[np.int64], *, reverse: bool = False) -> None:
+    def __init__(
+        self, founders: NDArray[np.int64], *, reverse: bool = False, site_frequency: NDArray[np.float64] | None = None
+    ) -> None:
         founders = np.asarray(founders, dtype=np.int64)
+        # A free row is a new haplotype drawn from the cohort (science.shared.misfit.row_code at the block's cohort ALT
+        # frequencies; None = 1/2 at every site). A founder claims a row when its edit code is below the row's own code:
+        # the matching runs on the non-negative transformed costs edit - row code + ceiling.
+        self.site_frequency = _site_frequency(site_frequency, founders.shape[1])
+        self.ceiling = _row_ceiling(self.site_frequency)
         called = founders >= 0
         informative = called.any(axis=1)
         self.founders = np.ascontiguousarray(founders[informative])
@@ -111,18 +149,21 @@ class ContextFounders:
         return np.stack(columns, axis=1)
 
     def claims(self, panel: NDArray[np.int64]) -> tuple[NDArray[np.bool_], int, float]:
-        """(claimed mask, free-row count, claimed rows' edit code in nats)."""
+        """(claimed mask, free-row count, the panel's whole description in nats: the free rows' codes under the cohort
+        law minus log(free!), plus the claimed rows' edit codes)."""
         k, length = np.shape(panel)
         claimed = np.zeros(k, dtype=bool)
         if not len(self.founders):
-            return claimed, k, 0.0
+            return claimed, k, set_code(np.asarray(panel, dtype=np.int64), self.site_frequency)
         panel = np.ascontiguousarray(panel, dtype=np.int64)
         key = repr(panel.shape).encode() + panel.tobytes()
         known = self._descriptions.get(key)
         if known is None:
             if len(self._descriptions) >= DESCRIPTION_MEMO_ENTRIES:
                 self._descriptions.clear()
-            known = self._descriptions[key] = self._best_assignment(self._columns(panel), k, length)
+            known = self._descriptions[key] = self._best_assignment(
+                self._columns(panel), k, length, row_code(panel, self.site_frequency)
+            )
         return known[0].copy(), known[1], known[2]
 
     def matched(self, panel: NDArray[np.int64]) -> list[tuple[int, int]]:
@@ -138,13 +179,14 @@ class ContextFounders:
         )
         row_order = sorted(range(k), key=lambda r: panel[r].tobytes())
         distance = self._columns(panel)[np.ix_(founder_order, row_order)]
-        assignment = self._description(distance, k, length, self.n_called[founder_order])[3]
+        codes = row_code(panel, self.site_frequency)[row_order]
+        assignment = self._description(distance, k, length, codes, self.n_called[founder_order])[3]
         return sorted((founder_order[f], row_order[int(r)]) for f, r in enumerate(assignment) if r >= 0)
 
-    def _best_assignment(self, distance, k, length):
-        return self._description(distance, k, length)[:3]
+    def _best_assignment(self, distance, k, length, row_codes):
+        return self._description(distance, k, length, row_codes)[:3]
 
-    def _description(self, distance, k, length, n_called=None):
+    def _description(self, distance, k, length, row_codes, n_called=None):
         """(claimed mask, free-row count, edit code) of the panel's shortest description:
         any founder may claim any row at the monotone edit-ball code of their distance, and the number
         of claimed rows m is chosen to minimise the summed edit codes plus the free rows' dictionary
@@ -154,16 +196,20 @@ class ContextFounders:
         claimers, so a call making two founders' rows equal keeps that bound."""
         f_count = len(self.founders)
         n_called = self.n_called if n_called is None else n_called
+        row_codes = np.asarray(row_codes, dtype=np.float64)
         cost = np.empty((f_count, k))
         for f in range(f_count):
             cost[f] = _edit_codes(int(n_called[f]))[np.asarray(distance[f], dtype=np.int64)]
+        cost += (self.ceiling - row_codes)[None, :]  # a claim replaces the row's own code by the founder's edit code
         sizes = matching_costs(cost)
-        free, _ = _shortest_description([code for code, _ in sizes], k, length)
+        free, description = _shortest_description(
+            [code for code, _ in sizes], k, self.ceiling, float(math.fsum(row_codes.tolist()))
+        )
         m = k - free
-        code, assignment = sizes[m]
+        _, assignment = sizes[m]
         claimed = np.zeros(k, dtype=bool)
         claimed[[r for r in assignment if r >= 0]] = True
-        return claimed, k - m, float(code), assignment
+        return claimed, k - m, float(description), assignment
 
     def free(self, panel: NDArray[np.int64]) -> int:
         return self.claims(panel)[1]
@@ -589,12 +635,13 @@ def _minimum_edges_saturate(edges, match_row, match_f, i, j, extra):
 _F1 = types.Array(types.float64, 1, "C", readonly=False)
 
 
-@kernel(overloads=((_F64_C2, _F64_C2, _I1, _I1, _I1, _F1),), cache=True, nogil=True)
-def _merge_codes_exact(cost, row_cost, first, second, which, dictionary):
+@kernel(overloads=((_F64_C2, _F64_C2, _I1, _I1, _I1, _F1, _F1),), cache=True, nogil=True)
+def _merge_codes_exact(cost, row_cost, first, second, which, dictionary, code_sums):
     """Exact (free rows, edit code) of the merge panels ``which`` (rows first[m], second[m] of the incumbent's cost
     matrix ``cost`` [F, K] replaced by one row with founder codes row_cost[m]), each by one all-cardinality matching
     (_matching_costs) and the description rule of ContextFounders._description (``dictionary[n]`` = the dictionary
-    term of n free rows, 0 for n = 0). Compiled batch of exact merge descriptions."""
+    term of n free rows, 0 for n = 0; ``code_sums[m]`` the merged panel's rows' own codes, so that the tie band is
+    scaled on the whole description, as in _shortest_description). Compiled batch of exact merge descriptions."""
     f_count, k = cost.shape
     rows = k - 1
     free = np.zeros(len(which), dtype=np.int64)
@@ -611,26 +658,29 @@ def _merge_codes_exact(cost, row_cost, first, second, which, dictionary):
         for f in range(f_count):
             panel[f, column] = row_cost[m, f]
         totals, _ = _matching_costs(panel)
+        offset = code_sums[m]
         best = np.inf
         for size in range(len(totals)):
-            value = totals[size] + dictionary[rows - size]
+            value = totals[size] + dictionary[rows - size] + offset
             if value < best:
                 best = value
         band = best + DESCRIPTION_TIE * max(1.0, abs(best))
         chosen = 0
         for size in range(len(totals)):
-            if totals[size] + dictionary[rows - size] <= band:
+            if totals[size] + dictionary[rows - size] + offset <= band:
                 chosen = size
         free[t] = rows - chosen
         code[t] = totals[chosen]
     return free, code
 
 
-@kernel(overloads=((_B2, _I1, _I1, _F1, _F64_C2, _I1, _I1, _F1, types.int64),), cache=True, nogil=True)
-def _merge_certificates(edges, match_row, match_f, minimum, row_cost, first, second, dictionary, top):
+@kernel(overloads=((_B2, _I1, _I1, _F1, _F64_C2, _I1, _I1, _F1, types.int64, _F1),), cache=True, nogil=True)
+def _merge_certificates(edges, match_row, match_f, minimum, row_cost, first, second, dictionary, top, code_sums):
     """For every merge m: the independent-minima certificate (``certified[m]``) and then its exact (free, code), else
     the sorted-minima lower bound of its description length (``lower[m]``). Compiled batch of
-    the independent-minima certificate and the sorted row-minima lower bound."""
+    the independent-minima certificate and the sorted row-minima lower bound. ``code_sums[m]``: the merged panel's
+    rows' own codes; the tie band is scaled on the whole description, as in _shortest_description. The returned
+    lower bound is in the transformed units (without code_sums)."""
     k, f_count = edges.shape
     count = len(first)
     certified = np.zeros(count, dtype=np.bool_)
@@ -666,26 +716,27 @@ def _merge_certificates(edges, match_row, match_f, minimum, row_cost, first, sec
         lower[m] = best
         if rows <= f_count and _minimum_edges_saturate(edges, match_row, match_f, i, j, extra):
             certified[m] = True
-            band = best + DESCRIPTION_TIE * max(1.0, abs(best))
+            whole = best + code_sums[m]
+            band = whole + DESCRIPTION_TIE * max(1.0, abs(whole))
             chosen = 0
             for size in range(top + 1):
-                if sums[size] + dictionary[rows - size] <= band:
+                if sums[size] + dictionary[rows - size] + code_sums[m] <= band:
                     chosen = size
             free[m] = rows - chosen
             code[m] = sums[chosen]
     return certified, free, code, lower
 
 
-def _shortest_description(codes, rows: int, length: int) -> tuple[int, float]:
-    """(free rows, edit code) of the shortest description from the minimum edit codes ``codes[m]`` of every
-    claimed-row count m = 0..len(codes) - 1 of a ``rows``-row panel: the rule of ContextFounders._description
-    (descriptions within DESCRIPTION_TIE relative of the shortest prefer more claims)."""
-    totals = [
-        code + (float(log_haplotype_set_count(length, rows - m)) if rows - m else 0.0) for m, code in enumerate(codes)
-    ]
+def _shortest_description(codes, rows: int, ceiling: float, row_code_sum: float) -> tuple[int, float]:
+    """(free rows, whole description in nats) of the shortest description from the minimum transformed claim costs
+    ``codes[m]`` of every claimed-row count m = 0..len(codes) - 1 of a ``rows``-row panel whose rows' own codes sum
+    to ``row_code_sum``: the rule of ContextFounders._description (descriptions within DESCRIPTION_TIE relative of
+    the shortest prefer more claims)."""
+    dictionary = _free_dictionary(rows, ceiling)
+    totals = [float(code + dictionary[rows - m] + row_code_sum) for m, code in enumerate(codes)]
     best = min(totals)
     m = max(size for size, total in enumerate(totals) if total <= best + DESCRIPTION_TIE * max(1.0, abs(best)))
-    return rows - m, float(codes[m])
+    return rows - m, totals[m]
 
 
 class ContextScreen:
@@ -707,6 +758,10 @@ class ContextScreen:
         cost = np.empty((f_count, self.rows))
         for f in range(f_count):
             cost[f] = _edit_codes(int(context.n_called[f]))[np.asarray(distance[f], dtype=np.int64)]
+        # Transformed claim costs (ContextFounders): edit code - the row's own code + the block's ceiling.
+        self.row_codes = row_code(self.panel, context.site_frequency)
+        self.row_code_sum = float(math.fsum(self.row_codes.tolist()))
+        cost += (context.ceiling - self.row_codes)[None, :]
         self.cost = cost
         (
             self.totals,
@@ -729,10 +784,11 @@ class ContextScreen:
         return self._code_table[np.arange(len(distance)), np.asarray(distance, dtype=np.int64)]
 
     def drop(self, j: int) -> tuple[int, float]:
+        """(free rows, description in nats) of the panel without row j."""
         rows = self.rows - 1
         top = min(len(self.context), rows)
         codes = [float(self.totals[m] + self.drop_delta[m, j]) for m in range(top + 1)]
-        return _shortest_description(codes, rows, self.length)
+        return _shortest_description(codes, rows, self.context.ceiling, self.row_code_sum - float(self.row_codes[j]))
 
     def _minimum_structure(self):
         """Each incumbent row's minimum edit code and minimum-cost founders, and a maximum matching of that graph."""
@@ -773,29 +829,36 @@ class ContextScreen:
         rows = self.rows - 2
         top = min(len(self.context), rows)
         sums = np.concatenate([[0.0], np.cumsum(values[:top])])
-        return min(
-            float(sums[m]) + (float(log_haplotype_set_count(self.length, rows - m)) if rows - m else 0.0)
-            for m in range(top + 1)
-        )
+        dictionary = _free_dictionary(rows, self.context.ceiling)
+        kept_codes = self.row_code_sum - float(self.row_codes[i]) - float(self.row_codes[j])
+        return min(float(sums[m]) + float(dictionary[rows - m]) for m in range(top + 1)) + kept_codes
 
     def merge_batch(self, rows_new: NDArray[np.int64], first: NDArray[np.int64], second: NDArray[np.int64]):
         """Compiled batch over merges (rows first[m], second[m] replaced by rows_new[m]): founder codes of the new rows
         (one vectorised distance pass), the certificate results and lower bounds, and a function solving the exact
-        codes of chosen merges. Returns (row_cost [M, F], certified, free, code, lower, solve)."""
+        codes of chosen merges. Returns (row_cost [M, F], certified, free, code, lower, solve): ``free`` the merged
+        panel's free rows and ``code`` its description in nats where certified, ``lower`` a lower bound of that
+        description; solve(which) returns (free rows, descriptions)."""
         context = self.context
         new = np.asarray(rows_new, dtype=np.int64)
         distance = ((context.founders[None, :, :] != new[:, None, :]) & context.called[None, :, :]).sum(axis=2)
         if not hasattr(self, "_code_table"):
             self.row_costs(self.panel[0])
-        row_cost = np.ascontiguousarray(self._code_table[np.arange(len(context))[None, :], distance])
+        new_codes = row_code(new, context.site_frequency)
+        row_cost = np.ascontiguousarray(
+            self._code_table[np.arange(len(context))[None, :], distance] + (context.ceiling - new_codes)[:, None]
+        )
         rows = self.rows - 1
         top = min(len(context), rows)
-        dictionary = np.asarray(
-            [0.0] + [float(log_haplotype_set_count(self.length, n)) for n in range(1, rows + 1)], dtype=np.float64
-        )
+        dictionary = np.ascontiguousarray(_free_dictionary(rows, context.ceiling))
+
         minimum, edges = self._minimum_structure()
         first = np.ascontiguousarray(first, dtype=np.int64)
         second = np.ascontiguousarray(second, dtype=np.int64)
+        # each merged panel's rows' own codes: the incumbent's, without the two merged rows, with the new row
+        code_sums = np.ascontiguousarray(
+            self.row_code_sum - self.row_codes[first] - self.row_codes[second] + new_codes, dtype=np.float64
+        )
         certified, free, code, lower = _merge_certificates(
             edges,
             self._match_row,
@@ -806,24 +869,27 @@ class ContextScreen:
             second,
             dictionary,
             top,
+            code_sums,
         )
 
-        def solve(which):
-            return _merge_codes_exact(
-                np.ascontiguousarray(self.cost),
-                row_cost,
-                first,
-                second,
-                np.ascontiguousarray(which, dtype=np.int64),
-                dictionary,
-            )
+        description = code + dictionary[free] + code_sums
+        lower = lower + code_sums
 
-        return row_cost, certified, free, code, lower, solve
+        def solve(which):
+            which = np.ascontiguousarray(which, dtype=np.int64)
+            got_free, got_code = _merge_codes_exact(
+                np.ascontiguousarray(self.cost), row_cost, first, second, which, dictionary, code_sums
+            )
+            return got_free, got_code + dictionary[got_free] + code_sums[which]
+
+        return row_cost, certified, free, description, lower, solve
 
     def add(self, row: NDArray[np.int64]) -> tuple[int, float]:
+        """(free rows, description in nats) of the panel with ``row`` appended."""
         rows = self.rows + 1
         top = min(len(self.context), rows)
-        cost = self.row_costs(row)
+        new_code = float(row_code(np.asarray(row, dtype=np.int64)[None, :], self.context.site_frequency)[0])
+        cost = self.row_costs(row) + (self.context.ceiling - new_code)
         codes = []
         for m in range(top + 1):
             if m <= self.steps:
@@ -831,17 +897,20 @@ class ContextScreen:
                 codes.append(float(self.totals[m] + min(0.0, exchange)))
             else:
                 codes.append(float(self.totals[self.steps] + np.min(self.add_sigma + cost)))
-        return _shortest_description(codes, rows, self.length)
+        return _shortest_description(codes, rows, self.context.ceiling, self.row_code_sum + new_code)
 
 
 def coded_regularizer(
-    panel: NDArray[np.int64], frequencies: NDArray[np.float64], context: ContextFounders | None
+    panel: NDArray[np.int64],
+    frequencies: NDArray[np.float64],
+    context: ContextFounders | None,
+    site_frequency: NDArray[np.float64] | None = None,
 ) -> float:
-    """The regularizer with context coding (every row free without a context)."""
+    """The regularizer with context coding (every row free without a context). ``site_frequency``: the block's
+    cohort ALT frequencies for the context-free code (a context carries its own)."""
     if context is None:
-        return regularizer(panel, frequencies)
-    _, free, code = context.claims(panel)
-    return regularizer(panel, frequencies, free, code)
+        return regularizer(panel, frequencies, site_frequency=site_frequency)
+    return regularizer(panel, frequencies, context.claims(panel)[2])
 
 
 def selection_objective(fit: PathFit, context: ContextFounders | None) -> float:

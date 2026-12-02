@@ -1618,15 +1618,25 @@ class ReleasedDecision:
 
 @dataclass(frozen=True)
 class HammingTransition:
-    """Painting's normalised ordered-diplotype transition at every bin boundary of a component.
+    """Painting's copying transition at every bin boundary of a component (science.painting.transitions): each track
+    of an ordered diplotype resets with probability reset[b] and then copies a label drawn from ``destination``.
 
-    same, one_change, two_changes: float64 [B-1], the probability of moving from an ordered diplotype
-    to one specific diplotype that keeps both founders, changes exactly one, or changes both.
-    Each row of the S^2 x S^2 matrix sums to one: same + 2 (S-1) one_change + (S-1)^2 two_changes."""
+    reset: float64 [B-1], the probability that a track resets across the boundary.
+    destination: float64 [S], the destination law pi (BACKGROUND last, at the unexplained copy's mass).
+    One track's transition is keep I + 1 move^T with keep = 1 - reset and move = reset x destination; the ordered
+    diplotype's is the product of two tracks'."""
 
-    same: np.ndarray = record_field("state", axes=("B-1",), units="1", dtype="float64")
-    one_change: np.ndarray = record_field("state", axes=("B-1",), units="1", dtype="float64")
-    two_changes: np.ndarray = record_field("state", axes=("B-1",), units="1", dtype="float64")
+    reset: np.ndarray = record_field("state", axes=("B-1",), units="probability", dtype="float64")
+    destination: np.ndarray = record_field("state", axes=("S",), units="probability", dtype="float64")
+
+    def keep(self) -> np.ndarray:
+        """float64 [B-1]: 1 - reset, one track's weight of keeping its label without a reset."""
+        return np.ascontiguousarray(1.0 - np.asarray(self.reset, dtype=np.float64))
+
+    def move(self) -> np.ndarray:
+        """float64 [B-1, S]: reset x destination, one track's probability of resetting onto each label."""
+        reset = np.asarray(self.reset, dtype=np.float64)[:, None]
+        return np.ascontiguousarray(reset * np.asarray(self.destination, dtype=np.float64)[None, :])
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -1645,7 +1655,8 @@ class SourceLaws:
                    each boundary (the oriented propagation's adjacent joint law).
     background_alt: float64 [N, M] BACKGROUND's transmitted ALT probability at each marker conditioned on the
                    sample's own reads (its frequency where that is 0 or 1).
-    available:     bool [N] samples with at least one informative painting site; the others keep the uniform chain."""
+    available:     bool [N] samples with at least one informative painting site; the others keep the prior chain
+                   (stationary at the destination law)."""
 
     pair_mass: np.ndarray = record_field("state", axes=("N", "B", "F"), units="probability", dtype="float64")
     pi: np.ndarray = record_field("state", axes=("N", "B", "S"), units="probability", dtype="float64")
@@ -1714,7 +1725,15 @@ class PreparedComponent:
                        v_t that track t's label is wrong; NaN where nothing is released; None for fixtures without it
                        (every allowance then sits at its floor).
     child_reads:       every sample's read state as a child (ChildReads); None when the painting carries no read state
-                       (one read class)."""
+                       (one read class).
+    background_frequency: float64 [M] BACKGROUND's ALT law at the selected markers, the painting's
+                       (PaintingStates.background_frequency: the cohort ALT frequency, the unexplained copy's law); None
+                       for fixtures without it (the frequency of the markers' calls).
+    panel_error_share, panel_error_edges: the painting's estimated panel-error chain of this component (its stationary
+                       share; float64 [B-1, 2] per bin edge the entry and exit probabilities, painting.fidelity_table
+                       at the edge's length in bp): a stretch over which a sample's copy is not its row's. The
+                       projection mixes it into every transmitted law (science.pedigree.projection); None for
+                       fixtures without it."""
 
     component_index: int = record_field("state", axes=(), units="1", dtype="int64")
     named_alleles: np.ndarray = record_field("state", axes=("S-1", "M"), units="1", dtype="int8")
@@ -1735,6 +1754,14 @@ class PreparedComponent:
     )
     child_reads: ChildReads | None = record_field(
         "state", axes=(), units="1", dtype="ChildReads | None", default=None, kw_only=True
+    )
+    background_frequency: np.ndarray | None = record_field(
+        "state", axes=("M",), units="probability", dtype="float64", default=None, kw_only=True
+    )
+    panel_error_share: float = record_field("state", axes=(), units="probability", dtype="float64", default=0.0,
+                                            kw_only=True)
+    panel_error_edges: np.ndarray | None = record_field(
+        "state", axes=("B-1", "2"), units="probability", dtype="float64", default=None, kw_only=True
     )
 
     @property
@@ -1777,7 +1804,7 @@ class PreparedChromosome:
     def informative_markers(self) -> int:
         return sum(component.informative_markers for component in self.components)
 
-    schema: int = schema_field(7)
+    schema: int = schema_field(8)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)

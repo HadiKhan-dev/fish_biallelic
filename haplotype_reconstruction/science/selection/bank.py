@@ -254,6 +254,7 @@ def _bic_search(
     *,
     reverse: bool,
     bin_reset: float,
+    cohort=None,
     census_sink=None,
     threads: ThreadSource = 1,
 ):
@@ -269,11 +270,18 @@ def _bic_search(
     )
     if ties is not None:
         ties.note("ls.bank.completion.overflow", inside_tie=overflow > 0)
-    workspace = prepare_workspace(likelihood, observed, model, bin_reset=bin_reset, reverse=reverse, threads=threads)
+    workspace = prepare_workspace(
+        likelihood, observed, model, bin_reset=bin_reset, cohort=cohort, reverse=reverse, threads=threads
+    )
     quanta = workspace.quanta
     motion = NOISE_MOTION["nll"]
     collect = census_key is not None and census_enabled(sink=census_sink)
-    cavity = CavityWorkspace(likelihood if np.all(active) else likelihood[active], discovery_config.cavity)
+    cavity = CavityWorkspace(
+        likelihood if np.all(active) else likelihood[active],
+        discovery_config.cavity,
+        cohort=None if cohort is None else (np.asarray(cohort) if np.all(active) else np.asarray(cohort)[active]),
+        observed=observed if np.all(active) else observed[active],
+    )
     scored: dict = {}
     fitted_starts: set = set()
     endpoint_keys: dict = {}
@@ -446,7 +454,7 @@ def _bic_search(
                 solution.haplotypes,
                 solution.assignments,
                 observed,
-                model.unknown_copy_penalty,
+                cohort,
                 discovery_config.release,
                 quanta,
                 tie_mask=tie_mask,
@@ -481,10 +489,14 @@ def candidate_bank(
     alternatives=(),
     reverse: bool,
     bin_reset: float,
+    cohort=None,
     census_sink=None,
     threads: ThreadSource = 1,
 ):
     """(start panels, bank rows, summary or None) of a block's path search.
+
+    ``cohort``: float[N, L, 2] the cells' cohort homozygote shares, the unexplained copy's law of the fixed-K refits
+    (science.shared.misfit); None = the uniform allele law.
 
     ``bin_reset``: the block's reset probability between discovery's switching bins (science.discovery.api.bin_reset),
     for the fixed-K refits of the proposals.
@@ -514,6 +526,7 @@ def candidate_bank(
             census_key,
             reverse=reverse,
             bin_reset=bin_reset,
+            cohort=cohort,
             census_sink=census_sink,
             threads=threads,
         )

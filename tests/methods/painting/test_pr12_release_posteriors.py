@@ -75,7 +75,7 @@ def test_release_posteriors_are_the_chain_masses_of_the_viterbi_pairs(seed):
     raw = rng.normal(0.0, 3.0, size=(2, n_labels * n_labels, n_bins))
     raw = 0.5 * (raw + raw.reshape(2, n_labels, n_labels, n_bins).swapaxes(1, 2).reshape(raw.shape))
     theta = rng.uniform(0.05, 0.3, size=n_bins - 1)
-    model = fidelity.ChainModel(rate=1.0, entry=0.04, exit=0.3, site_correlation=0.0, theta=theta)
+    model = B.chain_model(theta, 0.04, 0.3, len(capable))
     paths = fidelity.label_paths(raw, model, capable, reverse=False)
     other = fidelity.label_paths(raw, model, capable, reverse=True)
     public_ids = np.array([0, 1, 3, 3], dtype=np.int32)

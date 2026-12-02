@@ -697,15 +697,21 @@ def _endpoint_class_labels(endpoints, indices, equivalence_scale=0.0):
             types.float64,
             types.float64,
             types.float64,
+            types.float64,
+            types.float64,
         ),
     ),
     cache=True,
     nogil=True,
 )
 def _predictive_family_log_states(
-    endpoints, indices, g0, g1, g2, likelihood_floor, ww_log_emission, equivalence_scale=0.0
+    endpoints, indices, g0, g1, g2, m0, m1, likelihood_floor, ww_log_emission, equivalence_scale=0.0
 ):
     """Uniform training-endpoint mixture of state likelihoods, then floor and log.
+
+    ``m0``, ``m1``: the cell's likelihood for a known allele 0 or 1 beside an unknown copy drawn from the cohort
+    (the evidence cache's values, science.shared.misfit); a row with ALT probability q beside an unknown copy has
+    likelihood (1 - q) m0 + q m1.
 
     Founder marginals are never averaged: heterozygote states contain products.
     Endpoint-equivalence classes, when requested, have equal weight; exact-distinct
@@ -740,7 +746,7 @@ def _predictive_family_log_states(
                         continue
                     qi = endpoints[indices[index], first]
                     if second == k:
-                        predictive = 0.5 * (1.0 - qi) * g0 + 0.5 * g1 + 0.5 * qi * g2
+                        predictive = (1.0 - qi) * m0 + qi * m1
                     elif first == second:
                         predictive = (1.0 - qi) * g0 + qi * g2
                     else:
@@ -931,7 +937,9 @@ def grouped_cavity_predictions(
         seen = {}
         for heldout in range(n_samples):
             # Supported inputs are finite normalized likelihoods; their log
-            # and wildcard caches are deterministic functions of this triple.
+            # cache is a deterministic function of this triple, and the unknown-copy
+            # caches of the triple and the cell's cohort law (two samples with one
+            # triple can have different leave-one-out laws), so the key holds both.
             # Equality is exact, with no rounding or likelihood bucketing.
             # A sample whose triple no other sample shares at this site can
             # never join a group, so only shared triples are looked up.
@@ -941,6 +949,9 @@ def grouped_cavity_predictions(
                     likelihood[heldout, site, 0],
                     likelihood[heldout, site, 1],
                     likelihood[heldout, site, 2],
+                    rw_log_likelihood[heldout, site, 0],
+                    rw_log_likelihood[heldout, site, 1],
+                    ww_log_emission[heldout, site],
                 )
                 if key in seen:
                     representatives[offset, heldout] = seen[key]
@@ -980,6 +991,12 @@ def grouped_cavity_predictions(
             g0 = likelihood[heldout, site, 0]
             g1 = likelihood[heldout, site, 1]
             g2 = likelihood[heldout, site, 2]
+            # A known allele beside an unknown copy drawn from the cohort: the evidence cache's floored likelihoods
+            # (exp of its logs; a mixture weight of exactly 0 or 1 below returns the cached log itself).
+            r0 = rw_log_likelihood[heldout, site, 0]
+            r1 = rw_log_likelihood[heldout, site, 1]
+            m0 = math.exp(r0)
+            m1 = math.exp(r1)
             endpoints = _eligible_endpoint_indices(work[1], work[2], work[3], elbo_tie)
             if len(endpoints) > 1:
                 predictions[offset, heldout, :] = _predictive_family_log_states(
@@ -988,6 +1005,8 @@ def grouped_cavity_predictions(
                     g0,
                     g1,
                     g2,
+                    m0,
+                    m1,
                     likelihood_floor,
                     ww_log_emission[heldout, site],
                     endpoint_equivalence_scale,
@@ -1041,17 +1060,9 @@ def grouped_cavity_predictions(
                     else:
                         predictions[offset, heldout, state] = math.log(predictive)
                     state += 1
-            m0 = 0.5 * (g0 + g1)
-            m1 = 0.5 * (g1 + g2)
-            if m0 < likelihood_floor:
-                m0 = likelihood_floor
-            if m1 < likelihood_floor:
-                m1 = likelihood_floor
-            r0 = rw_log_likelihood[heldout, site, 0]
-            r1 = rw_log_likelihood[heldout, site, 1]
             for first in range(k):
                 qi = q[first]
-                predictive = 0.5 * (1.0 - qi) * g0 + 0.5 * g1 + 0.5 * qi * g2
+                predictive = (1.0 - qi) * m0 + qi * m1
                 if predictive < likelihood_floor:
                     predictive = likelihood_floor
                 if predictive == m0:
@@ -1109,6 +1120,7 @@ def _floor_log_likelihood_kernel(
     overloads=(
         (
             _FLOAT64_3C,
+            _FLOAT64_3C,
             types.float64,
         ),
     ),
@@ -1117,10 +1129,13 @@ def _floor_log_likelihood_kernel(
 )
 def _build_evidence_emission_cache_kernel(
     likelihood: np.ndarray,
+    cohort: np.ndarray,
     likelihood_floor: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Evidence-only log emissions of a known-allele copy paired with an unknown copy (per allele)
-    and of two unknown copies, shared by every scored panel."""
+    and of two unknown copies, shared by every scored panel. An unknown copy draws its allele from the cohort
+    (ALT with f = q2 + q1 / 2 of the cell's cohort homozygote shares cohort[s, l] = (q0, q2)); two unknown copies
+    draw the cohort genotype (science.shared.misfit)."""
 
     n_samples, n_sites, _ = likelihood.shape
     rw_log_likelihood = np.empty((n_samples, n_sites, 2), dtype=np.float64)
@@ -1130,9 +1145,15 @@ def _build_evidence_emission_cache_kernel(
             g0 = likelihood[sample, site, 0]
             g1 = likelihood[sample, site, 1]
             g2 = likelihood[sample, site, 2]
-            mix0 = 0.5 * (g0 + g1)
-            mix1 = 0.5 * (g1 + g2)
-            ww = 0.25 * g0 + 0.5 * g1 + 0.25 * g2
+            q0 = cohort[sample, site, 0]
+            q2 = cohort[sample, site, 1]
+            q1 = 1.0 - q0 - q2
+            if q1 < 0.0:
+                q1 = 0.0
+            f = q2 + 0.5 * q1
+            mix0 = (1.0 - f) * g0 + f * g1
+            mix1 = (1.0 - f) * g1 + f * g2
+            ww = q0 * g0 + q1 * g1 + q2 * g2
             if mix0 < likelihood_floor:
                 mix0 = likelihood_floor
             if mix1 < likelihood_floor:

@@ -4,9 +4,9 @@ State of a sample in a bin: an ordered pair (x1, x2) of labels, flat
 index x1 * S + x2 (S = classes + BACKGROUND). Emissions are binned sums of
 robust per-site genotype log likelihoods, centred by log(1/3) so unobserved
 and flat sites are neutral (painting.emissions builds these terms and their design effect).
-The label-level transition is the Hamming table of painting/transitions.py, so its
-max-product step contracts in O(S^2) per bin from the best and second-best entries
-of each row and column (label continuity). Painting's decoder, the class x fidelity
+The label-level transition is the reset process of painting/transitions.py (each track keeps
+its label or resets onto one drawn from the destination law), so its max-product step contracts
+in O(S^2) per bin (reset_max_values, label continuity). Painting's decoder, the class x fidelity
 chain, is painting/fidelity.py. Samples are independent; every per-sample reduction
 runs in a fixed order, so results do not depend on the thread count.
 """
@@ -31,20 +31,15 @@ from .parameters import INFORMATIVE_SPREAD as INFORMATIVE_SPREAD
 # Supported layouts for typed stage routes.
 _OVERLOADS = {
     "_minimum_switch_counts": ((types.Array(types.int32, 3, "C", readonly=False, aligned=True),),),
-    "hamming_max_values": (
+    "reset_max_values": (
         (
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.float64,
-            types.float64,
-            types.float64,
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.int64,
+            types.boolean,
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
         ),
     ),
     "_allele_visible_change": (
@@ -247,72 +242,37 @@ _OVERLOADS = {
 }
 
 
-@kernel(overloads=_OVERLOADS["hamming_max_values"], cache=True, inline="always", nogil=True)
-def hamming_max_values(
-    values,
-    cost_same,
-    cost_one,
-    cost_two,
-    n_states,
-    out,
-    row_first,
-    row_second,
-    column_first,
-    column_second,
-    row_first_column,
-    column_first_row,
-):
-    """out[z] = max_y values[y] + T(y, z) under the label-level Hamming table, without back-pointers.
-
-    Each excluded maximum needs only the best and second-best values of a row or column and
-    where the best one lies. Used where only scores matter (label continuity's screen).
-    """
-    for index in range(n_states):
-        row_first[index] = -np.inf
-        row_second[index] = -np.inf
-        column_first[index] = -np.inf
-        column_second[index] = -np.inf
-        row_first_column[index] = -1
-        column_first_row[index] = -1
-    for row in range(n_states):
-        for column in range(n_states):
-            value = values[row * n_states + column]
-            if value > row_first[row]:
-                row_second[row] = row_first[row]
-                row_first[row] = value
-                row_first_column[row] = column
-            elif value > row_second[row]:
-                row_second[row] = value
-            if value > column_first[column]:
-                column_second[column] = column_first[column]
-                column_first[column] = value
-                column_first_row[column] = row
-            elif value > column_second[column]:
-                column_second[column] = value
-    for row in range(n_states):
-        # Best entry outside this row, per column, then outside one column.
-        complement_first = -np.inf
-        complement_second = -np.inf
-        complement_first_column = -1
-        for column in range(n_states):
-            value = column_first[column] if column_first_row[column] != row else column_second[column]
-            if value > complement_first:
-                complement_second = complement_first
-                complement_first = value
-                complement_first_column = column
-            elif value > complement_second:
-                complement_second = value
-        for column in range(n_states):
-            best = values[row * n_states + column] + cost_same
-            same_row = row_first[row] if row_first_column[row] != column else row_second[row]
-            same_column = column_first[column] if column_first_row[column] != row else column_second[column]
-            candidate = max(same_row, same_column) + cost_one
-            if candidate > best:
-                best = candidate
-            candidate = (complement_first if complement_first_column != column else complement_second) + cost_two
-            if candidate > best:
-                best = candidate
-            out[row * n_states + column] = best
+@kernel(overloads=_OVERLOADS["reset_max_values"], cache=True, inline="always", nogil=True)
+def reset_max_values(values, log_stay, log_move, n_states, transpose, stage, out):
+    """out[z] = max_y values[y] + log T(y -> z) over ordered label pairs (values and out flat [S * S], index
+    first * S + second) under the reset transition of painting.transitions, the product of two independent tracks:
+    log_stay[L] the log probability that a track on label L stays, log_move[L] that a track on another label moves
+    into L. With ``transpose``, log T(z -> y) (the backward step). The maximum separates over the tracks (track 1
+    into ``stage``, then track 2); one track's maximum is the stay term or the best other label's value plus the
+    move term, from the best and second-best value of the column. O(S^2). Scores only (label continuity's screen)."""
+    for stage_index in range(2):
+        source = values if stage_index == 0 else stage
+        target = stage if stage_index == 0 else out
+        for other in range(n_states):
+            first = -np.inf
+            second = -np.inf
+            first_label = -1
+            for label in range(n_states):
+                index = label * n_states + other if stage_index == 0 else other * n_states + label
+                value = source[index] + (log_move[label] if transpose else 0.0)
+                if value > first:
+                    second = first
+                    first = value
+                    first_label = label
+                elif value > second:
+                    second = value
+            for label in range(n_states):
+                index = label * n_states + other if stage_index == 0 else other * n_states + label
+                moved = first if first_label != label else second
+                if not transpose:
+                    moved += log_move[label]
+                stayed = source[index] + log_stay[label]
+                target[index] = stayed if stayed > moved else moved
 
 
 @kernel(overloads=_OVERLOADS["_allele_visible_change"], cache=True, nogil=True)
@@ -333,7 +293,7 @@ def _allele_visible_change(previous, current, bin_index, local_keys, n_classes):
 def parsimonious_track_order(paths, local_keys, n_classes):
     """Among equal-score Viterbi paths, the track order with fewer allele changes.
 
-    Emissions are symmetric in track order and the Hamming transition is
+    Emissions are symmetric in track order and the copying transition is
     invariant to swapping both tracks, so swapping the whole path suffix after
     boundary t-1|t changes the score only through that transition: when the
     ordered and swapped continuations change equally many tracks, both are

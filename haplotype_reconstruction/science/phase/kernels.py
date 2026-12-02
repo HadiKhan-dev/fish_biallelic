@@ -14,10 +14,12 @@ labels (the painting states: trajectory classes + BACKGROUND).
 Per bin edge e (between bins e and e + 1), log probabilities: lstay/lmove (a free label keeps its label / moves to one
 particular other label), mstay/mmove (a meiosis chain keeps / changes the transmitted parental homologue), ain/astay
 (a linked homologue enters / stays out of the not-a-copy state), bout (it leaves it, to either parental homologue with
-1/2 each). Entering not-a-copy draws its label uniformly, so a block's change of a parent's labels never alters a
-descendant's transition terms (blocks are exact). A linked homologue starts (bin 0) as a copy of either parental
-homologue with log probability init_copy each, or not a copy with label x with init_bottom each (the chain's
-stationary not-a-copy mass spread over the labels); a free label starts uniformly (a constant, omitted).
+1/2 each). lstay and lmove are per label ([B-1, S]: the painting's reset process with its destination law, BACKGROUND
+at the unexplained copy's mass). Entering not-a-copy draws its label from the destination law ldest, so a block's
+change of a parent's labels never alters a descendant's transition terms (blocks are exact). A linked homologue starts
+(bin 0) as a copy of either parental homologue with log probability init_copy each, or not a copy with label x with
+init_bottom + ldest[x] (the chain's stationary not-a-copy mass, its label from the destination law); a free label
+starts from the destination law.
 
 A sample's block is the chain of (source of homologue 0, source of homologue 1, gauge g of its children): g = 1 reads
 every child's chain for this sample flipped from that bin on, so one exact HMM contains every "relabel this sample's
@@ -63,31 +65,31 @@ _OVERLOADS = {
             types.int64,
             types.int64,
             types.int64,
+            types.Array(types.float64, 2, "C", False, aligned=True),
+            types.Array(types.float64, 2, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.int64,
         ),
         (
             types.int64,
             types.int64,
             types.int64,
             types.int64,
+            types.Array(types.float64, 2, "C", False, aligned=True),
+            types.Array(types.float64, 2, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.int64,
         ),
     ),
-    "slot_init": ((types.int64, types.int64, types.float64, types.float64),),
+    "slot_init": ((types.int64, types.int64, types.float64, types.float64, types.Array(types.float64, 1, "C", False, aligned=True)),),
     "gauge_children_terms": (
         (
             types.int64,
@@ -112,8 +114,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", False, aligned=True),
             types.Array(types.int8, 1, "C", False, aligned=True),
             types.int64,
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
+            types.Array(types.float64, 2, "C", False, aligned=True),
+            types.Array(types.float64, 2, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
@@ -121,6 +123,7 @@ _OVERLOADS = {
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.float64,
             types.float64,
+            types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.int32, 1, "C", False, aligned=True),
             types.Array(types.int32, 1, "C", False, aligned=True),
             types.float64,
@@ -133,8 +136,8 @@ _OVERLOADS = {
             types.Array(types.int64, 3, "C", False, aligned=True),
             types.Array(types.int8, 3, "C", False, aligned=True),
             types.Array(types.int64, 2, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
+            types.Array(types.float64, 2, "C", False, aligned=True),
+            types.Array(types.float64, 2, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
@@ -142,6 +145,7 @@ _OVERLOADS = {
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.float64,
             types.float64,
+            types.Array(types.float64, 1, "C", False, aligned=True),
         ),
     ),
     "row_terms": (
@@ -151,8 +155,8 @@ _OVERLOADS = {
             types.Array(types.int8, 3, "C", False, aligned=True),
             types.Array(types.int64, 2, "C", False, aligned=True),
             types.Array(types.int64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
+            types.Array(types.float64, 2, "C", False, aligned=True),
+            types.Array(types.float64, 2, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
@@ -160,6 +164,7 @@ _OVERLOADS = {
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.float64,
             types.float64,
+            types.Array(types.float64, 1, "C", False, aligned=True),
         ),
     ),
     "evidence_terms": (
@@ -289,27 +294,30 @@ def slot_label(kind, p, s, X, b):
 
 
 @kernel(overloads=_OVERLOADS["slot_log_transition"], cache=True, nogil=True)
-def slot_log_transition(kind, s, t, b, lstay, lmove, mstay, mmove, ain, astay, bout, nlabels):
-    """log P(source s at bin b-1 -> t at bin b) for one homologue slot (b >= 1)."""
+def slot_log_transition(kind, s, t, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest):
+    """log P(source s at bin b-1 -> t at bin b) for one homologue slot (b >= 1); ``lstay``, ``lmove`` [B-1, S] the
+    logs of a label staying and of moving into a label, ``ldest`` [S] the log destination law of the painting's
+    copying process (painting.transitions)."""
     if kind == 0:
-        return lstay[b - 1] if s == t else lmove[b - 1]
+        return lstay[b - 1, t] if s == t else lmove[b - 1, t]
     if s < 2 and t < 2:
         return astay[b - 1] + (mstay[b - 1] if s == t else mmove[b - 1])
     if s < 2 and t >= 2:
-        # entering bottom: the free label is drawn uniformly (independent of the copied label, so that a block's
-        # change of a parent's labels never alters its descendants' transition terms)
-        return ain[b - 1] - math.log(nlabels)
+        # entering bottom: the free label is drawn from the destination law (independent of the copied label, so that
+        # a block's change of a parent's labels never alters its descendants' transition terms)
+        return ain[b - 1] + ldest[t - 2]
     if s >= 2 and t >= 2:
-        return math.log(1.0 - math.exp(bout[b - 1])) + (lstay[b - 1] if s == t else lmove[b - 1])
+        return math.log(1.0 - math.exp(bout[b - 1])) + (lstay[b - 1, t - 2] if s == t else lmove[b - 1, t - 2])
     return bout[b - 1] + math.log(0.5)
 
 
 @kernel(overloads=_OVERLOADS["slot_init"], cache=True, nogil=True)
-def slot_init(kind, s, init_copy, init_bottom):
-    """Initial log probability of slot state s at bin 0 (0 for a free slot: its uniform start is a constant)."""
+def slot_init(kind, s, init_copy, init_bottom, ldest):
+    """Initial log probability of slot state s at bin 0: a free slot's label from the destination law; a linked slot
+    a copy (init_copy each) or not a copy (init_bottom, the not-a-copy mass) with its label from the destination law."""
     if kind == 0:
-        return 0.0
-    return init_copy if s < 2 else init_bottom
+        return ldest[s]
+    return init_copy if s < 2 else init_bottom + ldest[s - 2]
 
 
 @kernel(overloads=_OVERLOADS["gauge_children_terms"], cache=True, nogil=True)
@@ -351,6 +359,7 @@ def block_viterbi(
     bout,
     init_copy,
     init_bottom,
+    ldest,
     cur0,
     cur1,
     tie,
@@ -421,18 +430,18 @@ def block_viterbi(
                     em[s0, s1, g] = e
         if b == 0:
             for s0 in range(n0):
-                i0 = slot_init(kinds[0], s0, init_copy, init_bottom)
+                i0 = slot_init(kinds[0], s0, init_copy, init_bottom, ldest)
                 for s1 in range(n1):
-                    i1 = slot_init(kinds[1], s1, init_copy, init_bottom)
+                    i1 = slot_init(kinds[1], s1, init_copy, init_bottom, ldest)
                     for g in range(G):
                         score[s0, s1, g] = em[s0, s1, g] + i0 + i1 if g == 0 else NEG
             continue
         for r0 in range(n0):
             for s0 in range(n0):
-                T0[r0, s0] = slot_log_transition(kinds[0], r0, s0, b, lstay, lmove, mstay, mmove, ain, astay, bout, S)
+                T0[r0, s0] = slot_log_transition(kinds[0], r0, s0, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest)
         for r1 in range(n1):
             for s1 in range(n1):
-                T1[r1, s1] = slot_log_transition(kinds[1], r1, s1, b, lstay, lmove, mstay, mmove, ain, astay, bout, S)
+                T1[r1, s1] = slot_log_transition(kinds[1], r1, s1, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest)
         if G == 2:
             for h in range(2):
                 for g in range(2):
@@ -524,7 +533,7 @@ def block_viterbi(
 
 
 @kernel(overloads=_OVERLOADS["objective"], cache=True, nogil=True)
-def objective(E, X, V, par, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom):
+def objective(E, X, V, par, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest):
     """The joint log posterior (up to constants) of the current configuration: the sum of every sample's terms
     (row_terms), O(N B). The ascent evaluates moves by row_terms of the samples they change; this is its reference."""
     N = X.shape[0]
@@ -536,21 +545,23 @@ def objective(E, X, V, par, lstay, lmove, mstay, mmove, ain, astay, bout, init_c
         for k in range(2):
             p = par[n, k]
             if p >= 0:
-                total += init_copy if V[n, k, 0] < 2 else init_bottom
+                total += init_copy if V[n, k, 0] < 2 else init_bottom + ldest[X[n, k, 0]]
+            else:
+                total += ldest[X[n, k, 0]]
             for b in range(1, B):
                 if p < 0:
-                    total += lstay[b - 1] if X[n, k, b] == X[n, k, b - 1] else lmove[b - 1]
+                    total += lstay[b - 1, X[n, k, b]] if X[n, k, b] == X[n, k, b - 1] else lmove[b - 1, X[n, k, b]]
                 else:
                     s = V[n, k, b - 1]
                     t = V[n, k, b]
                     ss = s if s < 2 else 2 + X[n, k, b - 1]
                     tt = t if t < 2 else 2 + X[n, k, b]
-                    total += slot_log_transition(1, ss, tt, b, lstay, lmove, mstay, mmove, ain, astay, bout, E.shape[1])
+                    total += slot_log_transition(1, ss, tt, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest)
     return total
 
 
 @kernel(overloads=_OVERLOADS["row_terms"], cache=True, nogil=True)
-def row_terms(E, X, V, par, rows, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom):
+def row_terms(E, X, V, par, rows, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest):
     """float64 [R]: the objective's terms of samples ``rows`` [R] in the configuration X int64 [R, 2, B], V int8
     [R, 2, B] (row i holds sample rows[i]): its emissions, its homologues' label or chain transitions and its linked
     homologues' initial terms. A sample's terms read only its own labels and chains (a linked homologue's transitions
@@ -568,16 +579,18 @@ def row_terms(E, X, V, par, rows, lstay, lmove, mstay, mmove, ain, astay, bout, 
         for k in range(2):
             p = par[n, k]
             if p >= 0:
-                total += init_copy if V[i, k, 0] < 2 else init_bottom
+                total += init_copy if V[i, k, 0] < 2 else init_bottom + ldest[X[i, k, 0]]
+            else:
+                total += ldest[X[i, k, 0]]
             for b in range(1, B):
                 if p < 0:
-                    total += lstay[b - 1] if X[i, k, b] == X[i, k, b - 1] else lmove[b - 1]
+                    total += lstay[b - 1, X[i, k, b]] if X[i, k, b] == X[i, k, b - 1] else lmove[b - 1, X[i, k, b]]
                 else:
                     s = V[i, k, b - 1]
                     t = V[i, k, b]
                     ss = s if s < 2 else 2 + X[i, k, b - 1]
                     tt = t if t < 2 else 2 + X[i, k, b]
-                    total += slot_log_transition(1, ss, tt, b, lstay, lmove, mstay, mmove, ain, astay, bout, E.shape[1])
+                    total += slot_log_transition(1, ss, tt, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest)
         out[i] = total
     return out
 

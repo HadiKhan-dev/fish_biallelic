@@ -28,8 +28,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", False, aligned=True),
             types.Array(types.int8, 1, "C", False, aligned=True),
             types.int64,
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
+            types.Array(types.float64, 2, "C", False, aligned=True),
+            types.Array(types.float64, 2, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.Array(types.float64, 1, "C", False, aligned=True),
@@ -37,6 +37,7 @@ _OVERLOADS = {
             types.Array(types.float64, 1, "C", False, aligned=True),
             types.float64,
             types.float64,
+            types.Array(types.float64, 1, "C", False, aligned=True),
         ),
     ),
     "_step": (
@@ -217,6 +218,7 @@ def block_tables(
     bout,
     init_copy,
     init_bottom,
+    ldest,
 ):
     """The block's factors for forward_backward: em [B, n0, n1, G] (bin 0 includes the slots' initial terms), the
     slot transitions T0, T1 and the gauge transition TG per bin edge, and each slot state's label per bin."""
@@ -248,18 +250,18 @@ def block_tables(
                     if hp:
                         e += Pm[l0, l1]
                     if b == 0:
-                        e += slot_init(kinds[0], s0, init_copy, init_bottom) + slot_init(
-                            kinds[1], s1, init_copy, init_bottom
+                        e += slot_init(kinds[0], s0, init_copy, init_bottom, ldest) + slot_init(
+                            kinds[1], s1, init_copy, init_bottom, ldest
                         )
                     em[b, s0, s1, g] = e
         if b == 0:
             continue
         for r in range(n0):
             for s in range(n0):
-                T0[b, r, s] = slot_log_transition(kinds[0], r, s, b, lstay, lmove, mstay, mmove, ain, astay, bout, S)
+                T0[b, r, s] = slot_log_transition(kinds[0], r, s, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest)
         for r in range(n1):
             for s in range(n1):
-                T1[b, r, s] = slot_log_transition(kinds[1], r, s, b, lstay, lmove, mstay, mmove, ain, astay, bout, S)
+                T1[b, r, s] = slot_log_transition(kinds[1], r, s, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest)
         if G == 2:
             for h in range(2):
                 for g in range(2):

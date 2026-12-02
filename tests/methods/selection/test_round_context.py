@@ -78,14 +78,19 @@ def test_two_bin_cavity_matches_dense_ordered_pair_messages():
     gl = np.array([[[0.75, 0.20, 0.05], [0.6, 0.3, 0.1], [0.15, 0.2, 0.65], [0.25, 0.4, 0.35]]])
     observed = np.array([[True, False, True, True]])
     starts, stops = np.array([0, 2]), np.array([2, 4])
-    log_emit, frequency = context_refit._emission_grid(h, gl, observed, starts, stops)
-    # Dirichlet-smoothed background has one ALT pseudo-copy among three.
+    # The background state reads the unexplained copy's law, per cell: cohort homozygote shares (q0, q2).
+    cohort = np.array([[[0.5, 0.1], [0.3, 0.3], [0.2, 0.5], [0.6, 0.2]]])
+    log_emit, frequency = context_refit._emission_grid(h, gl, observed, cohort, starts, stops)
+    # An uncalled founder allele: the Dirichlet-smoothed panel-call frequency, one ALT pseudo-copy among three.
     assert_allclose(frequency, np.full(4, 1 / 3), rtol=0, atol=1e-10)
-    probabilities = np.array([0, 1 / 3])
-    left, right = probabilities[:, None], probabilities[None, :]
-    p0, p2 = (1 - left) * (1 - right), left * right
-    dosage = np.stack([p0, 1 - p0 - p2, p2], axis=2)
-    per_site = np.einsum("lg,ijg->lij", gl[0], dosage)
+    q0, q2 = cohort[0, :, 0], cohort[0, :, 1]
+    q1 = 1 - q0 - q2
+    f = q2 + 0.5 * q1  # one background copy: ALT with the cohort ALT frequency
+    dosage = np.zeros((4, 2, 2, 3))
+    dosage[:, 0, 0] = [1.0, 0.0, 0.0]  # the founder (REF at every site) on both homologues
+    dosage[:, 0, 1] = dosage[:, 1, 0] = np.stack([1 - f, f, np.zeros(4)], axis=1)
+    dosage[:, 1, 1] = np.stack([q0, q1, q2], axis=1)  # two background copies: the cohort genotype
+    per_site = np.einsum("lg,lijg->lij", gl[0], dosage)
     expected_emission = np.stack([per_site[0], per_site[2] * per_site[3]])
     # The bin products and the sum of log terms use different reduction orders.
     assert_allclose(log_emit[0], np.log(expected_emission), rtol=0, atol=1e-10)

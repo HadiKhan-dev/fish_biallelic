@@ -26,8 +26,8 @@ from ...science.painting.parameters import (
 )
 from ...science.painting.run import (ComponentDecoding, PaintingEvidence, _raw_batches,
                                       component_model, decoding_grid, decoding_model, decode_batch, release_component)
-from ...science.painting.states import PaintingStates, build_states, build_bins
-from ...science.painting.transitions import PaintingTransitions
+from ...science.painting.states import PaintingStates, build_states, build_bins, with_cohort
+from ...science.painting.transitions import PaintingTransitions, destination_law
 
 class PaintingProgress(Protocol):
     """Checkpoint records of one painting derivation (the stage binds them to the store): ``load`` returns a saved
@@ -181,8 +181,7 @@ def decode_component(
             transitions=PaintingTransitions(
                 n_states,
                 no_edges,
-                no_edges.copy(),
-                no_edges.copy(),
+                destination_law(n_states),
                 site_correlation=float(site_correlation),
             ),
             local_keys=np.zeros((0, n_states), dtype=np.int32),
@@ -403,7 +402,7 @@ def _component_sources(
     unchanged = (likelihoods, observed, sites, None), budget
     if not (hasattr(likelihoods, "resident_columns") and hasattr(observed, "resident_columns")):
         return unchanged
-    states = build_states(panel.positions, panel.inference, panel.kept)
+    states = build_states(panel.positions, panel.inference, panel.kept, panel.cohort_alt)
     bins = build_bins(states.positions, config.snps_per_bin, config.reference_snps_per_bin)
     if bins.n_bins == 0:
         return unchanged
@@ -456,6 +455,7 @@ def paint_chromosome(
     if emission_builder is None:
         emission_builder = partial(emissions.tempered_emissions, cohort=evidence.loo_frequencies,
                                    allele_misread=allele_misread)
+    panels = with_cohort(panels, evidence.loo_frequencies)  # BACKGROUND's law: the cohort ALT frequency
     likelihoods = evidence.likelihoods
     observed = evidence.observed
     epsilon = robustness_epsilon

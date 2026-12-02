@@ -199,7 +199,8 @@ def merge_bounds(panel, drops, merges, prepared, buffers=None):
         if dropped not in statistics:
             state = workspace.state(drop_panel, drop_frequency, FLIPS)
             counts = (state["initial_copy_counts"] + state["redraw_destination_counts"])[:-1]
-            statistics[dropped] = (state["log_likelihood"], state["flip_gains"], counts)
+            # the bound is on the log likelihood: the emission part of the gains, without the founder prior's change
+            statistics[dropped] = (state["log_likelihood"], state["data_flip_gains"], counts)
             order = unique_rows(np.delete(panel, dropped, axis=0), return_inverse=True)[1]
             orders[dropped] = np.asarray(order).reshape(-1)
         return merge_lower_bound(
@@ -488,7 +489,7 @@ def _merge_screen(fit, merges, bounds, exact, score, screen, context, tolerance,
         else:
             # A consensus equal to a third row removes two rows. Its exact code shares the allowance
             # with ordinary merges; until requested it ranks at the sorted-minima optimistic value.
-            values[index] = bound + regularizer(panel, frequency, 0, screen.pair_drop_minima_lower(*origin[:2]))
+            values[index] = bound + regularizer(panel, frequency, screen.pair_drop_minima_lower(*origin[:2]))
             pair_drops.add(index)
     solved = [False] * len(merges)
     position = {}
@@ -497,22 +498,22 @@ def _merge_screen(fit, merges, bounds, exact, score, screen, context, tolerance,
         first = np.asarray([merges[n][2][0] for n in batch], dtype=np.int64)
         second = np.asarray([merges[n][2][1] for n in batch], dtype=np.int64)
         rows = np.asarray([merges[n][2][2] for n in batch], dtype=np.int64)
-        _cost, certified, free, code, lower, solve = screen.merge_batch(rows, first, second)
+        _cost, certified, _free, code, lower, solve = screen.merge_batch(rows, first, second)
         position = {n: t for t, n in enumerate(batch)}
         for t, n in enumerate(batch):
             panel, frequency = merges[n][0], merges[n][1]
             if certified[t]:
-                values[n] = base[n] + regularizer(panel, frequency, int(free[t]), float(code[t]))
+                values[n] = base[n] + regularizer(panel, frequency, float(code[t]))
                 solved[n] = True
             else:
-                values[n] = base[n] + regularizer(panel, frequency, 0, float(lower[t]))
+                values[n] = base[n] + regularizer(panel, frequency, float(lower[t]))
 
     def solve_merges(indices):
         kernel_indices = [n for n in indices if n not in pair_drops]
         if kernel_indices:
-            got_free, got_code = solve([position[n] for n in kernel_indices])
-            for n, f_value, c_value in zip(kernel_indices, got_free, got_code, strict=True):
-                values[n] = base[n] + regularizer(merges[n][0], merges[n][1], int(f_value), float(c_value))
+            _got_free, got_code = solve([position[n] for n in kernel_indices])
+            for n, c_value in zip(kernel_indices, got_code, strict=True):
+                values[n] = base[n] + regularizer(merges[n][0], merges[n][1], float(c_value))
                 solved[n] = True
         for n in indices:
             if n in pair_drops:
@@ -696,7 +697,7 @@ def search_panel(
     fit_cache: dict[tuple[bytes, bytes | None], PathFit] = {}
     buffers = WorkspaceBuffers()
     work = dict(score_calls=0, score_cache_hits=0, fit_calls=0, fit_cache_hits=0, bound_passes=0, exact_merges=0)
-    context = None if founders is None else ContextFounders(founders)
+    context = None if founders is None else ContextFounders(founders, site_frequency=prepared.site_frequency)
     incumbent_fit = None if incumbent is None else incumbent.fit
 
     def fit_panel(panel, frequencies=None) -> PathFit:
@@ -826,12 +827,12 @@ def search_panel(
                 merges.append((panel, frequency, origin))
                 continue
             if screen is None:
-                code = coded_regularizer(panel, frequency, context)
+                code = coded_regularizer(panel, frequency, context, prepared.site_frequency)
             elif kind == "drop":
-                code = regularizer(panel, frequency, *screen.drop(int(origin)))
+                code = regularizer(panel, frequency, screen.drop(int(origin))[1])
             else:
                 added = next(row for row in panel if row.tobytes() not in current_rows)
-                code = regularizer(panel, frequency, *screen.add(added))
+                code = regularizer(panel, frequency, screen.add(added)[1])
             value = score(panel, frequency) + code
             ranked.setdefault(kind, []).append((value, panel, frequency))
             if kind == "drop":
@@ -859,7 +860,9 @@ def search_panel(
                 for index, (bound, (panel, frequency, _origin)) in enumerate(zip(bounds, merges, strict=True)):
                     if index in exact:
                         bound = score(panel, frequency)
-                    ranked["merge"].append((bound + coded_regularizer(panel, frequency, context), panel, frequency))
+                    ranked["merge"].append(
+                        (bound + coded_regularizer(panel, frequency, context, prepared.site_frequency), panel, frequency)
+                    )
         trials = []
         limit, cap = search_config.refits_per_kind, search_config.refits_per_kind_cap
         for kind, options in ranked.items():

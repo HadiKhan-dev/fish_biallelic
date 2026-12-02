@@ -22,6 +22,7 @@ from ...engine.cpu import claim_threads, thread_team
 from ...science.pedigree.block_scoring import score
 from ...science.pedigree.pair_bound_screen import RankedPieces
 from ...science.pedigree.parameters import PedigreeParameters
+from ...science.pedigree.resident import transmission_settings
 from ...store.container import CheckpointFile
 from ...store.identity import code_dependency_identity
 from ...store.protocol import Derivation, NumericalPolicy
@@ -64,6 +65,7 @@ def derivation(
         code_dependency_identity((__name__,)),
         dict(
             scoring=parameters.scoring,
+            transmission_failure=transmission_settings(parameters),
             direction_mismatch_probability=parameters.direction.mismatch_probability,
             score_schema=ScoresAdapter.schema,
             m1_values="fixed-genome-profile",

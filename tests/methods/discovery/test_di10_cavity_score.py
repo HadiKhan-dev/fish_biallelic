@@ -83,16 +83,56 @@ def test_edge_free_panel_matches_the_closed_form(seed, k, fractional):
 
 @pytest.mark.parametrize("k,sites", [(1, 4), (2, 5), (4, 9), (7, 3)])
 def test_k_prior_and_set_code(k, sites):
+    """The founder prior is the unexplained copy's law: a panel is an unordered set of K haplotypes drawn from the
+    cohort, code sum over rows and sites of -log P(allele) - log K!. Without a cohort an allele is a fair coin."""
     rng = np.random.default_rng(k)
     rows = np.array(sorted(B.distinct_rows(rng, k, sites).tolist()))
     likelihoods, _ = B.random_likelihoods(rng, 5, sites, missing=0.0)
-    result = score(likelihoods, build_solution(rows, [[(k, k)]] * 5)[0])
-    # The same closed-form constants computed independently: 1e-12 nats.
+    solution = build_solution(rows, [[(k, k)]] * 5)[0]
+    result = score(likelihoods, solution)
+    # The same closed-form constants computed independently: 1e-10 nats.
     np.testing.assert_allclose(result.log_k_prior, -math.log(k) - math.log(k + 1), rtol=0, atol=1e-10)
-    np.testing.assert_allclose(result.log_set_code, -math.log(math.comb(2**sites, k)), rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(result.log_set_code, -(k * sites * math.log(2.0) - math.lgamma(k + 1.0)), rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(
         result.log_score, result.cavity_log_predictive + result.log_k_prior + result.log_set_code, rtol=1e-9
     )
+    # With a cohort every allele costs minus the log of its cohort frequency (the sites' mean over samples).
+    cohort = B.random_cohort(rng, 5, sites)
+    frequency = (cohort[..., 1] + 0.5 * (1.0 - cohort.sum(axis=-1))).mean(axis=0)
+    workspace = CavityWorkspace(likelihoods, PARAMS, cohort=cohort)
+    result = score_solutions(workspace, [solution], np.ones(5, dtype=bool))[0]
+    code = -np.where(rows == 1, np.log(frequency), np.log1p(-frequency)).sum() - math.lgamma(k + 1.0)
+    np.testing.assert_allclose(result.log_set_code, -code, rtol=1e-9, atol=1e-10)
+
+
+def test_set_code_prices_undetermined_alleles_at_the_cohort_mode(rng):
+    """An allele of a row that no observed carrier bears on is priced at the cohort's more frequent allele, whatever
+    value the fit left there: -log max(f, 1 - f)."""
+    sites, k = 8, 2
+    rows = np.array([[0, 0, 1, 1, 0, 1, 0, 1], [1, 1, 0, 0, 1, 0, 1, 1]])
+    likelihoods, _ = B.random_likelihoods(rng, 4, sites, missing=0.0)
+    observed = np.ones((4, sites), dtype=bool)
+    observed[0, :3] = False  # row 0's only carrier does not observe sites 0-2
+    observed[1:3, 5:] = False  # row 1's carriers do not observe sites 5-7
+    cohort = B.random_cohort(rng, 4, sites)
+    frequency = (cohort[..., 1] + 0.5 * (1.0 - cohort.sum(axis=-1))).mean(axis=0)
+    solution = build_solution(rows, [[(0, 0)], [(1, 1)], [(1, k)], [(k, k)]])[0]
+    workspace = CavityWorkspace(likelihoods, PARAMS, cohort=cohort, observed=observed)
+    result = score_solutions(workspace, [solution], np.ones(4, dtype=bool))[0]
+    allele = -np.where(rows == 1, np.log(frequency), np.log1p(-frequency))
+    mode = -np.log(np.maximum(frequency, 1.0 - frequency))
+    undetermined = np.zeros((k, sites), dtype=bool)
+    undetermined[0, :3] = True
+    undetermined[1, 5:] = True
+    code = np.where(undetermined, mode[None, :], allele).sum() - math.lgamma(k + 1.0)
+    # sums of 16 logs of probabilities away from zero: 1e-9 relative is far above rounding
+    np.testing.assert_allclose(result.log_set_code, -code, rtol=1e-9, atol=1e-10)
+    flipped = rows.copy()
+    flipped[0, 1:3] ^= 1  # site 0 kept, so the rows stay in canonical order
+    flipped[1, 5:] ^= 1
+    other = build_solution(flipped, [[(0, 0)], [(1, 1)], [(1, k)], [(k, k)]])[0]
+    again = score_solutions(workspace, [other], np.ones(4, dtype=bool))[0]
+    np.testing.assert_allclose(again.log_set_code, result.log_set_code, rtol=1e-9, atol=1e-10)
 
 
 def panel_with_edges(seed, n=14, sites=10, k=3):

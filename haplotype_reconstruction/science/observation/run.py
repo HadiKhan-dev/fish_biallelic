@@ -9,6 +9,8 @@ Method: docs/methods/observation.md.
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass
 
 import numpy as np
@@ -20,6 +22,7 @@ from ..discovery.api import BlockEvidence, discover_block
 from ..discovery.parameters import DiscoveryParameters
 from .estimate import rate_grid
 from .parameters import ObservationParameters
+from ..shared.misfit import cohort_law
 from ..shared.copying import switch_cost
 from ..shared.observation import background_likelihoods
 from .pilot import decode_units
@@ -83,7 +86,11 @@ def pilot_fit(
         observed,
         np.asarray(fitted.latent, np.int8),
         snps_per_bin=discovery.model.snps_per_bin,
-        unknown_penalty=discovery.model.unknown_copy_penalty,
+        # the unexplained copy's law: the cells' leave-one-out cohort genotype shares (science.shared.misfit)
+        cohort=cohort_law(np.asarray(evidence.cohort[:, kept], dtype=np.float64), likelihoods.shape[:2]),
+        # the unknown copy's prior odds against one of the fitted rows (no path divisor: the decode charges the
+        # copying process's own costs), paid at the first bin for each unknown copy and at a change for each new one
+        unknown_entry=max(0.0, math.log((1.0 - discovery.model.unknown_copy_mass) / (rows * discovery.model.unknown_copy_mass))),
         # The decode estimates a rate, it does not choose between panels: it charges the copying process's cost of a
         # change itself (a copy choosing among the fitted rows and the unknown copy), without the path divisor of
         # discovery's fit. At the fit's cost the decode absorbs fewer discordant cells in a change of state and the

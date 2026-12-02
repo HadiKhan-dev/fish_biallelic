@@ -31,20 +31,28 @@ def power_of_two_ceiling(value):
 
 def test_block_scale_is_the_exactly_rounded_null_nll(rng, config):
     likelihoods, observed = B.random_likelihoods(rng, 9, 17, missing=0.3)
-    expected = B.ref_block_scale(likelihoods, observed, config.model.unknown_copy_penalty)
-    # One rounding of an exact sum plus per-cell libm logs: 1e-13 relative is a few ulps.
-    np.testing.assert_allclose(block_scale(likelihoods, observed, 0.5), expected, rtol=1e-9)
+    cohort = B.random_cohort(rng, 9, 17)
+    # One rounding of an exact sum plus per-cell libm logs: 1e-9 relative is far above a few ulps.
+    np.testing.assert_allclose(block_scale(likelihoods, observed, cohort), B.ref_block_scale(likelihoods, observed, cohort), rtol=1e-9)
+    workspace = prepare_workspace(likelihoods, observed, config.model, bin_reset=B.BIN_RESET, cohort=cohort)
+    np.testing.assert_allclose(workspace.quanta.scale, B.ref_block_scale(likelihoods, observed, cohort), rtol=1e-9)
+    # without a cohort the unexplained copy is a fair allele
+    fair = prepare_workspace(likelihoods, observed, config.model, bin_reset=B.BIN_RESET)
+    np.testing.assert_allclose(fair.quanta.scale, B.ref_block_scale(likelihoods, observed), rtol=1e-9)
 
 
 @pytest.mark.parametrize("seed", range(3))
-def test_every_panel_nll_is_at_most_the_block_scale(seed, config):
+def test_every_panel_nll_is_at_most_the_null_with_its_entry_costs(seed, config):
     rng = np.random.default_rng(seed)
     likelihoods, observed = B.random_likelihoods(rng, 8, 23, missing=0.25)
-    workspace = prepare_workspace(likelihoods, observed, config.model, bin_reset=B.BIN_RESET)
+    cohort = B.random_cohort(rng, 8, 23)
+    workspace = prepare_workspace(likelihoods, observed, config.model, bin_reset=B.BIN_RESET, cohort=cohort)
     for k in (1, 2, 4):
         cost = assign(workspace, rng.integers(0, 2, (k, 23)).astype(np.int64))[1]
-        # Staying in (U, U) is always a path; 1e-9 nats covers reassociated sums.
-        assert math.fsum(cost.tolist()) <= workspace.quanta.scale + 1e-9
+        # Staying in (U, U) is always a path: its cells cost the block scale and each of the 2 N unknown copies pays
+        # its entry once, where the path begins. 1e-9 nats covers reassociated sums.
+        null = workspace.quanta.scale + 2 * len(likelihoods) * B.unknown_entry(config.model, k)
+        assert math.fsum(cost.tolist()) <= null + 1e-9
 
 
 @pytest.mark.parametrize("scale", [0.0, 1.0, 100.0, 1e4, 1e6, 1e8, 1e10])
@@ -67,7 +75,7 @@ def test_only_nll_and_sample_quanta_scale_with_evidence_magnitude():
 
 
 def test_search_keeps_the_block_quanta_of_its_null_nll(known_block, known_result, config):
-    scale = B.ref_block_scale(known_block.likelihoods, known_block.observed, config.model.unknown_copy_penalty)
+    scale = B.ref_block_scale(known_block.likelihoods, known_block.observed)
     assert known_result.search.tie_quantum == BlockQuanta.for_scale(scale).nll
     workspace = prepare_workspace(known_block.likelihoods, known_block.observed, config.model, bin_reset=B.BIN_RESET)
     assert workspace.quanta == BlockQuanta.for_scale(scale)

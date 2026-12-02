@@ -23,6 +23,13 @@ class ResidentComponent:
     terms: forward.ChildTerms
 
 
+def transmission_settings(config: PedigreeParameters) -> tuple[float, float]:
+    """The settings the projection reads beyond ``scoring``: the painting-failure process mixed into every transmitted
+    law (rate per Morgan, mean length in Morgans). Every identity of work that reads a resident projection binds them
+    (the screen, its bounds and the contig scores)."""
+    return float(config.relationship.failure_region_rate), float(config.relationship.failure_region_length)
+
+
 def resident(
     component: PreparedComponent,
     config: PedigreeParameters,
@@ -44,6 +51,9 @@ def resident(
         bridge_tolerance=config.scoring.bridge_postcheck_tolerance,
         bridge_max_iterations=config.scoring.bridge_max_iterations,
         reverse=reverse,
+        # the run's one painting-failure process, the relationship model's (science.shared.parameters)
+        failure_rate=config.relationship.failure_region_rate,
+        failure_length=config.relationship.failure_region_length,
     )
     transition = component.transition
     terms = forward.ChildTerms(
@@ -51,9 +61,7 @@ def resident(
         component.genotype_likelihoods,
         component.observed,
         component.selector_switch_probability,
-        transition.same,
-        transition.one_change,
-        transition.two_changes,
+        transition.keep(),
         config.scoring.null_prior_samples,
         reads=component.child_reads,
     )

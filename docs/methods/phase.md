@@ -18,12 +18,12 @@ Cost and scope: O(N S^2 B); O(N S^2 L_c). These terms describe the unit’s work
 <a id="fp02"></a>
 ## fp02 Edge rates and initial terms (label switch, Haldane meiosis switch with protected resets, not-a-copy entry/exit)
 
-Derive label-switch rates from recorded painting transitions, meiosis-switch rates from map distances and the shared Haldane fraction, and not-a-copy entry/exit rates from physical distance. Protected intervals force meiosis resets. The shared rate transform supplies the Haldane formula. The not-a-copy entry and exit laws use their own physical-distance rates. Initialise linked slots with the stationary copy/not-copy terms and preserve the reset boundary test.
+Read the label process from the recorded painting transitions (per edge the reset probability, and the destination law: a free label keeps its label with 1 − ρ(1 − π_L) and moves onto L with ρ π_L, [painting pr05](painting.md#pr05)); meiosis-switch rates from map distances and the shared Haldane fraction; and not-a-copy entry/exit from map distances as the exact two-state process (stationary share p = λ/(λ + μ), z = 1 − exp(−(λ + μ) d), entry p z, exit (1 − p) z: the share is the same on every edge and edges compose). A free label's initial term, and the label a not-a-copy stretch draws, follow the destination law. Protected intervals force meiosis resets. The shared rate transform supplies the Haldane formula. The not-a-copy state is the run's shared painting-failure process ([the unexplained copy](observation.md#ux01)), the one the pedigree's relationship model reads: entry at `failure_rate` per Morgan of the working map, mean length `failure_length` Morgans. Initialise linked slots with the stationary copy/not-copy terms and preserve the reset boundary test.
 
 
 Implementation: [science/phase/inputs.py](../../haplotype_reconstruction/science/phase/inputs.py), [science/shared/recombination.py](../../haplotype_reconstruction/science/shared/recombination.py), [stages/phase/tasks.py](../../haplotype_reconstruction/stages/phase/tasks.py), [science/phase/model.py](../../haplotype_reconstruction/science/phase/model.py).
 
-Parameters by name: `not_copy_rate_per_bp`, `not_copy_mean_bp`, `alpha`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `failure_rate`, `failure_length`, `alpha`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(B). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 

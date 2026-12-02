@@ -29,8 +29,8 @@ def test_mirror_reverses_within_depth_and_ascent_descendants_while_keeping_initi
     rates = fb.random_rates(rng, 4)
     params = PhaseParameters()
 
-    default = LabelModel(E, par, rates.theta_l, rates.theta_m, rates.alpha, rates.beta, params, reverse=False)
-    mirror = LabelModel(E, par, rates.theta_l, rates.theta_m, rates.alpha, rates.beta, params, reverse=True)
+    default = LabelModel(E, par, rates.reset, rates.theta_m, rates.alpha, rates.beta, params, reverse=False)
+    mirror = LabelModel(E, par, rates.reset, rates.theta_m, rates.alpha, rates.beta, params, reverse=True)
 
     # Within-depth visit order is reversed by mirror; depth hierarchy is preserved.
     assert default.order.tolist() == [0, 1, 2, 3, 4, 5]
@@ -62,7 +62,7 @@ def test_phase_component_runs_both_solves_independently_on_shared_emissions(rng)
     rates = edge_rates(inputs.painting, inputs.genetic_map, params)
     for idx, rev in enumerate((False, True)):
         standalone = LabelModel(
-            E, state.parents, rates.theta_l, rates.theta_m, rates.alpha, rates.beta, params, reverse=rev
+            E, state.parents, rates.reset, rates.theta_m, rates.alpha, rates.beta, params, reverse=rev
         )
         standalone.solve()
         solve = state.result.solves[idx]

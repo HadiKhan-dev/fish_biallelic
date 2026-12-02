@@ -16,6 +16,7 @@ from .genotype_laws import dosage_laws
 from .parameters import EMISSION_CACHE_MAX_BYTES
 from .label_continuity import relabel_component
 from .run import component_model, decoding_grid, decoding_model, _raw_batches
+from .states import with_cohort
 
 
 @dataclass(frozen=True)
@@ -243,10 +244,11 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
             structured,
             tracks,
             capable,
-            model.theta,
-            model.entry,
-            model.exit,
+            model.transition,
+            model.fidelity,
+            model.share,
             np.ones(stop - start, dtype=np.bool_),
+            model.destination,
             emission_masses=True,
         )
         del structured
@@ -281,6 +283,7 @@ def reference_fold(panels, evidence, config, genetic_map, epsilon, *, fold, fold
     reference = replace(config, snps_per_bin=config.reference_snps_per_bin)
     sites, laws = [], []
     n_samples = evidence.observed.shape[0]
+    panels = with_cohort(panels, evidence.loo_frequencies)
     for panel in panels:
         states, bins = decoding_grid(panel, reference)
         if not bins.n_bins:
@@ -313,6 +316,7 @@ def divisor_unit(
     sequence on one shared fold view, with the same values."""
     reference = replace(config, snps_per_bin=config.reference_snps_per_bin)
     scores, paths, cells = [], [], 0
+    panels = with_cohort(panels, evidence.loo_frequencies)
     for panel in panels:
         states, bins = decoding_grid(panel, reference)
         if not bins.n_bins:
@@ -347,6 +351,7 @@ def divisor_scores(panels, evidence, config, genetic_map, epsilon, *, batch_samp
     reference = replace(config, snps_per_bin=config.reference_snps_per_bin)
     folds = range(config.calibration_folds) if folds is None else folds
     totals = {(divisor, fold): [[], [], 0] for divisor in grid for fold in folds}
+    panels = with_cohort(panels, evidence.loo_frequencies)
     for panel in panels:
         states, bins = decoding_grid(panel, reference)
         if not bins.n_bins:

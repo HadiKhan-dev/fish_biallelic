@@ -135,7 +135,7 @@ def component_emissions(
         if not corrected_rows:
             return cached.reshape(samples, states, states, -1)
     selected = np.searchsorted(inputs.observations.positions, painted.states.positions)
-    probabilities = state_alt_probabilities(painted.states.named_alleles, painted.states.background_frequency)
+    probabilities = state_alt_probabilities(painted.states.named_alleles)
     if cached is not None:
         _fill_windowed_emissions(inputs, selected, probabilities, corrected_rows, cached, map_work)
         return cached.reshape(samples, states, states, -1)
@@ -223,12 +223,13 @@ def _solve_models(inputs, parameters, emissions, rates, map_work=None, concurren
         LabelModel(
             emissions,
             parents,
-            rates.theta_l,
+            rates.reset,
             rates.theta_m,
             rates.alpha,
             rates.beta,
             parameters,
             reverse=reverse,
+            destination=rates.destination,
         )
         for reverse in (False, True)
     )

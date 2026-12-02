@@ -51,29 +51,35 @@ class LabelModel:
     """One component.
 
     E float64 [N, S, S, B]: ordered-pair tempered log emissions (symmetric in the pair); par int64 [N, 2]: slot-k
-    parent or -1; theta_l, theta_m, alpha, beta float64 [B - 1] per bin edge: label switch, meiosis switch, entry into
-    and exit from not-a-copy. ``config`` PhaseParameters. ``reverse``: the tie convention of the ascent (explicit,
+    parent or -1; reset, theta_m, alpha, beta float64 [B - 1] per bin edge: a label track's reset (the painting's
+    copying process, destination law ``destination`` [S], None = uniform), meiosis switch, entry into and exit from
+    not-a-copy. ``config`` PhaseParameters. ``reverse``: the tie convention of the ascent (explicit,
     never read from the environment).
     """
 
-    def __init__(self, E, par, theta_l, theta_m, alpha, beta, config, reverse=False):
+    def __init__(self, E, par, reset, theta_m, alpha, beta, config, reverse=False, destination=None):
         self.E = np.ascontiguousarray(E, dtype=np.float64)
         self.N, self.S, _, self.B = self.E.shape
         S = self.S
         self.config = config
         self.par = np.asarray(par, dtype=np.int64)
-        self.lstay = np.log1p(-theta_l)
-        self.lmove = np.log(theta_l / max(1, S - 1))
+        destination = np.full(S, 1.0 / S) if destination is None else np.asarray(destination, dtype=np.float64)
+        reset = np.asarray(reset, dtype=np.float64)[:, None]
+        # per edge and label: a track stays with 1 - reset (1 - pi_L), moves into L with reset pi_L
+        self.lstay = np.ascontiguousarray(np.log1p(-reset * (1.0 - destination[None, :])))
+        self.lmove = np.ascontiguousarray(np.log(reset * destination[None, :]))
+        self.ldest = np.ascontiguousarray(np.log(destination))
         self.mstay = np.log1p(-theta_m)
         self.mmove = np.log(theta_m)
         self.ain = np.log(alpha)
         self.astay = np.log1p(-alpha)
         self.bout = np.log(beta)
-        # initial not-a-copy mass of a linked homologue: the stationary occupancy of the entry/exit process
-        occupancy = config.not_copy_rate_per_bp * config.not_copy_mean_bp
+        # initial not-a-copy mass of a linked homologue: the stationary share lambda / (lambda + mu) of the
+        # entry/exit process (odds lambda / mu = rate x length), the law every edge transition keeps (inputs.edge_rates)
+        occupancy = config.failure_rate * config.failure_length
         bottom = occupancy / (1.0 + occupancy)
         self.init_copy = float(np.log((1.0 - bottom) / 2.0))
-        self.init_bottom = float(np.log(bottom / S))
+        self.init_bottom = float(np.log(bottom))  # the label's term ldest is added per label (kernels.slot_init)
         N = self.N
         children = [[] for _ in range(N)]
         for c in range(N):
@@ -197,6 +203,7 @@ class LabelModel:
             self.bout,
             self.init_copy,
             self.init_bottom,
+            self.ldest,
         )
 
     def _terms(self, X, V, rows):
@@ -215,6 +222,7 @@ class LabelModel:
             self.bout,
             self.init_copy,
             self.init_bottom,
+            self.ldest,
         )
 
     def _gain(self, rows, X0, V0):
@@ -278,6 +286,7 @@ class LabelModel:
             self.bout,
             self.init_copy,
             self.init_bottom,
+            self.ldest,
             cur[0],
             cur[1],
             self.config.tie_quantum,

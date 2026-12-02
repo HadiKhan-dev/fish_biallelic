@@ -127,6 +127,7 @@ def release_tables(model: LabelModel, n: int) -> ReleaseTables:
         model.bout,
         model.init_copy,
         model.init_bottom,
+        model.ldest,
     )
     emissions, transition0, transition1, gauge_transition, labels0, labels1 = values
     return ReleaseTables(emissions, transition0, transition1, gauge_transition, labels0, labels1, kinds)

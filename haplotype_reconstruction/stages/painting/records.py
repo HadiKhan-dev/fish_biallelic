@@ -15,7 +15,9 @@ from typing import Any, cast
 import numpy as np
 
 from ...contracts.assembly import AssemblyProduct, JoinSummaryView
-from ...contracts.painting import Painting, PaintingSummary, painting_from_payload, painting_to_payload
+from ...contracts.painting import (
+    PAINTING_SCHEMA, PAINTING_SUMMARY_SCHEMA, Painting, PaintingSummary, painting_from_payload, painting_to_payload,
+)
 from ...contracts.panels import FounderComponent, PreparedPanel
 from ...contracts.payload import from_payload, to_payload
 from ...contracts.roles import require_schema
@@ -45,7 +47,7 @@ SUMMARY = "painting/summary"
 CACHE = "painting/cache"
 DIAGNOSTICS = "painting/diagnostics"
 IDENTITY = "identity/painting"
-SCHEMA = 1
+SCHEMA = PAINTING_SCHEMA  # the painting product's payload version (contracts.painting)
 Assembly = tuple[tuple[PreparedPanel, ...], tuple[FounderComponent, ...]]
 
 
@@ -347,7 +349,8 @@ def _derive_expected(
             expected_identity = reference_derivation(
                 expected_identity, numerical_policy=NumericalPolicy(**manifest["numerical_policy"])
             )
-    return Reader(expected_identity, product, key=key)
+    return Reader(expected_identity, product, key=key,
+                  schema=PAINTING_SUMMARY_SCHEMA if product == "summary" else PAINTING_SCHEMA)
 
 
 def result_reader(

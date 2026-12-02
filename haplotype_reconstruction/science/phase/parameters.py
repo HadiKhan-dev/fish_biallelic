@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from ...core.errors import SettingsError
+from ..shared.parameters import FAILURE_LENGTH, FAILURE_RATE
 
 
 # Independent site blocks bound scoring scratch per worker. The prevalence solver uses
@@ -24,9 +25,11 @@ class PhaseParameters:
     """Pedigree founder-mosaic phase of one chromosome (docs/methods/family_phase.md).
 
     Model:
-      not_copy_rate_per_bp: rate per bp at which a homologue linked to a parent enters the not-a-copy state (a
-        painting or panel error, conversion or mutation, or a false edge); its label is then free.
-      not_copy_mean_bp: mean length of a not-a-copy run.
+      failure_rate: rate per Morgan of the working map at which a homologue linked to a parent enters the
+        not-a-copy state (a painting failure: a painting or panel error, conversion or mutation, or a false edge);
+        its label is then free. The run's painting-failure process (science.shared.parameters), the same one the
+        pedigree's relationship model reads.
+      failure_length: mean length of a not-a-copy run (Morgans).
     Solver (exact block coordinate ascent):
       max_sweeps: work cap on block sweeps. Every applied block raises the objective by more than
         ``gain_quantum`` nats, so the ascent terminates without it; a component that reaches the cap keeps its
@@ -89,18 +92,24 @@ class PhaseParameters:
         probability is 1/2): reference-order breakpoints, and both ends of reversed segments.
     """
 
-    not_copy_rate_per_bp: float = field(
-        default=1e-8,
+    failure_rate: float = field(
+        default=FAILURE_RATE,
         metadata={
-            "provenance": "FP02; rate 1e-8 per bp for a linked homologue entering the free not-a-copy state.",
-            "units": "per bp",
+            "provenance": (
+                "FP02; the run's painting-failure rate (science.shared.parameters.FAILURE_RATE): a linked homologue "
+                "enters the free not-a-copy state at this rate per Morgan of the working map."
+            ),
+            "units": "1/Morgan",
         },
     )
-    not_copy_mean_bp: float = field(
-        default=5e4,
+    failure_length: float = field(
+        default=FAILURE_LENGTH,
         metadata={
-            "provenance": "FP02; mean not-a-copy run length 50000 bp sets the exit rate.",
-            "units": "bp",
+            "provenance": (
+                "FP02; the run's painting-failure length (science.shared.parameters.FAILURE_LENGTH): mean not-a-copy "
+                "run, which sets the exit rate."
+            ),
+            "units": "Morgan",
         },
     )
     max_sweeps: int = field(
@@ -223,8 +232,8 @@ class PhaseParameters:
     )
 
     def __post_init__(self):
-        if not 0 < self.not_copy_rate_per_bp < 1e-3 or not self.not_copy_mean_bp > 0:
-            raise SettingsError("family_phase not-a-copy rates must be positive (rate per bp below 1e-3)")
+        if not self.failure_rate > 0 or not self.failure_length > 0:
+            raise SettingsError("family_phase failure_rate (per Morgan) and failure_length (Morgans) must be positive")
         for name in ("max_sweeps", "junction_min_samples", "junction_pin_reference_bins"):
             if int(getattr(self, name)) != getattr(self, name) or getattr(self, name) < 1:
                 raise SettingsError(f"family_phase.{name} must be a positive integer")
@@ -261,8 +270,9 @@ class PhaseParameters:
 # Fixed probability floors and log-weight guards for transitions and release (FP02, FP14, FP15, FP21).
 LABEL_SWITCH_MINIMUM = 1e-15
 MEIOSIS_SWITCH_MINIMUM = 1e-12
-NOT_COPY_ENTRY_MINIMUM = 1e-12
-NOT_COPY_EXIT_MINIMUM = 1e-6
+# Lower bound of the not-a-copy process's transition scale z = 1 - exp(-(lambda + mu) d) across an edge, so that
+# a zero map distance keeps finite log weights; entry and exit share it, so their ratio stays the stationary one.
+NOT_COPY_TRANSITION_MINIMUM = 1e-12
 MEIOSIS_RESET_TOLERANCE = 1e-12
 FLIP_NEGLIGIBLE = 1e-15
 FLIP_CEILING = 0.5

@@ -113,19 +113,27 @@ class BlockQuanta:
         return cls.for_scale(0.0)
 
 
-def block_scale(likelihood: np.ndarray, observed: np.ndarray, unknown_copy_penalty: float) -> float:
-    """A discovery block's null NLL: every sample's genotype-oracle NLL over its observed sites plus two unknown
-    copies there (sum_s sum_obs (-log max_g GL + 2 lambda)), exactly rounded. Every panel's NLL is at most this.
+def block_scale(likelihood: np.ndarray, observed: np.ndarray, cohort: np.ndarray) -> float:
+    """A discovery block's null NLL: every sample wholly unexplained, its observed cells under the cohort genotype
+    law (sum_s sum_obs -log sum_g q_g GL), exactly rounded. Every panel's fit NLL is at most this plus the entry costs of the 2N unknown copies.
 
-    Inputs float64[N,L,3] GL and bool[N,L] mask are unchanged. Returns nats; invalid shapes raise NumPy errors.
+    Inputs float64[N,L,3] GL, bool[N,L] mask and float64[N,L,2] cohort homozygote shares (q0, q2) are unchanged.
+    Returns nats; invalid shapes raise NumPy errors.
     """
     likelihood = np.asarray(likelihood, dtype=np.float64)
     observed = np.asarray(observed, dtype=bool)
-    maximum = np.maximum(likelihood.max(axis=2), np.finfo(np.float64).tiny)
+    cohort = np.asarray(cohort, dtype=np.float64)
+    q0, q2 = cohort[..., 0], cohort[..., 1]
+    q1 = np.maximum(0.0, 1.0 - q0 - q2)
+    # the fit's floors (science.discovery.fixed_k.workspace._observed_log_emissions): each genotype likelihood at
+    # 1e-300, then the cell's mixture under the cohort genotype law
+    floored = np.maximum(likelihood, 1e-300)
+    mixture = q0 * floored[..., 0] + q1 * floored[..., 1] + q2 * floored[..., 2]
+    maximum = np.maximum(mixture, 1e-300)
     # -log through scalar libm (a Numba kernel calling math.log; NumPy's vectorised log takes CPU-dependent SIMD
     # paths that can differ by an ulp), so the block scale, hence its quanta, is the same on every machine
     oracle = _negative_log_where(np.ascontiguousarray(maximum), np.ascontiguousarray(observed))
-    return math.fsum(oracle.tolist()) + 2.0 * float(unknown_copy_penalty) * float(np.count_nonzero(observed))
+    return math.fsum(oracle.tolist())
 
 
 @kernel(

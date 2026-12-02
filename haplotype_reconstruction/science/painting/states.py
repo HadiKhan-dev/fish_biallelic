@@ -15,11 +15,16 @@ Bins are runs of about ``snps_per_bin`` consecutive selected sites.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 from numba import prange, types
 
 from ...contracts.painting import PaintingBins, PaintingStates
 from ...core.kernels import kernel
+
+# Sites per gather of the cohort law in with_cohort (bounds its N x sites x 2 temporary).
+COHORT_CHUNK_SITES = 65536
 
 
 def background_alt_frequency(named_alleles: np.ndarray) -> np.ndarray:
@@ -34,12 +39,38 @@ def background_alt_frequency(named_alleles: np.ndarray) -> np.ndarray:
     return (1.0 + alt_calls) / (2.0 + calls)
 
 
-def build_states(positions: np.ndarray, inference: np.ndarray, kept: np.ndarray) -> PaintingStates:
+def with_cohort(panels, loo_frequencies):
+    """The component panels with their sites' cohort ALT allele frequency attached (ComponentPanel.cohort_alt): the
+    mean over samples of q2 + q1 / 2 of the contig's leave-one-out cohort homozygote shares ``loo_frequencies``
+    float[N, L, 2], at each panel's contig sites. A panel that already carries it is returned unchanged; None
+    leaves the panels as they are."""
+    if loo_frequencies is None:
+        return tuple(panels)
+    out = []
+    for panel in panels:
+        if panel.cohort_alt is None:
+            columns = panel.site_indices()
+            frequency = np.empty(len(columns), dtype=np.float64)
+            for start in range(0, len(columns), COHORT_CHUNK_SITES):  # bounded temporaries (N x chunk x 2)
+                part = np.asarray(loo_frequencies[:, columns[start : start + COHORT_CHUNK_SITES]], dtype=np.float64)
+                q0, q2 = part[..., 0], part[..., 1]
+                frequency[start : start + COHORT_CHUNK_SITES] = np.mean(
+                    q2 + 0.5 * np.maximum(0.0, 1.0 - q0 - q2), axis=0
+                )
+            panel = replace(panel, cohort_alt=frequency)
+        out.append(panel)
+    return tuple(out)
+
+
+def build_states(
+    positions: np.ndarray, inference: np.ndarray, kept: np.ndarray, cohort_alt: np.ndarray | None = None
+) -> PaintingStates:
     """Trajectory classes of a component's inference calls at its selected sites.
 
     ``positions`` int64[L], ``inference`` int8[K, L] (-1 / 0 / 1, the pre-fill
     snapshot) and ``kept`` bool[L] of one component panel. Rows with identical
-    calls at every selected site share a class.
+    calls at every selected site share a class. ``cohort_alt`` float64[L] (ComponentPanel.cohort_alt) is BACKGROUND's
+    law, the sites' cohort ALT allele frequency; None = the frequency of the panel's own calls.
     """
     called = inference >= 0
     site_indices = np.flatnonzero(kept & np.any(called, axis=0)).astype(np.int64)
@@ -61,7 +92,11 @@ def build_states(positions: np.ndarray, inference: np.ndarray, kept: np.ndarray)
         positions=np.ascontiguousarray(np.asarray(positions, dtype=np.int64)[site_indices]),
         named_alleles=named_alleles,
         classes=tuple(tuple(members) for members in classes),
-        background_frequency=background_alt_frequency(named_alleles),
+        background_frequency=(
+            background_alt_frequency(named_alleles)
+            if cohort_alt is None
+            else np.ascontiguousarray(np.asarray(cohort_alt, dtype=np.float64)[site_indices])
+        ),
     )
 
 

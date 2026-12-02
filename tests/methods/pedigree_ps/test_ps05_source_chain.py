@@ -1,6 +1,7 @@
 """ps05: every sample's source chain as a candidate parent, without read state (read_classes = 1: C = 1, M = 1).
 
-The chain is an HMM over ordered diplotypes with the painting's Hamming transition and a uniform diplotype prior; the
+The chain is an HMM over ordered diplotypes with the painting's copying transition (reset onto a destination law)
+and that process's stationary law as the first bin's diplotype prior; the
 transmission-oriented law adds an independent meiotic selector (stationary at 1/2, switch probability tau_b). The
 stored class-free laws (unordered pair masses, transmitted marginal pi, the three flows of the transmitted coordinate)
 are compared with a brute-force forward-backward written in the test (_builders.source_reference)."""
@@ -19,14 +20,20 @@ pytestmark = pytest.mark.method_unit("ps05")
 ATOL = 1e-10
 
 
-def _laws(seed, states, bins, unavailable=()):
+def _laws(seed, states, bins, unavailable=(), *, class_symmetric=False):
     """Source laws of four samples; an ``unavailable`` sample also has flat (uninformative) GL rows, as an
-    evidence-free sample has in a run."""
+    evidence-free sample has in a run. The destination law is random, or with ``class_symmetric`` the painting's
+    (equal founder-class masses, BACKGROUND at the unexplained copy's mass)."""
     rng = np.random.default_rng(seed)
     n = 4
     sizes = np.full(bins, 2)
     emissions = B.log_emissions(rng, n, states, bins)
     transition = B.hamming(bins, states, rng)
+    if class_symmetric:
+        from haplotype_reconstruction.contracts.pedigree import HammingTransition
+        from haplotype_reconstruction.science.painting.transitions import destination_law
+
+        transition = HammingTransition(transition.reset, destination_law(states))
     selector = rng.uniform(0.01, 0.3, size=bins - 1)
     named = rng.integers(0, 2, size=(states - 1, int(sizes.sum()))).astype(np.int8)
     gl = B.genotype_likelihoods(rng, n, int(sizes.sum()))
@@ -71,10 +78,12 @@ def test_laws_are_normalised_and_consistent():
 
 
 def test_evidence_free_sample_keeps_the_uniform_chain():
-    """An unavailable sample ignores its emissions: uniform pi and pair masses, flows of the prior chain."""
+    """An unavailable sample ignores its emissions: the prior chain, stationary at the destination law (pi equal to
+    it at every bin), and the prior chain's flows."""
     laws, emissions, transition, selector, named, *_ = _laws(5, 4, 5, unavailable=(2,))
     states = laws.pi.shape[2]
-    np.testing.assert_allclose(laws.pi[2], 1.0 / states, rtol=0, atol=ATOL)
+    np.testing.assert_allclose(laws.pi[2], np.broadcast_to(transition.destination, laws.pi[2].shape), rtol=0,
+                               atol=ATOL)
     _, pi, joint = B.source_reference(np.zeros_like(emissions[2]), transition, selector, states)
     diagonal = np.einsum("bss->bs", joint)
     np.testing.assert_allclose(laws.diagonal_flow[2], diagonal, rtol=0, atol=ATOL)
@@ -86,7 +95,7 @@ def test_evidence_free_sample_keeps_the_uniform_chain():
 def test_relabelling_founders_permutes_the_laws():
     """The chain treats founder labels symmetrically: permuting the named labels (emissions, panel alleles)
     permutes pi, the flows and the pair masses the same way and leaves BACKGROUND's conditioned ALT unchanged."""
-    laws, emissions, transition, selector, named, gl, observed, sizes = _laws(7, 4, 5)
+    laws, emissions, transition, selector, named, gl, observed, sizes = _laws(7, 4, 5, class_symmetric=True)
     n, states = emissions.shape[0], laws.pi.shape[2]
     perm = np.array([2, 0, 1, 3])  # BACKGROUND (last) stays last
     e = emissions.reshape(n, states, states, -1)[:, perm][:, :, perm].reshape(n, states * states, -1)
@@ -143,7 +152,8 @@ def test_lost_mass_names_the_original_sample_and_component():
         read_sources.batch_laws(emissions, transition, selector, np.ones(len(gl), bool), markers,
                                 component_index=7, sample_offset=40)
     assert (error.value.sample, error.value.component) == (41, 7)
-    # the same emissions on an evidence-free row are ignored (uniform chain, no error)
+    # the same emissions on an evidence-free row are ignored (the prior chain, stationary at the destination law)
     available = np.array([True, False, True, True])
     laws = read_sources.batch_laws(emissions, transition, selector, available, markers)
-    np.testing.assert_allclose(laws["pi"][1], 1.0 / 3, rtol=0, atol=ATOL)
+    np.testing.assert_allclose(laws["pi"][1], np.broadcast_to(transition.destination, laws["pi"][1].shape), rtol=0,
+                               atol=ATOL)

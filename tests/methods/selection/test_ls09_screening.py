@@ -9,6 +9,8 @@ description length; at most MERGE_EXACT_CODES_PER_ROUND = 128 exact codes per ro
 convention belonging to the search identity.
 """
 
+import math
+
 import numpy as np
 import pytest
 
@@ -81,8 +83,9 @@ def _context_case(seed):
 
 
 def _description_length(founders, panel):
+    """(description, free rows, description): a context description is the whole code (claims and free rows)."""
     _c, free, code = ContextFounders(founders).claims(panel)
-    return code + B.log_set_count(panel.shape[1], free), free, code
+    return code, free, code
 
 
 @pytest.mark.parametrize("seed", range(6))
@@ -124,3 +127,27 @@ def test_exact_code_allowance_is_part_of_the_search_identity():
     plain = search_input_key(d["founders"], d["founders"], prepared, CONFIG, None, False)
     reversed_ = search_input_key(d["founders"], d["founders"], prepared, CONFIG, None, True)
     assert plain != reversed_  # the ranking convention changes which codes are requested when the allowance binds
+
+
+def test_merge_routes_use_the_fresh_descriptions_tie_band():
+    """The tie band of a description is scaled on the whole description (claims, free rows' own codes, ordering
+    term) on every route. Incumbent rows 010 and 100 merge to 000; founder 100 claims 000 at one edit (log V(3, 1) =
+    log 4 nats), against 3 x -log(1 - f) = log 4 - 1.2e-9 nats as a free row: a tie inside the band, which the fresh
+    route gives to the claim (no free row); the certified and exact merge routes must agree (before the fix both
+    left the row free)."""
+    f = np.full(3, 1 - math.exp(-(math.log(4) - 1.2e-9) / 3))
+    context = ContextFounders(np.array([[1, 0, 0]]), site_frequency=f)
+    screen = ContextScreen(np.array([[0, 1, 0], [1, 0, 0]]), context)
+    _cost, certified, free, code, _lower, solve = screen.merge_batch(np.array([[0, 0, 0]]), np.array([0]), np.array([1]))
+    exact_free, exact_code = solve(np.array([0]))
+    _claimed, fresh_free, fresh_code = context.claims(np.array([[0, 0, 0]]))
+    assert fresh_free == 0
+    assert bool(certified[0]) and int(free[0]) == 0 and int(exact_free[0]) == 0  # exact: counts
+    # one matching of the same terms: 1e-9 relative is far above rounding
+    np.testing.assert_allclose([code[0], exact_code[0]], [fresh_code, fresh_code], rtol=1e-9)
+    np.testing.assert_allclose(fresh_code, math.log(4.0), rtol=1e-9)
+
+
+def test_context_code_requires_interior_site_frequencies():
+    with pytest.raises(ValueError):
+        ContextFounders(np.array([[1]]), site_frequency=np.array([0.0]))

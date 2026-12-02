@@ -84,14 +84,24 @@ def coalesce_chunks(
     ]
 
 
-def state_alt_probabilities(
-    named_alleles: NDArray[np.int8], background_frequency: NDArray[np.float64]
-) -> NDArray[np.float64]:
-    """Called class alleles, otherwise the recorded background frequency (PR01).
+def call_frequency(named_alleles: NDArray[np.int8]) -> NDArray[np.float64]:
+    """float64[L_s]: (1 + ALT calls) / (2 + calls) over the classes at each site, the Beta(1, 1) posterior mean of the
+    called class alleles: the ALT probability given to a class's UNCALLED allele."""
+    alt_calls = np.sum(named_alleles == 1, axis=0)
+    calls = np.sum(named_alleles >= 0, axis=0)
+    return (1.0 + alt_calls) / (2.0 + calls)
 
-    Shared by PaintingStates and the emissions producer; no clipping or prior.
+
+def state_alt_probabilities(
+    named_alleles: NDArray[np.int8], uncalled_frequency: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Called class alleles, otherwise the frequency of the panel's calls at the site (call_frequency; PR01).
+
+    Shared by PaintingStates and the emissions producer; no clipping or prior. An uncalled founder allele is not an
+    unexplained copy: it keeps the panel's own frequency whatever BACKGROUND's law is.
     """
-    return np.where(named_alleles >= 0, named_alleles, background_frequency[None, :]).astype(np.float64)
+    fill = call_frequency(named_alleles) if uncalled_frequency is None else uncalled_frequency
+    return np.where(named_alleles >= 0, named_alleles, fill[None, :]).astype(np.float64)
 
 
 @dataclass(frozen=True)
@@ -105,9 +115,9 @@ class PaintingStates:
         -1 where the class is uncalled. No two classes are equal.
     classes: tuple of C tuples of component-local founder rows (ascending);
         classes are ordered by their first row.
-    background_frequency: float64[L_s] BACKGROUND's ALT probability,
-        (1 + ALT calls) / (2 + calls) over the C classes (Beta(1, 1) posterior
-        mean, see :func:`background_alt_frequency`).
+    background_frequency: float64[L_s] BACKGROUND's ALT probability: the law of a copy that is no class of the
+        panel, the sites' cohort ALT allele frequency (science.shared.misfit) when the panel carries it
+        (ComponentPanel.cohort_alt), else the frequency of the panel's own calls (call_frequency).
     """
 
     site_indices: NDArray[np.int64] = record_field("state", axes=("L_s",), units="site", dtype="int64")
@@ -137,8 +147,8 @@ class PaintingStates:
         return np.any(self.named_alleles >= 0, axis=1)
 
     def alt_probability(self) -> np.ndarray:
-        """float64[C, L_s]: each class's ALT probability (its call, else BACKGROUND's)."""
-        return state_alt_probabilities(self.named_alleles, self.background_frequency)
+        """float64[C, L_s]: each class's ALT probability (its call, else the frequency of the panel's calls)."""
+        return state_alt_probabilities(self.named_alleles)
 
     def public_state_ids(self) -> np.ndarray:
         """int32[S]: anchored classes keep their index; unanchored classes and
@@ -179,16 +189,17 @@ class PaintingBins:
 
 @dataclass(frozen=True)
 class PaintingTransitions:
-    """Normalised ordered-diplotype Hamming transition of one component, with its copying-process parameters.
+    """The label-level copying transition of one component, with its copying-process parameters
+    (science.painting.transitions).
 
-    n_states: S (classes + BACKGROUND).
-    log_same, log_one, log_two: float64[B - 1], per bin edge e (between bins
-        e and e + 1), the log probability of moving to the same ordered pair,
-        to one particular pair that changes exactly one track, and to one
-        particular pair that changes both tracks:
-        exp(log_same) + 2 (S - 1) exp(log_one) + (S - 1)^2 exp(log_two) = 1.
-    switch_rate: rho, ancestry changes per Morgan per track.
-    error_entry, error_exit: a and b of the panel-error chain (painting.fidelity; 0 when it has no error state).
+    n_states: S (classes + BACKGROUND, BACKGROUND last).
+    reset: float64[B - 1], per bin edge e (between bins e and e + 1), rho_e, the probability that a track resets; a
+        track that resets copies a label drawn from ``destination``. Per track P(i -> i) = 1 - rho (1 - pi_i) and
+        P(i -> j) = rho pi_j; the two tracks of a sample move independently.
+    destination: float64[S], pi: BACKGROUND the unexplained copy's mass, each class an equal share of the rest.
+    switch_rate: r, resets per Morgan per track.
+    error_share, error_rate: the panel-error chain's stationary error share and total rate per bp (a run starts at
+        share x rate and ends at (1 - share) x rate per bp; painting.fidelity; 0 when it has no error state).
     site_correlation: r of the design effect 1 + (n - 1) r that divided each sample's bin log emission,
         with n informative sites in its reference window (PaintingTransitions.site_correlation;
         0 = untempered); consumers of the emissions (pedigree's source
@@ -196,23 +207,31 @@ class PaintingTransitions:
     """
 
     n_states: int = record_field("state", axes=(), units="1", dtype="int")
-    log_same: NDArray[np.float64] = record_field("state", axes=("B-1",), units="nats", dtype="float64")
-    log_one: NDArray[np.float64] = record_field("state", axes=("B-1",), units="nats", dtype="float64")
-    log_two: NDArray[np.float64] = record_field("state", axes=("B-1",), units="nats", dtype="float64")
+    reset: NDArray[np.float64] = record_field("state", axes=("B-1",), units="probability", dtype="float64")
+    destination: NDArray[np.float64] = record_field("state", axes=("S",), units="probability", dtype="float64")
     switch_rate: float = record_field("state", axes=(), units="Morgan^-1", dtype="float64", default=0.0)
-    error_entry: float = record_field("state", axes=(), units="probability", dtype="float64", default=0.0)
-    error_exit: float = record_field("state", axes=(), units="probability", dtype="float64", default=0.0)
+    error_share: float = record_field("state", axes=(), units="probability", dtype="float64", default=0.0)
+    error_rate: float = record_field("state", axes=(), units="per bp", dtype="float64", default=0.0)
     site_correlation: float = record_field("state", axes=(), units="1", dtype="float", default=0.0)
 
-    def probabilities(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """(same, one, two) per edge, the exponentials of the log table."""
-        return (np.exp(self.log_same), np.exp(self.log_one), np.exp(self.log_two))
+    def track(self) -> NDArray[np.float64]:
+        """float64[B - 1, 2, S]: per edge, the probability of staying on each label and of moving into it
+        (science.painting.transitions.track_transition)."""
+        reset = np.asarray(self.reset, dtype=np.float64)[:, None]
+        destination = np.asarray(self.destination, dtype=np.float64)[None, :]
+        out = np.empty((reset.shape[0], 2, destination.shape[1]))
+        out[:, 0, :] = 1.0 - reset * (1.0 - destination)
+        out[:, 1, :] = reset * destination
+        return np.ascontiguousarray(out)
 
     def switch_unit(self) -> float:
-        """The median over edges of the log-probability cost of one track change against staying (nats)."""
-        if len(self.log_same) == 0:
+        """The median over edges of the log-probability cost of one track change between two classes against staying
+        on a class (nats)."""
+        if len(self.reset) == 0 or self.n_states < 2:
             return 0.0
-        return float(np.median(self.log_same - self.log_one))
+        rho = np.asarray(self.reset, dtype=np.float64)
+        share = float(self.destination[0])
+        return float(np.median(np.log1p(-rho * (1.0 - share)) - np.log(rho * share)))
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -419,11 +438,17 @@ class LabelContinuity:
         freeze_record_arrays(self)
 
 
+# Payload versions of the painting product and its summary: the field defaults, the decoder and the stage's records
+# read these (one constant each). Painting 2 (4.30): reset transitions with a destination law, panel-error chain per bp.
+PAINTING_SCHEMA = 2
+PAINTING_SUMMARY_SCHEMA = 1
+
+
 @dataclass(frozen=True)
 class Painting:
     __payload_custom__: ClassVar[bool] = True
-    """Painting product with explicit hoisted row paths and optional emission caches."""
-    schema: int = schema_field(1)
+    """Painting product with explicit hoisted row paths and optional emission caches (schema PAINTING_SCHEMA)."""
+    schema: int = schema_field(PAINTING_SCHEMA)
     contig: str = record_field("obs", axes=(), units="1", dtype="str")
     sample_ids: tuple[str, ...] = record_field("obs", axes=("N",), units="1", dtype="str")
     components: tuple[ComponentPainting, ...] = record_field("call", axes=("C",), units="1", dtype="ComponentPainting")
@@ -461,7 +486,7 @@ class PaintingSummary:
     """Record ``painting/summary``: shapes, eligible sample-component pairs and label continuity;
     released switch intervals (runs of SWITCH_INTERVAL bins per sample track) and their track bins."""
 
-    schema: int = schema_field(1)
+    schema: int = schema_field(PAINTING_SUMMARY_SCHEMA)
     contig: str = record_field("report", axes=(), units="1", dtype="str")
     samples: int = record_field("report", axes=(), units="1", dtype="int")
     components: tuple[ComponentShape, ...] = record_field(
@@ -617,7 +642,7 @@ def painting_from_payload(
     no-cache route. Supplying assembly requires rows. Component counts must agree.
     Arrays borrow immutable payload buffers for the lifetime of the decoded record.
     """
-    require_schema(payload, 1)
+    require_schema(payload, PAINTING_SCHEMA)
     required = {"schema", "contig", "sample_ids", "parameters", "components", "label_continuity", "robustness_epsilon", "allele_misread", "emission_divisor", "path_divisor"}
     extra = payload.keys() - required - {"rows", "packed_emissions", "genotype_laws"}
     missing = required - payload.keys()

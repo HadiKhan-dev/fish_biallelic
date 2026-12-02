@@ -363,9 +363,11 @@ def _run_refit(
             return result
     # The component's mixed likelihoods (the run's outlier rate against the cohort law, science.shared.observation).
     gl = gather_likelihoods(likelihoods, task.columns)
-    background = background_likelihoods(gl, cohort[:, task.columns])
+    law = np.asarray(cohort[:, task.columns], dtype=np.float64)
+    background = background_likelihoods(gl, law)
     if task.search_alleles_reversed:
         gl = gl[..., ::-1]
+        law = law[..., ::-1]  # the homozygote shares (q0, q2) in the reversed coding
     gl = mix_likelihoods(gl, background, outlier_rate, allele_misread)
     seen = np.ascontiguousarray(observed[:, task.columns])
     with thread_team(default=threads):
@@ -380,6 +382,7 @@ def _run_refit(
             task.config,
             task.unknown_mass,
             census_key=None if task.census_key is None else f"{task.census_key}/c{task.index}",
+            cohort=law,
             reverse=reverse,
             census_sink=census_sink,
             claim_threads=share_reader(SHARE_REREAD_SECONDS),  # re-read the share between kernels (refits start together, one per CPU)

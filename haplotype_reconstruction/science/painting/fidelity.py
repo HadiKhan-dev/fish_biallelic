@@ -6,11 +6,14 @@ emits its class's calls (two faithful tracks of one class share their latent all
 an error track emits as BACKGROUND (alleles from the population frequencies): its row is locally wrong for this
 sample, or the sample's haplotype is locally absent from the panel, while the founder label continues.
 
-Per track and bin edge, independently of the other track: the label follows the jump process of painting.transitions
-(it stays with probability 1 - theta, else moves to one of the other S - 1 labels uniformly); a label that stays keeps
-or changes its fidelity by the two-state chain faithful -> error with probability a, error -> faithful with
-probability b (panel-error runs along the panel; 1 / b bins is the mean length of a run that keeps its label); a
-label that moves draws its fidelity from the chain's stationary law (error with probability a / (a + b)); BACKGROUND
+Per track and bin edge, independently of the other track: the label follows the reset process of painting.transitions
+(it resets with probability rho and then copies a label drawn from the destination law pi, BACKGROUND at the
+unexplained copy's mass and the classes at equal shares of the rest; it stays on label L with probability
+1 - rho (1 - pi_L) and moves into another label L' with rho pi_L'); a label that stays keeps
+or changes its fidelity by the two-state chain in base pairs, stationary error share s and total rate lambda per bp:
+across an edge of d bp, faithful -> error with probability a = s z and error -> faithful with b = (1 - s) z,
+z = 1 - exp(-lambda d) (fidelity_table; a run that keeps its label has mean length 1 / ((1 - s) lambda) bp); a
+label that moves draws its fidelity from the chain's stationary law (error with probability s); BACKGROUND
 and unanchored classes are always faithful. A panel-error run thus contributes log(1/a) at its entry and log(1/b) at
 its exit (besides its duration and label-stay factors) and keeps the founder label, where a label-level model pays two
 ancestry changes (an excursion) to escape a locally wrong row. Painted switches are label
@@ -20,8 +23,8 @@ Emissions are the robust bin emissions, each sample's bin divided by its design 
 (painting.emissions.design_effect, PaintingTransitions.site_correlation), the composite-likelihood adjustment of the
 per-site product.
 
-The first bin's prior is the chain's stationary law (labels uniform; an anchored label's fidelity error with
-probability a / (a + b)); the mirrored traceback convention decodes the same model backwards (transposed transition,
+The first bin's prior is the chain's stationary law (the destination law over labels, initial_log; an anchored
+label's fidelity error with probability s); the mirrored traceback convention decodes the same model backwards (transposed transition,
 that prior at its last step).
 
 Track states are ordered: the S faithful states (index = label), then one error state per anchored class in label
@@ -29,7 +32,7 @@ order. The pair transition is the product of the two tracks' transitions, so eve
 (track 1, then track 2), each O(S') per state from per-label sums: O(S'^2) per bin and sample with S' <= 2 S - 1
 track states (K = 30: S' <= 61).
 
-Parameters (rho, a, b) are estimated per component by EM over all its eligible samples (estimate_chain).
+Parameters (r, s, lambda) are estimated per component by EM over all its eligible samples (estimate_chain).
 """
 
 from __future__ import annotations
@@ -44,12 +47,15 @@ from ...contracts.roles import freeze_record_arrays, record_field
 from ...core.errors import InvariantError
 from ...core.kernels import kernel
 from ...core.numerics import ordered_sum
+from ..shared.parameters import TRACT_LENGTH_BP, TRACT_SHARE
 from . import hmm
 from .parameters import (
-    EM_DECREASE_NATS, EM_DECREASE_RELATIVE, ENTRY_BOUNDS, EXIT_BOUNDS, GOLDEN_STEPS, RATE_BOUNDS, RATE_GRID_POINTS,
-    VITERBI_TIE,
+    EM_DECREASE_NATS, EM_DECREASE_RELATIVE, ERROR_RATE_BOUNDS, FIDELITY_RATE_STARTS, GOLDEN_STEPS,
+    MINIMUM_SWITCH_PROBABILITY, RATE_BOUNDS,
+    RATE_GRID_POINTS, SHARE_BOUNDS, VITERBI_TIE,
 )
-from .transitions import MINIMUM_SWITCH_PROBABILITY, switch_probabilities
+from ..shared.parameters import UNEXPLAINED_COPY_MASS
+from .transitions import destination_law, reset_probabilities, track_transition
 
 @dataclass(frozen=True)
 class TrackStates:
@@ -120,12 +126,13 @@ _OVERLOADS = {
             types.boolean,
         ),
     ),
-    "_log_terms": (
+    "_edge_fidelity": (
         (
-            types.float64,
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.int64,
             types.float64,
-            types.float64,
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
         ),
     ),
     "_first_within": (
@@ -144,8 +151,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.float64,
-            types.float64,
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.float64,
@@ -161,8 +168,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.float64,
-            types.float64,
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.float64,
@@ -181,8 +188,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.float64,
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.float64,
             types.float64,
             types.boolean,
@@ -194,8 +201,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.float64,
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.float64,
             types.float64,
             types.boolean,
@@ -207,8 +214,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=True, aligned=True),
-            types.float64,
+            types.Array(types.float64, 3, "C", readonly=True, aligned=True),
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.float64,
             types.float64,
             types.boolean,
@@ -222,8 +229,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.int64,
-            types.float64,
-            types.float64,
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
@@ -235,8 +242,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.int64,
-            types.float64,
-            types.float64,
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
@@ -250,8 +257,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.int64,
-            types.float64,
-            types.float64,
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
@@ -269,8 +276,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.int64,
-            types.float64,
-            types.float64,
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
@@ -289,8 +296,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.float64,
-            types.float64,
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
@@ -302,8 +309,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.float64,
-            types.float64,
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
@@ -317,8 +324,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.float64,
-            types.float64,
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
@@ -336,8 +343,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.float64,
-            types.float64,
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
@@ -358,8 +365,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.float64,
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.float64,
             types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
             types.boolean,
@@ -374,8 +381,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.float64,
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.float64,
             types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
             types.boolean,
@@ -390,8 +397,8 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=True, aligned=True),
-            types.float64,
+            types.Array(types.float64, 3, "C", readonly=True, aligned=True),
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.float64,
             types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
             types.boolean,
@@ -469,35 +476,46 @@ def _track_labels(states, labels, reverse):
     return out
 
 
-@kernel(overloads=_OVERLOADS["_log_terms"], cache=True, inline="always", nogil=True)
-def _log_terms(theta, n_labels, a, b):
-    """(log stay, log move to one particular other label, log F[2, 2], log pi[2])."""
-    log_stay = math.log1p(-theta)
-    log_move = math.log(theta) - math.log(n_labels - 1.0) if n_labels > 1 else -np.inf
-    fidelity = np.empty((2, 2))
-    fidelity[0, 0] = math.log1p(-a)
-    fidelity[0, 1] = math.log(a)
-    fidelity[1, 0] = math.log(b)
-    fidelity[1, 1] = math.log1p(-b)
-    error = a / (a + b)
-    stationary = np.empty(2)
-    stationary[0] = math.log1p(-error)
-    stationary[1] = math.log(error)
-    return log_stay, log_move, fidelity, stationary
+def fidelity_table(edge_bp: np.ndarray, share: float, rate: float) -> np.ndarray:
+    """float64[E, 2, 2] writable: per edge of ``edge_bp`` base pairs, the panel-error chain's exact transition of a
+    continuous-time two-state process with stationary error share ``share`` and total rate ``rate`` per bp
+    (entry share x rate, exit (1 - share) x rate): with z = 1 - exp(-rate d), faithful -> error share z, error ->
+    faithful (1 - share) z. Every edge keeps the stationary law (share) and gaps compose; z is at least
+    MINIMUM_SWITCH_PROBABILITY so that a zero-length edge keeps finite logs."""
+    z = np.maximum(-np.expm1(-float(rate) * np.asarray(edge_bp, dtype=np.float64)), MINIMUM_SWITCH_PROBABILITY)
+    out = np.empty((len(z), 2, 2))
+    out[:, 0, 1] = share * z
+    out[:, 0, 0] = 1.0 - out[:, 0, 1]
+    out[:, 1, 0] = (1.0 - share) * z
+    out[:, 1, 1] = 1.0 - out[:, 1, 0]
+    return np.ascontiguousarray(out)
 
 
-def initial_log(tracks: TrackStates, capable: np.ndarray, a: float, b: float) -> np.ndarray:
-    """float64[S']: log of the chain's stationary law of a track's fidelity given its label (labels uniform, a
-    constant left out): log(1 - a/(a + b)) and log(a/(a + b)) for an anchored label's faithful and error states, 0 for
-    the other labels. The first bin's prior (the chain is stationary, so its marginal at either end
+@kernel(overloads=_OVERLOADS["_edge_fidelity"], cache=True, inline="always", nogil=True)
+def _edge_fidelity(table, edge, share, log_fidelity, log_stationary):
+    """Logs of one edge's fidelity transition (``table`` [E, 2, 2]) and of the stationary fidelity law (``share``)."""
+    for i in range(2):
+        for j in range(2):
+            value = table[edge, i, j]
+            log_fidelity[i, j] = math.log(value) if value > 0.0 else -np.inf
+    log_stationary[0] = math.log1p(-share)
+    log_stationary[1] = math.log(share)
+
+
+def initial_log(tracks: TrackStates, capable: np.ndarray, share: float, destination: np.ndarray) -> np.ndarray:
+    """float64[S']: log of the chain's stationary law of a track state: the label's stationary law, which is the reset
+    process's destination law ``destination`` float64[S] (painting.transitions.destination_law: BACKGROUND at the
+    unexplained copy's mass), times the fidelity given the label, log(1 - share) and log(share) for an anchored
+    label's faithful and error states. The first bin's prior (the chain is stationary, so its marginal at either end
     of a component is this law; a uniform law over track states would give the error states as much prior mass as the
-    faithful ones). The mirrored Viterbi convention applies it at the original first bin, its last step."""
+    faithful ones, and BACKGROUND as much as a founder). The mirrored Viterbi convention applies it at the original
+    first bin, its last step."""
     capable = np.asarray(capable, dtype=np.int64)
-    error = a / (a + b)
-    result = np.zeros(tracks.n_track)
+    error = float(share)
+    result = np.log(np.asarray(destination, dtype=np.float64))[tracks.labels]
     anchored = capable[tracks.labels] == 1
-    result[anchored & (tracks.fidelity == 0)] = math.log1p(-error)
-    result[anchored & (tracks.fidelity == 1)] = math.log(error)
+    result[anchored & (tracks.fidelity == 0)] += math.log1p(-error)
+    result[anchored & (tracks.fidelity == 1)] += math.log(error)
     return result
 
 
@@ -532,7 +550,9 @@ def _max_stage(
     out_index,
 ):
     """out[z] = max_y values[y] + log T(y -> z) over track states (exact maxima; with ``transpose``, log T(z -> y): the
-    mirrored chain of the other traceback convention, since the chain is not time-symmetric), with the argmax under
+    mirrored chain of the other traceback convention, since the chain is not time-symmetric). ``log_stay``[L] is the
+    log probability that a track on label L stays on it, ``log_move``[L] that a track on another label moves into L
+    (science.painting.transitions.track_transition). The argmax is chosen under
     the stated tie rule (VITERBI_TIE): stay in z when within ``tie`` of the maximum, else the label's other fidelity
     state when within ``tie`` of a label change, else a label change from the smallest index (the largest under
     ``reverse``) whose value is within ``tie`` of the best other label's. A label change has one weight for every
@@ -543,8 +563,11 @@ def _max_stage(
     n = len(values)
     for y in range(n):
         adjusted[y] = values[y]
-        if transpose and capable[labels[y]]:
-            adjusted[y] += stationary[fids[y]]
+        if transpose:
+            # mirrored: a change from z to y moves INTO y's label, and an anchored y draws its fidelity
+            adjusted[y] += log_move[labels[y]]
+            if capable[labels[y]]:
+                adjusted[y] += stationary[fids[y]]
     best = -np.inf
     best_label = -1
     for y in range(n):
@@ -572,9 +595,9 @@ def _max_stage(
             if y < 0:
                 continue
             if capable[label]:
-                value = values[y] + log_stay + (fidelity[fid, y_fid] if transpose else fidelity[y_fid, fid])
+                value = values[y] + log_stay[label] + (fidelity[fid, y_fid] if transpose else fidelity[y_fid, fid])
             elif fid == 0:
-                value = values[y] + log_stay
+                value = values[y] + log_stay[label]
             else:
                 value = -np.inf
             if y == z:
@@ -592,11 +615,12 @@ def _max_stage(
         if source >= 0 and change > -np.inf:
             target = 0.0
             if not transpose:
+                target = log_move[label]  # forward: the change moves into z's label
                 if capable[label]:
-                    target = stationary[fid]
+                    target += stationary[fid]
                 elif fid != 0:
                     target = -np.inf
-            value = change + log_move + target
+            value = change + target
             if value > top + tie:
                 top = value
                 top_index = source
@@ -609,9 +633,10 @@ def _max_stage(
 
 
 @kernel(overloads=_OVERLOADS["_viterbi_kernel"], cache=True, parallel=True, nogil=True)
-def _viterbi_kernel(emissions, labels, fids, error_of, capable, initial, theta, a, b, tie, reverse):
-    """Max-product recursion over the bins in the given order; ``reverse`` (the mirrored convention, emissions and
-    theta reversed by the caller) uses the transposed transition and the reversed index ties, and takes the initial
+def _viterbi_kernel(emissions, labels, fids, error_of, capable, initial, transition, fidelity_edges, share, tie, reverse):
+    """Max-product recursion over the bins in the given order; ``transition`` float64[B - 1, 2, S] per edge the stay
+    and move-into probabilities of every label (painting.transitions.track_transition); ``reverse`` (the mirrored
+    convention, emissions and transition reversed by the caller) uses the transposed transition and the reversed index ties, and takes the initial
     law at its last step (the original first bin), so both conventions maximise the same path score."""
     n_samples, n_pairs, n_bins = emissions.shape
     n = len(labels)
@@ -634,8 +659,17 @@ def _viterbi_kernel(emissions, labels, fids, error_of, capable, initial, theta, 
         out_value = np.empty(n)
         out_index = np.empty(n, dtype=np.int64)
         current = np.empty(n_pairs)
+        fidelity = np.empty((2, 2))
+        stationary = np.empty(2)
+        log_stay = np.empty(n_labels)
+        log_move = np.empty(n_labels)
         for bin_index in range(1, n_bins):
-            log_stay, log_move, fidelity, stationary = _log_terms(theta[bin_index - 1], n_labels, a, b)
+            _edge_fidelity(fidelity_edges, bin_index - 1, share, fidelity, stationary)
+            for label in range(n_labels):
+                stay_p = transition[bin_index - 1, 0, label]
+                move_p = transition[bin_index - 1, 1, label]
+                log_stay[label] = math.log(stay_p) if stay_p > 0.0 else -np.inf
+                log_move[label] = math.log(move_p) if move_p > 0.0 else -np.inf
             # Stage 1: track 1, for every predecessor state of track 2.
             for y2 in range(n):
                 for y1 in range(n):
@@ -711,23 +745,27 @@ def viterbi_track_states(
     emissions: np.ndarray,
     tracks: TrackStates,
     capable: np.ndarray,
-    theta: np.ndarray,
-    a: float,
-    b: float,
+    transition: np.ndarray,
+    fidelity_edges: np.ndarray,
+    share: float,
+    destination: np.ndarray,
     *,
     tie: float = VITERBI_TIE,
 ) -> np.ndarray:
     """Default-convention track indices; label_paths owns mirrored expansion."""
     capable = np.ascontiguousarray(capable, dtype=np.int64)
-    arguments = (tracks.labels, tracks.fidelity, tracks.error_of, capable, initial_log(tracks, capable, a, b))
+    arguments = (tracks.labels, tracks.fidelity, tracks.error_of, capable,
+                 initial_log(tracks, capable, share, destination))
     return _viterbi_kernel(
-        np.ascontiguousarray(emissions), *arguments, np.ascontiguousarray(theta), float(a), float(b), float(tie), False
+        np.ascontiguousarray(emissions), *arguments, np.ascontiguousarray(transition),
+        np.require(fidelity_edges, dtype=np.float64, requirements=("C", "W")), float(share), float(tie), False
     )
 
 
 @kernel(overloads=_OVERLOADS["_sum_stage_probabilities"], cache=True, inline="always", nogil=True)
 def _sum_stage_probabilities(values, labels, fids, error_of, capable, stay, move, fidelity, stationary, per_label, out):
-    """out[z] = sum_y values[y] T(y -> z) (probabilities, values scaled), O(S')."""
+    """out[z] = sum_y values[y] T(y -> z) (probabilities, values scaled), O(S'); ``stay``[L], ``move``[L]: the
+    probability of staying on label L and of moving into it."""
     n = len(values)
     total = 0.0
     per_label[:] = 0.0
@@ -740,11 +778,11 @@ def _sum_stage_probabilities(values, labels, fids, error_of, capable, stay, move
         if capable[label]:
             faithful = values[label]
             error = values[error_of[label]]
-            same = stay * (faithful * fidelity[0, fid] + error * fidelity[1, fid])
-            moved = move * (total - per_label[label]) * stationary[fid]
+            same = stay[label] * (faithful * fidelity[0, fid] + error * fidelity[1, fid])
+            moved = move[label] * (total - per_label[label]) * stationary[fid]
         else:
-            same = stay * values[label] if fid == 0 else 0.0
-            moved = move * (total - per_label[label]) if fid == 0 else 0.0
+            same = stay[label] * values[label] if fid == 0 else 0.0
+            moved = move[label] * (total - per_label[label]) if fid == 0 else 0.0
         out[z] = same + moved
 
 
@@ -773,7 +811,7 @@ def _transposed_parts_probabilities(
     anchored label), and of moved the parts into an anchored label's error state (moved_error) and faithful state
     (moved_faithful). O(S')."""
     n = len(values)
-    weighted = 0.0  # sum_z pi(z) values[z]
+    weighted = 0.0  # sum_z move(label z) pi_fid(z) values[z]
     weighted_error = 0.0  # the same over anchored labels' error states
     weighted_faithful = 0.0  # and over anchored labels' faithful states
     scratch[:, :] = 0.0
@@ -781,7 +819,7 @@ def _transposed_parts_probabilities(
     for z in range(n):
         label = labels[z]
         if capable[label]:
-            value = stationary[fids[z]] * values[z]
+            value = move[label] * stationary[fids[z]] * values[z]
             if fids[z] == 1:
                 weighted_error += value
                 per_label_error[label] += value
@@ -789,23 +827,23 @@ def _transposed_parts_probabilities(
                 weighted_faithful += value
                 per_label_faithful[label] += value
         else:
-            value = values[z] if fids[z] == 0 else 0.0
+            value = move[label] * values[z] if fids[z] == 0 else 0.0
         weighted += value
         per_label[label] += value
     for y in range(n):
         label = labels[y]
         fid = fids[y]
-        moved[y] = move * (weighted - per_label[label])
-        moved_error[y] = move * (weighted_error - per_label_error[label])
-        moved_faithful[y] = move * (weighted_faithful - per_label_faithful[label])
+        moved[y] = weighted - per_label[label]
+        moved_error[y] = weighted_error - per_label_error[label]
+        moved_faithful[y] = weighted_faithful - per_label_faithful[label]
         started[y] = 0.0
         ended[y] = 0.0
         kept[y] = 0.0
         if capable[label]:
             faithful = values[label]
             error = values[error_of[label]]
-            keep = stay * fidelity[fid, fid] * (faithful if fid == 0 else error)
-            flip = stay * fidelity[fid, 1 - fid] * (error if fid == 0 else faithful)
+            keep = stay[label] * fidelity[fid, fid] * (faithful if fid == 0 else error)
+            flip = stay[label] * fidelity[fid, 1 - fid] * (error if fid == 0 else faithful)
             if fid == 0:
                 started[y] = flip
             else:
@@ -813,7 +851,7 @@ def _transposed_parts_probabilities(
             kept[y] = keep
             total[y] = moved[y] + keep + flip
         else:
-            total[y] = moved[y] + stay * values[label]
+            total[y] = moved[y] + stay[label] * values[label]
 
 
 @kernel(
@@ -835,7 +873,7 @@ def _legacy_fidelity_probabilities(fidelity, stationary):
 def _sum_stage(values, labels, fids, error_of, capable, n_labels, log_stay, log_move, fidelity, stationary, out):
     probabilities, law = _legacy_fidelity_probabilities(fidelity, stationary)
     _sum_stage_probabilities(
-        values, labels, fids, error_of, capable, math.exp(log_stay), math.exp(log_move),
+        values, labels, fids, error_of, capable, np.exp(log_stay), np.exp(log_move),
         probabilities, law, np.empty(n_labels), out,
     )
 
@@ -847,7 +885,7 @@ def _transposed_parts(
 ):
     probabilities, law = _legacy_fidelity_probabilities(fidelity, stationary)
     _transposed_parts_probabilities(
-        values, labels, fids, error_of, capable, math.exp(log_stay), math.exp(log_move),
+        values, labels, fids, error_of, capable, np.exp(log_stay), np.exp(log_move),
         probabilities, law, np.empty((3, n_labels)),
         total, moved, started, ended, kept, moved_error, moved_faithful,
     )
@@ -855,8 +893,8 @@ def _transposed_parts(
 
 @kernel(overloads=_OVERLOADS["_chain_kernel"], cache=True, parallel=True, nogil=True)
 def _chain_kernel(
-    emissions, labels, fids, error_of, capable, initial, theta, a, b, eligible, want_masses, emission_masses,
-    label_masses, bin_likelihood,
+    emissions, labels, fids, error_of, capable, initial, transition, fidelity_edges, share, eligible, want_masses,
+    emission_masses, label_masses, bin_likelihood,
 ):
     """Exact scaled forward-backward of the chain, per eligible sample: expected label changes per edge (both
     tracks); expected error-run starts and ends and kept faithful and kept error transitions of anchored labels that
@@ -869,10 +907,14 @@ def _chain_kernel(
     n = len(labels)
     n_labels = len(capable)
     label_changes = np.zeros((n_samples, max(n_bins - 1, 0)))
-    starts = np.zeros(n_samples)
-    ends = np.zeros(n_samples)
-    kept_faithful = np.zeros(n_samples)
-    kept_error = np.zeros(n_samples)
+    background_stays = np.zeros((n_samples, max(n_bins - 1, 0)))  # expected tracks staying on BACKGROUND, per edge
+    background = n_labels - 1
+    # the panel-error chain's run starts, ends and kept faithful / kept error transitions, per edge (its M-step reads
+    # each edge's length)
+    starts = np.zeros((n_samples, max(n_bins - 1, 0)))
+    ends = np.zeros((n_samples, max(n_bins - 1, 0)))
+    kept_faithful = np.zeros((n_samples, max(n_bins - 1, 0)))
+    kept_error = np.zeros((n_samples, max(n_bins - 1, 0)))
     into_error = np.zeros(n_samples)
     into_faithful = np.zeros(n_samples)
     first_error = np.zeros(n_samples)
@@ -884,19 +926,21 @@ def _chain_kernel(
         (n_samples if want_masses or emission_masses else 0, n_labels * n_labels * (int(want_masses) + int(label_masses) + int(emission_masses)), n_bins)
     )
     bin_log_likelihood = np.zeros((n_samples if bin_likelihood else 0, n_bins))
-    # Both sweeps and every sample use the same probabilities. Keep the original log-to-probability
-    # conversion so this change only moves work out of the recurrent bin and track-pair loops.
-    _, _, log_fidelity, log_stationary = _log_terms(0.5, n_labels, a, b)
-    fidelity, stationary = np.empty((2, 2)), np.empty(2)
-    for fid in range(2):
-        stationary[fid] = math.exp(log_stationary[fid])
-        for target in range(2):
-            fidelity[fid, target] = math.exp(log_fidelity[fid, target])
-    stays, moves = np.empty(len(theta)), np.empty(len(theta))
-    log_labels = math.log(n_labels - 1.0) if n_labels > 1 else 0.0
-    for edge in prange(len(theta)):
-        stays[edge] = math.exp(math.log1p(-theta[edge]))
-        moves[edge] = math.exp(math.log(theta[edge]) - log_labels) if n_labels > 1 else 0.0
+    # Both sweeps and every sample use the same probabilities: the stationary fidelity law, and per edge the
+    # fidelity transition and the stay and move-into probabilities of every label, copied into writable rows.
+    stationary = np.empty(2)
+    stationary[0] = 1.0 - share
+    stationary[1] = share
+    n_edges = transition.shape[0]
+    fidelities = np.empty((n_edges, 2, 2))
+    stays, moves = np.empty((n_edges, n_labels)), np.empty((n_edges, n_labels))
+    for edge in range(n_edges):
+        for label in range(n_labels):
+            stays[edge, label] = transition[edge, 0, label]
+            moves[edge, label] = transition[edge, 1, label]
+        for i in range(2):
+            for j in range(2):
+                fidelities[edge, i, j] = fidelity_edges[edge, i, j]
     # Each sample's bin message depends on the preceding bin in that sweep.
     for sample in prange(n_samples):
         if not eligible[sample]:
@@ -929,6 +973,7 @@ def _chain_kernel(
         forward[0] /= scale
         for bin_index in range(1, n_bins):
             stay, move = stays[bin_index - 1], moves[bin_index - 1]
+            fidelity = fidelities[bin_index - 1]
             for y2 in range(n):
                 for y1 in range(n):
                     column[y1] = forward[bin_index - 1, y1 * n + y2]
@@ -993,6 +1038,7 @@ def _chain_kernel(
                 continue
             edge = bin_index - 1
             stay, move = stays[edge], moves[edge]
+            fidelity = fidelities[edge]
             top = np.max(emissions[sample, :, bin_index])
             for p in range(n_pairs):
                 weight[p] = math.exp(emissions[sample, p, bin_index] - top) * backward[p]
@@ -1022,6 +1068,7 @@ def _chain_kernel(
                 for y2 in range(n):
                     stage[z1, y2] = out[y2]
             changes = 0.0
+            stays_background = 0.0
             run_starts = 0.0
             run_ends = 0.0
             keep_faithful = 0.0
@@ -1054,6 +1101,8 @@ def _chain_kernel(
                     alpha = forward[edge, y1 * n + y2]
                     new_backward[y1 * n + y2] = out[y1]
                     changes += alpha * moved[y1]
+                    if labels[y1] == background:  # BACKGROUND is never anchored: its total is moved + stayed
+                        stays_background += alpha * (out[y1] - moved[y1])
                     enter_error += alpha * moved_error[y1]
                     enter_faithful += alpha * moved_faithful[y1]
                     run_starts += alpha * started[y1]
@@ -1112,6 +1161,8 @@ def _chain_kernel(
                 for y2 in range(n):
                     alpha = forward[edge, y1 * n + y2]
                     changes += alpha * moved[y2]
+                    if labels[y2] == background:
+                        stays_background += alpha * (out[y2] - moved[y2])
                     enter_error += alpha * moved_error[y2]
                     enter_faithful += alpha * moved_faithful[y2]
                     run_starts += alpha * started[y2]
@@ -1124,10 +1175,11 @@ def _chain_kernel(
             for p in range(n_pairs):
                 norm += forward[edge, p] * new_backward[p]
             label_changes[sample, edge] = changes / norm
-            starts[sample] += run_starts / norm
-            ends[sample] += run_ends / norm
-            kept_faithful[sample] += keep_faithful / norm
-            kept_error[sample] += keep_error / norm
+            background_stays[sample, edge] = stays_background / norm
+            starts[sample, edge] = run_starts / norm
+            ends[sample, edge] = run_ends / norm
+            kept_faithful[sample, edge] = keep_faithful / norm
+            kept_error[sample, edge] = keep_error / norm
             into_error[sample] += enter_error / norm
             into_faithful[sample] += enter_faithful / norm
             scale = np.sum(new_backward)
@@ -1146,6 +1198,7 @@ def _chain_kernel(
         log_likelihood,
         faithful_mass,
         bin_log_likelihood,
+        background_stays,
     )
 
 
@@ -1153,24 +1206,29 @@ def chain_statistics(
     emissions: np.ndarray,
     tracks: TrackStates,
     capable: np.ndarray,
-    theta: np.ndarray,
-    a: float,
-    b: float,
+    transition: np.ndarray,
+    fidelity_edges: np.ndarray,
+    share: float,
     eligible: np.ndarray,
+    destination: np.ndarray,
     *,
     want_masses: bool = False,
     emission_masses: bool = False,
     label_masses: bool = False,
     bin_likelihood: bool = False,
+    stays: bool = False,
 ):
-    """(label changes float64[N, B - 1], error-run starts [N], ends [N], kept faithful [N], kept error [N], moves into
-    an anchored error state [N] and faithful state [N], first-bin anchored tracks in error [N] and faithful [N],
+    """(label changes float64[N, B - 1], error-run starts [N, B - 1], ends [N, B - 1], kept faithful [N, B - 1], kept
+    error [N, B - 1], moves into an anchored error state [N] and faithful state [N], first-bin anchored tracks in error [N] and faithful [N],
     log-likelihood [N], faithful label-pair masses [N, S*S, B]) of the structured
     emissions (see _chain_kernel). With emission_masses=True the masses output instead carries normalized
     emission-label masses, mapping each error track separately to BACKGROUND. With label_masses=True (and
     want_masses) the masses output has S*S more rows: every label pair's mass summed over all fidelity states (ADVICE2
     11.1). With bin_likelihood=True a twelfth output follows: the log-likelihood's per-bin terms [N, B] (the
-    calibration's material units, ADVICE2 11.2). Existing modes are unchanged."""
+    calibration's material units, ADVICE2 11.2). ``transition`` float64[B - 1, 2, S]: per edge the stay and
+    move-into probabilities of every label (painting.transitions.track_transition); ``fidelity_edges`` float64[B - 1,
+    2, 2] the panel-error chain's transition per edge (fidelity_table) and ``share`` its stationary error share. With stays=True the last output
+    is the expected tracks staying on BACKGROUND per edge [N, B - 1] (the reset rate's M-step)."""
     capable = np.ascontiguousarray(capable, dtype=np.int64)
     result = _chain_kernel(
         np.ascontiguousarray(emissions),
@@ -1178,17 +1236,18 @@ def chain_statistics(
         tracks.fidelity,
         tracks.error_of,
         capable,
-        initial_log(tracks, capable, a, b),
-        np.ascontiguousarray(theta, dtype=np.float64),
-        float(a),
-        float(b),
+        initial_log(tracks, capable, share, destination),
+        np.ascontiguousarray(transition, dtype=np.float64),
+        np.require(fidelity_edges, dtype=np.float64, requirements=("C", "W")),
+        float(share),
         np.ascontiguousarray(eligible, dtype=np.bool_),
         bool(want_masses),
         bool(emission_masses),
         bool(label_masses),
         bool(bin_likelihood),
     )
-    return result if bin_likelihood else result[:11]
+    out = result[:12] if bin_likelihood else result[:11]
+    return out + (result[12],) if stays else out
 
 
 @kernel(overloads=_OVERLOADS["masses_from_pairs"], cache=True, parallel=True, nogil=True)
@@ -1302,16 +1361,22 @@ def label_errors(label_mass, paths, local_keys):
 
 @dataclass(frozen=True)
 class ChainModel:
-    """A component's copying model: rate rho (per Morgan per track), a, b, the emissions' site correlation r (the
-    design effect's), the per-edge label change probabilities theta float64[B - 1] and the EM trajectory ((rho, a,
-    b, log-likelihood) after each update, unrounded; the log-likelihood is of the tempered emissions under the
-    values before that update)."""
+    """A component's copying model: reset rate r (per Morgan per track) with its destination law over the labels
+    (``destination``, also the labels' stationary law and so the first bin's label prior); the panel-error chain's stationary error share
+    and total rate per bp (a run starts at share x rate and ends at (1 - share) x rate per bp); the emissions' site
+    correlation (the design effect's); per edge the track transition float64[B - 1, 2, S] (the stay and move-into
+    probabilities of every label, painting.transitions.track_transition, BACKGROUND at the unexplained copy's mass)
+    and the panel-error chain's transition float64[B - 1, 2, 2] (fidelity_table, from the edge's length in bp); and
+    the EM trajectory ((r, share, error rate, log-likelihood) after each update, unrounded; the log-likelihood is of
+    the tempered emissions under the values before that update)."""
 
     rate: float = record_field("state", axes=(), dtype="float64", units="per Morgan")
-    entry: float = record_field("state", axes=(), dtype="float64", units="probability")
-    exit: float = record_field("state", axes=(), dtype="float64", units="probability")
+    share: float = record_field("state", axes=(), dtype="float64", units="probability")
+    error_rate: float = record_field("state", axes=(), dtype="float64", units="per bp")
     site_correlation: float = record_field("state", axes=(), dtype="float64", units="1")
-    theta: np.ndarray = record_field("state", axes=("B_minus_1",), dtype="float64", units="probability")
+    transition: np.ndarray = record_field("state", axes=("B_minus_1", "2", "S"), dtype="float64", units="probability")
+    fidelity: np.ndarray = record_field("state", axes=("B_minus_1", "2", "2"), dtype="float64", units="probability")
+    destination: np.ndarray = record_field("state", axes=("S",), dtype="float64", units="probability")
     trajectory: tuple[tuple[float, float, float, float], ...] = record_field(
         "diagnostic", axes=(), dtype="tuple[tuple[float, float, float, float]]", units="nats", default=()
     )
@@ -1352,33 +1417,44 @@ def _round_log(value: float, step: float, low: float, high: float) -> float:
     return float(min(high, max(low, math.exp(round(math.log(value) / step) * step))))
 
 
-def rate_objective(rate: float, changes: np.ndarray, tracks: float, morgans: np.ndarray, n_labels: int) -> float:
-    """sum_e [n_e log theta_e + (tracks - n_e) log(1 - theta_e)] over the edges of positive map length (the rate's part
-    of the expected complete-data log-likelihood), theta_e = (S - 1)/S (1 - exp(-rho d_e S/(S - 1)))."""
+def rate_objective(
+    rate: float, changes: np.ndarray, background_stays: np.ndarray, tracks: float, morgans: np.ndarray,
+    destination: np.ndarray,
+) -> float:
+    """The reset rate's part of the expected complete-data log-likelihood, over the edges of positive map length:
+    sum_e [m_e log rho_e + s_e log(1 - rho_e (1 - pi_B)) + (tracks - m_e - s_e) log(1 - rho_e (1 - pi_C))], with m_e
+    the expected label changes, s_e the expected tracks staying on BACKGROUND, rho_e = 1 - exp(-r d_e), pi_B and pi_C
+    the destination law of BACKGROUND and of a class (the moves' destination terms do not depend on r)."""
     positive = np.asarray(morgans, dtype=np.float64) > 0.0
-    n = np.minimum(np.asarray(changes, dtype=np.float64)[positive], tracks)
-    d = np.asarray(morgans, dtype=np.float64)[positive]
-    theta = np.clip(
-        switch_probabilities(d, rate, n_labels), MINIMUM_SWITCH_PROBABILITY, 1.0 - MINIMUM_SWITCH_PROBABILITY
-    )
-    return float(np.sum(n * np.log(theta) + (tracks - n) * np.log1p(-theta)))
+    m = np.minimum(np.asarray(changes, dtype=np.float64)[positive], tracks)
+    sb = np.clip(np.asarray(background_stays, dtype=np.float64)[positive], 0.0, tracks - m)
+    sc = np.maximum(tracks - m - sb, 0.0)
+    rho = reset_probabilities(np.asarray(morgans, dtype=np.float64)[positive], rate)
+    destination = np.asarray(destination, dtype=np.float64)
+    pb = float(destination[-1])
+    pc = float(destination[0]) if len(destination) > 1 else pb
+    return float(np.sum(m * np.log(rho) + sb * np.log1p(-rho * (1.0 - pb)) + sc * np.log1p(-rho * (1.0 - pc))))
 
 
 def rate_update(
-    changes: np.ndarray, tracks: float, morgans: np.ndarray, n_labels: int, previous: float | None = None
+    changes: np.ndarray, background_stays: np.ndarray, tracks: float, morgans: np.ndarray, destination: np.ndarray,
+    previous: float | None = None,
 ) -> float:
-    """The rho in RATE_BOUNDS maximising rate_objective: a log-spaced scan of 241 points, then a golden-section
-    refinement around the best. The objective can have more than one local maximum (each edge's term is unimodal in
-    rho, their sum need not be), so this is a numerical search, not a certificate; ``previous`` is kept when the
-    search does not improve on it (the update never lowers the objective)."""
+    """The reset rate r in RATE_BOUNDS maximising rate_objective: a log-spaced scan of 241 points, then a
+    golden-section refinement around the best. The objective can have more than one local maximum (each edge's term
+    is unimodal in r, their sum need not be), so this is a numerical search, not a certificate; ``previous`` is kept
+    when the search does not improve on it (the update never lowers the objective)."""
     low, high = RATE_BOUNDS
     positive = np.asarray(morgans, dtype=np.float64) > 0.0
     n = np.minimum(np.asarray(changes, dtype=np.float64)[positive], tracks)
-    if tracks <= 0.0 or not np.any(positive) or n_labels < 2 or float(np.sum(n)) <= 0.0:
-        return low if previous is None else float(previous)
+    if tracks <= 0.0 or not np.any(positive) or len(destination) < 2:
+        return low if previous is None else float(previous)  # no information on r
+    if float(np.sum(n)) <= 0.0:
+        # no expected move over edges of positive length: the objective falls with r, its maximum is the lower bound
+        return low
 
     def objective(log_rate: float) -> float:
-        return rate_objective(math.exp(log_rate), changes, tracks, morgans, n_labels)
+        return rate_objective(math.exp(log_rate), changes, background_stays, tracks, morgans, destination)
 
     grid = np.linspace(math.log(low), math.log(high), RATE_GRID_POINTS)
     values = [objective(x) for x in grid]
@@ -1402,66 +1478,90 @@ def rate_update(
     return found
 
 
-def fidelity_objective(a: float, b: float, counts) -> float:
-    """The (a, b) part of the expected complete-data log-likelihood: with s, e the expected error-run starts and ends,
-    kf, ke the expected kept faithful and kept error transitions of anchored labels that stay, and ie, if_ the
-    expected anchored tracks drawn into error or faithful fidelity from the stationary law (at the first bin and after
-    a label move: pi_error = a / (a + b)),
-        s log a + kf log(1 - a) + e log b + ke log(1 - b) + ie log a + if_ log b - (ie + if_) log(a + b)."""
+def fidelity_objective(share: float, rate: float, counts, edge_bp: np.ndarray) -> float:
+    """The panel-error chain's part of the expected complete-data log-likelihood. ``counts`` = (s, kf, e, ke, ie, if_):
+    per edge float64[E] the expected error-run starts s, kept faithful kf, run ends e and kept error ke of anchored
+    labels that stay, and the expected anchored tracks drawn into error ie or faithful if_ fidelity from the
+    stationary law (at the first bin and after a label move). With z_e = 1 - exp(-rate d_e) (d_e the edge's length
+    in bp), a_e = share z_e and b_e = (1 - share) z_e:
+        sum_e [s_e log a_e + kf_e log(1 - a_e) + e_e log b_e + ke_e log(1 - b_e)] + ie log share + if_ log(1 - share)."""
     s, kf, e, ke, ie, if_ = counts
+    z = np.maximum(-np.expm1(-float(rate) * np.asarray(edge_bp, dtype=np.float64)), MINIMUM_SWITCH_PROBABILITY)
+    a = share * z
+    b = (1.0 - share) * z
     return float(
-        (s + ie) * math.log(a)
-        + kf * math.log1p(-a)
-        + (e + if_) * math.log(b)
-        + ke * math.log1p(-b)
-        - (ie + if_) * math.log(a + b)
+        np.sum(s * np.log(a) + kf * np.log1p(-a) + e * np.log(b) + ke * np.log1p(-b))
+        + ie * math.log(share)
+        + if_ * math.log1p(-share)
     )
 
 
-def fidelity_update(counts, previous: tuple[float, float]) -> tuple[float, float]:
-    """(a, b) in ENTRY_BOUNDS x EXIT_BOUNDS maximising fidelity_objective: bounded quasi-Newton (L-BFGS-B) in
-    (log a, log b) from the previous values and from the stay-only ratios s / (s + kf), e / (e + ke); the previous
-    values are kept unless the best start improves on them."""
+def fidelity_update(counts, edge_bp: np.ndarray, previous: tuple[float, float]) -> tuple[float, float]:
+    """(share, rate) in SHARE_BOUNDS x ERROR_RATE_BOUNDS maximising fidelity_objective: bounded quasi-Newton (L-BFGS-B)
+    in (log share, log rate) from the previous values, from FIDELITY_RATE_STARTS log-spaced rates across the bounds at
+    the previous share, and from the moment start (the error bins' share; the rate of the run ends per error bp); the
+    previous values are kept unless the best start improves on them."""
     from scipy.optimize import minimize
 
-    s, kf, e, ke, _, _ = counts
+    s, kf, e, ke, ie, if_ = counts
+    edge_bp = np.asarray(edge_bp, dtype=np.float64)
     bounds = [
-        (math.log(ENTRY_BOUNDS[0]), math.log(ENTRY_BOUNDS[1])),
-        (math.log(EXIT_BOUNDS[0]), math.log(EXIT_BOUNDS[1])),
+        (math.log(SHARE_BOUNDS[0]), math.log(SHARE_BOUNDS[1])),
+        (math.log(ERROR_RATE_BOUNDS[0]), math.log(ERROR_RATE_BOUNDS[1])),
     ]
 
     def clip(value, low_high):
         return min(low_high[1], max(low_high[0], value))
 
     starts = [(math.log(previous[0]), math.log(previous[1]))]
-    if s + kf > 0.0 and e + ke > 0.0 and s > 0.0 and e > 0.0:
-        starts.append((clip(math.log(s / (s + kf)), bounds[0]), clip(math.log(e / (e + ke)), bounds[1])))
-    best = (fidelity_objective(*previous, counts), (previous[0], previous[1]))
+    # deterministic rate starts across the bounds at the previous share: at a saturated rate (z = 1 on long edges) the
+    # objective is flat in the rate and a local search from there cannot move (Sol R3 #5)
+    for log_rate in np.linspace(bounds[1][0], bounds[1][1], FIDELITY_RATE_STARTS):
+        starts.append((clip(math.log(previous[0]), bounds[0]), float(log_rate)))
+    error_bins = float(np.sum(s) + np.sum(ke))
+    faithful_bins = float(np.sum(e) + np.sum(kf))
+    error_bp = float(np.sum((s + ke) * edge_bp))
+    if error_bins > 0.0 and faithful_bins > 0.0 and error_bp > 0.0 and float(np.sum(e)) > 0.0:
+        share0 = error_bins / (error_bins + faithful_bins)
+        rate0 = float(np.sum(e)) / error_bp / max(1.0 - share0, 1e-12)
+        starts.append((clip(math.log(share0), bounds[0]), clip(math.log(rate0), bounds[1])))
+    best = (fidelity_objective(*previous, counts, edge_bp), (previous[0], previous[1]))
     for x0 in starts:
         result = minimize(
-            lambda x: -fidelity_objective(math.exp(x[0]), math.exp(x[1]), counts),
+            lambda x: -fidelity_objective(math.exp(x[0]), math.exp(x[1]), counts, edge_bp),
             np.asarray(x0),
             method="L-BFGS-B",
             bounds=bounds,
         )
         candidate = (float(math.exp(result.x[0])), float(math.exp(result.x[1])))
-        value = fidelity_objective(*candidate, counts)
+        value = fidelity_objective(*candidate, counts, edge_bp)
         if value > best[0]:
             best = (value, candidate)
     return best[1]
 
 
 def model_for(
-    morgans: np.ndarray, n_labels: int, rate: float, entry: float, exit_: float, site_correlation: float, trajectory=()
+    morgans: np.ndarray, n_labels: int, rate: float, share: float, error_rate: float, site_correlation: float,
+    trajectory=(), *, edge_bp: np.ndarray, mass: float = UNEXPLAINED_COPY_MASS,
 ) -> ChainModel:
+    """The chain model at the given values; ``edge_bp`` float64[B - 1] the edges' lengths in bp (bin centres)."""
     return ChainModel(
         rate=float(rate),
-        entry=float(entry),
-        exit=float(exit_),
+        share=float(share),
+        error_rate=float(error_rate),
         site_correlation=float(site_correlation),
-        theta=np.ascontiguousarray(switch_probabilities(morgans, rate, n_labels)),
+        transition=track_transition(reset_probabilities(morgans, rate), destination_law(n_labels, mass)),
+        fidelity=fidelity_table(edge_bp, share, error_rate),
+        destination=destination_law(n_labels, mass),
         trajectory=tuple(trajectory),
     )
+
+
+def tract_start() -> tuple[float, float]:
+    """(share, rate per bp) of the run's shared tract process (science.shared.parameters): the panel-error chain's
+    starting values (a run starts at share x rate and ends at (1 - share) x rate = 1 / TRACT_LENGTH_BP per bp)."""
+    share = float(np.clip(TRACT_SHARE, *SHARE_BOUNDS))
+    return share, float(np.clip(1.0 / (TRACT_LENGTH_BP * (1.0 - share)), *ERROR_RATE_BOUNDS))
 
 
 def check_em_log_likelihoods(log_likelihoods, *, site_correlation: float = math.nan, first_update: int = 0) -> None:
@@ -1489,105 +1589,116 @@ def check_em_log_likelihoods(log_likelihoods, *, site_correlation: float = math.
 
 
 def estimate_chain(
-    raw_batches, capable: np.ndarray, morgans: np.ndarray, config, *, site_correlation: float, final_likelihood: bool = False
+    raw_batches, capable: np.ndarray, morgans: np.ndarray, config, *, site_correlation: float, final_likelihood: bool = False,
+    edge_bp: np.ndarray,
 ) -> ChainModel:
-    """EM estimate of (rho, a, b) over all eligible samples of a component. ``raw_batches()`` yields (tempered label
+    """EM estimate of (r, share, rate) over all eligible samples of a component. ``raw_batches()`` yields (tempered label
     emissions float64[n, S*S, B], eligible bool[n]) batch by batch, for every sample; it is called once per update.
 
     From the fixed starting values (PaintingParameters.initial_*), ``estimation_iterations`` updates, each an exact
     forward-backward pass under the current values (chain_statistics) followed by the M-step of the expected
-    complete-data log-likelihood: rho by rate_update, (a, b) by fidelity_update (both include every term of the model
+    complete-data log-likelihood: r by rate_update, (share, rate) by fidelity_update (both include every term of the model
     in them: the label changes, the fidelity chain of labels that stay, and the stationary fidelity draws at the first
     bin and after label moves); neither update lowers its part of the objective. A fixed number of updates from fixed
     starts: a deterministic, truncated estimator, not a convergence test. The results are clipped to their bounds and
     rounded to ``estimate_grid`` in natural-log space. The trajectory records, per update, the new values and the
-    log-likelihood of the tempered emissions under the values before it (up to the constant 2 log S per sample of
-    the uniform label law). A log-likelihood that is not finite or falls beyond rounding raises InvariantError
+    log-likelihood of the tempered emissions under the values before it (the first bin's label prior, the
+    destination law, included). A log-likelihood that is not finite or falls beyond rounding raises InvariantError
     (check_em_log_likelihoods).
     """
     capable = np.ascontiguousarray(capable, dtype=np.int64)
     n_labels = len(capable)
     tracks_states = track_states(capable)
     rate = float(config.initial_switch_rate)
-    entry = float(config.initial_error_entry)
-    exit_ = float(config.initial_error_exit)
-    if not np.any(capable):  # no anchored class, no error state: a and b unused, reported as no runs
-        entry, exit_ = ENTRY_BOUNDS[0], EXIT_BOUNDS[1]
+    edge_bp = np.ascontiguousarray(edge_bp, dtype=np.float64)
+    share, error_rate = tract_start()  # the run's shared tract process (science.shared.parameters)
+    if not np.any(capable):  # no anchored class, no error state: the chain is unused, reported as no runs
+        share, error_rate = SHARE_BOUNDS[0], ERROR_RATE_BOUNDS[1]
     site_correlation = float(site_correlation)
     trajectory = []
+    destination = destination_law(n_labels)
     for _ in range(int(config.estimation_iterations)):
-        theta = switch_probabilities(morgans, rate, n_labels)
+        transition = track_transition(reset_probabilities(morgans, rate), destination)
+        fidelity_edges = fidelity_table(edge_bp, share, error_rate)
         sample_statistics = []
         tracks = 0
         for raw, eligible in raw_batches():
             if hasattr(raw, "path_only"):          # read state carried (painting.read_decode)
                 from .read_decode import chain_statistics as read_chain_statistics
-                statistics = read_chain_statistics(raw, tracks_states, capable, theta, entry, exit_, eligible)
-                (c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, _) = statistics
+                statistics = read_chain_statistics(raw, tracks_states, capable, transition, fidelity_edges, share,
+                                                   eligible, destination, stays=True)
+                (c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, _, bg) = statistics
             else:
                 emissions = structured_emissions(raw, tracks_states)
-                (c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, _) = chain_statistics(
-                    emissions, tracks_states, capable, theta, entry, exit_, eligible
+                (c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, _, bg) = chain_statistics(
+                    emissions, tracks_states, capable, transition, fidelity_edges, share, eligible, destination,
+                    stays=True
                 )
                 del emissions
-            sample_statistics.append((c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll))
+            sample_statistics.append((c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, bg))
             tracks += 2 * int(np.count_nonzero(eligible))
         if tracks == 0:
             break
         # Concatenate contiguous sample batches, then fsum in sample order.
         # Stationary draws are ONE 2N-term sum, never two separately rounded sums.
-        c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll = (
-            np.concatenate([batch[index] for batch in sample_statistics], axis=0) for index in range(10)
+        c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, bg = (
+            np.concatenate([batch[index] for batch in sample_statistics], axis=0) for index in range(11)
         )
         changes = np.asarray([ordered_sum(c[:, edge]) for edge in range(len(morgans))], dtype=np.float64)
+        background_stays = np.asarray([ordered_sum(bg[:, edge]) for edge in range(len(morgans))], dtype=np.float64)
+        edges = range(len(morgans))
         counts = (
-            ordered_sum(s),
-            ordered_sum(kf),
-            ordered_sum(e),
-            ordered_sum(ke),
+            np.asarray([ordered_sum(s[:, edge]) for edge in edges], dtype=np.float64),
+            np.asarray([ordered_sum(kf[:, edge]) for edge in edges], dtype=np.float64),
+            np.asarray([ordered_sum(e[:, edge]) for edge in edges], dtype=np.float64),
+            np.asarray([ordered_sum(ke[:, edge]) for edge in edges], dtype=np.float64),
             ordered_sum(np.concatenate((into_error, first_error))),
             ordered_sum(np.concatenate((into_faithful, first_faithful))),
         )
         log_likelihood = ordered_sum(ll)
         check_em_log_likelihoods((trajectory[-1][3], log_likelihood) if trajectory else (log_likelihood,),
                                  site_correlation=site_correlation, first_update=max(0, len(trajectory) - 1))
-        rate = rate_update(changes, float(tracks), morgans, n_labels, previous=rate)
+        rate = rate_update(changes, background_stays, float(tracks), morgans, destination, previous=rate)
         if np.any(capable):
-            entry, exit_ = fidelity_update(tuple(counts), (entry, exit_))
-        trajectory.append((rate, entry, exit_, log_likelihood))
+            share, error_rate = fidelity_update(counts, edge_bp, (share, error_rate))
+        trajectory.append((rate, share, error_rate, log_likelihood))
     step = float(config.estimate_grid)
     model = model_for(
         morgans,
         n_labels,
         _round_log(rate, step, *RATE_BOUNDS),
-        _round_log(entry, step, *ENTRY_BOUNDS),
-        _round_log(exit_, step, *EXIT_BOUNDS),
+        _round_log(share, step, *SHARE_BOUNDS),
+        _round_log(error_rate, step, *ERROR_RATE_BOUNDS),
         site_correlation,
         trajectory,
+        edge_bp=edge_bp,
     )
     if not final_likelihood:
         return model
     # one more exact forward-backward pass, at the returned values (the calibration's support curve, ADVICE2 14.1(6))
     parts, regime, bins = [], [], []
-    theta = switch_probabilities(morgans, model.rate, n_labels)  # writable, as in the updates
+    transition = model.transition.copy()  # writable, as in the updates
+    fidelity_edges = model.fidelity.copy()
     for raw, eligible in raw_batches():
         if hasattr(raw, "path_only"):
             from .read_decode import chain_statistics as read_chain_statistics
             statistics = read_chain_statistics(
-                raw, tracks_states, capable, theta, model.entry, model.exit, eligible, bin_likelihood=True
+                raw, tracks_states, capable, transition, fidelity_edges, model.share, eligible, model.destination,
+                bin_likelihood=True
             )
         else:
             emissions = structured_emissions(raw, tracks_states)
             statistics = chain_statistics(
-                emissions, tracks_states, capable, theta, model.entry, model.exit, eligible, bin_likelihood=True
+                emissions, tracks_states, capable, transition, fidelity_edges, model.share, eligible, model.destination,
+                bin_likelihood=True
             )
             del emissions
         parts.append(statistics[9])
         bins.append(statistics[11])
         c, starts, ends, kept_faithful, kept_error, into_error, into_faithful, first_error, first_faithful = statistics[:9]
         # per sample (the same values on any batch size): label changes, anchored faithful bins, anchored error bins
-        faithful_bins = kept_faithful + ends + into_faithful + first_faithful
-        error_bins = kept_error + starts + into_error + first_error
+        faithful_bins = kept_faithful.sum(axis=1) + ends.sum(axis=1) + into_faithful + first_faithful
+        error_bins = kept_error.sum(axis=1) + starts.sum(axis=1) + into_error + first_error
         regime.append(np.stack((c.sum(axis=1), faithful_bins, error_bins), axis=1))
     per_sample = np.concatenate(parts).astype(np.float64) if parts else np.zeros(0)
     fitted = ordered_sum(per_sample) if parts else 0.0
@@ -1621,7 +1732,8 @@ def label_paths(
     capable = np.ascontiguousarray(capable, dtype=np.int64)
     if not reverse:
         states = viterbi_track_states(
-            structured_emissions(raw, tracks), tracks, capable, model.theta, model.entry, model.exit, tie=tie
+            structured_emissions(raw, tracks), tracks, capable, model.transition, model.fidelity, model.share,
+            model.destination, tie=tie
         )
     else:
         states = _viterbi_kernel(
@@ -1630,10 +1742,10 @@ def label_paths(
             tracks.fidelity,
             tracks.error_of,
             capable,
-            initial_log(tracks, capable, model.entry, model.exit),
-            np.ascontiguousarray(model.theta[::-1]),
-            float(model.entry),
-            float(model.exit),
+            initial_log(tracks, capable, model.share, model.destination),
+            np.ascontiguousarray(model.transition[::-1]),
+            np.ascontiguousarray(model.fidelity[::-1]),
+            float(model.share),
             float(tie),
             True,
         )
@@ -1697,10 +1809,11 @@ def release_posteriors(
         emissions,
         tracks,
         capable,
-        model.theta,
-        model.entry,
-        model.exit,
+        model.transition,
+        model.fidelity,
+        model.share,
         np.ones(raw.shape[0], dtype=np.bool_),
+        model.destination,
         want_masses=True,
         label_masses=bool(errors), emission_masses=genotypes is not None,
     )

@@ -18,7 +18,7 @@ Implementation: [science/discovery/__init__.py](../../haplotype_reconstruction/s
 
 Parameters: supplied typed inputs and the stage’s [parameter record](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md). This unit has no additional independent setting.
 
-Cost and scope: O(N L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above. The sample-oriented capped-cost tables are retained for frontier and fractional sweeps. The equivalent site-oriented tables are allocated only if a site-parallel singleton sweep uses them; a one-thread block avoids an additional 40 N L bytes. This changes storage lifetime only, preserving every float64 cost and reduction.
+Cost and scope: O(N L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above. The sample-oriented cost tables are retained for frontier and fractional sweeps. The equivalent site-oriented tables are allocated only if a site-parallel singleton sweep uses them; a one-thread block avoids an additional 40 N L bytes. This changes storage lifetime only, preserving every float64 cost and reduction.
 
 <a id="di02"></a>
 ## di02 Block tie quanta and class/budget primitives (BlockQuanta, tie_classes, whole_class_cut, improves)
@@ -34,11 +34,11 @@ Cost and scope: O(N L); O(n log n). These terms describe the unit’s work/stora
 <a id="di03"></a>
 ## di03 Fixed-K observation model and evidence-only tables
 
-Enumerate unordered known-row pairs, a known row with one unknown copy, then two unknown copies. Known alleles use genotype likelihoods; an unknown copy chooses its site allele subject to the named penalty. Sum centred terms into consecutive bins. Missing cells contribute zero, and the H-step costs are capped by the all-unknown cost.
+Enumerate unordered known-row pairs, a known row with one unknown copy, then two unknown copies. Known alleles use genotype likelihoods; an unknown copy's allele is drawn from the cohort ([the unexplained copy](observation.md#ux01)): a known allele h beside one unknown copy costs -log((1 - f) GL[h] + f GL[h + 1]) at the cell's cohort ALT frequency f, two unknown copies the cell under the cohort genotype law. Sum the terms into consecutive bins. Missing cells contribute zero. No cost is capped.
 
 Implementation: [science/discovery/api.py](../../haplotype_reconstruction/science/discovery/api.py), [science/discovery/fixed_k/workspace.py](../../haplotype_reconstruction/science/discovery/fixed_k/workspace.py).
 
-Parameters by name: `unknown_copy_penalty`, `snps_per_bin`, `release`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `unknown_copy_mass`, `snps_per_bin`, `release`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -49,9 +49,9 @@ Find the minimum whole-block state cost and retain every state within the inclus
 
 Implementation: [science/discovery/fixed_k/assign.py](../../haplotype_reconstruction/science/discovery/fixed_k/assign.py), [science/discovery/fixed_k/fit.py](../../haplotype_reconstruction/science/discovery/fixed_k/fit.py).
 
-A change of a sample's diploid state between adjacent bins costs the [copying process](genetic_map.md#cp01)'s cost of a change across the block's typical gap between bins on the working map, a copy choosing among the K rows and the unknown copy, times the path divisor. One penalty is charged per change of the unordered pair, whether one copy changes or both, and the unknown copy counts as one more label: approximations of the per-homologue model. The observation pilot, which runs before relatedness, prices its blocks on the configured map; its strict fits use this cost, and its decode, which estimates the outlier rate, charges the copying cost without the path divisor.
+A change of a sample's diploid state between adjacent bins costs the [copying process](genetic_map.md#cp01)'s cost of a change across the block's typical gap between bins on the working map, a copy choosing among the K rows and the unknown copy, times the path divisor. One penalty is charged per change of the unordered pair, whether one copy changes or both, and the unknown copy counts as one more label: approximations of the per-homologue model. A state besides pays the prior odds of an unknown copy against one of the K rows, log((1 - w) / (K w)) at the copy's mass w, times the path divisor, for each unknown copy it holds at the first bin and, at a change, for each unknown copy beyond those of the state it comes from (an unknown copy that continues through a change of the other copy pays nothing again). This is a path penalty derived from w, not the stationary per-copy process: the diploid change is one charge, and the odds are clipped at zero, which never binds while w < 1/(K + 1) (w = 0.01, K up to 30). The observation pilot, which runs before relatedness, prices its blocks on the configured map; its strict fits use these costs, and its decode, which estimates the outlier rate, charges the copying cost and the unknown copy's odds without the path divisor.
 
-Parameters by name: `snps_per_bin`, `COPYING_RATE`, `PATH_DIVISOR`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `snps_per_bin`, `unknown_copy_mass`, `COPYING_RATE`, `PATH_DIVISOR`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N K² B) state comparisons on binned evidence; B is determined by the named binning parameter.
 
@@ -69,7 +69,7 @@ Cost and scope: O(L x total memberships + K L); O(N L). These terms describe the
 <a id="di06"></a>
 ## di06 Fit trajectory and complete usage-schedule families
 
-For each ordered start, look up or compute the next transition, enforce the trajectory cap, record usage ties, and stop at a fixed point or a repeated state. A cycle returns its best recorded state. Complete usage-schedule families are carried; changing row order can change the trajectory and is not a harmless cache key change.
+For each ordered start, look up or compute the next transition, enforce the trajectory cap, record usage ties, and stop at a fixed point or a repeated state. A repeated state returns the best state recorded since its first visit (lowest NLL, earlier visits winning within the nll quantum); with uncapped costs the two steps descend one objective up to the tie bands, and no repeated state is known (none in 44,000 random small fits), so this is a guard. Complete usage-schedule families are carried; changing row order can change the trajectory and is not a harmless cache key change.
 
 Implementation: [science/discovery/fixed_k/fit.py](../../haplotype_reconstruction/science/discovery/fixed_k/fit.py).
 
@@ -115,11 +115,11 @@ Cost and scope: O(K^2 L); O(n); O(n log n). These terms describe the unit’s wo
 <a id="di10"></a>
 ## di10 Cavity score (state prior, founder MRF mean field, endpoint classes, predictive, K prior, set code)
 
-Combine the state prior, founder mean-field model, endpoint classes, predictive score, count prior and set code. Evaluate the declared starts and retain eligible endpoints under the NLL policy. A failed mean-field solve remains represented and is counted; it prevents a certification claim rather than silently removing a candidate.
+Combine the state prior, founder mean-field model, endpoint classes, predictive score, count prior and set code. The state prior gives each of a sample's two copies the unexplained mass independently (one unknown copy 2 w (1 - w), two w^2); an unknown copy's allele and a founder row's allele read the cohort law ([the unexplained copy](observation.md#ux01)), so the set code is the rows' codes under the block's cohort ALT frequencies minus log K!, an allele without an observed carrier priced at the more frequent allele. The predictive founder field (the mean-field model of the held-out sample's rows) keeps its flat prior at every site; only the set code reads the cohort law. Evaluate the declared starts and retain eligible endpoints under the NLL policy. A failed mean-field solve remains represented and is counted; it prevents a certification claim rather than silently removing a candidate.
 
 Implementation: [science/discovery/api.py](../../haplotype_reconstruction/science/discovery/api.py), [science/discovery/cavity.py](../../haplotype_reconstruction/science/discovery/cavity.py), [science/discovery/cavity_kernels.py](../../haplotype_reconstruction/science/discovery/cavity_kernels.py).
 
-Parameters by name: `state_concentration`, `unknown_prior_mass`, `double_unknown_fraction`, `mean_field_max_iterations`, `mean_field_tolerance`, `likelihood_floor`, `PREDICTION_TILE_BYTES`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `state_concentration`, `unknown_copy_mass`, `mean_field_max_iterations`, `mean_field_tolerance`, `likelihood_floor`, `PREDICTION_TILE_BYTES`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L K²) per bounded mean-field sweep/start budget, plus endpoint/cavity scoring.
 
@@ -191,7 +191,7 @@ Construct observed-cell dosage and population seed rows, rank complete seed clas
 
 Implementation: [science/discovery/moves.py](../../haplotype_reconstruction/science/discovery/moves.py).
 
-Parameters by name: `data_birth_attempts_factor`, `data_birth_children_factor`, `data_birth_tie_budget_factor`, `unknown_copy_penalty`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `data_birth_attempts_factor`, `data_birth_children_factor`, `data_birth_tie_budget_factor`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(K); O(K · max_iterations · N K² L / 10); O(N L K³). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -297,7 +297,7 @@ Cost and scope: Linear in accumulated search diagnostics; omission lists can gro
 <a id="di26"></a>
 ## di26 Raw allele release rule
 
-Evaluate raw allele evidence and informative carrier support in either direction, then apply the named pseudo-probability and minimum-support gates. Each sample counts at most once per founder/site when its absolute capped contribution exceeds the cell band, whether it favours REF or ALT; its signed contribution still enters the pseudo-odds. Selection’s favourable-carrier statistic is a separate rule. The zero-contribution boundary uses its declared tie band; the release probability gate remains its continuous comparison. Withheld alleles remain unknown rather than adopting the latent fit.
+Evaluate raw allele evidence and informative carrier support in either direction, then apply the named pseudo-probability and minimum-support gates. Each sample counts at most once per founder/site when its absolute contribution (uncapped) exceeds the cell band, whether it favours REF or ALT; its signed contribution still enters the pseudo-odds. Selection’s favourable-carrier statistic is a separate rule. The zero-contribution boundary uses its declared tie band; the release probability gate remains its continuous comparison. Withheld alleles remain unknown rather than adopting the latent fit.
 
 Implementation: [science/discovery/api.py](../../haplotype_reconstruction/science/discovery/api.py), [science/discovery/release.py](../../haplotype_reconstruction/science/discovery/release.py).
 

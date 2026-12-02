@@ -29,6 +29,7 @@ zero-clamp is the ``nll`` noise floor. Endpoint weights depend only on training 
 from __future__ import annotations
 
 import math
+import os as _os
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -43,7 +44,8 @@ from .cavity_kernels import (
     _floor_log_likelihood_kernel,
     _score_mode_cavity_kernel,
 )
-from .panel import FixedKSolution, log_haplotype_set_count, restricted, solution_tie_mask, state_layout
+from .panel import FixedKSolution, restricted, solution_tie_mask, state_layout, unknown_alleles
+from ..shared.misfit import cohort_law, set_code, site_frequency
 from .parameters import CavityScoreParameters
 
 __all__ = ["CavityWorkspace", "PanelScore", "score_solutions", "shared_likelihood_triples"]
@@ -69,8 +71,11 @@ def _state_geometry(k: int, config: CavityScoreParameters) -> tuple[np.ndarray, 
     kind, first, second = state_layout(k)
     n_rr = k * (k + 1) // 2
     n_states = len(kind)
-    omega = config.unknown_prior_mass
-    delta = config.double_unknown_fraction
+    # Independent copies, each unexplained with mass w (CavityScoreParameters.unknown_copy_mass): one unexplained copy
+    # with probability 2 w (1 - w), two with w^2.
+    w = float(config.unknown_copy_mass)
+    omega = 1.0 - (1.0 - w) ** 2
+    delta = w * w / omega
     base = np.empty(n_states, dtype=np.float64)
     base[:n_rr] = (1.0 - omega) * np.where(first[:n_rr] == second[:n_rr], 1.0, 2.0) / float(k * k)
     base[n_rr : n_rr + k] = omega * (1.0 - delta) / k
@@ -87,15 +92,29 @@ class CavityWorkspace:
     """
 
     def __init__(
-        self, likelihood: np.ndarray, config: CavityScoreParameters, *, threads: ThreadSource = 1, map_work=map
+        self,
+        likelihood: np.ndarray,
+        config: CavityScoreParameters,
+        *,
+        cohort: np.ndarray | None = None,
+        observed: np.ndarray | None = None,
+        threads: ThreadSource = 1,
+        map_work=map,
     ) -> None:
+        """``cohort``: float[N, L, 2] the cells' cohort homozygote shares, the unexplained copy's law
+        (science.shared.misfit); None = the uniform allele law."""
         self.config = config
         self.threads = threads
         self.map_work = map_work
         self.likelihood = np.ascontiguousarray(likelihood, dtype=np.float64)
         floor = float(config.likelihood_floor)
         self.log_likelihood = _floor_log_likelihood_kernel(self.likelihood, floor)
-        self.rw_log_likelihood, self.ww_log_emission = _build_evidence_emission_cache_kernel(self.likelihood, floor)
+        law = cohort_law(cohort, self.likelihood.shape[:2])
+        self.rw_log_likelihood, self.ww_log_emission = _build_evidence_emission_cache_kernel(self.likelihood, law, floor)
+        # The founder prior reads the same law as the unexplained copy: a row is a haplotype drawn from the cohort.
+        self.site_frequency = site_frequency(law)
+        # bool[N, L] the cells with reads (which alleles of a row its carriers determine); None = every cell.
+        self.observed = None if observed is None else np.ascontiguousarray(observed, dtype=np.bool_)
         self.shared_triple = shared_likelihood_triples(self.likelihood)
         self._geometry: dict[int, tuple] = {}
 
@@ -191,7 +210,12 @@ def score_solutions(
         total = math.fsum(float(value) for value in sample_scores)
         k = solution.k
         log_k_prior = -math.log(k) - math.log(k + 1)
-        log_set_code = -log_haplotype_set_count(n_sites, k)
+        undetermined = (
+            None
+            if workspace.observed is None
+            else unknown_alleles(scored.assignments, workspace.observed, k, tie_mask=mask)
+        )
+        log_set_code = -set_code(solution.haplotypes, workspace.site_frequency, undetermined)
         return PanelScore(
             solution=solution,
             cavity_log_predictive=total,

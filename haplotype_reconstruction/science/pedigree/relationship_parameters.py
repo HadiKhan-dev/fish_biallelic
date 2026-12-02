@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ...core.errors import SettingsError
+from ..shared.parameters import FAILURE_LENGTH, FAILURE_RATE
 
 
 @dataclass(frozen=True)
@@ -20,17 +21,23 @@ class RelationshipParameters:
     """
 
     failure_region_rate: float = field(
-        default=0.1,
+        default=FAILURE_RATE,
         metadata={
             "units": "1/Morgan",
-            "provenance": "PD28; one observed painting failure in fourteen Morgans motivates 0.1 regions per Morgan.",
+            "provenance": (
+                "PD28; the run's shared painting-failure process (science.shared.parameters.FAILURE_RATE), the one "
+                "the family phase reads for its not-a-copy state."
+            ),
         },
     )
     failure_region_length: float = field(
-        default=0.05,
+        default=FAILURE_LENGTH,
         metadata={
             "units": "Morgan",
-            "provenance": "PD28; observed painting failures span 4–8 cM, shorter than full-sib IBD0 segments.",
+            "provenance": (
+                "PD28; the run's shared painting-failure length (science.shared.parameters.FAILURE_LENGTH, 0.25 cM), "
+                "far shorter than full-sib IBD0 segments."
+            ),
         },
     )
     isolated_error: float = field(

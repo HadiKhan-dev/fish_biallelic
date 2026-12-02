@@ -1,5 +1,5 @@
-"""Expose painting emissions, state probabilities, bins and the read state's class swap and bin weights to pedigree
-and phase.
+"""Expose painting emissions, state probabilities, bins, the panel-error chain's edge table and the read state's class
+swap and bin weights to pedigree and phase.
 
 Pure numerical operations only. Transition tables and released grids are consumed
 through contracts.painting; no storage, environment or execution state enters here.
@@ -14,6 +14,7 @@ from .emissions import (
     state_alt_probabilities,
     unpack_emissions,
 )
+from .fidelity import fidelity_table
 from .read_factor import configuration_weights, donor_ratio, swap_classes
 from .read_inputs import design_weights
 from .read_operator import apply_bin, donor_arrival_weights
@@ -36,4 +37,5 @@ __all__ = [
     "donor_arrival_weights",
     "design_weights",
     "apply_bin",
+    "fidelity_table",
 ]

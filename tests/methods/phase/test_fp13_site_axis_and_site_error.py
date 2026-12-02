@@ -112,7 +112,7 @@ def test_skipped_empty_component_retains_fallback_bin_geometry_and_chain_alignme
     empty_painting = PhasePainting(
         PhaseStates(np.empty(0, dtype=np.int64), np.empty((3, 0), dtype=np.int8), ((0,), (1,), (2,)), np.empty(0), 4),
         PhaseBins(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty(0), np.array([pos0[0]], dtype=np.int64)),
-        PhaseTransitions(np.empty(0), 0.0),
+        PhaseTransitions(np.empty(0), np.full(4, 0.25), 0.0),
         np.empty((0, 4), dtype=np.int32),
         np.zeros(N, dtype=bool),
         np.empty((N, 2, 0), dtype=np.int32),

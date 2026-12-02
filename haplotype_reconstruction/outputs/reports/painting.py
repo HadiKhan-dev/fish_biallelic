@@ -475,10 +475,9 @@ MODEL_COLUMNS = (
     "Bins",
     "States",
     "ErrorCapableClasses",
-    "SwitchRatePerMorgan",
-    "ErrorEntry",
-    "ErrorExit",
-    "ErrorRunBinsKeepingLabel",
+    "ResetRatePerMorgan",
+    "ErrorShare",
+    "ErrorRunMeanBp",
     "SiteCorrelation",
     "RobustnessEpsilon",
     "EmissionDivisor",
@@ -494,10 +493,10 @@ MODEL_COLUMNS = (
     Bins: bins (1).
     States: states (1).
     ErrorCapableClasses: error capable classes (1).
-    SwitchRatePerMorgan: biological switch rate per Morgan (Morgan^-1).
-    ErrorEntry: entry probability of the copying-model error chain (1).
-    ErrorExit: exit probability of the copying-model error chain (1).
-    ErrorRunBinsKeepingLabel: 1 / ErrorExit; empty when ErrorExit is zero (bins).
+    ResetRatePerMorgan: the copying process's estimated reset rate per Morgan per track (Morgan^-1).
+    ErrorShare: the panel-error chain's stationary share of anchored track length in error runs (1).
+    ErrorRunMeanBp: the mean length of an error run that keeps its label, 1 / ((1 - share) x rate); empty without an
+        error state (bp).
     EmissionDivisor: confidence divisor per full reference window (calibrated without the read state, the fixed
         PaintingParameters.confidence_divisor with it): the strength of the release posteriors and of family phase's
         confidence-weighted emissions (1).
@@ -513,9 +512,9 @@ MODEL_COLUMNS = (
 
 def painting_model_rows(painting) -> list[tuple]:
     """One row per component with bins: the copying model painting estimated from all its samples
-    (painting.fidelity.estimate_chain): rho, the panel-error chain's entry a and exit b (ErrorRunBinsKeepingLabel =
-    1 / b, the mean length of a run that keeps its label; a at its floor 1e-6 is a boundary fit: no support for error
-    runs) and the site correlation r of the emissions' design effect."""
+    (painting.fidelity.estimate_chain): the reset rate r, the panel-error chain's stationary share and the mean length
+    of an error run that keeps its label (a share at its floor 1e-6 is a boundary fit: no support for error runs) and
+    the site correlation r of the emissions' design effect."""
     rows = []
     continuity = getattr(painting, "label_continuity", ())
     for index, component in enumerate(painting.components):
@@ -532,9 +531,9 @@ def painting_model_rows(painting) -> list[tuple]:
                 int(component.states.n_states),
                 capable,
                 float(transitions.switch_rate),
-                float(transitions.error_entry),
-                float(transitions.error_exit),
-                (1.0 / transitions.error_exit) if transitions.error_exit > 0 else None,
+                float(transitions.error_share),
+                (1.0 / ((1.0 - transitions.error_share) * transitions.error_rate))
+                if transitions.error_rate > 0 and transitions.error_share < 1 else None,
                 float(transitions.site_correlation),
                 float(painting.robustness_epsilon),
                 float(painting.emission_divisor),

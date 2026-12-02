@@ -133,7 +133,7 @@ def canonical_component_inputs(
             states.positions, states.named_alleles, states.classes, states.background_frequency, states.n_states
         ),
         PhaseBins(bins.starts, bins.stops, bins.centers, bins.edges),
-        PhaseTransitions(painted.transitions.log_same, painted.transitions.site_correlation),
+        PhaseTransitions(painted.transitions.reset, painted.transitions.destination, painted.transitions.site_correlation),
         painted.local_keys,
         painted.eligible,
         painted.labels,
@@ -397,6 +397,9 @@ def progress(file: CheckpointFile) -> dict[str, Any]:
     )
 
 
+# The solved unit's payload version: 2 adds the destination law's logs (ldest) and per-label stay/move logs (4.30).
+SOLVED_SCHEMA = 2
+
 # Persist every numerical/model field, including cached pedigree orders and
 # transition logs. Only execution callbacks and thread-local scratch are rebuilt.
 _MODEL_FIELDS = (
@@ -407,6 +410,7 @@ _MODEL_FIELDS = (
     "par",
     "lstay",
     "lmove",
+    "ldest",
     "mstay",
     "mmove",
     "ain",
@@ -455,7 +459,7 @@ def encode_unit(unit: tuple, value: Any) -> dict[str, Any]:
             state["pairings"] = [[int(p), int(b), float(g)] for p, b, g in model.pairings]
             state["pairing_moves"] = [[int(p), int(b), float(g)] for p, b, g in model.pairing_moves]
             encoded.append(dict(state=state, parameters=to_payload(model.config)))
-        return dict(schema=1, models=encoded, parents=parents)
+        return dict(schema=SOLVED_SCHEMA, models=encoded, parents=parents)
     if kind == "release":
         return dict(schema=1, releases=[[to_payload(sample) for sample in solved] for solved in value])
     # The ordinary contract codec requires string mapping keys. Restore these
@@ -477,8 +481,8 @@ def decode_unit(unit: tuple, payload: Mapping[str, Any]) -> Any:
     from ...contracts.roles import require_schema
     from ...science.phase.model import LabelModel
 
-    require_schema(payload, 1)
     kind = unit_kind(unit)
+    require_schema(payload, SOLVED_SCHEMA if kind == "solve" else 1)
     if kind == "solve":
         models = []
         for saved in payload["models"]:

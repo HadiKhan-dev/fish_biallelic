@@ -231,11 +231,20 @@ def exact_flip_gains(panel, frequencies, gl, observed, rates, unknown_mass, per_
     return out if per_sample else out.sum(axis=0)
 
 
-def log_set_count(length: int, count: int) -> float:
-    """log C(2^L, count) with exact integers (small L only)."""
-    from math import comb, log
+def row_codes(panel, site_frequency=None) -> np.ndarray:
+    """float64[K]: each row's code as a haplotype drawn from the cohort, minus the summed log probability of its
+    alleles at the sites' ALT frequencies ``site_frequency`` float[L] (None = 1/2 at every site)."""
+    panel = np.asarray(panel)
+    f = np.full(panel.shape[1], 0.5) if site_frequency is None else np.asarray(site_frequency, dtype=float)
+    return -np.where(panel == 1, np.log(f)[None, :], np.log1p(-f)[None, :]).sum(axis=1)
 
-    return log(comb(2**length, count)) if count else 0.0
+
+def set_code(panel, site_frequency=None) -> float:
+    """Code in nats of the unordered set of the panel's rows as independent draws from the cohort: the rows' codes
+    minus log K!."""
+    from math import lgamma
+
+    return float(row_codes(panel, site_frequency).sum() - lgamma(len(panel) + 1.0))
 
 
 # ---------------------------------------------------------------------------------------------------------------

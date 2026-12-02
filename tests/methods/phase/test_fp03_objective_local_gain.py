@@ -28,7 +28,7 @@ def _setup(seed, pedigree, S=3, B=6, not_copy=0.15):
     rng = np.random.default_rng(seed)
     par = np.asarray(PEDIGREES[pedigree])
     E = fb.symmetric_emissions(rng, len(par), S, B)
-    rates = fb.random_rates(rng, B)
+    rates = fb.random_rates(rng, B, S)
     model = fb.label_model(E, par, rates)
     reference = fb.Reference(E, par, rates)
     X, V = fb.random_state(rng, par, S, B, not_copy=not_copy)
@@ -133,6 +133,6 @@ def test_objective_kernel_and_row_terms_agree_on_a_large_component(rng):
     np.testing.assert_allclose(model.objective(), reference.objective(X, V), rtol=0, atol=1e-8)
     total = kernels.row_terms(
         model.E, X, V, model.par, np.arange(12, dtype=np.int64), model.lstay, model.lmove, model.mstay, model.mmove,
-        model.ain, model.astay, model.bout, model.init_copy, model.init_bottom,
+        model.ain, model.astay, model.bout, model.init_copy, model.init_bottom, model.ldest,
     ).sum()
     np.testing.assert_allclose(total, model.objective(), rtol=0, atol=1e-8)

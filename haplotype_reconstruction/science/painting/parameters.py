@@ -10,17 +10,22 @@ from ...core.ties import noise_quantum
 from ...core.errors import SettingsError
 from ..shared.copying import COPYING_RATE, PATH_DIVISOR
 
-# Copying-rate bounds (per Morgan), entry/exit probability bounds and fixed search step counts.
-# A reached estimate bound is reported, not rejected: entry at 1e-6 indicates no support
-# for error runs under this model and estimation schedule, not a test of their absence.
+# Reset-rate bounds (per Morgan), the panel-error chain's bounds (stationary error share; total rate per bp) and fixed
+# search step counts. A reached estimate bound is reported, not rejected: a share at 1e-6 indicates no support for
+# error runs under this model and estimation schedule, not a test of their absence. The total-rate bounds put its
+# inverse, the chain's length scale, between 10 bp and 100 Mb (an error run's mean length is 1 / ((1 - share) rate)).
 RATE_BOUNDS = (1e-2, 1e3)
-ENTRY_BOUNDS = (1e-6, 0.5)
-EXIT_BOUNDS = (1e-3, 0.999)
+SHARE_BOUNDS = (1e-6, 0.5)
+ERROR_RATE_BOUNDS = (1e-8, 1e-1)
 RATE_GRID_POINTS = 241
 GOLDEN_STEPS = 60
+# Deterministic starts of the panel-error M-step's local search (fidelity.fidelity_update): log-spaced total rates
+# across ERROR_RATE_BOUNDS at the previous share, beside the previous values and the moment start. At a saturated rate
+# (every edge's switch probability 1) the objective is flat in the rate, so a search from there alone cannot move.
+FIDELITY_RATE_STARTS = 8
 # Fail-fast tolerance of the copying-model EM (fidelity.estimate_chain; relative to |log-likelihood|, plus nats): an
 # update may lower the log-likelihood of the tempered emissions by at most EM_DECREASE_RELATIVE x |log-likelihood| +
-# EM_DECREASE_NATS. The emissions do not depend on (rho, a, b) and neither M-step lowers its part of the expected
+# EM_DECREASE_NATS. The emissions do not depend on (r, share, rate) and neither M-step lowers its part of the expected
 # complete-data log-likelihood, so in exact arithmetic the log-likelihood never falls; a larger fall means a
 # numerically corrupted E-step, which the fit must not return (4.23: the TroMau label-strength fits fell by 1,288 to
 # 4,204 nats per contig, 1.2e-4 to 3.9e-4 relative, and collapsed to a boundary point). Rounding: the falls of 8,700
@@ -530,9 +535,9 @@ class PaintingParameters:
     """Model constants of the painting HMM; defaults are the production values.
 
     The copying process between bins (painting/transitions.py, painting/fidelity.py) uses the contig's genetic map
-    and three parameters estimated per component from its samples (painting.fidelity.estimate_chain): the
-    ancestry-change rate rho and the panel-error chain's entry and exit probabilities a and b. The settings below
-    are their starting values and the estimation's fixed schedule, not the values used.
+    and three parameters estimated per component from its samples (painting.fidelity.estimate_chain): the reset rate r
+    of the label process and the panel-error chain's stationary share and total rate per bp. The settings below are
+    their starting values and the estimation's fixed schedule, not the values used.
 
     divisor_grid: without the read state (read_classes = 1), the candidate
         full-reference-window evidence divisors. Two strengths are chosen from it per run, from
@@ -544,13 +549,11 @@ class PaintingParameters:
     calibration_folds: without the read state, the number of held-out folds of the divisor_grid calibration; fold f
         hides the f-th of calibration_folds contiguous near-equal parts of every reference window's selected sites,
         so every window is predicted from the rest of its own data.
-    initial_switch_rate: starting value of rho, ancestry changes per Morgan per track (about two meioses since the
-        founders, an F2 homologue).
-    initial_error_entry: starting value of a, the per-edge probability that a faithful track of an anchored class
-        enters a panel-error run while keeping its label.
-    initial_error_exit: starting value of b, the per-edge probability that a panel-error run ends while its label
-        stays (1 / b bins: the mean length of a run that keeps its label).
-    estimation_iterations: EM updates of (rho, a, b), a fixed number from the fixed starting values (a truncated,
+    initial_switch_rate: starting value of r, resets per Morgan per track of the copying process (cp01's rate: about
+        two meioses since the founders, an F2 homologue).
+    (The panel-error chain starts from the run's shared tract process: science.shared.parameters.TRACT_SHARE and
+        TRACT_LENGTH_BP.)
+    estimation_iterations: EM updates of (r, share, error rate), a fixed number from the fixed starting values (a truncated,
         deterministic estimator, not a convergence test; see docs/methods/painting.md for its sensitivity).
     estimate_grid: the estimates are rounded to this step in natural-log space (2^-6: about 1.6%), so
         genotype-likelihood noise far below it changes them only at a grid boundary.
@@ -685,41 +688,12 @@ class PaintingParameters:
         metadata={
             "provenance": (
                 "Initial copying-change rate per track (per Morgan): component estimation starts at the number of "
-                "the run's copying rate (science.shared.copying). The painting's rate counts changes to another "
-                "founder, r (1 - 1/K) under the reset model, so the start shares the number, not the scale; the "
-                "estimate replaces it."
+                "the run's copying rate (science.shared.copying), the reset rate r of the painting's label process "
+                "(a reset may copy the same label); the estimate replaces it."
             ),
             "role": "state",
             "axes": (),
             "units": "Morgan^-1",
-            "dtype": "float64",
-            "stored": True,
-        },
-    )
-    initial_error_entry: float = field(
-        default=0.001,
-        metadata={
-            "provenance": (
-                "Initial faithful-to-panel-error entry probability per edge (probability); starts "
-                "component chain estimation."
-            ),
-            "role": "state",
-            "axes": (),
-            "units": "probability",
-            "dtype": "float64",
-            "stored": True,
-        },
-    )
-    initial_error_exit: float = field(
-        default=0.25,
-        metadata={
-            "provenance": (
-                "Initial panel-error exit probability per edge (probability); starts the mean "
-                "label-preserving error-run length at four bins."
-            ),
-            "role": "state",
-            "axes": (),
-            "units": "probability",
             "dtype": "float64",
             "stored": True,
         },
@@ -914,10 +888,11 @@ __all__ = [
     "ReadStateParameters",
     "EMISSION_RESCALE_BELOW",
     "RATE_BOUNDS",
-    "ENTRY_BOUNDS",
-    "EXIT_BOUNDS",
+    "SHARE_BOUNDS",
+    "ERROR_RATE_BOUNDS",
     "RATE_GRID_POINTS",
     "GOLDEN_STEPS",
+    "FIDELITY_RATE_STARTS",
     "MINIMUM_SWITCH_PROBABILITY",
     "INFORMATIVE_SPREAD",
     "VITERBI_TIE",

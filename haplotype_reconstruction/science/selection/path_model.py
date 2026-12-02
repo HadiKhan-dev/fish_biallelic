@@ -41,6 +41,7 @@ from numpy.typing import NDArray
 
 from ...core.errors import InvariantError
 from ...core.kernels import bounded_team, kernel
+from ..shared.misfit import cohort_law, site_frequency
 from .parameters import (
     CHAIN_HIGH,
     CHAIN_LOW,
@@ -120,6 +121,8 @@ class PathState(TypedDict):
     initial_copy_counts: NDArray[np.float64]
     redraw_destination_counts: NDArray[np.float64]
     flip_gains: NotRequired[NDArray[np.float64]]
+    data_flip_gains: NotRequired[NDArray[np.float64]]
+    data_conditional_flip_gains: NotRequired[NDArray[np.float64]]
     occupancy: NotRequired[NDArray[np.float64]]
     conditional_flip_gains: NotRequired[NDArray[np.float64]]
 
@@ -210,12 +213,15 @@ def _chain(product, total, ratio):
     nogil=True,
 )
 def _emission(a, b, gl):
+    # gl is a cell of PreparedBlock.gl: (g0, g1, g2, m0, m1, ww), the genotype likelihoods followed by the cell's
+    # likelihood with one unexplained copy beside a known allele 0 or 1 and with two unexplained copies
+    # (_augment_likelihoods; science.shared.misfit).
     if a < 0 and b < 0:
-        return 0.25 * gl[0] + 0.5 * gl[1] + 0.25 * gl[2]
+        return gl[5]
     if a < 0:
-        return 0.5 * (gl[b] + gl[b + 1])
+        return gl[3 + b]
     if b < 0:
-        return 0.5 * (gl[a] + gl[a + 1])
+        return gl[3 + a]
     return gl[a + b]
 
 
@@ -1498,6 +1504,23 @@ def balanced_width(samples: int, width: int) -> int:
     return min(width, max(LANE_ALIGN, -(-share // LANE_ALIGN) * LANE_ALIGN))
 
 
+def _augment_likelihoods(likelihoods, law):
+    """float64[N, L, 6]: (g0, g1, g2, m0, m1, ww) per cell: the genotype likelihoods, then the cell's likelihood with
+    one unexplained copy beside a known allele 0 (m0 = (1 - f) g0 + f g1) or 1 (m1 = (1 - f) g1 + f g2), the copy's
+    allele drawn from the cohort (ALT frequency f = q2 + q1 / 2), and with two unexplained copies (ww = the cohort
+    genotype law q . g). ``law`` float64[N, L, 2] the cells' homozygote shares (q0, q2) (science.shared.misfit.cohort_law)."""
+    q0, q2 = law[..., 0], law[..., 1]
+    q1 = np.maximum(0.0, 1.0 - q0 - q2)
+    f = q2 + 0.5 * q1
+    g0, g1, g2 = likelihoods[..., 0], likelihoods[..., 1], likelihoods[..., 2]
+    out = np.empty((*likelihoods.shape[:2], 6), dtype=np.float64)
+    out[..., :3] = likelihoods
+    out[..., 3] = (1.0 - f) * g0 + f * g1
+    out[..., 4] = (1.0 - f) * g1 + f * g2
+    out[..., 5] = q0 * g0 + q1 * g1 + q2 * g2
+    return out
+
+
 class PreparedBlock:
     """Data-only tables of one block's copying model, shared by every score and fit of a block
     search: GLs and observation mask at the discovery sites, redraw probabilities between
@@ -1511,10 +1534,13 @@ class PreparedBlock:
         redraw_rate: float,
         unknown_mass: float,
         *,
+        cohort: NDArray[np.float64] | None = None,
         threads: int | Callable[[], int] = 1,
         lane_width: int | None = None,
         block_id: str = "",
     ) -> None:
+        # ``cohort``: float[N, L, 2] the cells' cohort homozygote shares, the unexplained copy's law
+        # (science.shared.misfit); None = the uniform allele law.
         self.block_id = block_id
         # An int, or the caller's live share re-read at each lane boundary (a block that started on one thread
         # beside hundreds of siblings grows as they finish; lane results do not depend on the count).
@@ -1522,7 +1548,14 @@ class PreparedBlock:
         self.lane_width = lane_width
         # Borrow the block's already private, neutralised evidence. Freeze our
         # views, preserving the caller's flags; no copying-model kernel writes it.
-        self.gl = np.asarray(likelihoods, dtype=np.float64, order="C").view()
+        law = cohort_law(cohort, np.shape(likelihoods)[:2])
+        self.gl = _augment_likelihoods(np.asarray(likelihoods, dtype=np.float64, order="C"), law)
+        # The founder prior reads the same law (science.shared.misfit): a row is a haplotype drawn from the cohort.
+        # site_frequency float64[L]; prior_log_odds float64[L] = log f - log(1 - f), the gain of an allele 0 -> 1.
+        self.site_frequency = site_frequency(law)
+        self.prior_log_odds = np.log(self.site_frequency) - np.log1p(-self.site_frequency)
+        for array in (self.site_frequency, self.prior_log_odds):
+            array.flags.writeable = False
         self.observed = np.asarray(observed, dtype=np.bool_, order="C").view()
         self.unknown_mass = float(unknown_mass)
         self.rates = -np.expm1(-float(redraw_rate) * np.asarray(intervals_morgans, dtype=np.float64))
@@ -1650,8 +1683,10 @@ class PathWorkspace:
 
     def state(self, panel: NDArray[np.int64], frequencies: NDArray[np.float64], level: int = EXACT) -> PathState:
         """log_likelihood (sum over samples), initial_copy_counts and redraw_destination_counts
-        (S) at every level; flip_gains (expected complete-emission gains, K x L) and occupancy
-        (S, L) from FLIPS; conditional_flip_gains (exact one-bit gains, K x L) at EXACT."""
+        (S) at every level; flip_gains (expected complete-emission gains plus the founder prior's change, K x L),
+        data_flip_gains (the emission part alone) and occupancy (S, L) from FLIPS; conditional_flip_gains (exact
+        one-bit gains plus the prior's change, K x L) and data_conditional_flip_gains (the exact data gains alone) at
+        EXACT."""
         frequencies = np.asarray(frequencies, dtype=np.float64)
         if (
             self.cached is not None
@@ -1697,10 +1732,13 @@ class PathWorkspace:
         state: PathState = dict(
             log_likelihood=float(likelihoods.sum()), initial_copy_counts=initial, redraw_destination_counts=destinations
         )
+        # A flip's gain includes the founder prior: flipping allele h of a row at site l changes its row code by
+        # (1 - 2 h) (log f - log(1 - f)), so an allele the data do not determine moves to the cohort's more frequent one.
+        prior = (1.0 - 2.0 * np.asarray(panel, dtype=np.float64)) * self.prepared.prior_log_odds[None, :]
         if level >= FLIPS:
-            state.update({"flip_gains": gains[0], "occupancy": occupancy})
+            state.update({"flip_gains": gains[0] + prior, "data_flip_gains": gains[0], "occupancy": occupancy})
         if level >= EXACT:
-            state.update({"conditional_flip_gains": gains[1]})
+            state.update({"conditional_flip_gains": gains[1] + prior, "data_conditional_flip_gains": gains[1]})
         self.panel, self.frequencies = np.array(panel, copy=True), frequencies.copy()
         self.cached, self.cached_level = state, level
         return state

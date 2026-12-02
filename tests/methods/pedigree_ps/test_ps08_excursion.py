@@ -36,7 +36,7 @@ def _component_with_counts():
 def test_strength_follows_the_smaller_adjacent_count(support):
     comp, counts = _component_with_counts()
     p = projection.project(comp, source_gap_support_sites=support, bridge_tolerance=2e-13,
-                           bridge_max_iterations=128, reverse=False)
+                           bridge_max_iterations=128, reverse=False, failure_rate=0.0, failure_length=0.0025)
     adjacent = np.minimum(counts[:-1], counts[1:])
     expected = comp.selector_switch_probability * (1 - np.minimum(1.0, adjacent / support))
     # a product of two doubles: equal to rounding
@@ -48,7 +48,7 @@ def test_strength_follows_the_smaller_adjacent_count(support):
 def test_nonpositive_support_disables_the_excursion(support):
     comp, _ = _component_with_counts()
     p = projection.project(comp, source_gap_support_sites=support, bridge_tolerance=2e-13,
-                           bridge_max_iterations=128, reverse=False)
+                           bridge_max_iterations=128, reverse=False, failure_rate=0.0, failure_length=0.0025)
     assert not np.any(p.excursion)  # exactly zero by construction
 
 

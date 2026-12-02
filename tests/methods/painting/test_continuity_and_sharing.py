@@ -10,7 +10,6 @@ from numpy.testing import assert_allclose, assert_array_equal
 from haplotype_reconstruction.contracts.painting import TrackStatus
 from haplotype_reconstruction.contracts.pair_sharing import PairSharing, contig_pair_lengths
 from haplotype_reconstruction.outputs.reports.pair_sharing import pair_frame
-from haplotype_reconstruction.science.painting.fidelity import ChainModel
 from haplotype_reconstruction.science.painting.label_continuity import _add_transposition_gains, relabel_component
 from haplotype_reconstruction.stages.painting.compute import paint_chromosome
 from haplotype_reconstruction.stages.painting.tasks import _Progress
@@ -33,7 +32,8 @@ def _exchange(cut=30, *, fixed_homologue=False):
     cohort = pb.flat_cohort(*dosage.shape)
     panel = pb.make_panel(scrambled, positions=100_000 * np.arange(1, 61), offsets=(0, cut))
     parameters = pb.config(snps_per_bin=5, reference_snps_per_bin=10)
-    model = ChainModel(4.0, 0.001, 0.5, 0.0, np.full(11, 0.08))
+    # 11 bin edges at change probability 0.08 (uniform destination law), panel-error entry 0.001 and exit 0.5
+    model = pb.chain_model(np.full(11, 0.08), 0.001, 0.5, alleles.shape[0] + 1, rate=4.0)
     return panel, pb.evidence(gl, seen, cohort), alleles, parameters, model
 
 
@@ -176,7 +176,7 @@ def test_reference_painting_uses_fine_row_maps_and_its_own_binning_model():
         component, = painting.components
         assert component.bins.n_bins == bins
         assert_array_equal(component.panel.inference, alleles)
-    assert (len(fine_models[0].theta), len(reference_models[0].theta)) == (11, 5)
+    assert (len(fine_models[0].transition), len(reference_models[0].transition)) == (11, 5)
 
 
 @pytest.mark.method_unit("pr20")
@@ -201,3 +201,82 @@ def test_pair_sharing_counts_both_copies_and_weights_the_worst_track_by_morgans(
     assert tuple(frame[["SampleA", "SampleB"]].iloc[0]) == ("s1", "s0")
     assert_allclose(frame[["IBD0", "IBD1", "IBD2", "Coverage"]].iloc[0], [1 / 6, 1 / 3, 1 / 2, 6 / 21],
                     atol=1e-10, rtol=0)
+
+
+@pytest.mark.method_unit("pr16")
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_link_messages_are_the_dense_max_product_messages_under_the_stationary_prior(seed):
+    """Sol R3 #3: the screen's forward message into a bin is the best score of the paths before it, from the chain's
+    stationary prior (log pi_i + log pi_j), and its backward message the best continuation; both centred, so the
+    test compares them up to one constant per bin and sample."""
+    import itertools
+
+    from haplotype_reconstruction.science.painting.label_continuity import _link_messages
+    from haplotype_reconstruction.science.painting.transitions import track_transition
+
+    rng = np.random.default_rng(seed)
+    n_states, n_bins = 3, 4
+    destination = rng.dirichlet(np.full(n_states, 2.0))
+    track = track_transition(rng.uniform(0.05, 0.4, size=n_bins - 1), destination)
+    log_stay, log_move = np.log(track[:, 0, :]), np.log(track[:, 1, :])
+    emissions = rng.normal(0.0, 2.0, size=(2, n_states * n_states, n_bins))
+    slot_of_bin = np.arange(n_bins, dtype=np.int64)
+    forward, backward = _link_messages(np.ascontiguousarray(emissions), np.ascontiguousarray(log_stay),
+                                       np.ascontiguousarray(log_move), n_states, slot_of_bin, n_bins,
+                                       np.log(destination))
+
+    def single(edge, a, b):
+        return log_stay[edge, b] if a == b else log_move[edge, b]
+
+    def pair(edge, x, y):
+        return single(edge, x // n_states, y // n_states) + single(edge, x % n_states, y % n_states)
+
+    prior = np.log(np.outer(destination, destination)).ravel()
+    states = range(n_states * n_states)
+    for sample in range(2):
+        for b in range(n_bins):
+            want_f = np.full(n_states * n_states, -np.inf)
+            want_b = np.full(n_states * n_states, -np.inf)
+            for path in itertools.product(states, repeat=n_bins):
+                head = prior[path[0]] + sum(emissions[sample, path[t], t] for t in range(b)) + sum(
+                    pair(t, path[t], path[t + 1]) for t in range(b))
+                want_f[path[b]] = max(want_f[path[b]], head)
+                tail = sum(pair(t, path[t], path[t + 1]) + emissions[sample, path[t + 1], t + 1]
+                           for t in range(b, n_bins - 1))
+                want_b[path[b]] = max(want_b[path[b]], tail)
+            # centred messages: equal up to one constant per bin (max-product sums of tens of terms: 1e-9)
+            got_f, got_b = forward[sample, b], backward[sample, b]
+            assert_allclose(got_f - got_f.max(), want_f - want_f.max(), rtol=0, atol=1e-9)
+            assert_allclose(got_b - got_b.max(), want_b - want_b.max(), rtol=0, atol=1e-9)
+
+
+@pytest.mark.method_unit("pr19")
+def test_painting_and_its_summary_round_trip_through_the_stage_records(tmp_path):
+    """Sol R4 #1-#2: the writer's payload versions are the readers' (one constant per payload in the contract): a
+    painting and its summary written by the stage load back at the same identity, through records.load and the
+    checked product readers, and a payload of another version is refused."""
+    from haplotype_reconstruction.contracts.painting import (
+        PAINTING_SCHEMA, PAINTING_SUMMARY_SCHEMA, painting_from_payload, painting_to_payload,
+    )
+    from haplotype_reconstruction.contracts.payload import to_payload
+    from haplotype_reconstruction.core.errors import InputError
+    from haplotype_reconstruction.science.painting.diagnostics import summarise
+    from haplotype_reconstruction.stages.painting import records
+
+    panel, source, _, parameters, _ = _exchange()
+    painting = _paint(panel, source, parameters, batch_samples=8)
+    summary = summarise(painting)
+    file = CheckpointFile(tmp_path / "c1.ckpt", name="c1", kind="contig")
+    records.write(file, "painting-identity", painting, summary)
+    loaded = records.load(file, "painting-identity", emissions=False)
+    assert loaded is not None and loaded.schema == PAINTING_SCHEMA and summary.schema == PAINTING_SUMMARY_SCHEMA
+    assert loaded.sample_ids == painting.sample_ids and len(loaded.components) == len(painting.components)
+    product = records.Reader("painting-identity", "painting")
+    assert product.schema == PAINTING_SCHEMA
+    summary_reader = records.Reader("painting-identity", "summary", key=records.SUMMARY, schema=PAINTING_SUMMARY_SCHEMA)
+    decoded = summary_reader.decode(dict(to_payload(summary)))
+    assert decoded.schema == PAINTING_SUMMARY_SCHEMA
+    stale = dict(painting_to_payload(painting))
+    stale["schema"] = PAINTING_SCHEMA - 1
+    with pytest.raises(InputError):
+        painting_from_payload(stale)

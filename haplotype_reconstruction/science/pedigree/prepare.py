@@ -319,7 +319,7 @@ def _prepare_component(
             counts += _informative_counts(values, seen, np.arange(len(selected), dtype=np.int64), INFORMATIVE_GL_SPREAD)
             del values, seen
         available = counts >= 1
-    transition = HammingTransition(*painted.transitions.probabilities())
+    transition = HammingTransition(painted.transitions.reset, painted.transitions.destination)
     # Which parental homologue is transmitted changes between adjacent bin centres when an odd number of
     # crossovers falls between them: one meiosis's Haldane recombination fraction, kept within [floor, 1/2].
     theta = np.clip(
@@ -328,8 +328,10 @@ def _prepare_component(
         0.5,
     )
     named_alleles = np.ascontiguousarray(states.named_alleles[:, chosen])
+    background_frequency = np.ascontiguousarray(np.asarray(states.background_frequency, dtype=np.float64)[chosen])
     markers = read_sources.MarkerInputs(
-        state_alt=projection.marker_state_alt(named_alleles), gl=gl, observed=observed,
+        state_alt=projection.marker_state_alt(named_alleles, background_frequency),
+        gl=gl, observed=observed,
         site=np.asarray(chosen, dtype=np.int64), bin_sizes=bin_sizes,
     )
     laws, reads = _source_laws(
@@ -359,6 +361,16 @@ def _prepare_component(
             None if painted.label_error is None else np.ascontiguousarray(painted.label_error, dtype=np.float32)
         ),
         child_reads=reads,
+        background_frequency=background_frequency,
+        # the painting's estimated panel-error chain (a sample's copy locally not its row's), per bin edge in bp
+        panel_error_share=float(painted.transitions.error_share),
+        panel_error_edges=np.ascontiguousarray(
+            painting_hmm.fidelity_table(
+                np.diff(np.asarray(bins.centers, dtype=np.float64)),
+                float(painted.transitions.error_share),
+                float(painted.transitions.error_rate),
+            )[:, [0, 1], [1, 0]]
+        ),
     )
 
 

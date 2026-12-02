@@ -5,13 +5,15 @@ scientific bounds on the number of founders; generator sizes bound how many prop
 kind a search step fits, and their truncation is reported.
 
 Terminology: an *unknown copy* is a sample chromosome copy that no panel row explains
-(assignment sentinel K); its allele is chosen freely per site at a fixed penalty.
+(assignment sentinel K); its allele at a site is drawn from the cohort (science.shared.misfit).
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+
+from ..shared.parameters import UNEXPLAINED_COPY_MASS
 
 import numpy as np
 
@@ -22,7 +24,8 @@ from ...core.ties import tie_quantum
 class FixedKModelParameters:
     """The hard fixed-K factorisation H (K binary rows) x A (each sample's unordered row pair).
 
-    unknown_copy_penalty: nats charged per unknown copy at every observed site (lambda).
+    unknown_copy_mass: the stationary probability that a copy is unexplained (w): a state pays
+        PATH_DIVISOR x log((1 - w) / (K w)) per unknown copy where it begins.
     snps_per_bin: sites per bin of the switching Viterbi cost (one bin per site when a block has
         at most this many discovery sites).
     A switch of a sample's diploid state between adjacent bins costs the copying process's cost of a change at the
@@ -30,13 +33,13 @@ class FixedKModelParameters:
     max_iterations: coordinate-descent iterations (A step + H step) per fit.
     """
 
-    unknown_copy_penalty: float = field(
-        default=0.5,
+    unknown_copy_mass: float = field(
+        default=UNEXPLAINED_COPY_MASS,
         metadata={
-            "units": "nats per unknown copy per observed site",
+            "units": "probability per copy",
             "provenance": (
-                "Penalty for an unexplained sample copy at an observed site (nats per copy per "
-                "site); allows evidence unsupported by a panel row."
+                "The run's mass of an unexplained copy (science.shared.parameters.UNEXPLAINED_COPY_MASS): a state "
+                "pays the copy's prior odds against a row where it begins (fixed_k.workspace.unknown_entry)."
             ),
         },
     )
@@ -67,9 +70,9 @@ class CavityScoreParameters:
     """Fixed-assignment leave-one-sample-out mean-field cavity score of one panel.
 
     state_concentration: Dirichlet concentration of the diploid-state prior.
-    unknown_prior_mass: prior mass of the states with an unknown copy (row-unknown and
-        unknown-unknown).
-    double_unknown_fraction: share of that mass on the unknown-unknown state.
+    unknown_copy_mass: prior probability that a sample copy is unexplained by the panel (the run's mass of an
+        unexplained copy, science.shared.parameters); a sample's two copies are independent, so one is unexplained
+        with probability 2 w (1 - w) and both with w^2.
     mean_field_max_iterations, mean_field_tolerance: per held-out site solve (three starts).
     likelihood_floor: lower bound of a genotype likelihood before its logarithm.
     """
@@ -84,23 +87,13 @@ class CavityScoreParameters:
             ),
         },
     )
-    unknown_prior_mass: float = field(
-        default=0.02,
+    unknown_copy_mass: float = field(
+        default=UNEXPLAINED_COPY_MASS,
         metadata={
-            "units": "prior mass omega of states with an unknown copy",
+            "units": "probability per copy",
             "provenance": (
-                "Prior mass on row-unknown and unknown-unknown states (probability); permits "
-                "copies unexplained by the fitted rows."
-            ),
-        },
-    )
-    double_unknown_fraction: float = field(
-        default=0.25,
-        metadata={
-            "units": "share delta of omega on (U,U)",
-            "provenance": (
-                "Share of unknown-state mass placed on the unknown-unknown state (fraction); "
-                "divides that prior mass between one and two unknown copies."
+                "The run's mass of an unexplained copy (science.shared.parameters.UNEXPLAINED_COPY_MASS); the two "
+                "copies of a sample are independent."
             ),
         },
     )
@@ -294,7 +287,7 @@ class ResidualBirthParameters:
 
 @dataclass(frozen=True)
 class ReleaseRuleParameters:
-    """Raw-discovery allele release (release.py): a founder allele is released when its capped
+    """Raw-discovery allele release (release.py): a founder allele is released when its
     fixed-assignment pseudo-probability reaches ``min_call_probability`` and at least
     ``min_supporters`` informative samples (of either direction) carry the founder there."""
 
@@ -303,7 +296,7 @@ class ReleaseRuleParameters:
         metadata={
             "units": "pseudo-probability",
             "provenance": (
-                "Minimum capped fixed-assignment allele pseudo-probability (probability); with "
+                "Minimum fixed-assignment allele pseudo-probability (probability); with "
                 "carrier support, gates raw-discovery allele release."
             ),
         },

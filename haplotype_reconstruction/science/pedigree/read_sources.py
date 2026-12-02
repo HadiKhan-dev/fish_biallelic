@@ -12,7 +12,8 @@ the bin's structured read product (painting.read_operator): it carries the class
 the bin's sites to the class at its last site; the first bin starts from the class law at the component's first
 selected site. An ordered v with v1 > v2 reads the unordered pair's matrix with both class indices permuted by J
 (read_factor.swap_classes), so the chain is invariant under the homologue relabelling (a, b, c) <-> (b, a, J c). The
-diplotype prior of the first bin is uniform; it leaves out the painting's panel-error state, so the chain is not the
+diplotype prior of the first bin is the copying process's stationary law, the destination law on each homologue
+(BACKGROUND at the unexplained copy's mass); it leaves out the painting's panel-error state, so the chain is not the
 marginal of the painting's own chain. Without read state (C = 1, M = 1, l = 0) it is the scalar chain.
 
 Exact forward-backward per sample: the backward class vectors beta_b(u, c) (_backward, max-normalised per bin), then
@@ -149,7 +150,7 @@ def batch_laws(
 
     ``emissions`` float64 [n, S*S, B] the tempered log bin emissions (ordered pair first * S + second); ``read`` the
     batch's read state (None: C = 1), ``sites`` its per-site parts (needed with ``read``). Samples without
-    ``available`` evidence keep the uniform chain (no read state, zero emissions). Raises
+    ``available`` evidence keep the prior chain (no read state, zero emissions: stationary at the destination law). Raises
     SourceInferenceError (original sample index ``sample_offset`` + i) when an available sample loses all mass."""
     candidates, diplotypes, bins = emissions.shape
     states = int(round(math.sqrt(diplotypes)))
@@ -176,12 +177,11 @@ def batch_laws(
     classes = initial.shape[1]
     pair_index = _pair_index(states, read_log.shape[1])
     bin_args = (emission, read_matrix, read_log, pair_index, perm, available)
-    same = _writable(transition.same, np.float64)
-    one = _writable(transition.one_change, np.float64)
-    two = _writable(transition.two_changes, np.float64)
+    move = _writable(transition.move(), np.float64)
+    keep = _writable(transition.keep(), np.float64)
     beta = np.empty((candidates, bins, classes, states, states), dtype=np.float64)
     failed = np.full(candidates, -1, dtype=np.int64)
-    valid = _backward(*bin_args, same, one, two, beta, failed)
+    valid = _backward(*bin_args, move, keep, beta, failed)
     _raise_lost(valid, failed, sample_offset, component_index, "candidate source chain lost all supported mass",
                 sample_rows)
     pair_first, pair_second = pair_features(states)
@@ -196,8 +196,8 @@ def batch_laws(
     entering = np.empty((candidates, bins, classes, states), dtype=np.float64)
     failed[:] = -1
     valid = _oriented(
-        *bin_args, initial, same, one, two,
-        _writable(selector, np.float64), beta, pair_first, pair_second, out["pair_mass"], out["pi"],
+        *bin_args, initial, move, keep,
+        _writable(selector, np.float64), _writable(transition.destination, np.float64), beta, pair_first, pair_second, out["pair_mass"], out["pi"],
         out["diagonal_flow"], out["outgoing_flow"], out["incoming_flow"], background_law, entering, failed,
     )
     _raise_lost(valid, failed, sample_offset, component_index, "transmission-oriented source propagation lost mass",

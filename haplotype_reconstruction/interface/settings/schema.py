@@ -455,8 +455,10 @@ class SimulationReadsSection:
         "uniform", "str",
         "Pattern of the injected outliers: uniform; heterogeneous (each sample heavy with probability about one in "
         "ten, at ten times the others' rate r / 1.9; the cohort mean is the rate only when a tenth is heavy; rate at "
-        "most 0.19); clustered (runs of five consecutive sites); misspecified (half forced heterozygous).",
-        ("uniform", "heterogeneous", "clustered", "misspecified"),
+        "most 0.19); clustered (runs of five consecutive sites); misspecified (half forced heterozygous); stretch "
+        "(unexplained stretches of one homologue: geometric runs of 200 sites on average whose alleles are drawn from "
+        "the cohort's allele frequencies; the rate is the share of each homologue inside one).",
+        ("uniform", "heterogeneous", "clustered", "misspecified", "stretch"),
     )
     allele_misread: float = setting(
         0.0, "float",

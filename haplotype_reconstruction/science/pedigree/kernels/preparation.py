@@ -132,8 +132,7 @@ OVERLOADS = {
             types.Array(types.int64, 2, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             _B1,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 5, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
@@ -149,14 +148,18 @@ OVERLOADS = {
         (
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.float64,
-            types.float64,
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.float64,
             types.float64,
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+        ),
+    ),
+    "read_source_kernels._leave_one_out": (
+        (
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
         ),
     ),
     "read_source_kernels._exclusion_sums": (
@@ -173,7 +176,7 @@ OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             _B1,
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
@@ -201,15 +204,10 @@ OVERLOADS = {
         types.Array(types.float64, 1, "C"),
         types.float64,
     ),),
-    "sources._hamming_contract": (
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.float64,
-            types.float64,
-            types.float64,
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
+    "sources.reset_backward": (
+        (types.Array(types.float64, 2, "C", readonly=False), types.Array(types.float64, 1, "C", readonly=False), types.float64, types.Array(types.float64, 2, "C", readonly=False), types.Array(types.float64, 1, "C", readonly=False), types.Array(types.float64, 1, "C", readonly=False)),
+    ),
+    "sources.reset_forward": (
+        (types.Array(types.float64, 2, "C", readonly=False), types.Array(types.float64, 1, "C", readonly=False), types.float64, types.Array(types.float64, 2, "C", readonly=False), types.Array(types.float64, 1, "C", readonly=False), types.Array(types.float64, 1, "C", readonly=False)),
     ),
 }

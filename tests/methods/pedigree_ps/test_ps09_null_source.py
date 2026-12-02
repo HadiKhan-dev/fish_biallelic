@@ -18,14 +18,13 @@ pytestmark = pytest.mark.method_unit("ps09")
 
 def _projection(comp):
     return projection.project(comp, source_gap_support_sites=1, bridge_tolerance=2e-13, bridge_max_iterations=128,
-                              reverse=False)
+                              reverse=False, failure_rate=0.0, failure_length=0.0025)
 
 
-def _terms(comp, p, same=None, one=None, two=None, prior=1.0):
+def _terms(comp, p, keep=None, prior=1.0):
     tr = comp.transition
     return forward.ChildTerms(p, comp.genotype_likelihoods, comp.observed, comp.selector_switch_probability,
-                              tr.same if same is None else same, tr.one_change if one is None else one,
-                              tr.two_changes if two is None else two, prior)
+                              tr.keep() if keep is None else keep, prior)
 
 
 @pytest.mark.parametrize("prior", [1.0, 0.25, 7.0])
@@ -53,16 +52,16 @@ def test_frequency_does_not_read_the_childs_own_row():
 
 
 def test_kernel_coefficients_and_uniform_limit():
-    """diagonal = (1 - theta)(same + (S - 1) one) + theta / S and off = (1 - theta)(one + (S - 1) two) + theta / S;
-    with a uniform frequency the step is the symmetric kernel (rows summing to diagonal + (S - 1) off = 1)."""
+    """The slot keeps its state with persistence (1 - theta)(1 - reset) (no selector switch, no copying reset):
+    diagonal - off = persistence and off = (1 - persistence) / S; with a uniform frequency the step is the symmetric
+    kernel (rows summing to diagonal + (S - 1) off = 1)."""
     comp = B.component(6, n=4, states=4, bins=5)
     p = _projection(comp)
     t = _terms(comp, p)
     tr, theta, s = comp.transition, comp.selector_switch_probability, 4
-    np.testing.assert_allclose(t.null_diagonal[0], (1 - theta) * (tr.same + (s - 1) * tr.one_change) + theta / s,
-                               rtol=1e-9, atol=0)
-    np.testing.assert_allclose(t.null_off[0], (1 - theta) * (tr.one_change + (s - 1) * tr.two_changes) + theta / s,
-                               rtol=1e-9, atol=0)
+    persistence = (1 - theta) * (1 - np.asarray(tr.reset))
+    np.testing.assert_allclose(t.null_off[0], (1 - persistence) / s, rtol=1e-9, atol=0)
+    np.testing.assert_allclose(t.null_diagonal[0], persistence + (1 - persistence) / s, rtol=1e-9, atol=0)
     np.testing.assert_allclose(t.null_diagonal + (s - 1) * t.null_off, 1.0, rtol=0, atol=1e-10)
     current = np.random.default_rng(0).uniform(size=(s, s))
     out = np.empty_like(current)
@@ -73,21 +72,19 @@ def test_kernel_coefficients_and_uniform_limit():
 
 
 def test_negative_persistence_raises():
-    """A copying kernel that prefers a specific other state to staying (two > one with same = one = 0) is refused."""
+    """A copying kernel that prefers a specific other state to staying (a negative keep weight) is refused."""
     comp = B.component(7, n=3, states=3, bins=3)
     p = _projection(comp)
-    zero = np.zeros(2)
     with pytest.raises(InvariantError, match="null source"):
-        _terms(comp, p, same=zero, one=zero, two=np.full(2, 0.25))
+        _terms(comp, p, keep=np.full(2, -0.5))
 
 
 def test_rounding_negative_persistence_saturates_to_the_uniform_kernel():
-    """A memoryless copying kernel (same = one = two = 1/S^2) has keep = 0 up to rounding; after construction the
+    """A memoryless copying kernel (every track resets) has keep = 0 up to rounding; after construction the
     persistence is never negative and M0 is the redraw-only chain."""
     comp = B.component(8, n=4, states=3, bins=4)
     p = _projection(comp)
-    flat = np.full(3, 1.0 / 9)
-    t = _terms(comp, p, same=flat, one=flat, two=flat)
+    t = _terms(comp, p, keep=np.full(3, -1e-18))  # a rounding-level negative keep
     assert np.all(t.null_diagonal - t.null_off >= 0.0)
     np.testing.assert_allclose(t.null_diagonal - t.null_off, 0.0, rtol=0, atol=1e-10)
     zero = read_score.component_m0(p, t, np.ones(4, bool), lambda: None)

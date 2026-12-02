@@ -1,9 +1,10 @@
-"""LS03: the regularised selection objective J (dictionary code, K prior, frequency shrinkage).
+"""LS03: the regularised selection objective J (description code, K prior, frequency shrinkage).
 
 Spec (docs/methods/selection.md#ls03 and objective.py): J = log likelihood + regularizer with
-regularizer = -log C(2^L, free) - claimed_code - log K - log(K + 1) + (1/K) sum_a log(K f_a); at fixed count without
-context the dictionary term is constant; different counts or claimable context rows are compared by the full
-selection objective, a likelihood gain alone being insufficient.
+regularizer = -description - log K - log(K + 1) + (1/K) sum_a log(K f_a); without context the description is the code
+of the panel's rows as an unordered set of haplotypes drawn from the cohort (their alleles under the block's cohort
+ALT frequencies, minus log K!); different counts or claimable context rows are compared by the full selection
+objective, a likelihood gain alone being insufficient.
 """
 
 import math
@@ -25,15 +26,8 @@ from haplotype_reconstruction.science.selection.search import search_panel
 pytestmark = pytest.mark.method_unit("ls03")
 
 
-def _formula(k, length, frequencies, free=None, claimed=0.0):
-    free = k if free is None else free
-    return (
-        -B.log_set_count(length, free)
-        - claimed
-        - math.log(k)
-        - math.log(k + 1)
-        + sum(math.log(k * f) for f in frequencies) / k
-    )
+def _formula(k, frequencies, description):
+    return -description - math.log(k) - math.log(k + 1) + sum(math.log(k * f) for f in frequencies) / k
 
 
 @pytest.mark.parametrize("seed", range(4))
@@ -42,26 +36,38 @@ def test_regularizer_matches_the_documented_formula(seed):
     k, length = int(rng.integers(1, 6)), int(rng.integers(3, 12))
     panel = B.distinct_rows(rng, k, length)
     f = rng.dirichlet(np.ones(k))
-    # Sums of a few logs of O(10): 1e-12 relative is far above rounding, far below any meaningful nats.
-    np.testing.assert_allclose(regularizer(panel, f), _formula(k, length, f), rtol=1e-9)
-    free, claimed = int(rng.integers(0, k + 1)), float(rng.uniform(0, 5))
-    np.testing.assert_allclose(regularizer(panel, f, free, claimed), _formula(k, length, f, free, claimed), rtol=1e-9)
+    # Sums of a few logs of O(10): 1e-9 relative is far above rounding, far below any meaningful nats.
+    fair = k * length * math.log(2.0) - math.lgamma(k + 1.0)  # every allele a fair coin, the set unordered
+    np.testing.assert_allclose(regularizer(panel, f), _formula(k, f, fair), rtol=1e-9)
+    site_frequency = rng.uniform(0.05, 0.95, length)
+    np.testing.assert_allclose(
+        regularizer(panel, f, site_frequency=site_frequency), _formula(k, f, B.set_code(panel, site_frequency)), rtol=1e-9
+    )
+    description = float(rng.uniform(0, 50))  # a context description is taken as given
+    np.testing.assert_allclose(regularizer(panel, f, description), _formula(k, f, description), rtol=1e-9)
 
 
-def test_fixed_count_dictionary_term_is_constant_and_shrinkage_centred_at_uniform():
+def test_description_reads_the_cohort_law_and_shrinkage_is_centred_at_uniform():
     rng = np.random.default_rng(1)
     k, length = 4, 10
     a, b = B.distinct_rows(rng, k, length), B.distinct_rows(rng, k, length)
     assert not np.array_equal(a, b)
     f = rng.dirichlet(np.ones(k))
-    # Without context the regularizer reads only K, L and f: equal for any two panels of one shape.
-    assert regularizer(a, f) == regularizer(b, f)  # the same arithmetic on the same numbers (exact)
-    assert coded_regularizer(a, f, None) == regularizer(a, f)
+    # Under the fair allele law every row costs L log 2: two panels of one shape have one description.
+    np.testing.assert_allclose(regularizer(a, f), regularizer(b, f), rtol=1e-9)
+    assert coded_regularizer(a, f, None) == regularizer(a, f)  # the same call (exact)
     uniform = np.full(k, 1.0 / k)
     shrinkage = regularizer(a, f) - regularizer(a, uniform)
     assert shrinkage < 0.0  # Jensen: (1/K) sum log(K f) <= 0, with equality only at uniform
+    np.testing.assert_allclose(regularizer(a, uniform), -B.set_code(a) - math.log(k) - math.log(k + 1), rtol=1e-9)
+    # Under a cohort law a row of common alleles is cheaper than a row of rare ones, by the summed log odds.
+    site_frequency = np.full(length, 0.9)
+    common, rare = np.ones((1, length), dtype=np.int64), np.zeros((1, length), dtype=np.int64)
+    one = np.ones(1)
+    difference = regularizer(common, one, site_frequency=site_frequency) - regularizer(rare, one, site_frequency=site_frequency)
+    np.testing.assert_allclose(difference, length * math.log(0.9 / 0.1), rtol=1e-9)
     np.testing.assert_allclose(
-        regularizer(a, uniform), -B.log_set_count(length, k) - math.log(k) - math.log(k + 1), rtol=1e-9
+        coded_regularizer(a, f, None, site_frequency), regularizer(a, f, site_frequency=site_frequency), rtol=1e-9
     )
 
 
@@ -71,11 +77,13 @@ def test_selection_objective_uses_the_context_code():
     prepared = B.prepared(d["gl"], d["observed"], B.intervals(rng, 10))
     fit = fit_fixed(d["founders"], None, prepared, PathSearchParameters())
     assert selection_objective(fit, None) == fit.objective  # the fit's own objective without context (same float)
-    # A context founder equal to one panel row claims it: that row is coded by reference (edit code 0), not free.
+    # A context founder equal to one panel row claims it: that row is coded by reference (edit code 0); the other
+    # row is free and pays its own code (10 fair alleles, one free row: no ordering term).
     context = ContextFounders(fit.panel[:1].copy())
-    _claimed, free, code = context.claims(fit.panel)
-    assert (free, code) == (1, 0.0)
-    expected = fit.log_likelihood + regularizer(fit.panel, fit.frequencies, 1, 0.0)
+    _claimed, free, description = context.claims(fit.panel)
+    assert free == 1
+    np.testing.assert_allclose(description, 10 * math.log(2.0), rtol=1e-9)
+    expected = fit.log_likelihood + regularizer(fit.panel, fit.frequencies, description)
     np.testing.assert_allclose(selection_objective(fit, context), expected, rtol=1e-9)
     assert selection_objective(fit, context) > fit.objective  # one dictionary row fewer to pay
 

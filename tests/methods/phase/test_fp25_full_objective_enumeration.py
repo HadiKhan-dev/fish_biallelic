@@ -27,7 +27,7 @@ ATOL = 1e-9
 def test_block_path_is_a_maximum_of_the_full_objective_over_every_block_path(seed, sample, reverse):
     rng = np.random.default_rng(seed)
     E = fb.symmetric_emissions(rng, len(PEDIGREE), S, B, scale=2.5)
-    rates = fb.random_rates(rng, B)
+    rates = fb.random_rates(rng, B, S)
     X, V = fb.random_state(rng, PEDIGREE, S, B, not_copy=0.2)
     model = fb.label_model(E, PEDIGREE, rates, reverse=reverse)
     model.X[:], model.V[:] = X, V
@@ -52,7 +52,7 @@ def test_block_score_of_a_childless_sample_is_its_own_terms(seed, sample, revers
     (emissions, transitions and linked initial terms; a free start is a constant)."""
     rng = np.random.default_rng(seed)
     E = fb.symmetric_emissions(rng, len(PEDIGREE), S, B, scale=2.5)
-    rates = fb.random_rates(rng, B)
+    rates = fb.random_rates(rng, B, S)
     reference = fb.Reference(E, PEDIGREE, rates)
     X, V = fb.random_state(rng, PEDIGREE, S, B)
     model = fb.label_model(E, PEDIGREE, rates, reverse=reverse)
@@ -66,7 +66,7 @@ def _first_block_gain(seed):
     """(model inputs, a sample, the full-objective gain of its block from a fixed random state)."""
     rng = np.random.default_rng(seed)
     E = fb.symmetric_emissions(rng, len(PEDIGREE), S, B, scale=2.5)
-    rates = fb.random_rates(rng, B)
+    rates = fb.random_rates(rng, B, S)
     X, V = fb.random_state(rng, PEDIGREE, S, B)
     reference = fb.Reference(E, PEDIGREE, rates)
     for sample in range(len(PEDIGREE)):

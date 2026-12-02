@@ -171,6 +171,7 @@ def _feedback_evidence(gl, e):
             types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 2, "A", readonly=False),
             types.float64,
+            types.float64,
             types.Array(types.int8, 1, "C", readonly=False),
             types.Array(types.int64, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
@@ -179,6 +180,7 @@ def _feedback_evidence(gl, e):
         (
             types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 2, "C", readonly=False),
+            types.float64,
             types.float64,
             types.Array(types.int8, 1, "C", readonly=False),
             types.Array(types.int64, 1, "C", readonly=False),
@@ -189,16 +191,18 @@ def _feedback_evidence(gl, e):
     cache=True,
     nogil=True,
 )
-def _feedback_quadratic(e, w, background_q, fixed, bit_index, unary, coupling):
+def _feedback_quadratic(e, w, q0, q2, fixed, bit_index, unary, coupling):
     """One sample's quadratic over the K founder alleles with a background state.
 
-    w: float64[K + 1, K + 1] ordered-pair weights over K founders plus the background state
-    (index K, whose allele is Bernoulli(background_q) per copy, integrated per copy). ``unary``
-    and ``coupling`` must be zero on entry; returns the constant.
+    w: float64[K + 1, K + 1] ordered-pair weights over K founders plus the background state (index K): a copy that
+    no founder explains, under the unexplained copy's law (science.shared.misfit). (q0, q2) are the cell's cohort
+    homozygote shares: one background copy draws its allele ALT with f = q2 + q1 / 2, two background copies draw
+    the cohort genotype (q0, q1, q2). ``unary`` and ``coupling`` must be zero on entry; returns the constant.
     """
     k = len(unary)
-    q = background_q
-    constant = w[k, k] * ((1 - q) ** 2 * e[0] + 2 * q * (1 - q) * e[1] + q * q * e[2])
+    q1 = max(0.0, 1.0 - q0 - q2)
+    q = q2 + 0.5 * q1
+    constant = w[k, k] * (q0 * e[0] + q1 * e[1] + q2 * e[2])
     for i in range(k):
         mass = w[i, k] + w[k, i]
         f0 = (1 - q) * e[0] + q * e[1]
@@ -256,30 +260,31 @@ def _carrier_support(w, k, support, carried_mass, half_band):
             types.Array(types.float64, 2, "A", readonly=False),
             types.Array(types.boolean, 1, "A", readonly=False),
             types.Array(types.float64, 3, "A", readonly=False),
-            types.float64,
+            types.Array(types.float64, 2, "A", readonly=False),
             types.float64,
         ),
         (
             types.Array(types.float64, 2, "A", readonly=False),
             types.Array(types.boolean, 1, "A", readonly=False),
             types.Array(types.float64, 3, "C", readonly=False),
-            types.float64,
+            types.Array(types.float64, 2, "A", readonly=False),
             types.float64,
         ),
         (
             types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.boolean, 1, "C", readonly=False),
             types.Array(types.float64, 3, "C", readonly=False),
-            types.float64,
+            types.Array(types.float64, 2, "C", readonly=False),
             types.float64,
         ),
     ),
     cache=True,
     nogil=True,
 )
-def _exact_feedback(gl, observed, weights, background_q, half_band):
+def _exact_feedback(gl, observed, weights, cohort, half_band):
     """``site_release_marginals`` with the carrier count and mass separate and the number of
-    carrier decisions inside the 1/2 band."""
+    carrier decisions inside the 1/2 band. ``cohort`` float64[N, 2]: the samples' cohort homozygote shares at the
+    site, the background state's law (_feedback_quadratic)."""
     n, s, _ = weights.shape
     k = s - 1
     count = 1 << k
@@ -298,17 +303,18 @@ def _exact_feedback(gl, observed, weights, background_q, half_band):
         w = weights[sample]
         unary = np.zeros(k)
         coupling = np.zeros((k, k))
-        constant = _feedback_quadratic(e, w, background_q, fixed, bit_index, unary, coupling)
+        q0 = cohort[sample, 0]
+        q2 = cohort[sample, 1]
+        constant = _feedback_quadratic(e, w, q0, q2, fixed, bit_index, unary, coupling)
         inside += _carrier_support(w, k, support, carried_mass, half_band)
         values = quadratic_values(constant, unary, coupling)
         scale = max(e[0], e[1], e[2])
         for code in range(count):
             value = values[code]
             if value < POLYNOMIAL_CANCELLATION * scale:
-                q_bg = background_q
-                value = w[k, k] * (
-                    (1.0 - q_bg) ** 2 * e[0] + 2.0 * q_bg * (1.0 - q_bg) * e[1] + q_bg * q_bg * e[2]
-                )
+                q1 = max(0.0, 1.0 - q0 - q2)
+                q_bg = q2 + 0.5 * q1
+                value = w[k, k] * (q0 * e[0] + q1 * e[1] + q2 * e[2])
                 for i in range(k):
                     bi = (code >> i) & 1
                     mass = w[i, k] + w[k, i]
@@ -336,28 +342,28 @@ def _exact_feedback(gl, observed, weights, background_q, half_band):
             types.Array(types.float64, 2, "A", readonly=False),
             types.Array(types.boolean, 1, "A", readonly=False),
             types.Array(types.float64, 3, "A", readonly=False),
-            types.float64,
+            types.Array(types.float64, 2, "A", readonly=False),
             types.float64,
         ),
         (
             types.Array(types.float64, 2, "A", readonly=False),
             types.Array(types.boolean, 1, "A", readonly=False),
             types.Array(types.float64, 3, "C", readonly=False),
-            types.float64,
+            types.Array(types.float64, 2, "A", readonly=False),
             types.float64,
         ),
         (
             types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.boolean, 1, "C", readonly=False),
             types.Array(types.float64, 3, "C", readonly=False),
-            types.float64,
+            types.Array(types.float64, 2, "C", readonly=False),
             types.float64,
         ),
     ),
     cache=True,
     nogil=True,
 )
-def _feedback_quadratics(gl, observed, weights, background_q, half_band):
+def _feedback_quadratics(gl, observed, weights, cohort, half_band):
     """Per-sample quadratics, carrier count and mass, and the carrier decisions inside the 1/2
     band, exactly as ``_exact_feedback`` builds them."""
     n, s, _ = weights.shape
@@ -380,7 +386,7 @@ def _feedback_quadratics(gl, observed, weights, background_q, half_band):
         use[sample] = True
         w = weights[sample]
         constants[sample] = _feedback_quadratic(
-            e, w, background_q, fixed, bit_index, unaries[sample], couplings[sample]
+            e, w, cohort[sample, 0], cohort[sample, 1], fixed, bit_index, unaries[sample], couplings[sample]
         )
         inside += _carrier_support(w, k, support, carried_mass, half_band)
     return constants, unaries, couplings, use, support, carried_mass, inside
@@ -1344,21 +1350,21 @@ def _ball_marginals(b, core, flips, sizes, radius, log_likelihood, log_prior):
             types.Array(types.float64, 2, "A", readonly=False),
             types.Array(types.boolean, 1, "A", readonly=False),
             types.Array(types.float64, 3, "A", readonly=False),
-            types.float64,
+            types.Array(types.float64, 2, "A", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
         ),
         (
             types.Array(types.float64, 2, "A", readonly=False),
             types.Array(types.boolean, 1, "A", readonly=False),
             types.Array(types.float64, 3, "C", readonly=False),
-            types.float64,
+            types.Array(types.float64, 2, "A", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
         ),
         (
             types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.boolean, 1, "C", readonly=False),
             types.Array(types.float64, 3, "C", readonly=False),
-            types.float64,
+            types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
         ),
     ),
@@ -1366,9 +1372,10 @@ def _ball_marginals(b, core, flips, sizes, radius, log_likelihood, log_prior):
     nogil=True,
 )
 def site_release_marginals(
-    gl: np.ndarray, observed: np.ndarray, weights: np.ndarray, background_q: float, settings: np.ndarray
+    gl: np.ndarray, observed: np.ndarray, weights: np.ndarray, cohort: np.ndarray, settings: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, int]:
-    """``site_marginals`` with the carrier support split into its count (samples more likely than
+    """``cohort`` float64[N, 2]: the samples' cohort homozygote shares at the site, the law of the background state
+    (a copy no founder explains). ``site_marginals`` with the carrier support split into its count (samples more likely than
     not carrying the founder, by more than the 1/2 band) and its mass (summed carrier
     probabilities), plus the number of carrier decisions inside the 1/2 band; returns (q, count,
     mass, shell, info, boundary, inside)."""
@@ -1376,12 +1383,12 @@ def site_release_marginals(
     half_band = settings[SETTING_HALF_BAND]
     info: np.ndarray = np.zeros(INFO_FIELDS, np.int64)
     if k <= settings[SETTING_EXACT_BITS]:
-        q, count, mass, _, inside = _exact_feedback(gl, observed, weights, background_q, half_band)
+        q, count, mass, _, inside = _exact_feedback(gl, observed, weights, cohort, half_band)
         info[INFO_METHOD] = METHOD_CUBE
         info[INFO_CORE] = -1
         return q, count, mass, np.zeros(k), info, 0.0, inside
     constants, unaries, couplings, use, count, mass, inside = _feedback_quadratics(
-        gl, observed, weights, background_q, half_band
+        gl, observed, weights, cohort, half_band
     )
     b, core, rows, flips, sizes, log_likelihood, log_prior, _, _, info = _compact_core_support(
         constants, unaries, couplings, use, np.zeros(k), settings

@@ -27,7 +27,7 @@ def _usage_tie_data():
     strong2 = [0.001, 0.001, 0.998]
     gl = np.array([[weak1, strong0], [weak1, strong2], [strong1, strong1]], dtype=np.float64)
     obs = np.ones((3, 2), dtype=bool)
-    model = FixedKModelParameters(unknown_copy_penalty=5.0, snps_per_bin=10)
+    model = FixedKModelParameters(unknown_copy_mass=1e-6, snps_per_bin=10)
     h0 = np.array([[0, 0], [0, 1]], dtype=np.int64)
     return gl, obs, model, h0
 
@@ -37,7 +37,7 @@ def _usage_tie_data():
 def test_frontier_batching_matches_scalar_fits_in_fresh_workspaces(seed, schedule_reverse):
     rng = np.random.default_rng(50 + seed)
     likelihoods, observed = B.random_likelihoods(rng, 18, 15, missing=0.15)
-    model = FixedKModelParameters(unknown_copy_penalty=0.5, snps_per_bin=5)
+    model = FixedKModelParameters(snps_per_bin=5)
     starts = [B.distinct_rows(rng, 3, 15) for _ in range(10)]
 
     batched_ws = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET)
@@ -61,7 +61,7 @@ def test_frontier_batching_matches_scalar_fits_in_fresh_workspaces(seed, schedul
 
 def test_evicted_transitions_and_fits_recompute_identically(rng):
     likelihoods, observed = B.random_likelihoods(rng, 12, 10, missing=0.1)
-    model = FixedKModelParameters(unknown_copy_penalty=0.5, snps_per_bin=4)
+    model = FixedKModelParameters(snps_per_bin=4)
     starts = [B.distinct_rows(rng, 2, 10) for _ in range(6)]
 
     ws = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET)
@@ -113,7 +113,7 @@ def test_commuting_tied_transition_shares_both_schedules():
     strong2 = [0.001, 0.001, 0.998]
     gl = np.array([[strong2, strong0], [strong0, strong2]], dtype=np.float64)
     obs = np.ones((2, 2), dtype=bool)
-    model = FixedKModelParameters(unknown_copy_penalty=5.0)
+    model = FixedKModelParameters(unknown_copy_mass=1e-6)
     h0 = np.array([[0, 0], [0, 1]], dtype=np.int64)  # sample 0 -> (0,0), sample 1 -> (1,1)
 
     ws = prepare_workspace(gl, obs, model, bin_reset=B.BIN_RESET)

@@ -33,6 +33,7 @@ from ...science.pedigree import forward, m1, pair_bound_screen, panel, selective
 from ...science.pedigree.blocks import ScorePlacement
 from ...science.pedigree.compact_m1 import CompactBuilder, CompactM1
 from ...science.pedigree.parameters import PedigreeParameters
+from ...science.pedigree.resident import transmission_settings
 from ...store.container import CheckpointFile
 from ...store.identity import code_dependency_identity
 from ...store.protocol import Derivation, NumericalPolicy, open_windows
@@ -536,7 +537,8 @@ def screen_derivation(
         inputs["prepared:" + contig] = identity
     return Derivation(
         code_dependency_identity((__name__,)),
-        dict(scoring=parameters.scoring, m1=m1.identity(parameters), contigs=tuple(c for c, _ in prepared_identities)),
+        dict(scoring=parameters.scoring, transmission_failure=transmission_settings(parameters),
+             m1=m1.identity(parameters), contigs=tuple(c for c, _ in prepared_identities)),
         numerical_policy or NumericalPolicy.current(),
         inputs,
         reverse,
@@ -557,6 +559,7 @@ def bound_derivation(
         code_dependency_identity((__name__,)),
         dict(
             scoring=parameters.scoring,
+            transmission_failure=transmission_settings(parameters),
             max_pairs_per_child=parameters.panel.max_pairs_per_child,
             representation="retained-pairs-full-likelihood-float32-up-v2",
         ),

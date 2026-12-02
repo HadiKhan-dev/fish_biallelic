@@ -32,7 +32,10 @@ _F = types.float64
 
 # Bin bounds, unordered pairs, allele codes and probabilities, class operators and laws, bypassed rows and site factors.
 TAPE = types.Tuple((_I1, _I1, _I1, _I1, _I2, _F2, _F4, _F3, _B1, _F4))
-ALLELE_FACTOR_ROWS = 10  # Nine ordered allele-code pairs and one repeated uncalled named label.
+# Compact site factors: each allele of a site is coded 0 (REF), 1 (ALT), 2 (an uncalled named class's fill, one value
+# per site) or 3 (BACKGROUND's law, the cohort ALT frequency); 16 ordered code pairs and one repeated uncalled named
+# label (two copies of one uncalled founder share one physical allele). A constant number of rows whatever K.
+ALLELE_FACTOR_ROWS = 17
 
 
 def donor_arrival_weights(sites):
@@ -69,15 +72,21 @@ def _site_factors(class_lik, law, seen, alt, gl, cohort, epsilon, codes, first, 
                 kappa[config, own] = alt[named, t] * ratio_alt + (1.0 - alt[named, t]) * ratio_ref
         g0, g1, g2 = gl[s, t]
         background = cohort[s, t]
+        fill = 0.5  # the site's uncalled named fill (code 2): one value per site (_make_tape)
+        if codes.size:
+            for k in range(named):
+                if codes[t, k] == 2:
+                    fill = alt[k, t]
+                    break
         for row in range(rows):
             if codes.size:
                 same = row == ALLELE_FACTOR_ROWS - 1
                 if same:
-                    p = q = alt[named, t]
+                    p = q = fill
                 else:
-                    x, y = row // 3, row % 3
-                    p = alt[named, t] if x == 2 else float(x)
-                    q = alt[named, t] if y == 2 else float(y)
+                    x, y = row // 4, row % 4
+                    p = float(x) if x < 2 else (fill if x == 2 else alt[named, t])
+                    q = float(y) if y < 2 else (fill if y == 2 else alt[named, t])
             else:
                 x, y = first[row], second[row]
                 p, q = alt[x, t], alt[y, t]
@@ -125,7 +134,7 @@ def _walk(tape, s, p, b, v, out, work, backward, exponents):
         table = np.int64(p)
         if codes.size:
             first_code = codes[t, x]
-            table = 3 * first_code + codes[t, y]
+            table = 4 * first_code + codes[t, y]
             # A called allele has the same configuration law for independent and repeated draws.
             if repeated_named and first_code == 2:
                 table = ALLELE_FACTOR_ROWS - 1
@@ -273,7 +282,7 @@ def _compile_bins(tape, exponent, representative, matrices, scales):
                     table = p
                     if codes.size:
                         code = codes[t, x]
-                        table = ALLELE_FACTOR_ROWS - 1 if repeated and code == 2 else 3 * code + codes[t, y]
+                        table = ALLELE_FACTOR_ROWS - 1 if repeated and code == 2 else 4 * code + codes[t, y]
                     factor = factors[s, t, table]
                     for j in range(width):
                         weighted[j] = factor[j] if power == 1.0 else factor[j] ** power
@@ -358,14 +367,28 @@ def site_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, 
                       allele_misread, chain)
 
 
+def _compact_codes(alt: np.ndarray) -> np.ndarray:
+    """int64[sites, S] compact allele codes (ALLELE_FACTOR_ROWS): named alleles 0 / 1 / 2 (fractional), BACKGROUND's
+    0 / 1 / 3; or an empty array, meaning one factor row per label pair, when some site's fractional named alleles do
+    not share one value. The panel fills every uncalled named allele of a site with the same frequency, so production
+    tapes are compact; BACKGROUND's own law (the cohort's) is the fourth code."""
+    by_site = alt.T
+    codes = np.where(by_site == 0.0, 0, np.where(by_site == 1.0, 1, 2)).astype(np.int64)
+    codes[:, -1] = np.where(by_site[:, -1] == 0.0, 0, np.where(by_site[:, -1] == 1.0, 1, 3))
+    if len(alt) > 1:
+        fractional = codes[:, :-1] == 2
+        reference = by_site[np.arange(len(by_site)), np.argmax(fractional, axis=1)]
+        if np.any(fractional & (by_site[:, :-1] != reference[:, None])):
+            return np.empty((0, 0), dtype=np.int64)
+    return np.ascontiguousarray(codes)
+
+
 def _make_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss, depth, bypass,
                allele_misread=0.0, chain=None):
     transition, law, class_lik = parts
     alt = np.ascontiguousarray(alt, dtype=np.float64)
     first, second = np.triu_indices(len(alt))
-    codes = np.ascontiguousarray(np.where(alt.T == 0.0, 0, np.where(alt.T == 1.0, 1, 2)))
-    if np.any((codes == 2) & (alt.T != alt[-1, :, None])):
-        codes = np.empty((0, 0), dtype=np.int64)
+    codes = _compact_codes(alt)
     observed, gl = np.array(observed, order="C"), np.array(gl, dtype=np.float64, order="C")
     foreign = chain is not None
     width = law.shape[2] + (1 if foreign else 0)

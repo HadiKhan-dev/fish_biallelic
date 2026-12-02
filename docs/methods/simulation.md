@@ -742,7 +742,9 @@ quota; heavy samples at 10 r_low and the rest at r_low, r_low = r / 1.9, so the 
 tenth is heavy: with H heavy of N it is r (1 + 9 H / N) / 1.9; r at most 0.19); clustered (runs of five consecutive
 sites starting with probability r / 5 per sample and site, each site of a run replaced by its own draw; away from the
 ends a site is replaced with probability 1 - (1 - r / 5)^5, slightly below r); misspecified (half of the replacements
-forced heterozygous). Each sample draws from its own stream (`simulation.injected_outliers`) and the law is the whole
+forced heterozygous); stretch (per homologue, runs starting with probability r / 200 per site and of geometric length
+with mean 200 sites, inside which that homologue's allele is redrawn from the cohort ALT allele frequency: a
+sample-specific unexplained stretch of one copy, [the unexplained copy](observation.md#ux01)). Each sample draws from its own stream (`simulation.injected_outliers`) and the law is the whole
 analysed cohort's, so the cohort is injected in one call; a rate of zero draws nothing. With the independent-site
 sampler a replaced genotype also changes the random assignment of other cells' allele counts (their depths stay), so
 two runs of one seed differ outside the mask as well; the fragment sampler keeps the other cells' observations. Truth keeps the original alleles (ancestry), the replaced alleles and the mask. Two readings,

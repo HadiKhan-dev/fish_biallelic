@@ -170,6 +170,7 @@ def _frontier_layout(batch, first, second):
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.float64,
+            numba.float64,
             numba.int64,
             numba.int64,
             numba.int64,
@@ -196,6 +197,7 @@ def _assign_frontier(
     first,
     second,
     penalty,
+    unknown_entry,
     k,
     n_bins,
     tile_width,
@@ -239,13 +241,18 @@ def _assign_frontier(
                 for t in range(width):
                     s = start_sample + t
                     e = kw_cb[s, b] + kw_diff_table[b, slot, s]
+                    if b == 0:
+                        e -= unknown_entry  # the unknown copy's prior odds against a row, where the state begins
                     emissions[state, b, t] = e
                     totals[state, t] += e
         alpha = np.empty((n_states, width), dtype=np.float64)
         best_cost = np.empty(width, dtype=np.float64)
         best_state = np.empty(width, dtype=np.int64)
         best_previous = np.empty(width, dtype=np.float64)
-        switch_base = np.empty(width, dtype=np.float64)
+        # the previous bin's best score by the source's number of unknown copies (0, 1, 2): entering a state pays
+        # the odds of the unknown copies it holds beyond its source's (a continuing unknown copy pays nothing again)
+        best_group = np.empty((3, width), dtype=np.float64)
+        enter_group = np.empty((3, width), dtype=np.float64)
         for panel in range(b_count):
             for t in range(width):
                 best_cost[t] = np.inf
@@ -262,11 +269,21 @@ def _assign_frontier(
                     if value > best_previous[t]:
                         best_previous[t] = value
             for t in range(width):
+                best_group[0, t] = -np.inf
+                best_group[1, t] = -np.inf
+                best_group[2, t] = -np.inf
+            for state in range(n_states - 1):
+                group = 0 if state < n_rr else 1
+                for t in range(width):
+                    if alpha[state, t] > best_group[group, t]:
+                        best_group[group, t] = alpha[state, t]
+            for t in range(width):
                 s = start_sample + t
-                if ww_total_cost[s] < best_cost[t]:
-                    best_cost[t] = ww_total_cost[s]
-                value = ww_bin_emissions[s, 0]
+                if ww_total_cost[s] + 2.0 * unknown_entry < best_cost[t]:
+                    best_cost[t] = ww_total_cost[s] + 2.0 * unknown_entry
+                value = ww_bin_emissions[s, 0] - 2.0 * unknown_entry
                 alpha[n_states - 1, t] = value
+                best_group[2, t] = value
                 if value > best_previous[t]:
                     best_previous[t] = value
                 threshold = best_cost[t] + tie
@@ -303,28 +320,40 @@ def _assign_frontier(
             # Carry each bin's maximum as the alpha values are updated.
             for b in range(1, n_bins):
                 for t in range(width):
-                    switch_base[t] = best_previous[t] - penalty
+                    b0, b1, b2 = best_group[0, t], best_group[1, t], best_group[2, t]
+                    enter_group[0, t] = max(b0, max(b1, b2)) - penalty
+                    enter_group[1, t] = max(b0 - unknown_entry, max(b1, b2)) - penalty
+                    enter_group[2, t] = max(b0 - 2.0 * unknown_entry, max(b1 - unknown_entry, b2)) - penalty
                     best_previous[t] = -np.inf
+                    best_group[0, t] = -np.inf
+                    best_group[1, t] = -np.inf
+                    best_group[2, t] = -np.inf
                 for state in range(n_states - 1):
                     shared = state_indices[panel, state]
+                    group = 0 if state < n_rr else 1
                     for t in range(width):
                         stay = alpha[state, t]
                         e = emissions[shared, b, t]
-                        if stay > switch_base[t]:
+                        enter = enter_group[group, t]
+                        if stay > enter:
                             value = stay + e
                         else:
-                            value = switch_base[t] + e
+                            value = enter + e
                         alpha[state, t] = value
+                        if value > best_group[group, t]:
+                            best_group[group, t] = value
                         if value > best_previous[t]:
                             best_previous[t] = value
                 for t in range(width):
                     stay = alpha[n_states - 1, t]
                     e = ww_bin_emissions[start_sample + t, b]
-                    if stay > switch_base[t]:
+                    enter = enter_group[2, t]
+                    if stay > enter:
                         value = stay + e
                     else:
-                        value = switch_base[t] + e
+                        value = enter + e
                     alpha[n_states - 1, t] = value
+                    best_group[2, t] = value
                     if value > best_previous[t]:
                         best_previous[t] = value
             for t in range(width):
@@ -482,6 +511,7 @@ def _batched_assignments(workspace, batch):
         first,
         second,
         workspace.switch_cost(k),
+        workspace.unknown_entry(k),
         k,
         n_bins,
         tile_width,
@@ -1005,11 +1035,16 @@ def prepare_workspace(
     quanta: BlockQuanta | None = None,
     *,
     bin_reset: float,
+    cohort: np.ndarray | None = None,
     reverse: bool = False,
     threads: ThreadSource = 1,
 ) -> FixedKWorkspace:
-    """A block's fixed-K workspace with uniform winning-category tie evidence in every path."""
-    return FixedKWorkspace(likelihoods, observed, model, quanta, bin_reset=bin_reset, reverse=reverse, threads=threads)
+    """A block's fixed-K workspace with uniform winning-category tie evidence in every path. ``cohort``: the cells'
+    leave-one-out cohort homozygote shares float[N, L, 2] in the likelihoods' allele frame (the unexplained copy's law,
+    science.shared.misfit); None = the uniform allele law."""
+    return FixedKWorkspace(
+        likelihoods, observed, model, quanta, bin_reset=bin_reset, cohort=cohort, reverse=reverse, threads=threads
+    )
 
 
 __all__ = ["prepare_workspace", "fit_panels", "fit_families", "fit_starts"]

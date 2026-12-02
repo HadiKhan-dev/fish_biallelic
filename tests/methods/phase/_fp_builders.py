@@ -35,13 +35,15 @@ def symmetric_emissions(rng, N, S, B, scale=2.0):
     return np.ascontiguousarray((raw + raw.transpose(0, 2, 1, 3)) / 2.0)
 
 
-def random_rates(rng, B):
-    """Per-edge probabilities away from every clip bound."""
+def random_rates(rng, B, S=None):
+    """Per-edge probabilities away from every clip bound; with ``S``, a random (non-uniform) destination law of the
+    label resets, else the uniform one."""
     return PhaseRates(
         rng.uniform(0.02, 0.3, B - 1),
         rng.uniform(0.01, 0.3, B - 1),
         rng.uniform(1e-3, 0.05, B - 1),
         rng.uniform(0.05, 0.6, B - 1),
+        None if S is None else rng.dirichlet(np.full(S, 2.0)),
     )
 
 
@@ -49,12 +51,13 @@ def label_model(E, par, rates, config=None, reverse=False):
     return LabelModel(
         E,
         np.asarray(par, dtype=np.int64),
-        rates.theta_l,
+        rates.reset,
         rates.theta_m,
         rates.alpha,
         rates.beta,
         PhaseParameters() if config is None else config,
         reverse=reverse,
+        destination=rates.destination,
     )
 
 
@@ -108,29 +111,33 @@ class Reference:
         self.par = np.asarray(par)
         self.N, self.S, _, self.B = self.E.shape
         S = self.S
-        tl, tm = np.asarray(rates.theta_l), np.asarray(rates.theta_m)
+        reset, tm = np.asarray(rates.reset), np.asarray(rates.theta_m)
         al, be = np.asarray(rates.alpha), np.asarray(rates.beta)
-        self.lstay = [math.log(1 - t) for t in tl]
-        self.lmove = [math.log(t / (S - 1)) for t in tl]
+        pi = np.full(S, 1.0 / S) if rates.destination is None else np.asarray(rates.destination, dtype=float)
+        # a label track resets with probability r and copies a label drawn from pi: it stays on L with 1 - r (1 - pi_L)
+        # and moves into L with r pi_L (painting.transitions)
+        self.lstay = [[math.log(1 - r * (1 - pi[x])) for x in range(S)] for r in reset]
+        self.lmove = [[math.log(r * pi[x]) for x in range(S)] for r in reset]
+        self.ldest = [math.log(p) for p in pi]
         self.mstay = [math.log(1 - t) for t in tm]
         self.mmove = [math.log(t) for t in tm]
         self.ain = [math.log(a) for a in al]
         self.astay = [math.log(1 - a) for a in al]
         self.bout = [math.log(b) for b in be]
         self.bstay = [math.log(1 - b) for b in be]
-        occupancy = config.not_copy_rate_per_bp * config.not_copy_mean_bp
+        occupancy = config.failure_rate * config.failure_length
         bottom = occupancy / (1 + occupancy)
         self.init_copy = math.log((1 - bottom) / 2)
-        self.init_bottom = math.log(bottom / S)
+        self.init_bottom = math.log(bottom)  # plus the label's ldest
 
     def slot_transition(self, e, s_prev, x_prev, s, x):
         """log P of a linked homologue's move across edge e (between bins e and e + 1)."""
         if s_prev < 2 and s < 2:
             return self.astay[e] + (self.mstay[e] if s_prev == s else self.mmove[e])
-        if s_prev < 2:  # enters not-a-copy: the label is drawn uniformly
-            return self.ain[e] - math.log(self.S)
+        if s_prev < 2:  # enters not-a-copy: the label is drawn from the destination law
+            return self.ain[e] + self.ldest[x]
         if s >= 2:  # stays out: a free label move
-            return self.bstay[e] + (self.lstay[e] if x_prev == x else self.lmove[e])
+            return self.bstay[e] + (self.lstay[e][x] if x_prev == x else self.lmove[e][x])
         return self.bout[e] + math.log(0.5)  # leaves to either parental homologue
 
     def sample_terms(self, n, X, V):
@@ -138,9 +145,13 @@ class Reference:
         terms = [self.E[n, X[n, 0, b], X[n, 1, b], b] for b in range(self.B)]
         for k in range(2):
             if self.par[n, k] < 0:
-                terms += [self.lstay[b - 1] if X[n, k, b] == X[n, k, b - 1] else self.lmove[b - 1] for b in range(1, self.B)]
+                terms.append(self.ldest[X[n, k, 0]])  # a free label starts from the destination law
+                terms += [
+                    self.lstay[b - 1][X[n, k, b]] if X[n, k, b] == X[n, k, b - 1] else self.lmove[b - 1][X[n, k, b]]
+                    for b in range(1, self.B)
+                ]
             else:
-                terms.append(self.init_copy if V[n, k, 0] < 2 else self.init_bottom)
+                terms.append(self.init_copy if V[n, k, 0] < 2 else self.init_bottom + self.ldest[X[n, k, 0]])
                 terms += [
                     self.slot_transition(b - 1, V[n, k, b - 1], X[n, k, b - 1], V[n, k, b], X[n, k, b])
                     for b in range(1, self.B)
@@ -295,7 +306,7 @@ def component(
     painting = PhasePainting(
         states,
         PhaseBins(starts, stops, centers, edges),
-        PhaseTransitions(np.full(M - 1, 2 * math.log(1 - 0.01)), 0.1),
+        PhaseTransitions(np.full(M - 1, 0.01), np.full(S, 1.0 / S), 0.1),
         local_keys,
         np.full(N, bool(eligible)),
         labels,

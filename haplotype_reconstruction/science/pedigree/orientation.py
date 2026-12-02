@@ -12,8 +12,8 @@ weighted by resampling multiplicity, and mixes the two orientations' likelihoods
 summed log odds is capped first. A paired junction-density contrast only orders the acyclic graph search and is
 reported.
 
-Scope of D8 (AGENTS 2.2): it protects against short painting failures (the relationship model's regions of about
-5 cM at 0.1 per Morgan). It does not cap chromosome-wide failures. The window cap, off by default, bounds the
+Scope of D8 (AGENTS 2.2): it protects against short painting failures (the relationship model's regions, the run's
+shared painting-failure process: 0.25 cM at 0.2 per Morgan). It does not cap chromosome-wide failures. The window cap, off by default, bounds the
 direction evidence of any window of W working Morgans.
 
 Method: docs/methods/pedigree.md#finite-continuous-direction

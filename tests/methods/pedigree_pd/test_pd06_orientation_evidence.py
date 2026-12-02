@@ -35,7 +35,7 @@ def test_unit_failure_probability_closed_form():
     expected = 1 - mu / (lam + mu) * np.exp(-lam * lengths)
     np.testing.assert_allclose(orientation.unit_failure(lengths, lam, REL.failure_region_length), expected, rtol=1e-9)
     # the documented 1-Morgan value
-    assert round(float(orientation.unit_failure(np.array([1.0]), lam, REL.failure_region_length)[0]), 4) == 0.0997
+    assert round(float(orientation.unit_failure(np.array([1.0]), lam, REL.failure_region_length)[0]), 4) == 0.1817
 
 
 def _evidence(log_likelihood, *, units=None, reliability=1.0, coin_share=0.0, pair_failure=0.02, callable_bins=None,
@@ -73,16 +73,17 @@ def test_unit_log_odds_follow_the_robust_formula(rho):
         assert ev.compared[:, u].all()
 
 
-@pytest.mark.parametrize("rho, cap", [(1.0, 2.95), (0.76, 1.68), (0.5, 0.97)])
+@pytest.mark.parametrize("rho, cap", [(1.0, 2.30), (0.76, 1.46), (0.5, 0.87)])
 def test_one_morgan_unit_caps(rho, cap):
-    """A decisive contrast is capped at ln((1 + pi)/(1 - pi)): 2.95 nats at rho = 1, 1.68 at 0.76, 0.97 at 1/2."""
+    """A decisive contrast is capped at ln((1 + pi)/(1 - pi)): 2.30 nats at rho = 1, 1.46 at 0.76, 0.87 at 1/2 (the
+    run's shared painting-failure process: 0.2 per Morgan, 0.0025 Morgan)."""
     ll = np.zeros((1, 6))
     ll[0, 2] = 1e3  # dyad (1, 0): sample 0 -> sample 1 forward
     dyads, ev = _evidence(ll, reliability=rho)
     eps = orientation.unit_failure(np.array([1.0]), REL.failure_region_rate, REL.failure_region_length)[0]
     pi = (1 - eps) * rho
     np.testing.assert_allclose(ev.pair_log_odds[0, 0], math.log((1 + pi) / (1 - pi)), rtol=1e-9)
-    # the documented two-decimal values (1.68 is 1.674 rounded up: a typical rho, quoted loosely)
+    # the documented two-decimal values
     assert abs(float(ev.pair_log_odds[0, 0]) - cap) < 0.01
 
 
@@ -98,7 +99,7 @@ def test_impossible_or_equal_directions_and_uncallable_units_contribute_nothing(
     assert not ev.compared[0].any() and np.all(ev.pair_log_odds[0] == 0.0)
     assert not ev.compared[1].any() and np.all(ev.pair_log_odds[1] == 0.0)
     # dyad (1, 0) impossible: the reverse (0 -> 1) is favoured at the cap
-    assert ev.compared[2, 0] and ev.pair_log_odds[2, 0] < -2.9
+    assert ev.compared[2, 0] and ev.pair_log_odds[2, 0] < -2.3
     assert ev.compared[3].tolist() == [True, False, False]
 
 
@@ -142,7 +143,7 @@ def test_coin_votes_do_not_accumulate_but_informative_votes_do():
     """A symmetric relative's random-sign units leave L_eff near zero however many units, while |L| wanders like
     sqrt(n); an informative pair's L_eff grows with its units."""
     rng = np.random.default_rng(68)
-    cap = 2.95
+    cap = 2.30
     coin_eff, coin_sum = [], []
     for n in (50, 200, 800):
         v = cap * rng.choice([-1.0, 1.0], size=n)

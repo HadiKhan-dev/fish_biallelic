@@ -22,7 +22,9 @@ ATOL = 1e-10
 
 
 def _project(component, **overrides):
-    settings = dict(source_gap_support_sites=0, bridge_tolerance=2e-13, bridge_max_iterations=128, reverse=False)
+    # the bridges alone: no painting-failure process (transmission_failure is tested in ps06)
+    settings = dict(source_gap_support_sites=0, bridge_tolerance=2e-13, bridge_max_iterations=128, reverse=False,
+                    failure_rate=0.0, failure_length=0.0025)
     settings.update(overrides)
     return projection.project(component, **settings)
 

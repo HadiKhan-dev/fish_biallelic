@@ -60,6 +60,7 @@ from .moves import (
     soft_births,
 )
 from .panel import FixedKSolution, deduplicate, known_content_key, solution_tie_mask, unknown_alleles, whole_class_cut
+from ..shared.misfit import cohort_law
 from .parameters import DiscoveryParameters, SearchParameters
 from .residual_births import ResidualInputs
 
@@ -401,6 +402,7 @@ class SearchState:
         config: DiscoveryParameters,
         *,
         bin_reset: float,
+        cohort: np.ndarray | None = None,
         reverse: bool = False,
         keep: tuple[str, ...] = (),
         diagnostics: BlockDiagnostics | None = None,
@@ -418,11 +420,13 @@ class SearchState:
         self.observed = observed
         self.active = np.ascontiguousarray(observed.any(axis=1))
         self.ceiling = natural_k_ceiling(int(self.active.sum()), likelihood.shape[1])
-        self.quanta = BlockQuanta.for_scale(block_scale(likelihood, observed, config.model.unknown_copy_penalty))
+        self.cohort = cohort_law(cohort, likelihood.shape[:2])
+        self.quanta = BlockQuanta.for_scale(block_scale(likelihood, observed, self.cohort))
         self.counter = TieCounter()
         self.content = lambda solution: solution.key
         self.workspace = prepare_workspace(
-            likelihood, observed, config.model, self.quanta, bin_reset=bin_reset, reverse=reverse, threads=threads
+            likelihood, observed, config.model, self.quanta, bin_reset=bin_reset, cohort=self.cohort, reverse=reverse,
+            threads=threads,
         )
         self.growth = growth_inputs(likelihood, observed, self.counter, reverse=reverse, keep=keep)
         self.residual_inputs = ResidualInputs(likelihood, observed, reverse=reverse, keep=keep, diagnostics=diagnostics)
@@ -430,6 +434,8 @@ class SearchState:
         self.cavity_workspace = CavityWorkspace(
             likelihood if bool(self.active.all()) else likelihood[self.active],
             config.cavity,
+            cohort=self.cohort if bool(self.active.all()) else self.cohort[self.active],
+            observed=observed if bool(self.active.all()) else observed[self.active],
             threads=threads,
             map_work=map_work,
         )
@@ -833,6 +839,7 @@ def _search(
     config: DiscoveryParameters,
     *,
     bin_reset: float,
+    cohort: np.ndarray | None = None,
     reverse: bool = False,
     keep: tuple[str, ...] = (),
     diagnostics: BlockDiagnostics | None = None,
@@ -847,6 +854,7 @@ def _search(
         observed,
         config,
         bin_reset=bin_reset,
+        cohort=cohort,
         reverse=reverse,
         keep=keep,
         diagnostics=diagnostics,

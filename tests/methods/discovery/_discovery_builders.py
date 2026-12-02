@@ -82,6 +82,12 @@ def random_likelihoods(rng, n, length, missing=0.2, low=1e-3):
     return np.ascontiguousarray(likelihoods), np.ascontiguousarray(observed)
 
 
+def random_cohort(rng, n, length):
+    """float64[n, length, 2] cohort homozygote shares (q0, q2) with every genotype share away from zero."""
+    shares = rng.dirichlet((2.0, 2.0, 2.0), (n, length))
+    return np.ascontiguousarray(shares[..., [0, 2]])
+
+
 def block_evidence(likelihoods, observed, sample_ids=None, block=0, kept=None, **extra):
     """BlockEvidence of one block whose sites are all discovery sites (unless ``kept`` says otherwise)."""
     from haplotype_reconstruction.science.discovery.run import BlockEvidence
@@ -116,12 +122,24 @@ def states(k):
     return [(i, j) for i in range(k) for j in range(i, k)] + [(i, k) for i in range(k)] + [(k, k)]
 
 
-def site_log_emissions(likelihoods, observed, haplotypes, penalty):
+def cohort_shares(likelihoods, cohort=None):
+    """(q0, q1, q2, f) float64[N, L]: the cells' cohort genotype shares and ALT allele frequency f = q2 + q1 / 2 from
+    homozygote shares ``cohort`` float[N, L, 2]; None = the fair allele law (1/4, 1/2, 1/4), f = 1/2."""
+    if cohort is None:
+        shape = likelihoods.shape[:2]
+        return np.full(shape, 0.25), np.full(shape, 0.5), np.full(shape, 0.25), np.full(shape, 0.5)
+    q0, q2 = np.asarray(cohort, dtype=float)[..., 0], np.asarray(cohort, dtype=float)[..., 1]
+    q1 = 1.0 - q0 - q2
+    return q0, q1, q2, q2 + 0.5 * q1
+
+
+def site_log_emissions(likelihoods, observed, haplotypes, cohort=None):
     """float64[N, S, L]: per-site log emission of every state, zero at unobserved cells.
 
-    Row pair (i, j): log GL at genotype H_i + H_j; row with an unknown copy (i, U): the best genotype in
-    {H_i, H_i + 1} minus the penalty; (U, U): the best genotype minus twice the penalty."""
+    Row pair (i, j): log GL at genotype H_i + H_j; row with an unknown copy (i, U): the unknown copy's allele drawn
+    from the cohort, log((1 - f) GL[H_i] + f GL[H_i + 1]); (U, U): the cohort genotype law, log(q . GL)."""
     log_gl = np.log(likelihoods)
+    q0, q1, q2, f = cohort_shares(likelihoods, cohort)
     n, length, _ = likelihoods.shape
     k = len(haplotypes)
     sites = np.arange(length)
@@ -131,9 +149,9 @@ def site_log_emissions(likelihoods, observed, haplotypes, penalty):
             value = log_gl[:, sites, haplotypes[a] + haplotypes[b]]
         elif a < k:
             h = haplotypes[a]
-            value = np.maximum(log_gl[:, sites, h], log_gl[:, sites, h + 1]) - penalty
+            value = np.log((1.0 - f) * likelihoods[:, sites, h] + f * likelihoods[:, sites, h + 1])
         else:
-            value = log_gl.max(axis=2) - 2.0 * penalty
+            value = np.log(q0 * likelihoods[..., 0] + q1 * likelihoods[..., 1] + q2 * likelihoods[..., 2])
         out[:, state] = np.where(observed, value, 0.0)
     return out
 
@@ -149,11 +167,23 @@ def binned(emissions, snps_per_bin):
     return np.stack([emissions[..., start:stop].sum(axis=-1) for start, stop in edges], axis=-1)
 
 
-def switching_viterbi_cost(binned_emissions, switch_penalty):
-    """float64[N]: minus the best path log likelihood over bins, a state switch costing switch_penalty."""
-    alpha = binned_emissions[:, :, 0].copy()
+def unknown_copies(k):
+    """float64[S]: the number of unknown copies of every state (states(k) order)."""
+    return np.array([(a == k) + (b == k) for a, b in states(k)], dtype=float)
+
+
+def switching_viterbi_cost(binned_emissions, switch_penalty, entry=None):
+    """float64[N]: minus the best path log likelihood over bins, a state switch costing switch_penalty. ``entry``
+    float64[S]: what a state pays besides, where it begins (the first bin or a switch into it): the prior odds of its
+    unknown copies against rows; None = nothing. At a switch a state pays only the part of its entry its source
+    does not hold (an unknown copy that continues through a change of the other copy pays nothing again):
+    max(0, entry[to] - entry[from]), by a plain maximum over every source state."""
+    entry = np.zeros(binned_emissions.shape[1]) if entry is None else np.asarray(entry, dtype=float)
+    alpha = binned_emissions[:, :, 0] - entry[None, :]
+    extra = np.maximum(entry[None, :] - entry[:, None], 0.0)  # [from, to]
     for b in range(1, binned_emissions.shape[2]):
-        alpha = np.maximum(alpha, alpha.max(axis=1, keepdims=True) - switch_penalty) + binned_emissions[:, :, b]
+        enter = (alpha[:, :, None] - extra[None, :, :]).max(axis=1) - switch_penalty
+        alpha = np.maximum(alpha, enter) + binned_emissions[:, :, b]
     return -alpha.max(axis=1)
 
 
@@ -168,14 +198,16 @@ def multiset_meet(pairs, k):
     return tuple(sorted(copies + [k] * (2 - len(copies))))
 
 
-def ref_assign(likelihoods, observed, haplotypes, penalty, snps_per_bin, switch_penalty, tie):
-    """(assignments int64[N,2], per-sample cost float64[N], unknown slots int64[N], mask uint8[N,S], state cost)."""
+def ref_assign(likelihoods, observed, haplotypes, cohort, snps_per_bin, switch_penalty, tie, unknown_entry=0.0):
+    """(assignments int64[N,2], per-sample cost float64[N], unknown slots int64[N], mask uint8[N,S], state cost).
+    ``unknown_entry``: nats a state pays per unknown copy where it begins (FixedKWorkspace.unknown_entry)."""
     k = len(haplotypes)
     every = states(k)
     n_pairs = k * (k + 1) // 2
-    emissions = site_log_emissions(likelihoods, observed, haplotypes, penalty)
-    state_cost = -emissions.sum(axis=2)
-    per_sample = switching_viterbi_cost(binned(emissions, snps_per_bin), switch_penalty)
+    emissions = site_log_emissions(likelihoods, observed, haplotypes, cohort)
+    entry = float(unknown_entry) * unknown_copies(k)
+    state_cost = -emissions.sum(axis=2) + entry[None, :]
+    per_sample = switching_viterbi_cost(binned(emissions, snps_per_bin), switch_penalty, entry)
     n = len(likelihoods)
     assignments = np.full((n, 2), k, dtype=np.int64)
     slots = np.full(n, 2, dtype=np.int64)
@@ -195,24 +227,25 @@ def ref_assign(likelihoods, observed, haplotypes, penalty, snps_per_bin, switch_
     return assignments, per_sample, slots, mask, state_cost
 
 
-def capped_costs(likelihoods, observed, penalty):
-    """(genotype cost float64[N,L,3], unknown-partner cost float64[N,L,2]), each capped at the cell's
-    unknown-unknown cost; all zero at unobserved cells."""
+def update_costs(likelihoods, observed, cohort=None):
+    """(genotype cost float64[N,L,3], unknown-partner cost float64[N,L,2]) of the H step: minus the log likelihood
+    of the cell under the genotype, and under a known allele beside an unknown copy drawn from the cohort; all zero
+    at unobserved cells. No cap: the cell's redraw in the mixed likelihoods is the model's robustness."""
     log_gl = np.where(observed[..., None], np.log(likelihoods), 0.0)
-    cap = np.where(observed, -log_gl.max(axis=2) + 2.0 * penalty, 0.0)
-    genotype = np.minimum(-log_gl, cap[..., None])
-    lam = np.where(observed, penalty, 0.0)
-    unknown = np.stack(
-        (
-            -np.maximum(log_gl[..., 0], log_gl[..., 1]) + lam,
-            -np.maximum(log_gl[..., 1], log_gl[..., 2]) + lam,
-        ),
-        axis=2,
+    _q0, _q1, _q2, f = cohort_shares(likelihoods, cohort)
+    unknown = -np.log(
+        np.stack(
+            (
+                (1.0 - f) * likelihoods[..., 0] + f * likelihoods[..., 1],
+                (1.0 - f) * likelihoods[..., 1] + f * likelihoods[..., 2],
+            ),
+            axis=2,
+        )
     )
-    return genotype, np.minimum(unknown, cap[..., None])
+    return -log_gl, np.where(observed[..., None], unknown, 0.0)
 
 
-def ref_update(likelihoods, observed, haplotypes, mask, penalty, tie, schedule_reverse=False):
+def ref_update(likelihoods, observed, haplotypes, mask, cohort, tie, schedule_reverse=False):
     """One Gauss-Seidel H sweep from the full membership mask; returns (new rows, changes).
 
     Founders visited by decreasing expected-copy usage (homozygous states count two copies), equal usage by index
@@ -220,7 +253,7 @@ def ref_update(likelihoods, observed, haplotypes, mask, penalty, tie, schedule_r
     carries 1/|T| of its evidence. Sums are exactly rounded (math.fsum). Ties within the band keep the allele."""
     k, length = haplotypes.shape
     every = states(k)
-    genotype, unknown = capped_costs(likelihoods, observed, penalty)
+    genotype, unknown = update_costs(likelihoods, observed, cohort)
     rows = haplotypes.copy()
     members = [[every[index] for index in np.flatnonzero(row)] for row in mask]
     usage = [
@@ -261,8 +294,8 @@ def ref_fit(likelihoods, observed, start, model, quanta, limit, schedule_reverse
     completed = 0
     while True:
         assignments, cost, slots, mask, _ = ref_assign(
-            likelihoods, observed, rows, model.unknown_copy_penalty, model.snps_per_bin,
-            PATH_DIVISOR * switch_cost(BIN_RESET, len(rows) + 1), quanta.sample,
+            likelihoods, observed, rows, None, model.snps_per_bin,
+            PATH_DIVISOR * switch_cost(BIN_RESET, len(rows) + 1), quanta.sample, unknown_entry(model, len(rows)),
         )
         nll = math.fsum(cost.tolist())
         key = rows.tobytes()
@@ -278,7 +311,7 @@ def ref_fit(likelihoods, observed, start, model, quanta, limit, schedule_reverse
         if completed >= limit:
             return rows, assignments, cost, slots, nll, "limit"
         following, changes = ref_update(
-            likelihoods, observed, rows, mask, model.unknown_copy_penalty, quanta.h_step, schedule_reverse
+            likelihoods, observed, rows, mask, None, quanta.h_step, schedule_reverse
         )
         completed += 1
         if changes == 0:
@@ -286,10 +319,19 @@ def ref_fit(likelihoods, observed, start, model, quanta, limit, schedule_reverse
         rows = following
 
 
-def ref_block_scale(likelihoods, observed, penalty):
-    """The block's null NLL: sum over observed cells of (-log max GL + 2 lambda), exactly rounded."""
-    values = -np.log(likelihoods.max(axis=2))[observed]
-    return math.fsum(values.tolist()) + 2.0 * penalty * int(observed.sum())
+def unknown_entry(model, k):
+    """Nats a state pays per unknown copy where it begins: the path divisor times the copy's prior odds against one of
+    the k rows, log((1 - w) / (k w)) at the copy's mass w (never negative)."""
+    w = model.unknown_copy_mass
+    return PATH_DIVISOR * max(0.0, math.log((1.0 - w) / (k * w)))
+
+
+def ref_block_scale(likelihoods, observed, cohort=None):
+    """The block's null NLL: every sample wholly unexplained, sum over observed cells of -log(q . GL), exactly
+    rounded."""
+    q0, q1, q2, _f = cohort_shares(likelihoods, cohort)
+    values = -np.log(q0 * likelihoods[..., 0] + q1 * likelihoods[..., 1] + q2 * likelihoods[..., 2])[observed]
+    return math.fsum(values.tolist())
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -360,11 +402,11 @@ def ref_edge_free_cavity(likelihoods, haplotypes, mask, params, elbo_tie):
     k = len(haplotypes)
     every = states(k)
     n_pairs = k * (k + 1) // 2
-    omega, delta, alpha = params.unknown_prior_mass, params.double_unknown_fraction, params.state_concentration
+    w, alpha = params.unknown_copy_mass, params.state_concentration  # independent copies, each unknown with mass w
     base = np.array(
-        [(1 - omega) * (1.0 if a == b else 2.0) / k**2 for a, b in every[:n_pairs]]
-        + [omega * (1 - delta) / k] * k
-        + [omega * delta]
+        [(1 - w) ** 2 * (1.0 if a == b else 2.0) / k**2 for a, b in every[:n_pairs]]
+        + [2.0 * w * (1 - w) / k] * k
+        + [w * w]
     )
     base /= base.sum()
     share = 1.0 / mask.sum(axis=1)

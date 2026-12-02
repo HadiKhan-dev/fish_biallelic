@@ -12,13 +12,15 @@ import numpy as np
 from numba import prange, types
 
 from ...core.kernels import kernel
-from .fidelity import _log_terms, _max_stage
+from .fidelity import _max_stage
 from .read_operator import apply_bin
 
 __all__ = ["read_chain_kernel", "read_viterbi_kernel", "track_pair_maps"]
 
 # Exact argument types of the kernels' call sites (core.kernels audit). TrackStates arrays are read-only.
-# Read decoding passes a writable contiguous view of theta, including for stored copying models.
+# Read decoding passes a writable contiguous copy of the per-edge track transition, including for stored models.
+# stay[L], move[L] below: the probability that a track on label L stays on it and that a track on another label
+# moves into L (painting.transitions.track_transition).
 
 _I1 = types.Array(types.int64, 1, "C")
 _I1R = types.Array(types.int64, 1, "C", readonly=True)
@@ -30,46 +32,34 @@ _M5 = types.Array(types.float32, 5, "C")
 _READ = (_F3, _I1, _B1, _I1, _F2, _I1R, _I1R, _I1R, _I1, _F1)    # emissions ... initial, without matrix and scale
 _OVERLOADS = {
     "_read_chain_kernel": (
-        (_READ[0], _M5, _F3, *_READ[1:], _F1, types.float64, types.float64, _B1, types.boolean, types.boolean, types.boolean, types.boolean, types.boolean),
+        (_READ[0], _M5, _F3, *_READ[1:], _F3, _F3, types.float64, _B1, types.boolean, types.boolean, types.boolean, types.boolean, types.boolean),
     ),
     "_log_transition": (
-        (types.int64, types.int64, _I1R, _I1R, _I1, types.float64, types.float64, _F2, _F1, types.boolean),
+        (types.int64, types.int64, _I1R, _I1R, _I1, _F1, _F1, _F2, _F1, types.boolean),
     ),
     "_read_viterbi_kernel": (
-        (_READ[0], _M5, _F3, *_READ[1:], _F1, types.float64, types.float64, types.float64, types.int64, _B1),
+        (_READ[0], _M5, _F3, *_READ[1:], _F3, _F3, types.float64, types.float64, types.int64, _B1),
     ),
-    "_exp_terms": ((types.float64, types.float64, _F2, _F1, _F2, _F1),),
-    "_sum_stage_x": ((_F1, _I1R, _I1R, _I1R, _I1, types.float64, types.float64, _F2, _F1, _F1, _F1),),
-    "_transposed_sum_x": ((_F1, _I1R, _I1R, _I1R, _I1, types.float64, types.float64, _F2, _F1, _F1, _F1),),
-    "_transposed_parts_x": ((_F1, _I1R, _I1R, _I1R, _I1, types.float64, types.float64, _F2, _F1, _F2, _F1, _F1, _F1,
+    "_sum_stage_x": ((_F1, _I1R, _I1R, _I1R, _I1, _F1, _F1, _F2, _F1, _F1, _F1),),
+    "_transposed_sum_x": ((_F1, _I1R, _I1R, _I1R, _I1, _F1, _F1, _F2, _F1, _F1, _F1),),
+    "_transposed_parts_x": ((_F1, _I1R, _I1R, _I1R, _I1, _F1, _F1, _F2, _F1, _F2, _F1, _F1, _F1,
                              _F1, _F1, _F1, _F1),),
     # Every class at once (flat row views with offsets and strides): _read_chain_kernel's copying contractions.
-    "_sum_stage_classes": ((_F1, types.int64, types.int64, _F1, types.int64, _I1R, _I1R, _I1R, _I1, types.float64,
-                            types.float64, _F2, _F1, _F1, _F2),),
+    "_sum_stage_classes": ((_F1, types.int64, types.int64, _F1, types.int64, _I1R, _I1R, _I1R, _I1, _F1,
+                            _F1, _F2, _F1, _F1, _F2),),
     "_transposed_sum_classes": ((_F1, types.int64, types.int64, _F1, types.int64, _I1R, _I1R, _I1R, _I1,
-                                 types.float64, types.float64, _F2, _F1, _F1, _F2),),
+                                 _F1, _F1, _F2, _F1, _F1, _F2),),
     "_transposed_parts_fused": ((_F1, types.int64, types.int64, _F1, types.int64, types.int64, _F1, types.int64,
-                                 types.int64, types.boolean, _I1R, _I1R, _I1R, _I1, types.float64, types.float64,
+                                 types.int64, types.boolean, _I1R, _I1R, _I1R, _I1, _F1, _F1,
                                  _F2, _F1, _F2, _F3),),
 }
 
 
-@kernel(overloads=_OVERLOADS["_exp_terms"], cache=True, inline="always", nogil=True)
-def _exp_terms(log_stay, log_move, fidelity, stationary, efid, estat):
-    """(stay, move) = exp of fidelity._log_terms' log stay and log move, and efid[2, 2] = exp(fidelity), estat[2] =
-    exp(stationary): the values fidelity._sum_stage and fidelity._transposed_parts exponentiate at every call, formed
-    once per bin (the same exp of the same arguments)."""
-    for i in range(2):
-        estat[i] = math.exp(stationary[i])
-        for j in range(2):
-            efid[i, j] = math.exp(fidelity[i, j])
-    return math.exp(log_stay), math.exp(log_move)
-
-
 @kernel(overloads=_OVERLOADS["_sum_stage_x"], cache=True, inline="always", nogil=True)
 def _sum_stage_x(values, labels, fids, error_of, capable, stay, move, efid, estat, per_label, out):
-    """fidelity._sum_stage with its exponentials formed per bin (_exp_terms) and its per-label work array supplied:
-    the same arithmetic in the same order (identical values)."""
+    """fidelity._sum_stage_probabilities' contraction with its per-label work array supplied (``stay``[L], ``move``[L]
+    the probabilities of keeping label L and of resetting onto it; ``efid`` the panel-error chain's transition,
+    ``estat`` its stationary law): the per-class reference of _sum_stage_classes."""
     n = len(values)
     total = 0.0
     per_label[:] = 0.0
@@ -82,19 +72,19 @@ def _sum_stage_x(values, labels, fids, error_of, capable, stay, move, efid, esta
         if capable[label]:
             faithful = values[label]
             error = values[error_of[label]]
-            same = stay * (faithful * efid[0, fid] + error * efid[1, fid])
-            moved = move * (total - per_label[label]) * estat[fid]
+            same = stay[label] * (faithful * efid[0, fid] + error * efid[1, fid])
+            moved = move[label] * (total - per_label[label]) * estat[fid]
         else:
-            same = stay * values[label] if fid == 0 else 0.0
-            moved = move * (total - per_label[label]) if fid == 0 else 0.0
+            same = stay[label] * values[label] if fid == 0 else 0.0
+            moved = move[label] * (total - per_label[label]) if fid == 0 else 0.0
         out[z] = same + moved
 
 
 @kernel(overloads=_OVERLOADS["_transposed_parts_x"], cache=True, inline="always", nogil=True)
 def _transposed_parts_x(values, labels, fids, error_of, capable, stay, move, efid, estat, scratch, total, moved,
                         started, ended, kept, moved_error, moved_faithful):
-    """fidelity._transposed_parts with its exponentials formed per bin (_exp_terms) and its three per-label work
-    arrays supplied (``scratch`` [3, labels]): the same arithmetic in the same order (identical values)."""
+    """fidelity._transposed_parts_probabilities' contraction with its three per-label work arrays supplied
+    (``scratch`` [3, labels]; arguments as _sum_stage_x): the per-class reference of _transposed_parts_fused."""
     n = len(values)
     weighted = 0.0  # sum_z pi(z) values[z]
     weighted_error = 0.0  # the same over anchored labels' error states
@@ -103,7 +93,7 @@ def _transposed_parts_x(values, labels, fids, error_of, capable, stay, move, efi
     for z in range(n):
         label = labels[z]
         if capable[label]:
-            value = estat[fids[z]] * values[z]
+            value = move[label] * estat[fids[z]] * values[z]
             if fids[z] == 1:
                 weighted_error += value
                 scratch[1, label] += value
@@ -111,23 +101,23 @@ def _transposed_parts_x(values, labels, fids, error_of, capable, stay, move, efi
                 weighted_faithful += value
                 scratch[2, label] += value
         else:
-            value = values[z] if fids[z] == 0 else 0.0
+            value = move[label] * values[z] if fids[z] == 0 else 0.0
         weighted += value
         scratch[0, label] += value
     for y in range(n):
         label = labels[y]
         fid = fids[y]
-        moved[y] = move * (weighted - scratch[0, label])
-        moved_error[y] = move * (weighted_error - scratch[1, label])
-        moved_faithful[y] = move * (weighted_faithful - scratch[2, label])
+        moved[y] = weighted - scratch[0, label]
+        moved_error[y] = weighted_error - scratch[1, label]
+        moved_faithful[y] = weighted_faithful - scratch[2, label]
         started[y] = 0.0
         ended[y] = 0.0
         kept[y] = 0.0
         if capable[label]:
             faithful = values[label]
             error = values[error_of[label]]
-            keep = stay * efid[fid, fid] * (faithful if fid == 0 else error)
-            flip = stay * efid[fid, 1 - fid] * (error if fid == 0 else faithful)
+            keep = stay[label] * efid[fid, fid] * (faithful if fid == 0 else error)
+            flip = stay[label] * efid[fid, 1 - fid] * (error if fid == 0 else faithful)
             if fid == 0:
                 started[y] = flip
             else:
@@ -135,7 +125,7 @@ def _transposed_parts_x(values, labels, fids, error_of, capable, stay, move, efi
             kept[y] = keep
             total[y] = moved[y] + keep + flip
         else:
-            total[y] = moved[y] + stay * values[label]
+            total[y] = moved[y] + stay[label] * values[label]
 
 
 @kernel(overloads=_OVERLOADS["_transposed_sum_x"], cache=True, inline="always", nogil=True)
@@ -145,19 +135,19 @@ def _transposed_sum_x(values, labels, fids, error_of, capable, stay, move, efid,
     per_label[:] = 0.0
     for z in range(len(values)):
         label, fid = labels[z], fids[z]
-        value = estat[fid] * values[z] if capable[label] else values[z]
+        value = move[label] * (estat[fid] * values[z] if capable[label] else values[z])
         weighted += value
         per_label[label] += value
     for y in range(len(values)):
         label, fid = labels[y], fids[y]
-        moved = move * (weighted - per_label[label])
+        moved = weighted - per_label[label]
         if capable[label]:
             faithful, error = values[label], values[error_of[label]]
-            keep = stay * efid[fid, fid] * (faithful if fid == 0 else error)
-            flip = stay * efid[fid, 1 - fid] * (error if fid == 0 else faithful)
+            keep = stay[label] * efid[fid, fid] * (faithful if fid == 0 else error)
+            flip = stay[label] * efid[fid, 1 - fid] * (error if fid == 0 else faithful)
             out[y] = moved + keep + flip
         else:
-            out[y] = moved + stay * values[label]
+            out[y] = moved + stay[label] * values[label]
 
 
 @kernel(overloads=_OVERLOADS["_sum_stage_classes"], cache=True, nogil=True)
@@ -186,12 +176,12 @@ def _sum_stage_classes(values, offset, stride, out, out_offset, labels, fids, er
         if capable[label]:
             error_row = offset + error_of[label] * stride
             for c in range(classes):
-                same = stay * (values[row + c] * efid[0, fid] + values[error_row + c] * efid[1, fid])
-                moved = move * (total[c] - per_label[label, c]) * estat[fid]
+                same = stay[label] * (values[row + c] * efid[0, fid] + values[error_row + c] * efid[1, fid])
+                moved = move[label] * (total[c] - per_label[label, c]) * estat[fid]
                 out[target + c] = same + moved
         elif fid == 0:
             for c in range(classes):
-                out[target + c] = stay * values[row + c] + move * (total[c] - per_label[label, c])
+                out[target + c] = stay[label] * values[row + c] + move[label] * (total[c] - per_label[label, c])
         else:
             for c in range(classes):
                 out[target + c] = 0.0
@@ -211,14 +201,15 @@ def _transposed_sum_classes(values, offset, stride, out, out_offset, labels, fid
         label, fid = labels[z], fids[z]
         base = offset + z * stride
         if capable[label]:
-            factor = estat[fid]
+            factor = move[label] * estat[fid]
             for c in range(classes):
                 value = factor * values[base + c]
                 weighted[c] += value
                 per_label[label, c] += value
         else:
+            factor = move[label]
             for c in range(classes):
-                value = values[base + c]
+                value = factor * values[base + c]
                 weighted[c] += value
                 per_label[label, c] += value
     for y in range(n):
@@ -227,18 +218,18 @@ def _transposed_sum_classes(values, offset, stride, out, out_offset, labels, fid
         target = out_offset + y * classes
         if capable[label]:
             error_row = offset + error_of[label] * stride
-            keep_factor = stay * efid[fid, fid]
-            flip_factor = stay * efid[fid, 1 - fid]
+            keep_factor = stay[label] * efid[fid, fid]
+            flip_factor = stay[label] * efid[fid, 1 - fid]
             for c in range(classes):
-                moved = move * (weighted[c] - per_label[label, c])
+                moved = weighted[c] - per_label[label, c]
                 faithful, error = values[row + c], values[error_row + c]
                 keep = keep_factor * (faithful if fid == 0 else error)
                 flip = flip_factor * (error if fid == 0 else faithful)
                 out[target + c] = moved + keep + flip
         else:
             for c in range(classes):
-                moved = move * (weighted[c] - per_label[label, c])
-                out[target + c] = moved + stay * values[row + c]
+                moved = weighted[c] - per_label[label, c]
+                out[target + c] = moved + stay[label] * values[row + c]
 
 
 @kernel(overloads=_OVERLOADS["_transposed_parts_fused"], cache=True, nogil=True)
@@ -249,7 +240,9 @@ def _transposed_parts_fused(values, offset, stride, forward_edge, fwd_offset, fw
 
     Eliminates per-thread 6 * n^2 * C scratch buffers and strided class-outer loops while computing the exact same
     per-edge sums up to floating-point associativity. When ``write_bwd`` is True, writes the total backward message
-    into ``new_bwd`` at ``bwd_offset + y * bwd_stride``."""
+    into ``new_bwd`` at ``bwd_offset + y * bwd_stride``. Returns the expected changes, moves into error and
+    faithful states, run starts and ends, kept faithful and kept error transitions, and tracks staying on BACKGROUND
+    (the last label)."""
     n = len(labels)
     classes = sums.shape[1]
     sums[:, :] = 0.0
@@ -258,7 +251,7 @@ def _transposed_parts_fused(values, offset, stride, forward_edge, fwd_offset, fw
         label = labels[z]
         base = offset + z * stride
         if capable[label]:
-            factor = estat[fids[z]]
+            factor = move[label] * estat[fids[z]]
             part = 1 if fids[z] == 1 else 2
             for c in range(classes):
                 value = factor * values[base + c]
@@ -267,11 +260,14 @@ def _transposed_parts_fused(values, offset, stride, forward_edge, fwd_offset, fw
                 sums[0, c] += value
                 scratch[0, label, c] += value
         elif fids[z] == 0:
+            factor = move[label]
             for c in range(classes):
-                value = values[base + c]
+                value = factor * values[base + c]
                 sums[0, c] += value
                 scratch[0, label, c] += value
 
+    background = len(capable) - 1
+    stays_background = 0.0
     changes = 0.0
     enter_error = 0.0
     enter_faithful = 0.0
@@ -288,14 +284,14 @@ def _transposed_parts_fused(values, offset, stride, forward_edge, fwd_offset, fw
         bwd_base = bwd_offset + y * bwd_stride
         if capable[label]:
             error_row = offset + error_of[label] * stride
-            keep_factor = stay * efid[fid, fid]
-            flip_factor = stay * efid[fid, 1 - fid]
+            keep_factor = stay[label] * efid[fid, fid]
+            flip_factor = stay[label] * efid[fid, 1 - fid]
             if fid == 0:
                 for c in range(classes):
                     alpha = forward_edge[fwd_base + c]
-                    mv = move * (sums[0, c] - scratch[0, label, c])
-                    me = move * (sums[1, c] - scratch[1, label, c])
-                    mf = move * (sums[2, c] - scratch[2, label, c])
+                    mv = sums[0, c] - scratch[0, label, c]
+                    me = sums[1, c] - scratch[1, label, c]
+                    mf = sums[2, c] - scratch[2, label, c]
                     keep = keep_factor * values[row + c]
                     flip = flip_factor * values[error_row + c]
                     changes += alpha * mv
@@ -308,9 +304,9 @@ def _transposed_parts_fused(values, offset, stride, forward_edge, fwd_offset, fw
             else:
                 for c in range(classes):
                     alpha = forward_edge[fwd_base + c]
-                    mv = move * (sums[0, c] - scratch[0, label, c])
-                    me = move * (sums[1, c] - scratch[1, label, c])
-                    mf = move * (sums[2, c] - scratch[2, label, c])
+                    mv = sums[0, c] - scratch[0, label, c]
+                    me = sums[1, c] - scratch[1, label, c]
+                    mf = sums[2, c] - scratch[2, label, c]
                     keep = keep_factor * values[error_row + c]
                     flip = flip_factor * values[row + c]
                     changes += alpha * mv
@@ -323,15 +319,18 @@ def _transposed_parts_fused(values, offset, stride, forward_edge, fwd_offset, fw
         else:
             for c in range(classes):
                 alpha = forward_edge[fwd_base + c]
-                mv = move * (sums[0, c] - scratch[0, label, c])
-                me = move * (sums[1, c] - scratch[1, label, c])
-                mf = move * (sums[2, c] - scratch[2, label, c])
+                mv = sums[0, c] - scratch[0, label, c]
+                me = sums[1, c] - scratch[1, label, c]
+                mf = sums[2, c] - scratch[2, label, c]
+                kept_here = stay[label] * values[row + c]
                 changes += alpha * mv
                 enter_error += alpha * me
                 enter_faithful += alpha * mf
+                if label == background and fid == 0:
+                    stays_background += alpha * kept_here
                 if write_bwd:
-                    new_bwd[bwd_base + c] = mv + stay * values[row + c]
-    return changes, enter_error, enter_faithful, run_starts, run_ends, keep_faithful, keep_error
+                    new_bwd[bwd_base + c] = mv + kept_here
+    return changes, enter_error, enter_faithful, run_starts, run_ends, keep_faithful, keep_error, stays_background
 
 
 # Bins in one direction share a recurrent message across track pairs. A wider retained batch allows independent
@@ -342,8 +341,8 @@ def read_chain_kernel(*args, need_stats=True):
 
 @kernel(overloads=_OVERLOADS["_read_chain_kernel"], cache=True, parallel=True, nogil=True)
 def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, perm, read_init, labels, fids, error_of,
-                      capable, initial, theta, a, b, eligible, want_masses, emission_masses, label_masses,
-                      bin_likelihood, need_stats):
+                      capable, initial, transition, fidelity_edges, share, eligible, want_masses, emission_masses,
+                      label_masses, bin_likelihood, need_stats):
     """As fidelity._chain_kernel (same outputs), with the read classes carried. emissions [N, P, B] log scalar bin
     emissions of the track pairs (fidelity.structured_emissions of the tempered emissions); read [N, U, B, C, C] and
     read_log [N, U, B] the read matrices and their log scales per unordered LABEL pair; pair_unordered [P] / pair_swap
@@ -354,10 +353,11 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
     n_labels = len(capable)
     n_classes = read_init.shape[1]
     label_changes = np.zeros((n_samples, max(n_bins - 1, 0)))
-    starts = np.zeros(n_samples)
-    ends = np.zeros(n_samples)
-    kept_faithful = np.zeros(n_samples)
-    kept_error = np.zeros(n_samples)
+    background_stays = np.zeros((n_samples, max(n_bins - 1, 0)))
+    starts = np.zeros((n_samples, max(n_bins - 1, 0)))
+    ends = np.zeros((n_samples, max(n_bins - 1, 0)))
+    kept_faithful = np.zeros((n_samples, max(n_bins - 1, 0)))
+    kept_error = np.zeros((n_samples, max(n_bins - 1, 0)))
     into_error = np.zeros(n_samples)
     into_faithful = np.zeros(n_samples)
     first_error = np.zeros(n_samples)
@@ -368,14 +368,20 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
     )
     bin_log_likelihood = np.zeros((n_samples if bin_likelihood else 0, n_bins))
     # All samples and both sweeps use the same copying coefficients for an edge.
-    _, _, fidelity, stationary = _log_terms(0.5, n_labels, a, b)
-    efid, estat = np.empty((2, 2)), np.empty(2)
-    _exp_terms(0.0, 0.0, fidelity, stationary, efid, estat)
-    stays, moves = np.empty(len(theta)), np.empty(len(theta))
-    log_labels = math.log(n_labels - 1.0) if n_labels > 1 else 0.0
-    for edge in prange(len(theta)):
-        stays[edge] = math.exp(math.log1p(-theta[edge]))
-        moves[edge] = math.exp(math.log(theta[edge]) - log_labels) if n_labels > 1 else 0.0
+    # the stationary fidelity law, and per edge its fidelity transition and every label's stay / move-into probability
+    estat = np.empty(2)
+    estat[0] = 1.0 - share
+    estat[1] = share
+    n_edges = transition.shape[0]
+    efids = np.empty((n_edges, 2, 2))
+    stays, moves = np.empty((n_edges, n_labels)), np.empty((n_edges, n_labels))
+    for edge in range(n_edges):
+        for label in range(n_labels):
+            stays[edge, label] = transition[edge, 0, label]
+            moves[edge, label] = transition[edge, 1, label]
+        for i in range(2):
+            for j in range(2):
+                efids[edge, i, j] = fidelity_edges[edge, i, j]
     for sample in prange(n_samples):
         if not eligible[sample]:
             continue
@@ -420,6 +426,7 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
                 forward[0, p, j] /= scale
         for bin_index in range(1, n_bins):
             stay, move = stays[bin_index - 1], moves[bin_index - 1]
+            efid = efids[bin_index - 1]
             previous = (bin_index - 1) * n_pairs * n_classes
             # Track 1 first: stage row (y2, z1) from the column of forward pairs (y1, y2); then track 2: pre row
             # (z1, z2) from the stage rows (y2, z1).
@@ -492,6 +499,7 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
                 continue
             edge = bin_index - 1
             stay, move = stays[edge], moves[edge]
+            efid = efids[edge]
             top = -np.inf
             for p in range(n_pairs):
                 u = pair_unordered[p]
@@ -511,6 +519,7 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
             if need_stats:
                 edge_base = edge * n_pairs * n_classes
                 changes = 0.0
+                stays_background = 0.0
                 run_starts = 0.0
                 run_ends = 0.0
                 keep_faithful = 0.0
@@ -518,13 +527,14 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
                 enter_error = 0.0
                 enter_faithful = 0.0
                 for y2 in range(n):
-                    c1, ee1, ef1, rs1, re1, kf1, ke1 = _transposed_parts_fused(
+                    c1, ee1, ef1, rs1, re1, kf1, ke1, sb1 = _transposed_parts_fused(
                         stage_flat, y2 * n_classes, n * n_classes,
                         forward_flat, edge_base + y2 * n_classes, n * n_classes,
                         new_bwd_flat, y2 * n_classes, n * n_classes, write_back,
                         labels, fids, error_of, capable, stay, move, efid, estat, class_sums, class_scratch,
                     )
                     changes += c1
+                    stays_background += sb1
                     enter_error += ee1
                     enter_faithful += ef1
                     run_starts += rs1
@@ -537,13 +547,14 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
                                             labels, fids, error_of, capable, stay, move, efid, estat, class_total,
                                             class_label)
                 for y1 in range(n):
-                    c2, ee2, ef2, rs2, re2, kf2, ke2 = _transposed_parts_fused(
+                    c2, ee2, ef2, rs2, re2, kf2, ke2, sb2 = _transposed_parts_fused(
                         stage_flat, y1 * n_classes, n * n_classes,
                         forward_flat, edge_base + y1 * n * n_classes, n_classes,
                         new_bwd_flat, no_offset, no_offset, skip_back,
                         labels, fids, error_of, capable, stay, move, efid, estat, class_sums, class_scratch,
                     )
                     changes += c2
+                    stays_background += sb2
                     enter_error += ee2
                     enter_faithful += ef2
                     run_starts += rs2
@@ -555,10 +566,11 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
                     for c in range(n_classes):
                         norm += forward[edge, p, c] * new_backward[p, c]
                 label_changes[sample, edge] = changes / norm
-                starts[sample] += run_starts / norm
-                ends[sample] += run_ends / norm
-                kept_faithful[sample] += keep_faithful / norm
-                kept_error[sample] += keep_error / norm
+                background_stays[sample, edge] = stays_background / norm
+                starts[sample, edge] = run_starts / norm
+                ends[sample, edge] = run_ends / norm
+                kept_faithful[sample, edge] = keep_faithful / norm
+                kept_error[sample, edge] = keep_error / norm
                 into_error[sample] += enter_error / norm
                 into_faithful[sample] += enter_faithful / norm
             else:
@@ -577,24 +589,25 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
                 for c in range(n_classes):
                     backward[p, c] = new_backward[p, c] / scale
     return (label_changes, starts, ends, kept_faithful, kept_error, into_error, into_faithful, first_error,
-            first_faithful, log_likelihood, faithful_mass, bin_log_likelihood)
+            first_faithful, log_likelihood, faithful_mass, bin_log_likelihood, background_stays)
 
 
 @kernel(overloads=_OVERLOADS["_log_transition"], cache=True, inline="always", nogil=True)
 def _log_transition(y, z, labels, fids, capable, log_stay, log_move, fidelity, stationary, transpose):
-    """log T(y -> z) of one track (log T(z -> y) with ``transpose``), as fidelity._max_stage scores it."""
+    """log T(y -> z) of one track (log T(z -> y) with ``transpose``), as fidelity._max_stage scores it; ``log_stay``[L]
+    and ``log_move``[L] the logs of staying on label L and of moving into it."""
     if labels[y] == labels[z]:
         if capable[labels[z]]:
-            return log_stay + (fidelity[fids[z], fids[y]] if transpose else fidelity[fids[y], fids[z]])
-        return log_stay if (fids[z] == 0 and fids[y] == 0) else -np.inf
+            return log_stay[labels[z]] + (fidelity[fids[z], fids[y]] if transpose else fidelity[fids[y], fids[z]])
+        return log_stay[labels[z]] if (fids[z] == 0 and fids[y] == 0) else -np.inf
     if transpose:
-        source = y
+        source = y  # the mirrored chain's source is the original destination
         if capable[labels[source]]:
-            return log_move + stationary[fids[source]]
-        return log_move if fids[source] == 0 else -np.inf
+            return log_move[labels[source]] + stationary[fids[source]]
+        return log_move[labels[source]] if fids[source] == 0 else -np.inf
     if capable[labels[z]]:
-        return log_move + stationary[fids[z]]
-    return log_move if fids[z] == 0 else -np.inf
+        return log_move[labels[z]] + stationary[fids[z]]
+    return log_move[labels[z]] if fids[z] == 0 else -np.inf
 
 
 def read_viterbi_kernel(*args, both=False, bypass=None):
@@ -631,7 +644,7 @@ def _normalize_history(row):
 
 @kernel(overloads=_OVERLOADS["_read_viterbi_kernel"], cache=True, parallel=True, nogil=True)
 def _read_viterbi_kernel(emissions, read, read_log, pair_unordered, pair_swap, perm, read_init, labels, fids,
-                         error_of, capable, initial, theta, a, b, tie, direction, bypass):
+                         error_of, capable, initial, track, fidelity_edges, share, tie, direction, bypass):
     """Build independent edge/pair transition rows, then search over sample and direction in one team."""
     samples, pairs, bins = emissions.shape
     n = len(labels)
@@ -660,20 +673,30 @@ def _read_viterbi_kernel(emissions, read, read_log, pair_unordered, pair_swap, p
                 ranks[z, preference[z, rank]] = rank
 
     # The transition row is shared by every sample, the forward search, and the suffix splice.
-    _, _, fidelity, stationary = _log_terms(0.5, n_labels, a, b)
-    edges = len(theta)
-    log_stays, log_moves = np.empty(edges), np.empty(edges)
-    log_labels = math.log(n_labels - 1.0) if n_labels > 1 else 0.0
+    stationary = np.empty(2)
+    stationary[0] = math.log1p(-share)
+    stationary[1] = math.log(share)
+    # ``track`` float64[E, 2, S]: per edge the stay and move-into probabilities of every label
+    edges = track.shape[0]
+    log_stays, log_moves = np.empty((edges, n_labels)), np.empty((edges, n_labels))
     for edge in prange(edges):
-        log_stays[edge] = math.log1p(-theta[edge])
-        log_moves[edge] = math.log(theta[edge]) - log_labels if n_labels > 1 else -np.inf
+        for label in range(n_labels):
+            stay_p, move_p = track[edge, 0, label], track[edge, 1, label]
+            log_stays[edge, label] = math.log(stay_p) if stay_p > 0.0 else -np.inf
+            log_moves[edge, label] = math.log(move_p) if move_p > 0.0 else -np.inf
+    log_fidelity = np.empty((edges, 2, 2))
+    for edge in range(edges):
+        for i in range(2):
+            for j in range(2):
+                value = fidelity_edges[edge, i, j]
+                log_fidelity[edge, i, j] = math.log(value) if value > 0.0 else -np.inf
     transitions = np.empty((directions, edges, n, n))
     for task in prange(directions * edges * n):
         d, edge, z = task // (edges * n), (task // n) % edges, task % n
         reverse = bool(d if directions == 2 else direction)
         for y in range(n):
             transitions[d, edge, z, y] = _log_transition(y, z, labels, fids, capable, log_stays[edge],
-                                                         log_moves[edge], fidelity, stationary, reverse)
+                                                         log_moves[edge], log_fidelity[edge], stationary, reverse)
 
     for task in prange(samples * directions):
         d, sample = task // samples, task % samples
@@ -748,6 +771,7 @@ def _read_viterbi_kernel(emissions, read, read_log, pair_unordered, pair_swap, p
                 boundary[:] = entry
             edge = bins - 1 - step if original_order else step - 1
             log_stay, log_move = log_stays[edge], log_moves[edge]
+            fidelity = log_fidelity[edge]
             transition = transitions[d, edge]
 
             for p in range(pairs):
