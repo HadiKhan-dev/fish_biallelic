@@ -178,3 +178,41 @@ def test_pooled_run_coefficients_maximize_the_two_gain_mixture_and_keep_single_c
     assert_allclose(fit.penalty[1:3], np.log((1 - root) / root), rtol=1e-9, atol=1e-10)
     assert_allclose(fit.coefficient[3:], fit.floor, rtol=1e-9, atol=1e-10)
     assert_allclose(reversed_fit.coefficient, fit.coefficient, rtol=1e-9, atol=1e-10)
+
+
+@pytest.mark.method_unit("fr01")
+@pytest.mark.parametrize("seed", [3, 11, 29])
+def test_release_decisions_do_not_depend_on_row_numbering(seed):
+    """The release pass decides every cell against the same final allele column before masking any (the error budget
+    of a released call): renumbering the founder rows renumbers the released calls and changes nothing else. The
+    carriers' reads favour every call, weakly and by varying amounts, so no move qualifies and the release pass (a
+    1-nat class prior plus the reads against ln 999) withholds some cells and releases others."""
+    rng = np.random.default_rng(seed)
+    founders, sites, samples = 3, 8, 14
+    calls = rng.integers(0, 2, (founders, sites)).astype(np.int8)
+    tracks = rng.integers(0, founders, (samples, 2, sites)).astype(np.int16)
+    dosage = calls[tracks[:, 0], np.arange(sites)] + calls[tracks[:, 1], np.arange(sites)]
+    strength = rng.uniform(0.34, 0.6, (samples, sites))
+    likelihoods = np.repeat(((1.0 - strength) / 2.0)[..., None], 3, axis=2)
+    np.put_along_axis(likelihoods, dosage[..., None], strength[..., None], axis=2)
+    observed = rng.random((samples, sites)) < 0.8
+    columns = np.arange(sites, dtype=np.int64)
+
+    def released(order):
+        inverse = np.argsort(order)
+        gl = np.ascontiguousarray(likelihoods, dtype=np.float64)
+        gl.flags.writeable = False
+        obs = np.ascontiguousarray(observed, dtype=bool)
+        obs.flags.writeable = False
+        out = refit_alleles(
+            np.ascontiguousarray(calls[order]), inverse[tracks[:, 0]].astype(np.int16),
+            inverse[tracks[:, 1]].astype(np.int16), gl, obs, columns,
+            thresholds=np.array([np.inf] + [1.0] * 6), cohort_alt=np.full(sites, 0.5), coordinate_sweeps=3,
+            min_supporters=2, release_log_odds=float(np.log(999.0)),
+        )[0]
+        return out[inverse]
+
+    base = released(np.arange(founders))
+    assert (base < 0).any() and (base >= 0).any()  # the fixture withholds some cells and releases others
+    for order in ([2, 0, 1], [1, 2, 0], [2, 1, 0]):
+        assert_array_equal(released(np.asarray(order)), base)

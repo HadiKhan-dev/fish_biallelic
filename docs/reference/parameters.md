@@ -72,7 +72,8 @@ Source: [haplotype_reconstruction/science/assembly/alleles/parameters.py](../../
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
 | `max_exact_bits` | `MAX_EXACT_BITS` | free founder alleles | Enumerate the complete cube through 10 unresolved bits; larger sites use core support. |
-| `certain_nats` | `SITE_CERTAIN_NATS` | nats | A certain founder must resist single and pair flips by more than 20 log-posterior units. |
+| `certain_nats` | `SITE_CERTAIN_NATS` | nats | A numerical tolerance, not a release threshold: a founder whose single and pair flips each cost more than 20 log-posterior units is fixed at the mode (its marginal error is then at most about 2e-9 per flip, far below the release budget). |
+| `multimodal_nats` | `RELEASE_LOG_ODDS` | nats | A site abstains when the complement start's optimum lies within the release log odds ln((1 - e) / e) of the mode (science.shared.parameters.RELEASE_ERROR): a second basin that close can hold more than the budget's share of the posterior mass. |
 | `ball_configurations` | `SITE_BALL_CONFIGURATIONS` | configurations | Target at most 1024 configurations when sizing the uncertain-core Hamming ball. |
 | `ball_minimum_radius` | `SITE_BALL_MINIMUM_RADIUS` | flipped alleles | Use radius at least 3 even when the target configuration count would suggest less. |
 | `shell_guard` | `SITE_SHELL_GUARD` | dimensionless | Multiply outer-shell flip mass by 3 to guard releases near their posterior threshold. |
@@ -83,79 +84,6 @@ Source: [haplotype_reconstruction/science/assembly/alleles/parameters.py](../../
 | `recentre_backstop` | `SITE_RECENTRE_BACKSTOP` | steps | Report a backstop after 50 uncertain-core ball recentrings. |
 | `improvement` | `SITE_IMPROVEMENT` | nats | Require log-posterior gain above 2^-10; the same band groups nearly equal ascent moves. |
 | `half_band` | `SITE_HALF_BAND` | absolute probability | Exclude carrier probabilities within 2^-20 of one half from the confident carrier count. |
-## science.assembly.completion.parameters — CrossFitParameters
-
-Source: [haplotype_reconstruction/science/assembly/completion/parameters.py](../../haplotype_reconstruction/science/assembly/completion/parameters.py).
-
-| Name | Default expression | Units | Provenance |
-|---|---|---|---|
-| `max_iterations` | `100` | iterations | Maximum 100 variational EM iterations per training fold. |
-| `minimum_iterations` | `2` | iterations | Require 2 iterations before testing ELBO convergence. |
-| `elbo_absolute_tolerance` | `1e-08` | nats | Absolute ELBO convergence tolerance 1e-8. |
-| `elbo_relative_tolerance` | `1e-08` | dimensionless | Relative ELBO convergence tolerance 1e-8. |
-| `monotonic_tolerance` | `1e-08` | nats | Allow an ELBO decrease of at most 1e-8 before flagging a non-monotone iteration. |
-| `fold_seed` | `1729` | dimensionless seed | Seed 1729 makes the content-keyed two-fold assignment reproducible. |
-| `minimum_call_probability` | `0.99` | probability | Release an unknown allele only at posterior probability at least 0.99. |
-| `minimum_carriers` | `2` | samples | Require at least 2 carriers for a cross-fitted allele release. |
-## science.assembly.completion.parameters — LinkParameters
-
-Source: [haplotype_reconstruction/science/assembly/completion/parameters.py](../../haplotype_reconstruction/science/assembly/completion/parameters.py).
-
-| Name | Default expression | Units | Provenance |
-|---|---|---|---|
-| `minimum_pooled_informative_samples` | `6` | samples | Require 6 jointly informative samples for a pooled boundary correspondence. |
-| `minimum_fold_informative_samples` | `3` | samples/fold | Require 3 jointly informative samples in each cross-fit fold. |
-| `minimum_informative_sites_per_sample` | `1` | sites/sample | Require at least 1 informative site on each side of a boundary. |
-| `minimum_effective_copies` | `1.0` | expected copies | Require pooled expected copy support at least 1 for a class correspondence. |
-| `minimum_fold_effective_copies` | `0.5` | expected copies/fold | Require expected copy support at least 0.5 in each fold. |
-| `maximum_mean_cost` | `0.099` | squared copy/presence discrepancy | Accept a class link only when its mean copy/presence discrepancy is at most 0.099. |
-| `minimum_pooled_margin` | `0.03` | mean cost difference | Require a pooled best-versus-runner-up cost margin of 0.03. |
-| `minimum_fold_margin` | `0.01` | mean cost difference | Require a best-versus-runner-up cost margin of 0.01 in each fold. |
-| `minimum_original_hard_anchor_sites` | `1` | sites | Require at least 1 original hard-call anchor site for a boundary class. |
-| `tolerance` | `1e-12` | cost units | Numerical comparison allowance 1e-12 in reciprocal class matching. |
-## science.assembly.completion.parameters — CavityFillParameters
-
-Source: [haplotype_reconstruction/science/assembly/completion/parameters.py](../../haplotype_reconstruction/science/assembly/completion/parameters.py).
-
-| Name | Default expression | Units | Provenance |
-|---|---|---|---|
-| `snps_per_bin` | `50` | sites/bin | Leave out 50-site bins to obtain outside-bin evidence for candidate fills. |
-| `minimum_supporters` | `2` | samples or expected carrier mass | Require carrier count or mass at least 2 for a candidate cavity fill. |
-| `minimum_posterior_probability` | `0.99` | probability | Require filled-allele posterior probability at least 0.99. |
-| `tie_tolerance` | `1e-12` | log-score units | Numerical tie tolerance 1e-12 in cavity calculations. |
-| `founder_identifiability_tolerance` | `1e-12` | allele probability | Treat outside-bin founder probabilities within 1e-12 as indistinguishable. |
-| `minimum_observable_founder_separation` | `1` | sites | Require each founder to differ from every other at 1 or more observable outside-bin sites. |
-## science.assembly.completion.parameters — OccupancyParameters
-
-Source: [haplotype_reconstruction/science/assembly/completion/parameters.py](../../haplotype_reconstruction/science/assembly/completion/parameters.py).
-
-| Name | Default expression | Units | Provenance |
-|---|---|---|---|
-| `minimum_abundant_sum_squared_probability` | `8.0` | sum of squared carrier probabilities | Abundant occupancy needs a squared-carrier-probability sum above the band around 8. |
-| `abundant_high_confidence_probability` | `0.8` | probability | A high-confidence abundant-route carrier has probability at least 0.8. |
-| `minimum_abundant_high_confidence_carriers` | `5` | samples | Require 5 high-confidence carriers for the abundant route. |
-| `minimum_rare_local_carrier_probability` | `0.9` | probability | Rare continuity needs local carrier probability at least 0.9. |
-| `minimum_rare_neighbor_carrier_probability` | `0.8` | probability | Rare continuity needs neighbour carrier probability at least 0.8. |
-| `minimum_same_sample_continuity` | `0.72` | probability product | The same sample must have local-times-neighbour carrier probability at least 0.72. |
-| `minimum_rare_continuity_samples` | `2` | samples | Require 2 samples meeting the rare continuity conditions. |
-## science.assembly.completion.parameters — CompletionParameters
-
-Source: [haplotype_reconstruction/science/assembly/completion/parameters.py](../../haplotype_reconstruction/science/assembly/completion/parameters.py).
-
-| Name | Default expression | Units | Provenance |
-|---|---|---|---|
-| `crossfit` | `CrossFitParameters()` | parameter record | Default two-fold variational EM and held-out release settings. |
-| `links` | `LinkParameters()` | parameter record | Default reciprocal boundary-class correspondence settings. |
-| `cavity` | `CavityFillParameters()` | parameter record | Default leave-bin-out candidate-fill settings. |
-| `occupancy` | `OccupancyParameters()` | parameter record | Default abundant and rare-continuity occupancy gates. |
-| `maximum_discovery_unknown_mass` | `0.0` | unknown-copy fraction | Maximum spatial MAP unknown-copy fraction 0; any unexplained copy vetoes completion fills. |
-## science.assembly.completion.parameters
-
-Source: [haplotype_reconstruction/science/assembly/completion/parameters.py](../../haplotype_reconstruction/science/assembly/completion/parameters.py).
-
-| Name | Default expression | Units | Provenance |
-|---|---|---|---|
-| `UNIFORM_TOLERANCE` | `1e-12` | See model | U04/U05/U07: normalized genotype evidence range; observation.py:15. |
 ## science.assembly.count_rule.parameters — CountRuleParameters
 
 Source: [haplotype_reconstruction/science/assembly/count_rule/parameters.py](../../haplotype_reconstruction/science/assembly/count_rule/parameters.py).
@@ -217,7 +145,6 @@ Source: [haplotype_reconstruction/science/assembly/parameters.py](../../haplotyp
 | `read_classes` | `3` | classes | Three classes (reads of homologue 1 only, of both, of homologue 2 only) commit the chimeric-join repairs of the long-read truth designs; more classes cost as their square; 1 switches the move off. On by default since release 4.29: with the copying process's own switch costs the site-independent objective accepts some joins that most of the cohort contradicts (a junction carried by 11 homologues against 24), and this move, which carries a sample's reads across sites, undoes them on the known-truth designs. Its acceptance rule is an empirical hurdle, and from the true panel of one simulated chromosome it committed a wrong exchange across a high-recombination chromosome end (release 4.28). |
 | `linker` | `LinkerParameters()` | parameter record | Default transition-model and EM settings for the linking proxies. |
 | `join` | `JoinParameters()` | parameter record | Default endpoint-beam and certified panel-search settings. |
-| `completion` | `CompletionParameters()` | parameter record | Default cross-fit, cavity, link and occupancy settings before assembly. |
 | `count_rule` | `CountRuleParameters()` | parameter record | Default effective-carrier and sequence-shadow founder-count settings. |
 | `refinement` | `RefinementParameters()` | parameter record | Default founder-refinement settings used between hierarchy levels. |
 ## science.assembly.parameters
@@ -572,8 +499,6 @@ Source: [haplotype_reconstruction/science/evidence/read_model/parameters.py](../
 |---|---|---|---|
 | `fixed_error` | `0.02` | See model | Read error probability of the fixed binomial fallback (probability); applies when calibration is disabled or lacks a finite shared held-out score. |
 | `enabled` | `True` | See model | Enable held-out read-model calibration (boolean); otherwise use the fixed binomial model. |
-| `selection_z` | `2.0` | See model | Required held-out gain in standard-error units (dimensionless); favours a more complex model only with evidence across held-out stretches. |
-| `selection_minimum_blocks` | `4` | See model | Minimum held-out stretches (count) for estimating gain uncertainty; fewer stretches retain the shared model. |
 | `maximum_fit_depth` | `48` | See model | Largest cell depth included in calibration (reads); bounds the fitted histograms without filtering deeper cells from likelihood application. |
 | `fold_window_bp` | `1000000` | See model | Physical window width for the four-fold calibration cycle (base pairs); keeps linked sites together in training or held-out stretches. |
 | `em_starts` | `((0.02, 0.5), (0.01, 0.35), (0.08, 0.65))` | See model | Initial shared-model pairs of error probability and heterozygote ALT fraction (probabilities); supplies distinct EM starts for stationary-fit comparison. |
@@ -606,7 +531,7 @@ Source: [haplotype_reconstruction/science/evidence/read_model/parameters.py](../
 | `FIT_LIKELIHOOD_TIE_NATS` | `1.0` | See model | Training log-likelihood tie band (nats) for distinct stationary models; also used by held-out selection. |
 | `FIT_HYPERFIT_BOUNDARY_BAND` | `1e-10` | See model | Relative profile-value band (dimensionless); keeps zero hypervariance when the boundary and interior optimum tie. |
 | `CALIBRATION_TRAIN_FOLDS` | `2` | See model | Training windows per four-window calibration cycle (windows); the remaining two windows are held out. |
-| `CALIBRATION_SELECTION_TIE_Z` | `0.5` | See model | Distance from selection_z in standard-error units counted as a near-tie in the selection diagnostics. |
+| `CALIBRATION_SELECTION_TIE_Z` | `0.5` | See model | &#124;z&#124; (held-out gain over its standard error) below this is counted as a near-tie in the selection diagnostics. |
 | `EM_DECREASE_PER_OBSERVATION` | `1e-07` | See model | Allowed EM log-likelihood decrease (nats per observation); detects a non-monotone fit beyond numerical noise. |
 | `POSITIVE_WEIGHT_FLOOR` | `1e-300` | See model | Positive probability/weight floor (dimensionless); keeps logarithms and denominators finite. |
 | `PROFILE_BRACKET_INITIAL_WIDTH` | `0.0001` | See model | Initial profile-root bracket half-width (transformed-coordinate units). |
@@ -722,7 +647,7 @@ Source: [haplotype_reconstruction/science/painting/parameters.py](../../haplotyp
 | `snps_per_bin` | `25` | sites | Target selected sites per emission bin (sites); sets near-equal consecutive bins for the copying chain. |
 | `reference_snps_per_bin` | `100` | sites | Selected-site reference window for evidence tempering and pedigree observation bins. |
 | `emission_log_floor` | `-50.0` | nats | Lower bound of a site log emission (nats); limits a discordant observation before bin aggregation. |
-| `minimum_release_posterior` | `0.9` | probability | Minimum faithful-copy pair posterior (probability); applies the predeclared ten-percent posterior-error budget. |
+| `minimum_release_posterior` | `0.9` | probability | Minimum faithful-copy pair posterior (probability). The refit, pedigree and family phase read the released labels as evidence and absorb label errors in their own models, so this is not the error budget of a user-facing call (docs/methods/release.md): at the budget parent edges were lost. |
 | `label_continuity_minimum_switch_gain` | `2.0` | count | Minimum reduction in painted switches for a suffix relabelling (switches); also sets the score-screen admission level in switch units. |
 | `label_continuity_maximum_loser_ratio` | `0.1` | share | Maximum switch-loser to switch-winner sample ratio (dimensionless); protects shared recombinant lineages during row relabelling. |
 | `label_continuity_check_budget` | `64` | count | Maximum charged candidate checks per search iteration, including tie peers (candidates). An unresolved class withholds its repair and ends the search with check_budget_reached; capability rejections need no decode or charge. Bounds trial work at large founder counts. |
@@ -1052,11 +977,11 @@ Source: [haplotype_reconstruction/science/phase/parameters.py](../../haplotype_r
 | `gain_quantum` | `1e-06` | nats | FP07; strict minimum accepted local objective gain of 1e-6 nats. |
 | `tie_quantum` | `1e-09` | nats | FP04; absolute Viterbi tie band 1e-9 nats, preferring the incumbent then the explicit index convention. |
 | `junction_min_samples` | `2` | samples | FP10; require 2 distinct switching samples to nominate a founder-identity junction. |
-| `junction_pin_nats` | `10.0` | nats | FP10; require 10 nats of parental own-read evidence per flank to pin a homologue. |
+| `junction_pin_nats` | `RELEASE_LOG_ODDS` | nats | FP10; pin a homologue at the release log odds ln((1 - e) / e) of the shared error budget (science.shared.parameters.RELEASE_ERROR) of parental own-read evidence per flank. |
 | `junction_pin_reference_bins` | `10` | reference windows | FP10; inspect up to 10 painting reference windows per flank, stopping at parental label changes. |
-| `genotype_posterior` | `0.9` | probability | FP17-FP19; probability cutoff 0.9 for genotype calls and informative heterozygosity. |
-| `phase_posterior` | `0.99` | probability | FP17-FP21; probability cutoff 0.99 for ordered heterozygotes and meiosis-chain release, also requiring equivalently strong propagated noncopy support in both solves for a local phase mask. |
-| `set_posterior` | `0.999` | probability | FP08/FP18-FP19; probability cutoff 0.999 for phase-set continuation; its log odds also gate parental pairing moves. |
+| `genotype_posterior` | `RELEASE_POSTERIOR` | probability | FP17-FP19; release a genotype (and count a confidently heterozygous witness) at the shared release posterior 1 - RELEASE_ERROR (science.shared.parameters). |
+| `phase_posterior` | `RELEASE_POSTERIOR` | probability | FP17-FP21; release an ordered heterozygote and a meiosis chain at the shared release posterior 1 - RELEASE_ERROR, also requiring equivalently strong propagated noncopy support in both solves for a local phase mask. |
+| `set_posterior` | `RELEASE_POSTERIOR` | probability | FP08/FP18-FP19; continue a phase set at the shared release posterior 1 - RELEASE_ERROR; its log odds also gate parental pairing moves. |
 | `set_site_deviation` | `0.001` | probability | 4.20's working site departure against a uniform genotype, kept for the phase-set statistic only (4.21 D3: the run's outlier rate capped every common heterozygote below set_posterior). |
 | `site_error_rates` | `(2.0 ** (-10), 2.0 ** (-9), 2.0 ** (-8), 2.0 ** (-7), 2.0 ** (-6), 2.0 ** (-5), 2.0 ** (-4), 2.0 ** (-3))` | probability | D1 round 2; dyadic slab spans sparse to substantial recurrent wrong-allele reads in either homozygote, with equal weight per direction and rate. |
 | `site_error_bic_penalty` | `0.5` | nats per log site count | D1 round 2; marginal gain must exceed the BIC charge for one fitted contig prevalence. |
@@ -1325,9 +1250,12 @@ Source: [haplotype_reconstruction/science/shared/parameters.py](../../haplotype_
 | `RESET_PROBABILITY_FLOOR` | `1e-15` | See model | Lower bound of a reset probability, so that a zero map distance has a finite cost. |
 | `UNEXPLAINED_COPY_MASS` | `0.01` | See model | --- The unexplained stretch (model audit section D, release 4.30; science/shared/misfit.py) --------------------- Stationary probability that a sample copy is unexplained by the panel as a LABEL of the copying process (an absent haplotype): read by discovery's cavity score and by local selection; a sample's two copies are independent. |
 | `TRACT_SHARE` | `0.001` | See model | A TRACT: a stretch over which a row is locally wrong for a copy while its label continues. Stationary share of a copy's length inside tracts and their mean length (bp): read by the assembly linker, and the starting values of the painting's estimate of the same process. |
-| `TRACT_LENGTH_BP` | `20000.0` | See model | Constants of the founder-copying process that every stage shares (docs/methods/genetic_map.md#cp01). |
+| `TRACT_LENGTH_BP` | `20000.0` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
 | `FAILURE_RATE` | `0.2` | See model | A painting FAILURE: a stretch over which a painted homologue is not its relative's. Entry rate per Morgan of the working map and mean length (Morgans): read by the pedigree's relationship model and by the family phase. |
-| `FAILURE_LENGTH` | `0.0025` | See model | Constants of the founder-copying process that every stage shares (docs/methods/genetic_map.md#cp01). |
+| `FAILURE_LENGTH` | `0.0025` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
+| `RELEASE_ERROR` | `0.001` | See model | --- The error budget of a released call (model audit section F, release 4.32) ----------------------------------- A call (a founder allele, a painted label, a genotype, a phase, a phase-set continuation) is released when the posterior probability that it is right is at least 1 - RELEASE_ERROR; otherwise it is withheld (missing). One declared number for every stage: 0.1 % per released call (the owner's ceiling, 3 December 2026). A threshold on a probability is RELEASE_POSTERIOR; on log odds against the alternative, RELEASE_LOG_ODDS = ln((1 - e) / e) = 6.907 nats. The rule is only as good as the posterior's calibration: each stage's posterior was tested against known truth where it acts (lab432, docs/methods/release.md). |
+| `RELEASE_POSTERIOR` | `1.0 - RELEASE_ERROR` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
+| `RELEASE_LOG_ODDS` | `math.log((1.0 - RELEASE_ERROR) / RELEASE_ERROR)` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
 ## simulation.parameters
 
 Source: [haplotype_reconstruction/simulation/parameters.py](../../haplotype_reconstruction/simulation/parameters.py).

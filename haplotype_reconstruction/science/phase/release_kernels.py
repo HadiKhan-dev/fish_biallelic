@@ -477,19 +477,34 @@ def backward_to(beta_anchor, em, T0, T1, TG, lo, anchor, anchor_mask):
 @kernel(overloads=_OVERLOADS["_flip_pair"], cache=True, nogil=True)
 def _flip_pair(f1x, f1y, keep, epsilon, q0, q1, q2, g0, g1, g2, weight, out, i, retained, allele_misread):
     """Adds weight x the ordered allele posterior of one label pair (P(homologue 0 carries allele 1) = f1x, homologue
-    1: f1y), with independent per-homologue flips, given the site's reads to out[:, i] (site_posteriors' law; q0, q1,
-    q2 the site's cohort genotype frequencies)."""
+    1: f1y), with independent per-homologue flips, given the site's reads to out[:, i] (site_posteriors' law: each
+    homologue departs independently with e = 1 - sqrt(1 - epsilon) to an allele drawn from the site's cohort ALT
+    frequency q2 + q1 / 2, so the pair departs with probability epsilon)."""
+    e = 1.0 - math.sqrt(1.0 - epsilon)
+    a = 1.0 - e
+    pi1 = q2 + 0.5 * q1
+    pi0 = 1.0 - pi1
+    h00 = a * (1.0 - f1x) + e * pi0
+    h01 = a * f1x + e * pi1
+    h10 = a * (1.0 - f1y) + e * pi0
+    h11 = a * f1y + e * pi1
     if allele_misread == 0.0:
-        w00 = (keep * (1.0 - f1x) * (1.0 - f1y) + epsilon * q0) * g0
-        w01 = (keep * (1.0 - f1x) * f1y + epsilon * q1 / 2.0) * g1
-        w10 = (keep * f1x * (1.0 - f1y) + epsilon * q1 / 2.0) * g1
-        w11 = (keep * f1x * f1y + epsilon * q2) * g2
+        w00 = h00 * h10 * g0
+        w01 = h00 * h11 * g1
+        w10 = h01 * h10 * g1
+        w11 = h01 * h11 * g2
     else:
+        # The part where neither homologue departs reads through the misread channel; any departure, the raw
+        # likelihoods (as for the pair-level law it replaces).
         t0, t1, t2 = retained
-        w00 = keep * (1.0 - f1x) * (1.0 - f1y) * t0 + epsilon * q0 * g0
-        w01 = keep * (1.0 - f1x) * f1y * t1 + epsilon * q1 / 2.0 * g1
-        w10 = keep * f1x * (1.0 - f1y) * t1 + epsilon * q1 / 2.0 * g1
-        w11 = keep * f1x * f1y * t2 + epsilon * q2 * g2
+        l00 = a * a * (1.0 - f1x) * (1.0 - f1y)
+        l01 = a * a * (1.0 - f1x) * f1y
+        l10 = a * a * f1x * (1.0 - f1y)
+        l11 = a * a * f1x * f1y
+        w00 = l00 * t0 + (h00 * h10 - l00) * g0
+        w01 = l01 * t1 + (h00 * h11 - l01) * g1
+        w10 = l10 * t1 + (h01 * h10 - l10) * g1
+        w11 = l11 * t2 + (h01 * h11 - l11) * g2
     z = w00 + w01 + w10 + w11
     if z <= 0.0:
         return
@@ -506,13 +521,17 @@ def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state,
 
     Given the bin's ordered label pair (x, y) (posterior P [B, S, S]) with panel alleles a_x, a_y (alleles [S, m]; a
     pair with an unknown allele, -1, contributes to none, so its mass leaves the call undecided), the sample's ordered
-    alleles (u, v) have probability (1 - epsilon) f_x(u) f_y(v) + epsilon U(u, v): each homologue carries its label's
-    panel allele except for a flip of that allele with probability d_x (f_x(a_x) = 1 - d_x, f_x(1 - a_x) = d_x: the
-    capped empirical-Bayes per-copy uncertainty conditional on the fitted carriers and panel, allele_evidence.py),
-    and with mixture mass
-    epsilon (the run's outlier rate, estimated at the painting calibration) the pair is redrawn from the site's cohort
-    genotype frequencies cohort [m, 3] (ordered weights q0, q1/2, q1/2, q2: a label error shorter than a bin, a
-    conversion, a mutation or a read artefact; science.shared.observation). The site likelihoods gl are the raw ones:
+    alleles (u, v) have probability h_x(u) h_y(v), h_x(u) = (1 - e) f_x(u) + e pi(u): each homologue carries its
+    label's panel allele except for a flip of that allele with probability d_x (f_x(a_x) = 1 - d_x,
+    f_x(1 - a_x) = d_x: the capped empirical-Bayes per-copy uncertainty conditional on the fitted carriers and panel,
+    allele_evidence.py), and each homologue departs independently with e = 1 - sqrt(1 - epsilon) to an allele drawn from
+    the site's cohort ALT frequency pi(1) = q2 + q1 / 2 (cohort [m, 3]), so the pair departs with probability epsilon
+    (the run's outlier rate, estimated at the painting calibration; science.shared.observation). A departure is a label
+    error shorter than a bin, a conversion or a mutation on one homologue, or a read artefact that changes no allele;
+    each touches one homologue, so a heterozygote whose reads and labels agree has the wrong orientation only through
+    two departures (about (epsilon / 2)^2 pq). A pair-level redraw with random orientation (until 4.31) put a floor of
+    about epsilon pq on the wrong orientation of every heterozygote and made the phase posterior conservative on short
+    reads (misphasing ~1e-6 where it claimed up to 1e-2; lab432). The site likelihoods gl are the raw ones:
     the release's ordered numerators carry the mixture themselves, so the posterior is that of the actual alleles. d_x is flips[x, i], except
     for the labels of the sample's own MAP pair at the site (own_state [2, m], -1 none), which take own_flip [2, m]
     (their flips with the sample's direct own likelihood term removed). The selected allele determines the cap.
@@ -590,22 +609,8 @@ def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state,
         for h in range(4):
             if mass[h] == 0.0:
                 continue
-            if allele_misread != 0.0:
-                _flip_pair(float(h // 2), float(h % 2), keep, epsilon, q0, q1, q2, g0, g1, g2,
-                           mass[h], out, i, retained, allele_misread)
-                continue
-            w00 = (epsilon * q0 + (keep if h == 0 else 0.0)) * g0
-            w01 = (epsilon * q1 / 2.0 + (keep if h == 1 else 0.0)) * g1
-            w10 = (epsilon * q1 / 2.0 + (keep if h == 2 else 0.0)) * g1
-            w11 = (epsilon * q2 + (keep if h == 3 else 0.0)) * g2
-            z = w00 + w01 + w10 + w11
-            if z <= 0.0:
-                continue
-            f = mass[h] / z
-            out[0, i] += f * w00
-            out[1, i] += f * w01
-            out[2, i] += f * w10
-            out[3, i] += f * w11
+            _flip_pair(float(h // 2), float(h % 2), keep, epsilon, q0, q1, q2, g0, g1, g2,
+                       mass[h], out, i, retained, allele_misread)
     return out
 
 

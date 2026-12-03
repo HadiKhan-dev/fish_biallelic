@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from ...core.errors import SettingsError
-from ..shared.parameters import FAILURE_LENGTH, FAILURE_RATE
+from ..shared.parameters import FAILURE_LENGTH, FAILURE_RATE, RELEASE_LOG_ODDS, RELEASE_POSTERIOR
 
 
 # Independent site blocks bound scoring scratch per worker. The prevalence solver uses
@@ -46,13 +46,13 @@ class PhaseParameters:
         nats.
       junction_pin_reference_bins: the flank window of that test (reference windows, cut at the relative's own label changes).
     Release (release.py):
-      The release's site model: given its label pair, a sample's ordered alleles at a site are the pair's panel
-        alleles (each with its own leave-one-out flip probability, allele_evidence.py), or, with the run's outlier
-        rate (estimated at the painting calibration), redrawn from the site's cohort genotype frequencies (ordered
-        weights q0, q1/2, q1/2, q2; science.shared.observation). In 4.20 this was a fixed working value 0.001 against
-        a uniform genotype, chosen on the validation simulations (0.01 unphased 12-13% of phased joins; 3e-4 kept more
-        genotype errors).
-      genotype_posterior: a genotype is called where its posterior reaches this value (the painting's tau).
+      The release's site model: given its label pair, each homologue carries its label's panel allele (with its own
+        leave-one-out flip probability, allele_evidence.py) or, with probability e = 1 - sqrt(1 - eps), departs to an
+        allele drawn from the site's cohort ALT frequency q2 + q1/2, eps the run's outlier rate (estimated at the
+        painting calibration; science.shared.observation), so the pair departs with probability eps
+        (release_kernels.site_posteriors).
+      genotype_posterior: a genotype is called where its posterior reaches this value (the shared release
+        posterior, docs/methods/release.md).
       phase_posterior: a heterozygous call is eligible for phased release where its ordered allele posterior
         reaches this value. The same threshold defines high propagated noncopy support for the local agreement
         mask, requiring as strong support for uncertain origin as for calling a copy source.
@@ -60,26 +60,20 @@ class PhaseParameters:
         anchor, stays at or above this value at its heterozygous bins (the median over a bin's witness sites, those
         confidently heterozygous under the set statistic's site model that the labels alone do not make confidently
         homozygous, of max(P01, P10) / (P01 + P10), release.py); uncertainty about which labels it carries does not
-        break a set. Stricter than
-        phase_posterior because a wrong continuation misphases the rest of the set, whereas a wrong site call
-        misphases one site. A working value chosen on the validation simulations: at 0.99,
-        near-ties decided only by the label-switch prior added released long switches in partial-genome designs,
-        which 0.999 avoided. Not an estimate of an error rate, nor a calibrated confidence for a whole set; longer
-        sets still carry an upstream identity error over more sites. The orientation certainty of a fully
-        determined heterozygous site under the release's site model is (1 - eps + eps q1 / 2) / (1 - eps + eps q1),
-        below this value wherever the alternative allele is common (eps 0.0055 on TroMau), so the set statistic uses
-        its own site model, set_site_deviation against a uniform genotype, and never the outlier rate.
-      set_site_deviation: the set statistic's site departure against a uniform genotype (ordered weights 1/3, 1/6,
-        1/6, 1/3), 4.20's working value. It has two jobs: a label pair whose panel alleles cannot produce the reads
+        break a set. The shared release posterior; the statistic is a median of per-site orientation
+        certainties, a decision statistic, not a calibrated probability that a whole set or a continuation is right
+        (longer sets still carry an upstream identity error over more sites). The set statistic uses its own site
+        model, set_site_deviation against a uniform genotype.
+      set_site_deviation: the set statistic's departure (each homologue departs with e = 1 - sqrt(1 - d) to an
+        allele drawn with probability 1/2), 4.20's working value. It has two jobs: a label pair whose panel alleles cannot produce the reads
         keeps a 50/50 orientation instead of dropping out of the statistic (with no departure, label uncertainty
         vanishes exactly where the reads contradict it, and such near-ties released long switches; a site that the
         labels alone make confidently homozygous is heterozygous only through the departure and is not a witness,
-        release.py), and the ceiling
-        it gives a fully determined heterozygous site,
-        (1 - 5d/6) / (1 - 2d/3) = 0.99983, must lie above set_posterior, so such a site never ends a set by itself,
-        while near-ties decided by the label prior still do. With the run's outlier rate instead, every confidently
-        heterozygous bin of a gauge sample ended its set on real data (4.21 D3: TroMau sets 40,916 in 4.20 against
-        3.1 M; validation replays lab421/r11/f1).
+        release.py), and the certainty it gives an ideal heterozygous witness (reads (0, 1, 0)),
+        R / (R + (e/2)^2) with R = a^2 t + (a + e/2)^2 - a^2, a = 1 - e, t = (1 - m)^2 + m^2 (validate_set_posterior),
+        must lie above set_posterior, so such a site never ends a set by itself, while near-ties decided by the label
+        prior still do. The check is a guard that an ideal witness can pass; a site with other reads can be more or
+        less certain.
         Phase sets also break at junction candidates for samples carrying both labels unless a parental homologue
         pins them, and, for samples without a linked parent, at painting tie boundaries (release.py); a sample with
         children keeps a tie break only where its children-anchored orientation certainty (the same statistic) at
@@ -147,9 +141,12 @@ class PhaseParameters:
         },
     )
     junction_pin_nats: float = field(
-        default=10.0,
+        default=RELEASE_LOG_ODDS,
         metadata={
-            "provenance": "FP10; require 10 nats of parental own-read evidence per flank to pin a homologue.",
+            "provenance": (
+                "FP10; pin a homologue at the release log odds ln((1 - e) / e) of the shared error budget "
+                "(science.shared.parameters.RELEASE_ERROR) of parental own-read evidence per flank."
+            ),
             "units": "nats",
         },
     )
@@ -161,28 +158,32 @@ class PhaseParameters:
         },
     )
     genotype_posterior: float = field(
-        default=0.9,
+        default=RELEASE_POSTERIOR,
         metadata={
-            "provenance": "FP17-FP19; probability cutoff 0.9 for genotype calls and informative heterozygosity.",
+            "provenance": (
+                "FP17-FP19; release a genotype (and count a confidently heterozygous witness) at the shared release "
+                "posterior 1 - RELEASE_ERROR (science.shared.parameters)."
+            ),
             "units": "probability",
         },
     )
     phase_posterior: float = field(
-        default=0.99,
+        default=RELEASE_POSTERIOR,
         metadata={
             "provenance": (
-                "FP17-FP21; probability cutoff 0.99 for ordered heterozygotes and meiosis-chain release, also "
-                "requiring equivalently strong propagated noncopy support in both solves for a local phase mask."
+                "FP17-FP21; release an ordered heterozygote and a meiosis chain at the shared release posterior "
+                "1 - RELEASE_ERROR, also requiring equivalently strong propagated noncopy support "
+                "in both solves for a local phase mask."
             ),
             "units": "probability",
         },
     )
     set_posterior: float = field(
-        default=0.999,
+        default=RELEASE_POSTERIOR,
         metadata={
             "provenance": (
-                "FP08/FP18-FP19; probability cutoff 0.999 for phase-set continuation; its log odds also gate "
-                "parental pairing moves."
+                "FP08/FP18-FP19; continue a phase set at the shared release posterior 1 - RELEASE_ERROR; its log "
+                "odds also gate parental pairing moves."
             ),
             "units": "probability",
         },
@@ -253,8 +254,13 @@ class PhaseParameters:
         """Check the witness threshold under the run's observation channel."""
         deviation = self.set_site_deviation
         het_likelihood = (1 - allele_misread) ** 2 + allele_misread**2
-        retained = (1 - deviation) * het_likelihood
-        ceiling = (retained + deviation / 6) / (retained + deviation / 3)
+        # The site model (release_kernels.site_posteriors) at a fully determined heterozygote under the set model's
+        # uniform genotype law: each homologue departs with e = 1 - sqrt(1 - deviation) to an allele drawn with
+        # probability 1/2; the right order has a^2 t + (a + e/2)^2 - a^2, the wrong order (e/2)^2 (two departures).
+        e = 1.0 - (1.0 - deviation) ** 0.5
+        a = 1.0 - e
+        right = a * a * het_likelihood + (a + e / 2) ** 2 - a * a
+        ceiling = right / (right + (e / 2) ** 2)
         if not self.set_posterior < ceiling:
             raise SettingsError(
                 f"family_phase.set_posterior {self.set_posterior} must lie below {ceiling:.12g}, the orientation "

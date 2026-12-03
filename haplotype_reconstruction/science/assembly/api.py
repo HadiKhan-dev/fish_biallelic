@@ -2,7 +2,7 @@
 
 Owns the declared selection-to-assembly surface; no execution, storage or implicit
 policy is constructed here. Array kernels preserve their compiled entry points so
-selection can call them from its per-site Numba loop. Settings are float64[13] from
+selection can call them from its per-site Numba loop. Settings are float64[14] from
 SitePosteriorParameters.vector(reverse); info is int64[INFO_FIELDS] in INFO_* order.
 Method: docs/methods/assembly.md#u09 and #u10.
 """

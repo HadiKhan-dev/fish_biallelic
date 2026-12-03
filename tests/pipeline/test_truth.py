@@ -7,16 +7,21 @@ import pytest
 
 # Leave room for scientifically small variation around the measured seeds. Large changes to
 # release completeness, genotype errors, founder recovery or edge recall should fail these floors.
-# Baselines by design: called fraction, genotype error, founder error, phased share, correct edges.
-# core .972/.0015/.00013/.791/116; lowdepth .887/.0063/.0148/.162/32;
-# longread .961/.0016/.0010/.352/96; structure .947/.0013/.0064/.519/21.
+# Baselines by design: called fraction, genotype error, founder error (errors + missing), phased share, correct edges.
+# core .744/.00009/.0011/.962/116; lowdepth .076/.00033/.0113/.593/32;
+# longread .639/.00007/.0010/.877/94; structure .643/.00006/.0108/.725/24.
+# The called fraction is that of genotypes released at the 0.1 % error budget (docs/methods/release.md). On these sparse
+# designs (1,500 sites per 25-30 Mb) the genotype posterior is capped by the departure rate where reads say little, so
+# the budget withholds many genotypes (at 1x, all but 7.6 %), while those released are 5 to 30 times more accurate than
+# before it. The floors sit about 4 points (at 1x: 1.6 points) below the measured share: a release count of
+# hundreds of thousands of genotypes moves by far less between seeds, and a lost stage moves it by far more.
 @pytest.mark.parametrize(
     "design,call_floor,genotype_ceiling,founder_ceiling,phase_floor,edge_floor",
     [
-        ("core", 0.95, 0.003, 0.003, 0.73, 110),
-        ("lowdepth", 0.85, 0.010, 0.025, 0.12, 25),
-        ("longread", 0.93, 0.004, 0.006, 0.29, 85),
-        ("structure", 0.92, 0.004, 0.012, 0.45, 16),
+        ("core", 0.70, 0.003, 0.003, 0.73, 110),
+        ("lowdepth", 0.06, 0.010, 0.025, 0.12, 25),
+        ("longread", 0.60, 0.004, 0.006, 0.29, 85),
+        ("structure", 0.60, 0.004, 0.012, 0.45, 16),
     ],
 )
 def test_truth_accuracy(run_path, design, call_floor, genotype_ceiling, founder_ceiling, phase_floor, edge_floor):

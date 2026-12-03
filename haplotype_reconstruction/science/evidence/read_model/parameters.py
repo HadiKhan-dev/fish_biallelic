@@ -13,8 +13,9 @@ class ReadModelParameters:
     ``fold_window_bp`` windows (folds 0/1 fit, folds 2/3 are held out). The candidates are nested:
     shared binomial (EM from ``em_starts``), pooled sample binomial and sample beta-binomial
     heterozygotes (joint concentration); homozygotes are binomial. A more complex candidate is
-    selected when its held-out gain is at least ``selection_z`` standard errors over the held-out
-    stretches. When disabled, or when the shared model has no finite held-out score, the fixed
+    selected when its held-out log-likelihood gain is positive (a model choice, not a release: the held-out gain is an
+    unbiased estimate of the predictive difference, and between nearly equal models either choice is harmless). When
+    disabled, or when the shared model has no finite held-out score, the fixed
     binomial model (``ReadModelParameters.fixed_error``) applies.
     """
 
@@ -33,28 +34,6 @@ class ReadModelParameters:
             "provenance": (
                 "Enable held-out read-model calibration (boolean); otherwise use the fixed "
                 "binomial model."
-            ),
-        },
-    )
-    # Selection: a more complex candidate is accepted when its held-out log-likelihood gain is at least
-    # selection_z standard errors. The error comes from the gains of the held-out stretches (folds 2/3 of each
-    # four-window cycle), since sites linked through ancestry or sharing reads are not independent observations.
-    selection_z: float = field(
-        default=2.0,
-        metadata={
-            "provenance": (
-                "Required held-out gain in standard-error units (dimensionless); favours a more "
-                "complex model only with evidence across held-out stretches."
-            ),
-        },
-    )
-    # With fewer held-out stretches than this the error cannot be estimated and the shared model is kept.
-    selection_minimum_blocks: int = field(
-        default=4,
-        metadata={
-            "provenance": (
-                "Minimum held-out stretches (count) for estimating gain uncertainty; fewer "
-                "stretches retain the shared model."
             ),
         },
     )
@@ -191,7 +170,7 @@ FIT_HYPERFIT_BOUNDARY_BAND = 1e-10
 # Training windows per four-window calibration cycle (windows); the remaining two windows are held out.
 CALIBRATION_TRAIN_FOLDS = 2
 
-# Distance from selection_z in standard-error units counted as a near-tie in the selection diagnostics.
+# |z| (held-out gain over its standard error) below this is counted as a near-tie in the selection diagnostics.
 CALIBRATION_SELECTION_TIE_Z = 0.5
 
 

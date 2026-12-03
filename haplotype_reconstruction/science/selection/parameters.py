@@ -252,8 +252,8 @@ class PathReleaseParameters:
     carriers by count (posterior carrier probability above 1/2) or by expected carrier mass.
     ``favourable_margin`` is the ``cell`` tie quantum of core.ties (2^-14 nats), separating
     symmetric-evidence cells with exactly zero gain from favourable evidence under GL noise.
-    ``unknown_count_band``: a site's MAP number of unknown copies (0, 1, 2; it feeds assembly
-    completion's all-or-nothing veto) must win by more than this relative posterior margin, else the
+    ``unknown_count_band``: a site's MAP number of unknown copies (0, 1, 2; reported as the panel's unknown
+    slots) must win by more than this relative posterior margin, else the
     smaller count. The ``probability`` tie quantum of core.ties is 2^-15: posterior masses of
     different integer counts can tie exactly."""
 

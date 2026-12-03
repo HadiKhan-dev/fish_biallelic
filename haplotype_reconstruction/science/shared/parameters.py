@@ -1,13 +1,16 @@
-"""Constants of the founder-copying process that every stage shares (docs/methods/genetic_map.md#cp01).
+"""Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error
+budget of a released call.
 
 Declares values only; science/shared/copying.py holds the model that reads them.
 """
 
 from __future__ import annotations
 
+import math
+
 __all__ = [
     "COPYING_RATE", "PATH_DIVISOR", "RESET_PROBABILITY_FLOOR", "UNEXPLAINED_COPY_MASS", "TRACT_SHARE", "TRACT_LENGTH_BP",
-    "FAILURE_RATE", "FAILURE_LENGTH",
+    "FAILURE_RATE", "FAILURE_LENGTH", "RELEASE_ERROR", "RELEASE_POSTERIOR", "RELEASE_LOG_ODDS",
 ]
 
 # Resets per Morgan per homologue in the copying process (science/shared/copying.py): at a reset a homologue copies
@@ -44,3 +47,14 @@ TRACT_LENGTH_BP = 20000.0
 # working map and mean length (Morgans): read by the pedigree's relationship model and by the family phase.
 FAILURE_RATE = 0.2
 FAILURE_LENGTH = 0.0025
+
+# --- The error budget of a released call (model audit section F, release 4.32) -----------------------------------
+# A call (a founder allele, a painted label, a genotype, a phase, a phase-set continuation) is released when the
+# posterior probability that it is right is at least 1 - RELEASE_ERROR; otherwise it is withheld (missing). One
+# declared number for every stage: 0.1 % per released call (the owner's ceiling, 3 December 2026). A threshold on a
+# probability is RELEASE_POSTERIOR; on log odds against the alternative, RELEASE_LOG_ODDS = ln((1 - e) / e) = 6.907
+# nats. The rule is only as good as the posterior's calibration: each stage's posterior was tested against known
+# truth where it acts (lab432, docs/methods/release.md).
+RELEASE_ERROR = 0.001
+RELEASE_POSTERIOR = 1.0 - RELEASE_ERROR
+RELEASE_LOG_ODDS = math.log((1.0 - RELEASE_ERROR) / RELEASE_ERROR)

@@ -23,9 +23,7 @@ The name identifies a decision. The kind selects its scale rule; a fixed width i
 
 | Policy name or expression | Constructor and arguments | Source |
 |---|---|---|
-| `'assembly.alleles.ascent'` | `fixed_policy('assembly.alleles.ascent', self.improvement, reverse=reverse)` | [parameters.py:124](../../haplotype_reconstruction/science/assembly/alleles/parameters.py) |
-| `'assembly.completion.abundant'` | `ties.policy('assembly.completion.abundant', kind='probability')` | [occupancy.py:45](../../haplotype_reconstruction/science/assembly/completion/occupancy.py) |
-| `'assembly.completion.neighbor'` | `ties.policy('assembly.completion.neighbor', kind='probability')` | [occupancy.py:46](../../haplotype_reconstruction/science/assembly/completion/occupancy.py) |
+| `'assembly.alleles.ascent'` | `fixed_policy('assembly.alleles.ascent', self.improvement, reverse=reverse)` | [parameters.py:141](../../haplotype_reconstruction/science/assembly/alleles/parameters.py) |
 | `'assembly.join_proposals'` | `ties.policy('assembly.join_proposals', kind='join_proxy', reverse=reverse)` | [proposals.py:206](../../haplotype_reconstruction/science/assembly/join/proposals.py) |
 | `name` | `ties.policy(name, kind='join_ll', reverse=settings.reverse)` | [state.py:47](../../haplotype_reconstruction/science/assembly/join/state.py) |
 | `name` | `ties.policy(name, kind='join_ll_wide', reverse=settings.reverse)` | [state.py:49](../../haplotype_reconstruction/science/assembly/join/state.py) |

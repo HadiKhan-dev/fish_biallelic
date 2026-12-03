@@ -3,10 +3,10 @@
 Every kept site enters per-sample histograms of (depth, ALT count) cells with depth 1..``maximum_fit_depth``,
 split into four physical folds by ``fold_window_bp`` windows: folds 0/1 train, folds 2/3 are held out. The nested
 candidates of ``fit.py`` are fitted on the training folds. Each more complex candidate in turn replaces the currently
-accepted one when its held-out log-likelihood gain over it is at least ``selection_z`` standard errors, the error
-estimated from the gains of the held-out stretches with admitted cells (the folds 2/3 of each four-window cycle),
-because sites linked through ancestry or sharing reads are not independent observations; with fewer than
-``selection_minimum_blocks`` such stretches the shared model is kept. A fit that fails with an error cannot displace the
+accepted one when its held-out log-likelihood gain over it is positive (the held-out gain is an unbiased estimate of
+the predictive difference; a model choice, not a release, so the error budget of a released call does not apply). The
+standard error of the gain over the held-out stretches with admitted cells (the folds 2/3 of each four-window cycle;
+sites linked through ancestry or sharing reads are not independent observations) is reported as a diagnostic. A fit that fails with an error cannot displace the
 shared model; successful simpler candidates remain eligible after a more complex fit raises.
 Optimiser convergence flags are diagnostics and decide nothing. The selected fit is applied to every
 cell of the contig without genotype-mixture priors. When calibration is disabled, the training or held-out folds are
@@ -145,7 +145,7 @@ def calibrate(
     blocks, exposure = block_scores(counts, positions, config, depth, alt, list(candidates.values()))
     scores = {name: (float(blocks[:, column].sum()), None) for column, name in enumerate(candidates)}
     selected, comparisons = select(blocks, list(candidates), config, exposure)
-    near = sum(abs(step["z"] - config.selection_z) < _SELECTION_TIE_Z for step in comparisons if np.isfinite(step["z"]))
+    near = sum(abs(step["z"]) < _SELECTION_TIE_Z for step in comparisons if np.isfinite(step["z"]))
     tie_events = {
         "ev.read_model.select.band": dict(decisions=len(comparisons), inside_tie=int(near), wide=0, boundary=0)
     }
@@ -170,16 +170,15 @@ def _step(gains, config: ReadModelParameters):
     gain = float(gains.sum())
     error = float(np.sqrt(count * gains.var(ddof=1))) if count > 1 else float("nan")
     z = gain / error if error > 0 else (float("inf") if gain > 0 else 0.0)
-    return gain, error, z, bool(count >= config.selection_minimum_blocks and gain > 0 and z >= config.selection_z)
+    return gain, error, z, bool(count > 0 and gain > 0)
 
 
 def select(blocks, names, config: ReadModelParameters, exposure=None):
     """(selected name, comparison steps) from per-stretch held-out scores ``blocks`` [B, len(names)] of the nested
     candidates ``names`` (simplest first) and the stretches' admitted cells ``exposure`` (stretches without any are
     left out). Each more complex candidate in turn is compared with the currently accepted one and replaces it when its
-    total held-out gain G > 0 and G >= selection_z SE, SE = sqrt(B var(stretch gains)) over B >=
-    selection_minimum_blocks stretches (a rejected candidate does not stop the later comparisons). Each step also
-    records an exposure-centred SE, sqrt(B/(B-1) sum((d_b - n_b g)^2)) with g = G / sum n_b, and how many of the
+    total held-out gain G > 0 (a rejected candidate does not stop the later comparisons). Each step records
+    SE = sqrt(B var(stretch gains)) over its B stretches and z = G / SE, an exposure-centred SE, sqrt(B/(B-1) sum((d_b - n_b g)^2)) with g = G / sum n_b, and how many of the
     leave-one-stretch-out decisions differ (sensitivity diagnostics; they decide nothing). None when the simplest
     candidate has no finite held-out score."""
     exposure = np.ones(len(blocks), np.int64) if exposure is None else np.asarray(exposure)

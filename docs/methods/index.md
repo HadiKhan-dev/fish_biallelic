@@ -134,10 +134,6 @@ Each carried core or accretion unit has one section. The [accretion register](..
 - [U01](assembly.md#u01) — Core
 - [U02](assembly.md#u02) — Core
 - [U03](assembly.md#u03) — Core
-- [U04](assembly.md#u04) — Core
-- [U05](assembly.md#u05) — Core
-- [U06](assembly.md#u06) — Core
-- [U07](assembly.md#u07) — Core
 - [U08](assembly.md#u08) — Core
 - [U09](assembly.md#u09) — Core
 - [U10](assembly.md#u10) — Core
@@ -387,6 +383,10 @@ Each carried core or accretion unit has one section. The [accretion register](..
 - [OU36](evaluation.md#ou36) — Core
 - [OU37](evaluation.md#ou37) — Core
 - [OU38](evaluation.md#ou38) — Core
+
+## [The error budget of a released call](release.md)
+
+- [REL01](release.md#rel01) — Core
 
 ## [Shared records and numerical rules](core.md)
 

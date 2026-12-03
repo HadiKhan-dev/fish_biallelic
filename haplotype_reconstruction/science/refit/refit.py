@@ -368,6 +368,7 @@ _OVERLOADS = {
             types.int64,
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.boolean,
+            types.float64,
         ),
         (
             types.Array(types.int8, 2, "C", readonly=True, aligned=True),
@@ -383,6 +384,7 @@ _OVERLOADS = {
             types.int64,
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.boolean,
+            types.float64,
         ),
         (
             types.Array(types.int8, 2, "C", readonly=True, aligned=True),
@@ -398,6 +400,7 @@ _OVERLOADS = {
             types.int64,
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.boolean,
+            types.float64,
         ),
     ),
     "_carrier_class": ((types.int64,),),
@@ -1076,6 +1079,7 @@ def _refit_kernel(
     fill_supporters,
     cohort_alt,
     signed,
+    release_log_odds,
 ):
     """Coordinate ascent per site on a founder-pair log-likelihood table.
 
@@ -1138,6 +1142,7 @@ def _refit_kernel(
         cand_thr = np.empty(founders * founders, dtype=np.float64)
         cand_post = np.empty(founders * founders, dtype=np.float64)
         threshold = np.empty(founders, dtype=np.float64)
+        withhold = np.zeros(founders, dtype=np.bool_)
         cand_class = np.empty(founders * founders, dtype=np.int64)
         cand_kind = np.empty(founders * founders, dtype=np.int64)
         cand_n = np.empty(founders * founders, dtype=np.int64)
@@ -1424,6 +1429,31 @@ def _refit_kernel(
                         >= move_supporters
                     ):
                         certificate[2, site] += 1
+            # Release: a cell the refit decides keeps its allele only when that allele's posterior log odds against
+            # the other reach ``release_log_odds`` (the error budget of a released call). For a called cell with a
+            # class prior, the prior favours the painted call (+t if kept, -t if changed); a fill has a flat prior;
+            # the carriers' reads add minus the flip gain. Every decision is taken against the same final allele
+            # column, then the failing cells are released unknown together (masking one cell first would drop the
+            # reads of carriers whose partner it is from the next row's gain). A called cell without a class prior
+            # (one carrier, or no carrier) is not the refit's to decide and keeps its upstream call.
+            column = refit[:, site].copy()
+            for row in range(founders):
+                allele = column[row]
+                if allele < 0:
+                    withhold[row] = False
+                    continue
+                if calls[row, site] < 0:
+                    prior = 0.0
+                elif np.isfinite(threshold[row]):
+                    prior = threshold[row] if allele == calls[row, site] else -threshold[row]
+                else:
+                    withhold[row] = False
+                    continue
+                # Undefined odds (both alleles at zero likelihood, reachable only with a zero-rate channel) withhold.
+                withhold[row] = not (prior - _flip_gain(table, column, row) >= release_log_odds)
+            for row in range(founders):
+                if withhold[row]:
+                    refit[row, site] = -1
     return refit, gain, guard, cell_class, certificate
 
 
@@ -1565,6 +1595,7 @@ def refit_alleles(
     coordinate_sweeps: int,
     min_supporters: int,
     fill_supporters: int | None = None,
+    release_log_odds: float = float("-inf"),
     reverse: bool = False,
     signed: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -1574,7 +1605,8 @@ def refit_alleles(
     each panel site (-1 unknown); ``likelihoods`` float64[N, L_e, 3] the
     mixed likelihoods (science.shared.observation) and ``observed`` bool[N, L_e] on the evidence site axis;
     ``evidence_sites`` int64[L] maps panel sites to it; ``thresholds`` float64 [7] per carrier class
-    (class_priors); ``cohort_alt`` float64 [L_e] the cohort alternative-allele frequency (the fills' prior);
+    (class_priors); ``release_log_odds``: a carried called cell is released only when its allele's posterior log odds
+    against the other reach it (the error budget of a released call; -inf releases every cell); ``cohort_alt`` float64 [L_e] the cohort alternative-allele frequency (the fills' prior);
     ``min_supporters`` favouring carriers for every change, fills included unless ``fill_supporters`` is given;
     ``signed`` False gives every change the same cost (4.20's form; the legacy arm of gate G7 and the reference tests).
     Returns the refit matrix, the accepted gain per cell (zero where unchanged; a cell flipped twice keeps its
@@ -1595,4 +1627,5 @@ def refit_alleles(
         int(min_supporters if fill_supporters is None else fill_supporters),
         np.ascontiguousarray(cohort_alt, dtype=np.float64),
         bool(signed),
+        float(release_log_odds),
     )

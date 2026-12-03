@@ -269,11 +269,11 @@ Cost and scope: O(N C). These terms describe the unit’s work/storage dimension
 <a id="ec21"></a>
 ## ec21 Held-out stretch scores and sequential nested model selection
 
-Sum held-out log-predictive gains by physical stretch in sample order, discard unexposed stretches, then compare nested candidates sequentially. Require enough stretches, positive total gain and the inclusive standardised-gain threshold. Non-finite complex candidates are skipped; an unusable baseline invokes the fixed fallback.
+Sum held-out log-predictive gains by physical stretch in sample order, discard unexposed stretches, then compare nested candidates sequentially: a more complex candidate replaces the current one when its total held-out gain is positive. This is a model choice, not a release, so the [error budget of a released call](release.md) does not apply: the held-out gain is an unbiased estimate of the predictive difference, and between nearly equal models either choice is harmless (on six simulated designs a two-standard-error margin changed no final choice). The gain's standard error over the stretches is reported. Non-finite complex candidates are skipped; an unusable baseline invokes the fixed fallback.
 
 Implementation: [science/evidence/run.py](../../haplotype_reconstruction/science/evidence/run.py), [science/evidence/read_model/calibrate.py](../../haplotype_reconstruction/science/evidence/read_model/calibrate.py).
 
-Parameters by name: `selection_z`, `selection_minimum_blocks`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: none.
 
 Cost and scope: O(N L); O(M C N). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 

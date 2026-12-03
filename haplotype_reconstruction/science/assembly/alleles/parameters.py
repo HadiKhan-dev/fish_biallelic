@@ -14,6 +14,8 @@ from numpy.typing import NDArray
 
 from haplotype_reconstruction.core.ties import fixed_policy
 
+from ...shared.parameters import RELEASE_LOG_ODDS
+
 MAX_EXACT_BITS = 10
 SITE_CERTAIN_NATS = 20.0
 SITE_BALL_CONFIGURATIONS = 1024
@@ -39,7 +41,7 @@ FEEDBACK_UNIFORM_TOLERANCE = 1e-12
 class SitePosteriorParameters:
     """Frozen U09/U10 settings, with no mutation or implicit convention choice.
 
-    vector returns a fresh float64[13] in SETTING_* index order.
+    vector returns a fresh float64[14] in SETTING_* index order.
     The explicit reverse flag changes only the three arbitrary conventions.
     """
 
@@ -54,7 +56,22 @@ class SitePosteriorParameters:
         default=SITE_CERTAIN_NATS,
         metadata={
             "units": "nats",
-            "provenance": "A certain founder must resist single and pair flips by more than 20 log-posterior units.",
+            "provenance": (
+                "A numerical tolerance, not a release threshold: a founder whose single and pair flips each cost more "
+                "than 20 log-posterior units is fixed at the mode (its marginal error is then at most about 2e-9 per "
+                "flip, far below the release budget)."
+            ),
+        },
+    )
+    multimodal_nats: float = field(
+        default=RELEASE_LOG_ODDS,
+        metadata={
+            "units": "nats",
+            "provenance": (
+                "A site abstains when the complement start's optimum lies within the release log odds "
+                "ln((1 - e) / e) of the mode (science.shared.parameters.RELEASE_ERROR): a second basin that close "
+                "can hold more than the budget's share of the posterior mass."
+            ),
         },
     )
     ball_configurations: int = field(
@@ -137,6 +154,7 @@ class SitePosteriorParameters:
                 self.improvement,
                 self.half_band,
                 1.0 if convention.reverse else 0.0,
+                self.multimodal_nats,
             ],
             dtype=np.float64,
         )

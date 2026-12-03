@@ -15,7 +15,13 @@ import pytest
 
 from haplotype_reconstruction.science.assembly.alleles import site_posterior as sp
 from haplotype_reconstruction.science.assembly.alleles.parameters import SitePosteriorParameters
-from haplotype_reconstruction.science.assembly.completion.observation import unordered_pairs
+
+
+def unordered_pairs(founders: int) -> np.ndarray:
+    """int64[K(K+1)/2, 2]: the unordered founder pairs (a, b), a <= b, in lexicographic order (the pair-state order of
+    the site posterior's callers)."""
+    return np.asarray([(a, b) for a in range(founders) for b in range(a, founders)], dtype=np.int64)
+
 
 pytestmark = pytest.mark.method_unit("u09")
 
@@ -197,7 +203,7 @@ def test_settings_vector_follows_the_parameter_record():
     vector = sp.settings(params)
     assert vector[sp.SETTING_CERTAIN_NATS] == 7.0 and vector[sp.SETTING_BALL_CONFIGURATIONS] == 99
     assert vector[sp.SETTING_EXACT_BITS] == sp.MAX_EXACT_BITS == 10
-    assert len(vector) == 13
+    assert len(vector) == 14 and vector[sp.SETTING_MULTIMODAL_NATS] == SitePosteriorParameters().multimodal_nats
 
 
 def test_loopy_bp_uses_positive_pairwise_expectation():

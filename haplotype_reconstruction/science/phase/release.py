@@ -17,10 +17,9 @@ the alternatives.
   A sample without a linked parent but with children is anchored by its children's chains. A sample with neither is a
   gauge sample: its chromosome is partitioned at hard cuts (forced breaks, below) and at every heterozygous bin where,
   given the current partition's anchor, the orientation of its alleles is uncertain: the median over the bin's
-  witness sites of max(P01, P10) / (P01 + P10) falls below ``set_posterior`` (stricter than ``phase_posterior``: a
-  wrong continuation misphases the rest of the set).
-  This set statistic uses its own site model, ``set_site_deviation`` against a uniform genotype, not the run's outlier
-  rate, which would cap every common heterozygote below ``set_posterior`` (parameters.py). A witness is a site
+  witness sites of max(P01, P10) / (P01 + P10) falls below ``set_posterior`` (a wrong continuation misphases the rest
+  of the set). This set statistic uses its own site model, ``set_site_deviation`` against a uniform genotype
+  (parameters.py). A witness is a site
   confidently heterozygous (P(heterozygous) >= ``genotype_posterior``) under that model that the labels alone (the
   same site model with no departure) do not make confidently homozygous; its certainty is the set model's
   (``set_orientation``). A site heterozygous only through the departure has P01 = P10 under every frame and is no

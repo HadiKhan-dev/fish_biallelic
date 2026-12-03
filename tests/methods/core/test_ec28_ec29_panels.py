@@ -145,17 +145,12 @@ def test_ec28_unknown_copy_mass_formula_and_invariants(rng):
 # ---------------------------------------------------------------------------------------------
 
 
-def test_ec29_prepared_panel_filled_and_digest_contract(rng):
+def test_ec29_prepared_panel_digest_contract(rng):
     panel = _make_prepared_panel(rng, block=0, site_start=0, n_rows=4, n_sites=15)
 
     # Every array field is read-only.
     for name in ("positions", "kept", "released", "inference", "alt_probability", "support"):
         assert not getattr(panel, name).flags.writeable
-
-    # filled marks exactly kept sites where released >= 0 and inference < 0.
-    expected_filled = (panel.released >= 0) & (panel.inference < 0) & panel.kept[None, :]
-    assert np.array_equal(panel.filled, expected_filled)
-    assert not panel.filled[:, ~panel.kept].any()
 
     base = panel.digest
     # Fields outside join/refinement content (block, alt_probability, support) must NOT change the digest.

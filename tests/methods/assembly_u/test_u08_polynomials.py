@@ -16,7 +16,13 @@ from haplotype_reconstruction.science.assembly.alleles.polynomials import (
     quadratic_values,
     shared_sample_likelihoods,
 )
-from haplotype_reconstruction.science.assembly.completion.observation import unordered_pairs
+
+
+def unordered_pairs(founders: int) -> np.ndarray:
+    """int64[K(K+1)/2, 2]: the unordered founder pairs (a, b), a <= b, in lexicographic order (the pair-state order of
+    the site posterior's callers)."""
+    return np.asarray([(a, b) for a in range(founders) for b in range(a, founders)], dtype=np.int64)
+
 
 pytestmark = pytest.mark.method_unit("u08")
 

@@ -1,5 +1,159 @@
 # Changelog
 
+## 4.32.0 (3 December 2026)
+
+4.32 puts every release on one error budget (model audit, section F). A call the user receives (a sample genotype, a
+phase, a refitted founder allele) is released when its posterior probability of being right is at
+least 1 - 0.001, a budget of 0.1 % per released call. Until 4.31 a dozen unrelated levels did this job: 0.85, 0.9,
+0.99 and 0.999 for probabilities, 10 and 20 nats for log odds, minimums of two supporting samples, and an occupancy
+gate of seven thresholds with three link costs.
+
+Each stage's posterior was tested against known truth where it acts. Only a calibrated or conservative posterior took
+the budget.
+Where a posterior was not calibrated, its cause was located, and the release was either fixed at the source or
+removed. Two kinds of level stay, with their evidence: those of the intermediate panels and of the painting, which
+later stages read as hard evidence (withholding their uncertain calls did worse on known truth until those stages
+read posteriors), and numbers that are not releases at all (a numerical tolerance, a model choice, an identification
+rule, a site classification).
+
+On the release benchmark against 4.31 (eleven standing designs), wrong sample genotypes fall 55 % and phase switch
+errors 37 %, founder allele errors fall slightly and parent edges are unchanged, while 0.4 to 1.7 percentage points
+fewer genotypes are released (5.2 on the long-read cross with structure and artefacts). Where reads say little the
+budget withholds far more: at 2x with 16 or 24 founder haplotypes 36 to 37 points (97 → 60 % released, with 68 to 72 %
+fewer wrong genotypes), on the sparse simulated designs of the test suite 26 to 36 % of genotypes, and 92 % at 1x,
+while those released are 5 to 30 times more accurate than before. The genotype posterior is conservative there (see
+"Located outside F"). The phase release at the budget calls about 5 % fewer crossovers on short reads (recall 0.97 →
+0.94 on the TroMau-like designs, with every reported interval right), and on TroMau 6 % fewer are called (map 1,506 →
+1,482 cM); at 4.31's 0.99 more are called on short reads, but on long reads the extra ones are over-calls, fewer
+reported intervals hold a true crossover, and phase switch errors rise. On TroMau one child's parents fall just below
+the Tier B resampling level (bootstrap 0.66 against 0.7) with the same parents in the full-data call (66 of 68 edges).
+
+- **The budget.** `RELEASE_ERROR = 0.001` (science/shared/parameters.py), with `RELEASE_POSTERIOR = 0.999` and
+  `RELEASE_LOG_ODDS = ln 999 = 6.907` nats. [Methods](docs/methods/release.md)
+- **Family phase.** Genotypes, phase and phase sets are released at 0.999 (until 4.31: 0.9, 0.99 and 0.999) and a
+  junction pin needs 6.907 nats (10). A replay of the release against truth found the genotype posterior calibrated
+  or conservative, but the phase posterior conservative by two orders of magnitude on short reads.
+  - *The cause:* a departure from the labels redrew the whole pair from the cohort genotype law with a random
+    orientation, putting a floor of about ε·pq on the wrong orientation of every heterozygote.
+  - *The fix:* a departure (a short label error, a conversion, a mutation, a read artefact) now touches one
+    homologue, each with probability 1 - sqrt(1 - ε), so a well-supported heterozygote is misphased only through two
+    departures.
+  - *Result:* on the realistic short-read TroMau-like cross, the phased share of true heterozygotes rises from
+    98.2 % to 99.7 %, phase switch errors fall from 118 to 60 and genotype errors 22 %, with 1.4 points fewer
+    genotypes released. [Methods](docs/methods/phase.md)
+  - *Measured alternatives:* releasing genotypes at 4.31's 0.9 returns the released share but also 4.31's error,
+    above the budget, and phases far fewer heterozygotes (at 2x with 16 founder haplotypes, 36 % against 99.6 %).
+    Releasing phase at 4.31's 0.99 calls more crossovers on short reads (recall 0.94 → 0.97), but over-calls them on
+    long reads (1.04 → 1.065 called per true crossover), places fewer of them right (with 1 % foreign reads 97.6 →
+    94.3 %) and makes more switch errors (83 → 103 on a TroMau-like design).
+- **Painting stays at 0.9.** Its posterior is not calibrated: label pairs between 0.9 and 0.999 were wrong 1.5 to 2 %
+  of the time on a short-read design, and 1 to 19 % at every level on the design with 1 % foreign reads. But the
+  founder refit, the pedigree and the family phase read the released labels as hard evidence, and at the budget parent
+  edges were lost on four of twelve designs (up to 7 of 98). The fix is those stages reading the label posteriors
+  (model audit, section B).
+- **Removed: the completion step before assembly.** This was the cross-fitted carrier EM, whole-bin leave-out
+  "cavity" fills, boundary links and the occupancy gate with its seven thresholds and three link costs. Its fill
+  posterior was not calibrated. On four designs, fills called at 0.999 or above were wrong 0.5 to 46 % of the time
+  where the gate released them, and 17 to 55 % where it withheld them; a wrong fill typically copied another founder
+  of the panel. Releasing no fill left founder allele errors, genotypes, phase and parent edges unchanged. An allele
+  local selection leaves unknown is filled later by the founder refit, from the painted carriers.
+- **Founder site posterior.** A site abstains when a second optimum lies within 6.907 nats (until 4.31: 20). The 20
+  nats that fix a founder at the mode stay: they are a numerical tolerance (a fixed founder's marginal error is about
+  2e-9), not a release.
+- **Read-model choice** is a model choice, not a release: the larger held-out log likelihood decides, with no
+  two-standard-error margin. On six designs no final choice changes.
+- **Founder refit.** The refit still decides each allele as the posterior mode under its estimated class prior. Every
+  allele it decides (a called cell, or a fill at a flat prior) is then released only when that allele's posterior
+  log odds, from the class prior and the carriers' reads, reach 6.907 nats; otherwise it is released unknown (counted
+  with the ambiguous alleles). All the decisions at a site are taken on the same final allele column. Before this
+  rule the refit's changes were wrong 7 to 49 % of the time on known truth. Requiring the budget of a change instead
+  (and keeping the painted allele otherwise) raised founder allele errors by 13 % on a clean control, because the
+  painted allele was often the wrong one. The two favouring carriers a change needs stay: they are an identification
+  rule, not a release (with one carrier, a wrong allele and a sample that does not carry the row are the same
+  observation). [Methods](docs/methods/refit.md)
+- **Intermediate panels stay** at their levels (discovery and local selection 0.85 with 2 supporters, context refit
+  0.99 with 2). Assembly reads them as hard calls, so their level trades information against error. On known truth
+  both the budget (founder allele errors +185 % on one design, from more chimeric junctions) and the more probable
+  allele (+263 % on another, from wrong uncertain calls reaching the final panel) did worse. The fix is assembly
+  reading allele probabilities (model audit, section B).
+- **Unchanged, and not releases:**
+  - Site quality's three levels. Flagging a site unless it is clean with probability 0.999 removed almost every site
+    on known truth: the clean class is a classification of the site, not a call.
+  - The phase-set statistic's own departure (0.001).
+- **Located outside F.** The confident wrong calls that remain come from processes the model does not have:
+  - The simulator's "hard" sites, where the caller misses the ALT allele at most carriers (no miss process, audit
+    section A). The founder refit then changes the founder allele, which explains most of its wrong changes on short
+    reads, and the family phase calls every carrier homozygous with confidence.
+  - Realistic long-read and contaminated designs, misphased over whole stretches under confident labels from the
+    panel and the painting.
+  - The genotype posterior on sparse or low-depth data, capped by a departure rate estimated mostly from read
+    artefacts, which change no true allele. There the budget withholds many genotypes whose released share is far
+    more accurate than it requires (section A: separate observation outliers from true departures).
+  - The full-length founder export fills sites removed for too few carriers with the pooled read majority, with no
+    per-row posterior (found in review; a follow-up).
+- **Truth tests.** The suite's four sparse designs (1,500 sites per 25-30 Mb) release 74, 8, 64 and 64 % of genotypes
+  (4.31: 98, 92, 97, 97 %), at 0.006 to 0.033 % error (4.31: 0.17 to 0.78 %); their call floors are lowered with
+  that rationale (tests/pipeline/test_truth.py).
+- **Cost.** CPU time on the standing designs 157.9 → 163.9 hours, on 24 founder haplotypes 290.3 → 332.8, on 16
+  75.1 → 72.6, on the real TroMau cross 82.1 → 79.6. The rises are spread over stages this release does not touch
+  (selection, discovery, evidence +14 to +33 %): node variation, not the change. Peak memory per task 50.9 → 52.5 GiB
+  at 24 founder haplotypes.
+- **TroMau (real data, no truth).** 66 of 68 Tier B parent edges: one child's configuration bootstrap falls from 0.73 to
+  0.66 against Tier B's 0.7, with the same two parents in the full-data call (no edge changes parent). 830 crossovers
+  against 887 (map 1,506 → 1,482 cM), painted switches 11,023 → 10,931.
+
+- **Results on the eleven standing designs** (known truth, whole pipeline, 4.31 then 4.32; founder allele errors are
+  called alleles that differ from the nearest true founder under the best one-to-one match of rows to founders;
+  genotypes released are the share of sample genotypes called; phase switch errors are events in the samples' final
+  phase, long ones in brackets; no design has an extra edge):
+
+  | Design | Founder allele errors | Sample genotype errors | Genotypes released (%) | Phased share (%) | Phase switch errors (long) | Correct parent edges (missing) |
+  |---|---|---|---|---|---|---|
+  | Clean long-read half-sib control | 21,591 → 21,263 | 21,379 → 11,514 | 99.87 → 99.48 | 99.9 → 99.9 | 10 (4) → 8 (4) | 98 (0) → 98 (0) |
+  | Long-read half-sib cross with structure and artefacts | 73,444 → 72,933 | 30,285 → 16,857 | 99.45 → 94.24 | 98.7 → 99.4 | 50 (9) → 39 (9) | 98 (0) → 98 (0) |
+  | Realistic long reads, structure, artefacts; no foreign reads | 73,694 → 73,568 | 11,128 → 4,247 | 99.61 → 98.89 | 99.7 → 99.7 | 26 (8) → 16 (9) | 98 (0) → 98 (0) |
+  | The same with 0.03 % foreign reads | 79,349 → 79,170 | 11,826 → 4,558 | 99.54 → 98.84 | 99.7 → 99.7 | 67 (8) → 54 (7) | 98 (0) → 98 (0) |
+  | The same with 0.1 % foreign reads | 76,673 → 76,469 | 14,787 → 5,235 | 99.52 → 98.69 | 99.7 → 99.7 | 37 (9) → 26 (9) | 98 (0) → 98 (0) |
+  | The same with 0.25 % foreign reads | 77,667 → 77,453 | 21,831 → 7,550 | 99.50 → 98.55 | 99.7 → 99.7 | 32 (6) → 27 (6) | 98 (0) → 98 (0) |
+  | Long reads with 1 % foreign reads, contamination control on | 27,974 → 27,650 | 270,970 → 96,187 | 98.87 → 95.60 | 98.0 → 95.7 | 16 (16) → 12 (12) | 33 (65) → 33 (65) |
+  | Clean short-read backcross control | 831 → 609 | 8,865 → 4,071 | 99.96 → 99.47 | 99.4 → 97.2 | 4 (0) → 2 (0) | 120 (0) → 120 (0) |
+  | Realistic short-read TroMau-like cross | 13,304 → 13,173 | 26,093 → 20,427 | 99.44 → 98.08 | 98.2 → 99.7 | 118 (0) → 60 (0) | 120 (4) → 120 (4) |
+  | The same with 0.3 % foreign reads | 13,349 → 13,187 | 27,968 → 21,769 | 99.42 → 97.76 | 98.1 → 99.7 | 117 (0) → 83 (0) | 120 (4) → 120 (4) |
+  | Realistic short-read low-material F3 cross | 116,985 → 116,888 | 23,789 → 19,692 | 99.57 → 98.47 | 98.7 → 100.0 | 66 (6) → 16 (7) | none to find → none to find |
+
+  Totals: founder allele errors 574,861 → 572,363 (-0.43 %); sample genotype errors 468,921 → 212,107 (-54.77 %);
+  phase switch errors 543 → 343 (-36.83 %) (long 66 → 63 (-4.55 %)); correct parent edges 981 → 981 (+0.00 %), missing
+  73 → 73 (+0.00 %), extra 0 → 0 (+0.00 %).
+
+- **Results on the stress designs and further seeds** (the same measures):
+
+  | Design | Founder allele errors | Sample genotype errors | Genotypes released (%) | Phased share (%) | Phase switch errors (long) | Correct parent edges (missing) |
+  |---|---|---|---|---|---|---|
+  | TroMau-like cross with sample-specific stretches on 0.2 % of each homologue | 13,444 → 13,314 | 26,508 → 20,112 | 99.09 → 97.45 | 97.2 → 98.5 | 162 (0) → 84 (0) | 34 (90) → 34 (90) |
+  | TroMau-like cross with sample-specific stretches on 1 % of each homologue | 13,592 → 13,461 | 26,308 → 18,283 | 97.64 → 95.07 | 97.2 → 99.4 | 56 (2) → 11 (1) | 3 (121) → 3 (121) |
+  | Clean long-read half-sib control, seed 2 | 12,648 → 12,169 | 12,621 → 4,634 | 99.84 → 99.42 | 99.7 → 99.6 | 0 (0) → 0 (0) | 92 (6) → 92 (6) |
+  | Clean long-read half-sib control, seed 3 | 75,159 → 75,113 | 7,776 → 3,265 | 99.89 → 99.58 | 99.9 → 100.0 | 68 (0) → 66 (0) | 98 (0) → 98 (0) |
+  | Long-read half-sib cross with structure and artefacts, seed 2 | 50,842 → 50,355 | 27,581 → 13,898 | 99.45 → 95.58 | 99.1 → 99.5 | 23 (1) → 10 (0) | 98 (0) → 98 (0) |
+  | Long-read half-sib cross with structure and artefacts, seed 3 | 11,590 → 11,141 | 31,543 → 16,030 | 99.45 → 93.95 | 98.6 → 99.4 | 111 (11) → 72 (9) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 2 | 56,323 → 56,081 | 10,926 → 5,059 | 99.56 → 98.90 | 99.8 → 99.8 | 15 (1) → 14 (0) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 3 | 55,272 → 55,152 | 12,437 → 4,674 | 99.60 → 99.01 | 99.8 → 99.7 | 45 (16) → 32 (12) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 4 | 49,577 → 49,369 | 11,396 → 4,686 | 99.57 → 98.87 | 99.5 → 99.3 | 77 (7) → 53 (6) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 5 | 62,608 → 62,077 | 12,798 → 5,881 | 99.56 → 98.89 | 99.7 → 99.8 | 12 (8) → 8 (8) | 98 (0) → 98 (0) |
+  | Clean short-read backcross control, seed 2 | 3,369 → 3,253 | 8,066 → 4,159 | 99.97 → 99.61 | 99.6 → 95.9 | 7 (1) → 4 (0) | 120 (0) → 120 (0) |
+  | Clean short-read backcross control, seed 3 | 4,637 → 4,489 | 7,592 → 3,722 | 99.96 → 99.62 | 99.4 → 99.2 | 0 (0) → 0 (0) | 120 (0) → 120 (0) |
+  | Realistic short-read TroMau-like cross, seed 2 | 5,304 → 5,145 | 29,938 → 23,985 | 99.48 → 98.20 | 98.5 → 100.0 | 166 (1) → 110 (1) | 122 (2) → 122 (2) |
+  | Realistic short-read TroMau-like cross, seed 3 | 20,635 → 20,450 | 31,412 → 24,325 | 99.39 → 98.15 | 98.3 → 99.8 | 120 (0) → 84 (0) | 110 (14) → 110 (14) |
+  | TroMau-like cross with 0.3 % foreign reads, seed 2 | 5,196 → 5,067 | 30,001 → 23,696 | 99.46 → 97.90 | 98.2 → 99.7 | 140 (1) → 80 (1) | 118 (6) → 118 (6) |
+  | Realistic short-read low-material F3 cross, seed 2 | 127,779 → 127,666 | 24,486 → 19,886 | 99.49 → 98.35 | 98.7 → 100.0 | 65 (1) → 26 (1) | none to find → none to find |
+  | Realistic short-read low-material F3 cross, seed 3 | 9,864 → 9,816 | 24,945 → 19,659 | 99.53 → 98.39 | 98.7 → 100.0 | 185 (0) → 111 (3) | none to find → none to find |
+  | Realistic short-read low-material F3 cross, seed 4 | 70,462 → 70,365 | 22,941 → 17,249 | 99.62 → 98.45 | 98.8 → 100.0 | 101 (11) → 77 (13) | none to find → none to find |
+  | Short reads, 16 founder haplotypes, 140 samples, 2x | 47,580 → 49,694 | 117,012 → 38,000 | 97.20 → 60.23 | 79.6 → 99.6 | 602 (1) → 182 (0) | none found → none found |
+  | Short reads, 24 founder haplotypes | 54,248 → 54,125 | 126,307 → 34,808 | 96.48 → 60.87 | 78.9 → 99.5 | 819 (0) → 306 (0) | none found → none found |
+
+  Totals: founder allele errors 750,129 → 748,302 (-0.24 %); sample genotype errors 602,594 → 306,011 (-49.22 %);
+  phase switch errors 2,774 → 1,330 (-52.05 %) (long 62 → 55 (-11.29 %)); correct parent edges 1,405 → 1,405 (+0.00
+  %), missing 791 → 791 (+0.00 %), extra 1 → 1 (+0.00 %).
+
 ## 4.31.0 (3 December 2026)
 
 4.31 decides how many founders a block holds by one criterion, the marginal likelihood of the block's data under the

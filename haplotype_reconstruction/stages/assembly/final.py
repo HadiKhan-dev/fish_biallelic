@@ -85,22 +85,12 @@ class HierarchyState:
 
 
 def start_assembly(session: AssemblySession, *, cores: int = 1) -> AssemblyProduct | Expansion:
-    """Resume the product or enter completion (its blocks as engine tasks) and then the first level expansion."""
+    """Resume the product or publish the prepared panels, then enter the first level expansion."""
     if session.role is Role.CONTEXT and session.levels not in (1, 2):
         raise SettingsError("a context assembly requires levels 1 or 2")
     if session.role is Role.FINAL and session.levels is not None:
         raise SettingsError("final assembly needs an AS8 refinement stage and no level cap")
-    return expand_completion(
-        session.inputs,
-        session.parameters.completion,
-        session.records,
-        partial(completed, session),
-        ties=session.ties,
-        parent=session.parent,
-        max_cores=session.max_cores,
-        storage=session.storage,
-        cores=cores,
-    )
+    return expand_completion(session.inputs, session.records, partial(completed, session), cores=cores)
 
 
 def completed(

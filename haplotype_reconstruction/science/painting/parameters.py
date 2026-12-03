@@ -785,8 +785,9 @@ class PaintingParameters:
         default=0.9,
         metadata={
             "provenance": (
-                "Minimum faithful-copy pair posterior (probability); applies the predeclared "
-                "ten-percent posterior-error budget."
+                "Minimum faithful-copy pair posterior (probability). The refit, pedigree and family phase read the "
+                "released labels as evidence and absorb label errors in their own models, so this is not the error "
+                "budget of a user-facing call (docs/methods/release.md): at the budget parent edges were lost."
             ),
             "role": "state",
             "axes": (),

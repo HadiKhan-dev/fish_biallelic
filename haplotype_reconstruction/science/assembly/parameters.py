@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from haplotype_reconstruction.core.ties import WIDE_CLASS_QUANTA as WIDE_CLASS_QUANTA
 
 from ..shared.parameters import TRACT_LENGTH_BP, TRACT_SHARE
-from .completion.parameters import CompletionParameters
 from .count_rule.parameters import CountRuleParameters
 from .refinement.parameters import RefinementParameters
 
@@ -263,13 +262,6 @@ class AssemblyParameters:
         metadata={
             "units": "parameter record",
             "provenance": "Default endpoint-beam and certified panel-search settings.",
-        },
-    )
-    completion: CompletionParameters = field(
-        default_factory=CompletionParameters,
-        metadata={
-            "units": "parameter record",
-            "provenance": "Default cross-fit, cavity, link and occupancy settings before assembly.",
         },
     )
     count_rule: CountRuleParameters = field(

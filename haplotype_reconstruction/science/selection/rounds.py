@@ -110,7 +110,7 @@ def _consensus_panel(
     withholds. A founder row that every alternative contains keeps a call where all alternatives'
     releases of that row agree (-1 elsewhere), their mean ALT probability and their smallest
     support; the other rows are withheld (calls -1, ALT probability 1/2, support 0); unknown slots
-    are the largest over the alternatives (the conservative side for completion's veto); rows are
+    are the largest over the alternatives; rows are
     in the order of their released content. Nothing depends on which alternative represents the
     others."""
     released = []

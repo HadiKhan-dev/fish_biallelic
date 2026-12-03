@@ -46,7 +46,9 @@ def reference_site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, 
         g = gl[i]
         retained = channel @ g  # true dosage -> probability of the reads
         q = cohort[i]
-        prior_redraw = np.array([q[0], q[1] / 2, q[1] / 2, q[2]])
+        e = 1.0 - np.sqrt(1.0 - epsilon)  # each homologue departs; the pair departs with probability epsilon
+        a = 1.0 - e
+        pi1 = q[2] + q[1] / 2  # a departed homologue's allele: the cohort ALT frequency
         for x in range(S):
             for y in range(S):
                 ax, ay = alleles[x, i], alleles[y, i]
@@ -58,7 +60,10 @@ def reference_site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, 
                 for h, (u, v) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
                     pu = f1x if u else 1 - f1x
                     pv = f1y if v else 1 - f1y
-                    w[h] = (1 - epsilon) * pu * pv * retained[u + v] + epsilon * prior_redraw[h] * g[u + v]
+                    hu = a * pu + e * (pi1 if u else 1 - pi1)
+                    hv = a * pv + e * (pi1 if v else 1 - pi1)
+                    # no departure reads through the misread channel; any departure, the raw likelihoods
+                    w[h] = a * a * pu * pv * retained[u + v] + (hu * hv - a * a * pu * pv) * g[u + v]
                 z = w.sum()
                 if z > 0:
                     out[:, i] += P[b, x, y] * w / z
@@ -150,12 +155,16 @@ def test_a_certain_pair_without_flips_or_deviation_gives_its_panel_alleles():
 @pytest.mark.parametrize("deviation", [1e-4, 0.001, 0.01, 0.1])
 @pytest.mark.parametrize("misread", [0.0, 0.001, 0.01])
 def test_set_posterior_is_validated_against_the_attainable_orientation_ceiling(deviation, misread):
-    """A fully determined heterozygous site has orientation certainty (r + d/6) / (r + d/3), r = (1 - d)((1 - m)^2 +
-    m^2): set_posterior must lie strictly below it."""
-    retained = (1 - deviation) * ((1 - misread) ** 2 + misread**2)
-    ceiling = (retained + deviation / 6) / (retained + deviation / 3)
+    """A fully determined heterozygous site has orientation certainty R / (R + (e/2)^2), R = a^2 t + (a + e/2)^2 - a^2,
+    e = 1 - sqrt(1 - d), a = 1 - e, t = (1 - m)^2 + m^2 (each homologue departs separately; the wrong order needs two
+    departures): set_posterior must lie strictly below it."""
+    e = 1 - np.sqrt(1 - deviation)
+    a = 1 - e
+    t = (1 - misread) ** 2 + misread**2
+    right = a * a * t + (a + e / 2) ** 2 - a * a
+    ceiling = right / (right + (e / 2) ** 2)
     if misread == 0.0:
-        np.testing.assert_allclose(ceiling, (1 - 5 * deviation / 6) / (1 - 2 * deviation / 3), rtol=1e-9)
+        np.testing.assert_allclose(ceiling, (1 - e / 2) ** 2 / ((1 - e / 2) ** 2 + (e / 2) ** 2), rtol=1e-9)
     below = 0.5 + 0.98 * (ceiling - 0.5)
     PhaseParameters(set_site_deviation=deviation, phase_posterior=0.51, set_posterior=below).validate_set_posterior(
         misread
@@ -177,4 +186,5 @@ def test_set_posterior_is_validated_against_the_attainable_orientation_ceiling(d
 
 def test_default_settings_satisfy_the_ceiling():
     PhaseParameters().validate_set_posterior(0.0)
-    assert PhaseParameters().set_posterior < (1 - 5 * 0.001 / 6) / (1 - 2 * 0.001 / 3)
+    e = 1 - np.sqrt(1 - PhaseParameters().set_site_deviation)
+    assert PhaseParameters().set_posterior < (1 - e / 2) ** 2 / ((1 - e / 2) ** 2 + (e / 2) ** 2)

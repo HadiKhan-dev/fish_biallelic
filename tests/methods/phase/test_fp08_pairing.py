@@ -36,7 +36,9 @@ def _scenario(theta_m_at_junction, set_posterior=0.999):
     rates = PhaseRates(np.full(B - 1, 0.05), theta_m, np.full(B - 1, 1e-6), np.full(B - 1, 0.3))
     # The initial not-a-copy mass is the fixture's own (stationary odds 0.2 x 0.0025 = 5e-4), so the margins below do
     # not move with the run's default failure process.
-    config = PhaseParameters(set_posterior=set_posterior, failure_rate=0.2, failure_length=0.0025)
+    # A set posterior below the default phase posterior needs a phase posterior no stricter than it (settings rule).
+    config = PhaseParameters(set_posterior=set_posterior, phase_posterior=min(set_posterior, PhaseParameters().phase_posterior),
+                             failure_rate=0.2, failure_length=0.0025)
     model = fb.label_model(E, [[-1, -1], [0, -1]], rates, config)
     wrong_a = TRUE_A[:J] + TRUE_B[J:]
     wrong_b = TRUE_B[:J] + TRUE_A[J:]

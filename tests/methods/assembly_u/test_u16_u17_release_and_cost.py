@@ -8,8 +8,6 @@ from numpy.testing import assert_array_equal
 
 from haplotype_reconstruction.contracts.assembly import ReleaseAxes
 from haplotype_reconstruction.contracts.panels import FounderComponent
-from haplotype_reconstruction.science.assembly.completion.parameters import CompletionParameters
-from haplotype_reconstruction.science.assembly.completion.run import block_memory_bytes
 from haplotype_reconstruction.science.assembly.hierarchy.costs import batch_memory_bytes, batch_team_width, batch_threads, batch_work
 from haplotype_reconstruction.science.assembly.release import continuity, release_founders, withhold_unobserved
 from tests.methods.assembly_u._builders import join_task, prepared_chain
@@ -62,21 +60,6 @@ def test_release_preserves_agreeing_alleles_and_separate_unverified_diagnostics(
     assert all(s.count_unverified[0]["source_decision"] == "count" for s in release.segments)
     assert all(s.continuation_unverified[0]["source_decision"] == "continuation" for s in release.segments)
     assert_array_equal(calls, np.repeat([[0], [1]], len(positions), axis=1))
-
-
-@pytest.mark.method_unit("u17")
-def test_completion_memory_counts_shared_evidence_and_peak_pair_arrays():
-    config = CompletionParameters()
-    samples, founders, sites = 19, 3, 2 * config.cavity.snps_per_bin + 1
-    pairs = 6
-    expected_bytes = (
-        samples * sites * (3 * 8 + 1)
-        + 5 * samples * founders**2 * config.cavity.snps_per_bin * 8
-        + 3 * 3 * samples * pairs * 8
-        + 8 * samples * pairs * 8
-    )
-    assert block_memory_bytes(samples, founders, sites, config) == expected_bytes
-    assert block_memory_bytes(2 * samples, founders, sites, config) == 2 * expected_bytes
 
 
 @pytest.mark.method_unit("u17")

@@ -31,59 +31,28 @@ Parameters by name: `minimum_levels`, `batch_size`, `min_boundary_informative_sa
 Cost and scope: O(levels). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="u03"></a>
-## u03 Completion: content-keyed two-fold split
+<a id="prepared-panels"></a>
+## u03 Prepared panels: local selection's panels as released
 
-Hash the fold seed with each sample’s observation-mask content and depth key, group equal keys, and visit groups in byte order. Assign each whole group to the lighter fold, resolving equal load and inactive groups to fold zero. This fixed content split is not reversed; no random draw or sample label chooses a fold.
+Assembly starts from each block's local panel as local selection released it: `released` is its calls, `inference`
+the same calls with not-kept sites unknown (every likelihood of assembly, founder refinement and painting reads it),
+with local selection's ALT probabilities and supporters. An allele local selection left unknown stays unknown; the
+[founder refit](refit.md) fills it later from the painted carriers when its posterior reaches the [error budget of a
+released call](release.md). The record keeps its key, `completion`, the seam at which a final or context assembly
+starts and resumes.
 
-Implementation: [science/assembly/completion/crossfit.py](../../haplotype_reconstruction/science/assembly/completion/crossfit.py), [science/assembly/completion/parameters.py](../../haplotype_reconstruction/science/assembly/completion/parameters.py), [science/assembly/completion/run.py](../../haplotype_reconstruction/science/assembly/completion/run.py).
+No allele is filled here. A completion step that filled unknown alleles (a cross-fitted carrier EM, whole-bin leave-out
+"cavity" fills, boundary class links and an occupancy gate) was tested against known truth on four simulated designs
+and its fill posterior was not calibrated: fills it called at a
+posterior of at least 0.999 were wrong 0.5 to 46 % of the time where the gate released them and 17 to 55 % where the
+gate withheld them, far above the budget; a wrong fill typically copied another founder of the panel. Releasing no
+fill left founder allele errors, sample genotypes, phase and parent edges unchanged on the same four designs.
 
-Parameters by name: `fold_seed`, `completion`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Implementation: [science/assembly/prepared.py](../../haplotype_reconstruction/science/assembly/prepared.py), [stages/assembly/completion.py](../../haplotype_reconstruction/stages/assembly/completion.py).
 
-Cost and scope: O(N L) deterministic fold work with the named sampling stride.
+Parameters by name: none.
 
-<a id="u04"></a>
-## u04 Completion: cross-fitted variational EM, conservative release, held-out carrier profiles
-
-For each held-out fold, fit the other fold with the declared variational update order and monotonic ELBO guard. Without informative training data, retain the pre-fill panel and record absence. Release only conservative site-posterior calls and keep held-out carrier profiles separate from training evidence. The iteration cap is part of the model schedule.
-
-Implementation: [science/assembly/completion/crossfit.py](../../haplotype_reconstruction/science/assembly/completion/crossfit.py), [science/assembly/completion/dosage_statistics.py](../../haplotype_reconstruction/science/assembly/completion/dosage_statistics.py), [science/assembly/completion/observation.py](../../haplotype_reconstruction/science/assembly/completion/observation.py), [science/assembly/completion/support.py](../../haplotype_reconstruction/science/assembly/completion/support.py).
-
-Parameters by name: `max_iterations`, `minimum_iterations`, `elbo_absolute_tolerance`, `elbo_relative_tolerance`, `monotonic_tolerance`, `uniform_mix`, `minimum_call_probability`, `minimum_carriers`, `UNIFORM_TOLERANCE`, `completion`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
-
-Cost and scope: O(N L Q + sum_l (Q + C_l r_l^2)); O(N L K^2 + ...); O(N U^3). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
-
-<a id="u05"></a>
-## u05 Completion: leave-bin-out cavity fills (candidate fills)
-
-Compute outside-bin statistics as prefix plus suffix, assess founder separability outside the focal bin, then consider unknown-allele fills with the site-posterior model. An exchangeable founder cannot acquire a confident fill from that bin alone. A single-bin multi-founder block consequently has no independent outside-bin separation.
-
-Implementation: [science/assembly/completion/cavity_fill.py](../../haplotype_reconstruction/science/assembly/completion/cavity_fill.py), [science/assembly/completion/support.py](../../haplotype_reconstruction/science/assembly/completion/support.py).
-
-Parameters by name: `snps_per_bin`, `minimum_supporters`, `minimum_posterior_probability`, `uniform_mix`, `tie_tolerance`, `founder_identifiability_tolerance`, `minimum_observable_founder_separation`, `completion`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
-
-Cost and scope: O(N K² L) scoring, with transient site tiles sized by the named storage parameter.
-
-<a id="u06"></a>
-## u06 Completion: boundary class links
-
-Require informative evidence on both sides and sufficient pooled samples/classes. Form stable reciprocal best matches, withdraw insufficient margins, and apply pooled copy/cost/separation and fold checks in order. Retain only mutually identifiable class links; an exact best/runner-up ambiguity is not resolved by row number.
-
-Implementation: [science/assembly/completion/links.py](../../haplotype_reconstruction/science/assembly/completion/links.py).
-
-Parameters by name: `minimum_pooled_informative_samples`, `minimum_fold_informative_samples`, `minimum_informative_sites_per_sample`, `minimum_effective_copies`, `minimum_fold_effective_copies`, `maximum_mean_cost`, `minimum_pooled_margin`, `minimum_fold_margin`, `minimum_original_hard_anchor_sites`, `tolerance`, `completion`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
-
-Cost and scope: O(N K^2); O(K^2 log K); O(K^2 L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
-
-<a id="u07"></a>
-## u07 Completion: unknown-mass veto, occupancy gate and prepared-panel construction
-
-First veto unexplained-copy underfit and unverifiable singleton panels. Then test the abundant occupancy route; otherwise rank atomic-neighbour rare-continuity witnesses by sample count and probability classes. Conflicting tied witness sample sets abstain. Apply the recorded reason precedence and fill only kept sites. Occupancy uses the named probability quantum, not a copied literal.
-
-Implementation: [science/assembly/completion/observation.py](../../haplotype_reconstruction/science/assembly/completion/observation.py), [science/assembly/completion/occupancy.py](../../haplotype_reconstruction/science/assembly/completion/occupancy.py), [science/assembly/completion/parameters.py](../../haplotype_reconstruction/science/assembly/completion/parameters.py), [science/assembly/completion/run.py](../../haplotype_reconstruction/science/assembly/completion/run.py).
-
-Parameters by name: `minimum_abundant_sum_squared_probability`, `abundant_high_confidence_probability`, `minimum_abundant_high_confidence_carriers`, `minimum_rare_local_carrier_probability`, `minimum_rare_neighbor_carrier_probability`, `minimum_same_sample_continuity`, `minimum_rare_continuity_samples`, `maximum_discovery_unknown_mass`, `completion`, `occupancy`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
-
-Cost and scope: O(N K L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Cost and scope: O(R L) per block.
 
 <a id="u08"></a>
 ## u08 Founder alleles: exact binary-dosage polynomials
@@ -196,11 +165,11 @@ Parameters: supplied typed inputs and the stage’s [parameter record](../refere
 Cost and scope: O(B A K log K); O(K L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="u17"></a>
-## u17 Memory and scheduling estimates of completion tasks and batches (decision-inert)
+## u17 Memory and scheduling estimates of join batches (decision-inert)
 
-Calculate completion, link and batch workspace/operation estimates from dimensions and report them to the engine. Shared evidence and whole-branch maxima determine storage plans. Estimates never gate a scientific decision or proof; actual memory pressure governs execution admission without changing candidate budgets.
+Calculate batch workspace/operation estimates from dimensions and report them to the engine. Shared evidence and whole-branch maxima determine storage plans. Estimates never gate a scientific decision or proof; actual memory pressure governs execution admission without changing candidate budgets.
 
-Implementation: [science/assembly/hierarchy/costs.py](../../haplotype_reconstruction/science/assembly/hierarchy/costs.py), [science/assembly/completion/run.py](../../haplotype_reconstruction/science/assembly/completion/run.py), [science/assembly/hierarchy/level.py](../../haplotype_reconstruction/science/assembly/hierarchy/level.py).
+Implementation: [science/assembly/hierarchy/costs.py](../../haplotype_reconstruction/science/assembly/hierarchy/costs.py), [science/assembly/hierarchy/level.py](../../haplotype_reconstruction/science/assembly/hierarchy/level.py).
 
 Parameters: supplied dimensions and stage parameter records determine the execution estimates; this unit has no independent bundle setting.
 
@@ -608,7 +577,7 @@ Cost and scope: O(sites x K). These terms describe the unit’s work/storage dim
 
 <a id="completion"></a>
 
-**Completion:** see [U03](#u03).
+**Completion:** see [U03](#u03) (no allele is filled before assembly).
 
 <a id="evidence"></a>
 
@@ -676,9 +645,6 @@ cost in a worker, even with complete declarations. Init and scientific wall time
 are reported separately so a moved cost remains visible.
 
 
-Cooperative reconstruction claims the existing completion product on the direct
-route. Expanded completion claims each deterministic 16-block range under
-`<assembly-prefix>/completion/range<first-block>` and stores its complete typed
-reply. The original final gather takes the completion-product claim before
-linking/release and publication. Plans, evidence views and resident continuations
-remain local to each invocation; no claim spans an asynchronous expansion.
+Cooperative reconstruction claims the existing prepared-panel product (`completion`) before publishing it.
+Plans, evidence views and resident continuations remain local to each invocation; no claim spans an asynchronous
+expansion.

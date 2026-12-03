@@ -1,7 +1,7 @@
 """Assembly products: founder components as row paths over immutable prepared panels.
 
 Assembly never copies founder alleles into new chromosome arrays. Its atomic unit is the
-prepared panel of one block (the path-selected local panel after founder completion); every
+prepared panel of one block (the path-selected local panel, science.assembly.prepared); every
 assembly product (a joined batch, a hierarchy level, a refined component) is a row-path matrix
 ``rows[f, b]`` naming, for founder ``f``, the local row of prepared panel ``b`` that the founder
 copies there. Chromosome-scale arrays are derived on demand by :func:`materialise`.
@@ -58,22 +58,20 @@ def _readonly(array: np.ndarray) -> np.ndarray:
 
 @dataclass(frozen=True)
 class PreparedPanel:
-    """One block's local founder panel after founder completion (immutable; R local rows).
+    """One block's local founder panel as assembly starts from it (immutable; R local rows; science.assembly.prepared).
 
     block: index of the block in the contig's evidence block spans (``ContigEvidence.blocks``).
     site_start: contig site index of the block's first site; the panel covers the contig sites
         ``site_start .. site_start + L - 1``.
     positions: int64[L] genomic positions, strictly increasing.
     kept: bool[L] discovery sites (base ``keep_flags``); only kept sites enter a likelihood.
-    released: int8[R, L] published founder alleles: the local-selection calls plus the completion
-        fills (fills only at kept sites; calls at not-kept sites are carried as local selection
-        released them).
-    inference: int8[R, L] the frozen pre-fill snapshot: local-selection calls with not-kept sites
-        set to -1. Every likelihood of assembly, founder refinement and painting reads these, and so
-        does the count rule's row geometry (nearest rows, shadows, novelty), so a completion fill
-        never feeds back into its own carrier evidence.
-    alt_probability: float64[R, L] ALT pseudo-probability of each founder allele (local
-        selection's value; the completion posterior at a fill; 0.5 where uncalled).
+    released: int8[R, L] published founder alleles: the local-selection calls (calls at not-kept sites are carried
+        as local selection released them).
+    inference: int8[R, L] local-selection calls with not-kept sites set to -1. Every likelihood of assembly,
+        founder refinement and painting reads these, and so does the count rule's row geometry (nearest rows,
+        shadows, novelty).
+    alt_probability: float64[R, L] ALT pseudo-probability of each founder allele (local selection's value; 0.5
+        where uncalled).
     support: float64[R, L] directional site supporters (local selection; carried for reports).
     """
 
@@ -99,11 +97,6 @@ class PreparedPanel:
     def sites(self) -> int:
         """L, the number of sites of the block."""
         return int(self.positions.shape[0])
-
-    @property
-    def filled(self) -> np.ndarray:
-        """bool[R, L] completion fills: published calls without a pre-fill call at kept sites."""
-        return (self.released >= 0) & (self.inference < 0) & self.kept[None, :]
 
     @cached_property
     def digest(self) -> str:
@@ -203,8 +196,8 @@ class ComponentPanel:
     index: component index in genomic order.
     start, stop, rows, break_before, break_after, count_call: as in :class:`FounderComponent`.
     positions: int64[L] positions of the component's sites.
-    released: int8[K, L] published alleles (with completion fills; founder refit replaces them).
-    inference: int8[K, L] the frozen pre-fill snapshot (what painting and pedigree read).
+    released: int8[K, L] published alleles (founder refit replaces them).
+    inference: int8[K, L] the calls at kept sites (what painting and pedigree read).
     kept: bool[L] discovery sites.
     alt_probability: float64[K, L]; support: float64[K, L].
     atomic_offsets: int64[B] site offset of each prepared panel (atomic span) inside the
@@ -373,8 +366,7 @@ class LocalPanel:
     unknown_slots: int8[N] per sample, the largest marginal MAP count (0, 1, 2) of copies drawn
         from the unknown state over its observed discovery sites; 2 for a sample without depth.
     unknown_mass: float, ``unknown_slots[has_depth].sum() / max(2 * has_depth.sum(), 1)``: the
-        spatial MAP unknown-copy fraction that gates assembly's completion fills (base
-        ``wildcard_mass``); not a probability of any unknown state.
+        spatial MAP unknown-copy fraction (a report; base ``wildcard_mass``); not a probability of any unknown state.
     """
 
     block: int = record_field("state", axes=(), units="block", dtype="int")

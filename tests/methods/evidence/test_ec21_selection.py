@@ -1,7 +1,8 @@
 """EC21: held-out stretch scores and sequential nested model selection.
 
-A more complex candidate replaces the current one when there are enough exposed stretches, its total held-out gain G
-is positive and G >= selection_z * SE (inclusive), SE = sqrt(B var(stretch gains)); unexposed stretches are dropped,
+A more complex candidate replaces the current one when its total held-out gain G over the exposed stretches is positive
+(4.32: a model choice by held-out gain, no standard-error margin; SE = sqrt(B var(stretch gains)) is reported); unexposed
+stretches are dropped,
 non-finite complex candidates skipped, and a non-finite baseline gives no selection (the fixed fallback)."""
 
 import numpy as np
@@ -23,33 +24,33 @@ def _blocks(gains1, gains2=None, base=-100.0):
     return np.column_stack((np.full(len(gains1), base), base + gains1, base + gains2))
 
 
-def test_inclusive_threshold_at_exact_equality():
+def test_positive_held_out_gain_selects_and_the_standard_error_is_reported():
     """Gains (1, 1, 1, 5): G = 8, var = 4, SE = sqrt(4 * 4) = 4, z = 2 exactly in binary floating point."""
     blocks = _blocks([1, 1, 1, 5])
-    chosen, steps = select(blocks[:, :2], NAMES[:2], ReadModelParameters(selection_z=2.0))
+    chosen, steps = select(blocks[:, :2], NAMES[:2], ReadModelParameters())
     assert steps[0]["z"] == 2.0  # exact by construction (small integers)
     assert steps[0]["gain"] == 8.0 and steps[0]["standard_error"] == 4.0
     assert chosen == "sample_binomial" and steps[0]["accepted"]
-    chosen, steps = select(blocks[:, :2], NAMES[:2], ReadModelParameters(selection_z=2.0 + 1e-9))
-    assert chosen == "binomial" and not steps[0]["accepted"]
+    # a small positive gain, far below two standard errors, also selects: the held-out gain decides
+    chosen, steps = select(_blocks([3, -2, 2, -2.5])[:, :2], NAMES[:2], ReadModelParameters())
+    assert steps[0]["gain"] == 0.5 and steps[0]["z"] < 1 and chosen == "sample_binomial"
 
 
 def test_positive_gain_is_required():
     blocks = _blocks([-1, -1, -1, -5])
-    chosen, steps = select(blocks[:, :2], NAMES[:2], ReadModelParameters(selection_z=-10.0))
+    chosen, steps = select(blocks[:, :2], NAMES[:2], ReadModelParameters())
     assert chosen == "binomial" and steps[0]["z"] < 0 and not steps[0]["accepted"]
+    chosen, steps = select(_blocks([0, 0, 0, 0])[:, :2], NAMES[:2], ReadModelParameters())
+    assert chosen == "binomial" and not steps[0]["accepted"]  # exactly zero gain keeps the simpler model
 
 
-def test_minimum_number_of_exposed_stretches():
-    config = ReadModelParameters(selection_minimum_blocks=4)
+def test_few_exposed_stretches_still_decide_by_the_gain():
     gains = [10.0, 11.0, 12.0]
-    chosen, _ = select(_blocks(gains)[:, :2], NAMES[:2], config)
-    assert chosen == "binomial"  # three stretches: too few, whatever the gain
-    chosen, _ = select(_blocks(gains + [13.0])[:, :2], NAMES[:2], config)
-    assert chosen == "sample_binomial"
-    # an unexposed fourth stretch does not count
-    chosen, steps = select(_blocks(gains + [13.0])[:, :2], NAMES[:2], config, exposure=np.array([5, 5, 5, 0]))
-    assert chosen == "binomial" and steps[0]["blocks"] == 3
+    chosen, steps = select(_blocks(gains)[:, :2], NAMES[:2], ReadModelParameters())
+    assert chosen == "sample_binomial" and steps[0]["blocks"] == 3
+    # an unexposed stretch does not count
+    chosen, steps = select(_blocks(gains + [13.0])[:, :2], NAMES[:2], ReadModelParameters(), exposure=np.array([5, 5, 5, 0]))
+    assert chosen == "sample_binomial" and steps[0]["blocks"] == 3
 
 
 def test_unexposed_stretches_are_discarded_before_scoring():
@@ -90,9 +91,9 @@ def test_unusable_baseline_gives_no_selection():
 
 def test_leave_one_out_flips_count_changed_decisions():
     """Diagnostics only: the number of single-stretch deletions whose decision differs."""
-    gains = np.array([1.0, 1.0, 1.0, 5.0])  # z = 2 exactly, accepted; deleting the 5 leaves three stretches
-    _, steps = select(_blocks(gains)[:, :2], NAMES[:2], ReadModelParameters(selection_minimum_blocks=4))
-    assert steps[0]["leave_one_out_flips"] == 4  # every deletion leaves three stretches: all rejected
+    gains = np.array([1.0, 1.0, 1.0, -2.5])  # G = 0.5 > 0: accepted; deleting any +1 stretch leaves G = -0.5
+    _, steps = select(_blocks(gains)[:, :2], NAMES[:2], ReadModelParameters())
+    assert steps[0]["accepted"] and steps[0]["leave_one_out_flips"] == 3
 
 
 def test_held_out_stretch_scores_follow_physical_folds():

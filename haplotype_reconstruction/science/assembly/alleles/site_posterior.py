@@ -18,7 +18,7 @@ the uncertain core:
    pair flips until none improves the log posterior, from that start and from
    its full allele complement, keeping the better optimum;
 2. multimodal sites abstain: when the two starts end in different optima that
-   lie within SITE_CERTAIN_NATS of each other, the posterior has at least two
+   lie within the release log odds (``multimodal_nats``, ln 999) of each other, the posterior has at least two
    comparable basins that no single or pair flip connects (e.g. sites where
    most carriers look heterozygous, nearly invariant under complementing every
    allele), the local certainty argument does not hold, and callers release
@@ -110,7 +110,7 @@ INFO_ASCENT_BACKSTOP = 5
 INFO_RECENTRES = 6
 INFO_RECENTRE_BACKSTOP = 7
 INFO_COMPLEMENT_MODE = 8  # the complement start reached the better optimum
-INFO_MULTIMODAL = 9  # the two starts' optima differ within SITE_CERTAIN_NATS: no release
+INFO_MULTIMODAL = 9  # the two starts' optima differ within multimodal_nats: no release
 INFO_FIELDS = 10
 
 _TINY = TINY_LIKELIHOOD
@@ -129,10 +129,11 @@ SETTING_RECENTRE_BACKSTOP = 9
 SETTING_IMPROVEMENT = 10
 SETTING_HALF_BAND = 11
 SETTING_REVERSE = 12  # 1.0 under the explicitly supplied reverse policy
+SETTING_MULTIMODAL_NATS = 13
 
 
 def settings(parameters: SitePosteriorParameters | None = None, *, reverse: bool = False) -> np.ndarray:
-    """Build float64[13] kernel settings from explicit parameters and convention.
+    """Build float64[14] kernel settings from explicit parameters and convention.
 
     Inputs are unchanged; the returned vector is newly allocated. No environment is read.
     """
@@ -1198,7 +1199,7 @@ def _compact_core_support(constants, unaries, couplings, use, prior, settings):
         pair = pair_o
         value, value_o = value_o, value
         info[INFO_COMPLEMENT_MODE] = 1
-    if value_o >= value - settings[SETTING_CERTAIN_NATS]:
+    if value_o >= value - settings[SETTING_MULTIMODAL_NATS]:
         for i in range(m):
             if other[i] != b[i]:
                 # Two comparable basins no single or pair flip connects.
@@ -1592,6 +1593,7 @@ __all__ = [
     "SETTING_IMPROVEMENT",
     "SETTING_RECENTRE_BACKSTOP",
     "SETTING_REVERSE",
+    "SETTING_MULTIMODAL_NATS",
     "SETTING_SHELL_GUARD",
     "SITE_ASCENT_BACKSTOP",
     "SITE_BALL_CONFIGURATIONS",

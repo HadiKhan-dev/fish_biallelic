@@ -13,6 +13,7 @@ from ...contracts.roles import record_field
 from ...core.errors import InvariantError
 from ..shared.cohort import gather_laws, painting_cohort
 from ..shared.observation import background_likelihoods, mix_likelihoods
+from ..shared.parameters import RELEASE_LOG_ODDS
 from .parameters import CARRIER_CLASS_EDGES, RefitParameters
 from .refit import AcceptancePriors, class_priors, refit_alleles, start_gain_histogram
 
@@ -104,6 +105,7 @@ def refit_chromosome(
             observed,
             np.arange(len(sites), dtype=np.int64),
             thresholds=priors.threshold,
+            release_log_odds=RELEASE_LOG_ODDS,
             # A flat fill prior (ADVICE2 section 16): with the cohort allele frequency as the prior, wrong fills
             # exceeded the flat arm's on the development replays, so a fill weighs the carriers' evidence alone.
             cohort_alt=np.full(len(sites), 0.5),

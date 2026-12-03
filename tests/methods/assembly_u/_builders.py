@@ -5,14 +5,12 @@ Everything here is built from explicit arrays and fixed seeds; nothing runs the 
 
 from __future__ import annotations
 
-import itertools
 
 import numpy as np
 
 from haplotype_reconstruction.contracts.assembly import JoinSettings, JoinTask
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel
-from haplotype_reconstruction.science.assembly.completion.crossfit import CarrierProfiles
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.parameters import JoinParameters, LinkerParameters
 
@@ -79,25 +77,3 @@ def genotype_scoring(genotypes, *, strength=0.97, epsilon=0.01):
     gl = np.full((*genotypes.shape, 3), (1.0 - strength) / 2.0)
     np.put_along_axis(gl, genotypes[..., None], strength, axis=2)
     return (3.0 * ((1.0 - epsilon) * gl + epsilon / 3.0)).astype(np.float32)
-
-
-def profiles_from_pairs(pairs, founders, informative=None, site_count=5, sharpness=1.0):
-    """CarrierProfiles of samples copying the given (a, b) founder pairs (exact when sharpness = 1)."""
-    n = len(pairs)
-    copies = np.zeros((n, founders))
-    carriers = np.zeros((n, founders))
-    for sample, (a, b) in enumerate(pairs):
-        copies[sample, a] += 1.0
-        copies[sample, b] += 1.0
-        carriers[sample, a] = carriers[sample, b] = 1.0
-    if sharpness != 1.0:
-        uniform_copies = np.full(founders, 2.0 / founders)
-        copies = sharpness * copies + (1 - sharpness) * uniform_copies
-        carriers = sharpness * carriers + (1 - sharpness) * (1 - (1 - 1 / founders) ** 2)
-    informative = np.ones(n, bool) if informative is None else np.asarray(informative, bool)
-    count = np.where(informative, site_count, 0).astype(np.int64)
-    return CarrierProfiles(copies, carriers, informative, count)
-
-
-def all_unordered_pairs(founders):
-    return list(itertools.combinations_with_replacement(range(founders), 2))

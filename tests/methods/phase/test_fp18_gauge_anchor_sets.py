@@ -11,6 +11,7 @@ import pytest
 from haplotype_reconstruction.contracts.phase import PhaseRates
 from haplotype_reconstruction.science.phase import release_kernels as rk
 from haplotype_reconstruction.science.phase.release import anchor_mask, bin_orientation, release_sample, set_orientation
+from haplotype_reconstruction.science.phase.parameters import PhaseParameters
 from tests.methods.phase import _fp_builders as fb
 
 pytestmark = pytest.mark.method_unit("fp18")
@@ -144,7 +145,10 @@ def _gauge_release(pairs, alleles, gl=None, break_bins=(), E=None, *, label_swit
     model.X[0, 1] = [p[1] for p in pairs]
     site_bin = np.repeat(np.arange(B), SITES)
     gl = fb.het_gl(B * SITES) if gl is None else gl
-    return release_sample(model, 0, fb.release_context(site_bin, alleles, gl, break_bins=break_bins)), site_bin
+    # The fixture's own release levels (genotype 0.9, phase 0.99): these tests check how sets are anchored and ended,
+    # and their weak heterozygous reads reach 0.99, not the default budget.
+    config = PhaseParameters(genotype_posterior=0.9, phase_posterior=0.99)
+    return release_sample(model, 0, fb.release_context(site_bin, alleles, gl, config=config, break_bins=break_bins)), site_bin
 
 
 def _alleles(by_label):
