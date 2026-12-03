@@ -46,7 +46,7 @@ from haplotype_reconstruction.engine.kernels import (
     install_signature_guard,
 )
 from haplotype_reconstruction.science.selection.parameters import LANE_WIDTH
-from haplotype_reconstruction.science.selection.path_model import EXACT, PathWorkspace
+from haplotype_reconstruction.science.shared.copying_model import EXACT, PathWorkspace
 import _builders as B
 
 install_signature_guard()

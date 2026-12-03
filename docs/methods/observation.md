@@ -53,12 +53,12 @@ A founder row and an unexplained copy are the same object, a haplotype the panel
 read one law. A founder then pays for its alleles once where every unexplained carrier copy would pay for the same
 alleles again: in the limit of hard observations and one law for both, a row pays for itself from two carrier copies
 on, at any allele frequency (a limiting intuition: soft or missing evidence, leave-one-out laws that differ between
-samples, path and state odds, the K prior and the frequency shrinkage all move the threshold). A row's law is the
+samples, path and state odds, the K prior and the frequency prior all move the threshold). A row's law is the
 mean of the samples' laws over the samples the stage scores. An allele of a row that no observed carrier bears on is
 priced at the cohort's more frequent allele, whatever value a fit left there: a profile penalty of the completed row
 (the marginal would charge nothing; the mode costs at most $\log 2$ per such site), and the panel's code is that of
-K independent draws, not conditioned on the draws being distinct. The discovery cavity score holds the cohort tables
-fixed (it is conditional on the precomputed cohort evidence).
+K independent draws, not conditioned on the draws being distinct. Discovery's panel score and the selection bank and
+objective read this one founder prior ([di10](discovery.md#di10), [ls03](selection.md#ls03)).
 
 No cell cost is capped at the cost of two unexplained copies (only numerical floors apply: a genotype likelihood
 below 1e-300 is taken as 1e-300, which the cell redraw keeps far away in production). Such a cap, under the cohort
@@ -69,7 +69,7 @@ How a copy comes to be unexplained is a separate, declared process in each of th
 (`science/shared/parameters.py`):
 
 - an absent haplotype, a label of the [copying process](genetic_map.md#cp01) with stationary mass
-  `UNEXPLAINED_COPY_MASS` per copy, a sample's two copies independent: read by discovery's fit and cavity score, the
+  `UNEXPLAINED_COPY_MASS` per copy, a sample's two copies independent: read by discovery's fit and panel score, the
   pilot decode and local selection (whose normalised copying model holds the mass as a stationary label), and by the
   painting, whose BACKGROUND label is this copy: the copying process resets onto it with probability w and onto each
   founder class with (1 - w) / C, and it emits from one site vector, the sample mean of the leave-one-out cohort ALT

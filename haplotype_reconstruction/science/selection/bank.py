@@ -1,7 +1,7 @@
 """Build the candidate bank and starting panels for each local selection block.
 
 Owns LS17-LS20: nearest-donor completion, discovery endpoint families, nested
-cavity/BIC classes and whole-family budget admission. Must not schedule workers,
+marginal-likelihood classes and whole-family budget admission. Must not schedule workers,
 read storage or choose the final path-search outcome.
 Method: docs/methods/selection.md#ls17.
 Donors overwrite only unknown sites before deduplication and the variant cap;
@@ -31,8 +31,8 @@ from ...core.ties import (
     tie_classes,
 )
 from ..discovery.api import (
-    CavityWorkspace,
     DiscoveryParameters,
+    ScoreWorkspace,
     deduplicate,
     fit_panels,
     panel_key,
@@ -40,8 +40,10 @@ from ..discovery.api import (
     release_alleles,
     score_solutions,
     solution_tie_mask,
+    uniform_intervals,
     unique_rows,
 )
+from ..shared.misfit import cohort_law, site_frequency
 from .fit import canonical as canonical_start
 from .fit import unique_rows as unique_integer_rows
 from .parameters import RACE_KEEP, RACE_MIN_STARTS, RACE_PROBE_ITERATIONS, CandidateBankParameters
@@ -57,7 +59,7 @@ def complete_proposals(
 
     A partial row takes the alleles of its nearest latent rows on its uncalled sites. When equally near
     donors give different completions, the panel makes one source per
-    combination of its tied rows' completions (no donor is preferred; the cavity tie sets and the
+    combination of its tied rows' completions (no donor is preferred; the score tie sets and the
     path objective decide). A panel with more than ``variant_cap`` combinations keeps only the rows
     with a unique completion as its source (overflow: counted, the tied completions stay bank
     rows)."""
@@ -108,11 +110,11 @@ def complete_proposals(
 
 
 def _race(workspace, starts, selection_score):
-    """The RACE_KEEP starts whose short fits (RACE_PROBE_ITERATIONS fixed-K iterations) reach the best BIC
-    selection score, in start order; ties at the cut are kept whole.
+    """The RACE_KEEP starts whose short fits (RACE_PROBE_ITERATIONS fixed-K iterations) reach the best
+    selection score (the panel's marginal likelihood), in start order; ties at the cut are kept whole.
 
     A neighbour round of the bank search can propose thousands of panels at low depth (drops, adds and every
-    single-row replacement by a bank row) and fits each to convergence, while only the BIC-best endpoints are
+    single-row replacement by a bank row) and fits each to convergence, while only the best-scored endpoints are
     admitted. The short fits share the workspace's cached transitions with the full fits that follow, so the
     probe's work is not repeated. A start whose short fit ranks low is not fitted further: a stated approximation
     that bounds the bank's work per round instead of growing it with the bank."""
@@ -161,7 +163,7 @@ def _neighbours(panel, bank):
 
 @dataclass(frozen=True)
 class _Deferred:
-    """An admitted panel whose cavity score is deferred (BIC bank search)."""
+    """An admitted panel whose score is computed when a selection reads it (bank search)."""
 
     solution: object
 
@@ -229,7 +231,7 @@ def _admit_endpoint_families(solutions, families, scored_keys, room, quanta, *, 
     groups = [keys for keys in components.values() if keys & novel]
     values = [min(by_key[key].nll for key in keys) for keys in groups]
     classes = tie_classes(
-        values, quanta.nll, reverse=fixed_policy("selection.bank.cavity", quanta.nll, reverse=reverse).reverse
+        values, quanta.nll, reverse=fixed_policy("selection.bank.admission", quanta.nll, reverse=reverse).reverse
     )
     kept: set[bytes] = set()
     for cls in sorted(set(classes.classes.tolist())):
@@ -242,7 +244,7 @@ def _admit_endpoint_families(solutions, families, scored_keys, room, quanta, *, 
     return [by_key[key] for key in sorted(kept)], len(kept) < len(novel)
 
 
-def _bic_search(
+def _bank_search(
     likelihoods,
     observed,
     original_latent,
@@ -254,12 +256,15 @@ def _bic_search(
     *,
     reverse: bool,
     bin_reset: float,
+    intervals=None,
     cohort=None,
     census_sink=None,
     threads: ThreadSource = 1,
 ):
-    """(BIC-selected tie set (solutions), released starts (calls, latent rows) of the cavity-best
-    tie set over all sources' endpoints, summary)."""
+    """(best-scored tie set (solutions), released starts (calls, latent rows) of the best-scored tie set of
+    each source's endpoints, summary). The score of a panel is its marginal likelihood (science.discovery.marginal:
+    the copying model summed over paths on ``intervals``, float64[L - 1] Morgans, minus the rows' cohort code, plus
+    the K prior), the criterion discovery's search and the path objective read."""
     model = discovery_config.model
     likelihood = np.array(likelihoods, dtype=np.float64, order="C", copy=True)
     observed = np.ascontiguousarray(observed, dtype=np.bool_)
@@ -276,33 +281,40 @@ def _bic_search(
     quanta = workspace.quanta
     motion = NOISE_MOTION["nll"]
     collect = census_key is not None and census_enabled(sink=census_sink)
-    cavity = CavityWorkspace(
-        likelihood if np.all(active) else likelihood[active],
-        discovery_config.cavity,
-        cohort=None if cohort is None else (np.asarray(cohort) if np.all(active) else np.asarray(cohort)[active]),
-        observed=observed if np.all(active) else observed[active],
+    every = bool(np.all(active))
+    scorer = ScoreWorkspace(
+        likelihood if every else likelihood[active],
+        observed if every else observed[active],
+        uniform_intervals(likelihood.shape[1], bin_reset, model.snps_per_bin) if intervals is None else intervals,
+        model.unknown_copy_mass,
+        cohort=None if cohort is None else (np.asarray(cohort) if every else np.asarray(cohort)[active]),
+        site_frequency=site_frequency(cohort_law(cohort, likelihood.shape[:2])),
     )
     scored: dict = {}
     fitted_starts: set = set()
     endpoint_keys: dict = {}
     state = dict(budget_bound=False, selected=None)
-    complexity = bank_config.complexity_scale * (likelihood.shape[1] / 200.0) * int(active.sum())
+    marginal: dict = {}
+
+    def panel_score(solution):
+        """The panel's marginal-likelihood score (PanelScore), computed once per panel key."""
+        value = marginal.get(solution.key)
+        if value is None:
+            value = marginal[solution.key] = score_solutions(scorer, [solution], active)[0]
+        return value
 
     def selection_score(entry) -> float:
-        # The fixed-K fitter's binned switching-Viterbi NLL in the outer BIC convention
-        # K * complexity - 2 log L (lower is better), negated and halved.
-        solution = entry.solution
-        return -0.5 * (solution.k * complexity - 2.0 * (-solution.nll))
+        return panel_score(entry.solution).log_score
 
     def select(round_label):
-        """The BIC-selected tie set over everything admitted: the best class of -selection_score,
+        """The best-scored tie set over everything admitted: the best class of -selection_score,
         inside it the best class of the NLL, then the prior fewer founders; retain every member."""
         entries = list(scored.values())
         if not entries:
             return ()
         if collect:
             census(
-                "ls.bank.bic",
+                "ls.bank.marginal",
                 f"{census_key}/bank/{round_label}",
                 sorted(-selection_score(entry) for entry in entries)[:8],
                 sink=census_sink,
@@ -314,14 +326,14 @@ def _bic_search(
                 (lambda entry: entry.solution.nll, quanta.nll, motion),
             ),
             counter=ties,
-            kind="ls.bank.bic",
+            kind="ls.bank.marginal",
             reverse=reverse,
         )
 
     def best_score(tied) -> float:
         return max(selection_score(entry) for entry in tied)
 
-    def fit_and_score(panels, require_cavity=False):
+    def fit_and_score(panels, require_score=False):
         selected = state["selected"]
         k = selected[0].solution.k if selected else max((len(panel) for panel in panels), default=0)
         novel = []
@@ -351,7 +363,7 @@ def _bic_search(
                 novel, dropped = novel[:start_limit], novel[start_limit:]
             for panel in dropped:
                 fitted_starts.remove(panel.astype(np.int8).tobytes())
-        if not require_cavity and len(novel) > RACE_MIN_STARTS:
+        if not require_score and len(novel) > RACE_MIN_STARTS:
             novel = _race(workspace, novel, selection_score)
         synchronized, refitted, families = fit_panels(workspace, novel, model.max_iterations, with_families=True)
         unique = deduplicate((*synchronized, *refitted), reverse=reverse)
@@ -363,28 +375,26 @@ def _bic_search(
         if reverse:
             # Keep-first per key (a convention): the last admitted fit of a key replaces it.
             pending += [solution for solution in unique if solution.key in scored]
-        if require_cavity:
-            # score_solutions reads each endpoint's full tie membership and restricts it with
-            # the same active-sample mask as the likelihoods.
-            for score in score_solutions(cavity, pending, active) if pending else ():
-                scored[score.solution.key] = score
+        if require_score:
+            for solution in pending:
+                scored[solution.key] = panel_score(solution)
         else:
             for solution in pending:
                 scored[solution.key] = _Deferred(solution)
         return tuple(scored[solution.key] for solution in unique if solution.key in scored)
 
     # Each source separately first: fair source-only refits that protect every input basin. The
-    # candidate starts are every source's cavity-best tie set (a set of panels: neither the source
+    # candidate starts are every source's best-scored tie set (a set of panels: neither the source
     # order nor a key order decides; the path objective chooses among them, rounds.py).
     starts_by_key = {}
     for index, panel in enumerate(sources):
-        values = fit_and_score([panel], require_cavity=True)
+        values = fit_and_score([panel], require_score=True)
         if not values and len(panel):
             key = panel_key(panel)
             values = (scored[key],) if key in scored else ()
         if values and collect:
             census(
-                "ls.bank.cavity",
+                "ls.bank.source",
                 f"{census_key}/bank/source{index}",
                 sorted(-score.log_score for score in values)[:8],
                 sink=census_sink,
@@ -397,7 +407,7 @@ def _bic_search(
                     (lambda score: score.solution.nll, quanta.nll, motion),
                 ),
                 counter=ties,
-                kind="ls.bank.cavity",
+                kind="ls.bank.source",
                 reverse=reverse,
             ):
                 starts_by_key[score.solution.key] = score
@@ -405,7 +415,7 @@ def _bic_search(
     fit_and_score([bank])
     selected = state["selected"] = select("r0")
     if not selected:
-        # A wholly omitted initial family supplies no BIC winner. The public bank
+        # A wholly omitted initial family supplies no selected panel. The public bank
         # caller retains its existing original_latent incumbent and raw start.
         summary = BankSummary(
             bank_rows=len(bank),
@@ -442,7 +452,7 @@ def _bic_search(
     releases = {}
 
     def released(score):
-        """(released calls, latent rows) of a cavity-scored endpoint (raw-discovery rule)."""
+        """(released calls, latent rows) of a scored endpoint (raw-discovery rule)."""
         if score is None:
             return None
         solution = score.solution
@@ -489,6 +499,7 @@ def candidate_bank(
     alternatives=(),
     reverse: bool,
     bin_reset: float,
+    intervals=None,
     cohort=None,
     census_sink=None,
     threads: ThreadSource = 1,
@@ -499,12 +510,13 @@ def candidate_bank(
     (science.shared.misfit); None = the uniform allele law.
 
     ``bin_reset``: the block's reset probability between discovery's switching bins (science.discovery.api.bin_reset),
-    for the fixed-K refits of the proposals.
+    for the fixed-K refits of the proposals; ``intervals``: float64[L - 1] Morgans between the block's sites, the
+    panel score's copying model.
 
     Without proposals (the initial round) the one start is the raw latent panel and the bank its
-    rows. With proposals the starts are the released cavity-best tie set over all sources (distinct
+    rows. With proposals the starts are the released best-scored tie set over all sources (distinct
     panels in canonical key order; the search runs from each and its objective decides), and the
-    bank adds the raw latent rows, the starts and every member of the BIC tie set. An incumbent
+    bank adds the raw latent rows, the starts and every member of the best-scored tie set. An incumbent
     (the previous round's selected panel) contributes all its rows. ``ties``: a
     core.ties.TieCounter for the bank's tie decisions; ``census_key``: the block's census key.
     ``alternatives``: discovery's NLL-tied alternative latent panels: extra starts
@@ -515,7 +527,7 @@ def candidate_bank(
     summary = None
     alternatives = [np.asarray(panel, dtype=np.int64) for panel in alternatives if len(panel)]
     if proposal_panels:
-        selected, released_starts, summary = _bic_search(
+        selected, released_starts, summary = _bank_search(
             likelihoods,
             observed,
             original_latent,
@@ -526,6 +538,7 @@ def candidate_bank(
             census_key,
             reverse=reverse,
             bin_reset=bin_reset,
+            intervals=intervals,
             cohort=cohort,
             census_sink=census_sink,
             threads=threads,

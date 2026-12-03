@@ -9,7 +9,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 import _discovery_builders as builders
 from haplotype_reconstruction.core.ties import BlockQuanta, TieCounter
 from haplotype_reconstruction.science.discovery import search
-from haplotype_reconstruction.science.discovery.cavity import PanelScore
+from haplotype_reconstruction.science.discovery.marginal import PanelScore
 from haplotype_reconstruction.science.discovery.diagnostics import BlockDiagnostics, DiagnosticOptions
 from haplotype_reconstruction.science.discovery.panel import FixedKSolution, panel_key
 from haplotype_reconstruction.science.discovery.parameters import DiscoveryParameters, ReleaseRuleParameters
@@ -53,7 +53,7 @@ def test_archive_keeps_fitted_keys_even_when_leading_class_overflows_the_beam():
 
 
 @pytest.mark.method_unit("di22")
-def test_cavity_refresh_prefers_nearest_count_and_charges_only_a_novel_score(monkeypatch):
+def test_score_refresh_prefers_nearest_count_and_charges_only_a_novel_score(monkeypatch):
     gl, observed = _strong_ref()
     config = DiscoveryParameters()
     config = replace(config, search=replace(config.search, exact_score_backstop_base=1, exact_score_backstop_per_founder=0))
@@ -65,7 +65,7 @@ def test_cavity_refresh_prefers_nearest_count_and_charges_only_a_novel_score(mon
 
     def score_once(_workspace, panels, _active):
         evaluated.extend(panel.key for panel in panels)
-        return [PanelScore(panel, -8.0, -1.0, -1.0, -10.0, 0) for panel in panels]
+        return [PanelScore(panel, -8.0, -1.0, -1.0, -10.0) for panel in panels]
 
     monkeypatch.setattr(search, "score_solutions", score_once)
     state.archive.add((one, two))
@@ -87,7 +87,7 @@ def test_other_counts_can_bridge_the_score_class_but_only_selected_count_wins():
 
     def score(rows, value):
         panel = _panel(rows, cost=1.0)
-        return PanelScore(panel, value, 0.0, 0.0, value, 0)
+        return PanelScore(panel, value, 0.0, 0.0, value)
 
     a = score([[0, 0]], -10.0)
     b = score([[1, 1]], -10.0 - 1.5 * q)

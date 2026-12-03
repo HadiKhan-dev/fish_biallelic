@@ -14,7 +14,7 @@ import selection_ls_builders as B
 from haplotype_reconstruction.science.selection.fit import canonical, fit_fixed
 from haplotype_reconstruction.science.selection.objective import regularizer
 from haplotype_reconstruction.science.selection.parameters import PathSearchParameters
-from haplotype_reconstruction.science.selection.path_model import EXACT, PathWorkspace, log_likelihood
+from haplotype_reconstruction.science.shared.copying_model import EXACT, PathWorkspace, log_likelihood
 
 pytestmark = pytest.mark.method_unit("ls05")
 

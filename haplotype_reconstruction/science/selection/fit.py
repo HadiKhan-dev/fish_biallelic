@@ -37,7 +37,7 @@ from ...contracts.selection import PathFit
 from ...core.ties import TieCensus, census
 from .objective import ContextFounders, edit_ball_code, regularizer
 from .parameters import EXACT_FIRST_UPDATE_MAX_K, FLIP_TIE, PathSearchParameters
-from .path_model import COUNTS, EXACT, FLIPS, PathState, PathWorkspace, PreparedBlock, WorkspaceBuffers
+from ..shared.copying_model import COUNTS, EXACT, FLIPS, PathState, PathWorkspace, PreparedBlock, WorkspaceBuffers
 
 __all__ = [
     "PathFit",
@@ -431,7 +431,7 @@ def fit_fixed(
     reverse: bool = False,
 ) -> PathFit:
     """GEM fit from (panel, frequencies) (frequencies None = uniform) at fixed K. ``buffers``: the
-    block search's shared trajectory storage (path_model.WorkspaceBuffers). ``census_key``: when the
+    block search's shared trajectory storage (shared.copying_model.WorkspaceBuffers). ``census_key``: when the
     valley census is on, the fit's key for its flip choices (diagnostics only). ``selection``: the
     objective the caller selects fits by, (panel, frequencies, log likelihood) -> value (the
     context-coded selection objective of a context round). The GEM climbs the context-free objective,

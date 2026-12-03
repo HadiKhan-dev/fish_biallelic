@@ -14,7 +14,7 @@ from time import perf_counter
 import numpy as np
 
 from ...contracts.contigs import AnalysisContigs
-from ...science.discovery.run import block_bin_reset, block_evidence
+from ...science.discovery.run import block_bin_reset, block_evidence, block_intervals
 from ...science.observation.estimate import rate_grid, refined_maximum, two_level_rate
 from ...science.observation.pilot import pilot_block_indices
 from ...science.observation.run import pilot_fit
@@ -52,9 +52,10 @@ def pilot_counts(store, manifest, observation) -> dict[str, int]:
     return counts
 
 
-def pilot_task(root, contig, block, bin_reset, *, reverse=None, keep=None, threads=1):
+def pilot_task(root, contig, block, bin_reset, intervals, *, reverse=None, keep=None, threads=1):
     """One strict pilot fit (science.observation.run.pilot_fit) of one block: (fit, seconds). ``bin_reset``: the
-    block's reset probability between discovery's switching bins on the configured map."""
+    block's reset probability between discovery's switching bins on the configured map; ``intervals``: Morgans
+    between its discovery sites on that map."""
     from ...core.concurrency import threaded_each
     from ...engine.cpu import share_reader
 
@@ -71,6 +72,7 @@ def pilot_task(root, contig, block, bin_reset, *, reverse=None, keep=None, threa
         discovery,
         observation,
         bin_reset=float(bin_reset),
+        intervals=intervals,
         reverse=bool(reverse),
         keep=tuple(keep),
         threads=share_reader(),
@@ -181,7 +183,7 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
         Task(
             TaskKey("observation_fits", "fit", contig, f"{int(index):06d}"),
             pilot_task,
-            (root, contig, block, block_bin_reset(block, discovery, genetic_map)),
+            (root, contig, block, block_bin_reset(block, discovery, genetic_map), block_intervals(block, genetic_map)),
             kwargs=dict(reverse=bool(ties.reverse), keep=tuple(ties.keep)),
             resources=ResourceRequest(1, max(1, cores)),
             thread_argument="threads",

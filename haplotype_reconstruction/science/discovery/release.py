@@ -297,8 +297,6 @@ def _search_status(summary: SearchSummary) -> DiscoverySearchStatus:
         omissions=tuple(DiscoveryOmission(**item) for item in summary.omissions),
         unresolved=summary.unresolved,
         archive_max_k=summary.archive_max_k,
-        selected_mean_field_failures=summary.selected_mean_field_failures,
-        other_mean_field_failures=summary.other_mean_field_failures,
     )
 
 

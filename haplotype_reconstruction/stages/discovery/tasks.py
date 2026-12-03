@@ -90,6 +90,7 @@ def execute_block(
     *,
     outlier_rate: float,
     bin_reset: float,
+    intervals: np.ndarray | None = None,
     allele_misread: float = 0.0,
     ties: TieSettings = _DEFAULT_TIES,
     diagnostics: DiagnosticOptions = _DEFAULT_DIAGNOSTICS,
@@ -97,7 +98,8 @@ def execute_block(
 ) -> DiscoveredBlock | None:
     """Resume or compute one block; publish diagnostics before the complete scientific record.
     ``bin_reset``: the block's reset probability between switching bins on the working map
-    (science.discovery.run.block_bin_reset)."""
+    (science.discovery.run.block_bin_reset); ``intervals``: Morgans between its adjacent discovery sites
+    (science.discovery.run.block_intervals), the panel score's copying model."""
     key = block_key(evidence.block)
     adapter = BlockAdapter()
     with claim(file, key, identity, blocking=False) as needed:
@@ -118,7 +120,7 @@ def execute_block(
         result = discover_block(
             evidence,
             parameters,
-            outlier_rate=outlier_rate, bin_reset=bin_reset, allele_misread=allele_misread,
+            outlier_rate=outlier_rate, bin_reset=bin_reset, intervals=intervals, allele_misread=allele_misread,
             reverse=ties.reverse,
             keep=ties.keep,
             diagnostics=collector,
@@ -166,6 +168,7 @@ def discovery_tasks(
     identities: dict[str, str],
     outlier_rate: float,
     bin_resets: Sequence[float],
+    intervals: Sequence[np.ndarray],
     allele_misread: float = 0.0,
     ties: TieSettings = _DEFAULT_TIES,
     diagnostics: DiagnosticOptions = _DEFAULT_DIAGNOSTICS,
@@ -179,13 +182,14 @@ def discovery_tasks(
     uninformative blocks. Upstream evidence identity and policy are supplied by
     orchestration; task execution and completion order cannot change derivation.
     ``bin_resets``: one reset probability per block (science.discovery.run.block_bin_reset on the working map).
+    ``intervals``: one float64[L_b - 1] per block, Morgans between its discovery sites (block_intervals).
     """
     if tuple(block.block for block in blocks) != tuple(range(len(blocks))):
         raise InvariantError("discovery tasks require the complete ordered block domain")
     if max_cores < 1:
         raise InvariantError("discovery max_cores must be positive")
-    if len(bin_resets) != len(blocks):
-        raise InvariantError("discovery tasks require one bin reset per block")
+    if len(bin_resets) != len(blocks) or len(intervals) != len(blocks):
+        raise InvariantError("discovery tasks require one bin reset and one interval array per block")
     plan_identity = identities[PLAN]
     plan_key = TaskKey("discovery", "plan", contig)
     tasks = [
@@ -211,7 +215,7 @@ def discovery_tasks(
                 (file, derivation, block, parameters),
                 kwargs=dict(
                     ties=ties, diagnostics=diagnostics, outlier_rate=outlier_rate, allele_misread=allele_misread,
-                    bin_reset=float(bin_resets[block.block]),
+                    bin_reset=float(bin_resets[block.block]), intervals=intervals[block.block],
                 ),
                 depends_on=(plan_key,),
                 inputs=(RecordKey(contig, "evidence"), RecordKey(contig, PLAN)),
@@ -245,7 +249,7 @@ def run(
 ) -> Expansion:
     """Expand a contig into discovery's plan, independent block tasks and checked gather."""
     from ...engine.graph import Expansion
-    from ...science.discovery.run import block_bin_reset, block_evidence
+    from ...science.discovery.run import block_bin_reset, block_evidence, block_intervals
     from ..discovery.tasks import discovery_tasks
     from ..evidence import records
     from ..relatedness.working_map import working_maps
@@ -286,6 +290,7 @@ def run(
         resolved.parameters.discovery,
         outlier_rate=float(observed["outlier_rate_blocks"]), allele_misread=float(observed["allele_misread"]),
         bin_resets=tuple(block_bin_reset(block, resolved.parameters.discovery, genetic_map) for block in blocks),
+        intervals=tuple(block_intervals(block, genetic_map) for block in blocks),
         file=store.contig(contig),
         identities=discovery_records.expected(store, reader.manifest, product="discovery", contig=contig).identities,
         ties=ties,

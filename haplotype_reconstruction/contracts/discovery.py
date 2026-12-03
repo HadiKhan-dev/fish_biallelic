@@ -16,7 +16,13 @@ from numpy.typing import NDArray
 from ..core.errors import InvariantError
 from .roles import freeze_record_arrays, record_field, schema_field
 
-__all__ = ["DiscoveryPlan", "DiscoveryOmission", "DiscoverySearchStatus", "DiscoveredBlock", "DiscoveryBlockResult"]
+# Version of a block's published result: 2 since the panel score became the marginal likelihood (no mean-field
+# failure counts).
+BLOCK_SCHEMA = 2
+
+__all__ = [
+    "BLOCK_SCHEMA", "DiscoveryPlan", "DiscoveryOmission", "DiscoverySearchStatus", "DiscoveredBlock", "DiscoveryBlockResult"
+]
 
 
 @dataclass(frozen=True)
@@ -73,10 +79,6 @@ class DiscoverySearchStatus:
     )
     unresolved: bool = record_field("call", axes=(), units="1", dtype="bool", default=False)
     archive_max_k: int | None = record_field("state", axes=(), units="1", dtype="int | None", default=None)
-    selected_mean_field_failures: int | None = record_field(
-        "state", axes=(), units="1", dtype="int | None", default=None
-    )
-    other_mean_field_failures: int | None = record_field("state", axes=(), units="1", dtype="int | None", default=None)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -144,7 +146,7 @@ class DiscoveryBlockResult:
     An unresolved block remains discovered, with its explicit search.unresolved call.
     """
 
-    schema: int = schema_field(1)
+    schema: int = schema_field(BLOCK_SCHEMA)
     block: int = record_field("state", dtype="int", units="block")
     kind: Literal["uninformative", "discovered"] = record_field("state", dtype="str")
     result: DiscoveredBlock | None = record_field("state", dtype="DiscoveredBlock | None")

@@ -13,7 +13,7 @@ import pytest
 
 import selection_ls_builders as B
 from haplotype_reconstruction.science.selection.parameters import CHAIN_HIGH, CHAIN_LOW, LANE_ALIGN, LANE_WIDTH
-from haplotype_reconstruction.science.selection.path_model import COUNTS, EXACT, FLIPS, PathWorkspace, log_likelihood
+from haplotype_reconstruction.science.shared.copying_model import COUNTS, EXACT, FLIPS, PathWorkspace, log_likelihood
 
 pytestmark = pytest.mark.method_unit("ls02")
 

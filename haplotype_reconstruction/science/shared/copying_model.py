@@ -41,8 +41,8 @@ from numpy.typing import NDArray
 
 from ...core.errors import InvariantError
 from ...core.kernels import bounded_team, kernel
-from ..shared.misfit import cohort_law, site_frequency
-from .parameters import (
+from .misfit import cohort_law, site_frequency
+from ..selection.parameters import (
     CHAIN_HIGH,
     CHAIN_LOW,
     COMBINE_TILE,

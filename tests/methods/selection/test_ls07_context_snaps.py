@@ -94,7 +94,7 @@ def test_a_snap_is_bounded_by_the_data_gain_not_the_free_rows_prior():
     the row (log 3 nats of edit code against 4.7 nats as a free row), and snapping site 0 to the founder's call gains
     log 3 nats (log V(2, 1) - log V(2, 0)); the free-row prior's change (log 0.05 / 0.95, about -2.9 nats) must not
     block it."""
-    from haplotype_reconstruction.science.selection.path_model import PreparedBlock
+    from haplotype_reconstruction.science.shared.copying_model import PreparedBlock
 
     n, length = 6, 2
     gl = np.full((n, length, 3), 1.0 / 3.0)

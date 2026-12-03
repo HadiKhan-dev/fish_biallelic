@@ -1,5 +1,5 @@
 """UX01 (docs/methods/observation.md): the unexplained copy. One law (the cohort's alleles) for a sample copy that no
-panel row explains, read by discovery's fit, its cavity score, local selection and the pilot; one mass, one tract
+panel row explains, read by discovery's fit, its panel score, local selection and the pilot; one mass, one tract
 process and one painting-failure process shared by the stages that price a stretch."""
 
 import math
@@ -9,10 +9,10 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from haplotype_reconstruction.core.ties import block_scale
-from haplotype_reconstruction.science.discovery.cavity import CavityWorkspace, _state_geometry
+from haplotype_reconstruction.science.discovery.marginal import ScoreWorkspace
 from haplotype_reconstruction.science.discovery.fixed_k.fit import prepare_workspace
-from haplotype_reconstruction.science.discovery.parameters import CavityScoreParameters, FixedKModelParameters
-from haplotype_reconstruction.science.selection.path_model import PreparedBlock
+from haplotype_reconstruction.science.discovery.parameters import FixedKModelParameters
+from haplotype_reconstruction.science.shared.copying_model import PreparedBlock
 from haplotype_reconstruction.science.shared.misfit import alt_frequency, cohort_law, row_code, set_code, site_frequency
 from haplotype_reconstruction.science.shared.parameters import (
     FAILURE_LENGTH,
@@ -86,37 +86,35 @@ def test_without_a_cohort_the_unknown_copy_is_a_fair_allele():
     assert_allclose(workspace.cost_ww[observed], -np.log(0.25 * g0 + 0.5 * g1 + 0.25 * g2)[observed], rtol=RTOL, atol=ATOL)
 
 
-def test_cavity_score_and_selection_read_the_same_three_cell_likelihoods():
+def test_panel_score_and_selection_read_the_same_three_cell_likelihoods():
     likelihoods, observed, cohort = _block(seed=7)
     with_ref, with_alt, both = _laws(likelihoods, cohort)
-    cavity = CavityWorkspace(likelihoods, CavityScoreParameters(), cohort=cohort)
-    assert_allclose(cavity.ww_log_emission, np.log(both), rtol=RTOL, atol=ATOL)
-    assert_allclose(cavity.rw_log_likelihood[..., 0], np.log(with_ref), rtol=RTOL, atol=ATOL)
-    assert_allclose(cavity.rw_log_likelihood[..., 1], np.log(with_alt), rtol=RTOL, atol=ATOL)
-    # An unobserved cell (likelihoods 1/3 each) is neutral under any law: the shares sum to one.
-    assert_allclose(cavity.ww_log_emission[~observed], math.log(1.0 / 3.0), rtol=RTOL, atol=ATOL)
-    prepared = PreparedBlock(likelihoods, observed, np.full(likelihoods.shape[1] - 1, 1e-4), 2.0, 0.01, cohort=cohort)
+    intervals = np.full(likelihoods.shape[1] - 1, 1e-4)
+    prepared = PreparedBlock(likelihoods, observed, intervals, 2.0, 0.01, cohort=cohort)
     emissions = prepared.emissions  # [N, L, 3, 3], index 2 = an unknown copy
     assert_allclose(emissions[observed][:, 2, 2], both[observed], rtol=RTOL, atol=ATOL)
     assert_allclose(emissions[observed][:, 0, 2], with_ref[observed], rtol=RTOL, atol=ATOL)
     assert_allclose(emissions[observed][:, 2, 1], with_alt[observed], rtol=RTOL, atol=ATOL)
     assert_allclose(emissions[observed][:, 1, 1], likelihoods[observed][:, 2], rtol=RTOL, atol=ATOL)
     assert_array_equal(emissions[~observed], 1.0)  # exact: assigned ones
+    # Discovery's panel score is the same copying model on the same cells (one law, one table).
+    score = ScoreWorkspace(likelihoods, observed, intervals, 0.01, cohort=cohort)
+    assert_array_equal(score.prepared.emissions, emissions)  # exact: the same construction from the same inputs
 
 
-def test_cavity_state_prior_has_independent_copies_at_the_shared_mass():
+def test_the_copying_prior_gives_each_copy_the_shared_mass_independently():
+    """The state prior pi = ((1 - w) f, w) of each homologue: a sample's two copies are unexplained independently,
+    one with probability 2 w (1 - w), both with w^2."""
     w = UNEXPLAINED_COPY_MASS
+    likelihoods, observed, cohort = _block(seed=3)
+    prepared = PreparedBlock(likelihoods, observed, np.full(likelihoods.shape[1] - 1, 1e-4), 2.0, w, cohort=cohort)
     for k in (1, 4, 9):
-        kind, first, second, base = _state_geometry(k, CavityScoreParameters())
-        assert_allclose(base.sum(), 1.0, rtol=RTOL, atol=ATOL)
-        assert_allclose(base[kind == 2].sum(), w * w, rtol=RTOL, atol=ATOL)
-        assert_allclose(base[kind == 1].sum(), 2.0 * w * (1.0 - w), rtol=RTOL, atol=ATOL)
-        pairs = base[kind == 0]
-        homozygous = first[kind == 0] == second[kind == 0]
-        # ordered pairs of rows are equally likely: an unordered pair of different rows has twice a homozygous one's mass
-        assert_allclose(pairs[homozygous], (1.0 - w) ** 2 / (k * k), rtol=RTOL, atol=ATOL)
-        if k > 1:
-            assert_allclose(pairs[~homozygous], 2.0 * (1.0 - w) ** 2 / (k * k), rtol=RTOL, atol=ATOL)
+        pi = prepared.state_prior(np.arange(1.0, k + 1.0))
+        assert_allclose(pi.sum(), 1.0, rtol=RTOL, atol=ATOL)
+        assert_allclose(pi[-1], w, rtol=RTOL, atol=ATOL)
+        pair = np.outer(pi, pi)
+        assert_allclose(pair[-1, -1], w * w, rtol=RTOL, atol=ATOL)
+        assert_allclose(pair[-1, :-1].sum() + pair[:-1, -1].sum(), 2.0 * w * (1.0 - w), rtol=RTOL, atol=ATOL)
 
 
 def test_a_founder_row_is_a_haplotype_drawn_from_the_cohort():
@@ -144,7 +142,7 @@ def test_a_founder_row_is_a_haplotype_drawn_from_the_cohort():
 def test_selection_adds_the_founder_priors_log_odds_to_its_one_bit_gains():
     """A flip of a row's allele changes the row's code by the cohort log odds of the site: local selection adds that
     change to the data's gain, so an allele the data do not inform moves to the more frequent allele."""
-    from haplotype_reconstruction.science.selection.path_model import FLIPS, PathWorkspace
+    from haplotype_reconstruction.science.shared.copying_model import FLIPS, PathWorkspace
 
     likelihoods, observed, cohort = _block(seed=13, n=10, sites=12)
     prepared = PreparedBlock(likelihoods, observed, np.full(11, 1e-4), 2.0, 0.01, cohort=cohort)

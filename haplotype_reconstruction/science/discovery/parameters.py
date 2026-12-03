@@ -66,71 +66,6 @@ class FixedKModelParameters:
 
 
 @dataclass(frozen=True)
-class CavityScoreParameters:
-    """Fixed-assignment leave-one-sample-out mean-field cavity score of one panel.
-
-    state_concentration: Dirichlet concentration of the diploid-state prior.
-    unknown_copy_mass: prior probability that a sample copy is unexplained by the panel (the run's mass of an
-        unexplained copy, science.shared.parameters); a sample's two copies are independent, so one is unexplained
-        with probability 2 w (1 - w) and both with w^2.
-    mean_field_max_iterations, mean_field_tolerance: per held-out site solve (three starts).
-    likelihood_floor: lower bound of a genotype likelihood before its logarithm.
-    """
-
-    state_concentration: float = field(
-        default=0.5,
-        metadata={
-            "units": "Dirichlet concentration alpha",
-            "provenance": (
-                "Diploid-state Dirichlet concentration alpha (dimensionless); smooths "
-                "fixed-assignment state frequencies."
-            ),
-        },
-    )
-    unknown_copy_mass: float = field(
-        default=UNEXPLAINED_COPY_MASS,
-        metadata={
-            "units": "probability per copy",
-            "provenance": (
-                "The run's mass of an unexplained copy (science.shared.parameters.UNEXPLAINED_COPY_MASS); the two "
-                "copies of a sample are independent."
-            ),
-        },
-    )
-    mean_field_max_iterations: int = field(
-        default=100,
-        metadata={
-            "units": "sweeps per held-out site solve and start",
-            "provenance": (
-                "Maximum sweeps per held-out-site solve and start (sweeps); bounds each "
-                "mean-field optimization."
-            ),
-        },
-    )
-    mean_field_tolerance: float = field(
-        default=1e-10,
-        metadata={
-            "units": "max probability change; also endpoint-equivalence scale",
-            "provenance": (
-                "Maximum probability-change stopping tolerance and endpoint-equivalence scale "
-                "(probability); resolves both solver convergence and predictive-mode classes at "
-                "the same scale."
-            ),
-        },
-    )
-    likelihood_floor: float = field(
-        default=1e-300,
-        metadata={
-            "units": "probability floor before log",
-            "provenance": (
-                "Minimum predictive likelihood before logarithms (probability); keeps cavity "
-                "scores finite."
-            ),
-        },
-    )
-
-
-@dataclass(frozen=True)
 class ResidualBirthParameters:
     """Soft-residual birth proposals (residual_births.py). Fractions are of the block's sites.
 
@@ -384,9 +319,9 @@ class SearchParameters:
     exact_score_backstop_base: int = field(
         default=96,
         metadata={
-            "units": "cavity-scored panels",
+            "units": "scored panels",
             "provenance": (
-                "Base cavity-scoring allowance (panels); combined with the per-founder allowance "
+                "Base scoring allowance (panels); combined with the per-founder allowance "
                 "and reported when binding."
             ),
         },
@@ -394,9 +329,9 @@ class SearchParameters:
     exact_score_backstop_per_founder: int = field(
         default=12,
         metadata={
-            "units": "cavity-scored panels per founder of K_max",
+            "units": "scored panels per founder of K_max",
             "provenance": (
-                "Extra cavity-scoring allowance per largest archived founder count (panels per "
+                "Extra scoring allowance per largest archived founder count (panels per "
                 "founder); scales the reported backstop with K."
             ),
         },
@@ -577,15 +512,6 @@ class DiscoveryParameters:
             ),
         },
     )
-    cavity: CavityScoreParameters = field(
-        default_factory=CavityScoreParameters,
-        metadata={
-            "provenance": (
-                "Held-out predictive-scoring controls (parameter group); compares complete fitted "
-                "panels."
-            ),
-        },
-    )
     search: SearchParameters = field(
         default_factory=SearchParameters,
         metadata={
@@ -637,17 +563,14 @@ GAUGE_CUT_SDP_TOLERANCE = 1e-20  # Summed squared unit-vector movement per sweep
 # Operational memo/tile bounds, outside the resolved scientific configuration.
 MAX_CUT_CACHE_ENTRIES = 256  # Maximum memoized best-found cut problems (entries); eviction changes work only.
 COUNT_CHUNK = 256  # Samples per omitted-start counting batch.
-PREDICTION_TILE_BYTES = 8 * 1024 * 1024  # Predictive contraction workspace target (bytes).
 PREDICTIVE_CHUNK_BYTES = 32 * 1024 * 1024  # Residual predictive workspace target (bytes).
 
 __all__ = [
     "MAX_CUT_CACHE_ENTRIES",
     "COUNT_CHUNK",
-    "PREDICTION_TILE_BYTES",
     "PREDICTIVE_CHUNK_BYTES",
     "DiscoveryParameters",
     "FixedKModelParameters",
-    "CavityScoreParameters",
     "ResidualBirthParameters",
     "ReleaseRuleParameters",
     "SearchParameters",

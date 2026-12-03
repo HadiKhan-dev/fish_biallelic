@@ -13,7 +13,7 @@ import selection_ls_builders as B
 from haplotype_reconstruction.science.selection.fit import canonical, fit_fixed, refit_frequencies
 from haplotype_reconstruction.science.selection.objective import regularizer
 from haplotype_reconstruction.science.selection.parameters import PathSearchParameters
-from haplotype_reconstruction.science.selection.path_model import COUNTS, PathWorkspace, log_likelihood
+from haplotype_reconstruction.science.shared.copying_model import COUNTS, PathWorkspace, log_likelihood
 
 pytestmark = pytest.mark.method_unit("ls06")
 

@@ -1,9 +1,9 @@
 """Proposal generators of the reversible search (each move proposes start panels; the
-fixed-K fitter refits them and the cavity score decides).
+fixed-K fitter refits them and the panel score decides).
 
 Owns: the K = 1 initial starts, death, gauge-rewire, data-birth, soft-birth and birth-delete replacement
 generators, fitted-panel move screening, their growth tables (GrowthInputs) and the maximum-cut cache.
-Must not: cavity-score or select released panels (search.py decides), read storage, the environment or a clock,
+Must not: score or select released panels (search.py decides), read storage, the environment or a clock,
 or log.
 Method: docs/methods/discovery.md, units di13-di16 and di19-di20.
 Identity: death/gauge start families are admitted whole through twice ``max_proposals_per_expansion``; data births

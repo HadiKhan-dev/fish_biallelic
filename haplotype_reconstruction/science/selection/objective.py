@@ -9,8 +9,12 @@ regularizer(panel, f) = -description - log K - log(K + 1) + (1/K) sum_a log(K f_
 The description codes a free row as a new haplotype drawn from the cohort (its alleles under the block's cohort
 ALT frequencies, the law of the unexplained copy: science.shared.misfit), n free rows as an unordered set
 (-log n!); rows claimed by the assembled context's founders are coded by reference to their founder plus their
-edits (``ContextFounders``). The frequency term is a shrinkage penalty centred at uniform frequencies
-(zero there). This is a regularised best-panel objective, not a Bayesian posterior over K.
+edits (``ContextFounders``). The frequency term is the log density of a Dirichlet(1 + 1/K) prior on the copy
+frequencies (up to its normaliser, zero at uniform frequencies), whose MAP is the frequency M-step's one extra count
+spread uniformly (fit.py). With the K prior and the cohort-law code this is the marginal-likelihood criterion of
+discovery's panel score (science.discovery.marginal) at the MAP frequencies; the known-truth check of release 4.31
+(lab431, E2) found that the frequency term, with or without a Laplace factor for integrating the frequencies, does
+not change the chosen count.
 """
 
 from __future__ import annotations
@@ -56,13 +60,13 @@ def regularizer(
     unordered set of rows under the cohort law (science.shared.misfit.set_code at ``site_frequency`` float64[L], the
     block's cohort ALT frequencies; None = 1/2 at every site); otherwise a context description from ContextFounders
     or ContextScreen (the free rows' codes and the claimed rows' edit codes). The returned log-prior includes the K
-    prior and uniform-centred frequency shrinkage. Inputs are neither normalized nor mutated here.
+    prior and the frequencies' Dirichlet(1 + 1/K) prior density. Inputs are neither normalized nor mutated here.
     """
     k, length = panel.shape
     if description is None:
         description = set_code(panel, _site_frequency(site_frequency, length))
     value = -float(description) - math.log(k) - math.log(k + 1)
-    # Shrinkage centred at uniform; its MAP extra counts total one.
+    # The Dirichlet(1 + 1/K) prior density of the frequencies (zero at uniform); its MAP extra counts total one.
     value += float(np.log(k * frequencies).sum() / k)
     return value
 

@@ -1,5 +1,141 @@
 # Changelog
 
+## 4.31.0 (3 December 2026)
+
+4.31 decides how many founders a block holds by one criterion, the marginal likelihood of the block's data under the
+copying model (model audit, section E). Until 4.30 discovery chose the count by a leave-one-out cavity predictive
+plus a code on the rows, the selection bank by a BIC with a charge per sample and per 200 sites, and the path
+objective by a penalised likelihood; the three read different evidence and different penalties. Discovery and the
+bank now score a panel with the path objective's copying model, count prior and row code: the probability of the samples summed over every copying
+path on the block's genetic map, the proper count prior 1 / (K (K + 1)), and the code of the rows under the cohort
+law. On known truth the result as a whole is at the level of 4.30 or better (standing designs: founder allele errors
+-0.5 %, sample genotype errors +0.2 %, phase switch errors -6 %, the same parent edges) at 9 % less CPU time.
+
+- **The criterion.** log p(G | H, f) - log K - log(K + 1) - C(H): the copying model of local selection (each homologue
+  copies a founder row or the unexplained copy, redraws at the copying rate per Morgan, the outlier mixture on the
+  cells), summed over paths by the forward algorithm; f the founders' copy frequencies with one extra count spread
+  uniformly (local selection's frequency law); C(H) the rows' codes under the block's cohort ALT frequencies minus
+  log K!, an allele no assigned sample observes priced at the cohort's more frequent allele. A founder pays for its
+  alleles once, by their code, and earns the likelihood it adds over every sample. [Discovery methods](docs/methods/discovery.md#di10)
+- **What each stage used and uses now.**
+
+  | Stage | 4.30 | 4.31 |
+  |---|---|---|
+  | Discovery, panel score | cavity log predictive (leave-one-sample-out founder field by mean field, endpoint classes) + K prior + cohort set code | the marginal likelihood (forward over the block's map intervals) + K prior + cohort set code |
+  | Selection bank, ranking | BIC: 0.25 nats x K x active samples per 200 sites against the max-path NLL | the same marginal likelihood |
+  | Selection bank, source starts | each source's cavity-best tie set | each source's best-scored tie set |
+  | Selection path objective | likelihood - code + K prior + "frequency shrinkage" | unchanged in form; the frequency term is the Dirichlet(1 + 1/K) prior density behind the frequency step's one extra count (documented as such) |
+
+- **Known-truth check.** On the discovery blocks of 13 simulated designs (13,197 blocks of the 4.30 benchmark),
+  re-ranking the counts the 4.30 search represented, the criterion's optimum matched the true founder count at least
+  as often as the 4.30 score, with a lower or equal mean error, on 12 designs (f3c: 61 % against 63 % exact); a
+  held-out predictive with a standard-error test, the cavity alone, BIC and the max-path likelihood did worse
+  overall. The frequency term, with or without a Laplace factor for integrating the frequencies, does not change the
+  chosen count.
+- **Not in this release: the assembly count rule.** A marginal-likelihood count rule for the join and founder
+  refinement was built and dropped true founders (one of six on two simulated contigs): each join batch charged a
+  founder its whole allele code over the batch, so a founder rare or close to another inside one batch was deleted
+  although it is distinct along the chromosome. A truth check where the rule acts (74 join-sized windows) keeps 444 of
+  444 true founders when a founder is coded once per contig (a join pays only its choice of local rows) against 404
+  with the per-batch code. That rule, with the join's score summed over paths where it helps, follows the open items
+  of sections A and B; the effective-carrier rule, its bootstrap band and near_identity stay as in 4.30.
+- **Not in this release: the completion occupancy gate and its boundary links** (the gate's seven thresholds and
+  the links' three costs). Releasing the cavity fills without the gate was tested and is worse: on the long-read design
+  with 1 % foreign reads it releases 1,539 more fills, 36 % of them wrong, and founder allele errors rise by 104.
+  A truth check located why. Fills of a row that copies its own founder are right 99.4 to 99.8 % of the time (792
+  right against 13 wrong; on the clean short-read control 1,504 against 3); nearly every wrong fill (540 of 553;
+  920 of 928) fills a row with the alleles of another founder that the panel already holds. The likely cause, not
+  yet confirmed: the cavity fill weighs each sample's pair states independently and uniformly, so a sample that cannot
+  tell two rows apart outside the focal bin explains its focal data under both labels when the filled allele copies
+  the other row. The gate stands in for what the fill posterior lacks. A presence test
+  does not: the marginal-likelihood presence margin, with a founder's alleles coded once per contig, would release
+  721 right and 312 wrong fills on the same design. The sound replacement, a copy-frequency prior on the cavity
+  fill's labels, belongs to the calibrated fill posterior of model audit section F; the gate and the links go with it.
+- Removed: the cavity score (science/discovery/cavity.py, cavity_kernels.py), CavityScoreParameters, the mean-field
+  failure counts of the discovery records and reports, the bank's complexity_scale. Moved: the copying model
+  (science/selection/path_model.py → science/shared/copying_model.py). Discovery block records schema 2: discovery
+  and everything after it are recomputed.
+- **Cost.** CPU time on the standing designs 172.8 → 157.9 hours (-9 %), on 16 founder haplotypes 86.5 → 75.0 hours, on
+  the real TroMau cross 80.5 → 80.1 hours: the marginal likelihood is cheaper than the cavity predictive it replaces.
+  Peak memory per task is unchanged except the largest final refinement at 24 founder haplotypes, 37.2 → 42.6 GiB:
+  it moved between chromosomes (c4 37.2 → 30.5, c2 30.6 → 42.6 GiB; the refinement code is unchanged, its panels
+  differ). 24 founder haplotypes take 343.7 → 290.3 CPU hours.
+
+- **Results on the eleven standing designs** (known truth, whole pipeline, 4.30 then 4.31; founder allele errors are
+  called alleles that differ from the nearest true founder under the best one-to-one match of rows to founders;
+  phase switch errors are events in the samples' final phase, long ones in brackets; no design has an extra edge):
+
+  | Design | Founder allele errors | Sample genotype errors | Phase switch errors (long) | Correct parent edges (missing) |
+  |---|---|---|---|---|
+  | Clean long-read half-sib control | 22,937 → 21,591 | 21,503 → 21,379 | 10 (4) → 10 (4) | 98 (0) → 98 (0) |
+  | Long-read half-sib cross with structure and artefacts | 71,765 → 73,444 | 30,085 → 30,285 | 34 (8) → 50 (9) | 98 (0) → 98 (0) |
+  | Realistic long reads, structure, artefacts; no foreign reads | 77,304 → 73,694 | 11,167 → 11,128 | 16 (6) → 26 (8) | 98 (0) → 98 (0) |
+  | The same with 0.03 % foreign reads | 80,009 → 79,349 | 11,690 → 11,826 | 68 (9) → 67 (8) | 98 (0) → 98 (0) |
+  | The same with 0.1 % foreign reads | 76,663 → 76,673 | 14,794 → 14,787 | 39 (9) → 37 (9) | 98 (0) → 98 (0) |
+  | The same with 0.25 % foreign reads | 77,974 → 77,667 | 21,653 → 21,831 | 33 (7) → 32 (6) | 98 (0) → 98 (0) |
+  | Long reads with 1 % foreign reads, contamination control on | 29,650 → 27,974 | 270,218 → 270,970 | 121 (22) → 16 (16) | 33 (65) → 33 (65) |
+  | Clean short-read backcross control | 814 → 831 | 8,839 → 8,865 | 4 (0) → 4 (0) | 120 (0) → 120 (0) |
+  | Realistic short-read TroMau-like cross | 13,198 → 13,304 | 26,139 → 26,093 | 68 (0) → 118 (0) | 120 (4) → 120 (4) |
+  | The same with 0.3 % foreign reads | 13,410 → 13,349 | 28,096 → 27,968 | 117 (0) → 117 (0) | 120 (4) → 120 (4) |
+  | Realistic short-read low-material F3 cross | 114,071 → 116,985 | 23,862 → 23,789 | 67 (7) → 66 (6) | none to find → none to find |
+
+  Totals: founder allele errors 577,795 → 574,861; sample genotype errors 468,046 → 468,921; phase switch errors
+  577 → 543 (long 72 → 66); correct parent edges 981 → 981. CPU time 172.8 → 157.9 hours.
+
+- **Results on twenty further designs** (two TroMau-like crosses with sample-specific stretches, other simulation seeds
+  of the design classes above, designs with 16 and 24 founder haplotypes at 2x where neither version finds a parent
+  edge; one extra edge on TroMau-like seed 3 in both versions):
+
+  | Design | Founder allele errors | Sample genotype errors | Phase switch errors (long) | Correct parent edges (missing) |
+  |---|---|---|---|---|
+  | TroMau-like cross with sample-specific stretches on 0.2 % of each homologue | 13,313 → 13,444 | 26,947 → 26,508 | 162 (0) → 162 (0) | 34 (90) → 34 (90) |
+  | TroMau-like cross with sample-specific stretches on 1 % of each homologue | 13,438 → 13,592 | 26,308 → 26,308 | 56 (2) → 56 (2) | 3 (121) → 3 (121) |
+  | Clean long-read half-sib control, seed 2 | 45,666 → 12,648 | 12,804 → 12,621 | 1 (1) → 0 (0) | 96 (2) → 92 (6) |
+  | Clean long-read half-sib control, seed 3 | 75,210 → 75,159 | 7,699 → 7,776 | 52 (0) → 68 (0) | 96 (2) → 98 (0) |
+  | Long-read half-sib cross with structure and artefacts, seed 2 | 51,154 → 50,842 | 27,572 → 27,581 | 27 (1) → 23 (1) | 98 (0) → 98 (0) |
+  | Long-read half-sib cross with structure and artefacts, seed 3 | 23,425 → 11,590 | 31,581 → 31,543 | 111 (10) → 111 (11) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 2 | 55,941 → 56,323 | 10,606 → 10,926 | 15 (1) → 15 (1) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 3 | 57,247 → 55,272 | 12,503 → 12,437 | 79 (13) → 45 (16) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 4 | 85,998 → 49,577 | 11,146 → 11,396 | 81 (6) → 77 (7) | 98 (0) → 98 (0) |
+  | Realistic long reads, no foreign reads, seed 5 | 102,023 → 62,608 | 12,831 → 12,798 | 12 (8) → 12 (8) | 98 (0) → 98 (0) |
+  | Clean short-read backcross control, seed 2 | 4,537 → 3,369 | 8,029 → 8,066 | 7 (1) → 7 (1) | 120 (0) → 120 (0) |
+  | Clean short-read backcross control, seed 3 | 4,629 → 4,637 | 7,569 → 7,592 | 0 (0) → 0 (0) | 120 (0) → 120 (0) |
+  | Realistic short-read TroMau-like cross, seed 2 | 6,654 → 5,304 | 30,006 → 29,938 | 188 (1) → 166 (1) | 122 (2) → 122 (2) |
+  | Realistic short-read TroMau-like cross, seed 3 | 20,484 → 20,635 | 31,857 → 31,412 | 152 (0) → 120 (0) | 108 (16) → 110 (14) |
+  | TroMau-like cross with 0.3 % foreign reads, seed 2 | 5,217 → 5,196 | 30,326 → 30,001 | 150 (1) → 140 (1) | 118 (6) → 118 (6) |
+  | Realistic short-read low-material F3 cross, seed 2 | 124,207 → 127,779 | 24,515 → 24,486 | 65 (1) → 65 (1) | none to find → none to find |
+  | Realistic short-read low-material F3 cross, seed 3 | 9,881 → 9,864 | 25,113 → 24,945 | 154 (0) → 185 (0) | none to find → none to find |
+  | Realistic short-read low-material F3 cross, seed 4 | 60,908 → 70,462 | 22,974 → 22,941 | 103 (15) → 101 (11) | none to find → none to find |
+  | Short reads, 16 founder haplotypes, 140 samples, 2x | 47,759 → 47,580 | 116,524 → 117,012 | 585 (1) → 602 (1) | none found → none found |
+  | Short reads, 24 founder haplotypes | 67,437 → 54,248 | 126,314 → 126,307 | 786 (0) → 819 (0) | none found → none found |
+
+  Totals: founder allele errors 875,128 → 750,129; sample genotype errors 603,224 → 602,594; phase switch errors
+  2,786 → 2,774 (long 62 → 62); correct parent edges 1,405 → 1,405. CPU time 726.3 → 638.8 hours.
+- **What got worse, and where it first appears.**
+  - *Founder allele errors on the low-material F3 cross (+2.6 %) and the long-read half-sib cross with structure
+    (+2.3 %).* One junction each: on the F3 cross (chromosome 19) 4.30's founder refinement repaired a chimeric
+    junction that 4.31's leaves (51,345 → 48,647 errors against 51,580 unchanged); on the half-sib cross one more
+    junction at assembly level 2 (chromosome 1, +1,509) and at level 1 (chromosome 10, +500). Discovery's panels on
+    those chromosomes are better than 4.30's (errors 1,522 → 1,339; 3,635 → 1,314; 2,072 → 833); the assembly and
+    the refinement are unchanged, and their junction near-ties are audit section B.
+  - *Low-material F3 cross, further seeds:* founder allele errors +2.9 % and +15.7 % on seeds 2 and 4 (-0.2 % on seed
+    3). Chromosome 19 of seed 4: equal to 4.30 through assembly level 1, better at level 2 (15,293 → 14,012), one
+    different junction at the level-3 join (27,982 → 56,032), partly repaired by the final refinement (45,289); on
+    other chromosomes the swing runs the other way (chromosome 2: 8,290 → 457).
+  - *Clean long-read half-sib control, seed 2: two children withheld* (correct edges 96 → 92; no wrong edge). Their
+    two-parent state still wins (support 0.999) but its margin falls from 18 and 23 nats to 6.6 and 7.9, under the
+    release cutoff. Both lose evidence for the same parent: on chromosome 2, where 4.31 repairs 4.30's chimeric
+    junction (founder allele errors 38,817 → 8,083), that parent's painted genotypes are worse in one window (1 → 40
+    errors), and its contrast against a second-degree relative there falls to -27 nats. Seed 3 of the same design
+    gains two edges (96 → 98), the realistic short-read cross's seed 3 two more (108 → 110).
+  - *Phase switch errors on the realistic short-read TroMau-like cross, 68 → 118.* All on one chromosome (c2); its
+    sister design with 0.3 % foreign reads has 88 there in both releases, and the other chromosomes are level.
+  - *Phase switch errors on the long-read half-sib cross with structure (34 → 50) and the realistic long-read design
+    (16 → 26)*, against 121 → 16 on the design with 1 % foreign reads.
+- **On the real TroMau cross** (no truth; consistency against 4.30). Tier B edges 66 → 68: every edge of 4.30 is kept;
+  resolved meioses 1,515 → 1,513; crossovers 927 → 887 (918.6 expected from the map); painted switches
+  10,781 → 11,023; the number of founder rows is the same on every chromosome (177).
+
 ## 4.30.0 (2 December 2026)
 
 4.30 gives every stage one model of a stretch of a sample copy that the panel does not explain (model audit,

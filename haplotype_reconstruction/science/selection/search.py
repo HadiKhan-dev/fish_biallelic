@@ -40,7 +40,7 @@ from .parameters import (
     PROPOSAL_FREQUENCY_TIE,
     PathSearchParameters,
 )
-from .path_model import FLIPS, PathWorkspace, PreparedBlock, WorkspaceBuffers, log_likelihood
+from ..shared.copying_model import FLIPS, PathWorkspace, PreparedBlock, WorkspaceBuffers, log_likelihood
 
 __all__ = [
     "merge_consensus",

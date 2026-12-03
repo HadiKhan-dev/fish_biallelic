@@ -49,6 +49,7 @@ def pilot_fit(
     observation: ObservationParameters,
     *,
     bin_reset: float,
+    intervals: np.ndarray | None = None,
     reverse: bool = False,
     keep: tuple[str, ...] = (),
     threads: ThreadSource = 1,
@@ -57,7 +58,8 @@ def pilot_fit(
     """The strict fit of one block at ``observation.strict_outlier_rate``, decoded under discovery's binned switching
     model (science.observation.pilot.decode_units). ``bin_reset``: the block's reset probability between discovery's
     switching bins (science.discovery.run.block_bin_reset): the fit charges discovery's cost at it, the decode the
-    copying cost without the path divisor."""
+    copying cost without the path divisor. ``intervals``: Morgans between the block's discovery sites
+    (science.discovery.run.block_intervals), the panel score's copying model."""
     grid = rate_grid(observation.grid_low, observation.grid_high, observation.grid_points)
     empty = PilotFit(evidence.block, np.zeros((0, len(grid))), np.zeros(len(grid)), 0)
     if not evidence.informative or evidence.cohort is None:
@@ -68,6 +70,7 @@ def pilot_fit(
         discovery,
         outlier_rate=rate,
         bin_reset=bin_reset,
+        intervals=intervals,
         allele_misread=observation.allele_misread,
         reverse=reverse,
         keep=keep,

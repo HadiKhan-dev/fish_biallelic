@@ -32,7 +32,7 @@ from ..shared.observation import background_likelihoods, mix_likelihoods
 from .bank import candidate_bank
 from .objective import ContextFounders, selection_objective
 from .parameters import SEARCH_GROWTH, TASK_WORKSPACE_BASE_BYTES, SelectionParameters
-from .path_model import LANE_WIDTH, RELEASE_SAMPLE_BATCH, PreparedBlock, workspace_bytes
+from ..shared.copying_model import LANE_WIDTH, RELEASE_SAMPLE_BATCH, PreparedBlock, workspace_bytes
 from .release import PathRelease, local_panel, release
 from .search import DECISION_MOTION, LikelihoodMemo, SearchOutcome, fitted_start, search_panel
 
@@ -257,6 +257,7 @@ def select_block(
             cohort=cohort,
             # Map coordinates of the block's discovery sites from the gaps between them.
             bin_reset=bin_reset(np.concatenate(([0.0], np.cumsum(task.intervals))), discovery_config),
+            intervals=np.asarray(task.intervals, dtype=np.float64),
             census_sink=census_sink,
             # The live source, not a count read now: the bank's fixed-K kernels re-read the task's share (and so
             # its kernel team) at their own boundaries as sibling blocks finish.

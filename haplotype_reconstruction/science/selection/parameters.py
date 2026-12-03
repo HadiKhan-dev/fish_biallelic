@@ -185,11 +185,11 @@ class PathSearchParameters:
 @dataclass(frozen=True)
 class CandidateBankParameters:
     """Candidate-bank search (bank.py): refits of the context proposals with discovery's
-    fixed-K model, ranked by its binned-Viterbi BIC, K * complexity_scale * (L / 200) * N_active
-    - 2 log L; K-scaled reported backstops with K the current panel's founder count: at most
+    fixed-K model, ranked by their marginal likelihood (science.discovery.marginal, the score discovery's search
+    reads); K-scaled reported backstops with K the current panel's founder count: at most
     start_backstop(K) novel starts per call, score_backstop(K) admitted panels,
     round_backstop(K) rounds. The block's discovery tie quanta (core.ties
-    BlockQuanta of the fixed-K workspace) order the BIC selection and the cavity-best endpoints
+    BlockQuanta of the fixed-K workspace) order the selection and each source's best-scored endpoints
     (kind ``nll``) and stop the rounds (an improvement must exceed the ``improvement`` quantum).
 
     completion_variant_cap: a proposal panel whose partial rows have tied completions
@@ -231,13 +231,6 @@ class CandidateBankParameters:
         metadata={
             "units": "starts/founder",
             "provenance": "Add 64 novel starts per current founder to the start backstop.",
-        },
-    )
-    complexity_scale: float = field(
-        default=0.5,
-        metadata={
-            "units": "dimensionless",
-            "provenance": "BIC founder-cost multiplier 0.5 times block sites/200 times active samples.",
         },
     )
 
@@ -414,7 +407,7 @@ PARAMETER_PROVENANCE = {
     "CHAIN_LOW": "Lower dimensionless bound 2^-300 of the exact likelihood-ratio running product.",
     "CHAIN_HIGH": "Upper dimensionless bound 2^300 of the exact likelihood-ratio running product.",
     "RACE_MIN_STARTS": (
-        "In non-cavity neighbour rounds, race starts only above 24 novel starts; otherwise fit every start."
+        "In neighbour rounds (not the exactly scored source rounds), race starts only above 24 novel starts; otherwise fit every start."
     ),
     "RACE_PROBE_ITERATIONS": "Probe each raced start for 3 fixed-K iterations before ranking its BIC endpoint.",
     "RACE_KEEP": "Retain the top 16 short-fit starts and every tie at the cut for full fitting.",

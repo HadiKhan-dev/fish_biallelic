@@ -2,7 +2,7 @@
 
 Block and pilot fits score dosage likelihoods under the [shared observation model](observation.md), with the pilot supplying the outlier rate and the misread probability shared across fits.
 
-Discovery searches binary local founder panels under a known/unknown copying model. Fixed-K fitting and cavity scoring are separate objectives. The bounded proposal search carries ties and omissions, so a selected panel is not a proof of a global optimum. N is samples, L block sites, K founder rows, B bins and S copying states. All candidate budgets are scientific parameters, independent of execution resources.
+Discovery searches binary local founder panels under a known/unknown copying model. Fixed-K fitting and the panel score (the marginal likelihood that chooses the founder count) are separate objectives. The bounded proposal search carries ties and omissions, so a selected panel is not a proof of a global optimum. N is samples, L block sites, K founder rows, B bins and S copying states. All candidate budgets are scientific parameters, independent of execution resources.
 
 The sections below identify semantic units, not separately configurable pipeline steps. [Outputs](../user/outputs.md), [record contracts](../reference/records.md) and [costs](../developer/costs.md) describe their public boundaries.
 
@@ -23,7 +23,7 @@ Cost and scope: O(N L). These terms describe the unit’s work/storage dimension
 <a id="di02"></a>
 ## di02 Block tie quanta and class/budget primitives (BlockQuanta, tie_classes, whole_class_cut, improves)
 
-Compute the block scale once and keep its tie quanta fixed throughout search. NLL and sample quanta scale with evidence magnitude; allele-step, improvement and probability policies have their own scales. Cavity held-out solves are single-site quantities: their ELBO start-choice band is the `nll` quantum of the block scale divided by its site count, and the symmetry zero-clamp of a cavity logit is the `nll` noise floor. Admit complete tie classes at budgets, recording omitted classes. A leading class larger than twice its budget admits its first 2 x budget members in the tie convention's order (reversed by `TieSettings.reverse`) and records the rest as `tie_class_at_budget`, so an overlarge leading class never empties an admission.
+Compute the block scale once and keep its tie quanta fixed throughout search. NLL and sample quanta scale with evidence magnitude; allele-step, improvement and probability policies have their own scales. Admit complete tie classes at budgets, recording omitted classes. A leading class larger than twice its budget admits its first 2 x budget members in the tie convention's order (reversed by `TieSettings.reverse`) and records the rest as `tie_class_at_budget`, so an overlarge leading class never empties an admission.
 
 Implementation: [science/discovery/search.py](../../haplotype_reconstruction/science/discovery/search.py), [core/ties.py](../../haplotype_reconstruction/core/ties.py), [science/discovery/panel.py](../../haplotype_reconstruction/science/discovery/panel.py).
 
@@ -113,15 +113,17 @@ Parameters by name: `SET_COUNT_ROUNDING_FLOOR`. Values, units and current ration
 Cost and scope: O(K^2 L); O(n); O(n log n). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="di10"></a>
-## di10 Cavity score (state prior, founder MRF mean field, endpoint classes, predictive, K prior, set code)
+## di10 Panel score (the marginal likelihood: copying-model forward likelihood, K prior, set code)
 
-Combine the state prior, founder mean-field model, endpoint classes, predictive score, count prior and set code. The state prior gives each of a sample's two copies the unexplained mass independently (one unknown copy 2 w (1 - w), two w^2); an unknown copy's allele and a founder row's allele read the cohort law ([the unexplained copy](observation.md#ux01)), so the set code is the rows' codes under the block's cohort ALT frequencies minus log K!, an allele without an observed carrier priced at the more frequent allele. The predictive founder field (the mean-field model of the held-out sample's rows) keeps its flat prior at every site; only the set code reads the cohort law. Evaluate the declared starts and retain eligible endpoints under the NLL policy. A failed mean-field solve remains represented and is counted; it prevents a certification claim rather than silently removing a candidate.
+Score a fitted panel by its marginal likelihood, the criterion of every founder-count decision (model audit, section E): log p(G | H, f) - log K - log(K + 1) - C(H). The likelihood is the copying model of local selection ([shared copying model](../../haplotype_reconstruction/science/shared/copying_model.py): each homologue copies a founder row or the unexplained copy, redraws at the copying rate per Morgan of the working map between the block's sites, emissions from the cells' genotype likelihoods, the unexplained copy's alleles from the cohort law, [ux01](observation.md#ux01)), summed over every copying path by the forward algorithm, over the samples with depth. The founders' copy frequencies f follow local selection's frequency law (one extra count spread uniformly over the founders, [ls05](selection.md#ls05)) on the solution's copy counts, (c_k + 1/K) / (C + 1); the truth check found that the frequency term, with or without a Laplace factor for integrating f, does not change the chosen count. log P(K) = -log K - log(K + 1) is a proper prior over K >= 1. C(H) is the code of the rows as an unordered set drawn from the cohort law (each allele -log f or -log(1 - f) at the block's cohort ALT frequency, minus log K!), an allele no assigned sample observes priced at the cohort's more frequent allele. A founder pays for its alleles once, by their code, and earns the likelihood it adds over every sample.
 
-Implementation: [science/discovery/api.py](../../haplotype_reconstruction/science/discovery/api.py), [science/discovery/cavity.py](../../haplotype_reconstruction/science/discovery/cavity.py), [science/discovery/cavity_kernels.py](../../haplotype_reconstruction/science/discovery/cavity_kernels.py).
+Known-truth check (lab431, E2; 13 simulated designs, 13,197 discovery blocks of the 4.30 benchmark, re-ranking the counts the 4.30 search represented): this optimum matched the true founder count at least as often as the 4.30 score (held-out cavity predictive plus set code), with a lower or equal mean error, on 12 of the 13 designs (f3c: 61 % against 63 % exact). No alternative led overall: a held-out predictive with a standard-error test led on bc8 and k16b, the same criterion on the max-path likelihood on k16b and sr003. An allele no assigned sample observes is priced at the cohort's more frequent allele (the MAP-allele convention, as in local selection); the code's frequencies are the block's cohort ALT frequencies over every sample row, the vector local selection reads. The release benchmark carries the check of the whole search, the bank and the downstream stages.
 
-Parameters by name: `state_concentration`, `unknown_copy_mass`, `mean_field_max_iterations`, `mean_field_tolerance`, `likelihood_floor`, `PREDICTION_TILE_BYTES`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Implementation: [science/discovery/marginal.py](../../haplotype_reconstruction/science/discovery/marginal.py), [science/discovery/search.py](../../haplotype_reconstruction/science/discovery/search.py), [science/shared/copying_model.py](../../haplotype_reconstruction/science/shared/copying_model.py).
 
-Cost and scope: O(N L K²) per bounded mean-field sweep/start budget, plus endpoint/cavity scoring.
+Parameters by name: `unknown_copy_mass` (the model's), `COPYING_RATE`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+
+Cost and scope: O(N L S²) per scored panel (one forward pass, S = K + 1 copying states), independent candidates in parallel.
 
 <a id="di11"></a>
 ## di11 Level-wise HDBSCAN*
@@ -251,9 +253,9 @@ Parameters by name: `beam_width`. Values, units and current rationale are in the
 Cost and scope: O(n K L); O(n log n). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="di22"></a>
-## di22 Cavity refresh and exact-score backstop
+## di22 Score refresh and exact-score backstop
 
-Refresh cavity scores in the declared count-distance order and count exact-score cache misses against the backstop. Keep the score cache unbounded within the search: eviction would change the scientific budget. Record mean-field failures and preserve the selection classes scored before the backstop stopped refresh.
+Refresh panel scores in the declared count-distance order and count exact-score cache misses against the backstop. Keep the score cache unbounded within the search: eviction would change the scientific budget. Preserve the selection classes scored before the backstop stopped refresh.
 
 Implementation: [science/discovery/search.py](../../haplotype_reconstruction/science/discovery/search.py).
 
@@ -275,7 +277,7 @@ Cost and scope: O(n log n). These terms describe the unit’s work/storage dimen
 <a id="di24"></a>
 ## di24 Expansion loop (phases, improvement, replacements, bridge, expansion backstop, stop)
 
-Expand every parent in a selected class before testing improvement. Deaths, gauge rewires, soft births and replacements use their separate fixed-row NLL screens before complete refits; data births, including bridge data births, retain their full existing route. A small family already within its screen width needs no preliminary score. Assignment-only scores reuse the ordinary fit caches when the ordered panel agrees with the subsequent refit. Refresh cavity scores and compare with the pre-expansion value. Bridge and backstop rules retain whole straddling classes within their hard allowance; accumulate every omission and heuristic-cut flag. Fixed-row ranking is a predictive search assumption, not an admissible convergence bound.
+Expand every parent in a selected class before testing improvement. Deaths, gauge rewires, soft births and replacements use their separate fixed-row NLL screens before complete refits; data births, including bridge data births, retain their full existing route. A small family already within its screen width needs no preliminary score. Assignment-only scores reuse the ordinary fit caches when the ordered panel agrees with the subsequent refit. Refresh panel scores and compare with the pre-expansion value. Bridge and backstop rules retain whole straddling classes within their hard allowance; accumulate every omission and heuristic-cut flag. Fixed-row ranking is a predictive search assumption, not an admissible convergence bound.
 
 Implementation: [science/discovery/search.py](../../haplotype_reconstruction/science/discovery/search.py).
 
@@ -319,7 +321,7 @@ Cost and scope: One allele release per retained alternative plus intersection/de
 <a id="di28"></a>
 ## di28 Records, resume and stage execution
 
-Declare independent block tasks from checked evidence and parameters, publish each typed product under its derivation, and assemble results by block index. Reuse requires checked publications, not arrival order. Worker count and storage route change scheduling only. A block that runs for longer than `execution.progress_minutes` snapshots its search at expansion boundaries (`SearchState.snapshot`: the archive, score cache, soft-birth memo, expansion sets, completeness, offsets, limits, omissions, counters and tie counter), and a stopped run resumes it from the last snapshot with the same released block ([eng-08](execution.md#eng-08)). The evidence-only workspaces and their fit, clustering and cavity memos are rebuilt from the inputs instead of saved: the memos are exact, so the resumed block refits what they held with equal results; only the diagnostics' fit-schedule and endpoint-family counts then count those refits.
+Declare independent block tasks from checked evidence and parameters, publish each typed product under its derivation, and assemble results by block index. Reuse requires checked publications, not arrival order. Worker count and storage route change scheduling only. A block that runs for longer than `execution.progress_minutes` snapshots its search at expansion boundaries (`SearchState.snapshot`: the archive, score cache, soft-birth memo, expansion sets, completeness, offsets, limits, omissions, counters and tie counter), and a stopped run resumes it from the last snapshot with the same released block ([eng-08](execution.md#eng-08)). The evidence-only workspaces and their fit and clustering memos are rebuilt from the inputs instead of saved: the memos are exact, so the resumed block refits what they held with equal results; only the diagnostics' fit-schedule and endpoint-family counts then count those refits.
 
 Implementation: [stages/discovery/tasks.py](../../haplotype_reconstruction/stages/discovery/tasks.py), [science/discovery/run.py](../../haplotype_reconstruction/science/discovery/run.py), [stages/discovery/records.py](../../haplotype_reconstruction/stages/discovery/records.py), [contracts/discovery.py](../../haplotype_reconstruction/contracts/discovery.py).
 

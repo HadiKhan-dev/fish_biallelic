@@ -78,8 +78,6 @@ class _Ambiguity:
         self.search_incomplete_blocks = self.unresolved_blocks = 0
         self.search_omissions: list[tuple] = []
         self.backstops = Counter()
-        self.mean_field_measured_blocks = 0
-        self.selected_mean_field_failures = self.other_mean_field_failures = 0
         self.count_calls = self.ambiguous_calls = 0
         self.tied_refits = self.disagreeing_refits = 0
 
@@ -90,10 +88,6 @@ class _Ambiguity:
             search = block
             self.blocks += 1
             self.backstops.update(_backstops(search))
-            if search.selected_mean_field_failures is not None:
-                self.mean_field_measured_blocks += 1
-                self.selected_mean_field_failures += int(search.selected_mean_field_failures)
-                self.other_mean_field_failures += int(search.other_mean_field_failures)
             self.search_incomplete_blocks += int(bool(search.search_incomplete))
             self.unresolved_blocks += int(bool(search.unresolved))
             self.search_omissions.extend(
@@ -136,11 +130,6 @@ class _Ambiguity:
                 search_incomplete=self.search_incomplete_blocks,
                 unresolved=self.unresolved_blocks,
                 backstops={name: self.backstops[name] for name in BACKSTOP_COLUMNS},
-                mean_field_failures=dict(
-                    measured_blocks=self.mean_field_measured_blocks,
-                    selected=self.selected_mean_field_failures,
-                    other=self.other_mean_field_failures,
-                ),
                 search_incomplete_fraction=self.search_incomplete_blocks / self.blocks if self.blocks else 0.0,
                 omissions=[
                     dict(cause=key[0], scope=key[1], count_kind=key[2], kind=key[3], count=count)

@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ...contracts.discovery import DiscoveryBlockResult, DiscoveryPlan, DiscoverySearchStatus
+from ...contracts.discovery import BLOCK_SCHEMA, DiscoveryBlockResult, DiscoveryPlan, DiscoverySearchStatus
 from ...contracts.payload import from_payload, to_payload
 from ...contracts.roles import require_schema
 from ...core.errors import InputError, InvariantError
@@ -37,7 +37,7 @@ def diagnostic_key(block: int) -> str:
 class BlockAdapter:
     """Versioned discriminated block completion, decoded into its frozen record contract."""
 
-    schema = 1
+    schema = BLOCK_SCHEMA
 
     def encode(self, product: DiscoveryBlockResult) -> dict:
         return to_payload(product)

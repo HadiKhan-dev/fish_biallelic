@@ -253,7 +253,7 @@ def set_code(panel, site_frequency=None) -> float:
 
 
 def prepared(gl, observed, intervals_morgans, *, rate=3.0, unknown_mass=0.01, threads=1, lane_width=None):
-    from haplotype_reconstruction.science.selection.path_model import PreparedBlock
+    from haplotype_reconstruction.science.shared.copying_model import PreparedBlock
 
     return PreparedBlock(
         np.array(gl, dtype=np.float64),

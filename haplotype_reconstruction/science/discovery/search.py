@@ -1,7 +1,7 @@
 """Adaptive reversible block search with whole tied-class decisions.
 
 Owns: the complete search state (SearchState) and its results (BlockSearch, SearchSummary, Omission), the per-K
-archive, the cavity refresh with its exact-score backstop, selection of the winning panel set (select_scores), the
+archive, the score refresh with its exact-score backstop, selection of the winning panel set (select_scores), the
 expansion loop and the search status; natural_k_ceiling.
 Must not: read storage, the environment or a clock, log, choose routes or own an executor; the block runner
 (run.py) and the stage layer do that. Diagnostics go only to the BlockDiagnostics the caller passes.
@@ -13,8 +13,8 @@ precede residual births, replacements come only after no improvement, the frozen
 K + 2 children; ``exact_score_backstop`` and ``expansion_backstop`` (K-scaled) and ``max_replacement_children`` are
 budgets tested at class boundaries.
 
-Every member of each K's leading NLL class is cavity-scored (memoized by panel key). The
-best cavity class, then the smaller-K prior, chooses a complete alternative set. Byte order
+Every member of each K's leading NLL class is scored (marginal.py; memoized by panel key). The
+best score class, then the smaller-K prior, chooses a complete alternative set. Byte order
 only labels its representative. Each expansion freezes a complete unexpanded NLL class,
 merges all peers' neighbours before reselecting, and tests budgets at class boundaries.
 Computational omissions are recorded separately from complete fitted alternatives.
@@ -43,7 +43,7 @@ from haplotype_reconstruction.core.ties import (
     tie_classes,
 )
 
-from .cavity import CavityWorkspace, PanelScore, score_solutions
+from .marginal import PanelScore, ScoreWorkspace, score_solutions, uniform_intervals
 from .diagnostics import BlockDiagnostics
 from .fixed_k.fit import prepare_workspace
 from .fixed_k.workspace import FixedKWorkspace
@@ -60,7 +60,7 @@ from .moves import (
     soft_births,
 )
 from .panel import FixedKSolution, deduplicate, known_content_key, solution_tie_mask, unknown_alleles, whole_class_cut
-from ..shared.misfit import cohort_law
+from ..shared.misfit import cohort_law, site_frequency
 from .parameters import DiscoveryParameters, SearchParameters
 from .residual_births import ResidualInputs
 
@@ -99,9 +99,9 @@ def contextual_omissions(items, k, phase):
 class SearchSummary:
     """Scientific search counts, status and selected-set decisions, plus diagnostics.
 
-    k_values: int16[R] represented K values, ascending; k_log_scores: float64[R] the cavity
+    k_values: int16[R] represented K values, ascending; k_log_scores: float64[R] the panel
         log score (leave-one-out predictive + telescoping K prior + unordered set code) of each
-        K's completely scored leading NLL class. Selection uses cavity classes and smaller K.
+        K's completely scored leading NLL class. Selection uses score classes and smaller K.
     natural_k_ceiling: identifiability ceiling min(2 N_active, 2^L).
     expansions, data_starts, exact_scores, exact_score_cache_hits: work counts.
     residual_calls, residual_rows: soft-residual birth calls and the novel rows they emitted.
@@ -117,7 +117,7 @@ class SearchSummary:
     Optional recorded diagnostics (defaults permit records that omit them):
     tie_quantum: the block's ``nll`` tie quantum (selection and archive orders).
     escalated, conventions: recorded metadata; neither field selects a search mode.
-    ambiguous: the winning cavity class after the wide-class rule and smaller-K prior has alternatives.
+    ambiguous: the winning score class after the wide-class rule and smaller-K prior has alternatives.
     tied_alternatives: the number of other members of that complete fitted set.
     score_margin: the selected score minus the best other represented K's score (inf if none).
     tie_events: core.ties.TieCounter record {kind: {decisions, inside_tie, wide, boundary}}.
@@ -130,10 +130,6 @@ class SearchSummary:
     unresolved: no scored incumbent exists; release an empty panel only in this case.
     archive_max_k: largest K ever added to the archive, even if subsequently pruned.
     wall_seconds, cpu_seconds, phase_seconds: optional block timings (BlockDiagnostics).
-    selected_mean_field_failures: held-out site solves whose starts all failed, summed over
-        the complete winning set, including tied selected alternatives.
-    other_mean_field_failures: the same count over uniquely scored cached panels outside
-        that winning set, including panels absent from the archive. None denotes an unrecorded membership.
     """
 
     k_values: np.ndarray = record_field("state", axes=("R",), dtype="int16")
@@ -164,15 +160,13 @@ class SearchSummary:
     wall_seconds: float | None = record_field("diagnostic", dtype="float64 | None", default=None)
     cpu_seconds: float | None = record_field("diagnostic", dtype="float64 | None", default=None)
     phase_seconds: dict = record_field("diagnostic", dtype="mapping[str,mapping[str,float64]]", default_factory=dict)
-    selected_mean_field_failures: int | None = record_field("state", dtype="int | None", default=None)
-    other_mean_field_failures: int | None = record_field("state", dtype="int | None", default=None)
 
 
 @dataclass(frozen=True)
 class BlockSearch:
     """Selected fitted alternative set and summary; selected=None means no scored incumbent.
 
-    Alternatives contain the other winning cavity-class members after the smaller-K prior.
+    Alternatives contain the other winning score-class members after the smaller-K prior.
     The representative is a label for this complete set, never a search decision.
     """
 
@@ -196,7 +190,7 @@ def select_scores(
     *,
     reverse: bool,
 ) -> tuple[PanelScore, TieClasses]:
-    """(representative, TieClasses): cavity classes, wide-class rule, then smaller K.
+    """(representative, TieClasses): score classes, wide-class rule, then smaller K.
 
     ``values``: the scored panels; their ``log_score`` (nats) is ranked descending in tie classes of the fixed
     ``quantum`` (policy ``discovery.selection``, motion of kind ``nll``), then fewer founders (``k``), then
@@ -327,7 +321,7 @@ class _Archive:
 # SearchState attributes a progress snapshot does not hold (SearchState.snapshot): the block's inputs, settings and
 # derived constants, callbacks and the thread source, the progress capability, the archive (saved by its own
 # fields below) and the evidence-only workspaces (fixed-K tables and fit memos, growth inputs, residual clustering
-# memos, cutting rules, cavity tables), which a construction from the same inputs rebuilds.
+# memos, cutting rules, score tables), which a construction from the same inputs rebuilds.
 _UNSAVED = frozenset(
     {
         "reverse",
@@ -346,7 +340,7 @@ _UNSAVED = frozenset(
         "growth",
         "residual_inputs",
         "cuts",
-        "cavity_workspace",
+        "score_workspace",
         "beam_width",
         "replacement_limit",
         "archive",
@@ -381,13 +375,12 @@ class SearchState:
     growth: GrowthInputs
     residual_inputs: ResidualInputs
     cuts: MaximumCuts
-    cavity_workspace: CavityWorkspace
+    score_workspace: ScoreWorkspace
     archive: _Archive
     beam_width: int
     replacement_limit: int
     exact_scores: int
     cache_hits: int
-    mean_field_failed: bool
     residual_calls: int
     residual_rows: int
     heuristic_cuts: bool
@@ -402,6 +395,7 @@ class SearchState:
         config: DiscoveryParameters,
         *,
         bin_reset: float,
+        intervals: np.ndarray | None = None,
         cohort: np.ndarray | None = None,
         reverse: bool = False,
         keep: tuple[str, ...] = (),
@@ -431,11 +425,15 @@ class SearchState:
         self.growth = growth_inputs(likelihood, observed, self.counter, reverse=reverse, keep=keep)
         self.residual_inputs = ResidualInputs(likelihood, observed, reverse=reverse, keep=keep, diagnostics=diagnostics)
         self.cuts = MaximumCuts(search.max_cut_ties, reverse=reverse, keep=keep)
-        self.cavity_workspace = CavityWorkspace(
-            likelihood if bool(self.active.all()) else likelihood[self.active],
-            config.cavity,
-            cohort=self.cohort if bool(self.active.all()) else self.cohort[self.active],
-            observed=observed if bool(self.active.all()) else observed[self.active],
+        every = bool(self.active.all())
+        self.score_workspace = ScoreWorkspace(
+            likelihood if every else likelihood[self.active],
+            observed if every else observed[self.active],
+            uniform_intervals(likelihood.shape[1], bin_reset, config.model.snps_per_bin) if intervals is None
+            else intervals,
+            config.model.unknown_copy_mass,
+            cohort=self.cohort if every else self.cohort[self.active],
+            site_frequency=site_frequency(self.cohort),
             threads=threads,
             map_work=map_work,
         )
@@ -454,7 +452,6 @@ class SearchState:
         self.limits: list[str] = []
         self.exact_scores = 0
         self.cache_hits = 0
-        self.mean_field_failed = False
         self.ordinary_expanded: set[bytes] = set()
         self.residual_expanded: set[bytes] = set()
         self.ordinary_complete: dict[bytes, bool] = {}
@@ -479,7 +476,7 @@ class SearchState:
                 self.limits.append(cause)
 
     def refresh(self, preferred_k: int) -> bool:
-        """Cavity-score complete leading NLL classes, nearest K first; cache by panel key.
+        """Score (marginal likelihood, marginal.py) complete leading NLL classes, nearest K first; cache by panel key.
 
         When the next class cannot be fully scored, retain that K's last complete scored class.
         Cached members never allow a prefix of the new class to displace the incumbent.
@@ -509,11 +506,9 @@ class SearchState:
                 omitted = stopped = True
                 continue
             self.cache_hits += len(group) - len(novel)
-            scored = score_solutions(self.cavity_workspace, novel, self.active)
+            scored = score_solutions(self.score_workspace, novel, self.active)
             for score in scored:
                 self.score_cache[score.solution.key] = score
-                if score.mean_field_failures:
-                    self.mean_field_failed = True
             self.exact_scores += len(novel)
             values = tuple(self.score_cache[panel.key] for panel in group)
             self.class_scores[k] = values
@@ -602,8 +597,6 @@ class SearchState:
         self.archive.add(data_solutions)
         if self.refresh(1):
             self.limits.append("exact_score_tie_class_at_budget")
-        if self.mean_field_failed:
-            self.limits.append("mean_field_nonconvergence")
 
     def parent_group(self, k, expanded):
         """The next entire unexpanded NLL class in the selected K's frozen beam."""
@@ -724,8 +717,6 @@ class SearchState:
                 child.k - parent_k for child in generated if child.k - parent_k in _MOVE_OFFSETS
             )
         self.limits.extend(local_limits)
-        if self.mean_field_failed:
-            self.limits.append("mean_field_nonconvergence")
         self.expansions += len(parents)
 
     # ---------------------------------------------------------------------------------- progress
@@ -738,7 +729,7 @@ class SearchState:
         completeness and offsets, limits, omissions and every counter, and the tie counter; plus the workspace's
         fit-schedule counts and the collector's clique statistics (diagnostics). Not saved: inputs, settings,
         callbacks and the evidence-only workspaces, which a construction from the same inputs rebuilds; their fit,
-        clustering and cavity memos are exact (a resumed block refits what they held, with equal results and no
+        clustering and score memos are exact (a resumed block refits what they held, with equal results and no
         tie decisions; only the diagnostic fit-schedule counts then count the refits too)."""
         return dict(
             state={name: value for name, value in vars(self).items() if name not in _UNSAVED},
@@ -809,8 +800,6 @@ class SearchState:
                 self.stop_reason = "expansion_backstop"
                 break
             self.expand(parents, phase, before)
-        if self.mean_field_failed:
-            self.limits.append("mean_field_nonconvergence")
 
     def certified(self, key: bytes, best_k: int, unique_limits) -> bool:
         offsets = self.generated_offsets.get(key, set())
@@ -829,7 +818,6 @@ class SearchState:
             )
             and key in self.no_improvement
             and not unique_limits
-            and not self.mean_field_failed
         )
 
 
@@ -839,6 +827,7 @@ def _search(
     config: DiscoveryParameters,
     *,
     bin_reset: float,
+    intervals: np.ndarray | None = None,
     cohort: np.ndarray | None = None,
     reverse: bool = False,
     keep: tuple[str, ...] = (),
@@ -848,12 +837,14 @@ def _search(
     progress: Progress | None = None,
 ) -> BlockSearch:
     """The search of a block whose samples are in canonical order (see search_block); ``progress``: the block's
-    partial-progress capability (SearchState.run); ``bin_reset``: run.block_bin_reset."""
+    partial-progress capability (SearchState.run); ``bin_reset``: run.block_bin_reset; ``intervals``: float64[L - 1]
+    Morgans between adjacent sites (run.block_intervals; None: evenly spaced at the bin gap)."""
     forward = SearchState(
         likelihood,
         observed,
         config,
         bin_reset=bin_reset,
+        intervals=intervals,
         cohort=cohort,
         reverse=reverse,
         keep=keep,
@@ -875,7 +866,6 @@ def _search(
         winners = forward.winning_scores(values, classes)
         forward.counter.add("discovery.selection", classes)
         certified = all(forward.certified(score.solution.key, score.k, unique_limits) for score in winners)
-    selected_keys = {score.solution.key for score in winners}
     k_values = np.array(sorted(forward.scores), dtype=np.int16)
     stop_reason = forward.stop_reason
     if unique_limits and stop_reason == "generated_neighbourhood_local_optimum":
@@ -910,10 +900,6 @@ def _search(
         omissions=tuple(omissions),
         unresolved=best is None,
         archive_max_k=int(forward.archive.max_k),
-        selected_mean_field_failures=sum(score.mean_field_failures for score in winners),
-        other_mean_field_failures=sum(
-            score.mean_field_failures for key, score in forward.score_cache.items() if key not in selected_keys
-        ),
     )
     if diagnostics is not None:
         diagnostics.capture_fit_counts(forward.workspace.fit_schedule_counts, forward.workspace.endpoint_family_counts)

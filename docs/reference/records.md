@@ -811,8 +811,6 @@ Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_recons
 | `omissions` | `tuple[DiscoveryOmission, ...]` | state | () | 1 | tuple[DiscoveryOmission, ...] | True | `()` |
 | `unresolved` | `bool` | call | () | 1 | bool | True | `False` |
 | `archive_max_k` | `int &#124; None` | state | () | 1 | int &#124; None | True | `None` |
-| `selected_mean_field_failures` | `int &#124; None` | state | () | 1 | int &#124; None | True | `None` |
-| `other_mean_field_failures` | `int &#124; None` | state | () | 1 | int &#124; None | True | `None` |
 
 ## discovery.DiscoveredBlock
 
@@ -846,7 +844,7 @@ Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_recons
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
+| `schema` | `int` | diagnostic | () | 1 | int | True | `BLOCK_SCHEMA` |
 | `block` | `int` | state | () | block | int | True | `required` |
 | `kind` | `Literal['uninformative', 'discovered']` | state | () | 1 | str | True | `required` |
 | `result` | `DiscoveredBlock &#124; None` | state | () | 1 | DiscoveredBlock &#124; None | True | `required` |

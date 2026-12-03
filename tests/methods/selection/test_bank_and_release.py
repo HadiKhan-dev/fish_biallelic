@@ -14,7 +14,7 @@ from haplotype_reconstruction.science.discovery.parameters import DiscoveryParam
 from haplotype_reconstruction.science.selection import bank, rounds
 from haplotype_reconstruction.science.selection.objective import ContextFounders
 from haplotype_reconstruction.science.selection.parameters import CandidateBankParameters, PathReleaseParameters, SelectionParameters
-from haplotype_reconstruction.science.selection.path_model import _unknown_count
+from haplotype_reconstruction.science.shared.copying_model import _unknown_count
 from haplotype_reconstruction.science.selection.release import release
 from haplotype_reconstruction.stages.selection.records import SelectionRecords
 from haplotype_reconstruction.store.container import CheckpointFile, CheckpointMismatch
@@ -115,7 +115,7 @@ def test_bank_uses_each_releases_own_latent_row_and_deduplicates_complete_starts
     latent = np.array([[1, 0, 1]])
     called = np.array([[-1, 1, -1]])
     chosen = [SimpleNamespace(haplotypes=np.array([[1, 1, 0]]))]
-    monkeypatch.setattr(bank, "_bic_search", lambda *args, **kwargs: (chosen, ((called, latent), (called, latent)), "BIC"))
+    monkeypatch.setattr(bank, "_bank_search", lambda *args, **kwargs: (chosen, ((called, latent), (called, latent)), "BIC"))
     starts, rows, summary = bank.candidate_bank(
         gl, observed, own, (called,), DiscoveryParameters(), CandidateBankParameters(), reverse=False, bin_reset=1e-4,
     )
@@ -126,14 +126,53 @@ def test_bank_uses_each_releases_own_latent_row_and_deduplicates_complete_starts
 
 
 @pytest.mark.method_unit("ls18")
-def test_bank_nested_classes_include_cavity_peers_before_training_score_and_count():
-    def entry(key, k, cavity, nll):
-        return SimpleNamespace(solution=SimpleNamespace(k=k, key=key, nll=nll), cavity=cavity)
+# Seeds whose fixed-K refits include a four-founder panel that fits better than the truth (NLL lower by 4.6 and 13.6);
+# on other seeds the bank also selects the truth, but no scored panel out-fits it.
+@pytest.mark.parametrize("seed", [0, 10])
+def test_bank_ranks_by_the_marginal_score_not_the_fit_and_scores_each_panel_once(monkeypatch, seed):
+    """The bank's choice on a simulated two-founder block is the panel with the best marginal-likelihood score among
+    everything it scored, the true panel; the best-fitting (lowest NLL) scored panel holds more founders and loses on
+    the score, so a ranking by the fit (the old max-path NLL or a weak BIC charge) would choose differently. Proposals
+    re-encounter panels; each panel key is scored once."""
+    data = builders.simulate_block(np.random.default_rng(seed), n=20, length=16, k=2, depth=3.0)
+    truth = data["founders"]
+    near = truth[0].copy()
+    near[3] ^= 1
+    overfit = np.vstack([truth, near, 1 - truth[1]])
+    seen = []
+    real = bank.score_solutions
+
+    def spy(workspace, solutions, active, tie_masks=None):
+        scores = real(workspace, solutions, active, tie_masks)
+        seen.extend(scores)
+        return scores
+
+    monkeypatch.setattr(bank, "score_solutions", spy)
+    selected, _starts, summary = bank._bank_search(
+        data["gl"], data["observed"], truth, (truth[:1], overfit, overfit), DiscoveryParameters(),
+        CandidateBankParameters(), reverse=False, bin_reset=1e-3, intervals=np.full(truth.shape[1] - 1, 0.01),
+    )
+    keys = [score.solution.key for score in seen]
+    assert len(keys) == len(set(keys)) == summary.scored
+    best = max(seen, key=lambda score: score.log_score)
+    assert [solution.key for solution in selected] == [best.solution.key]
+    assert_array_equal(np.unique(selected[0].haplotypes, axis=0), truth)
+    tightest = min(seen, key=lambda score: score.solution.nll)
+    assert tightest.solution.k > selected[0].k
+    assert tightest.solution.nll < selected[0].nll
+    # Scores are float sums; the margin is many nats, far above any rounding difference.
+    assert best.log_score - tightest.log_score > 1.0
+
+
+@pytest.mark.method_unit("ls18")
+def test_bank_nested_classes_include_score_peers_before_training_score_and_count():
+    def entry(key, k, score, nll):
+        return SimpleNamespace(solution=SimpleNamespace(k=k, key=key, nll=nll), score=score)
 
     items = [entry(b"c", 2, 0.004, 3.0), entry(b"b", 1, 0.007, 3.003),
              entry(b"a", 1, 0.0, 3.0), entry(b"d", 1, 0.032, 0.0)]
-    levels = ((lambda item: item.cavity, 0.01, 0.0), (lambda item: item.solution.nll, 0.01, 0.0))
-    kept = bank.nested_tie_set(items, levels, kind="selection.bank.cavity", reverse=True)
+    levels = ((lambda item: item.score, 0.01, 0.0), (lambda item: item.solution.nll, 0.01, 0.0))
+    kept = bank.nested_tie_set(items, levels, kind="ls.bank.marginal", reverse=True)
     assert [item.solution.key for item in kept] == [b"a", b"b"]
 
 

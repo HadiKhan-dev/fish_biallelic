@@ -18,7 +18,7 @@ import selection_ls_builders as B
 from haplotype_reconstruction.science.selection.fit import fit_fixed
 from haplotype_reconstruction.science.selection.objective import ContextFounders, ContextScreen
 from haplotype_reconstruction.science.selection.parameters import MERGE_EXACT_CODES_PER_ROUND, PathSearchParameters
-from haplotype_reconstruction.science.selection.path_model import log_likelihood
+from haplotype_reconstruction.science.shared.copying_model import log_likelihood
 from haplotype_reconstruction.science.selection.search import (
     double_removal_merges,
     merge_bounds,

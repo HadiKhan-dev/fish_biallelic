@@ -21,7 +21,7 @@ from ...core.ties import TieCounter, census, census_enabled
 from .diagnostics import CensusSink
 from .objective import ContextFounders
 from .parameters import FAVOURABLE_CENSUS_WINDOW, UNKNOWN_CENSUS_WINDOW, PathReleaseParameters
-from .path_model import PreparedBlock, release_statistics
+from ..shared.copying_model import PreparedBlock, release_statistics
 
 __all__ = ["context_witnessed", "release", "local_panel"]
 

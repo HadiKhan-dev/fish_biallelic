@@ -23,7 +23,7 @@ of the panel or an earlier emission. Emission order is decreasing distinct-sampl
 order. This prefers the better-supported row when near-duplicates compete. Every record enters all
 dominant-partner routes within the relative ``probability`` band of its largest partner mass. It remains one
 global observation with its weight counted once within each route. Candidates are soft ALT probabilities; the
-search hardens them into birth starts and its cavity score decides.
+search hardens them into birth starts and its panel score decides.
 """
 
 from __future__ import annotations

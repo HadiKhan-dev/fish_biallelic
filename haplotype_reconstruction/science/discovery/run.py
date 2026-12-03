@@ -98,12 +98,20 @@ def block_bin_reset(evidence: BlockEvidence, config: DiscoveryParameters, geneti
     return bin_reset(genetic_map.cumulative_morgans(sites), config)
 
 
+def block_intervals(evidence: BlockEvidence, genetic_map) -> np.ndarray:
+    """float64[L - 1]: the working map's distances (Morgans) between adjacent discovery sites of one block, the
+    copying model's redraw intervals for the panel score (marginal.py)."""
+    sites = np.asarray(evidence.positions, dtype=np.int64)[np.asarray(evidence.kept, dtype=np.bool_)]
+    return np.ascontiguousarray(np.diff(genetic_map.cumulative_morgans(sites)), dtype=np.float64)
+
+
 def search_block(
     likelihoods: np.ndarray,
     observed: np.ndarray,
     config: DiscoveryParameters,
     *,
     bin_reset: float,
+    intervals: np.ndarray | None = None,
     cohort: np.ndarray | None = None,
     sample_ids: tuple[str, ...] | None = None,
     reverse: bool = False,
@@ -121,6 +129,8 @@ def search_block(
     NLL retains the canonical-order calculation. Mismatched sample names are an
     invariant failure. Convention changes content ordering, never usage schedules.
     ``bin_reset``: the copying process's reset probability between adjacent switching bins (block_bin_reset).
+    ``intervals``: float64[L - 1] Morgans between adjacent sites, the panel score's copying model (block_intervals;
+    None: evenly spaced at the bin gap).
     """
     observed = np.ascontiguousarray(observed, dtype=np.bool_)
     likelihood = np.array(likelihoods, dtype=np.float64, order="C", copy=True)
@@ -141,6 +151,7 @@ def search_block(
         observed,
         config,
         bin_reset=bin_reset,
+        intervals=intervals,
         cohort=cohort,
         reverse=reverse,
         keep=keep,
@@ -165,6 +176,7 @@ def discover_block(
     *,
     outlier_rate: float,
     bin_reset: float,
+    intervals: np.ndarray | None = None,
     allele_misread: float = 0.0,
     reverse: bool = False,
     keep: tuple[str, ...] = (),
@@ -177,7 +189,7 @@ def discover_block(
 
     The input is unchanged. Returned arrays belong to this result. Configuration,
     thread team and convention are explicit; no resources or clocks are consulted.
-    ``map_work`` is ordered, with one native thread per concurrent cavity candidate. ``progress``: the block's
+    ``map_work`` is ordered, with one native thread per concurrently scored candidate. ``progress``: the block's
     partial-progress capability (core.progress): its search snapshots its state at expansion boundaries
     (search.SearchState.run) and a resumed block continues from the saved one.
     ``outlier_rate``: the run's genotype outlier rate before the calibration barrier (``outlier_rate_blocks``); the
@@ -186,6 +198,8 @@ def discover_block(
     read at face value (no evidence scale: the owner's decision of 16 November 2026, docs/methods/observation.md).
     ``bin_reset``: the copying process's reset probability between adjacent switching bins of this block
     (block_bin_reset); a sample's change of diploid state between bins costs the copying process's cost at it.
+    ``intervals``: float64[L - 1] Morgans between the block's adjacent discovery sites (block_intervals), the panel
+    score's copying model; None: evenly spaced at the bin gap.
     """
     if not evidence.informative:
         return None
@@ -213,6 +227,7 @@ def discover_block(
         np.ascontiguousarray(observed[:, kept]),
         config,
         bin_reset=bin_reset,
+        intervals=intervals,
         cohort=None if cohort is None else np.ascontiguousarray(cohort[:, kept]),
         sample_ids=evidence.sample_ids,
         reverse=reverse,
@@ -245,4 +260,6 @@ def discover_block(
     return product
 
 
-__all__ = ["BlockEvidence", "bin_reset", "block_bin_reset", "block_evidence", "discover_block", "search_block"]
+__all__ = [
+    "BlockEvidence", "bin_reset", "block_bin_reset", "block_evidence", "block_intervals", "discover_block", "search_block"
+]

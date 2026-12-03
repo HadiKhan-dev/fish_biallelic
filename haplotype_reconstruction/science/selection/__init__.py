@@ -3,7 +3,8 @@
 Owns the science of LS01-LS31; stage adapters own scheduling, storage and assembly.
 Method: docs/methods/selection.md#ls01.
 Uses science.discovery.api: DiscoveryParameters
-Uses science.discovery.api: CavityWorkspace
+Uses science.discovery.api: ScoreWorkspace
+Uses science.discovery.api: uniform_intervals
 Uses science.discovery.api: score_solutions
 Uses science.discovery.api: fit_panels
 Uses science.discovery.api: prepare_workspace

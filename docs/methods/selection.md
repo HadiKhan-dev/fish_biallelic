@@ -14,7 +14,7 @@ The candidate bank, path search and tie consensus use the contig allele coding d
 
 Evaluate the diploid copying model for a binary panel on the block’s discovery sites. Preserve ordered recurrence products and the direct-division fallback for subnormal normalisers. Missing evidence is neutral. The copying likelihood is distinct from the regularised panel-selection objective.
 
-Implementation: [science/selection/__init__.py](../../haplotype_reconstruction/science/selection/__init__.py), [science/selection/path_model.py](../../haplotype_reconstruction/science/selection/path_model.py).
+Implementation: [science/selection/__init__.py](../../haplotype_reconstruction/science/selection/__init__.py), [science/shared/copying_model.py](../../haplotype_reconstruction/science/shared/copying_model.py).
 
 Parameters by name: `unknown_mass`, `redraw_rate_per_morgan`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
@@ -27,16 +27,16 @@ Compute COUNTS, FLIPS or EXACT statistics with identical arithmetic for common q
 
 An exact one-bit gain is the log of the product of the observed samples' likelihood ratios. The ratios are multiplied in ascending sample order, and a product (or ratio) leaving [2^-300, 2^300] moves into a running log total, so the pass takes one log per founder and site instead of one per sample. The chain is the same for any worker count or lane width.
 
-Implementation: [science/selection/path_model.py](../../haplotype_reconstruction/science/selection/path_model.py).
+Implementation: [science/shared/copying_model.py](../../haplotype_reconstruction/science/shared/copying_model.py).
 
 Parameters by name: `LANE_WIDTH`, `LANE_ALIGN`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L K^2); O(K S). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="ls03"></a>
-## ls03 Regularised objective J (dictionary code, K prior, frequency shrinkage)
+## ls03 Regularised objective J (dictionary code, K prior, frequency prior)
 
-Add the description code, founder-count prior and frequency shrinkage to the likelihood. Without context the description is the code of the panel's rows as an unordered set of haplotypes drawn from the cohort: each row's alleles under the block's cohort ALT frequencies, minus log K! ([the unexplained copy](observation.md#ux01): a founder row and an unexplained sample copy read one law). An allele the data do not determine is priced at the cohort's more frequent allele: the prior's log odds enter the one-bit gains, so the fit moves an undetermined allele there. Different counts or claimable context rows must be compared with the full selection objective. A likelihood gain alone is insufficient.
+Add the description code, founder-count prior and frequency prior to the likelihood. Without context the description is the code of the panel's rows as an unordered set of haplotypes drawn from the cohort: each row's alleles under the block's cohort ALT frequencies, minus log K! ([the unexplained copy](observation.md#ux01): a founder row and an unexplained sample copy read one law). An allele the data do not determine is priced at the cohort's more frequent allele: the prior's log odds enter the one-bit gains, so the fit moves an undetermined allele there. The frequency term is the log density of a Dirichlet(1 + 1/K) prior on the copy frequencies, whose MAP is the frequency step's one extra count spread uniformly. Without context the objective is the marginal-likelihood criterion of discovery's panel score ([di10](discovery.md#di10)) at the MAP frequencies. Different counts or claimable context rows must be compared with the full selection objective. A likelihood gain alone is insufficient.
 
 Implementation: [science/selection/objective.py](../../haplotype_reconstruction/science/selection/objective.py).
 
@@ -220,26 +220,26 @@ Parameters by name: `completion_variant_cap`, `bank`, `search`. Values and prove
 Cost and scope: O(K_p K L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="ls18"></a>
-## ls18 Bank sources: discovery fixed-K refits, cavity-best start sets, released starts
+## ls18 Bank sources: discovery fixed-K refits, best-scored start sets, released starts
 
-Fit discovery-derived sources, reuse complete endpoint keys, and select cavity-best families with nested score/NLL classes and the preferred count. Release each start, filling only its uncalled candidate positions from its own latent panel. Deduplicate complete row/mass starts before multi-start search.
+Fit discovery-derived sources, reuse complete endpoint keys, and select each source's best-scored families (the panel's marginal likelihood, [di10](discovery.md#di10)) with nested score/NLL classes and the preferred count. Release each start, filling only its uncalled candidate positions from its own latent panel. Deduplicate complete row/mass starts before multi-start search.
 
 Implementation: [science/selection/bank.py](../../haplotype_reconstruction/science/selection/bank.py).
 
-Parameters by name: `max_iterations`, `unknown_copy_mass`, `cavity`, `release`, `improvement`, `WIDE_CLASS_QUANTA`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `max_iterations`, `unknown_copy_mass`, `release`, `improvement`, `WIDE_CLASS_QUANTA`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: Fixed-count discovery fits and cavity scores for every admitted source; cost is bounded by source/start budgets.
+Cost and scope: Fixed-count discovery fits and one forward pass per admitted source panel; cost is bounded by source/start budgets.
 
 <a id="ls19"></a>
-## ls19 Bank BIC neighbourhood search and the add-row bank
+## ls19 Bank neighbourhood search by the marginal likelihood and the add-row bank
 
-Fit the completed bank as an initial source, select its best admitted entries, then visit deletion, addition and replacement neighbours in the declared order. Reselect after each round. Stop at insufficient improvement or the count-dependent round/score budget, retaining explicit budget diagnostics.
+Fit the completed bank as an initial source, select its best admitted entries by their marginal likelihood (the score discovery's search and the path objective read; no BIC), then visit deletion, addition and replacement neighbours in the declared order. Reselect after each round. Stop at insufficient improvement or the count-dependent round/score budget, retaining explicit budget diagnostics.
 
 A neighbour round proposes every drop, every add of a bank row and every single-row replacement, so its size grows with the bank, which grows at low depth. A round with more than `RACE_MIN_STARTS` (24) novel starts races them: each is fitted for `RACE_PROBE_ITERATIONS` (3) fixed-K iterations, and only the `RACE_KEEP` (16) starts whose short fits reach the best BIC selection score (ties at the cut kept whole) are fitted to convergence. The short fits share the workspace's cached transitions with the full fits that follow. This is a stated approximation: a start whose short fit ranks low is not fitted further.
 
 Implementation: [science/selection/bank.py](../../haplotype_reconstruction/science/selection/bank.py).
 
-Parameters by name: `complexity_scale`, `improvement`, `bank`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `improvement`, `bank`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(K x |bank|); O(K). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -283,7 +283,7 @@ Cost and scope: One context matching over panel/context rows, plus witnessed-sit
 
 At each observed site aggregate posterior mass into zero, one and two unknown-copy categories. Choose the smallest count whose mass is at least `(1 - unknown_count_band)` times the largest mass: a banded MAP choice among those three categories. Take each sample’s maximum selected count over observed sites and over tied released panels. A sample without depth receives two unknown slots.
 
-Implementation: [science/selection/path_model.py](../../haplotype_reconstruction/science/selection/path_model.py), [science/selection/rounds.py](../../haplotype_reconstruction/science/selection/rounds.py), [science/selection/run.py](../../haplotype_reconstruction/science/selection/run.py), [stages/selection/tasks.py](../../haplotype_reconstruction/stages/selection/tasks.py), [contracts/panels.py](../../haplotype_reconstruction/contracts/panels.py).
+Implementation: [science/shared/copying_model.py](../../haplotype_reconstruction/science/shared/copying_model.py), [science/selection/rounds.py](../../haplotype_reconstruction/science/selection/rounds.py), [science/selection/run.py](../../haplotype_reconstruction/science/selection/run.py), [stages/selection/tasks.py](../../haplotype_reconstruction/stages/selection/tasks.py), [contracts/panels.py](../../haplotype_reconstruction/contracts/panels.py).
 
 Parameters by name: `unknown_count_band`, `unknown_mass`, `release`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
