@@ -6,8 +6,8 @@ the informative components (configured contig order, components in map order, pe
 selector switch probabilities); the offsets are its running sums, so every contig's score task and the stacking
 see bitwise the same coordinates. No fit, per-child winner, successful resample or count of chromosomes,
 contigs or components enters the regime: U < assessable_morgans is not assessable; below standard_morgans the
-low-material band (Tier B only, MaterialParameters.low_*); from it the released thresholds, with Tier A from
-tier_a_morgans.
+low-material band applies one-unit minimums for exposure and informative support and its own resampling
+thresholds (MaterialParameters.low_*); from it the released thresholds.
 """
 
 from __future__ import annotations
@@ -58,10 +58,9 @@ class MaterialAxis:
 
 @dataclass(frozen=True)
 class Regime:
-    """``name``: "not_assessable", "low_material" or "standard"; ``tier_a``: Tier A is assessed."""
+    """``name`` is "not_assessable", "low_material" or "standard"."""
 
     name: str
-    tier_a: bool
     reach: TierReach
 
 
@@ -114,27 +113,24 @@ def axis(layouts: Sequence[Layout], material: MaterialParameters) -> MaterialAxi
 def reach(morgans: float, units: int, material: MaterialParameters) -> TierReach:
     """The material statement of a run of U = ``morgans`` working Morgans in ``units`` units."""
     if morgans < material.assessable_morgans:
-        name, tier_b, tier_a = "not_assessable", False, False
-        verdict = (f"not assessable (requires at least {material.assessable_morgans:g} Morgans); "
-                   "Tier A and Tier B not assessed")
+        name, tier_b = "not_assessable", False
+        verdict = f"Tier B not assessable (requires at least {material.assessable_morgans:g} Morgans)"
     elif morgans < material.standard_morgans:
-        name, tier_b, tier_a = "low_material", True, False
-        verdict = (f"Tier B assessable with low-material resampling (below {material.standard_morgans:g} Morgans); "
-                   f"Tier A not assessed (requires {material.tier_a_morgans:g} Morgans)")
+        name, tier_b = "low_material", True
+        verdict = f"Tier B assessable in the low-material regime (below {material.standard_morgans:g} Morgans)"
     else:
-        name, tier_b, tier_a = "standard", True, morgans >= material.tier_a_morgans
-        verdict = "Tier B assessable; " + (
-            "Tier A assessable" if tier_a else f"Tier A not assessed (requires {material.tier_a_morgans:g} Morgans)")
+        name, tier_b = "standard", True
+        verdict = "Tier B assessable in the standard regime"
     statement = (f"{morgans:.2f} working Morgans of informative material in {units} units of "
                  f"{material.unit_morgans:g} Morgan: {verdict}")
-    return TierReach(float(morgans), int(units), name, tier_a, tier_b, material.unit_morgans,
-                     material.assessable_morgans, material.standard_morgans, material.tier_a_morgans, statement)
+    return TierReach(float(morgans), int(units), name, tier_b, material.unit_morgans,
+                     material.assessable_morgans, material.standard_morgans, statement)
 
 
 def classify(morgans: float, units: int, parameters: PedigreeParameters) -> Regime:
     """The regime of U = ``morgans`` alone; ``units`` (the resampled units) only enters the statement."""
     value = reach(morgans, units, parameters.material)
-    return Regime(value.regime, value.tier_a_reachable, value)
+    return Regime(value.regime, value)
 
 
 def classify_layouts(layouts: Sequence[Layout], parameters: PedigreeParameters) -> tuple[Regime, MaterialAxis]:
@@ -144,7 +140,7 @@ def classify_layouts(layouts: Sequence[Layout], parameters: PedigreeParameters) 
 
 
 def effective(parameters: PedigreeParameters, regime: str) -> PedigreeParameters:
-    """The release rule of a regime: the low-material band's minimums and Tier B thresholds, else as released."""
+    """The release rule of a regime: the low-material band's minimums and resampling thresholds, else as released."""
     if regime != "low_material":
         return parameters
     material = parameters.material
@@ -154,10 +150,6 @@ def effective(parameters: PedigreeParameters, regime: str) -> PedigreeParameters
             tier_b=replace(parameters.release.tier_b,
                 configuration_bootstrap=material.low_bootstrap, parent_bootstrap=material.low_bootstrap,
                 lobo_fraction=material.low_leave_one_out)))
-
-
-def _key(regime: Regime) -> tuple[int, bool]:
-    return (_RANK[regime.name], bool(regime.tier_a))
 
 
 def material_choice(
@@ -188,7 +180,7 @@ def material_choice(
         if np.isfinite(estimate.interval_low_cm_per_mb):
             low_u = axis(rescaled(layouts, estimate.interval_low_cm_per_mb - rate), material).morgans
             high_u = axis(rescaled(layouts, estimate.interval_high_cm_per_mb - rate), material).morgans
-            cuts = sorted({material.assessable_morgans, material.standard_morgans, material.tier_a_morgans})
+            cuts = sorted({material.assessable_morgans, material.standard_morgans})
             straddles = tuple(float(c) for c in cuts if low_u < c < high_u)
     applied, morgans, veto = working, working_axis.morgans, ""
     if route == "estimate":
@@ -198,7 +190,7 @@ def material_choice(
     elif route == "both_maps":
         if estimated is None:
             raise InvariantError("the both-maps route needs a finite estimate")
-        if _key(estimated) < _key(working):
+        if _RANK[estimated.name] < _RANK[working.name]:
             applied, morgans = estimated, est_u
         higher = working if applied is estimated else estimated
         if applied.name != "not_assessable" and higher.name != applied.name:

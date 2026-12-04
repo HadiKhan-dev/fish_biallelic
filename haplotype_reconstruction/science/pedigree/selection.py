@@ -146,26 +146,21 @@ def fit_scores(
     if omitted is None:
         active = weights > 0.0
         if np.any(active):
-            raw = ordered_sum(alternatives.log_likelihoods[active], axis=0, weights=weights[active])
+            aggregate = ordered_sum(alternatives.log_likelihoods[active], axis=0, weights=weights[active])
         else:
-            raw = np.zeros(alternatives.log_likelihoods.shape[1], dtype=np.float64)
+            aggregate = np.zeros(alternatives.log_likelihoods.shape[1], dtype=np.float64)
     else:
         totals = inputs.omission_totals
         assert totals is not None
         with np.errstate(invalid="ignore"):
-            raw = totals.genetic - alternatives.log_likelihoods[omitted]
-        bad = np.isnan(raw)
+            aggregate = totals.genetic - alternatives.log_likelihoods[omitted]
+        bad = np.isnan(aggregate)
         if np.any(bad):
             keep = np.arange(alternatives.log_likelihoods.shape[0]) != omitted
             if np.any(keep):
-                raw[bad] = ordered_sum(alternatives.log_likelihoods[np.ix_(keep, bad)], axis=0)
+                aggregate[bad] = ordered_sum(alternatives.log_likelihoods[np.ix_(keep, bad)], axis=0)
             else:
-                raw[bad] = 0.0
-    aggregate = alternatives_module.mix_m0(
-        raw,
-        alternatives,
-        config.selection.m0_contamination_probability,
-    )
+                aggregate[bad] = 0.0
     gate = testable(weights, inputs, config.exposure, omitted=omitted)
     nonzero = alternatives.states != M0
     state_scores = aggregate.copy()

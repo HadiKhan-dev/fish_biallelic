@@ -9,21 +9,10 @@ from ...core.errors import SettingsError
 
 @dataclass(frozen=True)
 class FamilyTransmissionParameters:
-    """PD29 family transmission test of retained Tier B parent edges (after the sibling guard's fixed point)."""
+    """PD29 family transmission test of retained Tier B parent edges (after the sibling guard's fixed point). The
+    witness role prior has no parameter: each segment's is eps(L) / 5 from the declared painting-failure process,
+    in log space (family_transmission.role_log_weights)."""
 
-    role_prior: float = field(
-        default=0.01,
-        metadata={
-            "units": "probability",
-            "provenance": (
-                "PD29; prior of each non-child role of a witness (a half child through either latent parent, a "
-                "direct observation of a latent parent, or an outsider explained by its own mosaic); refitted per "
-                "1-Morgan segment, so the prior alone charges at most ln((1 - 5 rho) / rho) = 4.55 nats per segment "
-                "for a witness that is not a full sib (the decision rests on PAR - ALT). Fixed before the held-out "
-                "runs (sibpar_tx VALIDATION_PLAN; half-child role: VALIDATION_PLAN_419b amendment 3)."
-            ),
-        },
-    )
     minimum_witnesses: int = field(
         default=2,
         metadata={
@@ -31,7 +20,7 @@ class FamilyTransmissionParameters:
             "provenance": (
                 "PD29; edges with fewer retained witnesses (families of fewer than three children) are untested: "
                 "with one witness the evidence is near-pairwise and a single non-sib witness dominates it (sibpar_tx "
-                "R1 withheld 2 of 38,601 correct Tier A instances there; released sibs scored +10 to +18)."
+                "R1 released sibs with scores of +10 to +18)."
             ),
         },
     )
@@ -69,10 +58,6 @@ class FamilyTransmissionParameters:
     )
 
     def __post_init__(self) -> None:
-        import math
-
-        if not math.isfinite(self.role_prior) or not 0 < self.role_prior < 1 / 5:
-            raise SettingsError("pedigree family_transmission role_prior must lie in (0, 1/5)")
         for name in ("minimum_witnesses", "maximum_witnesses", "maximum_iterations", "start_rounds"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:

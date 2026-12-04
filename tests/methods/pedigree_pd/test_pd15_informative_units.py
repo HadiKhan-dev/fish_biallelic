@@ -156,7 +156,7 @@ def test_minimum_informative_units_threshold_has_no_tie_band():
     full = builders.release_selection(alt, {c: builders.row_of(alt, c) for c in range(n)})
     ev = builders.passing_evidence(full, alt, informative_units=np.array([3.0, 3.0 - 1e-12, 2.0]))
     calls = release.tier_calls(
-        "tier_b", params.release.tier_b, full, ev, ParentEligibility.unrestricted(builders.names(n)), params
+        full, ev, ParentEligibility.unrestricted(builders.names(n)), params
     )
     assert calls.state.tolist() == [M0, UNRESOLVED, UNRESOLVED]
     assert calls.status[0] == "tier_b_supported_zero_observed_parents"

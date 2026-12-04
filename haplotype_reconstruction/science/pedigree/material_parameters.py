@@ -66,7 +66,8 @@ class MaterialParameters:
         metadata={
             "units": "Morgan",
             "provenance": (
-                "MCAL section 4.2; the released Tier B thresholds apply from 12 working Morgans: below it they "
+                "MCAL section 4.2 calibrated the standard-regime boundary at 12 working Morgans under the "
+                "previous release rule. Below 12 M that rule "
                 "released more non-parents than their own reference (multi-chromosome genomes of >= 15 M) in "
                 "small families (11-12 M: 10 of 486 against 10 of 1,379, p = 0.035) and in parent-free sib-rich "
                 "designs (10-11 M: 10 releases per 3,808 parentless children against 2 per 6,720, p = 0.008); "
@@ -78,20 +79,7 @@ class MaterialParameters:
             ),
         },
     )
-    tier_a_morgans: float = field(
-        default=12.0,
-        metadata={
-            "units": "Morgan",
-            "provenance": (
-                "MCAL section 4.3; no Tier A non-parent in designs with sequenced parents from 8 M (74,337 Tier A "
-                "edges at 8-15+ M), but Tier A is assessed only with the released Tier B thresholds, so its "
-                "effective minimum is standard_morgans (12 M). Parent-free sib-rich designs release Tier A "
-                "non-parents at 12-13, 13-15 and >= 15 M (2, 2, 1; their >= 15-M reference holds 1), so no "
-                "higher cut removes them (documented limitation; V5 g4c5_12: 1 such edge in 448 parentless "
-                "children at 13.7 M)."
-            ),
-        },
-    )
+
     low_bootstrap: float = field(
         default=0.95,
         metadata={
@@ -115,5 +103,5 @@ class MaterialParameters:
             raise SettingsError("pedigree material tail must lie in (0, unit]")
         if not 0 < self.switch_clip < 0.5:
             raise SettingsError("pedigree material switch clip must lie in (0, 0.5)")
-        if not 0 < self.assessable_morgans <= self.standard_morgans <= self.tier_a_morgans:
-            raise SettingsError("pedigree material cuts must increase: assessable <= standard <= Tier A")
+        if not 0 < self.assessable_morgans <= self.standard_morgans:
+            raise SettingsError("pedigree material cuts must satisfy 0 < assessable <= standard")

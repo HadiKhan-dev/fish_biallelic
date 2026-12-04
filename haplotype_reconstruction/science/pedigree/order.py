@@ -545,7 +545,11 @@ def adjust(
     identity_out = np.where(eligible, score, -np.inf)
     if trace is not None:
         odds = np.log(before.T + 0.5) - np.log(before + 0.5)  # [c, p]: log P(p before c) - log P(c before p)
-        trace.update(direction=direction_term, birth_order=score - np.where(eligible, identity_scores, state_scores),
+        base = np.where(eligible, identity_scores, state_scores)
+        with np.errstate(invalid="ignore"):
+            # an impossible row (base -inf: a zero-likelihood unit) has no birth-order contribution to report
+            birth_order = np.where(np.isfinite(base), score - base, 0.0)
+        trace.update(direction=direction_term, birth_order=birth_order,
                      orientation_log_odds=odds, birth_order_sweeps=kept)
     # a sample's mean number of predecessors (its mean position, an integer sum over kept sweeps) orders the samples
     rank = position_sum / max(kept, 1)

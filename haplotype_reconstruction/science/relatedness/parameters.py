@@ -5,6 +5,7 @@ Method: docs/methods/relatedness.md.
 """
 
 from __future__ import annotations
+from ..shared.parameters import RELEASE_LOG_ODDS
 
 from dataclasses import dataclass, field
 
@@ -393,12 +394,13 @@ class RateParameters:
         },
     )
     inconsistency_nats: float = field(
-        default=10.0,
+        default=RELEASE_LOG_ODDS,
         metadata={
             "provenance": (
                 "Family exclusion threshold (nats): a family whose own composite maximum exceeds its value at "
-                "the leave-one-family-out maximiser by more than this is dropped, one family at a time; read on "
-                "the chi-square(1) scale (p about 1e-5)."
+                "the leave-one-family-out maximiser by more than this is dropped, one family at a time. The release "
+                "error budget as log odds (science/shared/parameters.py; 10 nats until 4.32): byte-identical "
+                "pedigree outputs on two designs (lab433 arm k)."
             ),
         },
     )

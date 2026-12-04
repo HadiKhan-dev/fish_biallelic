@@ -18,7 +18,7 @@ from ...contracts.pedigree import M0, M1, M2, NO_PARENT, Alternatives, GenomeSco
 from ...core.numerics import log_sum
 from .eligibility import ParentEligibility
 
-__all__ = ["build", "mix_m0", "softmax_finite", "state_log_evidence"]
+__all__ = ["build", "softmax_finite", "state_log_evidence"]
 
 
 def build(scores: GenomeScores, eligibility: ParentEligibility) -> Alternatives:
@@ -84,22 +84,6 @@ def build(scores: GenomeScores, eligibility: ParentEligibility) -> Alternatives:
         scored_counts[child] = (1, len(parents), len(panel))
     full_counts = np.stack([eligibility.children.astype(np.int64), parent_counts, eligibility.pair_counts()], axis=1)
     return Alternatives(rows, states, tuple(child_rows), m0_row, panel_row, log_likelihoods, full_counts, scored_counts)
-
-
-def mix_m0(aggregate: np.ndarray, alternatives: Alternatives, probability: float) -> np.ndarray:
-    """Mix every aggregated M1/M2 likelihood with its child's M0 likelihood at ``probability``.
-
-    One contamination term per genome-wide configuration (not per chromosome): a configuration
-    that fails somewhere cannot be worse than "no observed parent" by more than log(probability).
-    """
-    if probability == 0.0:
-        return aggregate
-    mixed = aggregate.copy()
-    nonzero = np.flatnonzero(alternatives.states != M0)
-    mixed[nonzero] = np.logaddexp(
-        math.log1p(-probability) + aggregate[nonzero], math.log(probability) + aggregate[alternatives.m0_row[nonzero]]
-    )
-    return mixed
 
 
 logsumexp_finite = log_sum

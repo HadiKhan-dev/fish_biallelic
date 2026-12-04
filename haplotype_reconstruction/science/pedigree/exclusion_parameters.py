@@ -1,6 +1,7 @@
 """Parameters for the full-marker pedigree exclusion test."""
 
 from __future__ import annotations
+from ..shared.parameters import RELEASE_ERROR
 
 from dataclasses import dataclass, field
 
@@ -13,9 +14,9 @@ class ExclusionParameters:
     painting calibration (science.pedigree.exclusion._ratio); there is no genotype-replacement constant."""
 
     alpha: float = field(
-        default=0.01,
+        default=RELEASE_ERROR,
         metadata={
-            "provenance": "PD22; dimensionless exclusion level 0.01 sets the dyad log-e threshold log(2N/alpha).",
+            "provenance": "The family-wise error of the exclusion test is the release budget.",
         },
     )
     bet_sizes: tuple[float, ...] = field(

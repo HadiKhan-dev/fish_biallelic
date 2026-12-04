@@ -1,6 +1,7 @@
 """Parameters for the painting-based map scale estimate."""
 
 from __future__ import annotations
+from ..shared.parameters import RELEASE_LOG_ODDS
 
 from dataclasses import dataclass, field
 
@@ -37,12 +38,12 @@ class MapScaleParameters:
         },
     )
     guard_nats: float = field(
-        default=10.0,
+        default=RELEASE_LOG_ODDS,
         metadata={
             "units": "nats",
             "provenance": (
-                "DESIGN_MAPSCALE rev 4 G4: both relationship tests (pair, target) need a log-likelihood ratio above "
-                "10 nats (p about 1e-5 on the chi-square(1) scale) to keep a pair or remove a target."
+                "The release budget as log odds. The former cutoffs were 10 nats for the map-scale guard "
+                "and ln 1000 for sibling withholding."
             ),
         },
     )

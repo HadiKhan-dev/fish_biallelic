@@ -219,20 +219,19 @@ class TierReach:
 
     informative_morgans: U, the working Morgans of the informative painting components; informative_units: the
     material units resampled (round(U) nominal units, empty ones omitted). The regime reads U alone: below
-    ``assessable_morgans`` nothing is assessed, below ``standard_morgans`` Tier B is assessed with the
-    low-material thresholds, from it with the released thresholds, and Tier A from ``tier_a_morgans``.
+    ``assessable_morgans`` Tier B is not assessed, below ``standard_morgans`` it uses the low-material regime,
+    and from ``standard_morgans`` it uses the standard regime. Both assessable regimes use the same Tier B
+    release thresholds.
     ``statement``: one line for the log and reports.
     """
 
     informative_morgans: float = record_field("obs", axes=(), units="Morgans", dtype="float")
     informative_units: int = record_field("obs", axes=(), units="1", dtype="int")
     regime: str = record_field("report", axes=(), units="1", dtype="str")
-    tier_a_reachable: bool = record_field("report", axes=(), units="1", dtype="bool")
     tier_b_reachable: bool = record_field("report", axes=(), units="1", dtype="bool")
     unit_morgans: float = record_field("report", axes=(), units="Morgans", dtype="float")
     assessable_morgans: float = record_field("report", axes=(), units="Morgans", dtype="float")
     standard_morgans: float = record_field("report", axes=(), units="Morgans", dtype="float")
-    tier_a_morgans: float = record_field("report", axes=(), units="Morgans", dtype="float")
     statement: str = record_field("report", axes=(), units="1", dtype="str")
 
 
@@ -501,7 +500,6 @@ class ChildEvidence:
     graph_parent_bootstrap / graph_parent_loco: float64 [N, 2] graph-parent support per slot.
     graph_configuration_bootstrap / _loco: support of the graph row as graph configuration.
     orientation_resolved: bool [N, 2] per local parent slot (True for empty slots).
-    m0_state_agreement / m0_graph_agreement / m0_veto: bool [N] prior-sensitivity checks of M0.
     """
 
     local_parents: np.ndarray = record_field("state", axes=("N", "2"), units="1", dtype="int64")
@@ -522,18 +520,15 @@ class ChildEvidence:
     graph_configuration_bootstrap: np.ndarray = record_field("state", axes=("N",), units="1", dtype="float64")
     graph_configuration_loco: np.ndarray = record_field("state", axes=("N",), units="1", dtype="float64")
     orientation_resolved: np.ndarray = record_field("state", axes=("N", "2"), units="1", dtype="bool")
-    m0_state_agreement: np.ndarray = record_field("state", axes=("N",), units="1", dtype="bool")
-    m0_graph_agreement: np.ndarray = record_field("state", axes=("N",), units="1", dtype="bool")
-    m0_veto: np.ndarray = record_field("state", axes=("N",), units="1", dtype="bool")
 
 
 @dataclass(frozen=True)
 class TierCalls:
-    """Exact configuration view of one tier (or the complete DAG view).
+    """Exact configurations for Tier B or the complete DAG view.
 
-    state int8 [N] (UNRESOLVED), row int64 [N] (-1 = identity not released), status tuple[str];
-    for tiers also state_pass / identity_pass / orientation_withheld bool [N] and parent_flags
-    bool [N, 2] (per local parent slot: resampling-stable and oriented).
+    Both views carry the state int8 [N] (UNRESOLVED), row int64 [N] (-1 if identity is unresolved)
+    and status tuple[str]. Tier B also carries state_pass, identity_pass and orientation_withheld
+    bool [N] and parent_flags bool [N, 2] for resampling stability and orientation of each local parent slot.
     """
 
     state: np.ndarray = record_field("call", axes=("N",), units="1", dtype="int8")
@@ -654,10 +649,10 @@ class Decision:
 
     scores: genome-floor transformed chromosome scores; inputs: the fit inputs;
     full / orientation / adjusted (state, identity scores) / trace: the
-    full-data fit and its per-row terms; sensitivity: (priors, selection) per alternative prior;
+    full-data fit and its per-row terms.
     informative: int64 [N] material units whose own evidence picks a unique state; informative_units: float64 [N]
     the same count (read by the tier rules: each unit counts one); informative_morgans: float64 [N] those units'
-    working Morgans (reported). tier_a_assessed: Tier A is assessed (standard regime and U >= tier_a_morgans).
+    working Morgans (reported).
     """
 
     scores: GenomeScores = record_field("state", axes=(), units="1", dtype="GenomeScores")
@@ -669,16 +664,11 @@ class Decision:
         "state", axes=("score_kind", "A"), units="nats", dtype="float64"
     )
     trace: DecisionTrace = record_field("state", dtype="DecisionTrace")
-    sensitivity: tuple[tuple[tuple[float, float, float], Selection], ...] = record_field(
-        "state", axes=(), units="1", dtype="tuple[tuple[tuple[float, float, float], Selection], ...]"
-    )
     resampling: Resampling = record_field("state", axes=(), units="1", dtype="Resampling")
     informative: np.ndarray = record_field("state", axes=("N",), units="1", dtype="int64")
     evidence: ChildEvidence = record_field("state", axes=(), units="1", dtype="ChildEvidence")
-    tier_a: TierCalls = record_field("state", axes=(), units="1", dtype="TierCalls")
     tier_b: TierCalls = record_field("state", axes=(), units="1", dtype="TierCalls")
     complete: TierCalls = record_field("state", axes=(), units="1", dtype="TierCalls")
-    partial_a: PartialEdges = record_field("state", axes=(), units="1", dtype="PartialEdges")
     partial_b: PartialEdges = record_field("state", axes=(), units="1", dtype="PartialEdges")
     candidates: CandidateSets = record_field("state", axes=(), units="1", dtype="CandidateSets")
     reach: TierReach = record_field("state", axes=(), units="1", dtype="TierReach")
@@ -686,7 +676,6 @@ class Decision:
     tie_events: TieCounts = record_field("diagnostic", dtype="TieCounts")
     informative_units: np.ndarray = record_field("state", axes=("N",), units="units", dtype="float64")
     informative_morgans: np.ndarray = record_field("report", axes=("N",), units="Morgans", dtype="float64")
-    tier_a_assessed: bool = record_field("state", dtype="bool")
 
     @property
     def alternatives(self) -> Alternatives:
@@ -735,13 +724,35 @@ class GuardVote:
 
 
 @dataclass(frozen=True)
+class SibshipPrior:
+    """PD23: the run's empirical-Bayes full-sib share of the guard's witnesses, a non-decreasing step function of
+    support (science.pedigree.sibship). Blocks in increasing support; block k holds the checked witness pairs with
+    support in [support_lower[k], support_upper[k]] and applies from support_lower[k] up to the next block's lower end
+    (the first block also below it). No block (no nonzero signed family check in the run): a witness of support s
+    (the relatedness stage's share of its ``support_units`` support units on which the family is the best placement)
+    has the rule-of-succession share (s U + 1) / (U + 2), U = support_units."""
+
+    support_lower: np.ndarray = record_field("evidence", axes=("K",), units="share", dtype="float64")
+    support_upper: np.ndarray = record_field("evidence", axes=("K",), units="share", dtype="float64")
+    pairs: np.ndarray = record_field("evidence", axes=("K",), units="count", dtype="int64")
+    passes: np.ndarray = record_field("evidence", axes=("K",), units="count", dtype="float64")
+    probability: np.ndarray = record_field("evidence", axes=("K",), units="probability", dtype="float64")
+    support_units: int = record_field("evidence", axes=(), units="count", dtype="int")
+
+    def __post_init__(self) -> None:
+        freeze_record_arrays(self)
+
+
+@dataclass(frozen=True)
 class GuardRecord:
-    """Final sibling-guard votes, in the input edge order; no report tables."""
+    """Final sibling-guard votes, in the input edge order, and the witness prior of the final pass; no report
+    tables."""
 
     votes: tuple[GuardVote, ...] = record_field("state", axes=(), units="1", dtype="tuple[GuardVote, ...]")
     cleaning_iterations: int = record_field("state", axes=(), units="1", dtype="int")
     cleaning_converged: bool = record_field("state", axes=(), units="1", dtype="bool")
     cleaning_iteration_bound: int = record_field("state", axes=(), units="1", dtype="int")
+    sibship: SibshipPrior = record_field("evidence", axes=(), units="1", dtype="SibshipPrior")
 
     @property
     def withheld(self) -> frozenset[tuple[int, int]]:
@@ -750,11 +761,13 @@ class GuardRecord:
 
 @dataclass(frozen=True)
 class GuardRelatedness:
-    """The only relatedness state read by the guard: sample axis, family and support."""
+    """The only relatedness state read by the guard: sample axis, family, member support and the number of support
+    units the support is a share of (RelatednessFamilies.support_units)."""
 
     sample_ids: tuple[str, ...] = record_field("obs", axes=(), units="1", dtype="tuple[str, ...]")
     family: np.ndarray = record_field("evidence", axes=("N",), units="1", dtype="int64")
     member_support: np.ndarray = record_field("evidence", axes=("N",), units="1", dtype="float64")
+    support_units: int = record_field("evidence", axes=(), units="count", dtype="int")
 
 
 @dataclass(frozen=True)
@@ -769,7 +782,6 @@ class Pedigree:
     omitted: dict[str, str] = record_field("call", axes=(), units="1", dtype="dict[str, str]")
     calls: PedigreeCalls = record_field("call", axes=(), units="1", dtype="PedigreeCalls")
     edges: ParentEdges = record_field("call", axes=(), units="1", dtype="ParentEdges")
-    tier_a: PedigreeCalls = record_field("call", axes=(), units="1", dtype="PedigreeCalls")
     complete: PedigreeCalls = record_field("call", axes=(), units="1", dtype="PedigreeCalls")
     reach: TierReach = record_field("report", axes=(), units="1", dtype="TierReach")
     eligibility: EligibilityRecord = record_field("state", axes=(), units="1", dtype="EligibilityRecord")
@@ -787,7 +799,7 @@ class Pedigree:
     map_scale: MapScaleEstimate | None = record_field(
         "report", dtype="MapScaleEstimate | None", default=None, kw_only=True
     )
-    schema: int = schema_field(10)
+    schema: int = schema_field(11)
 
 
 @dataclass(frozen=True)
@@ -1077,9 +1089,6 @@ class DiagnosticView:
     """Numeric PD25 row; sample/parent integers index the product sample axis (-1 missing)."""
 
     sample: int = record_field("report", units="1", dtype="int")
-    m0_prior_sensitivity_state_agreement: bool = record_field("report", units="1", dtype="bool")
-    m0_prior_sensitivity_graph_agreement: bool = record_field("report", units="1", dtype="bool")
-    m0_prior_sensitivity_tier_veto: bool = record_field("report", units="1", dtype="bool")
     structure_child_evaluable: bool = record_field("report", units="1", dtype="bool")
     structure_selected_row_exposure_testable: bool = record_field("report", units="1", dtype="bool")
     structure_selected_row_cx_compatible: bool = record_field("report", units="1", dtype="bool")
@@ -1146,19 +1155,10 @@ class DiagnosticView:
     state_support2: float = record_field("report", units="1", dtype="float64")
     scored_candidate_count2: int = record_field("report", units="1", dtype="int")
     m2_candidate_screen_incomplete: bool = record_field("report", units="1", dtype="bool")
-    prior_sensitivity_local_state_agreement_fraction: float = record_field("report", units="1", dtype="float64")
-    prior_sensitivity_local_identity_agreement_fraction: float = record_field("report", units="1", dtype="float64")
-    prior_sensitivity_graph_agreement_fraction: float = record_field("report", units="1", dtype="float64")
-    prior_sensitivity_selected_state_minimum_support: float = record_field("report", units="1", dtype="float64")
     inference_status: str = record_field("report", units="1", dtype="str")
-    tier_a_state_call: bool = record_field("report", units="1", dtype="bool")
     tier_b_state_call: bool = record_field("report", units="1", dtype="bool")
-    tier_a_exact_configuration: bool = record_field("report", units="1", dtype="bool")
     tier_b_exact_configuration: bool = record_field("report", units="1", dtype="bool")
-    tier_a_exact_pair: bool = record_field("report", units="1", dtype="bool")
     tier_b_exact_pair: bool = record_field("report", units="1", dtype="bool")
-    tier_a_parent1: bool = record_field("report", units="1", dtype="bool")
-    tier_a_parent2: bool = record_field("report", units="1", dtype="bool")
     tier_b_parent1: bool = record_field("report", units="1", dtype="bool")
     tier_b_parent2: bool = record_field("report", units="1", dtype="bool")
     configuration_support_set: tuple[ConfigurationSupport, ...] = record_field(
@@ -1188,7 +1188,6 @@ class ParentStateView:
     order_restricted: bool = record_field("report", units="1", dtype="bool")
     graph_direction_resolved_alternative: bool = record_field("report", units="1", dtype="bool")
     selected_parent_role_probability: float = record_field("report", units="1", dtype="float64")
-    tier_a_state_call: bool = record_field("report", units="1", dtype="bool")
     tier_b_state_call: bool = record_field("report", units="1", dtype="bool")
     tier_b_final_state_call: bool = record_field("report", units="1", dtype="bool")
     tier_b_release_evidence: str = record_field("report", units="1", dtype="str")
@@ -1338,7 +1337,7 @@ class BlockSummaryView:
 
 @dataclass(frozen=True)
 class PedigreeViews:
-    """All 17 PD25 views before rendering; no DataFrames, names or formatted support sets.
+    """All PD25 views before rendering; no DataFrames, names or formatted support sets.
 
     Rows preserve baseline construction order. Relative/guard inputs are absent only
     before their explicit composition step, never repaired by the product reader.
@@ -1348,12 +1347,6 @@ class PedigreeViews:
         "report", axes=(), dtype="tuple[RelationshipView, ...]"
     )
     tier_b_partial_relationships: tuple[PartialRelationshipView, ...] = record_field(
-        "report", axes=(), dtype="tuple[PartialRelationshipView, ...]"
-    )
-    tier_a_relationships: tuple[RelationshipView, ...] = record_field(
-        "report", axes=(), dtype="tuple[RelationshipView, ...]"
-    )
-    tier_a_partial_relationships: tuple[PartialRelationshipView, ...] = record_field(
         "report", axes=(), dtype="tuple[PartialRelationshipView, ...]"
     )
     complete_relationships: tuple[RelationshipView, ...] = record_field(
@@ -1606,7 +1599,6 @@ class ReleasedDecision:
     orientation_ranks: np.ndarray = record_field("state", axes=("N",), dtype="int64")
     pre_guard_calls: PedigreeCalls = record_field("state", dtype="PedigreeCalls")
     calls: PedigreeCalls = record_field("call", dtype="PedigreeCalls")
-    tier_a: PedigreeCalls = record_field("call", dtype="PedigreeCalls")
     edges: ParentEdges = record_field("call", dtype="ParentEdges")
     complete: PedigreeCalls = record_field("call", dtype="PedigreeCalls")
     guard: GuardRecord = record_field("call", dtype="GuardRecord")
@@ -2024,6 +2016,8 @@ class GuardSummary:
     cleaning_converged: bool = record_field("diagnostic", dtype="bool")
     cleaning_iteration_bound: int = record_field("diagnostic", dtype="int64")
     prior_veto_abstentions: int = record_field("report", dtype="int64")
+    # PD23: the run's witness full-sib share by support block (support range, checked pairs, expected passes, share)
+    sibship: SibshipPrior = record_field("report", dtype="SibshipPrior")
 
 
 @dataclass(frozen=True)

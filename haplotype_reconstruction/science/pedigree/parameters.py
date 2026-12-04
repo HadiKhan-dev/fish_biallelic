@@ -6,15 +6,17 @@ affects: ``preparation`` into prepared factors, ``scoring`` into screens and sco
 M2 candidate panel, direction mismatch probability into scores, and the remaining decision parameters
 into the genome-wide decision.
 
-Thresholds label evidence tiers; they are not biological acceptance probabilities.
+The Tier B resampling thresholds measure conditional support.
 
 Method: docs/methods/pedigree.md#inputs-and-outputs.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
+from ...core.errors import SettingsError
 from .decision_parameters import (
     DirectionParameters,
     ExposureParameters,
@@ -130,3 +132,15 @@ class PedigreeParameters:
             ),
         },
     )
+
+    def __post_init__(self) -> None:
+        # The released orientation log odds are smoothed full-fit order counts, at most ln((S + 0.5) / 0.5) with S kept
+        # sweeps, so a chain too short for the release cut-off could never release a named edge.
+        cutoff = math.log1p(-self.release.orientation_reversal_probability) - math.log(
+            self.release.orientation_reversal_probability)
+        reachable = math.log(self.order.full_sweeps + 0.5) - math.log(0.5)
+        if reachable < cutoff:
+            raise SettingsError(
+                f"order.full_sweeps = {self.order.full_sweeps} caps the orientation log odds at {reachable:.3f} nats, "
+                f"below the release cut-off {cutoff:.3f}: at least {math.ceil(math.exp(cutoff) / 2 - 0.5)} kept sweeps"
+            )

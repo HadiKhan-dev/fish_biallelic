@@ -38,7 +38,9 @@ def fast_parameters(**groups) -> PedigreeParameters:
     base = PedigreeParameters()
     base = replace(
         base,
-        order=replace(base.order, burn_in_sweeps=20, resample_sweeps=60, full_sweeps=300),
+        # 500 kept full-fit sweeps: the shortest chain whose smoothed order odds, ln(2 S + 1), reach the release cut-off
+        # RELEASE_LOG_ODDS (PedigreeParameters refuses shorter ones).
+        order=replace(base.order, burn_in_sweeps=20, resample_sweeps=60, full_sweeps=500),
         resampling=replace(base.resampling, bootstrap_replicates=40),
     )
     return replace(base, **groups) if groups else base
@@ -121,8 +123,7 @@ def pedigree_scores(
 
 
 def decide(scores: GenomeScores, parameters: PedigreeParameters):
-    """The pure decision chain on one process: full-data fit, every planned resampling fit in plan order, support,
-    tiers and views (science.pedigree.run; the stage runs the same tasks on workers)."""
+    """Run the full-data fit, resampling, support and Tier B release on one process in plan order."""
     from haplotype_reconstruction.science.pedigree import resampling, run
 
     state = run.start_full_fit(scores, parameters)
@@ -132,15 +133,22 @@ def decide(scores: GenomeScores, parameters: PedigreeParameters):
     return run.complete_decision(state, resampled, parameters)
 
 
-def family_relatedness(sample_ids, families: dict[int, int], support: float = 0.9) -> GuardRelatedness:
-    """Relatedness families {sample: family id} (others -1) with one member support for every member."""
+# Relatedness support units of the guard fixtures (RelatednessFamilies.support_units): 15, as on most simulated 4.32
+# designs (TroMau has 42, the low-material designs 6).
+SUPPORT_UNITS = 15
+
+
+def family_relatedness(sample_ids, families: dict[int, int], support: float = 0.9,
+                       support_units: int = SUPPORT_UNITS) -> GuardRelatedness:
+    """Relatedness families {sample: family id} (others -1) with one member support for every member, a share of
+    ``support_units`` support units."""
     n = len(sample_ids)
     family = np.full(n, -1, dtype=np.int64)
     member_support = np.full(n, np.nan)
     for sample, fid in families.items():
         family[sample] = fid
         member_support[sample] = support
-    return GuardRelatedness(tuple(sample_ids), family, member_support)
+    return GuardRelatedness(tuple(sample_ids), family, member_support, support_units)
 
 
 def relationship_records(request, pair_margin=None, trio_margin=None, contigs=None):
@@ -282,7 +290,6 @@ def passing_evidence(selection, alternatives, **overrides):
         parent_bootstrap=pair.copy(), parent_loco=pair.copy(), graph_parent_bootstrap=gpair.copy(),
         graph_parent_loco=gpair.copy(), graph_configuration_bootstrap=ones.copy(),
         graph_configuration_loco=ones.copy(), orientation_resolved=np.ones((n, 2), bool),
-        m0_state_agreement=np.ones(n, bool), m0_graph_agreement=np.ones(n, bool), m0_veto=np.zeros(n, bool),
     )
     for name, value in overrides.items():
         fields[name] = np.array(value, copy=True)

@@ -8,9 +8,44 @@ import math
 import numpy as np
 
 from .family_models import Mapper, _maps, family_models
+from .orientation import unit_failure
 
 TESTED, KEPT, WITHHELD, UNTESTED = "tested", "kept", "withheld", "untested"
 BASIS = "transmission"
+# A witness's roles other than a child of the latent pair: a direct observation of either latent diploid, an outsider
+# explained by its own mosaic, a half child through either latent diploid.
+NON_CHILD_ROLES = 5
+
+
+def role_log_weights(morgans, parameters):
+    """(ln rho_u, ln(1 - 5 rho_u)) of a segment of ``morgans`` working Morgans (PD29; floats for a scalar, else float64
+    arrays): the log role priors of a witness's five non-child roles and of its child role, rho_u = eps(L_u) / 5 with
+    eps the PD28 painting-failure probability of the segment (orientation.unit_failure's law at the relationship's
+    failure rate and length, the eps that caps the segment's log odds in ``apply``). A true full sib's segment takes a
+    non-child role only through a painting failure, spread evenly over the five non-child explanations; the child role
+    keeps 1 - eps. No number of its own: rho = 0.0363 for 1 Morgan (eps 0.182).
+
+    Computed in log space, so no weight rounds to the log of 0: with a = ln(1 + lambda / mu) + lambda L = -ln P(no
+    failure touches [0, L]) (lambda the rate, 1 / mu the mean length), ln(1 - 5 rho) = ln(1 - eps) = -a and
+    ln eps = ln(-expm1(-a)). RelationshipParameters keeps lambda / mu = rate x length positive and finite, so a > 0 and
+    both weights are finite for every segment with a finite expected failure count lambda L, also where eps itself
+    rounds to 0 or 1 (a failure rate far below or far above the segment's scale)."""
+    rp = parameters.relationship
+    rate = float(rp.failure_region_rate)
+    lengths = np.asarray(morgans, dtype=np.float64).reshape(-1)
+    a = math.log1p(rate * float(rp.failure_region_length)) + rate * lengths
+    log_child = -a
+    log_role = np.log(-np.expm1(-a)) - math.log(NON_CHILD_ROLES)
+    if np.ndim(morgans) == 0:
+        return float(log_role[0]), float(log_child[0])
+    return log_role, log_child
+
+
+def role_prior(morgans, parameters):
+    """rho_u = eps(L_u) / 5, the prior of each non-child role of a witness in a segment of ``morgans`` working Morgans
+    (a float for a scalar, else a float64 array): exp of role_log_weights' first weight, which the fit reads."""
+    log_role = role_log_weights(morgans, parameters)[0]
+    return math.exp(log_role) if np.ndim(morgans) == 0 else np.exp(log_role)
 
 
 def segments(theta: np.ndarray, unit_morgans: float, tail_morgans: float) -> tuple[np.ndarray, np.ndarray]:
@@ -40,13 +75,14 @@ def segments(theta: np.ndarray, unit_morgans: float, tail_morgans: float) -> tup
     return segment, lengths
 
 
-def segment_models(tc, mcls, mknown, cpairs, theta, floor, mdelta, ft, seed, width=1, mapper=None, *,
+def segment_models(tc, mcls, mknown, cpairs, theta, floor, mdelta, ft, seed, width=1, mapper=None, *, log_roles,
                    map_searches=None, map_fits=None):
     """(PAR, REL, UNR) profile log likelihoods of one segment for members [C, S, witnesses...] (UNR includes C's own
     mosaic): the best, per model, of two searches from data-derived starts, the witnesses ordered by a digest of
     each witness's painted classes and known bits and in the reverse of that order. Each search only raises the
     profile, so the value is the better of two local optima; it depends neither on the input witness order nor on
-    sample names (witnesses with identical data are interchangeable).
+    sample names (witnesses with identical data are interchangeable). ``log_roles``: the segment's log role priors
+    (role_log_weights).
 
     ``width``, ``mapper``: threads for this segment and the caller's map factory (family_models). The two searches
     are independent and run at once, each with half of the threads for its own independent fits; the result does
@@ -62,9 +98,9 @@ def segment_models(tc, mcls, mknown, cpairs, theta, floor, mdelta, ft, seed, wid
     def search(witnesses):
         idx = np.asarray([0, 1] + witnesses, dtype=np.int64)
         res = family_models(tc, np.ascontiguousarray(mcls[idx]), np.ascontiguousarray(mknown[idx]), cpairs, theta,
-                            floor, np.ascontiguousarray(mdelta[idx]), max_iter=ft.maximum_iterations, rounds=ft.start_rounds, rho=ft.role_prior,
-                            n_random=ft.random_starts, seed=seed, width=max(1, width // len(orders)),
-                            mapper=mapper, map_fits=map_fits)
+                            floor, np.ascontiguousarray(mdelta[idx]), max_iter=ft.maximum_iterations,
+                            rounds=ft.start_rounds, log_roles=log_roles, n_random=ft.random_starts, seed=seed,
+                            width=max(1, width // len(orders)), mapper=mapper, map_fits=map_fits)
         return (res["PAR"][0], res["REL"][0], res["C"][0] + res["UNR"][0])
 
     best = None
@@ -120,11 +156,11 @@ def component_plan(schedule, theta: np.ndarray, parameters) -> tuple[np.ndarray,
 def segment_unit(schedule, plan, theta: np.ndarray, members: tuple[int, ...], u: int, parameters, delta: float,
                  floor: float, width: int = 1, mapper: Mapper | None = None, *,
                  map_searches=None, map_fits=None) -> tuple[float, float, float]:
-    """(PAR, REL, UNR) profile log likelihoods of segment ``u`` of one component for members (C, S, witnesses...).
-    Every segment of every component and edge is fitted independently of the others (segment_models): a caller may
-    fit them in any order, or at once on separate threads; ``width`` threads, mapped by the caller's ``mapper``,
-    serve this one segment's search."""
-    trajectories, offsets, _ = plan
+    """(PAR, REL, UNR) profile log likelihoods of segment ``u`` of one component for members (C, S, witnesses...),
+    with the log role priors of the segment's length (role_log_weights). Every segment of every component and edge
+    is fitted independently of the others (segment_models): a caller may fit them in any order, or at once on separate
+    threads; ``width`` threads, mapped by the caller's ``mapper``, serve this one segment's search."""
+    trajectories, offsets, lengths = plan
     idx = np.asarray(members, dtype=np.int64)
     lo, hi = int(offsets[u]), int(offsets[u + 1])
     return segment_models(
@@ -136,7 +172,7 @@ def segment_unit(schedule, plan, theta: np.ndarray, members: tuple[int, ...], u:
         float(floor),
         member_allowances(schedule, idx, lo, hi, delta),
         parameters.family_transmission, parameters.resampling.bootstrap_seed, width=width, mapper=mapper,
-        map_searches=map_searches, map_fits=map_fits,
+        log_roles=role_log_weights(float(lengths[u]), parameters), map_searches=map_searches, map_fits=map_fits,
     )
 
 
@@ -169,10 +205,12 @@ def request(sample_ids, contigs, before, guard_record, relatedness, relationship
     removed against the retained edges), minus those failing the guard's family check, minus those with a retained
     parent other than C or a retained parent of S; at most ``maximum_witnesses`` by relatedness member support, then
     observed-site counts in configured contig order, then the witness's own family-check margins (no sample names;
-    complete ties keep the guard's member order). The guard's 'both hypotheses fail' set-aside is not applied: it
-    depends on C, the hypothesis under test."""
+    complete ties keep the guard's member order). The family check prices each witness by the guard record's
+    witness prior (the final pass's). The guard's 'both hypotheses fail' set-aside is not applied: it depends on C,
+    the hypothesis under test."""
     from ...contracts.pedigree import TransmissionRequest
     from . import guard
+    from .sibship import witness_price
 
     ft = parameters.family_transmission
     rp = parameters.relationship
@@ -196,11 +234,9 @@ def request(sample_ids, contigs, before, guard_record, relatedness, relationship
         keep = []
         content: dict[int, tuple[float, ...]] = {}
         for w in f.tested:
-            low = min(support[c], support[w])
-            band = int(low >= rp.support_bounds[0]) + int(low >= rp.support_bounds[1])
-            price = max(0.0, math.log(rp.sibship_prior[band] / (1.0 - rp.sibship_prior[band])))
+            price = witness_price(guard_record.sibship, min(support[c], support[w]))
             others = partners[w]
-            if others and float(np.median([trio[tuple(sorted((c, w, o)))] for o in others])) <= -price:
+            if others and float(np.median([trio[tuple(sorted((c, w, o)))] for o in others])) < -price:
                 continue
             if parents_of.get(int(w), set()) - {p} - parents_of.get(c, set()):
                 continue
@@ -239,8 +275,6 @@ def apply(guard_record, req, witnesses, evidence, parameters):
     """GuardRecord with every retained edge's PD29 vote; a withheld edge is withdrawn one pass after the guard's
     fixed point (no iteration: the guard's cleaning is not recomputed)."""
     from dataclasses import replace
-
-    from .orientation import unit_failure
 
     rp = parameters.relationship
     ft = parameters.family_transmission

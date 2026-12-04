@@ -1,9 +1,9 @@
 """Genome-wide decision from the material-unit scores (before the full-marker count release).
 
 Steps: configuration rows of the eligible universe -> the full-data
-fit (orientation, exposure gate, birth-order layer, state, identity, joint read) -> prior sensitivity of M0 ->
-unit bootstrap and leave-one-unit-out (LOBO) fits -> per-child support -> Tier A (from U >= tier_a_morgans) /
-Tier B / complete views, marginal edges and candidate sets.
+fit (orientation, exposure gate, birth-order layer, state, identity, joint read) ->
+unit bootstrap and leave-one-unit-out (LOBO) fits -> per-child support -> Tier B calls, complete views,
+marginal edges and candidate sets.
 
 Method: docs/methods/pedigree.md#one-weighted-fit.
 """
@@ -21,10 +21,8 @@ from ...contracts.pedigree import (
     DecisionTrace,
     GenomeScores,
     Orientation,
-    PartialEdges,
     Resampling,
     Selection,
-    TierCalls,
 )
 from ...core.errors import InputError
 from ...core.numerics import ordered_sum
@@ -83,7 +81,6 @@ class FullFit:
     orientation: Orientation
     adjusted: OrderFit
     trace: dict
-    sensitivity: tuple
     counter: TieCounter
 
 
@@ -100,14 +97,12 @@ class FitStart:
 
 @dataclass(frozen=True)
 class FullSelection:
-    """The full-data fit (FullFit's fit fields): selection, orientation, birth-order layer, trace, prior-sensitivity
-    selections and the decision's tie counter."""
+    """The full-data fit (FullFit's fit fields): selection, orientation, birth-order layer, trace and tie counter."""
 
     full: Selection
     orientation: Orientation
     adjusted: OrderFit
     trace: dict
-    sensitivity: tuple
     counter: TieCounter
 
 
@@ -120,7 +115,7 @@ def start_fit(scores: GenomeScores, eligibility: ParentEligibility, config: Pedi
 def assemble(start: FitStart, chosen: FullSelection) -> FullFit:
     """The decision state before resampling from its inputs and its full-data fit."""
     return FullFit(start.scores, start.eligibility, start.inputs, chosen.full, chosen.orientation, chosen.adjusted,
-                   chosen.trace, chosen.sensitivity, chosen.counter)
+                   chosen.trace, chosen.counter)
 
 
 def start_inputs(scores: GenomeScores, eligibility: ParentEligibility, config: PedigreeParameters) -> FitStart:
@@ -174,21 +169,12 @@ def start_inputs(scores: GenomeScores, eligibility: ParentEligibility, config: P
 
 
 def full_selection(inputs: DecisionInputs, config: PedigreeParameters) -> FullSelection:
-    """The full-data fit (every unit once) and its prior-sensitivity selections."""
+    """The full-data fit (every unit once)."""
     trace: dict = {}
     counter = TieCounter()
     units = np.ones(inputs.alternatives.log_likelihoods.shape[0])
     full, orientation, adjusted = selection.fit(units, inputs, config, trace, counter=counter)
-    sensitivity = tuple(
-        (
-            tuple(priors),
-            full
-            if tuple(priors) == tuple(config.selection.state_priors)
-            else selection.select(adjusted, inputs.alternatives, priors, orientation, config),
-        )
-        for priors in config.selection.prior_sensitivity
-    )
-    return FullSelection(full, orientation, adjusted, trace, sensitivity, counter)
+    return FullSelection(full, orientation, adjusted, trace, counter)
 
 
 def _direction_model(scores: GenomeScores, inputs: DecisionInputs, failure: np.ndarray,
@@ -226,7 +212,7 @@ def _direction_model(scores: GenomeScores, inputs: DecisionInputs, failure: np.n
 
 
 def decide_resampled(state: FullFit, resampled: Resampling, config: PedigreeParameters) -> Decision:
-    """Support, tiers, views and candidate sets from the full fit and its resampling."""
+    """Support, release calls, views and candidate sets from the full fit and its resampling."""
     scores, eligibility, inputs = state.scores, state.eligibility, state.inputs
     alternatives, full, trace, counter = inputs.alternatives, state.full, state.trace, state.counter
     # PD15 unit decisions are a different diagnostic scope from the genome
@@ -245,21 +231,10 @@ def decide_resampled(state: FullFit, resampled: Resampling, config: PedigreePara
         raise InputError("unit scores' regime differs from their material")
     tie_events = counter.record()
     log_odds = trace["orientation_log_odds"]
-    evidence = release.child_evidence(
-        full, list(state.sensitivity), resampled, alternatives, informative_count, log_odds, config
-    )
-    n = alternatives.n_samples
-    low = not regime.tier_a
-    tier_a = (TierCalls(np.full(n, -1, np.int8), np.full(n, -1, np.int64), ("not_assessed",) * n,
-                         np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool), np.zeros((n, 2), bool))
-              if low else release.tier_calls("tier_a", config.release.tier_a, full, evidence, eligibility, config))
-    tier_b = release.tier_calls("tier_b", config.release.tier_b, full, evidence, eligibility, config)
+    evidence = release.child_evidence(full, resampled, alternatives, informative_count, log_odds, config)
+    tier_b = release.tier_calls(full, evidence, eligibility, config)
     complete = release.complete_calls(full, eligibility, alternatives)
-    partial_a = (PartialEdges(np.full((n, 2), -1, np.int64), np.zeros((n, 2), bool), np.zeros(n, bool),
-                  np.zeros(n, np.int64), np.full(n, 2, np.int64), np.full(n, -1, np.int8),
-                  ("not_assessed",) * n, ("",) * n) if low else
-                 release.partial_edges("tier_a", config.release.tier_a, tier_a, evidence, alternatives, config))
-    partial_b = release.partial_edges("tier_b", config.release.tier_b, tier_b, evidence, alternatives, config)
+    partial_b = release.partial_edges(tier_b, evidence, alternatives, config)
     candidates = release.candidate_sets(tier_b, partial_b, full, alternatives, resampled, log_odds, config)
     birth_order = BirthOrderRecord(
         burn_in_sweeps=config.order.burn_in_sweeps,
@@ -279,14 +254,11 @@ def decide_resampled(state: FullFit, resampled: Resampling, config: PedigreePara
         state.orientation,
         (state.adjusted.state_scores, state.adjusted.identity_scores),
         DecisionTrace(**trace),
-        state.sensitivity,
         resampled,
         informative,
         evidence,
-        tier_a,
         tier_b,
         complete,
-        partial_a,
         partial_b,
         candidates,
         regime.reach,
@@ -294,5 +266,4 @@ def decide_resampled(state: FullFit, resampled: Resampling, config: PedigreePara
         tie_events,
         informative_count,
         informative_morgans,
-        regime.tier_a,
     )

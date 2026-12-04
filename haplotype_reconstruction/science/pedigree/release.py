@@ -1,15 +1,15 @@
-"""Release rules: Tier A / Tier B configuration calls, marginal parent edges and candidate sets.
+"""Release rules: Tier B configuration calls, marginal parent edges and candidate sets.
 
 A tier releases a child's marginal parent state when enough material units carry its own unique state evidence, the
-state survives the unit-bootstrap and leave-one-unit-out (LOBO) cut-offs and, for M0, every alternative
-prior, and, for M1 and M2, some parent of the local configuration is stable; it releases the exact
+state survives the unit-bootstrap and leave-one-unit-out (LOBO) cut-offs and, for M1 and M2,
+some parent of the local configuration is stable; it releases the exact
 configuration when the local configuration is also the graph's choice,
 is resampling-stable as local and graph configuration, each named parent is stable, and every
 edge has a decisive full-data orientation (direction is always inferred). Marginal ("partial") edges are
 released one by one from the same acyclic solution when the exact configuration is not. Candidate
 sets report the identities carrying most of the evidence when identity stays unresolved.
 
-Method: docs/methods/pedigree.md#release-tiers.
+Method: docs/methods/pedigree.md#release-tier.
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ from typing import cast
 import numpy as np
 
 from ...contracts.pedigree import (
-    M0,
     M1,
     M2,
     NO_PARENT,
@@ -32,7 +31,6 @@ from ...contracts.pedigree import (
 )
 from ...core import ties as tie_rules
 from .alternatives import Alternatives, softmax_finite
-from .decision_parameters import TierThresholds
 from .eligibility import ParentEligibility
 from .parameters import PedigreeParameters
 from .resampling import Resampling
@@ -66,7 +64,6 @@ def orientation_cutoff(config: PedigreeParameters) -> float:
 
 def child_evidence(
     full: Selection,
-    sensitivity: list[tuple[tuple, Selection]],
     resampling: Resampling,
     alternatives: Alternatives,
     informative: np.ndarray,
@@ -99,8 +96,6 @@ def child_evidence(
         np.full((n, 2), np.nan) for _ in range(4)
     )
     oriented = np.ones((n, 2), dtype=np.bool_)
-    m0_state = np.zeros(n, dtype=np.bool_)
-    m0_graph = np.zeros(n, dtype=np.bool_)
     for child in range(n):
         state, row, graph_row = int(full.local_state[child]), int(full.local_row[child]), int(full.graph_row[child])
         local_parents[child] = _row_parents(rows, row)
@@ -129,11 +124,6 @@ def child_evidence(
             if parent >= 0:
                 graph_parent_bootstrap[child, slot] = boot.fraction(boot.graph_parent[child, parent])
                 graph_parent_loco[child, slot] = loco.fraction(loco.graph_parent[child, parent])
-        m0_state[child] = state != M0 or all(selection.local_state[child] == M0 for _, selection in sensitivity)
-        m0_graph[child] = state != M0 or all(
-            selection.graph_row[child] >= 0 and states[selection.graph_row[child]] == M0 for _, selection in sensitivity
-        )
-    m0_veto = (full.local_state == M0) & ~m0_state
     return ChildEvidence(
         local_parents,
         graph_parents,
@@ -145,22 +135,18 @@ def child_evidence(
         graph_parent_bootstrap=graph_parent_bootstrap,
         graph_parent_loco=graph_parent_loco,
         orientation_resolved=oriented,
-        m0_state_agreement=m0_state,
-        m0_graph_agreement=m0_graph,
-        m0_veto=m0_veto,
         **values,
     )
 
 
 def tier_calls(
-    label: str,
-    thresholds: TierThresholds,
     full: Selection,
     evidence: ChildEvidence,
     eligibility: ParentEligibility,
     config: PedigreeParameters,
 ) -> TierCalls:
-    """Exact configuration calls of one tier ("tier_a" or "tier_b")."""
+    """Release Tier B parent states and exact configurations."""
+    thresholds = config.release.tier_b
     n = len(full.local_state)
     state_out = np.full(n, UNRESOLVED, dtype=np.int8)
     row_out = np.full(n, -1, dtype=np.int64)
@@ -177,7 +163,6 @@ def tier_calls(
             and evidence.informative_units[child] >= minimum_units
             and evidence.state_bootstrap[child] >= thresholds.configuration_bootstrap
             and evidence.state_loco[child] >= thresholds.lobo_fraction
-            and evidence.m0_state_agreement[child]
         )
         named = [slot for slot in range(2) if evidence.local_parents[child, slot] >= 0]
         identified = [
@@ -205,7 +190,6 @@ def tier_calls(
             and evidence.configuration_graph_bootstrap[child] >= thresholds.configuration_bootstrap
             and evidence.configuration_loco[child] >= thresholds.lobo_fraction
             and evidence.configuration_graph_loco[child] >= thresholds.lobo_fraction
-            and evidence.m0_graph_agreement[child]
         )
         exact = bool(configuration and all(oriented))
         state_pass[child], identity_pass[child] = passed, exact
@@ -216,17 +200,15 @@ def tier_calls(
             status.append("excluded_by_parent_eligibility")
         elif not passed:
             status.append(
-                f"unresolved_{label}_m0_prior_sensitivity"
-                if evidence.m0_veto[child]
-                else f"unresolved_{label}_no_stable_parent"
+                "unresolved_tier_b_no_stable_parent"
                 if unidentified
-                else f"unresolved_below_{label}_state_support"
+                else "unresolved_below_tier_b_state_support"
             )
         else:
             state_out[child] = state
             if exact:
                 row_out[child] = row
-                status.append(f"{label}_supported_{STATE_NAMES[state]}")
+                status.append(f"tier_b_supported_{STATE_NAMES[state]}")
             else:
                 suffix = (
                     "graph_conflict"
@@ -235,7 +217,7 @@ def tier_calls(
                     if withheld[child]
                     else "identity_unresolved"
                 )
-                status.append(f"{label}_parent_state_supported_{suffix}")
+                status.append(f"tier_b_parent_state_supported_{suffix}")
     return TierCalls(state_out, row_out, tuple(status), state_pass, identity_pass, withheld, flags)
 
 
@@ -270,8 +252,6 @@ def complete_calls(full: Selection, eligibility: ParentEligibility, alternatives
 
 
 def partial_edges(
-    label: str,
-    thresholds: TierThresholds,
     calls: TierCalls,
     evidence: ChildEvidence,
     alternatives: Alternatives,
@@ -282,12 +262,13 @@ def partial_edges(
     Edges come only from children whose local configuration is the graph's (no conflict) and
     with enough informative units; a stable edge with an unresolved orientation is withheld.
     """
+    thresholds = config.release.tier_b
     n = len(calls.state)
     parents = np.full((n, 2), NO_PARENT, dtype=np.int64)
     for child in range(n):
         parents[child] = _row_parents(alternatives.rows, int(calls.row[child]))
     supported = parents >= 0
-    exact = np.asarray([status.startswith(f"{label}_supported_") for status in calls.status])
+    exact = np.asarray([status.startswith("tier_b_supported_") for status in calls.status])
     known = calls.state != UNRESOLVED
     count_minimum = np.where(known, calls.state, 0).astype(np.int64)
     count_maximum = np.where(known, calls.state, 2).astype(np.int64)
@@ -327,9 +308,9 @@ def partial_edges(
                 retained += 1
         if retained:
             count_minimum[child] = max(int(count_minimum[child]), retained)
-            status[child] = f"{label}_marginal_parent_support"
+            status[child] = "tier_b_marginal_parent_support"
         elif withheld:
-            status[child] = f"{label}_marginal_parent_orientation_unresolved"
+            status[child] = "tier_b_marginal_parent_orientation_unresolved"
     return PartialEdges(
         parents,
         supported,

@@ -277,7 +277,6 @@ Each carried core or accretion unit has one section. The [accretion register](..
 - [PD11](pedigree.md#pd11) — Core
 - [PD12](pedigree.md#pd12) — Core
 - [PD13](pedigree.md#pd13) — Core
-- [PD14](pedigree.md#pd14) — Core
 - [PD15](pedigree.md#pd15) — Core
 - [PD16](pedigree.md#pd16) — Core
 - [PD17](pedigree.md#pd17) — Core

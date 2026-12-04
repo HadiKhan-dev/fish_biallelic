@@ -172,7 +172,7 @@ def unit_failure(morgans: np.ndarray, rate: float, length: float) -> np.ndarray:
     The relationship model's two-state process on the working map (RelationshipParameters): feasible -> failure at
     lambda = ``rate`` per Morgan, back at mu = 1 / ``length`` per Morgan, from its stationary law, so
     P(no failure touches [0, L]) = mu / (lambda + mu) * exp(-lambda L) and eps(L) = 1 - that (DESIGN_417 D8; a 1-M
-    unit: eps 0.0997, row cap ln((2 - eps) / eps) = 2.95 nats)."""
+    unit at the shared rates: eps 0.182, row cap ln((2 - eps) / eps) = 2.30 nats)."""
     mu = 1.0 / float(length)
     lam = float(rate)
     return np.ascontiguousarray(1.0 - mu / (lam + mu) * np.exp(-lam * np.asarray(morgans, dtype=np.float64)))

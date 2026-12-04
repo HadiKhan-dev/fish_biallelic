@@ -33,7 +33,7 @@ Inspect these products after completion:
 | `evaluation/` | Truth-based summaries and metric tables |
 
 Missing founder alleles remain missing. The tiny example can have insufficient
-independent evidence for some pedigree release tiers; a successful execution does
+independent evidence for some pedigree calls; a successful execution does
 not promise a fully resolved pedigree. The [output dictionary](outputs.md) defines
 these files and the difference between genotype-site errors and switch events.
 

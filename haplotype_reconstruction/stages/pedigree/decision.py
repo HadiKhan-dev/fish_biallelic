@@ -253,7 +253,7 @@ def finish_not_assessable(
     if material is not None:
         # The not-assessable product releases nothing: identical to the working map alone when that is not
         # assessable either; otherwise the working map's releases are not computed (no scoring runs).
-        material = material_veto.report(material, material_veto.Comparison(0, 0, 0, 0, 0, 0)
+        material = material_veto.report(material, material_veto.Comparison(0, 0, 0, 0)
                                         if material.working_regime == "not_assessable" else material_veto.NOT_COMPUTED)
     cached = load_product(file, PRODUCT, identity, adapter) if file is not None else None
     product = cached if cached is not None else adapter.decode(adapter.encode(replace(
@@ -964,7 +964,7 @@ def run_stored(
     family = families_records.load(store.run, bound.dependencies.relatedness_families)
     if family is None or family.sample_ids != bound.sample_ids:
         raise InputError("relatedness/families sample axis differs from the pedigree")
-    relatedness = GuardRelatedness(bound.sample_ids, family.family, family.member_support)
+    relatedness = GuardRelatedness(bound.sample_ids, family.family, family.member_support, int(family.support_units))
     samples = len(bound.sample_ids)
     observed_counts = np.empty((len(bound.contigs), samples), dtype=np.int64)
     # Split each contig's exact counts into OBSERVED_COUNT_RANGES sample ranges, each on its own

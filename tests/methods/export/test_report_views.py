@@ -126,6 +126,9 @@ def test_relatedness_tables_preserve_input_order_and_empty_unsequenced_slots(tmp
 def test_pedigree_report_publishes_typed_views_in_input_order_without_recomputing_slots(tmp_path):
     product = B.make_pedigree()
     rendered = pedigree.render(product.views, product.sample_ids)
+    assert tuple(rendered)[:4] == (
+        "tier_b_relationships", "tier_b_partial_relationships", "complete_relationships", "tier_b_candidate_sets",
+    )
     paths = {path.name: path for path in pedigree.write_pedigree(tmp_path, product, ("c", "b", "a"))}
     name = "tier_b_relationships"
     original = rendered[name]

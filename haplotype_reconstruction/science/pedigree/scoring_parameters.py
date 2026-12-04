@@ -74,7 +74,7 @@ class ScoringParameters:
     # leave-one-unit-out fits down-weight that region, and in the paired replays of the item 6 design the plain genome
     # level (L >= -60 or -150) released false Tier B edges on the parent-free f3 design. The score is empirical:
     # Markov's e^-t bound for a true parent would need calibrated joint laws. The selected level of 60 nats
-    # preserves the 4.24 Tier A and Tier B edges in the paired replays. At 150 nats, a true Tier B identity on
+    # preserves the 4.24 Tier B edges in the paired replays. At 150 nats, a true Tier B identity on
     # cs_tl becomes unresolved despite remaining in the screen. At 60, one unreleased foreign-read stress dyad
     # falls below the retention level. An excluded identity's raw full-data likelihood ratio against M0 is below
     # e^-t, so their total is at most (N - 1) e^-t (docs ps12).

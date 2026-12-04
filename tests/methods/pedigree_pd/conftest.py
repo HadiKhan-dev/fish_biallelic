@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -19,11 +20,15 @@ if "pedigree_pd_builders" not in sys.modules:
     _spec.loader.exec_module(_module)
 
 import pedigree_pd_builders as builders  # noqa: E402
+from haplotype_reconstruction.science.pedigree.order_parameters import OrderParameters  # noqa: E402
 
 
 @pytest.fixture(scope="session")
 def family_parameters():
-    return builders.fast_parameters()
+    parameters = builders.fast_parameters()
+    # The half-count smoothing caps orientation at log(2 * full_sweeps + 1).
+    # Use the production full-data sweep count so clear edges can pass the release budget.
+    return replace(parameters, order=replace(parameters.order, full_sweeps=OrderParameters().full_sweeps))
 
 
 @pytest.fixture(scope="session")
@@ -45,6 +50,7 @@ def family_release(family_decision, family_parameters):
     ids = decided.scores.sample_ids
     relatedness = builders.family_relatedness(ids, {2: 0, 3: 0, 4: 0})
     request = run.exclusion_request(decided, ("chr1",), relatedness, family_parameters, [14.0])
+    assert request.relationship.dyads.size > 0, "the synthetic family must produce relationship requests"
     records = builders.relationship_records(request.relationship)
     observed = np.full((1, len(ids)), 100, dtype=np.int64)
     transmission, _ = run.transmission_request(decided, request, relatedness, observed, family_parameters,

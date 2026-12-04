@@ -36,44 +36,35 @@ def test_precheck_accepts_three_or_more_samples():
 
 
 @pytest.mark.parametrize(
-    "morgans, expected_name, expected_b, expected_a",
+    "morgans, expected_name, expected_b",
     [
-        (0.0, "not_assessable", False, False),
-        (4.999, "not_assessable", False, False),
-        (5.0, "low_material", True, False),
-        (11.999, "low_material", True, False),
-        (12.0, "standard", True, True),
-        (25.0, "standard", True, True),
+        (0.0, "not_assessable", False),
+        (4.999, "not_assessable", False),
+        (5.0, "low_material", True),
+        (11.999, "low_material", True),
+        (12.0, "standard", True),
+        (25.0, "standard", True),
     ],
 )
-def test_default_regime_boundaries_are_inclusive_on_lower_end(morgans, expected_name, expected_b, expected_a):
+def test_default_regime_boundaries_are_inclusive_on_lower_end(morgans, expected_name, expected_b):
     params = builders.fast_parameters()
     classified = regimes.classify(morgans, units=10, parameters=params)
     assert classified.name == expected_name
-    assert classified.tier_a is expected_a
     assert classified.reach.tier_b_reachable is expected_b
-    assert classified.reach.tier_a_reachable is expected_a
+    # The reach record copies the supplied material without arithmetic.
     assert classified.reach.informative_morgans == float(morgans)
     assert classified.reach.informative_units == 10
 
 
-def test_distinct_standard_and_tier_a_cuts_and_unit_count_independence():
-    material = MaterialParameters(assessable_morgans=5.0, standard_morgans=10.0, tier_a_morgans=14.0)
+def test_custom_standard_cut_and_unit_count_independence():
+    material = MaterialParameters(assessable_morgans=5.0, standard_morgans=10.0)
     params = builders.fast_parameters(material=material)
 
-    # Between standard (10) and tier_a (14): standard Tier B, no Tier A.
-    mid = regimes.classify(11.0, units=11, parameters=params)
-    assert mid.name == "standard" and mid.reach.tier_b_reachable and not mid.tier_a
-
-    # At tier_a (14): Tier A becomes reachable.
-    top = regimes.classify(14.0, units=14, parameters=params)
-    assert top.name == "standard" and top.tier_a
-
-    # Regime depends only on U, never on the resampled unit count.
-    one_unit = regimes.classify(14.0, units=1, parameters=params)
-    many_units = regimes.classify(14.0, units=40, parameters=params)
+    assert regimes.classify(9.0, units=9, parameters=params).name == "low_material"
+    one_unit = regimes.classify(10.0, units=1, parameters=params)
+    many_units = regimes.classify(10.0, units=40, parameters=params)
     assert one_unit.name == many_units.name == "standard"
-    assert one_unit.tier_a == many_units.tier_a is True
+    assert one_unit.reach.tier_b_reachable and many_units.reach.tier_b_reachable
 
 
 @pytest.mark.parametrize(
@@ -83,8 +74,7 @@ def test_distinct_standard_and_tier_a_cuts_and_unit_count_independence():
         dict(unit_morgans=1.0, tail_morgans=1.1),
         dict(switch_clip=0.5),
         dict(switch_clip=0.0),
-        dict(assessable_morgans=13.0, standard_morgans=12.0, tier_a_morgans=12.0),
-        dict(assessable_morgans=5.0, standard_morgans=12.0, tier_a_morgans=10.0),
+        dict(assessable_morgans=13.0, standard_morgans=12.0),
     ],
 )
 def test_material_parameters_refuse_invalid_cuts(kwargs):
@@ -92,15 +82,18 @@ def test_material_parameters_refuse_invalid_cuts(kwargs):
         MaterialParameters(**kwargs)
 
 
-def test_effective_parameters_switch_to_low_material_thresholds_only_in_low_band():
+def test_effective_parameters_apply_regime_specific_tier_b_cutoffs():
     params = builders.fast_parameters()
-    assert regimes.effective(params, "standard") is params
+    standard = regimes.effective(params, "standard")
     low = regimes.effective(params, "low_material")
+    assert standard is params
+    # Directly configured fractions and unit counts. Allow roundoff below any meaningful support difference.
+    for effective, expected in ((standard, (0.7, 0.7, 0.8)), (low, (0.95, 0.95, 1.0))):
+        tier = effective.release.tier_b
+        actual = (tier.configuration_bootstrap, tier.parent_bootstrap, tier.lobo_fraction)
+        np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-10)
     assert low.exposure.minimum_exposed_units == 1.0
     assert low.release.minimum_informative_units == 1.0
-    assert low.release.tier_b.configuration_bootstrap == params.material.low_bootstrap
-    assert low.release.tier_b.parent_bootstrap == params.material.low_bootstrap
-    assert low.release.tier_b.lobo_fraction == params.material.low_leave_one_out
 
 
 def test_axis_and_rescaled_follow_haldane_distance_and_fallback_lengths():
@@ -220,8 +213,8 @@ def test_material_choice_routes_straddle_and_both_maps_veto(family_release):
     assert choice_both.applied_regime == "low_material"
     assert choice_both.veto_regime == "standard"
     assert choice_both.straddles == (5.0, 12.0)
-    assert applied_both.name == "low_material" and not applied_both.tier_a
-    np.testing.assert_allclose(morgans_both, 6.5, rtol=1e-10, atol=1e-10)
+    assert applied_both.name == "low_material" and applied_both.reach.tier_b_reachable
+    np.testing.assert_allclose(morgans_both, 6.5, rtol=1e-9, atol=1e-10)
     assert regimes.reference_regime(choice_both) == ""
 
     # Estimate route applies estimated regime without veto, requesting working_regime as reference for counting.

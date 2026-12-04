@@ -136,14 +136,6 @@ def diagnostics(decision: Decision, config: PedigreeParameters) -> tuple[Diagnos
         selected = _row_parents(rows, local_row)
         graph_parents = _row_parents(rows, graph_row)
         best_m2_parents = _row_parents(rows, -1 if best_m2 is None else best_m2) + (None, None)
-        sensitivity = decision.sensitivity
-
-        def agreement(values, child=child):
-            return np.nan if not eligible_children[child] else float(np.mean(values))
-
-        supports = [
-            selection.state_support[child, local_state] for _, selection in sensitivity if local_state != UNRESOLVED
-        ]
         selected_utility = np.nan if graph_row < 0 else float(full.decision_scores[graph_row])
         best = -np.inf if not len(child_rows) else float(np.max(full.decision_scores[child_rows]))
         state_margin = np.nan if local_state == UNRESOLVED else float(full.state_margin[child])
@@ -166,16 +158,12 @@ def diagnostics(decision: Decision, config: PedigreeParameters) -> tuple[Diagnos
                 parent_direction[slot] = decision.orientation.order_probability[child, parent]
             if len(selected) > 1 and alternatives.panel_row[local_row] >= 0:
                 pair_explainability = explainability[alternatives.panel_row[local_row]]
-        tier_a, tier_b = decision.tier_a, decision.tier_b
+        tier_b = decision.tier_b
         # Tier views always carry their pass flags (only the complete view leaves them None).
-        assert tier_a.state_pass is not None and tier_a.identity_pass is not None
         assert tier_b.state_pass is not None and tier_b.identity_pass is not None
         records.append(
             DiagnosticView(
                 sample=child,
-                m0_prior_sensitivity_state_agreement=bool(evidence.m0_state_agreement[child]),
-                m0_prior_sensitivity_graph_agreement=bool(evidence.m0_graph_agreement[child]),
-                m0_prior_sensitivity_tier_veto=bool(evidence.m0_veto[child]),
                 structure_child_evaluable=bool(evaluable[child]),
                 structure_selected_row_exposure_testable=bool(local_row >= 0 and testable[local_row]),
                 structure_selected_row_cx_compatible=bool(local_row >= 0 and compatible[local_row]),
@@ -248,25 +236,10 @@ def diagnostics(decision: Decision, config: PedigreeParameters) -> tuple[Diagnos
                 m2_candidate_screen_incomplete=bool(
                     alternatives.scored_counts[child, 2] < alternatives.full_counts[child, 2]
                 ),
-                prior_sensitivity_local_state_agreement_fraction=agreement(
-                    [selection.local_state[child] == local_state for _, selection in sensitivity]
-                ),
-                prior_sensitivity_local_identity_agreement_fraction=agreement(
-                    [selection.local_row[child] == local_row for _, selection in sensitivity]
-                ),
-                prior_sensitivity_graph_agreement_fraction=agreement(
-                    [selection.graph_row[child] == graph_row for _, selection in sensitivity]
-                ),
-                prior_sensitivity_selected_state_minimum_support=(np.nan if not supports else float(np.min(supports))),
                 inference_status=decision.complete.status[child],
-                tier_a_state_call=bool(tier_a.state_pass[child]),
                 tier_b_state_call=bool(tier_b.state_pass[child]),
-                tier_a_exact_configuration=bool(tier_a.identity_pass[child]),
                 tier_b_exact_configuration=bool(tier_b.identity_pass[child]),
-                tier_a_exact_pair=bool(tier_a.identity_pass[child] and local_state == M2),
                 tier_b_exact_pair=bool(tier_b.identity_pass[child] and local_state == M2),
-                tier_a_parent1=bool(decision.partial_a.supported[child, 0]),
-                tier_a_parent2=bool(decision.partial_a.supported[child, 1]),
                 tier_b_parent1=bool(decision.partial_b.supported[child, 0]),
                 tier_b_parent2=bool(decision.partial_b.supported[child, 1]),
                 configuration_support_set=configuration_support(
@@ -291,7 +264,7 @@ def relationships(calls: TierCalls, rows: np.ndarray) -> tuple[RelationshipView,
     return tuple(result)
 
 
-def partial_relationships(partial: PartialEdges, release_evidence: bool) -> tuple[PartialRelationshipView, ...]:
+def partial_relationships(partial: PartialEdges) -> tuple[PartialRelationshipView, ...]:
     """Materialize marginal parents, support, exactness and count bounds without mutation."""
     return tuple(
         PartialRelationshipView(
@@ -306,7 +279,7 @@ def partial_relationships(partial: PartialEdges, release_evidence: bool) -> tupl
             bool(partial.exact[child]),
             int(partial.count_minimum[child]),
             int(partial.count_maximum[child]),
-            release_evidence=partial.release_evidence[child] if release_evidence else None,
+            release_evidence=partial.release_evidence[child],
         )
         for child, state in enumerate(partial.state)
     )
@@ -496,7 +469,6 @@ def build(
             r.order_restricted,
             r.graph_direction_resolved_alternative,
             r.selected_parent_role_probability,
-            r.tier_a_state_call,
             r.tier_b_state_call,
             r.tier_b_final_state_call,
             r.tier_b_release_evidence,
@@ -535,9 +507,7 @@ def build(
         )
     return PedigreeViews(
         tuple(replace(r, release_evidence=evidence[r.sample]) for r in relationships(release.tier_b, rows)),
-        partial_relationships(release.partial_b, True),
-        relationships(decision.tier_a, rows),
-        partial_relationships(decision.partial_a, False),
+        partial_relationships(release.partial_b),
         relationships(decision.complete, rows),
         candidates,
         state_calls,
@@ -589,14 +559,12 @@ def _orient_candidate(row: CandidateView, orientation: ParentOrientation) -> Can
 
 
 def orient(views: PedigreeViews, orientation: ParentOrientation) -> PedigreeViews:
-    """Orient only the six relationship/candidate views, preserving every paired slot column."""
+    """Orient the relationship and candidate views, preserving every paired slot column."""
     return replace(
         views,
         tier_b_relationships=tuple(_orient_relationship(r, orientation) for r in views.tier_b_relationships),
-        tier_a_relationships=tuple(_orient_relationship(r, orientation) for r in views.tier_a_relationships),
         complete_relationships=tuple(_orient_relationship(r, orientation) for r in views.complete_relationships),
         tier_b_partial_relationships=tuple(_orient_partial(r, orientation) for r in views.tier_b_partial_relationships),
-        tier_a_partial_relationships=tuple(_orient_partial(r, orientation) for r in views.tier_a_partial_relationships),
         tier_b_candidate_sets=tuple(_orient_candidate(r, orientation) for r in views.tier_b_candidate_sets),
     )
 
@@ -702,17 +670,9 @@ def apply_guard(views: PedigreeViews, guard: GuardRecord | GuardView) -> Pedigre
             relationship_basis(_guard_relationship(r, children, "tier_b_sibling_guard_withheld"))
             for r in views.tier_b_relationships
         ),
-        tier_a_relationships=tuple(
-            relationship_basis(_guard_relationship(r, children, "tier_a_sibling_guard_withheld"))
-            for r in views.tier_a_relationships
-        ),
         tier_b_partial_relationships=tuple(
             relationship_basis(_guard_partial(r, withheld, children, "tier_b_sibling_guard_withheld"))
             for r in views.tier_b_partial_relationships
-        ),
-        tier_a_partial_relationships=tuple(
-            relationship_basis(_guard_partial(r, withheld, children, "tier_a_sibling_guard_withheld"))
-            for r in views.tier_a_partial_relationships
         ),
         tier_b_candidate_sets=tuple(_guard_candidate(r, withheld, children) for r in views.tier_b_candidate_sets),
         parent_state_calls=tuple(

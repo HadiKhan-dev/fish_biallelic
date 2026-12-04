@@ -1,4 +1,4 @@
-"""Render typed pedigree views as the 17 published CSVs and two summaries.
+"""Render typed pedigree views as published CSVs and summaries.
 
 Owns OU15/PD25 names, tuple text, column order and missing-value text inference.
 All selected rows, probabilities, guard transformations and support sets are pedigree
@@ -48,29 +48,6 @@ COLUMNS = {
         "ReleaseEvidence",
         "RelationshipBasis",
     ],
-    "tier_a_relationships": [
-        "Sample",
-        "Parent1",
-        "Parent2",
-        "ParentState",
-        "ObservedParentCount",
-        "InferenceStatus",
-        "RelationshipBasis",
-    ],
-    "tier_a_partial_relationships": [
-        "Sample",
-        "Parent1",
-        "Parent2",
-        "ParentState",
-        "ObservedParentCount",
-        "InferenceStatus",
-        "Parent1Supported",
-        "Parent2Supported",
-        "ExactConfigurationResolved",
-        "ObservedParentCountMinimum",
-        "ObservedParentCountMaximum",
-        "RelationshipBasis",
-    ],
     "complete_relationships": ["Sample", "Parent1", "Parent2", "ParentState", "ObservedParentCount", "InferenceStatus"],
     "tier_b_candidate_sets": [
         "Sample",
@@ -102,16 +79,12 @@ COLUMNS = {
         "OrderRestricted",
         "GraphDirectionResolvedAlternative",
         "SelectedParentRoleProbability",
-        "TierAStateCall",
         "TierBStateCall",
         "TierBFinalStateCall",
         "TierBReleaseEvidence",
     ],
     "diagnostics": [
         "Sample",
-        "M0PriorSensitivityStateAgreement",
-        "M0PriorSensitivityGraphAgreement",
-        "M0PriorSensitivityTierVeto",
         "StructureChildEvaluable",
         "StructureSelectedRowExposureTestable",
         "StructureSelectedRowCXCompatible",
@@ -179,19 +152,10 @@ COLUMNS = {
         "StateSupport2",
         "ScoredCandidateCount2",
         "M2CandidateScreenIncomplete",
-        "PriorSensitivityLocalStateAgreementFraction",
-        "PriorSensitivityLocalIdentityAgreementFraction",
-        "PriorSensitivityGraphAgreementFraction",
-        "PriorSensitivitySelectedStateMinimumSupport",
         "InferenceStatus",
-        "TierAStateCall",
         "TierBStateCall",
-        "TierAExactConfiguration",
         "TierBExactConfiguration",
-        "TierAExactPair",
         "TierBExactPair",
-        "TierAParent1",
-        "TierAParent2",
         "TierBParent1",
         "TierBParent2",
         "ConfigurationSupportSet",
@@ -324,8 +288,6 @@ COLUMNS = {
 EMPTY_COLUMNS = {
     "tier_b_relationships": ("ReleaseEvidence", "RelationshipBasis"),
     "tier_b_partial_relationships": ("RelationshipBasis",),
-    "tier_a_relationships": ("RelationshipBasis",),
-    "tier_a_partial_relationships": ("RelationshipBasis",),
     "complete_relationships": (),
     "tier_b_candidate_sets": ("TierBFinalStateCall", "TierBReleaseEvidence"),
     "diagnostics": ("PaintedJunctionsPerMorgan", "TierBFinalStateCall", "TierBReleaseEvidence"),
@@ -494,8 +456,6 @@ def render(
         oriented = table in (
             "tier_b_relationships",
             "tier_b_partial_relationships",
-            "tier_a_relationships",
-            "tier_a_partial_relationships",
             "complete_relationships",
             "tier_b_candidate_sets",
         )
@@ -584,8 +544,7 @@ def _painted_junction_summary(rates: np.ndarray) -> dict[str, float | str]:
 
 
 _TIER_ORDER = {"clean": 0, "corrected": 1, "interpret_with_care": 2}
-_RELATIONSHIP_TABLES = ("tier_b_relationships", "tier_b_partial_relationships", "tier_a_relationships",
-                        "tier_a_partial_relationships", "complete_relationships")
+_RELATIONSHIP_TABLES = ("tier_b_relationships", "tier_b_partial_relationships", "complete_relationships")
 
 
 def _contamination_tiers(frame, tiers: Mapping[str, str]):
@@ -713,62 +672,6 @@ TIER_B_PARTIAL_RELATIONSHIPS_COLUMNS = (
         interpret_with_care (quality/contamination.csv; 4.22) (text).
 """
 
-TIER_A_RELATIONSHIPS_COLUMNS = (
-    "Sample",
-    "Parent1",
-    "Parent2",
-    "ParentState",
-    "ObservedParentCount",
-    "InferenceStatus",
-    "RelationshipBasis",
-    "ContaminationTier",
-)
-"""Columns in published order.
-
-    Sample: sample identifier (text).
-    Parent1: first parent identifier; empty for an unobserved parent (text).
-    Parent2: second parent identifier; empty for an unobserved parent (text).
-    ParentState: released M0/M1/M2 state label (text).
-    ObservedParentCount: released sequenced-parent count; unresolved values remain NaN (1).
-    InferenceStatus: inference status (1).
-    RelationshipBasis: family when every released parent passes the family score threshold; pair_only otherwise (text).
-    ContaminationTier: worst contamination tier among the sample and its called parents: clean, corrected or
-        interpret_with_care (quality/contamination.csv; 4.22) (text).
-"""
-
-TIER_A_PARTIAL_RELATIONSHIPS_COLUMNS = (
-    "Sample",
-    "Parent1",
-    "Parent2",
-    "ParentState",
-    "ObservedParentCount",
-    "InferenceStatus",
-    "Parent1Supported",
-    "Parent2Supported",
-    "ExactConfigurationResolved",
-    "ObservedParentCountMinimum",
-    "ObservedParentCountMaximum",
-    "RelationshipBasis",
-    "ContaminationTier",
-)
-"""Columns in published order.
-
-    Sample: sample identifier (text).
-    Parent1: first parent identifier; empty for an unobserved parent (text).
-    Parent2: second parent identifier; empty for an unobserved parent (text).
-    ParentState: released M0/M1/M2 state label (text).
-    ObservedParentCount: released sequenced-parent count; unresolved values remain NaN (1).
-    InferenceStatus: inference status (1).
-    Parent1Supported: parent1 supported (1).
-    Parent2Supported: parent2 supported (1).
-    ExactConfigurationResolved: exact configuration resolved (1).
-    ObservedParentCountMinimum: observed parent count minimum (1).
-    ObservedParentCountMaximum: observed parent count maximum (1).
-    RelationshipBasis: family when every released parent passes the family score threshold; pair_only otherwise (text).
-    ContaminationTier: worst contamination tier among the sample and its called parents: clean, corrected or
-        interpret_with_care (quality/contamination.csv; 4.22) (text).
-"""
-
 COMPLETE_RELATIONSHIPS_COLUMNS = (
     "Sample",
     "Parent1",
@@ -840,7 +743,6 @@ PARENT_STATE_CALLS_COLUMNS = (
     "OrderRestricted",
     "GraphDirectionResolvedAlternative",
     "SelectedParentRoleProbability",
-    "TierAStateCall",
     "TierBStateCall",
     "TierBFinalStateCall",
     "TierBReleaseEvidence",
@@ -858,7 +760,6 @@ PARENT_STATE_CALLS_COLUMNS = (
     OrderRestricted: the joint read restricted this child to the consensus birth order (1).
     GraphDirectionResolvedAlternative: graph direction resolved alternative (1).
     SelectedParentRoleProbability: selected parent role probability (1).
-    TierAStateCall: tier a state call (1).
     TierBStateCall: tier b state call (1).
     TierBFinalStateCall: tier b final state call (1).
     TierBReleaseEvidence: tier b release evidence (1).
@@ -866,9 +767,6 @@ PARENT_STATE_CALLS_COLUMNS = (
 
 DIAGNOSTICS_COLUMNS = (
     "Sample",
-    "M0PriorSensitivityStateAgreement",
-    "M0PriorSensitivityGraphAgreement",
-    "M0PriorSensitivityTierVeto",
     "StructureChildEvaluable",
     "StructureSelectedRowExposureTestable",
     "StructureSelectedRowCXCompatible",
@@ -936,19 +834,10 @@ DIAGNOSTICS_COLUMNS = (
     "StateSupport2",
     "ScoredCandidateCount2",
     "M2CandidateScreenIncomplete",
-    "PriorSensitivityLocalStateAgreementFraction",
-    "PriorSensitivityLocalIdentityAgreementFraction",
-    "PriorSensitivityGraphAgreementFraction",
-    "PriorSensitivitySelectedStateMinimumSupport",
     "InferenceStatus",
-    "TierAStateCall",
     "TierBStateCall",
-    "TierAExactConfiguration",
     "TierBExactConfiguration",
-    "TierAExactPair",
     "TierBExactPair",
-    "TierAParent1",
-    "TierAParent2",
     "TierBParent1",
     "TierBParent2",
     "ConfigurationSupportSet",
@@ -961,9 +850,6 @@ DIAGNOSTICS_COLUMNS = (
 """Columns in published order.
 
     Sample: sample identifier (text).
-    M0PriorSensitivityStateAgreement: m0 prior sensitivity state agreement (1).
-    M0PriorSensitivityGraphAgreement: m0 prior sensitivity graph agreement (1).
-    M0PriorSensitivityTierVeto: m0 prior sensitivity tier veto (1).
     StructureChildEvaluable: structure child evaluable (1).
     StructureSelectedRowExposureTestable: structure selected row exposure testable (1).
     StructureSelectedRowCXCompatible: structure selected row cx compatible (1).
@@ -1034,19 +920,10 @@ DIAGNOSTICS_COLUMNS = (
     StateSupport2: state support2 (1).
     ScoredCandidateCount2: scored candidate count2 (1).
     M2CandidateScreenIncomplete: m2 candidate screen incomplete (1).
-    PriorSensitivityLocalStateAgreementFraction: prior sensitivity local state agreement fraction (1).
-    PriorSensitivityLocalIdentityAgreementFraction: prior sensitivity local identity agreement fraction (1).
-    PriorSensitivityGraphAgreementFraction: prior sensitivity graph agreement fraction (1).
-    PriorSensitivitySelectedStateMinimumSupport: prior sensitivity selected state minimum support (1).
     InferenceStatus: inference status (1).
-    TierAStateCall: tier a state call (1).
     TierBStateCall: tier b state call (1).
-    TierAExactConfiguration: tier a exact configuration (1).
     TierBExactConfiguration: tier b exact configuration (1).
-    TierAExactPair: tier a exact pair (1).
     TierBExactPair: tier b exact pair (1).
-    TierAParent1: tier a parent1 (1).
-    TierAParent2: tier a parent2 (1).
     TierBParent1: tier b parent1 (1).
     TierBParent2: tier b parent2 (1).
     ConfigurationSupportSet: number of ordered items in pedigree/cell_items.csv (count).

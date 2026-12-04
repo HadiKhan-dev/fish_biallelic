@@ -1,6 +1,7 @@
 """Parameters for painting-based pedigree relationship evidence."""
 
 from __future__ import annotations
+from ..shared.parameters import RELEASE_LOG_ODDS
 
 from dataclasses import dataclass, field
 
@@ -15,9 +16,8 @@ class RelationshipParameters:
     """Painting relationship process and score (PD28).
 
     Rates are per Morgan, lengths in Morgans, isolated_error scales chance-infeasibility per known bin,
-    withholding_score in nats, sibship_prior probabilities in increasing
-    support bands, support_bounds dimensionless shares, reference_triples and
-    sibship_check_partners counts.
+    withholding_score in nats, reference_triples and sibship_check_partners counts. The guard's witness prior has no
+    parameter: it is estimated per run from the guard's own family checks (PD23, science.pedigree.sibship).
     """
 
     failure_region_rate: float = field(
@@ -52,32 +52,13 @@ class RelationshipParameters:
         },
     )
     withholding_score: float = field(
-        default=float(np.log(1000.0)),
+        default=RELEASE_LOG_ODDS,
         metadata={
             "units": "nats",
             "provenance": (
-                "PD23; log(1000) survives higher-prior sensitivity; with the 4.18 priors one top-band witness "
-                "withholds only with a pair margin below -2.31 nats."
+                "The release budget as log odds. The former cutoffs were 10 nats for the map-scale guard "
+                "and ln 1000 for sibling withholding."
             ),
-        },
-    )
-    sibship_prior: tuple[float, ...] = field(
-        default=(0.67, 0.96, 0.99),
-        metadata={
-            "units": "probability",
-            "provenance": (
-                "PD28 / DESIGN_417 D5; full-sib shares of the guard's witness occurrences in three support bands, "
-                "support on pooled Morgan-weighted 1-M units, pooled over three known-truth sets (4,159 "
-                "occurrences, 73 runs; run-bootstrap intervals 0.54-0.79, 0.91-0.98, 0.97-1.00); every held-out "
-                "fit changed no guard decision (RELCAL)."
-            ),
-        },
-    )
-    support_bounds: tuple[float, ...] = field(
-        default=(0.5, 0.75),
-        metadata={
-            "units": "share",
-            "provenance": "PD28; support bands of the sibship calibration, unchanged in 4.18 (DESIGN_417 D5).",
         },
     )
     sibship_check_partners: int = field(
@@ -102,18 +83,23 @@ class RelationshipParameters:
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
                 raise SettingsError(f"pedigree relationship {name} must be finite and positive")
+        # The failure law's stationary failure probability eps(0) = rate x length / (1 + rate x length), by the
+        # expression of orientation.unit_failure at L = 0, must lie strictly inside (0, 1): eps(L) then stays above 0
+        # for every segment length L (it grows with L), so the robust log odds' floor eps / 2 is positive, and the
+        # PD29 role weights (family_transmission.role_log_weights, log space) are finite. eps(L) may still round to 1
+        # on a segment whose expected failure count rate x L is far above 1; its robust vote is then 0 and its role
+        # weights stay finite.
+        mu = 1.0 / self.failure_region_length
+        stationary = 1.0 - mu / (self.failure_region_rate + mu)
+        if not math.isfinite(self.failure_region_rate * self.failure_region_length) or not 0.0 < stationary < 1.0:
+            raise SettingsError(
+                "pedigree relationship failure_region_rate x failure_region_length must give a stationary failure "
+                "probability rate x length / (1 + rate x length) strictly inside (0, 1) in floating point"
+            )
         if not 0 < self.isolated_error < 1:
             raise SettingsError("pedigree relationship isolated_error must lie in (0, 1)")
         if not math.isfinite(self.withholding_score) or self.withholding_score <= 0:
             raise SettingsError("pedigree relationship withholding_score must be finite and positive")
-        if (
-            len(self.sibship_prior) != 3
-            or any(not 0 < p < 1 for p in self.sibship_prior)
-            or tuple(sorted(self.sibship_prior)) != self.sibship_prior
-        ):
-            raise SettingsError("pedigree relationship sibship_prior must contain three increasing probabilities")
-        if len(self.support_bounds) != 2 or not 0 <= self.support_bounds[0] < self.support_bounds[1] <= 1:
-            raise SettingsError("pedigree relationship support_bounds must contain two increasing shares")
         if (
             isinstance(self.sibship_check_partners, bool)
             or not isinstance(self.sibship_check_partners, int)

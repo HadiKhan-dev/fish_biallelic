@@ -84,13 +84,12 @@ class MaterialChoice:
     the working_map route); applied_regime: the regime whose full rule produced the product (the lower of the two
     under both_maps); veto_regime: the other regime under both_maps, whose released calls a call must also be in, or
     "".
-    withheld_calls / withheld_edges / withheld_tier_a: Tier B calls, Tier B edges and Tier A calls that the working map
-    alone releases and the product does not release identically, whichever rule withheld them (the applied regime's
-    own rule or the veto); added_calls / added_edges / added_tier_a: those the product releases and the working map
-    alone does not (0 except on the estimate route). A call released differently counts in both. -1: not computed,
-    when the product is not assessable under the applied regime but the working map alone is assessable (its chain
-    does not run). vetoed_calls / vetoed_edges / vetoed_tier_a: the part withheld by the veto pass itself (status
-    tier_b_material_veto / tier_a_material_veto). straddles: the regime cut-offs (Morgans) inside
+    withheld_calls / withheld_edges: Tier B calls and edges that the working map alone releases and the product
+    does not release identically, whichever rule withheld them (the applied regime's own rule or the veto).
+    added_calls / added_edges: those the product releases and the working map alone does not (0 except on the
+    estimate route). A call released differently counts in both. -1 means the counts were not computed because
+    the product is not assessable but the working map alone is. vetoed_calls / vetoed_edges: the part withheld
+    by the veto pass itself (status tier_b_material_veto). straddles: the regime cut-offs (Morgans) inside
     [estimate_low_morgans, estimate_high_morgans]. statement: the decision and the counts in words (the run log
     prints it)."""
 
@@ -106,12 +105,9 @@ class MaterialChoice:
     veto_regime: str = record_field("call", dtype="str")
     withheld_calls: int = record_field("report", units="count", dtype="int64", default=0)
     withheld_edges: int = record_field("report", units="count", dtype="int64", default=0)
-    withheld_tier_a: int = record_field("report", units="count", dtype="int64", default=0)
     added_calls: int = record_field("report", units="count", dtype="int64", default=0)
     added_edges: int = record_field("report", units="count", dtype="int64", default=0)
-    added_tier_a: int = record_field("report", units="count", dtype="int64", default=0)
     vetoed_calls: int = record_field("report", units="count", dtype="int64", default=0)
     vetoed_edges: int = record_field("report", units="count", dtype="int64", default=0)
-    vetoed_tier_a: int = record_field("report", units="count", dtype="int64", default=0)
     straddles: tuple[float, ...] = record_field("report", units="Morgans", dtype="tuple[float, ...]", default=())
     statement: str = record_field("report", dtype="str", default="")

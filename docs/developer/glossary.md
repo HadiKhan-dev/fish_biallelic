@@ -19,8 +19,8 @@
 | Meiosis chain | Per-bin released parental-homologue source, support and reset state for one parent edge |
 | M0 / M1 / M2 | No, one or two observed-parent states; unobserved slots use a null source model |
 | Candidate panel | The score-bounded set of M2 configurations that receives exact scoring |
-| Complete view | An acyclic best-guess pedigree view, distinct from released support tiers |
-| Tier A / Tier B | Separate support/consistency release thresholds, with explicit orientation and guard rules |
+| Complete view | An acyclic best-guess pedigree view alongside the Tier B release |
+| Tier B | The sole pedigree release tier. Configuration bootstrap, parent bootstrap and leave-one-unit-out cutoffs are 0.95 / 0.95 / 1.0 in the low-material band and 0.7 / 0.7 / 0.8 from `standard_morgans`. Parent edges also require orientation and guard checks. |
 | Count-unverified | A bounded proof domain was not fully verified; interpretation depends on the owning contract |
 | Unresolved search | A search/continuation was not performed completely; not a set of biological alternatives |
 | Convention | An arbitrary content/index ordering declared separately from scientific preferences |

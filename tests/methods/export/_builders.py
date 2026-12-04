@@ -64,6 +64,7 @@ from haplotype_reconstruction.contracts.pedigree import (
     RelationshipView,
     RelativeContrasts,
     SearchDiagnosticView,
+    SibshipPrior,
     TierReach,
 )
 from haplotype_reconstruction.contracts.phase import PhaseDiagnostics, PhasedSamples
@@ -572,7 +573,7 @@ def make_pedigree(
     with_blocks: bool = True,
     with_empty_tables: bool = False,
 ) -> Pedigree:
-    """Build a minimal typed Pedigree with all 17+ PedigreeViews populated."""
+    """Build a minimal typed Pedigree with the report views populated."""
     names = tuple(sample_ids)
     n = len(names)
     slot_basis = ("unordered", "single", "none") if with_slot_basis else (None, None, None)
@@ -580,8 +581,6 @@ def make_pedigree(
     if with_empty_tables:
         rel_b: tuple[RelationshipView, ...] = ()
         partial_b: tuple[PartialRelationshipView, ...] = ()
-        rel_a: tuple[RelationshipView, ...] = ()
-        partial_a: tuple[PartialRelationshipView, ...] = ()
         complete: tuple[RelationshipView, ...] = ()
         cand_sets: tuple[CandidateView, ...] = ()
         state_calls: tuple[ParentStateView, ...] = ()
@@ -616,16 +615,6 @@ def make_pedigree(
             PartialRelationshipView(1, 2, -1, 1, 1.0, "ok", True, False, True, 1, 1, "unit_resampling", slot_basis[1], None, "pair_only"),
             PartialRelationshipView(2, -1, -1, -1, float("nan"), "unresolved", False, False, False, 0, 2, "none", slot_basis[2], None, ""),
         )
-        rel_a = (
-            RelationshipView(0, 1, 2, 2, 2.0, "tier_a_ok", None, slot_basis[0], None, "family"),
-            RelationshipView(1, -1, -1, -1, float("nan"), "unresolved", None, slot_basis[1], None, ""),
-            RelationshipView(2, -1, -1, -1, float("nan"), "unresolved", None, slot_basis[2], None, ""),
-        )
-        partial_a = (
-            PartialRelationshipView(0, 1, 2, 2, 2.0, "tier_a_ok", True, True, True, 2, 2, None, slot_basis[0], None, "family"),
-            PartialRelationshipView(1, -1, -1, -1, float("nan"), "unresolved", False, False, False, 0, 2, None, slot_basis[1], None, ""),
-            PartialRelationshipView(2, -1, -1, -1, float("nan"), "unresolved", False, False, False, 0, 2, None, slot_basis[2], None, ""),
-        )
         complete = (
             RelationshipView(0, 1, 2, 2, 2.0, "complete", None, slot_basis[0], None, ""),
             RelationshipView(1, 2, -1, 1, 1.0, "complete", None, slot_basis[1], None, ""),
@@ -637,16 +626,13 @@ def make_pedigree(
             CandidateView(2, -1, float("nan"), -1, -1, (0, 1), (), ((), (0,)), False, "unresolved", False, False, 0, 2, False, "none", slot_basis[2], None),
         )
         state_calls = (
-            ParentStateView(0, 2, 2, 2.0, 2.0, "ok", False, False, False, False, 0.99, True, True, True, "unit_resampling"),
-            ParentStateView(1, 1, 1, 1.0, 1.0, "ok", False, False, False, False, 0.95, False, True, True, "unit_resampling"),
-            ParentStateView(2, -1, 0, float("nan"), 0.0, "unresolved", False, False, False, False, float("nan"), False, False, False, "none"),
+            ParentStateView(0, 2, 2, 2.0, 2.0, "ok", False, False, False, False, 0.99, True, True, "unit_resampling"),
+            ParentStateView(1, 1, 1, 1.0, 1.0, "ok", False, False, False, False, 0.95, True, True, "unit_resampling"),
+            ParentStateView(2, -1, 0, float("nan"), 0.0, "unresolved", False, False, False, False, float("nan"), False, False, "none"),
         )
         diags = tuple(
             DiagnosticView(
                 sample=i,
-                m0_prior_sensitivity_state_agreement=True,
-                m0_prior_sensitivity_graph_agreement=True,
-                m0_prior_sensitivity_tier_veto=False,
                 structure_child_evaluable=True,
                 structure_selected_row_exposure_testable=True,
                 structure_selected_row_cx_compatible=True,
@@ -713,19 +699,10 @@ def make_pedigree(
                 state_support2=0.90,
                 scored_candidate_count2=1,
                 m2_candidate_screen_incomplete=False,
-                prior_sensitivity_local_state_agreement_fraction=1.0,
-                prior_sensitivity_local_identity_agreement_fraction=1.0,
-                prior_sensitivity_graph_agreement_fraction=1.0,
-                prior_sensitivity_selected_state_minimum_support=0.9,
                 inference_status="ok",
-                tier_a_state_call=i == 0,
                 tier_b_state_call=i < 2,
-                tier_a_exact_configuration=i == 0,
                 tier_b_exact_configuration=i < 2,
-                tier_a_exact_pair=i == 0,
                 tier_b_exact_pair=i == 0,
-                tier_a_parent1=i == 0,
-                tier_a_parent2=i == 0,
                 tier_b_parent1=i < 2,
                 tier_b_parent2=i == 0,
                 configuration_support_set=(
@@ -849,8 +826,6 @@ def make_pedigree(
     views = PedigreeViews(
         tier_b_relationships=rel_b,
         tier_b_partial_relationships=partial_b,
-        tier_a_relationships=rel_a,
-        tier_a_partial_relationships=partial_a,
         complete_relationships=complete,
         tier_b_candidate_sets=cand_sets,
         parent_state_calls=state_calls,
@@ -885,12 +860,10 @@ def make_pedigree(
         informative_morgans=14.0 if regime == "standard" else 6.0,
         informative_units=14 if regime == "standard" else 6,
         regime=regime,
-        tier_a_reachable=regime == "standard",
         tier_b_reachable=regime != "not_assessable",
         unit_morgans=1.0,
         assessable_morgans=4.0,
         standard_morgans=10.0,
-        tier_a_morgans=12.0,
         statement=f"regime={regime}",
     )
     eligibility = EligibilityRecord(
@@ -907,7 +880,9 @@ def make_pedigree(
         parent_slot_basis="unordered",
     )
     birth_order = BirthOrderRecord(10, 50, 20, 0, 0, 0, 0, 0)
-    guard_summary = GuardSummary("sibling-guard-v1", 3, 1, 0, 1, True, 10, 0)
+    sibship = SibshipPrior(np.array([0.2]), np.array([0.9]), np.array([6], dtype=np.int64), np.array([5.0]),
+                           np.array([0.75]), 30)
+    guard_summary = GuardSummary("sibling-guard-v1", 3, 1, 0, 1, True, 10, 0, sibship)
     exclusion = ExclusionSummary(
         model="mendelian-e-value",
         alpha=0.05,
@@ -926,7 +901,6 @@ def make_pedigree(
         omitted={"chrX": "no_observed_nonuniform_component_evidence"},
         calls=calls,
         edges=edges,
-        tier_a=calls,
         complete=calls,
         reach=reach,
         eligibility=eligibility,

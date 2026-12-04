@@ -95,10 +95,12 @@ unmapped contigs and the tails outside the knots.
 
 Genetic coordinates include fallback extensions and determine transition probabilities. The pedigree and the
 relatedness support measure material on the same working map: a supplied map, else `rate_cm_per_mb`. The pedigree's
-regime reads U, the working Morgans of the informative painted components (below 5 Morgans nothing is assessed,
-below 12 Tier B uses the low-material thresholds, Tier A needs 12), so a placeholder rate that is far from the
-organism's sets the material scale: a rate twice too high doubles U and halves every cut in true Morgans. The cuts
-were calibrated in true Morgans, so they hold only on a measured map or a correct genome-wide rate. Before a
+regime reads U, the working Morgans of the informative painted components. Tier B is the sole release tier and
+is assessable from 5 Morgans. Below `standard_morgans` (12 by default), the low-material regime uses one-unit
+exposure and informative minimums, 0.95 for configuration and parent bootstrap, and 1.0 for leave-one-unit-out
+support. From `standard_morgans`, the standard regime uses three-unit minimums and cutoffs of 0.7, 0.7 and 0.8.
+A placeholder rate sets the material scale. A rate twice too high doubles U and halves every cut in true
+Morgans. The cuts were calibrated in true Morgans, so they hold only on a measured map or a correct genome-wide rate. Before a
 genome-wide run the command line warns when the configured working map of the analysed contigs lies below a cut.
 Generating maps in a simulation are separate from the inference map.
 

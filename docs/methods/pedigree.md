@@ -29,52 +29,44 @@ The regime reads U alone and is chosen before score tasks, uniformly for every c
 
 - U < `assessable_morgans` (5): a completed `not_assessable` pedigree: unresolved states, count bounds [0, 2], no
   edges or counts, no best guesses and absent fit diagnostics.
-- `assessable_morgans` <= U < `standard_morgans` (12): low material. Tier B only, with configuration and parent
-  bootstrap thresholds `low_bootstrap` (0.95) and leave-one-unit-out (LOBO) fraction `low_leave_one_out` (1.0);
-  exposure and informative minimums of one unit.
-- U >= `standard_morgans`: the released Tier B thresholds (0.70 / 0.70 / LOBO 0.80) with minimums of three units.
-  Tier A (0.95 / 0.95 / 0.95) is assessed only when also U >= `tier_a_morgans` (12, so from the same 12 Morgans);
-  below it Tier A is not published and does not order parent slots.
+- `assessable_morgans` <= U < `standard_morgans` (12) uses the low-material regime with exposure and
+  informative minimums of one unit.
+- U >= `standard_morgans` uses the standard regime with exposure and informative minimums of three units.
 
-Every unit counts one in exposure, the informative minimums, the bootstrap and LOBO, whatever its length. The cuts
-are an empirical calibration on known-truth simulations, not variance-matched resampling: units of one chromosome
-are correlated at lag one (adjacent 1-Morgan units 0.12 to 0.22 for relatives, lag two at most 0.04), so one
-10-Morgan chromosome in ten units holds about 7.3 to 8.2 effective units. The calibration simulated 60 genomes of
-single chromosomes from 0.5 to 15 Morgans (six cohort designs: complete families, small families, mixed, backcross,
-random half-sibs and a parent-free sib-rich design; depth 1 and 5) with the configured map equal to the generating
-map, fitted both threshold sets on every whole-chromosome layout and compared each U band with the released
-thresholds on multi-chromosome genomes of at least 15 Morgans:
+Tier B is the only release tier. The low-material regime requires configuration and parent bootstrap fractions
+of at least 0.95 and a leave-one-unit-out (LOBO) fraction of 1.0. From `standard_morgans`, the cutoffs are 0.7
+for configuration and parent bootstrap and 0.8 for LOBO. See the [Tier B release rule](#pd18).
 
-- Below 5 Morgans the low-material rule released non-parents in mixed-family designs (12 of 971 releases at 3.5 to
+Every unit counts one in exposure, the informative minimums, the bootstrap and LOBO, whatever its length.
+Units of one chromosome are correlated at lag one (adjacent 1-Morgan units 0.12 to 0.22 for relatives, lag two at most
+0.04), so one 10-Morgan chromosome in ten units holds about 7.3 to 8.2 effective units. The cuts come from an
+empirical calibration using the previous regime-specific release rules. The calibration simulated 60 genomes of
+single chromosomes from 0.5 to 15 Morgans across six cohort designs (complete families, small families, mixed,
+backcross, random half-sibs and a parent-free sib-rich design) at depths 1 and 5. With the configured map equal to
+the generating map, it compared each U band with multi-chromosome genomes of at least 15 Morgans.
+
+- Below 5 Morgans the former low-material rule released non-parents in mixed-family designs (12 of 971 releases at 3.5 to
   5 Morgans, none of 600 at 5 to 7) and in small families; from 5 Morgans every design passes.
-- Below 12 Morgans the released thresholds released more non-parents than at 15 Morgans and above in small families
+- Below 12 Morgans the former standard rule released more non-parents than at 15 Morgans and above in small families
   (about 2 % against 1.45 %) and more edges in the parent-free sib-rich design (0.1 to 0.5 per 100 parentless
   children against 0.03); from 12 Morgans no design shows an excess. The tests have little power per design near
   the cut (0.1 to 0.4): these are the cuts the data support, not demonstrated equivalence.
-- In designs with sequenced parents the low-material rule released no non-parent in 74,328 releases from 8
-  Morgans, at 0.5 to 3 points lower recall than the released thresholds.
+- In designs with sequenced parents the former low-material rule released no non-parent in 74,328 releases from 8
+  Morgans, at 0.5 to 3 points lower recall than the former standard rule.
 
 Limitations of the rule:
 
 - **The cuts are in true Morgans and the rule reads the working map.** U is measured on the map the run uses (the
   map file, else `rate_cm_per_mb`), whether or not the rate is the organism's. A map k times too long scales every
   cut down by k in true Morgans: with a configured rate 2.5 times the true one, 12 configured Morgans are about
-  4.8 true Morgans, where the released thresholds release relatives as parents (a sib-rich parent-free design read
+  4.8 true Morgans, where the former standard rule released relatives as parents (a sib-rich parent-free design read
   on such a map with the cut at 9.5 released 4.5 edges per 100 parentless children). The cuts hold only on a
   working map in true Morgans: a measured map or a correct genome-wide rate. Since 4.19 the painting-based
   estimate of the fallback rate guards the regime ([map scale](#map-scale)): by default a call is released only when
   the configured map's and the estimated map's regimes both release it.
-- **Sib-rich parent-free designs.** Where no parent is sequenced and full-sib families are large, both tiers can
-  release a sibling or other relative as a parent at any material level: in the calibration Tier A released 2, 2
-  and 1 such edges at 12-13, 13-15 and at least 15 Morgans, so no higher Tier A cut removes them. An end-to-end
-  check released one Tier A non-parent in 448 parentless children of such a design at 13.7 Morgans.
-- **Rare events above the cut.** The end-to-end check (64 cells: 10 to 15 Morgans on one or two chromosomes, and
-  12 Morgans on two chromosomes plus 24 scaffolds) found two single events above 12 Morgans for which the
-  chromosome-axis rule gives no reference, because it assessed no Tier A in those cells and made no wrong
-  zero-parent call: the Tier A non-parent above, and one wrong zero-parent call in a small-family design at depth 1
-  (13 Morgans), within the released thresholds' small-family rate (1 in 946 at 15 Morgans and above). A parent-free
-  design released one Tier B non-parent (1.7 edges per 100 parentless children); elsewhere non-parent releases
-  equalled or fell below the chromosome-axis rule's on the same cells.
+- **Sib-rich parent-free designs.** In an end-to-end check of the former rules (64 cells spanning 10 to 15
+  Morgans), a parent-free design released one non-parent through the primary release rule (1.7 edges per 100
+  parentless children). A small-family design at depth 1 and 13 Morgans released one wrong zero-parent call.
 - Long single chromosomes and sib-rich parent-free designs remain the least tested inputs; unit composition and the
   orientation cap read the same working map.
 
@@ -104,8 +96,8 @@ E array costs 8 H E bytes, plus N by N orientation statistics, shared inputs, sc
 scratch. At N = 2,800 the decision task needs about 1.1 GB per unit (about 47 GB for a 42-Morgan genome) and the
 score records about 0.19 GB per unit.
 
-Parameters by name: `unit_morgans`, `tail_morgans`, `switch_clip`, `assessable_morgans`, `standard_morgans`,
-`tier_a_morgans`, `low_bootstrap`, `low_leave_one_out`. Values and provenance are in the
+Parameters by name: `unit_morgans`, `tail_morgans`, `switch_clip`, `assessable_morgans`, `standard_morgans`.
+Values and provenance are in the
 [generated parameter reference](../reference/parameters.md).
 
 Implementation: [science/pedigree/regimes.py](../../haplotype_reconstruction/science/pedigree/regimes.py),
@@ -138,7 +130,8 @@ members whose evidence is not full-sib like: a pair test (the full-sib IBD-count
 parent-offspring chains by `guard_nats`, each at its own best rate; a member is kept when it passes with at least half
 of the others) and an iterative target test (tracks that may leave the parents' classes; a removal needs a gain above
 `guard_nats` and at least `target_share` posterior non-full-sib frames; the parental switches follow the same Haldane
-process in both models, so the test does not select on a sib's crossover count).
+process in both models, so the test does not select on a sib's crossover count). Both tests use
+`RELEASE_LOG_ODDS` for `guard_nats`.
 
 - **Read state.** The target's state carries its read class in the physical transmission frame. Homologue 1
   carries the first parent's transmitted copy and homologue 2 carries the second parent's copy. The ordered pair
@@ -214,7 +207,7 @@ The same is done at the interval's ends: when the cut-offs lie inside [U(lower e
 pedigree summary and the material statement carry a straddle warning, whatever the route (the decision uses the point
 estimate).
 
-**Which pedigree quantities read the estimated map.** Only the regime: U against the assessable, standard and Tier A
+**Which pedigree quantities read the estimated map.** Only the regime: U against the assessable and standard
 cut-offs. The material units, the genome axis, unit weights, the D7 floors, the D8 orientation caps and the exclusion
 weights keep the working map. The cut-offs are what the calibration fixed in true Morgans and what the map-scale
 studies measured; moving the rest would need its own validation and a second scoring of every contig. In adopt mode
@@ -223,9 +216,9 @@ the early estimate already moves the whole working map when it is confident.
 **Both maps: the explicit intersection.** When the two maps put U in different regimes, the lower regime's rule runs
 the whole pedigree and the higher regime's rule runs to its released calls (no publication); a Tier B call is
 released only when the higher regime releases the same call (observed-parent count and parents), and an edge only
-when both release it. The intersection is computed, not assumed: low-material Tier B is not a subset of standard
-Tier B (minimum units 1 against 3, bootstrap cut-offs 0.95 against 0.70; non-nested on 363 of 2,026 calibration
-layouts). Withheld calls become unresolved with status `tier_b_material_veto` (release evidence `material_veto`);
+when both release it. The intersection uses both fits because the regimes have different exposure and
+informative-unit minimums. Withheld calls become unresolved with status `tier_b_material_veto` (release
+evidence `material_veto`);
 edges released by both survive as marginal edges, as after the sibling guard; the views keep the parents before the
 veto. A not-assessable lower regime gives the not-assessable product. The route can only withhold relative to the
 working map's regime: it never releases a call that regime does not release. When the lower regime is the estimated
@@ -236,7 +229,7 @@ regime also runs to its released calls, only to be counted (the product can then
 
 **Reports.** The run log prints the estimate, its route and its warning once, in every mode, then the material
 statement: the regime under the working map alone and under the estimated map, the applied regime, and the Tier B
-calls, Tier B edges and Tier A calls the product withholds (and adds) relative to the working map alone.
+calls and edges the product withholds (and adds) relative to the working map alone.
 `pedigree/summary.json` carries `material` (U of each map, `working_regime`, `estimate_regime`, `applied_regime`,
 `veto_regime`, the `withheld_*` and `added_*` counts relative to the working map alone, the veto pass's `vetoed_*`
 share, straddled cut-offs and the statement; the counts are -1 when the product is not assessable but the working map
@@ -492,12 +485,12 @@ Every other eligible identity takes the floor profile F_j = M0_j - t bins_j / bi
 
 A child with no candidate at or above its cutoff retains nobody. Its M2 panel is empty, and every eligible identity enters the decision as one floored row. A child with no eligible parent keeps the -inf sentinels and has no rows.
 
-*Why leave one contig out.* The decision's bootstrap and leave-one-unit-out fits omit or down-weight regions. A candidate that the full data excludes through a single region, such as a sib's IBD0 contig, competes in those fits and keeps the identity unresolved. A floored row cannot stand in for it. In the paired decision replays of the 4.25 item 6 design, a plain genome level (L >= -60 or -150) released false Tier B edges on the parent-free f3 design that 4.24 does not. At 60 nats the leave-one-contig-out level preserved all released Tier A and Tier B edges across the 23 rel5 simulations and real TroMau. At 150 nats the true cs_tl parent stayed in the screen, but its bootstrap identity support fell from 1.000 to 0.931 and the Tier B release withheld the identity. A contig holds one or more 1-Morgan units, so the contig form approximates the leave-one-unit-out fits. Bootstrap fits that drop several units at once are not covered in principle.
+*Why leave one contig out.* The decision's bootstrap and leave-one-unit-out fits omit or down-weight regions. A candidate that the full data excludes through a single region, such as a sib's IBD0 contig, competes in those fits and keeps the identity unresolved. A floored row cannot stand in for it. In the paired decision replays of the 4.25 item 6 design, a plain genome level (L >= -60 or -150) released false Tier B edges on the parent-free f3 design that 4.24 does not. At 60 nats the leave-one-contig-out level preserved all released Tier B edges across the 23 rel5 simulations and real TroMau. At 150 nats the true cs_tl parent stayed in the screen, but its bootstrap identity support fell from 1.000 to 0.931 and the Tier B release withheld the identity. A contig holds one or more 1-Morgan units, so the contig form approximates the leave-one-unit-out fits. Bootstrap fits that drop several units at once are not covered in principle.
 
 What the level does and does not guarantee:
 - *A conditional bound.* If the M1 and M0 contig terms were conditional factorizations of normalized joint laws of the child's observations, and M1 were the true law, Markov's inequality would give P(L <= -t) <= e^-t whatever the markers, Morgans, founders or depth. The working scores are not calibrated joint laws. Paintings, founder panels and read parameters are fitted on data that include the child, and the null also fills M1's missing slot. The score is therefore an empirical screening score, and the level is set on simulation truth.
 - *Numerical weight in the full-data fit.* An excluded identity's raw L is at most its leave-one-contig-out score, so below -t. The excluded identities' raw full-data likelihood ratios against M0 therefore total at most (N - 1) e^-t, below double-precision machine epsilon for any realistic N.
-- *What the guarantee does not cover.* A floored row still carries the decision's M0 contamination mixture and its exposure gate. A resampled fit weights the floor by the bins it keeps. An excluded identity's pairs are absent from M2 even where a known mate would raise them. Decision effects are measured by replays, not proven.
+- *What the guarantee does not cover.* The exposure gate still applies to a floored row. A resampled fit weights the floor by the bins it keeps. An excluded identity's pairs are absent from M2 even where a known mate would raise them. Decision effects are measured by replays, not proven.
 
 The default level is 60 nats. It excludes one true foreign-read stress dyad from the screen (-60.4 nats without its worst contig). The 4.24 decision already withheld that edge. Panels shrink or stay the same on the replayed designs with sequenced parents. On real TroMau the mean retained count falls from 2.09 to 1.10 per child. On parent-free f3, leaving a contig out retains sibs that one IBD0 contig excludes. The panel grows by a factor of 2.2 and the pair cap ([ps15](#ps15)) binds for 94 children, up from 28 in 4.24.
 
@@ -732,16 +725,19 @@ Parameters: supplied typed inputs and the stage’s [parameter record](../refere
 Cost and scope: O(C (N² + T)). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="pd04"></a>
-## pd04 Weighted genome likelihood with one M0 contamination mixture
+## pd04 Weighted genome likelihood
 
-Aggregate chromosome likelihoods with an exact-rounded, order-independent sum of the float64 weighted values. Every row is multiplied, including zero weights, preserving IEEE nonfinite propagation; the separate panel-admission fold omits zero weights. The exact sum retains low contributions independently of array layout or workers. Apply the M0 contamination mixture once to M1/M2 aggregates; leave M0 unchanged. This robust composite transform does not make chromosomes independent observations.
-
+For each configuration, sum its material-unit log likelihoods weighted by the fit's unit multiplicities. The
+sum is correctly rounded and order-independent, retaining small contributions across array layouts and workers.
+Omit units with zero weight before multiplying, so a zero-weight unit with log likelihood −inf contributes
+nothing. A positive-weight unit with log likelihood −inf makes the aggregate −inf. The weighted likelihood
+is a composite because neighbouring units on a chromosome can be correlated.
 
 Implementation: [science/pedigree/selection.py](../../haplotype_reconstruction/science/pedigree/selection.py).
 
-Parameters by name: `m0_contamination_probability`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters: the fit's unit weights. This unit has no additional independent setting.
 
-Cost and scope: O(C A). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Cost and scope: O(H A) over H units and A configuration rows.
 
 <a id="pd05"></a>
 ## pd05 Exposure gate and units
@@ -850,7 +846,7 @@ They are recorded with the junction evidence (`reliability`, `coin_share`, `refe
 
 Require positive bins and callability. Jointly impossible or exactly equal directions contribute zero. Sum in
 unit order with resampling multiplicities, then apply the pair-failure direction correction to finite configuration
-scores, which the birth-order layer ([PD08](#pd08)) then reads. Resampling and release tiers retain their existing
+scores, which the birth-order layer ([PD08](#pd08)) then reads. Resampling and release rules retain their existing
 definitions; the relationship guard is defined in [PD23](#pd23). The junction-density `order_probability` in [PD07](#pd07) still supplies graph search
 order and reports; it is a separate quantity. This intermediate direction evidence differs from the released
 orientation log odds ([PD08](#pd08)).
@@ -878,10 +874,10 @@ totals do not identify biological ages in an inferred founder frame.
 - *The released orientation follows from the birth-order posterior.* The released orientation log odds
   ([PD08](#pd08)) are log P̂(p born before c) − log P̂(c born before p) over the full fit's kept sweep-end orders,
   counts smoothed by half, so bounded at ±8.29 nats with 2000 kept sweeps. A named parent precedes its child in every
-  order consistent with the row, so P(p before c) ≥ P(X_c names p): an edge whose full-data posterior is at least
-  0.98 passes the orientation cut (`orientation_reversal_probability` 0.02, 3.89 nats) by construction, and for such
-  edges the cut is no independent check; the bootstrap and leave-one-unit-out support cuts remain the independent
-  checks. For moderate posteriors the cut still binds. The direction model's structural prior (above) reads the same
+  order consistent with the row, so P(p before c) ≥ P(X_c names p). Release requires the smoothed full-data order
+  log odds to reach `RELEASE_LOG_ODDS` (ln 999), corresponding to `orientation_reversal_probability` of 0.001.
+  The bootstrap and leave-one-unit-out fits check support across changes in the evidence. The direction model's
+  structural prior (above) reads the same
   statistic from the neutral fit. Where the configuration evidence orients a pair wrongly and the direction evidence
   is weak, the edge can still be released reversed: honestly weak direction evidence cannot veto it. On the 16
   known-truth replay roots of the 4.22 build (N = 60–120, standard and low material) Tier B at the decision had no
@@ -895,8 +891,8 @@ Validation uses constructed schedules, independent Python path sums, homologue-o
 and decision replays, and known-truth simulations: the run's estimate against the same fit on true pairs with
 known orientation (median absolute difference in rho at most 0.001 in every design and material band of the
 calibration layouts except small families at low material, 0.014), and the stated direction support against truth on held-out simulations. Inspect lost, gained
-and reversed true edges separately: net edge counts can hide losses. Direction log odds determine pedigree calls,
-release tiers and edges, and can affect subsequent phase and recombination outputs.
+and reversed true edges separately because net edge counts can hide losses. Direction log odds affect Tier B calls
+and edges, along with subsequent phase and recombination outputs.
 
 Implementation: [science/pedigree/transmission.py](../../haplotype_reconstruction/science/pedigree/transmission.py),
 [science/pedigree/orientation.py](../../haplotype_reconstruction/science/pedigree/orientation.py).
@@ -932,7 +928,7 @@ Cost and scope: O(C N²). These terms describe the unit’s work/storage dimensi
 
 Every sample has an unknown birth order π, all N! total orders equally likely a priori, and a parent is born before its child. Given π, a configuration row r of child c is admissible when every parent it names precedes c; rows that name no parent (M0) and exposure-untestable rows are always admissible. With w_r = exp(score_r + direction_r − log m_r), the configuration's genetic score ([pd04](#pd04), [pd05](#pd05)), the orientation term ([pd06](#pd06)) and m_r the full multiplicity of r's state (states weigh equally here; the configured state priors act in [pd12](#pd12)), the joint posterior is P(π, X) ∝ Π_c w_{X_c} 1[X_c admissible under π]. Over configurations P(π) ∝ Π_c Z_c(π), Z_c(π) the sum of w_r over c's admissible rows; over orders the prior weight of a pedigree is proportional to its number of consistent birth orders (the birth-order prior). Every pedigree consistent with an order is acyclic, so no separate acyclicity rule enters. The prior favours shallow pedigrees: for a child whose named parents are otherwise unconstrained a one-parent row carries 1/2 and a two-parent row 1/3 of its M0 row's prior weight, and a full sib named as a parent costs log 2 against the true pair; the cost of a two-parent row grows with the generations of named parents above it, about log(2L + 1) for L layered parental pairs (log 3 among founders, log 5 for an F2 child, log 7 for an F3 child; log(L + 1) along a single-parent chain). True pairs usually lead the M0 row by tens of nats, so these factors weigh deep against shallow explanations, where the reversal errors of a likelihood alone arise, and rarely decide M0 against a parent row; where they do (a weak late-generation child at low depth or material) the call is conservative, M0 instead of a parent, and such a child is rarely releasable. The layer reads no cohort or sex label; every sample is a candidate parent of every other. It replaces 4.21's reciprocal cavity messages, short-ancestry path factor and greedy acyclic repair.
 
-Each fit (the full data, the direction model's neutral fit, every bootstrap and leave-one-unit-out fit; the prior-sensitivity selections reuse the full fit) samples π exactly by Gibbs sampling: each sweep visits the samples in a fresh random order and reinserts each at an index drawn from its exact conditional, proportional to Π_c Z_c with the sample at that index. After the burn-in each sweep adds the Rao-Blackwellised P(X_c = r | π) = w_r 1[r admissible] / Z_c(π); their mean P̂(X_c = r) gives the configuration scores log P̂ + log m_r, so the marginal state evidence of [pd12](#pd12) is the sampled state posterior. The kept sweep-end orders give every fit's consensus birth order (each sample's mean number of predecessors, its mean position), which the joint read ([pd13](#pd13)) uses, and in the full fit only each pair's order counts, from which the release orientation log odds log P̂(p before c) − log P̂(c before p), counts smoothed by half ([pd06](#pd06)).
+Each fit (the full data, the direction model's neutral fit, every bootstrap and leave-one-unit-out fit) samples π exactly by Gibbs sampling: each sweep visits the samples in a fresh random order and reinserts each at an index drawn from its exact conditional, proportional to Π_c Z_c with the sample at that index. After the burn-in each sweep adds the Rao-Blackwellised P(X_c = r | π) = w_r 1[r admissible] / Z_c(π); their mean P̂(X_c = r) gives the configuration scores log P̂ + log m_r, so the marginal state evidence of [pd12](#pd12) is the sampled state posterior. The kept sweep-end orders give every fit's consensus birth order (each sample's mean number of predecessors, its mean position), which the joint read ([pd13](#pd13)) uses, and in the full fit only each pair's order counts, from which the release orientation log odds log P̂(p before c) − log P̂(c before p), counts smoothed by half ([pd06](#pd06)).
 
 Each move is incremental: a sample's own rows are binned by their later-born named parent, and for each child naming it only that child's rows naming it are visited; Z_c without them is the maintained Z_c minus their weight unless that keeps less than `cancellation_guard` of Z_c, when it is recomputed exactly. The N insertion weights come from one linear scan of ratios each at most 1, with no exponential or logarithm; every Z_c is recomputed exactly at each sweep end. Weights stay linear relative to the child's best always-admissible row; a row more than `max_weight_span` above it raises the reference. The full fit's raised references and guarded recomputes are recorded in the product's `birth_order` record. Above about 1,345 nats of margin P̂(M0) underflows to 0 and M0's log evidence reports as −inf; no decision changes.
 
@@ -980,17 +976,6 @@ Parameters by name: none (the greedy repair's pass budget is removed).
 
 Cost and scope: O(N + edges) per round, at most N rounds.
 
-<a id="pd14"></a>
-## pd14 M0 prior sensitivity
-
-Reselect the full-data birth-order posterior under each declared M0 sensitivity prior, reusing the nominal prior result when equal. Do not resample the birth order. Require agreement for an M0 state and its exact graph configuration at release; a sensitivity veto has explicit status precedence. Resampled fits do not repeat this prior analysis.
-
-Implementation: [science/pedigree/decision.py](../../haplotype_reconstruction/science/pedigree/decision.py).
-
-Parameters by name: `prior_sensitivity`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
-
-Cost and scope: O(A). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
-
 <a id="pd15"></a>
 ## pd15 Informative units
 
@@ -1016,22 +1001,25 @@ Cost and scope: O(H A + H N² (PD07) + (H + R)(birth-order fit, [pd08](#pd08)) +
 <a id="pd17"></a>
 ## pd17 Tier reach and the material statement
 
-The reach record states U, the resampled units and the cut values of the [material regimes](#material-units): whether Tier B is assessed (U >= `assessable_morgans`), with which thresholds, and whether Tier A is (U >= `tier_a_morgans` in the standard band). The precheck refuses fewer than three samples only. Before a genome-wide run the command line warns when the configured working map of the analysed contigs (their configured lengths on the run map) lies below a cut; the informative material is measured after painting and is at most that. Reach is a material statement, not a released pedigree call.
+The reach record states U, the resampled units and the cut values of the [material regimes](#material-units): whether Tier B is assessed (U >= `assessable_morgans`) and which material regime applies. The precheck refuses fewer than three samples only. Before a genome-wide run the command line warns when the configured working map of the analysed contigs (their configured lengths on the run map) lies below a cut; the informative material is measured after painting and is at most that. Reach is a material statement, not a released pedigree call.
 
 Implementation: [science/pedigree/regimes.py](../../haplotype_reconstruction/science/pedigree/regimes.py), [science/pedigree/run.py](../../haplotype_reconstruction/science/pedigree/run.py).
 
-Parameters by name: `assessable_morgans`, `standard_morgans`, `tier_a_morgans`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `assessable_morgans`, `standard_morgans`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(B) over the prepared layouts. These terms describe the unit's work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="pd18"></a>
-## pd18 Tier A/B state and exact-configuration release
+## pd18 Tier B state and exact-configuration release
 
-Test state support and informative units first, including M0 prior agreement. Require at least one identified named parent for a non-M0 state. Test parent stability and orientation separately; exact configurations additionally require local/graph agreement, configuration support and prior agreement. All fraction thresholds are inclusive. Preserve status precedence for prior veto, no stable parent, insufficient state support, graph conflict, orientation and identity ambiguity.
+Test state support and informative units first. Require at least one identified named parent for M1 and M2.
+Test parent stability and orientation separately. Exact configurations also require local and graph agreement
+and configuration support. All fraction thresholds are inclusive. The status distinguishes eligibility,
+no stable parent, insufficient state support, graph conflict, unresolved orientation and unresolved identity.
 
 Implementation: [science/pedigree/release.py](../../haplotype_reconstruction/science/pedigree/release.py).
 
-Parameters by name: `tier_b`, `tier_a`, `minimum_informative_units`, `orientation_reversal_probability`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `tier_b`, `low_bootstrap`, `low_leave_one_out`, `minimum_informative_units`, `orientation_reversal_probability`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -1071,8 +1059,8 @@ Cost and scope: O(rows log rows); O(A log A). These terms describe the unit’s 
 <a id="pd22"></a>
 ## pd22 Full-marker count release (boundary unit; file outside area list)
 
-Score every candidate of unresolved/count-only Tier-B targets. Exclude a candidate only when its score is certifiable
-and reaches the threshold. Reject threshold-straddling intervals on certifiable dyads. Remove compatible reverse directions already supported by nonwithheld outgoing edges. Release a count only with complete evidence, sufficient units, no graph conflict, at most one survivor, agreement among survivors/supported/complete parents and no guard-withheld dependency. Keep resampling fractions unchanged and label the distinct exclusion-based release evidence.
+Score every candidate of unresolved/count-only Tier-B targets. The family-wise level `alpha` is `RELEASE_ERROR`.
+Exclude a candidate only when its score is certifiable and reaches the threshold. Reject threshold-straddling intervals on certifiable dyads. Remove compatible reverse directions already supported by nonwithheld outgoing edges. Release a count only with complete evidence, sufficient units, no graph conflict, at most one survivor, agreement among survivors/supported/complete parents and no guard-withheld dependency. Keep resampling fractions unchanged and label the distinct exclusion-based release evidence.
 
 Implementation: [science/pedigree/count.py](../../haplotype_reconstruction/science/pedigree/count.py), [science/pedigree/run.py](../../haplotype_reconstruction/science/pedigree/run.py), [science/pedigree/exclusion.py](../../haplotype_reconstruction/science/pedigree/exclusion.py).
 
@@ -1090,33 +1078,118 @@ edge to c or another member. Relatedness support sets the witness's prior price;
 There is no minimum family size or different-parent cleaning rule.
 
 For each sequence let d be its FEASIBLE log likelihood minus the largest of its four process log likelihoods,
-including FEASIBLE itself, after summing each process over configured contigs. The pair margin is m = d(c,p).
-For witness w, d_par = d(w,p) and d_sib = d(c,p,w). Its full-sib prior pi is `sibship_prior` at the band of
-the smaller support of c and w, bounded by `support_bounds`; unknown support uses the lowest band.
-The price is c_w = max(0, log(pi/(1−pi))). First check each witness against the family itself: with at least one
-other witness, d_fam(w) is the median of d(c,w,w′) over its current check partners. The child's ring is all other
+including FEASIBLE itself, after summing each process over configured contigs: a clipped margin, at most 0. The pair
+margin is m = d(c,p).
+For witness w, d_par = d(w,p) and d_sib = d(c,p,w). Its full-sib prior pi is the run's witness prior (below) at
+s_w, the smaller relatedness support of c and w (unknown support reads as 0).
+The price is c_w = max(0, log(pi/(1−pi))): 0 for a share of at most 1/2, and finite, since every share is below 1
+(below). First check each witness against the family itself: with at least one other witness, d_fam(w) is the median of the clipped margins
+d(c,w,w′) over its current check partners. The child's ring is all other
 relatedness-family members in sorted identifier order, cyclically. Select the next `sibship_check_partners` after w
 on that fixed ring, then keep only the edge's current witnesses; do not refill the window after filtering. With no
 retained partner, the witness is not checked. At most P+2 family members give exactly the all-partner check. For an even count use the mean of
-the two middle values. If d_fam(w) <= −c_w, set the witness aside under both hypotheses, contribute zero and count
-it in `set_aside`. A single witness has no family check. Otherwise the contribution is
-`v_w = max(d_par, −c_w) − max(d_sib, −c_w)`. Either hypothesis can set a witness aside at its prior penalty.
+the two middle values. If d_fam(w) < −c_w, set the witness aside under both hypotheses, contribute zero and count
+it in `set_aside`. The comparison is strict: a check exactly at −c_w keeps the witness. A single witness has no family
+check. Otherwise the contribution is `v_w = max(d_par, −c_w) − max(d_sib, −c_w)`. Either hypothesis can set a witness
+aside at its prior penalty: a witness with both d_par and d_sib at or below −c_w contributes zero and is also counted
+in `set_aside`.
+
+The zero price is a policy, stated here literally. At c_w = 0 the PD23 score of a witness is suppressed: v_w =
+max(d_par, 0) − max(d_sib, 0) = 0 for every witness, since both margins are at most 0. A witness with d_fam < 0 is set
+aside by the family check; a witness with d_fam = 0 (no clipped evidence against it, including one whose trios give
+exact signed zeros) passes the family check and is counted in `set_aside` only by the second condition (both margins
+at or below 0). It stays a witness of the transmission vote ([PD29](#pd29)), which applies the family check alone.
+
 The final score is `Lambda = m + sum(v_w)`, in nats. This sum combines profile likelihood ratios of separate
 sequences; witnesses share c and p and are dependent. It has no posterior-odds interpretation. The
-`withholding_score` of log(1000) nats is calibrated on known-truth designs including three-quarter siblings.
+`withholding_score` uses `RELEASE_LOG_ODDS` (ln 999). The former cutoff of ln 1000 was calibrated on known-truth
+designs including three-quarter siblings.
 
 Withhold below `−withholding_score`. A retained edge has `family` evidence above the positive score threshold,
 and `pair_only` evidence otherwise. An edge without witnesses and with zero pair margin is `untested`;
-a nonzero pair margin is tested even without a family. The support bands (`support_bounds` 0.5 and 0.75) read the
-relatedness members' Morgan-weighted support ([RL17](relatedness.md#rl17)); their priors (`sibship_prior`
-0.67, 0.96, 0.99) price 0.71, 3.18 and 4.60 nats. They are the full-sib shares of the guard's own witness occurrences
-(each priced once per vote) pooled over three known-truth simulation sets (4,159 occurrences in 73 runs; run-bootstrap
-intervals 0.54-0.79, 0.91-0.98 and 0.97-1.00, the re-check band); no guard, edge, state or count decision changed under
-any held-out table. The shares depend on the design mix and on material: runs below 9.5 Morgans of family-site
-material measure 0.38, 0.74 and 0.945, so low-material runs are priced above their measured shares.
-A single witness cannot withhold while the pair margin is above
-`−(withholding_score − top price)`, where the top price is log(0.99/0.01) = 4.60, i.e. −2.31 nats. Two top-band
-witnesses can still withhold. The sibling-guard table reports final witnesses, set-aside/against/supporting counts,
+a nonzero pair margin is tested even without a family. A single witness cannot withhold while the pair margin is
+above `−(withholding_score − c_w)`; several witnesses can.
+
+**The witness prior.** pi is estimated in every guard pass from that pass's family checks; nothing in it is fitted
+on known truth. Each (child, witness) pair with at least one current check partner in some edge is one checked pair.
+Its signed margin y is the median, over the union of its partners in those edges, of the signed (unclipped) margins
+FEASIBLE minus the best of FS-like, D2-like and NEVER for (c, w, w′) after summing contigs. This differs from the
+edge's family check d_fam, the median of the clipped margins over the edge's own partners: two partners at +24 and −2
+nats give y = +11 for the prior and d_fam = −1 for the check. Its support is s_w; a signed margin of exactly 0 carries
+no evidence and is left out. Read as the log likelihood ratio of "w is a full sib of c" against "w is not" (a working
+proxy: the median against the best alternative process, with a trio entering several pairs), the pair is a full sib
+with posterior r = sigmoid(y + logit pi); the fitted shares and expected passes carry that qualification. pi is a
+non-decreasing step function of support
+([science/pedigree/sibship.py](../../haplotype_reconstruction/science/pedigree/sibship.py)):
+
+- its blocks are the level sets of the isotonic (pool-adjacent-violators) regression of the checks' signs (y > 0) on
+  support, equal supports pooled first;
+- within a block, pi is the fixed point pi = (sum r_i + 1) / (n + 2): the expectation-maximisation fixed point of the
+  two-class mixture under the rule of succession (the posterior mode under a Beta(2, 2) prior, so a block of n
+  checks lies in [1/(n + 2), (n + 1)/(n + 2)] and the price stays finite);
+- adjacent blocks whose shares then decrease are pooled and refitted, so pi never decreases with support.
+
+A block applies from its lowest support up to the next block's (the first block also below it). Where blocks exist
+the prior is a run-level share, not each witness's own posterior, which would remove the cap on a witness's vote. The
+guard record keeps the final pass's blocks (support range, checked pairs, expected passes, share), published in the
+pedigree summary's `sibling_guard`. The fit uses the target family's own checks too (empirical Bayes), and its
+blocks are specific to the retained edges of each pass, so a withdrawal can move the prices of a later pass.
+
+**No nonzero signed check.** When the run has no checked pair, or every checked pair's signed median is exactly 0,
+there is no block, and the witness's share comes from its relatedness support s_w, the smaller of c's and w's
+`member_support` ([relatedness](relatedness.md)). That support is the Morgan-weighted share of the relatedness
+stage's U support units (`support_units`, consecutive 1-Morgan pieces of the family sites' working map) on which the
+family is the sample's best placement: a frequency, not a posterior probability of membership. It enters through the
+rule of succession the blocks use, with s_w U a weighted pseudo-count of placing units out of U:
+
+pi = (s_w U + 1) / (U + 2),
+
+a working prior in [1/(U + 2), (U + 1)/(U + 2)]. The price is 0 at or below a support of 1/2 and at most ln(U + 1),
+reached at a support of 1, so the vote stays capped as for a block of U checks; with no support units (U = 0) the
+share is 1/2 and the price 0. Against the 4.32 benchmark it is conservative: the witnesses' full-sib share was at
+least 0.987 in every support band.
+
+The cap ln(U + 1) on one witness's vote is a chosen policy: placement in the relatedness family and full-sib identity
+are different events, so the support is a working stand-in, and the price stays within the range a block of U checks
+could reach rather than a constant fitted on known truth (as in 4.17). U counts the occupied support units, including
+any of zero working length. It limits the lone-witness safeguard where the run supplies no check. In a constructed case with a pair margin
+of −5 nats and one unchecked witness at support 0.9 with d_par = −4 and d_sib = 0, a single witness withholds only
+when its price exceeds `withholding_score` − 5 = 1.91 nats (a share above 0.871, at support 0.9 U ≥ 26): with U = 15,
+as on most simulated 4.32 designs, the price is 1.76 and the edge is kept at −6.76, 0.149 nats short; with U = 42, as
+on TroMau, the price is 2.01 and it is withheld at −7.01; at support 1 it is withheld for U = 15 too (price ln 16 =
+2.77, −7.77). A price of 0 kept it at −5. In the replays of the simulated designs every hypothetical full- or half-sib-as-parent
+candidate (6,558) was withheld by its pair margin alone (median −400 to −1,000 nats; the closest −8.3), so on those
+designs the witness term would decide only near the pair-margin boundary.
+
+The support is used only when the run supplies no check. Where blocks exist they replace it at every support, also
+where a block's share is at most 1/2 (price 0): the run's own checks then say that witnesses at that support are not
+reliably full sibs, which must be able to lower the price. A witness in such a block, alone or with set-aside
+partners, therefore has no PD23 vote; this reduced protection is deliberate.
+
+It replaces the 4.17 calibration (shares 0.67, 0.96 and 0.99 in support bands cut at 0.5 and 0.75, fitted on known
+truth). On the 4.32 benchmark the witnesses' full-sib shares by those bands were 0.987, 0.993 and 1.000 (8,470
+occurrences), far from the calibration. Validation on the 31 simulated 4.32 runs (lab433
+`opus_priors`, `opus_impl3`):
+
+- the family check passes 0 of 30 checked non-sibs and 8,253 of 8,303 full sibs;
+- the estimate is one block at 0.973-0.998 on most designs (prices 3.6-6.1 nats) and two blocks at 0.76-0.99 on
+  famhsd and d3p_f1e3. On the contaminated long-read design (adq), six blocks at 0.22-0.94 are conservative against
+  the truth (0.96). bc8 and bc82 have no checked pair, so each witness is priced by the rule of succession on its
+  support (U = 15): 5 of bc8's 15 witness slots above 0, at most 0.94 nats, and 4 of bc82's 12, at most 0.33 (the
+  4.17 bands priced them at 0.71-3.18 nats), with no score below 0; bc83 has four failing checks (one block, 0.17,
+  price 0);
+- no guard decision changed on the 25 runs with a guard (2,450 pre-guard edges, none withheld before or after);
+- all 6,558 hypothetical full- and half-sib-as-parent edges stay withheld, on their pair margins alone;
+- the transmission vote's witnesses ([PD29](#pd29)) pass the same check at the same prices. They change only on adq,
+  where the lower prices set aside true sibs whose own checks fail under contamination: of 9 true edges, 5 lose the
+  test (untested) and 4 keep two or three witnesses and stay kept. No decision changed among the recomputed tests,
+  but the vote's coverage fell there (34 to 29 tested edges).
+
+On TroMau, support carries information: two blocks, 0.27 for supports 0.05-0.71 (price 0) and 0.98 from 0.95 (price
+4.14), where the 4.17 bands priced 0.71 below support 0.5 and 3.18 below 0.75. None of its 68 edges is withheld
+either way.
+
+The sibling-guard table reports final witnesses, set-aside/against/supporting counts,
 pair/family/total score, final evidence call, irreversible call, withdrawal iteration and pair/family basis.
 A witness is against below −1 nat and supporting above +1 nat. Set-aside counts include a contradicted family
 check or both hypothesis margins at or below minus its price. Withholding basis is `pair` when the pair margin
@@ -1141,7 +1214,7 @@ when no parent is released. Existing guard-withheld status texts are retained.
 
 Implementation: [science/pedigree/guard.py](../../haplotype_reconstruction/science/pedigree/guard.py).
 
-Parameters by name: `withholding_score`, `sibship_prior`, `support_bounds`, `sibship_check_partners`. Values and rationale are in the
+Parameters by name: `withholding_score`, `sibship_check_partners`. Values and rationale are in the
 [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: linked cleaning uses retained-edge adjacency; ring checks take O(E · f · P) per pass.
@@ -1252,18 +1325,18 @@ an N²-by-B observation array.
 
 **Limits.** The pedigree stage cannot assign parents in a cross with many unrelated founders and few offspring per founder. It works from reconstructed founder haplotypes, which require many offspring per founder. In such a cross it leaves every sample without an assigned parent, including samples whose parents are sequenced.
 
-This score combines profile likelihood ratios on scheduled paintings with calibrated witness priors.
+This score combines profile likelihood ratios on scheduled paintings with the run's estimated witness priors.
 Witnesses are dependent, and the score is not a posterior probability. Bin resolution, painting errors and cohort
 representation affect the evidence. Feasibility alone
 does not establish direction or parenthood. Relatives masked by shared founder classes without informative
 sibship evidence can remain released as `pair_only`; the model reports that limit. Direction,
-resampling, release tiers and the genotype exclusion evidence for count release retain their own definitions.
+resampling, release rules and the genotype exclusion evidence for count release retain their own definitions.
 
 Implementation: [science/pedigree/relationship.py](../../haplotype_reconstruction/science/pedigree/relationship.py),
 [stages/pedigree/relationship.py](../../haplotype_reconstruction/stages/pedigree/relationship.py).
 
 Parameters by name: `failure_region_rate`, `failure_region_length`, `isolated_error`, `withholding_score`,
-`sibship_prior`, `support_bounds`, `reference_triples`, `sibship_check_partners`, `relationship_sequence_chunk`,
+`reference_triples`, `sibship_check_partners`, `relationship_sequence_chunk`,
 `bootstrap_seed`. Values, units and rationale are in the
 [generated parameter reference](../reference/parameters.md).
 
@@ -1276,8 +1349,10 @@ O(N² B) and reference trios O(K_ref B) per component. Sequence kernels parallel
 
 After the sibling guard's fixed point ([PD23](#pd23)), every Tier B edge p -> c the guard retains receives one more
 vote. Its family is c plus witnesses: the guard's tested members of c's relatedness family (members linked by a
-retained edge to c or another member removed), minus members failing the guard's family check (the median trio
-sib-feasibility margin of (c, w, w') over w's ring partners at or below w's price), minus members with a retained
+retained edge to c or another member removed), minus members failing the guard's family check (the median of the
+clipped trio sib-feasibility margins of (c, w, w') over w's ring partners strictly below minus w's price under the
+guard's witness prior of the final pass, [PD23](#pd23); a check exactly at minus the price, such as a zero check at a
+zero price, keeps the witness), minus members with a retained
 parent other than p or a retained parent of c. The guard's other set-aside condition (both of its hypothesis margins
 at or below the price) is not applied: it depends on p, the hypothesis under test, and it removes the witnesses whose
 failure exposes a grandparent. At most `maximum_witnesses` witnesses are kept, by relatedness member support
@@ -1315,10 +1390,33 @@ emission is positive: a hypothesis needing a wrong label is penalised, never exc
 emissions; their dependence along the chain is not modelled. Bins without both labels emit 1. A witness may instead be a half child of latent 0 or of latent
 1 (one homologue through a meiotic selector over that diploid's homologues, the other a free founder mosaic under
 the same law, summed), a direct observation of a latent diploid (a sequenced parent of the family; under PAR only
-latent 1) or an outsider explained by its own mosaic, each at log prior ln(`role_prior`), a child at
-ln(1 - 5 `role_prior`); c is always a child. Roles are refitted in each segment. The role prior alone thus charges at
-most ln((1 - 5 rho) / rho) = 4.55 nats per segment for a witness that is not a full sib; that bounds the prior only:
-the decision rests on l_PAR - l_ALT, to which several contaminating witnesses contribute together.
+latent 1) or an outsider explained by its own mosaic, each at log prior ln(rho_u), a child at ln(1 - 5 rho_u); c is
+always a child. Under PAR the direct observation of latent 0 is excluded (latent 0 is p), so the roles PAR allows
+carry 4 rho_u + (1 - 5 rho_u) = 1 - rho_u: the weights are common to the three models, the excluded role having zero
+likelihood, and are not renormalised within PAR. Roles are refitted in each segment. The role prior has no number of
+its own: it is derived from the segment's length and the declared failure law. Under a working prior, eps(L_u) is the
+mass of the five escape (non-child) roles, rho_u = eps(L_u) / 5 each, with eps(L_u) the [PD28](#pd28)
+painting-failure probability of the segment's length (the same eps that caps the segment's log odds below): a true
+full sib's segment would take a non-child role only through a painting failure, spread evenly over the five non-child
+explanations, so the child role keeps 1 - eps. It is a prior, not a failure detector: the fit chooses a non-child role
+whenever that explains a witness's segment better by more than the log-prior difference, with or without an actual
+painting failure. The weights are computed in log space from the failure law, ln(1 - 5 rho_u) = ln(1 - eps) = -a and
+ln eps = ln(-expm1(-a)) with a = ln(1 + lambda l) + lambda L_u (lambda the failure rate, l the mean failure length),
+so they stay finite where eps itself rounds to 0 or 1, within the representable range of lambda L_u. The relationship parameters require the stationary failure
+probability lambda l / (1 + lambda l) to lie strictly inside (0, 1) in floating point, which keeps eps(L) above 0 for
+every segment length; at a rate whose eps(L) rounds to 1 (lambda L far above 1), the segment's robust vote is 0. For a
+1-Morgan segment eps = 0.182 and rho = 0.0363 (0.0098 at 0.25 Morgans, 0.0443 at 1.25). The role prior alone thus
+charges at most ln((1 - 5 rho) / rho) per segment for a witness that is not a full sib: 3.11 nats at 1 Morgan. That
+bounds the prior only: the decision rests on l_PAR - l_ALT, to which several contaminating witnesses contribute
+together. The former constant 0.01 (4.55 nats) was fixed before the 4.19 held-out runs. Refitted on 22 simulated 4.32
+runs (1,614 tested edges, segments of 0.59-1.13 Morgans, rho 0.022-0.041), no decision changed against 0.01 or against
+0.0363 for every segment; both double grandparents stay withheld (-19.2 and -12.6 nats), the weakest true edge scores
+10.4 (12.6 at 0.01). A per-run estimate of the role shares was tried and rejected: its classification EM drifts down
+20-50 % per iteration without settling, at two to four times the test's cost. On these matched replays the statistic
+was insensitive to the role prior: 89.8 % of 20,952 segment differences d_u on the 4.32 benchmark exceed 4 nats in
+magnitude, where the robust log odds is already near its 2.30-nat cap (2.14 at 4 nats). That saturation describes the
+response of differences that are already large; it leaves open a change in which alternative (REL or UNR) is chosen
+and edges near the threshold.
 
 **Half children, and why roles stay per segment.** Without the half-child role, a half sib of c through the other
 parent is a full child under UNR in every segment, its foreign homologue absorbed by the spare homologue of UNR's free
@@ -1353,8 +1451,8 @@ interchangeable).
 With d_u = l_PAR,u - l_ALT,u, ALT the better of REL and UNR summed over the edge's segments, the statistic is the
 sum of PD06's robust per-unit log odds of d_u with the PD28 painting-failure probability of the segment's length
 (0.182 and a cap of 2.30 nats for 1 Morgan; shorter segments have larger caps). The edge is withheld when the
-statistic is below -`withholding_score` (the guard's, ln 1000). A withheld edge has the guard's consequences (calls
-of the child unresolved in both tiers, count bounds [survivors, 2]); its vote is `call = withheld`,
+statistic is below -`withholding_score` (the guard's: `RELEASE_LOG_ODDS` = ln 999). A withheld edge has the guard's consequences (calls
+of the child unresolved in Tier B, count bounds [survivors, 2]); its vote is `call = withheld`,
 `withholding_basis = transmission`, `withdrawal_iteration` one more than the guard's passes. The vote runs once:
 the guard's cleaning is not recomputed after it, and no fixed point is sought. The sibling-guard table publishes
 `transmission_call` (kept, withheld, untested; empty on guard-withheld edges), the witness and segment counts, the
@@ -1393,7 +1491,7 @@ Implementation: [science/pedigree/family_transmission.py](../../haplotype_recons
 [stages/pedigree/family_transmission.py](../../haplotype_reconstruction/stages/pedigree/family_transmission.py),
 [science/pedigree/run.py](../../haplotype_reconstruction/science/pedigree/run.py).
 
-Parameters by name: `role_prior`, `minimum_witnesses`, `maximum_witnesses`, `maximum_iterations`, `start_rounds`,
+Parameters by name: `minimum_witnesses`, `maximum_witnesses`, `maximum_iterations`, `start_rounds`,
 `random_starts`, `mismatch_probability`, `transmission_switch_floor`, `failure_region_rate`, `failure_region_length`,
 `withholding_score`, `unit_morgans`, `tail_morgans`. Values and rationale are in the
 [generated parameter reference](../reference/parameters.md).
@@ -1484,9 +1582,9 @@ work runs as independent tasks after the guard's fixed point and is not checkpoi
 
 **Relative proxy contrasts of released edges:** see [PD26](#pd26).
 
-<a id="release-tiers"></a>
+<a id="release-tier"></a>
 
-**Release tiers:** see [PD18](#pd18).
+**Release tier:** see [PD18](#pd18).
 
 <a id="released-parent-order-release-22"></a>
 

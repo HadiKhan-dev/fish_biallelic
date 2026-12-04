@@ -102,11 +102,9 @@ def render() -> str:
         "",
     ]
     out += [
-        "Pedigree regime variations: nonstandard view tables append `regime` "
-        "(`low_material` or `not_assessable`). Low-material support columns replace "
-        "`loco` with `lobo`, and `informative_contig_count` becomes `informative_block_count`. "
-        "The block table is published only for nonstandard regimes (empty for not assessable). "
-        "Tier A tables are empty in both nonstandard regimes. Standard tables retain their released columns.",
+        "Pedigree tables in the low-material and not-assessable regimes append `regime`. "
+        "Both assessable regimes report leave-one-unit-out (`lobo`) support and `informative_unit_count`. "
+        "The block table lists the pieces of material units and is empty in the not-assessable regime.",
         "",
     ]
     for path, constant, names, meanings in columns():
@@ -133,8 +131,6 @@ def render() -> str:
         if path.stem == "pedigree" and constant in (
             "TIER_B_RELATIONSHIPS_COLUMNS",
             "TIER_B_PARTIAL_RELATIONSHIPS_COLUMNS",
-            "TIER_A_RELATIONSHIPS_COLUMNS",
-            "TIER_A_PARTIAL_RELATIONSHIPS_COLUMNS",
             "COMPLETE_RELATIONSHIPS_COLUMNS",
             "TIER_B_CANDIDATE_SETS_COLUMNS",
         ):

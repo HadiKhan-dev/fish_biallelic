@@ -1,5 +1,177 @@
 # Changelog
 
+## 4.33.0 (4 December 2026)
+
+4.33 rationalises the pedigree decisions (model audit, section G):
+- one release tier instead of two;
+- every log-odds cut-off of the pedigree, and the relatedness family filter, on the release budget of 4.32;
+- two inert mechanisms removed;
+- the two fixed priors of the sibling guard and the family transmission test replaced: one estimated from each run,
+  one derived from the declared painting-failure law.
+
+Every decision was tested against known truth where it acts, on the 31 simulated designs of the 4.32 benchmark, with
+whole-pipeline replays that changed one setting at a time. The replays are deterministic (a control run reproduced
+4.32's pedigree outputs byte for byte), so each change's effect is exact.
+
+On the release benchmark against 4.32 every released result is unchanged:
+- 30 simulated designs: founder alleles, genotypes, phase, crossovers and every released parent edge (2,386 correct,
+  576 missing, 1 wrong, as in 4.32);
+- TroMau: 66 released edges, the same edge set, 830 crossovers and the same map.
+
+The single tier and the budget cut-offs ran end to end on every design. The two prior replacements act only inside
+the sibling guard and the transmission test. They were replayed on the guard inputs of every design (2,518 edges, no
+call changed) and run end to end on eleven designs: the three backcross seeds (two of them with no family
+check), the two stretch designs and six others. The design with 24 founder haplotypes is still running; 4.32
+released no edge there.
+
+What changes is what the pipeline no longer computes or claims: Tier A, the sensitivity fits and the two fitted
+constants. The pedigree stage takes 15 % less CPU (42.8 → 36.4 CPU-hours over the 30 designs).
+
+- **One release tier.** Tier A (configuration, parent and leave-one-out stability 0.95 / 0.95 / 0.95, assessed only
+  from 12 Morgans) is removed from:
+  - the computation and the records;
+  - the sibling guard and the map-scale veto;
+  - the reports and the documentation (`tier_a_relationships.csv` and `tier_a_partial_relationships.csv` are no
+    longer written).
+
+  Tier B is the one release, at its 4.32 levels: configuration and parent bootstrap 0.7 and leave-one-unit-out 0.8
+  from 12 working Morgans, 0.95 / 0.95 / 1.0 from 5 to 12 Morgans, not assessable below 5. The 5- and 12-Morgan cuts
+  are documented as material limits motivated by what the material can separate: a full sib mimics a parent in up
+  to 5.6 working Morgans, a grandparent in 6.2, a double grandparent in 11.3. On the simulated designs Tier A
+  released 1,076 children, all of them also released by Tier B; Tier B released about 2,400 edges with one wrong
+  (0.04 %, inside the budget). [Methods](docs/methods/pedigree.md)
+- **Cut-offs on the budget.** `RELEASE_LOG_ODDS` (ln 999 = 6.907 nats, the 0.1 % budget as log odds) replaces:
+  - ln 49 for the orientation of a released edge;
+  - ln 1000 for the sibling guard's withholding score and the family transmission vote;
+  - 10 nats for the map-scale guard and for the relatedness family filter.
+
+  `RELEASE_ERROR` replaces 0.01 as the exclusion test's family-wise level. These are cut-offs on decision statistics
+  (smoothed birth-order counts, profiled and composite contrasts, an e-value), not calibrated posteriors. Replays
+  changing each one gave byte-identical pedigree outputs on the designs tested (orientation: five designs;
+  relatedness: two).
+
+  The released orientation odds come from smoothed counts of the full fit's kept birth-order sweeps, so they are at
+  most ln(2S + 1) with S sweeps. The settings therefore refuse fewer than 499 kept sweeps.
+  [Methods](docs/methods/release.md)
+- **Removed: the M0 contamination mixture** (each M1 and M2 likelihood mixed with the child's M0 likelihood at 0.02)
+  **and the prior-sensitivity fits** (a released M0 had to survive two further state priors). Replays at mixture
+  weights 0.005 and 0.05, and with the sensitivity triple removed, gave byte-identical outputs on the designs tested.
+  Both could still matter in an edge case the independent review constructed:
+  - without the mixture, a configuration with a zero-likelihood unit drops out instead of being floored at
+    M0 + ln 0.02;
+  - without the sensitivity fits, an M0 call that leads M1 by less than ln 1.5 nats can be released.
+- **The sibling guard's witness prior is estimated from each run.** It was a constant fitted on known truth in 4.17:
+  full-sib shares 0.67, 0.96 and 0.99 in relatedness-support bands cut at 0.5 and 0.75. The truth on the 4.32
+  benchmark was 0.987, 0.993 and 1.000 (8,470 witness occurrences).
+  - *The estimate:* in each guard pass, the share is fitted from that pass's own family checks, as an isotonic
+    (pool-adjacent-violators) step function of support. Each block's share is the fixed point of a two-class mixture
+    under the rule of succession, so it never decreases with support and its price stays finite.
+  - *With no informative check in the run:* each witness's share is the rule of succession on its relatedness
+    support, (sU + 1)/(U + 2) over the U support units, so one unchecked witness's vote is capped at ln(U + 1).
+  - *Validation on the 31 simulated runs:* the family check passed 0 of 30 checked non-sibs and 8,253 of 8,303 full
+    sibs. No guard decision changed (2,450 pre-guard edges on 25 runs, and TroMau). All 6,558 hypothetical full- and
+    half-sib-as-parent edges stay withheld, on their pair margins alone.
+  - *What changes in the reports:* on the contaminated long-read design the lower estimated prices set aside true
+    sibs whose own checks fail under contamination, and 5 of 9 true edges lose the transmission test (untested; none
+    was withheld). The `relationship_basis` of some released children changes between `pair_only` and `family` (14
+    and 17 children on two clean designs, 2 and 3 on the stretch designs, 3 on the contaminated one), with the same
+    parents.
+
+  [Methods](docs/methods/pedigree.md#pd23)
+- **The transmission test's role prior is derived, not fixed.** It was a constant 0.01 per non-child role, fixed
+  before the 4.19 held-out runs. Each segment's prior is now eps(L)/5, where eps(L) is the PD28 painting-failure
+  probability of the segment's length under the declared failure law (0.0363 for a 1-Morgan segment). It is
+  computed in log space, and the parameters it reads must lie in their valid range. Refitted on 22 simulated runs
+  (1,614 tested edges), no decision changed. A per-run estimate of the role shares was tried and rejected: its EM did
+  not settle. [Methods](docs/methods/pedigree.md#pd29)
+- **Records and reports.**
+  - The pedigree record is schema 11; older products are refused with a clear error, and a run must use a fresh
+    root.
+  - A report family republished into a used folder retires the files its previous receipt listed that are no longer
+    written.
+  - Unreleased complete-view guesses can change: on two low-material F3 designs, one child each, all of them truly
+    M0 and already sib-confused. Some unresolved reason texts also change.
+- **Tested and not adopted** (evidence in the lab record):
+  - *A single tier from a calibrated configuration posterior.* The pipeline's own configuration posterior is
+    overconfident: 5 to 7 % of the calls it claims at 0.999 are wrong on the clean designs, with and without the M0
+    mixture.
+    - Raising the genetic evidence to one learning rate per run, estimated from the scatter of the per-unit
+      evidence, released 1,592 children with one wrong on 25 clean designs (Tier B: 1,609 with one).
+    - On the stress designs it released only 11 (one wrong) against Tier B's 139, withholding every correct edge of
+      the contaminated long-read design.
+    - The independent review found the estimator's justification approximate, the probability over unnameable and
+      omitted candidates undefined, and the evidence too thin for a 0.1 % claim.
+    - It stays a candidate for a later release, to be tested as a shadow calculation on new seeds.
+  - *The release budget applied to the resampling fractions* (bootstrap 0.999, every leave-one-out fit agreeing):
+    every correct edge of the contaminated long-read design was withheld (33 to 0). A resampling fraction is a
+    stability statistic, not a probability.
+  - *Removing the pair-level failure probability (0.02) of the direction model.* Every edge was unchanged on 28
+    designs (two boundary flips in the direction statistic). The review constructed a consistently reversed true
+    edge that, without that floor, is dropped from a loop or released backwards at full stability. The principled
+    replacement is an estimated reversal component, not zero, so the change waits for 4.34.
+  - *Removing the minimum-unit gates.* Every edge was unchanged on 28 designs. But it makes new decisions reachable:
+    an edge exposed on 2 of 14 units released at bootstrap 0.90, and a count released from one informative unit. It
+    waits for 4.34 with truth checks on sparse exposure.
+  - *Other alternatives:*
+    - a per-child test across material units: too few units, six on the TroMau-like designs;
+    - the exclusion certificate for claims that a child has no (other) sequenced parent: no power at these depths;
+    - a second-degree relative alternative: it does not separate a double grandparent from a parent with this
+      material;
+    - a wider candidate screen (150 nats): right releases lost, wrong ones kept.
+- **Known limits, located.**
+  - *A double grandparent can be released as a parent.* A sequenced founder that is the grandparent through both
+    unsequenced parents of a child (the shape of the TroMau cross) can be released as its one parent at low material
+    and depth: one released edge in the benchmark.
+  - *A true parent can be dropped on stress designs.* On designs with sample-specific stretches or foreign reads, the
+    candidate screen can drop a true parent, and Tier B then releases too few parents: 9 children on three stress
+    designs.
+
+  Both are model failures (no relative alternative in the configuration space; parent evidence lost in one or two
+  units), not release thresholds. The mismatch floor of the direction model (0.01) stays a declared constant, to be
+  estimated per run.
+- Cost: the pedigree stage takes 15 % less CPU on the benchmark (42.8 → 36.4 CPU-hours over 30 designs) without the
+  Tier A fits and the sensitivity fits. Earlier stages run the same code; their CPU differs by node and load only.
+
+### Standing designs against 4.32
+
+| Design | Founder allele errors | Sample genotype errors | Genotypes released (%) | Phased share (%) | Phase switch errors (long) | Correct parent edges (missing) |
+|---|---|---|---|---|---|---|
+| Clean long-read half-sib control | 21,263 → 21,263 | 11,514 → 11,514 | 99.48 → 99.48 | 99.9 → 99.9 | 8 (4) → 8 (4) | 98 (0) → 98 (0) |
+| Long-read half-sib cross with structure and artefacts | 72,933 → 72,933 | 16,857 → 16,857 | 94.24 → 94.24 | 99.4 → 99.4 | 39 (9) → 39 (9) | 98 (0) → 98 (0) |
+| Realistic long reads, structure, artefacts; no foreign reads | 73,568 → 73,568 | 4,247 → 4,247 | 98.89 → 98.89 | 99.7 → 99.7 | 16 (9) → 16 (9) | 98 (0) → 98 (0) |
+| The same with 0.03 % foreign reads | 79,170 → 79,170 | 4,558 → 4,558 | 98.84 → 98.84 | 99.7 → 99.7 | 54 (7) → 54 (7) | 98 (0) → 98 (0) |
+| The same with 0.1 % foreign reads | 76,469 → 76,469 | 5,235 → 5,235 | 98.69 → 98.69 | 99.7 → 99.7 | 26 (9) → 26 (9) | 98 (0) → 98 (0) |
+| The same with 0.25 % foreign reads | 77,453 → 77,453 | 7,550 → 7,550 | 98.55 → 98.55 | 99.7 → 99.7 | 27 (6) → 27 (6) | 98 (0) → 98 (0) |
+| Long reads with 1 % foreign reads, contamination control on | 27,650 → 27,650 | 96,187 → 96,187 | 95.60 → 95.60 | 95.7 → 95.7 | 12 (12) → 12 (12) | 33 (65) → 33 (65) |
+| Clean short-read backcross control | 609 → 609 | 4,071 → 4,071 | 99.47 → 99.47 | 97.2 → 97.2 | 2 (0) → 2 (0) | 120 (0) → 120 (0) |
+| Realistic short-read TroMau-like cross | 13,173 → 13,173 | 20,427 → 20,427 | 98.08 → 98.08 | 99.7 → 99.7 | 60 (0) → 60 (0) | 120 (4) → 120 (4) |
+| The same with 0.3 % foreign reads | 13,187 → 13,187 | 21,769 → 21,769 | 97.76 → 97.76 | 99.7 → 99.7 | 83 (0) → 83 (0) | 120 (4) → 120 (4) |
+| Realistic short-read low-material F3 cross | 116,888 → 116,888 | 19,692 → 19,692 | 98.47 → 98.47 | 100.0 → 100.0 | 16 (7) → 16 (7) | none to find → none to find |
+
+### Stress designs and further seeds against 4.32
+
+| Design | Founder allele errors | Sample genotype errors | Genotypes released (%) | Phased share (%) | Phase switch errors (long) | Correct parent edges (missing) |
+|---|---|---|---|---|---|---|
+| TroMau-like cross with sample-specific stretches on 0.2 % of each homologue | 13,314 → 13,314 | 20,112 → 20,112 | 97.45 → 97.45 | 98.5 → 98.5 | 84 (0) → 84 (0) | 34 (90) → 34 (90) |
+| TroMau-like cross with sample-specific stretches on 1 % of each homologue | 13,461 → 13,461 | 18,283 → 18,283 | 95.07 → 95.07 | 99.4 → 99.4 | 11 (1) → 11 (1) | 3 (121) → 3 (121) |
+| Clean long-read half-sib control, seed 2 | 12,169 → 12,169 | 4,634 → 4,634 | 99.42 → 99.42 | 99.6 → 99.6 | 0 (0) → 0 (0) | 92 (6) → 92 (6) |
+| Clean long-read half-sib control, seed 3 | 75,113 → 75,113 | 3,265 → 3,265 | 99.58 → 99.58 | 100.0 → 100.0 | 66 (0) → 66 (0) | 98 (0) → 98 (0) |
+| Long-read half-sib cross with structure and artefacts, seed 2 | 50,355 → 50,355 | 13,898 → 13,898 | 95.58 → 95.58 | 99.5 → 99.5 | 10 (0) → 10 (0) | 98 (0) → 98 (0) |
+| Long-read half-sib cross with structure and artefacts, seed 3 | 11,141 → 11,141 | 16,030 → 16,030 | 93.95 → 93.95 | 99.4 → 99.4 | 72 (9) → 72 (9) | 98 (0) → 98 (0) |
+| Realistic long reads, no foreign reads, seed 2 | 56,081 → 56,081 | 5,059 → 5,059 | 98.90 → 98.90 | 99.8 → 99.8 | 14 (0) → 14 (0) | 98 (0) → 98 (0) |
+| Realistic long reads, no foreign reads, seed 3 | 55,152 → 55,152 | 4,674 → 4,674 | 99.01 → 99.01 | 99.7 → 99.7 | 32 (12) → 32 (12) | 98 (0) → 98 (0) |
+| Realistic long reads, no foreign reads, seed 4 | 49,369 → 49,369 | 4,686 → 4,686 | 98.87 → 98.87 | 99.3 → 99.3 | 53 (6) → 53 (6) | 98 (0) → 98 (0) |
+| Realistic long reads, no foreign reads, seed 5 | 62,077 → 62,077 | 5,881 → 5,881 | 98.89 → 98.89 | 99.8 → 99.8 | 8 (8) → 8 (8) | 98 (0) → 98 (0) |
+| Clean short-read backcross control, seed 2 | 3,253 → 3,253 | 4,159 → 4,159 | 99.61 → 99.61 | 95.9 → 95.9 | 4 (0) → 4 (0) | 120 (0) → 120 (0) |
+| Clean short-read backcross control, seed 3 | 4,489 → 4,489 | 3,722 → 3,722 | 99.62 → 99.62 | 99.2 → 99.2 | 0 (0) → 0 (0) | 120 (0) → 120 (0) |
+| Realistic short-read TroMau-like cross, seed 2 | 5,145 → 5,145 | 23,985 → 23,985 | 98.20 → 98.20 | 100.0 → 100.0 | 110 (1) → 110 (1) | 122 (2) → 122 (2) |
+| Realistic short-read TroMau-like cross, seed 3 | 20,450 → 20,450 | 24,325 → 24,325 | 98.15 → 98.15 | 99.8 → 99.8 | 84 (0) → 84 (0) | 110 (14) → 110 (14) |
+| TroMau-like cross with 0.3 % foreign reads, seed 2 | 5,067 → 5,067 | 23,696 → 23,696 | 97.90 → 97.90 | 99.7 → 99.7 | 80 (1) → 80 (1) | 118 (6) → 118 (6) |
+| Realistic short-read low-material F3 cross, seed 2 | 127,666 → 127,666 | 19,886 → 19,886 | 98.35 → 98.35 | 100.0 → 100.0 | 26 (1) → 26 (1) | none to find → none to find |
+| Realistic short-read low-material F3 cross, seed 3 | 9,816 → 9,816 | 19,659 → 19,659 | 98.39 → 98.39 | 100.0 → 100.0 | 111 (3) → 111 (3) | none to find → none to find |
+| Realistic short-read low-material F3 cross, seed 4 | 70,365 → 70,365 | 17,249 → 17,249 | 98.45 → 98.45 | 100.0 → 100.0 | 77 (13) → 77 (13) | none to find → none to find |
+| Short reads, 16 founder haplotypes, 140 samples, 2x | 49,694 → 49,694 | 38,000 → 38,000 | 60.23 → 60.23 | 99.6 → 99.6 | 182 (0) → 182 (0) | none found → none found |
+
 ## 4.32.0 (3 December 2026)
 
 4.32 puts every release on one error budget (model audit, section F). A call the user receives (a sample genotype, a

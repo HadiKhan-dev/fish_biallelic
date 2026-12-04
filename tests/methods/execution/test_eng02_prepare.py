@@ -70,28 +70,24 @@ def test_run_paths_and_memory_limit_do_not_create_directories(tmp_path):
 
 
 def test_configured_material_run_checks_exact_boundaries():
-    # Custom distinct thresholds exercise all three warning bands and exact boundary equality.
+    # Custom cuts exercise both warning bands and their inclusive lower boundaries.
     params = PedigreeParameters(
-        material=MaterialParameters(assessable_morgans=4.0, standard_morgans=10.0, tier_a_morgans=15.0)
+        material=MaterialParameters(assessable_morgans=4.0, standard_morgans=10.0)
     )
     # Below assessable: not assessable.
     w_low = run_checks(("c1",), genome_wide=True, parameters=params, configured_morgans=3.99, rate=" (5 cM/Mb rate)")
     assert len(w_low) == 1 and "not assessable" in w_low[0] and "5 cM/Mb rate" in w_low[0]
 
-    # Exact equality at assessable enters the low-material resampling band, not "not assessable".
+    # The assessable boundary enters the low-material regime.
     w_at_assess = run_checks(("c1",), genome_wide=True, parameters=params, configured_morgans=4.0)
-    assert len(w_at_assess) == 1 and "low-material resampling" in w_at_assess[0]
+    assert len(w_at_assess) == 1 and "low-material regime" in w_at_assess[0]
 
-    # Below standard: low-material resampling.
+    # Below standard, the low-material regime is still reachable.
     w_mid = run_checks(("c1",), genome_wide=True, parameters=params, configured_morgans=9.99)
-    assert len(w_mid) == 1 and "low-material resampling" in w_mid[0]
+    assert len(w_mid) == 1 and "low-material regime" in w_mid[0]
 
-    # Exact equality at standard enters Tier A band when tier_a > standard.
-    w_at_std = run_checks(("c1",), genome_wide=True, parameters=params, configured_morgans=10.0)
-    assert len(w_at_std) == 1 and "Tier A is not assessed" in w_at_std[0]
-
-    # At or above tier_a: no warning.
-    assert run_checks(("c1",), genome_wide=True, parameters=params, configured_morgans=15.0) == ()
+    # At or above the standard cut there is no warning.
+    assert run_checks(("c1",), genome_wide=True, parameters=params, configured_morgans=10.0) == ()
     assert run_checks(("c1",), genome_wide=True, parameters=params, configured_morgans=20.0) == ()
 
     # Non-genome-wide or unknown configured material emits no warning.

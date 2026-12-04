@@ -33,7 +33,7 @@ class OrderParameters:
         metadata={
             "units": "sweeps after burn-in",
             "provenance": (
-                "R4 step 2's value for every bootstrap, leave-one-unit-out and sensitivity fit, with which the "
+                "R4 step 2's value for every bootstrap and leave-one-unit-out fit, with which the "
                 "birth-order prior was gated; its Monte Carlo sd of a near-tie state-evidence margin is 0.12 nats "
                 "(SAMPLER.md section 3), so a child whose support sits within one bootstrap draw of a release cut "
                 "can differ between seeds. Cost is linear in sweeps (0.45-0.68 s per fit at N = 80-116, 3.0 s at "

@@ -63,16 +63,32 @@ def _publish(cached, path, code, options, inputs, function, args, kwargs):
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with placement_lock(path):
+        output = path.parent.parent.absolute()
+        previous = _receipt_files(path)
         # A failed multi-file write must leave no receipt certifying the previous family.
         path.unlink(missing_ok=True)
         value = function(*args, **kwargs)
+        paths = [value] if isinstance(value, Path) else value
+        files = [str(file.absolute().relative_to(output)) for file in paths]
+        # Retire the files the family's previous receipt listed that this write no longer produces (a table a newer
+        # release removed), so a reused destination holds only the current family; nothing outside the receipt goes.
+        for stale in sorted(set(previous) - set(files)):
+            target = (output / stale).resolve()
+            if target.is_relative_to(output) and target.is_file():
+                target.unlink()
         identity = _identity(code, options, inputs)
         if identity is not None:
-            paths = [value] if isinstance(value, Path) else value
-            output = path.parent.parent.absolute()
-            files = [str(file.absolute().relative_to(output)) for file in paths]
             write_json(path, dict(identity=identity, files=files))
     return value
+
+
+def _receipt_files(path: Path) -> list[str]:
+    """The relative files a report family's existing receipt lists (none without a readable receipt)."""
+    try:
+        files = json.loads(path.read_text()).get("files", [])
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [str(f) for f in files if isinstance(f, str)]
 
 
 def bind_report_tasks(tasks: tuple[Task, ...]) -> tuple[Task, ...]:

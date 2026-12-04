@@ -1365,13 +1365,10 @@ Source: [haplotype_reconstruction/contracts/map_scale.py](../../haplotype_recons
 | `veto_regime` | `str` | call | () | 1 | str | True | `required` |
 | `withheld_calls` | `int` | report | () | count | int64 | True | `0` |
 | `withheld_edges` | `int` | report | () | count | int64 | True | `0` |
-| `withheld_tier_a` | `int` | report | () | count | int64 | True | `0` |
 | `added_calls` | `int` | report | () | count | int64 | True | `0` |
 | `added_edges` | `int` | report | () | count | int64 | True | `0` |
-| `added_tier_a` | `int` | report | () | count | int64 | True | `0` |
 | `vetoed_calls` | `int` | report | () | count | int64 | True | `0` |
 | `vetoed_edges` | `int` | report | () | count | int64 | True | `0` |
-| `vetoed_tier_a` | `int` | report | () | count | int64 | True | `0` |
 | `straddles` | `tuple[float, ...]` | report | () | Morgans | tuple[float, ...] | True | `()` |
 | `statement` | `str` | report | () | 1 | str | True | `''` |
 
@@ -1766,12 +1763,10 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `informative_morgans` | `float` | obs | () | Morgans | float | True | `required` |
 | `informative_units` | `int` | obs | () | 1 | int | True | `required` |
 | `regime` | `str` | report | () | 1 | str | True | `required` |
-| `tier_a_reachable` | `bool` | report | () | 1 | bool | True | `required` |
 | `tier_b_reachable` | `bool` | report | () | 1 | bool | True | `required` |
 | `unit_morgans` | `float` | report | () | Morgans | float | True | `required` |
 | `assessable_morgans` | `float` | report | () | Morgans | float | True | `required` |
 | `standard_morgans` | `float` | report | () | Morgans | float | True | `required` |
-| `tier_a_morgans` | `float` | report | () | Morgans | float | True | `required` |
 | `statement` | `str` | report | () | 1 | str | True | `required` |
 
 ## pedigree.Alternatives
@@ -1957,9 +1952,6 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `graph_configuration_bootstrap` | `np.ndarray` | state | ('N',) | 1 | float64 | True | `required` |
 | `graph_configuration_loco` | `np.ndarray` | state | ('N',) | 1 | float64 | True | `required` |
 | `orientation_resolved` | `np.ndarray` | state | ('N', '2') | 1 | bool | True | `required` |
-| `m0_state_agreement` | `np.ndarray` | state | ('N',) | 1 | bool | True | `required` |
-| `m0_graph_agreement` | `np.ndarray` | state | ('N',) | 1 | bool | True | `required` |
-| `m0_veto` | `np.ndarray` | state | ('N',) | 1 | bool | True | `required` |
 
 ## pedigree.TierCalls
 
@@ -2078,14 +2070,11 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `orientation` | `Orientation` | state | () | 1 | Orientation | True | `required` |
 | `adjusted` | `tuple[np.ndarray, np.ndarray]` | state | ('score_kind', 'A') | nats | float64 | True | `required` |
 | `trace` | `DecisionTrace` | state | () | 1 | DecisionTrace | True | `required` |
-| `sensitivity` | `tuple[tuple[tuple[float, float, float], Selection], ...]` | state | () | 1 | tuple[tuple[tuple[float, float, float], Selection], ...] | True | `required` |
 | `resampling` | `Resampling` | state | () | 1 | Resampling | True | `required` |
 | `informative` | `np.ndarray` | state | ('N',) | 1 | int64 | True | `required` |
 | `evidence` | `ChildEvidence` | state | () | 1 | ChildEvidence | True | `required` |
-| `tier_a` | `TierCalls` | state | () | 1 | TierCalls | True | `required` |
 | `tier_b` | `TierCalls` | state | () | 1 | TierCalls | True | `required` |
 | `complete` | `TierCalls` | state | () | 1 | TierCalls | True | `required` |
-| `partial_a` | `PartialEdges` | state | () | 1 | PartialEdges | True | `required` |
 | `partial_b` | `PartialEdges` | state | () | 1 | PartialEdges | True | `required` |
 | `candidates` | `CandidateSets` | state | () | 1 | CandidateSets | True | `required` |
 | `reach` | `TierReach` | state | () | 1 | TierReach | True | `required` |
@@ -2093,7 +2082,6 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `tie_events` | `TieCounts` | diagnostic | () | 1 | TieCounts | True | `required` |
 | `informative_units` | `np.ndarray` | state | ('N',) | units | float64 | True | `required` |
 | `informative_morgans` | `np.ndarray` | report | ('N',) | Morgans | float64 | True | `required` |
-| `tier_a_assessed` | `bool` | state | () | 1 | bool | True | `required` |
 
 ## pedigree.EdgeFamily
 
@@ -2132,6 +2120,19 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `transmission_score` | `float` | evidence | () | nats | float64 | True | `0.0` |
 | `transmission_alternative` | `str` | state | () | 1 | str | True | `''` |
 
+## pedigree.SibshipPrior
+
+Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
+
+| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
+|---|---|---|---|---|---|---|---|
+| `support_lower` | `np.ndarray` | evidence | ('K',) | share | float64 | True | `required` |
+| `support_upper` | `np.ndarray` | evidence | ('K',) | share | float64 | True | `required` |
+| `pairs` | `np.ndarray` | evidence | ('K',) | count | int64 | True | `required` |
+| `passes` | `np.ndarray` | evidence | ('K',) | count | float64 | True | `required` |
+| `probability` | `np.ndarray` | evidence | ('K',) | probability | float64 | True | `required` |
+| `support_units` | `int` | evidence | () | count | int | True | `required` |
+
 ## pedigree.GuardRecord
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
@@ -2142,6 +2143,7 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `cleaning_iterations` | `int` | state | () | 1 | int | True | `required` |
 | `cleaning_converged` | `bool` | state | () | 1 | bool | True | `required` |
 | `cleaning_iteration_bound` | `int` | state | () | 1 | int | True | `required` |
+| `sibship` | `SibshipPrior` | evidence | () | 1 | SibshipPrior | True | `required` |
 
 ## pedigree.GuardRelatedness
 
@@ -2152,6 +2154,7 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `sample_ids` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
 | `family` | `np.ndarray` | evidence | ('N',) | 1 | int64 | True | `required` |
 | `member_support` | `np.ndarray` | evidence | ('N',) | 1 | float64 | True | `required` |
+| `support_units` | `int` | evidence | () | count | int | True | `required` |
 
 ## pedigree.Pedigree
 
@@ -2165,7 +2168,6 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `omitted` | `dict[str, str]` | call | () | 1 | dict[str, str] | True | `required` |
 | `calls` | `PedigreeCalls` | call | () | 1 | PedigreeCalls | True | `required` |
 | `edges` | `ParentEdges` | call | () | 1 | ParentEdges | True | `required` |
-| `tier_a` | `PedigreeCalls` | call | () | 1 | PedigreeCalls | True | `required` |
 | `complete` | `PedigreeCalls` | call | () | 1 | PedigreeCalls | True | `required` |
 | `reach` | `TierReach` | report | () | 1 | TierReach | True | `required` |
 | `eligibility` | `EligibilityRecord` | state | () | 1 | EligibilityRecord | True | `required` |
@@ -2181,7 +2183,7 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `regime` | `str` | state | () | 1 | str | True | `'standard'` |
 | `material` | `MaterialChoice &#124; None` | report | () | 1 | MaterialChoice &#124; None | True | `None` |
 | `map_scale` | `MapScaleEstimate &#124; None` | report | () | 1 | MapScaleEstimate &#124; None | True | `None` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `10` |
+| `schema` | `int` | diagnostic | () | 1 | int | True | `11` |
 
 ## pedigree.PedigreeResult
 
@@ -2385,9 +2387,6 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
 | `sample` | `int` | report | () | 1 | int | True | `required` |
-| `m0_prior_sensitivity_state_agreement` | `bool` | report | () | 1 | bool | True | `required` |
-| `m0_prior_sensitivity_graph_agreement` | `bool` | report | () | 1 | bool | True | `required` |
-| `m0_prior_sensitivity_tier_veto` | `bool` | report | () | 1 | bool | True | `required` |
 | `structure_child_evaluable` | `bool` | report | () | 1 | bool | True | `required` |
 | `structure_selected_row_exposure_testable` | `bool` | report | () | 1 | bool | True | `required` |
 | `structure_selected_row_cx_compatible` | `bool` | report | () | 1 | bool | True | `required` |
@@ -2454,19 +2453,10 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `state_support2` | `float` | report | () | 1 | float64 | True | `required` |
 | `scored_candidate_count2` | `int` | report | () | 1 | int | True | `required` |
 | `m2_candidate_screen_incomplete` | `bool` | report | () | 1 | bool | True | `required` |
-| `prior_sensitivity_local_state_agreement_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `prior_sensitivity_local_identity_agreement_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `prior_sensitivity_graph_agreement_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `prior_sensitivity_selected_state_minimum_support` | `float` | report | () | 1 | float64 | True | `required` |
 | `inference_status` | `str` | report | () | 1 | str | True | `required` |
-| `tier_a_state_call` | `bool` | report | () | 1 | bool | True | `required` |
 | `tier_b_state_call` | `bool` | report | () | 1 | bool | True | `required` |
-| `tier_a_exact_configuration` | `bool` | report | () | 1 | bool | True | `required` |
 | `tier_b_exact_configuration` | `bool` | report | () | 1 | bool | True | `required` |
-| `tier_a_exact_pair` | `bool` | report | () | 1 | bool | True | `required` |
 | `tier_b_exact_pair` | `bool` | report | () | 1 | bool | True | `required` |
-| `tier_a_parent1` | `bool` | report | () | 1 | bool | True | `required` |
-| `tier_a_parent2` | `bool` | report | () | 1 | bool | True | `required` |
 | `tier_b_parent1` | `bool` | report | () | 1 | bool | True | `required` |
 | `tier_b_parent2` | `bool` | report | () | 1 | bool | True | `required` |
 | `configuration_support_set` | `tuple[ConfigurationSupport, ...]` | report | () | 1 | tuple[ConfigurationSupport, ...] | True | `required` |
@@ -2493,7 +2483,6 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `order_restricted` | `bool` | report | () | 1 | bool | True | `required` |
 | `graph_direction_resolved_alternative` | `bool` | report | () | 1 | bool | True | `required` |
 | `selected_parent_role_probability` | `float` | report | () | 1 | float64 | True | `required` |
-| `tier_a_state_call` | `bool` | report | () | 1 | bool | True | `required` |
 | `tier_b_state_call` | `bool` | report | () | 1 | bool | True | `required` |
 | `tier_b_final_state_call` | `bool` | report | () | 1 | bool | True | `required` |
 | `tier_b_release_evidence` | `str` | report | () | 1 | str | True | `required` |
@@ -2642,8 +2631,6 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 |---|---|---|---|---|---|---|---|
 | `tier_b_relationships` | `tuple[RelationshipView, ...]` | report | () | 1 | tuple[RelationshipView, ...] | True | `required` |
 | `tier_b_partial_relationships` | `tuple[PartialRelationshipView, ...]` | report | () | 1 | tuple[PartialRelationshipView, ...] | True | `required` |
-| `tier_a_relationships` | `tuple[RelationshipView, ...]` | report | () | 1 | tuple[RelationshipView, ...] | True | `required` |
-| `tier_a_partial_relationships` | `tuple[PartialRelationshipView, ...]` | report | () | 1 | tuple[PartialRelationshipView, ...] | True | `required` |
 | `complete_relationships` | `tuple[RelationshipView, ...]` | report | () | 1 | tuple[RelationshipView, ...] | True | `required` |
 | `tier_b_candidate_sets` | `tuple[CandidateView, ...]` | report | () | 1 | tuple[CandidateView, ...] | True | `required` |
 | `parent_state_calls` | `tuple[ParentStateView, ...]` | report | () | 1 | tuple[ParentStateView, ...] | True | `required` |
@@ -2818,7 +2805,6 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `orientation_ranks` | `np.ndarray` | state | ('N',) | 1 | int64 | True | `required` |
 | `pre_guard_calls` | `PedigreeCalls` | state | () | 1 | PedigreeCalls | True | `required` |
 | `calls` | `PedigreeCalls` | call | () | 1 | PedigreeCalls | True | `required` |
-| `tier_a` | `PedigreeCalls` | call | () | 1 | PedigreeCalls | True | `required` |
 | `edges` | `ParentEdges` | call | () | 1 | ParentEdges | True | `required` |
 | `complete` | `PedigreeCalls` | call | () | 1 | PedigreeCalls | True | `required` |
 | `guard` | `GuardRecord` | call | () | 1 | GuardRecord | True | `required` |
@@ -3049,6 +3035,7 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `cleaning_converged` | `bool` | diagnostic | () | 1 | bool | True | `required` |
 | `cleaning_iteration_bound` | `int` | diagnostic | () | 1 | int64 | True | `required` |
 | `prior_veto_abstentions` | `int` | report | () | 1 | int64 | True | `required` |
+| `sibship` | `SibshipPrior` | report | () | 1 | SibshipPrior | True | `required` |
 
 ## pedigree.SupportFractions
 

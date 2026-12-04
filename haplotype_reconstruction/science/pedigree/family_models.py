@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import math
 from collections.abc import Callable
 
 import numpy as np
@@ -47,17 +46,18 @@ def _maps(mapper: Mapper | None, width: int):
     return mapper(width) if mapper is not None and width > 1 else _serial
 
 
-def family_models(tc, mcls, mknown, cpairs, theta, floor, mdelta, max_iter=30, rounds=3, rho=0.01, n_random=3,
-                  seed=None, width=1, mapper=None, *, map_fits=None):
+def family_models(tc, mcls, mknown, cpairs, theta, floor, mdelta, max_iter=30, rounds=3, n_random=3,
+                  seed=None, width=1, mapper=None, *, log_roles, map_fits=None):
     """Profile log likelihoods and per-bin increments of PAR, REL and UNR for members [C, S] + witnesses.
 
     cpairs int64 [2, B]: C's scheduled trajectory pair. S (member 1) is always a child; each witness (members 2..)
-    is a child of the latent pair, or (log prior rho each) a direct observation of a latent diploid (a sequenced
-    parent of the family; under PAR only latent 1, the other parent) or an outsider explained by its own mosaic
-    (a relative that is not a sib). Every model is refitted from starts derived from every other model's best
-    latent paths (direct, homologues crossed between the diploids, maternal pair swapped, and for PAR the
-    complement of C's homologues) until no model improves (at most ``rounds``). Returns dict(name -> (loglik,
-    inc[B], paths, iterations, roles)).
+    is a child of the latent pair (prior 1 - 5 rho), or (prior rho each) a direct observation of a latent
+    diploid (a sequenced parent of the family; under PAR only latent 1, the other parent), an outsider explained by
+    its own mosaic (a relative that is not a sib) or a half child of either latent diploid; ``log_roles`` = (ln rho,
+    ln(1 - 5 rho)), the segment's finite log role priors (family_transmission.role_log_weights), rho in (0, 1/5].
+    Every model is refitted from starts derived from every other model's best latent paths (direct, homologues
+    crossed between the diploids, maternal pair swapped, and for PAR the complement of C's homologues) until no model
+    improves (at most ``rounds``). Returns dict(name -> (loglik, inc[B], paths, iterations, roles)).
 
     ``width``, ``mapper``: threads for the search's independent fits (each member alone, the member-seeded starts,
     and each round's starts of one model, which are fixed before that model's loop), and the caller's map factory
@@ -90,9 +90,9 @@ def family_models(tc, mcls, mknown, cpairs, theta, floor, mdelta, max_iter=30, r
         alone_inc[m] = res[1]
         alone_paths[m] = res[2][0]
     calone = (float(alone_inc[0].sum()), alone_inc[0].copy(), None, 1, None)
-    # v8b: half child of latent 0 or 1 (roles 5, 6) are flexible roles too; child prior 1 - 5 rho
-    lc = math.log(1.0 - 5.0 * rho)
-    lr = math.log(rho)
+    # v8b: half child of latent 0 or 1 (roles 5, 6) are flexible roles too; child prior 1 - 5 rho (log space: the
+    # weights are computed from the failure law without rounding rho or 1 - 5 rho to 0)
+    lr, lc = (float(x) for x in log_roles)
     lpr = np.array([lr, lr, lc, 0.0, lr, lr, lr])
     flex = np.zeros(n, dtype=np.bool_)
     flex[2:] = True

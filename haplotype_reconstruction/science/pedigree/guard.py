@@ -9,7 +9,6 @@ Method: docs/methods/pedigree.md#sibling-as-parent-guard.
 
 from __future__ import annotations
 
-import math
 from dataclasses import replace
 
 import numpy as np
@@ -25,14 +24,16 @@ from ...contracts.pedigree import (
     RelationshipRequest,
 )
 from ...core.errors import InputError, InvariantError
+from . import sibship
 from .parameters import PedigreeParameters
-from .relationship import evidence
+from .relationship import evidence, signed_evidence
 
-__all__ = ["edge_families", "relationship_request", "decide", "withheld_edges", "fixed_point", "apply_calls"]
+__all__ = [
+    "edge_families", "relationship_request", "sibship_prior", "decide", "withheld_edges", "fixed_point", "apply_calls"
+]
 WITHHELD, KEPT, UNTESTED = "withheld", "kept", "untested"
 LINKED = "linked"
 STATUS = "tier_b_sibling_guard_withheld"
-STATUS_A = "tier_a_sibling_guard_withheld"
 
 
 def edge_families(sample_ids, parents, children, relatedness, config: PedigreeParameters, *, cleaning_edges=None):
@@ -116,8 +117,8 @@ def relationship_request(families, sample_ids, contigs, config: PedigreeParamete
     )
 
 
-def summed_margins(request, records):
-    """Sum each process over chromosomes before forming evidence against feasibility."""
+def _summed(request, records):
+    """float64 [D, 4] and [T, 4]: each process's log likelihood summed over chromosomes in configured order."""
     pair = np.zeros((len(request.dyads), 4))
     trio = np.zeros((len(request.trios), 4))
     if len(records) != (len(request.contigs) if len(request.dyads) else 0):
@@ -132,14 +133,55 @@ def summed_margins(request, records):
             raise InputError("relationship evidence differs from its frozen request")
         pair += record.pair_log_likelihoods
         trio += record.trio_log_likelihoods
+    return pair, trio
+
+
+def summed_margins(request, records):
+    """Sum each process over chromosomes before forming evidence against feasibility."""
+    pair, trio = _summed(request, records)
     return (
         dict(zip(map(tuple, request.dyads.tolist()), evidence(pair), strict=True)),
         dict(zip(map(tuple, request.trios.tolist()), evidence(trio), strict=True)),
     )
 
 
-def decide(families, pair_margins, trio_margins, config: PedigreeParameters, member_support):
-    """Profile likelihood score = pair margin plus checked witness contributions, in nats."""
+def signed_trio_margins(request, records):
+    """Each requested trio's signed margin: FEASIBLE minus the best other process, summed over chromosomes first."""
+    _, trio = _summed(request, records)
+    return dict(zip(map(tuple, request.trios.tolist()), signed_evidence(trio), strict=True))
+
+
+def sibship_prior(families, signed_trio, relatedness, config: PedigreeParameters):
+    """The run's witness full-sib share (science.pedigree.sibship) from the guard's family checks on ``families``.
+
+    One checked pair per (child, witness) with at least one current check partner (check_partner_map): its margin is
+    the median of the signed trio margins (c, w, w') over the union of its partners in every edge where it is a
+    witness (the edges of one child differ only where a proposed parent sits on the ring); its support is the smaller
+    member support of c and w (NaN read as 0). Pairs enter in (child, witness) order, so the estimate does not depend
+    on the edge order. ``relatedness`` (GuardRelatedness) also gives the support units for the share without
+    blocks."""
+    supports = np.nan_to_num(np.asarray(relatedness.member_support, dtype=np.float64), nan=0.0)
+    partners_of: dict[tuple[int, int], set[int]] = {}
+    for f in families:
+        partners = check_partner_map(f, config.relationship.sibship_check_partners)
+        for w in f.tested:
+            if partners[w]:
+                partners_of.setdefault((int(f.child), int(w)), set()).update(int(o) for o in partners[w])
+    keys = sorted(partners_of)
+    margins = np.asarray(
+        [
+            float(np.median([signed_trio[tuple(sorted((c, w, o)))] for o in sorted(partners_of[(c, w)])]))
+            for c, w in keys
+        ],
+        dtype=np.float64,
+    )
+    support = np.asarray([min(supports[c], supports[w]) for c, w in keys], dtype=np.float64)
+    return sibship.estimate(support, margins, relatedness.support_units)
+
+
+def decide(families, pair_margins, trio_margins, config: PedigreeParameters, member_support, prior):
+    """Profile likelihood score = pair margin plus checked witness contributions, in nats; each witness priced by
+    the run's full-sib share ``prior`` (a SibshipPrior) at its support."""
     p = config.relationship
     threshold = p.withholding_score
     out = []
@@ -152,14 +194,14 @@ def decide(families, pair_margins, trio_margins, config: PedigreeParameters, mem
         for w in f.tested:
             dpar = float(pair_margins[tuple(sorted((w, f.parent)))])
             dsib = float(trio_margins[tuple(sorted((f.child, f.parent, w)))])
-            support = min(supports[f.child], supports[w])
-            band = int(support >= p.support_bounds[0]) + int(support >= p.support_bounds[1])
-            prior = p.sibship_prior[band]
-            price = max(0.0, math.log(prior / (1.0 - prior)))
+            price = sibship.witness_price(prior, min(supports[f.child], supports[w]))
             others = partners[w]
+            # set aside only when d_fam < -c_w strictly (d_fam the median of the CLIPPED trio margins, <= 0): a check
+            # exactly at -c_w keeps the witness. At c_w = 0 that keeps a check without evidence against the witness
+            # (d_fam = 0)
             family_contradicts = (
                 bool(others)
-                and float(np.median([trio_margins[tuple(sorted((f.child, w, other)))] for other in others])) <= -price
+                and float(np.median([trio_margins[tuple(sorted((f.child, w, other)))] for other in others])) < -price
             )
             v = 0.0 if family_contradicts else max(dpar, -price) - max(dsib, -price)
             contribution += v
@@ -194,20 +236,22 @@ def withheld_edges(families, decisions):
     return frozenset((f.parent, f.child) for f, v in zip(families, decisions, strict=True) if v.call == WITHHELD)
 
 
-def _unresolve(calls: PedigreeCalls, children, status_name: str = STATUS) -> PedigreeCalls:
+def _unresolve(calls: PedigreeCalls, children) -> PedigreeCalls:
     """The calls of ``children`` (sample indices with a withheld edge) become unresolved, named or count-only: the
     evidence that released the withheld edge also decided the child's count."""
     state, parents, status = calls.state.copy(), calls.parents.copy(), list(calls.status)
     for child in children:
         state[child] = UNRESOLVED
         parents[child] = NO_PARENT
-        status[child] = status_name
+        status[child] = STATUS
     return PedigreeCalls(state, parents, tuple(status))
 
 
 def fixed_point(edges, relatedness, request, records, config: PedigreeParameters):
-    """Contract retained edges in at most E+1 passes, with irreversible withdrawals."""
+    """Contract retained edges in at most E+1 passes, with irreversible withdrawals; each pass re-estimates the
+    witness prior from its own families (the record keeps the final pass's)."""
     pair, trio = summed_margins(request, records)
+    signed = signed_trio_margins(request, records)
     initial = set(zip(edges.parents.tolist(), edges.children.tolist(), strict=True))
     retained = initial.copy()
     withdrawn = {}
@@ -215,7 +259,9 @@ def fixed_point(edges, relatedness, request, records, config: PedigreeParameters
         families = edge_families(
             edges.sample_ids, edges.parents, edges.children, relatedness, config, cleaning_edges=retained
         )
-        decisions = decide(families, pair, trio, config, relatedness.member_support)
+        # the witness prior of this pass: the family checks of the current witnesses (cleaning changes them)
+        prior = sibship_prior(families, signed, relatedness, config)
+        decisions = decide(families, pair, trio, config, relatedness.member_support, prior)
         removed = retained & withheld_edges(families, decisions)
         if not removed:
             break
@@ -235,20 +281,18 @@ def fixed_point(edges, relatedness, request, records, config: PedigreeParameters
                 vote, call=WITHHELD, relationship_basis="", withdrawal_iteration=number, withholding_basis=basis
             )
         votes.append(vote)
-    return GuardRecord(tuple(votes), iteration, True, len(initial) + 1)
+    return GuardRecord(tuple(votes), iteration, True, len(initial) + 1, prior)
 
 
-def apply_calls(
-    calls: PedigreeCalls, tier_a: PedigreeCalls, edges: ParentEdges, guard: GuardRecord
-) -> tuple[PedigreeCalls, PedigreeCalls, ParentEdges]:
-    """Withdraw guard-vetoed Tier-B edges and the affected Tier-A/B count calls.
+def apply_calls(calls: PedigreeCalls, edges: ParentEdges, guard: GuardRecord) -> tuple[PedigreeCalls, ParentEdges]:
+    """Withdraw guard-vetoed Tier B edges and the affected count calls.
 
     Surviving marginal edges remain; affected count bounds become [survivors, 2].
     The complete view is not a released view and is not changed (PD23).
     """
     keep = np.asarray([vote.call != WITHHELD for vote in guard.votes], dtype=np.bool_)
     if np.all(keep):
-        return calls, tier_a, edges
+        return calls, edges
     children = sorted({int(child) for child in edges.children[~keep]})
     minimum, maximum = edges.observed_parent_minimum.copy(), edges.observed_parent_maximum.copy()
     retained = np.bincount(edges.children[keep], minlength=len(minimum))
@@ -258,4 +302,4 @@ def apply_calls(
     guarded = ParentEdges(
         edges.sample_ids, edges.parents[keep], edges.children[keep], edges.slots[keep], minimum, maximum
     )
-    return _unresolve(calls, children), _unresolve(tier_a, children, STATUS_A), guarded
+    return _unresolve(calls, children), guarded

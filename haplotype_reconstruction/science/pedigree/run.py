@@ -100,7 +100,7 @@ def start_inputs(scores: GenomeScores, parameters: PedigreeParameters) -> decisi
 
 
 def complete_decision(state: decision.FullFit, resampled: Resampling, parameters: PedigreeParameters) -> Decision:
-    """Complete the decision after resampling: support, tiers, views and candidate sets."""
+    """Complete the decision after resampling with Tier B calls, support, views and candidate sets."""
     return decision.decide_resampled(state, resampled, regimes.effective(parameters, state.scores.regime))
 
 
@@ -238,13 +238,10 @@ def release_decision(
         sample_ids,
         [
             api.calls(released.tier_b, rows).parents,
-            *([api.calls(decided.tier_a, rows).parents] if decided.tier_a_assessed else []),
             api.calls(decided.complete, rows).parents,
             decided.candidates.parents,
             np.where(released.partial_b.supported, released.partial_b.parents, NO_PARENT),
             np.where(decided.partial_b.supported, decided.partial_b.parents, NO_PARENT),
-            *([np.where(decided.partial_a.supported, decided.partial_a.parents, NO_PARENT)]
-              if decided.tier_a_assessed else []),
         ],
         reverse=parameters.reverse_conventions,
     )
@@ -262,9 +259,7 @@ def release_decision(
     if final_guard.withheld != preliminary_guard.withheld:
         raise InvariantError("guard withdrawals differ after released slot ordering")
     pre_guard_calls = api.calls(released.tier_b, rows, orientation)
-    final_calls, tier_a, final_edges = guard.apply_calls(
-        pre_guard_calls, api.calls(decided.tier_a, rows, orientation), ordered_edges, final_guard
-    )
+    final_calls, final_edges = guard.apply_calls(pre_guard_calls, ordered_edges, final_guard)
     summary = ExclusionSummary(
         model="full-marker-mendelian-directed-observation-v1",
         alpha=parameters.exclusion.alpha,
@@ -283,7 +278,6 @@ def release_decision(
         orientation.ranks,
         pre_guard_calls,
         final_calls,
-        tier_a,
         final_edges,
         api.calls(decided.complete, rows, orientation),
         final_guard,
@@ -316,8 +310,8 @@ def assemble(
 
     from ...contracts.pedigree import BlockSummaryView
     from .low_labels import label_views
-    numeric = label_views(numeric, released, low_material=decided.scores.regime == "low_material",
-                          tier_a=decided.tier_a_assessed)
+    if decided.scores.regime == "low_material":
+        numeric = label_views(numeric, released)
     if veto_outcome is not None:
         from .material_veto import apply_views
         numeric = apply_views(numeric, veto_outcome)
@@ -338,7 +332,6 @@ def assemble(
         omitted,
         released.calls,
         released.edges,
-        released.tier_a,
         released.complete,
         decided.reach,
         decided.eligibility.summary(),
@@ -400,6 +393,7 @@ def guard_summary(value) -> GuardSummary:
         value.cleaning_converged,
         value.cleaning_iteration_bound,
         sum(v.call == "withheld" and v.evidence_call != "withheld" for v in value.votes),
+        value.sibship,
     )
 
 

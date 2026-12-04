@@ -1,10 +1,11 @@
 """Pedigree exposure, direction, selection, resampling and evidence tier parameters."""
 
 from __future__ import annotations
-
 from dataclasses import dataclass, field
 
 import numpy as np
+
+from ..shared.parameters import RELEASE_ERROR
 
 
 @dataclass(frozen=True)
@@ -104,14 +105,13 @@ class DirectionParameters:
             "units": "nats",
             "provenance": (
                 "DESIGN_417 rev 4; ln 39 = 3.66 nats, 4.16.1's per-chromosome cap (failure probability 0.05), "
-                "below the release cut-off ln 49, so one window cannot orient an edge alone."
+                "below RELEASE_LOG_ODDS, so one window cannot orient an edge alone."
             ),
         },
     )
     # Pair-level painting-failure mixture bounding the orientation correction to
     # [log(epsilon), log(2 - epsilon)]; the same probability bounds the structural orientation that serves as the
-    # orientation prior of the run's direction model (orientation.structural_prior). Independent of
-    # SelectionParameters.m0_contamination_probability, which has the same default but a different role.
+    # orientation prior of the run's direction model (orientation.structural_prior).
     pair_failure_probability: float = field(
         default=0.02,
         metadata={
@@ -125,32 +125,13 @@ class DirectionParameters:
 
 @dataclass(frozen=True)
 class SelectionParameters:
-    """Marginal parent-state priors and M0 contamination."""
+    """Marginal parent-state priors."""
 
     state_priors: tuple[float, float, float] = field(
         default=(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
         metadata={
             "provenance": (
-                "PD04/PD12/PD13/PD14; dimensionless M0/M1/M2 probabilities of one third each before evidence."
-            ),
-        },
-    )
-    # Alternative fixed priors; an M0 call must survive all of them to be released.
-    prior_sensitivity: tuple[tuple[float, float, float], ...] = field(
-        default=((0.5, 0.3, 0.2), (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), (0.2, 0.3, 0.5)),
-        metadata={
-            "provenance": (
-                "PD04/PD12/PD13/PD14; three fixed dimensionless M0/M1/M2 prior vectors; released M0 must survive "
-                "all."
-            ),
-        },
-    )
-    # Each aggregated M1/M2 likelihood is mixed with the child's M0 likelihood at this weight.
-    m0_contamination_probability: float = field(
-        default=0.02,
-        metadata={
-            "provenance": (
-                "PD04/PD12/PD13/PD14; probability weight 0.02 mixes child M0 into aggregated M1/M2 likelihoods."
+                "PD12/PD13; dimensionless M0/M1/M2 probabilities of one third each before evidence."
             ),
         },
     )
@@ -199,7 +180,7 @@ class TierThresholds:
 
 @dataclass(frozen=True)
 class ReleaseParameters:
-    """Tier A / Tier B release rules (Tier B is the primary product)."""
+    """Tier B release rules for both assessable material regimes."""
 
     # A tier call needs the child's own per-unit state evidence to pick a unique winner on at least this many
     # material units (1 in the low-material band).
@@ -211,31 +192,25 @@ class ReleaseParameters:
             ),
         },
     )
-    tier_a: TierThresholds = field(
-        default_factory=lambda: TierThresholds(0.95, 0.95, 0.95),
-        metadata={
-            "provenance": (
-                "PD18/PD20/PD21; dimensionless configuration-bootstrap, parent-bootstrap and leave-one-out "
-                "cutoffs (0.95, 0.95, 0.95)."
-            ),
-        },
-    )
     tier_b: TierThresholds = field(
         default_factory=lambda: TierThresholds(0.7, 0.7, 0.8),
         metadata={
             "provenance": (
-                "PD18/PD20/PD21; primary dimensionless configuration-bootstrap, parent-bootstrap and "
-                "leave-one-out cutoffs (0.7, 0.7, 0.8)."
+                "PD18/PD20/PD21; the single release tier's configuration-bootstrap, parent-bootstrap and "
+                "leave-one-out cutoffs (0.7, 0.7, 0.8) in the standard material regime (the low-material regime "
+                "uses MaterialParameters.low_bootstrap / low_leave_one_out). Resampling fractions are stability "
+                "statistics, not probabilities: at RELEASE_POSTERIOR they withheld every true edge of the "
+                "contaminated long-read design (lab433 arm s1, adq 33 -> 0)."
             ),
         },
     )
-    # A released edge needs full-data orientation log odds >= log((1 - p) / p) (3.9 nats).
     orientation_reversal_probability: float = field(
-        default=0.02,
+        default=RELEASE_ERROR,
         metadata={
             "provenance": (
-                "PD18/PD20/PD21; reversal probability 0.02 gives the edge orientation cutoff log((1-p)/p) in "
-                "nats."
+                "The release error budget (science/shared/parameters.py): a released edge needs full-data "
+                "orientation log odds >= RELEASE_LOG_ODDS. No released edge on the test designs lay between "
+                "the former ln 49 and ln 999 (lab433 arm o: byte-identical outputs on tc, tc3, ti2, ti10, adq)."
             ),
         },
     )

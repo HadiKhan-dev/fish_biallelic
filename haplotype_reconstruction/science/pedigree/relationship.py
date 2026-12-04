@@ -283,3 +283,10 @@ def evidence(log_likelihoods):
     """Feasible minus the best of all four processes, after summing chromosomes."""
     values = np.asarray(log_likelihoods)
     return values[..., 0] - np.max(values, axis=-1)
+
+
+def signed_evidence(log_likelihoods):
+    """Feasible minus the best of the three other processes, after summing chromosomes: positive when FEASIBLE
+    leads (``evidence`` is its negative part)."""
+    values = np.asarray(log_likelihoods)
+    return values[..., 0] - np.max(values[..., 1:], axis=-1)

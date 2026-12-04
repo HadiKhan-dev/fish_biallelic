@@ -1,4 +1,4 @@
-"""PD18, PD19, PD20: Tier A/B state and exact-configuration release (PD18), complete acyclic best-guess view (PD19),
+"""PD18, PD19, PD20: Tier B state and exact-configuration release (PD18), complete acyclic best-guess view (PD19),
 and marginal / partial parent edges (PD20)."""
 
 from __future__ import annotations
@@ -18,17 +18,19 @@ from haplotype_reconstruction.contracts.pedigree import (
     UNRESOLVED,
     ParentEligibility,
 )
-from haplotype_reconstruction.science.pedigree import release
+from haplotype_reconstruction.science.pedigree import release, selection
+from haplotype_reconstruction.science.shared.parameters import RELEASE_LOG_ODDS
 
 pytestmark = pytest.mark.method_unit("pd18", "pd19", "pd20")
 
 
-# ------------------------------------------------------------------------- PD18: Tier A/B state & exact configuration
+# ------------------------------------------------------------------------- PD18: Tier B state & exact configuration
 def test_pd18_orientation_cutoff_closed_form():
     params = builders.fast_parameters()
     p = params.release.orientation_reversal_probability
     expected = math.log((1.0 - p) / p)
-    # Closed-form log((1 - p) / p) vs log1p(-p) - log(p); rounding difference near machine epsilon.
+    # Algebraically equivalent log-odds calculations may differ at the last bit.
+    np.testing.assert_allclose(expected, RELEASE_LOG_ODDS, rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(release.orientation_cutoff(params), expected, rtol=1e-9, atol=1e-10)
 
 
@@ -39,7 +41,7 @@ def test_pd18_inclusive_threshold_boundaries():
     ids = builders.names(n)
     eligibility = ParentEligibility.unrestricted(ids)
     params = builders.fast_parameters()
-    t = params.release.tier_b  # (0.7, 0.7, 0.8)
+    t = params.release.tier_b
 
     local_rows = {
         0: builders.row_of(alt, 0, (1,)),  # exact boundary -> passes
@@ -61,7 +63,7 @@ def test_pd18_inclusive_threshold_boundaries():
         parent_bootstrap=np.array([[t.parent_bootstrap, np.nan]] * n),
         parent_loco=np.array([[t.lobo_fraction, np.nan], [t.lobo_fraction, np.nan], [t.lobo_fraction - 1e-6, np.nan], [t.lobo_fraction, np.nan]]),
     )
-    calls = release.tier_calls("tier_b", t, full, ev, eligibility, params)
+    calls = release.tier_calls(full, ev, eligibility, params)
     assert calls.state[0] == M1 and calls.row[0] == local_rows[0]
     assert calls.status[0] == "tier_b_supported_one_observed_parent"
     assert calls.state[1] == UNRESOLVED and calls.status[1] == "unresolved_below_tier_b_state_support"
@@ -80,13 +82,37 @@ def test_pd18_orientation_cutoff_boundary_in_child_evidence():
     log_odds = np.zeros((n, n))
     log_odds[0, 1] = cutoff           # exact boundary -> oriented
     log_odds[1, 2] = cutoff - 1e-6    # strictly below -> not oriented
-    ev = release.child_evidence(full, [], builders.resampling_of(counts), alt, np.full(n, 10.0), log_odds, params)
+    ev = release.child_evidence(full, builders.resampling_of(counts), alt, np.full(n, 10.0), log_odds, params)
     assert bool(ev.orientation_resolved[0, 0]) is True
     assert bool(ev.orientation_resolved[1, 0]) is False
 
 
+def test_pd18_releases_marginal_m0_under_uniform_prior_with_resampling_support():
+    n = 4
+    alt = builders.small_alternatives(n)
+    params = builders.fast_parameters()
+
+    # With a uniform state prior, a 0.3-nat evidence lead over M1 still selects M0 for child 0.
+    scores = np.full(len(alt.rows), -30.0)
+    for child in range(n):
+        scores[builders.row_of(alt, child)] = 0.0
+    for parent in range(1, n):
+        scores[builders.row_of(alt, 0, (parent,))] = -0.3
+    fit = builders.order_fit(scores, rank=np.arange(n, dtype=float))
+    full = selection.select(fit, alt, params.selection.state_priors, builders.neutral_orientation(n), params)
+
+    assert full.local_state[0] == M0
+    counts = builders.support_counts(full, alt, fits=100)
+    evidence = release.child_evidence(full, builders.resampling_of(counts), alt, np.full(n, 10.0),
+                                      np.zeros((n, n)), params)
+    calls = release.tier_calls(full, evidence, ParentEligibility.unrestricted(builders.names(n)), params)
+    assert calls.state[0] == M0
+    assert calls.row[0] == builders.row_of(alt, 0)
+    assert calls.status[0] == "tier_b_supported_zero_observed_parents"
+
+
 def test_pd18_status_precedence_all_branches():
-    """Verify exact status precedence: ineligible > m0_veto > no_stable_parent > below_state_support;
+    """Verify exact status precedence: ineligible > no_stable_parent > below_state_support;
     and among passed states with non-exact config: graph_conflict > orientation_unresolved > identity_unresolved."""
     n = 7
     alt = builders.small_alternatives(n)
@@ -98,7 +124,7 @@ def test_pd18_status_precedence_all_branches():
 
     local_rows = {
         0: builders.row_of(alt, 0),          # ineligible
-        1: builders.row_of(alt, 1),          # m0_veto (takes precedence over low state support)
+        1: builders.row_of(alt, 1),          # M0 with low state support
         2: builders.row_of(alt, 2, (0, 1)),  # M2 with NO stable parent -> no_stable_parent
         3: builders.row_of(alt, 3, (0,)),    # low state support -> below_state_support
         4: builders.row_of(alt, 4, (0,)),    # graph_conflict AND orientation unresolved -> graph_conflict wins
@@ -109,12 +135,8 @@ def test_pd18_status_precedence_all_branches():
     ev = builders.passing_evidence(full, alt)
     # Apply targeted overrides for each child's branch.
     state_boot = ev.state_bootstrap.copy()
-    state_boot[1] = 0.0  # also low state support to test m0_veto precedence
+    state_boot[[0, 1]] = 0.0  # ineligibility takes precedence over low state support
     state_boot[3] = 0.0
-    m0_state = ev.m0_state_agreement.copy()
-    m0_state[1] = False
-    m0_veto = ev.m0_veto.copy()
-    m0_veto[1] = True
     parent_boot = ev.parent_bootstrap.copy()
     parent_boot[2, :] = 0.0   # child 2: neither M2 parent stable
     parent_boot[6, 1] = 0.0   # child 6: slot 0 stable, slot 1 unstable -> state passes!
@@ -127,21 +149,19 @@ def test_pd18_status_precedence_all_branches():
     ev = replace(
         ev,
         state_bootstrap=state_boot,
-        m0_state_agreement=m0_state,
-        m0_veto=m0_veto,
         parent_bootstrap=parent_boot,
         configuration_bootstrap=config_boot,
         orientation_resolved=oriented,
     )
-    calls = release.tier_calls("tier_a", params.release.tier_a, full, ev, eligibility, params)
+    calls = release.tier_calls(full, ev, eligibility, params)
     assert calls.status == (
         "excluded_by_parent_eligibility",
-        "unresolved_tier_a_m0_prior_sensitivity",
-        "unresolved_tier_a_no_stable_parent",
-        "unresolved_below_tier_a_state_support",
-        "tier_a_parent_state_supported_graph_conflict",
-        "tier_a_parent_state_supported_orientation_unresolved",
-        "tier_a_parent_state_supported_identity_unresolved",
+        "unresolved_below_tier_b_state_support",
+        "unresolved_tier_b_no_stable_parent",
+        "unresolved_below_tier_b_state_support",
+        "tier_b_parent_state_supported_graph_conflict",
+        "tier_b_parent_state_supported_orientation_unresolved",
+        "tier_b_parent_state_supported_identity_unresolved",
     )
     assert calls.state.tolist() == [UNRESOLVED, UNRESOLVED, UNRESOLVED, UNRESOLVED, M1, M1, M2]
     assert calls.row.tolist() == [-1] * n
@@ -149,18 +169,6 @@ def test_pd18_status_precedence_all_branches():
     # Child 5: orientation_resolved is False so parent_flags[5, 0] is False, yet state still passed.
     assert bool(calls.state_pass[5]) is True and bool(calls.identity_pass[5]) is False
     assert bool(calls.parent_flags[5, 0]) is False
-
-
-def test_pd18_low_material_leaves_tier_a_unassessed():
-    params = builders.fast_parameters()
-    scores = builders.pedigree_scores(parents={2: (0, 1)}, n=4, units=8, unit_morgans=1.0, parameters=params)
-    assert scores.regime == "low_material"
-    decided = builders.decide(scores, params)
-    assert decided.tier_a_assessed is False
-    assert decided.tier_a.status == ("not_assessed",) * 4
-    np.testing.assert_array_equal(decided.tier_a.state, np.full(4, UNRESOLVED, dtype=np.int8))
-    np.testing.assert_array_equal(decided.tier_a.row, np.full(4, -1, dtype=np.int64))
-    assert decided.partial_a.status == ("not_assessed",) * 4
 
 
 # ------------------------------------------------------------------------- PD19: Complete view
@@ -208,7 +216,7 @@ def test_pd19_complete_calls_statuses_and_displaced_row_tier_ineligibility():
 
     # Displaced rows (2 and 3) are acyclic in complete view but NOT tier-eligible for exact release.
     ev = builders.passing_evidence(full, alt)
-    tier_b = release.tier_calls("tier_b", params.release.tier_b, full, ev, eligibility, params)
+    tier_b = release.tier_calls(full, ev, eligibility, params)
     assert tier_b.row[2] == -1 and tier_b.status[2] == "tier_b_parent_state_supported_graph_conflict"
     assert tier_b.row[3] == -1 and tier_b.status[3] == "tier_b_parent_state_supported_graph_conflict"
 
@@ -260,11 +268,11 @@ def test_pd20_marginal_edges_independent_of_state_release_and_respects_orientati
         orientation_resolved=oriented,
         informative_units=info,
     )
-    calls = release.tier_calls("tier_b", t, full, ev, eligibility, params)
+    calls = release.tier_calls(full, ev, eligibility, params)
     assert calls.state[0] == M2 and calls.row[0] == local_rows[0]
     assert all(calls.state[c] == UNRESOLVED for c in (1, 2, 3, 4, 5))
 
-    partial = release.partial_edges("tier_b", t, calls, ev, alt, params)
+    partial = release.partial_edges(calls, ev, alt, params)
     # Child 0: exact M2
     assert bool(partial.exact[0]) is True
     assert partial.parents[0].tolist() == [1, 2]

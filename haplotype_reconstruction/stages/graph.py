@@ -428,11 +428,8 @@ def run_checks(
         return (f"{size} is below the pedigree's assessable minimum of {material.assessable_morgans:g} Morgans; "
                 "the pedigree will be not assessable",)
     if configured_morgans < material.standard_morgans:
-        return (f"{size} is below the {material.standard_morgans:g} Morgans of the released Tier B thresholds; "
-                "the pedigree releases Tier B with low-material resampling at most (informative material is "
-                "measured after painting)",)
-    if configured_morgans < material.tier_a_morgans:
-        return (f"{size} is below the {material.tier_a_morgans:g} Morgans Tier A needs; Tier A is not assessed",)
+        return (f"{size} is below the standard regime's {material.standard_morgans:g} Morgans; "
+                "Tier B can be assessed in the low-material regime (informative material is measured after painting)",)
     return ()
 
 
