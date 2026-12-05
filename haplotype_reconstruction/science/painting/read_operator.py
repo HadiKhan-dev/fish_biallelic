@@ -7,7 +7,8 @@ import math
 import numpy as np
 from numba import prange, types
 
-from ...core.kernels import kernel
+from ...core.kernels import bounded_team, kernel
+from ..shared.observation import miss_class_ratios
 from .read_factor import (
     MATRIX_CHUNK_BINS,
     _untempered_ratios,
@@ -44,11 +45,13 @@ def donor_arrival_weights(sites):
     return np.ones((1, sites, 1))
 
 
-@kernel(overloads=((_F4, _F3, _B2, _F2, _F3, _F2, _F, _I2, _I1, _I1, _F3, _F1, _F1, _B1, _F4, _F),),
+@kernel(overloads=((_F4, _F3, _B2, _F2, _F3, _F2, _F, _I2, _I1, _I1, _F3, _F1, _F1, _B1, _F4, _F, _F1, _F),),
         cache=True, parallel=True, nogil=True)
 def _site_factors(class_lik, law, seen, alt, gl, cohort, epsilon, codes, first, second, counts, error, loss,
-                  bypass, out, allele_misread=0.0):
-    """Build the sites' GL ratios in parallel."""
+                  bypass, out, allele_misread, miss, homozygote_factor):
+    """Build the sites' GL ratios in parallel. ``gl`` are the likelihoods through the allele-loss channel (L_m) and
+    ``miss`` [sites] the sites' signed rates: a missed cell's class factors are those of the surviving allele's
+    homozygote (miss_class_ratios)."""
     samples, sites, rows, width = out.shape
     own = law.shape[2]
     named = len(alt) - 1
@@ -71,6 +74,7 @@ def _site_factors(class_lik, law, seen, alt, gl, cohort, epsilon, codes, first, 
                 # row), and the ratio is linear in the donor's ALT probability.
                 kappa[config, own] = alt[named, t] * ratio_alt + (1.0 - alt[named, t]) * ratio_ref
         g0, g1, g2 = gl[s, t]
+        miss_class_ratios(kappa, g0, g1, g2, miss[t], homozygote_factor)
         background = cohort[s, t]
         fill = 0.5  # the site's uncalled named fill (code 2): one value per site (_make_tape)
         if codes.size:
@@ -359,12 +363,13 @@ def foreign_chain(transition, law, survival, depth):
 
 
 def site_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss, depth, bypass,
-              allele_misread=0.0, chain=None):
+              allele_misread=0.0, chain=None, miss=None, homozygote_factor=0.0):
     """Build reusable site tables and the entry law: (tape, float64[n, C]). ``chain``: the class operators and laws
     with the foreign class (foreign_chain) of a builder with a foreign share; the chain then has one class more than
-    ``parts``, whose site factor is the foreign read's count ratio."""
+    ``parts``, whose site factor is the foreign read's count ratio. ``miss``: the sites' allele-loss rates (None: 0), with
+    ``gl`` already through the channel (science.shared.observation)."""
     return _make_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss, depth, bypass,
-                      allele_misread, chain)
+                      allele_misread, chain, miss, homozygote_factor)
 
 
 def _compact_codes(alt: np.ndarray) -> np.ndarray:
@@ -372,29 +377,65 @@ def _compact_codes(alt: np.ndarray) -> np.ndarray:
     0 / 1 / 3; or an empty array, meaning one factor row per label pair, when some site's fractional named alleles do
     not share one value. The panel fills every uncalled named allele of a site with the same frequency, so production
     tapes are compact; BACKGROUND's own law (the cohort's) is the fourth code."""
-    by_site = alt.T
-    codes = np.where(by_site == 0.0, 0, np.where(by_site == 1.0, 1, 2)).astype(np.int64)
-    codes[:, -1] = np.where(by_site[:, -1] == 0.0, 0, np.where(by_site[:, -1] == 1.0, 1, 3))
-    if len(alt) > 1:
-        fractional = codes[:, :-1] == 2
-        reference = by_site[np.arange(len(by_site)), np.argmax(fractional, axis=1)]
-        if np.any(fractional & (by_site[:, :-1] != reference[:, None])):
-            return np.empty((0, 0), dtype=np.int64)
-    return np.ascontiguousarray(codes)
+    alt = np.ascontiguousarray(alt, dtype=np.float64)
+    codes = np.empty((alt.shape[1], alt.shape[0]), dtype=np.int64)
+    mismatched = np.empty(alt.shape[1], dtype=np.bool_)
+    with bounded_team(-(-alt.shape[1] // CODE_BLOCK_SITES)):
+        _code_sites(alt, codes, mismatched)
+    if len(alt) > 1 and mismatched.any():
+        return np.empty((0, 0), dtype=np.int64)
+    return codes
+
+
+# Sites per work item of the parallel allele coding (dimension-only scheduling: no effect on any value).
+CODE_BLOCK_SITES = 4096
+
+
+@kernel(overloads=((_F2, _I2, _B1), (types.Array(types.float64, 2, "C", readonly=True), _I2, _B1)),
+        cache=True, parallel=True, nogil=True)
+def _code_sites(alt, codes, mismatched):
+    """_compact_codes per site in parallel over site blocks: codes[t] the site's allele codes, mismatched[t] whether
+    a fractional named allele differs from the site's first fractional named allele (NaN never equals it)."""
+    labels, sites = alt.shape
+    named = labels - 1
+    for block in prange((sites + CODE_BLOCK_SITES - 1) // CODE_BLOCK_SITES):
+        for t in range(block * CODE_BLOCK_SITES, min(sites, (block + 1) * CODE_BLOCK_SITES)):
+            reference = 0.0
+            found = False
+            bad = False
+            for k in range(labels):
+                value = alt[k, t]
+                if value == 0.0:
+                    codes[t, k] = 0
+                elif value == 1.0:
+                    codes[t, k] = 1
+                elif k == named:
+                    codes[t, k] = 3
+                else:
+                    codes[t, k] = 2
+                    if not found:
+                        reference = value
+                        found = True
+                    if value != reference:
+                        bad = True
+            mismatched[t] = bad
 
 
 def _make_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts, error, loss, depth, bypass,
-               allele_misread=0.0, chain=None):
+               allele_misread=0.0, chain=None, miss=None, homozygote_factor=0.0):
     transition, law, class_lik = parts
     alt = np.ascontiguousarray(alt, dtype=np.float64)
     first, second = np.triu_indices(len(alt))
     codes = _compact_codes(alt)
-    observed, gl = np.array(observed, order="C"), np.array(gl, dtype=np.float64, order="C")
+    # the tape keeps neither array and its kernels only read them: a copy only where layout, type or writability differ
+    observed = np.require(observed, requirements=("C", "W"))
+    gl = np.require(gl, dtype=np.float64, requirements=("C", "W"))
     foreign = chain is not None
     width = law.shape[2] + (1 if foreign else 0)
     raw = np.empty((len(observed), observed.shape[1], ALLELE_FACTOR_ROWS if codes.size else len(first), width))
+    miss = np.zeros(observed.shape[1]) if miss is None else np.ascontiguousarray(miss, dtype=np.float64)
     _site_factors(class_lik, law, observed, alt, gl, np.ascontiguousarray(cohort), float(epsilon), codes, first,
-                  second, counts, error, loss, bypass, raw, float(allele_misread))
+                  second, counts, error, loss, bypass, raw, float(allele_misread), miss, float(homozygote_factor))
     entry = max(0, int(starts[0]) - 1)
     own_law = law[entry].copy()
     if foreign:

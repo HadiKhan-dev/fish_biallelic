@@ -1,7 +1,8 @@
 """Publish painting and its optional packed-emission cache independently.
 
 Reads verify caller-supplied derivations. Four load routes independently select
-reconstructed panels and emissions. Raw paths and posteriors are never stored.
+reconstructed panels and emissions. Full posteriors are never stored: the product keeps the decoded pair path and
+the top faithful pair masses (contracts.painting.ComponentPainting).
 """
 
 from __future__ import annotations

@@ -952,6 +952,43 @@ Source: [`PHASE_SUMMARY_COLUMNS`](../../haplotype_reconstruction/outputs/reports
 | 14 | `phase_sets` | phase sets (count). |
 | 15 | `elapsed_seconds` | recorded runtime, empty when the run record does not supply it (s). |
 
+## founder_refit/site_miss.csv
+
+Source: [`SITE_MISS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/tables.py).
+
+| Position | Column | Meaning and unit |
+|---|---|---|
+| 1 | `contig` | contig identifier (text). |
+| 2 | `position` | 1-based site position (bp). |
+| 3 | `direction` | the lost allele, ALT (retained reads REF-like) or REF (retained reads ALT-like) (text). |
+| 4 | `rate` | the site's allele-loss rate m, its best rate of that direction on the evaluated grid (probability). |
+| 5 | `loss_weight` | the site's normalized weight of that direction's loss class against every site class (1). |
+
+## founder_refit/site_miss_fit.csv
+
+Source: [`SITE_MISS_FIT_COLUMNS`](../../haplotype_reconstruction/outputs/reports/tables.py).
+
+| Position | Column | Meaning and unit |
+|---|---|---|
+| 1 | `hard_rate` | the loss classes' rate m1 of the run's site mixture, a value of its grid (probability). |
+| 2 | `ordinary_share` | the ordinary class's share (probability). |
+| 3 | `loss_share` | the allele-loss classes' share, both directions (probability). |
+| 4 | `conversion_share` | the conversion classes' share, both directions (probability). |
+| 5 | `misfit_share` | the site-misfit class's share (probability). |
+| 6 | `balance_share` | the balance-shift classes' share, ALT and REF deficits (probability). |
+| 7 | `log_likelihood` | the mixture's total log likelihood over the eligible sites (nats). |
+| 8 | `eligible_sites` | rated sites with at least one carrier cell with reads (site). |
+| 9 | `hard_sites` | sites called hard, one direction's normalized loss weight at least the release posterior (site). |
+| 10 | `alt_loss_sites` | hard sites losing the ALT allele (site). |
+| 11 | `ref_loss_sites` | hard sites losing the REF allele (site). |
+| 12 | `conversion_sites` | sites whose normalized conversion weight (both directions) is at least one half (site). |
+| 13 | `misfit_sites` | sites whose normalized site-misfit class weight is at least one half (site). |
+| 14 | `balance_sites` | sites whose normalized balance-shift weight (both deficits) is at least one half (site). |
+| 15 | `share_iterations` | Newton steps of the share fit at the chosen rate (1). |
+| 16 | `share_kkt_gap` | the share fit's simplex KKT gap at the chosen rate, max_g dl/dx_g - x . grad l per site (0 at the |
+| 17 | `share_guard_reached` | whether the share fit of any rate reached its Newton-step guard (bool). |
+| 18 | `homozygote_factor` | the observation law's homozygote loss factor f (the lost allele's homozygote) (1). |
+
 ## founder_refit/excluded_samples.csv
 
 Source: [`REFIT_EXCLUDED_COLUMNS`](../../haplotype_reconstruction/outputs/reports/tables.py).

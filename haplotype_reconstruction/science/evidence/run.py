@@ -69,7 +69,9 @@ def prepare_contig(
     if kept.n_sites == 0:
         raise InputError(f"{contig}: the site filter kept no sites")
     counts, positions = (kept.counts, kept.positions)
-    fitted, report = calibration.calibrate(counts, positions, config.read_model, map_work=map_work)
+    fitted, report = calibration.calibrate(
+        counts, positions, config.read_model, map_work=map_work, search_alleles_reversed=search_alleles_reversed
+    )
     model = fitted if fitted is not None else fixed_model(config.read_model.fixed_error, kept.n_samples)
     error, heterozygote = model.error_and_heterozygote()
     likelihoods = build_likelihoods(

@@ -28,6 +28,48 @@ thread count; 0.05 nats moves a threshold of 5 to 15 nats by far less than its s
 GAIN_LIMIT = 60.0
 """Gains beyond +-60 nats fall in the end bins (ADVICE2 15.1 item 2): the likelihood of c is flat in G there (exp(-60)
 is negligible, and for a large positive G the term is G + log c whatever G)."""
+WEIGHT_BLOCK_BYTES = 1 << 30
+"""Dimension-only working-set bound (bytes) of the held-out carrier weights (science.refit.weights): the painting's
+mixed likelihoods at a component's selected sites are built for this many bytes of samples at a time; values do not
+depend on it (samples are independent)."""
+
+# 4.34 site allele-loss rates (science/refit/miss.py; lab434m M3-M5, review rev434a/c): declared identifiability-derived
+# half-space grids at uniform step 0.1, not tuned values. The nuisance classes occupy the minority half-spaces
+# (conversion c in (0, 1/2], site misfit d' in (0, 1/2], balance shift b in (0, 1/2)), while allele loss occupies the
+# complementary half-space m in [1/2, 1): at least half of heterozygotes lose the allele, keeping its heterozygote mean
+# (1 - m)/2 <= 1/4 strictly inside the balance-contested range so mild imbalance never leaks into loss, and strictly
+# below 1 so the lost allele retains observable evidence.
+MISS_RATE_GRID = (0.5, 0.6, 0.7, 0.8, 0.9)
+# The conversion classes' rates c (one allele's reads read as the other at a site, every genotype; REF -> ALT and
+# ALT -> REF share the grid and each rate's share): uniform step 0.1 on the minority half-space (0, 1/2] (above 1/2
+# the converted reads become the majority and flip allele identity, aliasing allele loss).
+MISS_CONVERSION_GRID = (0.1, 0.2, 0.3, 0.4, 0.5)
+# The site-misfit class's redraw rates d' against the cohort law: uniform step 0.1 on (0, 1/2] (the founder genotype
+# stays the majority branch, 1 - d' >= 1/2; above 1/2 the site-empirical redraw q dominates and aliases allele loss).
+MISS_MISFIT_GRID = (0.1, 0.2, 0.3, 0.4, 0.5)
+# The balance-shift class's heterozygote allele fractions b of the deficient allele: uniform step 0.1 on the open
+# half-space (0, 1/2) (1 - b is the mirror direction, 1/2 is ordinary; b >= 0.1 stays above complete silencing, which
+# is unidentifiable from loss at depth 1-2).
+MISS_BALANCE_GRID = (0.1, 0.2, 0.3, 0.4)
+# Sweep guard for coordinate ascent refitting a site's founder alleles for each class and rate; each flip strictly raises
+# a finite-state log likelihood and ascent stops as soon as a sweep changes nothing (every replayed design converges in
+# at most 6 sweeps).
+MISS_ALLELE_SWEEPS = 32
+# Depth bound of the heterozygote prefix tables (reads; dimension only: deeper cells continue the sums term by term).
+MISS_COUNT_TABLE_DEPTH = 512
+# The site-class shares start here (each minority class) ...
+MISS_SHARE_START = 0.001
+# ... and the share fit stops when a plain EM update from its shares moves no share by more than this (absolute) ...
+MISS_SHARE_TOLERANCE = 1e-10
+# ... or after this many Newton steps (a guard, never reached on the replays; the fit records its steps).
+MISS_SHARE_ITERATIONS = 20000
+# Sites per fixed chunk of the share fit's sums (dimension only: fixed chunks make the sums the same on any thread
+# count).
+MISS_SHARE_CHUNK = 4096
+# Floor of a cell's mixed likelihood before its logarithm in the profiles (never binding at a positive outlier rate).
+MISS_LOG_FLOOR = 1e-300
+# Sites per gathered tile of the profiles (bounds the gathered counts and laws; no value depends on it).
+MISS_SITE_TILE = 4096
 
 
 @dataclass(frozen=True)
@@ -89,4 +131,17 @@ __all__ = [
     "MINIMUM_CLASS_CELLS",
     "GAIN_BIN_WIDTH",
     "GAIN_LIMIT",
+    "WEIGHT_BLOCK_BYTES",
+    "MISS_RATE_GRID",
+    "MISS_CONVERSION_GRID",
+    "MISS_MISFIT_GRID",
+    "MISS_BALANCE_GRID",
+    "MISS_ALLELE_SWEEPS",
+    "MISS_COUNT_TABLE_DEPTH",
+    "MISS_SHARE_START",
+    "MISS_SHARE_TOLERANCE",
+    "MISS_SHARE_ITERATIONS",
+    "MISS_SHARE_CHUNK",
+    "MISS_LOG_FLOOR",
+    "MISS_SITE_TILE",
 ]

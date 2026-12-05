@@ -159,15 +159,38 @@ STAGES = {
         "stages.painting.records",
         "painting",
         owners=("stages.painting.tasks",),
-        kernel_roots=("stages.painting.compute", "science.evidence.likelihoods"),
+        kernel_roots=("stages.painting.compute", "science.evidence.likelihoods", "science.painting.held_out"),
         kernels=("painting",),
         steps=("reconstruct",),
         prefix="painting",
         status=True,
         panels=("painting",),
     ),
-    # 4.21 A7 (N0run, frozen by gate G7'): a contig's gain histogram after its painting (reconstruct), the run's class
-    # priors over every analysed contig, then the contigs' moves; priors and moves run in the run-wide pedigree step
+    # 4.34: a contig's site allele-loss profile after its painting (reconstruct; the carriers are the fine painting's
+    # leave-one-site-out carriers, painting.held_out), then the run's site-class fit (pedigree step), read by the
+    # refit's histogram and moves and by every later stage (science.refit.miss)
+    "miss_profile": Stage(
+        "stages.refit.tasks",
+        "stages.refit.records",
+        "miss_profile",
+        owners=("stages.refit.tasks",),
+        kernel_roots=("science.refit.miss", "science.evidence.likelihoods"),
+        kernels=("refit", "shared.observation"),
+        steps=("reconstruct",),
+        prefix="founder_refit",
+    ),
+    "miss_fit": Stage(
+        "stages.refit.tasks",
+        "stages.refit.records",
+        "miss_fit",
+        owners=("stages.refit.tasks",),
+        kernel_roots=("science.refit.miss",),
+        kernels=("refit",),
+        steps=("pedigree",),
+        prefix="founder_refit",
+    ),
+    # 4.21 A7 (N0run, frozen by gate G7'): a contig's gain histogram (after the run's site allele-loss fit, 4.34), the
+    # run's class priors over every analysed contig, then the contigs' moves; all in the run-wide pedigree step
     "refit_histogram": Stage(
         "stages.refit.tasks",
         "stages.refit.records",
@@ -175,7 +198,7 @@ STAGES = {
         owners=("stages.refit.tasks",),
         kernel_roots=("science.refit.run", "science.evidence.likelihoods", "core.numerics"),
         kernels=("refit",),
-        steps=("reconstruct",),
+        steps=("pedigree",),
         prefix="founder_refit",
     ),
     "refit_priors": Stage(

@@ -32,7 +32,7 @@ from . import records
 
 _DEFAULT_TIES = TieSettings()
 
-__all__ = ["run_contig", "task", "histogram_task", "priors_task"]
+__all__ = ["run_contig", "task", "histogram_task", "priors_task", "miss_profile_task", "miss_fit_task"]
 
 
 def run_contig(
@@ -48,9 +48,14 @@ def run_contig(
     ties: TieSettings = _DEFAULT_TIES,
     threads: int = 1,
     priors: AcceptancePriors | None = None,
+    emission_cohort=None,
+    site_miss=None,
 ) -> FounderRefit:
     """Resume or refit; reject mismatched payload/sample axes before any science. ``priors``: the run's class
-    priors (record founder_refit/priors); None only for a one-contig call outside the graph."""
+    priors (record founder_refit/priors); None only for a one-contig call outside the graph. ``emission_cohort``:
+    the redraw law of the painting's emissions (the calibration's reference law), read by the held-out carrier
+    weights (FR08). ``site_miss``: the contig's site allele-loss rates (record founder_refit/miss_fit, FR09; None: m = 0
+    everywhere)."""
     if painting_identity is not None or evidence_identity is not None:
         if painting_identity is None or evidence_identity is None:
             raise InvariantError("refit needs both painting and evidence source identities")
@@ -68,7 +73,8 @@ def run_contig(
                 raise InvariantError("completed refit claim has no product")
         else:
             wall, cpu = time.perf_counter(), time.process_time()
-            result = refit_chromosome(painting, evidence, parameters, reverse=ties.reverse, priors=priors)
+            result = refit_chromosome(painting, evidence, parameters, reverse=ties.reverse, priors=priors,
+                                      emission_cohort=emission_cohort, site_miss=site_miss)
             publish(
                 file,
                 "founder_refit/diagnostics",
@@ -119,6 +125,8 @@ def run(
         return expected
     painting = required_product(reader, painting_records, "painting", contig)
     evidence = required_dense_evidence(reader, contig)
+    from ..painting import calibration_records
+
     run_contig(
         file,
         expected,
@@ -129,6 +137,9 @@ def run(
         ties=ties,
         threads=team,
         priors=_decode_priors(saved.payload),
+        # the painting's emissions read the calibration's held-out redraw law (painting.tasks.run)
+        emission_cohort=calibration_records.reference_law(store, reader.manifest, contig, evidence.loo_frequencies),
+        site_miss=records.site_miss(store, reader.manifest, contig),
     )
     return expected
 
@@ -158,8 +169,103 @@ def histogram_run(root: str, contig: str, resolved: ResolvedConfiguration, *, te
         if needed:
             painting = required_product(reader, painting_records, "painting", contig)
             evidence = required_dense_evidence(reader, contig)
-            histogram = chromosome_histogram(painting, evidence, resolved.parameters.founder_refit)
+            histogram = chromosome_histogram(painting, evidence, resolved.parameters.founder_refit,
+                                             records.site_miss(store, reader.manifest, contig))
             publish(file, request.key, request.identity, dict(schema=records.SCHEMA, histogram=histogram))
+    return request.identity
+
+
+_PROFILE_FIELDS = ("sites", "cells", "ordinary", "alt_loss", "ref_loss", "ref_to_alt", "alt_to_ref", "misfit",
+                   "alt_deficit", "ref_deficit", "loss_grid", "conversion_grid", "misfit_grid", "balance_grid")
+
+
+def _read_model(reader, manifest, contig, n_samples):
+    """The contig's deployed library read model (the one its genotype likelihoods were made with)."""
+    from ...science.evidence.read_model.fit import fixed_model
+    from ..evidence import records as evidence_records
+
+    decisions = required_product(reader, evidence_records, "summary", contig).read_model
+    if decisions.applied:
+        return decisions.candidates[decisions.selected]
+    return fixed_model(manifest["parameters"]["evidence"]["read_model"]["fixed_error"], n_samples)
+
+
+def miss_profile_run(root: str, contig: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
+    """The contig's site allele-loss profile (science.refit.miss.site_profiles) after its painting: the sites' class
+    profiles on read counts with each site's leave-one-site-out carriers, which the fine painting's decode computed
+    (painting.held_out; ComponentPainting.held_out_labels)."""
+    from ...science.refit.miss import CountLaw, held_out_carriers, site_profiles
+    from ..evidence import records as evidence_records
+    from ..painting import records as painting_records
+
+    reader, store = task_inputs(root)
+    manifest = reader.manifest
+    request = records.expected(store, manifest, product="miss_profile", contig=contig)
+    file = store.contig(contig)
+    with claim(file, request.key, request.identity, blocking=False) as needed:
+        if needed:
+            painting = required_product(reader, painting_records, "painting", contig)
+            evidence_request = reader.request(evidence_records, "evidence", contig)
+            reader.require_receipt(evidence_request, contig)
+            # the profiles score read counts (the genotype likelihoods have no conversion term)
+            evidence = evidence_records.load_dense(file, counts=True, expected_identity=evidence_request.identity)
+            model = _read_model(reader, manifest, contig, len(evidence.sample_ids))
+            error, heterozygote = model.error_and_heterozygote()
+            wall, cpu = time.perf_counter(), time.process_time()
+            carriers = held_out_carriers(painting)
+            inverse = model.heterozygote_inverse_concentration
+            law = CountLaw(painting, evidence, error, heterozygote, inverse, None, None)
+            profiles = site_profiles(painting, carriers, evidence, error, heterozygote, inverse, law=law)
+            publish(file, request.key, request.identity, dict(
+                schema=records.SCHEMA, positions=np.asarray(evidence.positions, dtype=np.int64)[profiles.sites],
+                **{name: getattr(profiles, name) for name in _PROFILE_FIELDS},
+                wall_seconds=time.perf_counter() - wall, cpu_seconds=time.process_time() - cpu, threads=team,
+            ))
+    return request.identity
+
+
+def miss_fit_run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
+    """The run's site allele-loss fit (science.refit.miss): every analysed contig's profile, the site mixture over both
+    allele directions (its class and component shares), and each contig's hard sites with their signed rates and
+    normalized loss weights."""
+    from ...contracts.contigs import AnalysisContigs
+    from ...science.refit.miss import CLASSES, SiteProfiles, fit_site_classes, site_rates
+    from ...science.shared.parameters import HOMOZYGOTE_MISS_FACTOR
+    from ...store.protocol import resume
+
+    reader, store = task_inputs(root)
+    manifest = reader.manifest
+    request = records.expected(store, manifest, product="miss_fit")
+    with claim(store.run, request.key, request.identity, blocking=False) as needed:
+        if needed:
+            contigs = AnalysisContigs.from_manifest(manifest).included
+            profiles, positions = [], []
+            for c in contigs:
+                part = records.expected(store, manifest, product="miss_profile", contig=c)
+                saved = resume(store.contig(c), part.key, part.identity)
+                if saved is None:
+                    raise InvariantError(f"the site allele-loss fit requires every analysed contig's profile ({c})")
+                payload = saved.payload
+                profiles.append(SiteProfiles(*(np.asarray(payload[name]) for name in _PROFILE_FIELDS)))
+                positions.append(np.asarray(payload["positions"], dtype=np.int64))
+            fit, weights = fit_site_classes(profiles)
+            rates = {}
+            for c, profile, weight, where in zip(contigs, profiles, weights, positions, strict=True):
+                sites, values = site_rates(profile, weight)
+                keep = np.isin(profile.sites, sites)
+                # the hard sites' normalized loss weight in their direction (signed rate > 0: ALT loss)
+                held = np.where(values > 0.0, weight[keep, 0], weight[keep, 1])
+                rates[c] = dict(sites=sites, rates=values, positions=where[keep], weight=held)
+            grids = {name: getattr(profiles[0], name) if profiles else np.zeros(0)
+                     for name in ("loss_grid", "conversion_grid", "misfit_grid", "balance_grid")}
+            publish(store.run, request.key, request.identity, dict(
+                schema=records.SCHEMA, homozygote_factor=float(HOMOZYGOTE_MISS_FACTOR), classes=CLASSES, **grids,
+                hard_rate=fit.hard_rate, shares=tuple(fit.shares), log_likelihood=fit.log_likelihood,
+                eligible_sites=fit.eligible_sites, hard_sites=fit.hard_sites, class_sites=tuple(fit.class_sites),
+                direction_sites=tuple(fit.direction_sites), iterations=fit.iterations, kkt_gap=fit.kkt_gap,
+                capped=fit.capped,
+                component_shares=tuple(fit.component_shares), contigs=rates,
+            ))
     return request.identity
 
 
@@ -192,6 +298,10 @@ def task(key, context: StageRun) -> Task:
         return histogram_task(key, context)
     if key.stage == "refit_priors":
         return priors_task(key, context)
+    if key.stage == "miss_profile":
+        return miss_profile_task(key, context)
+    if key.stage == "miss_fit":
+        return miss_fit_task(key, context)
     names = (records.FOUNDER_REFIT, records.SUMMARY, records.IDENTITY)
     # Checking a published refit uses only record headers. Independent contigs
     # can check them on separate workers while fresh refits retain their teams.
@@ -217,5 +327,23 @@ def priors_task(key, context: StageRun) -> Task:
     return Task(
         key, priors_run, (context.root, context.resolved),
         outputs=(RecordKey("run", records.PRIORS),),
+        resources=ResourceRequest(1, 1), thread_argument="team",
+    )
+
+
+def miss_profile_task(key, context: StageRun) -> Task:
+    """A contig's site allele-loss profile (after its painting)."""
+    return Task(
+        key, miss_profile_run, (context.root, key.scope, context.resolved),
+        outputs=(RecordKey(key.scope, records.MISS_PROFILE),),
+        resources=ResourceRequest(1, context.cores), thread_argument="team",
+    )
+
+
+def miss_fit_task(key, context: StageRun) -> Task:
+    """The run's site allele-loss fit (read by the refit and every later stage)."""
+    return Task(
+        key, miss_fit_run, (context.root, context.resolved),
+        outputs=(RecordKey("run", records.MISS_FIT),),
         resources=ResourceRequest(1, 1), thread_argument="team",
     )

@@ -25,14 +25,16 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
+from numba import prange, types
 
 from ...core.concurrency import threaded_each
+from ...core.kernels import bounded_team, kernel
 from ..shared import reads
-from .emissions import contig_columns, gather_sites
+from .emissions import contig_columns, gather_sites, mix_window
 from .parameters import READ_STATE_BATCH_BYTES, READ_STATE_CACHE_BYTES, READ_TABLE_CACHE_BYTES
 from .read_decode import ReadEmissions
 from ..shared.cohort import gather_laws
-from ..shared.observation import background_likelihoods
+from ..shared.observation import background_likelihoods, miss_rates
 from .read_operator import (
     ALLELE_FACTOR_ROWS, bin_matrices, foreign_chain, site_tape,
 )
@@ -45,6 +47,26 @@ __all__ = ["split_minor", "design_weights", "ReadEmissionBuilder", "UNIT_MINOR"]
 # The split-class parameter of a batch carried with one class (2 minor + 3 = 1): read_factor.swap_classes(-1) is the
 # identity on that class.
 UNIT_MINOR = -1
+
+
+# Sites per work item of the parallel count gather (dimension-only scheduling: no effect on any value).
+COUNT_BLOCK_SITES = 4096
+
+
+@kernel(overloads=tuple((types.Array(types.int32, 3, "C", readonly=readonly), types.Array(types.int64, 1, "C"),
+                         types.Array(types.int64, 1, "C"), types.Array(types.float64, 3, "C"))
+                        for readonly in (False, True)), cache=True, parallel=True, nogil=True)
+def _gather_counts(counts, rows, sites, out):
+    """out[i, j] = float64(counts[rows[i], sites[j]]) in parallel over samples and site blocks."""
+    n, m, width = out.shape
+    blocks = (m + COUNT_BLOCK_SITES - 1) // COUNT_BLOCK_SITES
+    for task in prange(n * blocks):
+        i, block = task // blocks, task % blocks
+        r = rows[i]
+        for j in range(block * COUNT_BLOCK_SITES, min(m, (block + 1) * COUNT_BLOCK_SITES)):
+            t = sites[j]
+            for k in range(width):
+                out[i, j, k] = np.float64(counts[r, t, k])
 
 
 def _unit_read_state(n_samples: int, n_pairs: int, n_bins: int):
@@ -232,17 +254,55 @@ class ReadEmissionBuilder:
         start, stop, _ = samples.indices(self.counts.shape[0])
         rows = np.arange(start, stop)
         if self._unit_batch(rows, contig):
-            n_pairs = (len(alt_probability) + 1) * (len(alt_probability) + 2) // 2
+            n_labels = len(alt_probability) + 1
+            n_pairs = n_labels * (n_labels + 1) // 2
             read, read_log, initial = _unit_read_state(len(rows), n_pairs, len(bin_starts))
-            return ReadEmissions(raw, read, read_log, initial, UNIT_MINOR), flags, informative
+            bypass = np.ones(len(rows), dtype=np.bool_)
+            group = max(1, int(config.reference_snps_per_bin) // int(config.snps_per_bin))
+            correlations = {"path": float(site_correlation), "confidence": self.confidence_correlation,
+                            "label": self.label_correlation}
+
+            def unit_held_out_at(strength):
+                correlation = correlations[strength]
+                weights = design_weights(informative, bin_starts, site_correlation if correlation is None else correlation,
+                                         group)
+                gl_u, seen_u = gather_sites(likelihoods, observed, sites, samples)
+                seen_u = seen_u & flags
+                alt_u = np.ascontiguousarray(
+                    np.vstack([np.asarray(alt_probability, dtype=np.float64),
+                               np.asarray(background_frequency, dtype=np.float64)[None, :]]),
+                    dtype=np.float64,
+                )
+                first_u, second_u = np.triu_indices(n_labels)
+                tape_u = (
+                    np.array(bin_starts, dtype=np.int64, copy=True),
+                    np.array(bin_stops, dtype=np.int64, copy=True),
+                    np.ascontiguousarray(first_u, dtype=np.int64),
+                    np.ascontiguousarray(second_u, dtype=np.int64),
+                    np.empty((0, 0), dtype=np.int64),
+                    alt_u,
+                    np.ones((len(sites), len(rows), 1, 1), dtype=np.float64),
+                    None,
+                    bypass,
+                    np.ones((len(rows), len(sites), 1, 1), dtype=np.float64),
+                )
+                background_u = background_likelihoods(gl_u, gather_laws(self.cohort, contig, rows))
+                mixed_u = mix_window(gl_u, background_u, robustness_epsilon, self.allele_misread)
+                depth_u = np.asarray(self.counts[start:stop][:, contig]).sum(axis=2)
+                return tape_u, weights, mixed_u, seen_u & (np.asarray(informative, dtype=bool) | (depth_u > 0))
+
+            return ReadEmissions(raw, read, read_log, initial, UNIT_MINOR, bypass=bypass,
+                                 held_out_at=unit_held_out_at), flags, informative
         group = max(1, int(config.reference_snps_per_bin) // int(config.snps_per_bin))
         weight = design_weights(informative, bin_starts, site_correlation, group)
         gl, seen = gather_sites(likelihoods, observed, sites, samples)
+        miss, homozygote_factor = miss_rates(likelihoods, sites)  # the allele-loss channel's rates (gl is already L_m)
         seen = seen & flags
         alt_rows = np.vstack([np.asarray(alt_probability, dtype=np.float64),
                               np.asarray(background_frequency, dtype=np.float64)[None, :]])
         tape, initial = site_tape(
-            *self._operator_inputs(rows, contig, gl, seen, alt_rows, robustness_epsilon, bin_starts, bin_stops)
+            *self._operator_inputs(rows, contig, gl, seen, alt_rows, robustness_epsilon, bin_starts, bin_stops,
+                                   miss, homozygote_factor)
         )
         build = partial(bin_matrices, tape, initial, shared={})
         matrices, log_scale = build(weight)
@@ -258,8 +318,24 @@ class ReadEmissionBuilder:
             # deferred as the confidence matrices: built when the reference decode asks (ReadEmissions.at_label)
             label = partial(build,
                             design_weights(informative, bin_starts, self.label_correlation, group))
+        correlations = {"path": float(site_correlation), "confidence": self.confidence_correlation,
+                        "label": self.label_correlation}
+
+        def held_out_at(strength):
+            """painting.held_out's inputs at ``strength``: the tape, its tempering weights, the mixed genotype
+            likelihoods of the base emissions (the outlier rate and allele misread against the cohort law) and the
+            candidate cells (observed, with reads or an informative likelihood)."""
+            correlation = correlations[strength]
+            weights = weight if strength == "path" or correlation is None else design_weights(
+                informative, bin_starts, correlation, group)
+            background = background_likelihoods(gl, gather_laws(self.cohort, contig, rows))
+            mixed = mix_window(gl, background, robustness_epsilon, self.allele_misread)
+            depth = np.asarray(self.counts[start:stop][:, contig]).sum(axis=2)
+            return tape, weights, mixed, seen & (np.asarray(informative, dtype=bool) | (depth > 0))
+
         emissions = ReadEmissions(
             raw, matrices, log_scale, initial, self.minor, confidence, label, bypass=tape[8],
+            held_out_at=held_out_at,
         )
         return emissions, flags, informative
 
@@ -295,6 +371,7 @@ class ReadEmissionBuilder:
         group = max(1, int(config.reference_snps_per_bin) // int(config.snps_per_bin))
         full_weight = design_weights(informative, bin_starts, site_correlation, group)
         gl, seen = gather_sites(likelihoods, observed, sites, samples)
+        miss, homozygote_factor = miss_rates(likelihoods, sites)  # the allele-loss channel's rates (gl is already L_m)
         seen = seen & flags
         alt_rows = np.vstack([np.asarray(alt_probability, dtype=np.float64),
                               np.asarray(background_frequency, dtype=np.float64)[None, :]])
@@ -305,16 +382,17 @@ class ReadEmissionBuilder:
         weight = np.ascontiguousarray(full_weight[:, :prefix_stop])
         matrices, log_scale, initial = self.own_blocks(
             rows, contig, gl, seen, alt_rows, robustness_epsilon, bin_starts[:prefix_stop], bin_stops[:prefix_stop],
-            weight, bins=bins,
+            weight, bins=bins, miss=miss, homozygote_factor=homozygote_factor,
         )
         bypass = self._bypassed(rows, int(contig[0]), int(contig[-1]) + 1)
         return ReadEmissions(raw, matrices, log_scale, initial, self.minor, bypass=bypass), flags, informative
 
-    def own_blocks(self, rows, sites, gl, observed, alt_rows, epsilon, starts, stops, weight, *, bins=None):
+    def own_blocks(self, rows, sites, gl, observed, alt_rows, epsilon, starts, stops, weight, *, bins=None,
+                   miss=None, homozygote_factor=0.0):
         """(read matrices, log scales, entry class law) of the batch's whole read chain (the foreign class included
-        when carried) for a consumer with gathered site inputs."""
+        when carried) for a consumer with gathered site inputs (``gl`` through the allele-loss channel at ``miss``)."""
         tape, initial = site_tape(
-            *self._operator_inputs(rows, sites, gl, observed, alt_rows, epsilon, starts, stops)
+            *self._operator_inputs(rows, sites, gl, observed, alt_rows, epsilon, starts, stops, miss, homozygote_factor)
         )
         matrices, log_scale = bin_matrices(tape, initial, weight, bins)
         return matrices, log_scale, initial
@@ -369,9 +447,23 @@ class ReadEmissionBuilder:
         """float64[n, L, 2]: the REF/ALT counts the foreign class's donor ratios read for the samples ``rows`` (an
         index array or a slice) at contig columns ``sites``: zero for QC A's corrected rows (class docstring), whose
         ratios are then 1 at every site, as for an uncovered row."""
-        # a slice of rows is a view and an index array is gathered with the sites: only the selected columns are copied
-        picked = self.counts[rows][:, sites] if isinstance(rows, slice) else self.counts[np.ix_(rows, sites)]
-        counts = np.ascontiguousarray(picked, dtype=np.float64)
+        index = np.arange(self.counts.shape[0])[rows] if isinstance(rows, slice) else np.asarray(rows)
+        sites = np.asarray(sites)
+        if (isinstance(self.counts, np.ndarray) and self.counts.dtype == np.int32 and self.counts.ndim == 3
+                and self.counts.flags.c_contiguous and index.ndim == 1 and np.issubdtype(index.dtype, np.integer)
+                and sites.ndim == 1 and np.issubdtype(sites.dtype, np.integer)
+                and (not len(index) or 0 <= index.min() <= index.max() < self.counts.shape[0])
+                and (not len(sites) or 0 <= sites.min() <= sites.max() < self.counts.shape[1])):
+            # only the selected rows and columns are read, in parallel over samples and site blocks
+            counts = np.empty((len(index), len(sites), self.counts.shape[2]))
+            with bounded_team(len(index) * -(-len(sites) // COUNT_BLOCK_SITES)):
+                _gather_counts(self.counts, np.require(index, dtype=np.int64, requirements=("C", "W")),
+                               np.require(sites, dtype=np.int64, requirements=("C", "W")), counts)
+        else:
+            # a slice of rows is a view and an index array is gathered with the sites: only the selected columns are
+            # copied
+            picked = self.counts[rows][:, sites] if isinstance(rows, slice) else self.counts[np.ix_(rows, sites)]
+            counts = np.ascontiguousarray(picked, dtype=np.float64)
         counts[self.corrected[rows]] = 0.0
         return counts
 
@@ -405,7 +497,8 @@ class ReadEmissionBuilder:
         survival, _ = self._foreign_survival(rows, contig)
         return (deep, *foreign_chain(composed, laws, survival, depth))
 
-    def _operator_inputs(self, rows, sites, gl, observed, alt_rows, epsilon, starts, stops):
+    def _operator_inputs(self, rows, sites, gl, observed, alt_rows, epsilon, starts, stops, miss=None,
+                         homozygote_factor=0.0):
         bypass, transition, law, class_lik = self.site_parts(sites, slice(rows[0], rows[-1] + 1))
         depth = self.foreign_depth(rows)
         depth[bypass] = 0.0
@@ -420,7 +513,7 @@ class ReadEmissionBuilder:
             chain = foreign_chain(transition, law, survival, depth)
         background = background_likelihoods(gl, gather_laws(self.cohort, sites, rows))
         return ((transition, law, class_lik), observed, alt_rows, gl, background, epsilon, starts, stops,
-                counts, self.error_rate[rows], loss, depth, bypass, self.allele_misread, chain)
+                counts, self.error_rate[rows], loss, depth, bypass, self.allele_misread, chain, miss, homozygote_factor)
 
     def _unit_batch(self, rows, contig):
         """Whether the batch ``rows`` over the contig columns ``contig`` is returned with one class (unit_batches and
@@ -437,8 +530,7 @@ class ReadEmissionBuilder:
         key = (rows.tobytes(), first, last)
         deep = self._deep.get(key)
         if deep is None:
-            deep = reads.deep_rows(np.asarray(self.counts[rows, first:last]).sum(axis=2), self.minor,
-                                   self.parameters.deep_tail)
+            deep = reads.deep_count_rows(self.counts, rows, first, last, self.minor, self.parameters.deep_tail)
             self._deep[key] = deep
         return deep
 

@@ -12,10 +12,10 @@ initialised run.
 | Observation pilot and relatedness | `haplotypes relatedness cross.toml` | Evidence from every configured contig |
 | Assemble per contig | `haplotypes reconstruct cross.toml --contig chr1` | That contig's evidence and the observation pilot published by `relatedness` |
 | Calibration gather | `haplotypes calibrate cross.toml` | The final assembly of every analysed contig |
-| Paint per contig | `haplotypes reconstruct cross.toml --contig chr1` (again) | The calibration. Publishes the painting and gain histogram for founder refit. |
-| Pedigree on one node | `haplotypes pedigree cross.toml` | Relatedness, paintings, refit histograms and contamination statistics for all analysed contigs |
+| Paint per contig | `haplotypes reconstruct cross.toml --contig chr1` (again) | The calibration. Publishes the painting and the site allele-loss profile for founder refit. |
+| Pedigree on one node | `haplotypes pedigree cross.toml` | Relatedness, paintings, site allele-loss profiles and contamination statistics for all analysed contigs |
 | Contamination decision | `haplotypes pedigree cross.toml --stage contamination` | Contamination statistics for every analysed contig |
-| Founder refit priors | `haplotypes pedigree cross.toml --stage refit-priors` | Refit histograms for every analysed contig |
+| Founder refit priors | `haplotypes pedigree cross.toml --stage refit-priors` | Site allele-loss profiles for every analysed contig (the step fits the run's site allele-loss rates, then creates every contig's refit histogram, then pools the priors) |
 | Pedigree preparation per contig | `haplotypes pedigree cross.toml --stage prepare --contig chr1` | The two run-wide products above and that contig's painting and evidence. Publishes refit, repaint and preparation. |
 | Map-scale inputs per contig | `haplotypes pedigree cross.toml --stage map-inputs --contig chr1` | Relatedness and that contig's repaint |
 | Map-scale pair guard | `haplotypes pedigree cross.toml --stage map-pairs` | All map-scale contig inputs |
@@ -30,8 +30,9 @@ observation pilot that discovery requires.
 Run `reconstruct` twice per contig. The first invocation publishes the contig's
 final assembly. `calibrate` uses all analysed contigs' final assemblies to
 estimate the painting's outlier rate and evidence strengths. The second
-`reconstruct` reuses the assembly and publishes the painting and founder-refit
-gain histogram. `haplotypes run` schedules these steps automatically.
+`reconstruct` reuses the assembly and publishes the painting and the contig's site
+allele-loss profile (refit fr09; the refit's gain histogram follows the run's site fit,
+in the pedigree step). `haplotypes run` schedules these steps automatically.
 
 ## Shared-directory protocol
 
@@ -49,7 +50,7 @@ Workflow markers live in **CHECKPOINTS/markers**. With the default checkpoint
 location this is `run/checkpoints/markers`, not `run/markers`. Global steps use
 `init.done`, `relatedness.done`, `calibrate.done` and `pedigree.done`; contig steps use
 `evidence.CONTIG.done`, `assembly.CONTIG.done` (a `reconstruct` before the calibration),
-`reconstruct.CONTIG.done` (painting and refit histogram) and `phase.CONTIG.done`.
+`reconstruct.CONTIG.done` (painting and site allele-loss profile) and `phase.CONTIG.done`.
 Pedigree scatter steps use `pedigree.STAGE.done` or `pedigree.STAGE.CONTIG.done`. The command
 writes a marker only after validating the relevant products. If it dies between
 publication and the marker, rerunning verifies the products and recreates the
@@ -188,12 +189,14 @@ in a round before starting the next.
    This command can also schedule the entire calibration on one node after assembly.
 
 Run `haplotypes reconstruct cross.toml --contig chrN` again to paint and
-publish the refit histogram and contamination statistics for each chromosome.
+publish the site allele-loss profile and contamination statistics for each chromosome.
 Then run these steps on the same checkpoint root.
 
 1. Run `haplotypes pedigree cross.toml --stage contamination` and
    `haplotypes pedigree cross.toml --stage refit-priors` once each. These two
-   reductions can run concurrently.
+   reductions can run concurrently. The refit-priors step fits the run's site
+   allele-loss rates from every analysed contig's profile, creates each contig's
+   refit histogram under them and pools the class priors.
 2. Submit `haplotypes pedigree cross.toml --stage prepare --contig chrN` for every
    analysed chromosome. Each job refits its founders, repaints them with the
    contamination decision, and publishes the chromosome's pedigree preparation.
@@ -247,9 +250,10 @@ divisor candidates for one contig and fold on eight CPUs. The candidates share
 the same evidence, weight-one emissions and hidden cells. Completed products
 resume by their input identities.
 After calibration, run `reconstruct --contig` again for every analysed contig to
-reuse the assembly and publish its fine/reference painting and founder-refit
-gain histogram and its contamination statistics. Continue with `pedigree`,
-which pools the histograms and contamination statistics, completes the refits,
+reuse the assembly and publish its fine/reference painting, its site allele-loss
+profile and its contamination statistics. Continue with `pedigree`, which fits
+the run's site allele-loss rates, creates and pools the refit histograms, pools the
+contamination statistics, completes the refits,
 and repaints on the refit founders for inference. Then run per-contig `phase`
 and `report`. The combined `run` command schedules
 this barrier automatically, with every analysed final assembly required before

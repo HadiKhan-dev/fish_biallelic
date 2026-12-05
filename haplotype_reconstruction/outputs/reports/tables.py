@@ -145,6 +145,35 @@ def write_founder_refit(output, summaries) -> Path:
     return write_rows(directory / "summary.csv", rows)
 
 
+def write_site_miss(output, fit) -> list[Path]:
+    """OUTPUT/founder_refit/site_miss.csv (one row per site with an allele-loss rate: contig, position, the lost allele,
+    the rate, the site's normalized loss weight in that direction) and site_miss_fit.csv (the run's site mixture), from
+    the run's record founder_refit/miss_fit."""
+    directory = Path(output) / "founder_refit"
+    if fit is None:
+        return []
+    rows = [
+        dict(contig=contig, position=int(position), direction="ALT" if rate > 0 else "REF", rate=abs(float(rate)),
+             loss_weight=float(weight))
+        for contig, part in fit["contigs"].items()
+        for position, rate, weight in zip(part["positions"], part["rates"], part["weight"], strict=True)
+    ]
+    shares = dict(zip(fit["classes"], (float(x) for x in fit["shares"]), strict=True))
+    sites = dict(zip(fit["classes"], (int(x) for x in fit["class_sites"]), strict=True))
+    summary = dict(
+        hard_rate=float(fit["hard_rate"]), **{f"{name}_share": shares[name] for name in fit["classes"]},
+        log_likelihood=float(fit["log_likelihood"]), eligible_sites=int(fit["eligible_sites"]),
+        hard_sites=int(fit["hard_sites"]), alt_loss_sites=int(fit["direction_sites"][0]),
+        ref_loss_sites=int(fit["direction_sites"][1]), **{f"{name}_sites": sites[name] for name in fit["classes"][2:]},
+        share_iterations=int(fit["iterations"]), share_kkt_gap=float(fit["kkt_gap"]),
+        share_guard_reached=bool(fit["capped"]), homozygote_factor=float(fit["homozygote_factor"]),
+    )
+    return [
+        write_rows(directory / "site_miss.csv", rows, columns=SITE_MISS_COLUMNS),
+        write_rows(directory / "site_miss_fit.csv", [summary], columns=SITE_MISS_FIT_COLUMNS),
+    ]
+
+
 def write_family_phase(output, summaries) -> Path:
     """OUTPUT/family_phase/summary.csv: one row per contig (family_phase.run's FamilyPhaseSummary rows)."""
     return write_rows(Path(output) / "family_phase" / "summary.csv", summaries)
@@ -277,6 +306,44 @@ PHASE_SUMMARY_COLUMNS = (
     elapsed_seconds: recorded runtime, empty when the run record does not supply it (s).
 """
 
+
+SITE_MISS_COLUMNS = ("contig", "position", "direction", "rate", "loss_weight")
+"""Columns in published order.
+
+    contig: contig identifier (text).
+    position: 1-based site position (bp).
+    direction: the lost allele, ALT (retained reads REF-like) or REF (retained reads ALT-like) (text).
+    rate: the site's allele-loss rate m, its best rate of that direction on the evaluated grid (probability).
+    loss_weight: the site's normalized weight of that direction's loss class against every site class (1).
+"""
+
+SITE_MISS_FIT_COLUMNS = (
+    "hard_rate", "ordinary_share", "loss_share", "conversion_share", "misfit_share", "balance_share", "log_likelihood",
+    "eligible_sites", "hard_sites", "alt_loss_sites", "ref_loss_sites", "conversion_sites", "misfit_sites",
+    "balance_sites", "share_iterations", "share_kkt_gap", "share_guard_reached", "homozygote_factor",
+)
+"""Columns in published order.
+
+    hard_rate: the loss classes' rate m1 of the run's site mixture, a value of its grid (probability).
+    ordinary_share: the ordinary class's share (probability).
+    loss_share: the allele-loss classes' share, both directions (probability).
+    conversion_share: the conversion classes' share, both directions (probability).
+    misfit_share: the site-misfit class's share (probability).
+    balance_share: the balance-shift classes' share, ALT and REF deficits (probability).
+    log_likelihood: the mixture's total log likelihood over the eligible sites (nats).
+    eligible_sites: rated sites with at least one carrier cell with reads (site).
+    hard_sites: sites called hard, one direction's normalized loss weight at least the release posterior (site).
+    alt_loss_sites: hard sites losing the ALT allele (site).
+    ref_loss_sites: hard sites losing the REF allele (site).
+    conversion_sites: sites whose normalized conversion weight (both directions) is at least one half (site).
+    misfit_sites: sites whose normalized site-misfit class weight is at least one half (site).
+    balance_sites: sites whose normalized balance-shift weight (both deficits) is at least one half (site).
+    share_iterations: Newton steps of the share fit at the chosen rate (1).
+    share_kkt_gap: the share fit's simplex KKT gap at the chosen rate, max_g dl/dx_g - x . grad l per site (0 at the
+        maximum) (1).
+    share_guard_reached: whether the share fit of any rate reached its Newton-step guard (bool).
+    homozygote_factor: the observation law's homozygote loss factor f (the lost allele's homozygote) (1).
+"""
 
 REFIT_EXCLUDED_COLUMNS = ("contig", "item", "sample")
 """Columns in published order.

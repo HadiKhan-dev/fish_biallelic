@@ -177,6 +177,7 @@ def execute_contig(
     from ...engine.cpu import claim_threads, current_budget
     from ...science.phase.component import phase_contig
     from ...science.phase.site_error import adjust_likelihoods, fit_site_error
+    from ...science.shared.observation import miss_likelihoods, miss_rates
     from ...science.phase.window import site_windows
     from ...science.shared.cohort import painting_cohort
     from ...store.mapped import discard_pages, mapped_array
@@ -215,9 +216,11 @@ def execute_contig(
     if read_model is not None and evidence.counts is not None:
         eligible = ~evidence.founder_excluded
         eligible[list(corrected_rows)] = False
+        # both hypotheses under the allele-loss law the rewrite is later read with (refit fr09)
+        site_miss, site_miss_factor = miss_rates(evidence.likelihoods, slice(None))
         site_error = fit_site_error(
             painting, evidence.positions, evidence.counts, cohort,
-            eligible, read_model, parameters, map_work,
+            eligible, read_model, parameters, map_work, miss=site_miss, homozygote_factor=site_miss_factor,
         )
         error, balance = read_model.error_and_heterozygote()
         inverse = read_model.heterozygote_inverse_concentration
@@ -240,17 +243,24 @@ def execute_contig(
                 active = left + np.flatnonzero(direction[left:right] >= 0)
                 if active.size:
                     sites = columns[active]
-                    updates.append((active, sites, direction[active], site_error.rate[sites]))
+                    # the rewritten raw likelihoods pass the observation law's allele-loss channel again (4.34)
+                    miss, homozygote_factor = miss_rates(evidence.likelihoods, sites)
+                    updates.append((active, sites, direction[active], site_error.rate[sites], miss, homozygote_factor))
 
         def row(sample: int) -> None:
             for left, right in windows:
                 output[sample, left:right] = likelihoods[sample, indices[left:right]]
             if sample not in corrected:
-                for active, sites, direction, rate in updates:
+                for active, sites, direction, rate, miss, homozygote_factor in updates:
                     adjust_likelihoods(
                         output[sample], evidence.counts[sample, sites], active, direction, rate,
                         error[sample], balance[sample], inverse,
                     )
+                    if np.any(miss != 0.0):
+                        rewritten = (evidence.counts[sample, sites] > 0).any(axis=1)  # adjust_likelihoods' cells
+                        cells = active[rewritten]
+                        output[sample, cells] = miss_likelihoods(output[sample, cells], miss[rewritten],
+                                                                 homozygote_factor)
             if windowed:
                 discard_pages(output[sample])
 
@@ -443,6 +453,8 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
     evidence, corrected_rows = contamination_stage.corrected_evidence_with_rows(
         store, reader.manifest, contig, evidence, evidence_identity=identities.evidence,
     )
+    # 4.34: the observation law from the refit on (the site allele-loss channel; the phase identity binds the refit)
+    evidence = refit_records.missed_evidence(store, reader.manifest, contig, evidence)
     publish_contig(
         file,
         evidence,

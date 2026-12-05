@@ -98,6 +98,16 @@ def test_unknown_contig_is_refused(graph):
         workflow_cut(graph, "evidence", contig="c9")
 
 
+def test_refit_priors_step_fits_the_site_alt_loss_rates_before_every_histogram(graph):
+    """4.34: the run's site ALT-loss fit, then every analysed contig's histogram under it, then the class priors."""
+    from haplotype_reconstruction.stages.graph import pedigree_scatter_cut
+
+    _, cut = pedigree_scatter_cut(graph, "refit-priors", None)
+    assert cut.nodes == (key("miss_fit"), *(key("refit_histogram", c) for c in CONTIGS), key("refit_priors"))
+    assert set(cut.prerequisites) >= {key("miss_profile", c) for c in CONTIGS}
+    assert key("miss_fit") in graph.node(key("refit", CONTIGS[0])).dependencies
+
+
 def test_scatter_step_selects_only_its_contig_and_lists_prerequisites(graph):
     cut = workflow_cut(graph, "reconstruct", contig="c1")
     assert {k.scope for k in cut.nodes} == {"c1"}
@@ -106,7 +116,10 @@ def test_scatter_step_selects_only_its_contig_and_lists_prerequisites(graph):
     assert "painting" not in _stages(cut) and "assembly" in _stages(cut)
     assert key("evidence", "c1") in cut.prerequisites and key("observation") in cut.prerequisites
     calibrated = workflow_cut(graph, "reconstruct", contig="c1", calibrated=True)
-    assert {"painting", "refit_histogram"} <= _stages(calibrated)
+    # after its painting the contig's site ALT-loss profile; the refit's histogram follows the run's ALT-loss fit, in
+    # the run-wide pedigree step (4.34)
+    assert {"painting", "miss_profile"} <= _stages(calibrated)
+    assert "refit_histogram" not in _stages(calibrated)
     assert key("calibration") in calibrated.prerequisites
 
 

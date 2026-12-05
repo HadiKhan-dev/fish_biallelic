@@ -45,6 +45,13 @@ INFORMATIVE_SPREAD = 16.0 * np.finfo(np.float64).eps
 VITERBI_TIE = noise_quantum(1.9e-6)
 # int64 interval masks allow 63 labels; enforced at the decode boundary.
 MAXIMUM_MASK_STATES = 63
+# Unordered label pairs whose faithful posterior mass the painting product keeps per sample and bin (4.34 D3:
+# ComponentPainting.pair_states / pair_masses, read by the founder refit's held-out carrier weights); the rest of the
+# posterior is one remainder. On the 4.33 replays (15 designs, 30 contigs) the four largest pairs held at least 0.99
+# of the mass in at least 99.7 % of eligible bins (96.1 % on the long-tract design ti10, where several founders share
+# a bin's alleles). A dense posterior would be about 18 GB on a TroMau-sized run at K = 30, four pairs about 150 MB.
+# A dimension of the stored summary, not a threshold of any decision.
+PAIR_MASS_TOP = 4
 # Dimension-only cache/window budgets (bytes); their values do not select scientific candidates.
 # 8 GiB, so the largest chromosomes' estimation and label-continuity emissions stay resident (chr3 at
 # N = 320: packed estimation emissions 1.0 GiB, label-continuity part emissions about 2.8 GB); a reported working

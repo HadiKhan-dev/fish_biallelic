@@ -225,7 +225,7 @@ Cost and scope: O(C + D); O(N C). These terms describe the unit’s work/storage
 <a id="ec17"></a>
 ## ec17 Calibration histograms and physical folds
 
-Admit calibration cells within the declared depth range, count depth/ALT histograms per sample, and assign physical-position folds. Preserve complete-cell counts and fixed fold geometry. Training and held-out evidence stay separate; computational tiles do not define statistical folds.
+Admit calibration cells within the declared depth range, count depth/ALT histograms per sample, and assign physical-position folds. Preserve complete-cell counts and fixed fold geometry. Training and held-out evidence stay separate; computational tiles do not define statistical folds. Fit and score the nested read-model candidates in the contig's canonical REF/ALT coding, then express fitted ALT-oriented parameters (heterozygote balance logits, genotype-mixture logits and pooled balance mean) in the input coding.
 
 Implementation: [science/evidence/read_model/calibrate.py](../../haplotype_reconstruction/science/evidence/read_model/calibrate.py).
 

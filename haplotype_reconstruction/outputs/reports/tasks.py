@@ -17,7 +17,7 @@ from .pedigree import write_pedigree
 from .quality import contig_quality, write_contamination, write_quality
 from .recombination import contig_recombination, write_recombination
 from .relatedness import write_relatedness
-from .tables import write_family_phase, write_founder_refit, write_truth_pedigree
+from .tables import write_family_phase, write_founder_refit, write_site_miss, write_truth_pedigree
 from .ties import contig_ties, write_ties
 
 if TYPE_CHECKING:
@@ -69,7 +69,7 @@ def _pedigree(output: Path, results: Results, *, map_work=None):
 
 def _refit(output: Path, results: Results):
     summary = write_founder_refit(output, results.refit_summaries())
-    return [summary, summary.with_name("excluded_samples.csv")]
+    return [summary, summary.with_name("excluded_samples.csv"), *write_site_miss(output, results.site_miss())]
 
 
 def _phase(output: Path, results: Results):

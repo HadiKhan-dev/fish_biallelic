@@ -309,6 +309,7 @@ def run_contig(
                     progress=_Progress(file, expected),
                     robustness_epsilon=robustness_epsilon, allele_misread=allele_misread, site_correlation=site_correlation,
                     confidence_correlation=confidence_correlation,
+                    held_out=True,  # the site allele-loss estimator's carriers (painting.held_out, refit fr09)
                 )
 
             wall, cpu = time.perf_counter(), time.process_time()

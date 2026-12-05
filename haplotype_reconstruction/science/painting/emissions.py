@@ -44,6 +44,16 @@ _OVERLOADS = {
             types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
         ),
+        (
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
+            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
+            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
+        ),
+        (
+            types.Array(types.float64, 3, "C", readonly=True, aligned=True),
+            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
+            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
+        ),
     ),
     "_emission_kernel": (
         (
@@ -302,8 +312,8 @@ def gather_sites(
 ) -> tuple[np.ndarray, np.ndarray]:
     """C-contiguous float64[n, len(sites), 3] GL rows and bool[n, len(sites)] flags of ``samples``.
 
-    ``sites`` are strictly increasing evidence site indices: a consecutive run is
-    copied as one slice, other selections with a parallel gather.
+    ``sites`` are strictly increasing evidence site indices, gathered in parallel over the samples (a consecutive run
+    of another source's layout or type is copied as one slice).
     """
     sites = np.asarray(sites, dtype=np.int64)
     if not isinstance(likelihoods, np.ndarray) or not isinstance(observed, np.ndarray):
@@ -314,13 +324,17 @@ def gather_sites(
             else observed.gather(samples, sites)
         )
         return values, flags
-    if len(sites) == 0 or int(sites[-1]) - int(sites[0]) + 1 == len(sites):
+    gathered = (likelihoods.dtype == np.float64 and observed.dtype == np.bool_ and likelihoods.flags.c_contiguous
+                and observed.flags.c_contiguous)
+    if len(sites) == 0 or (int(sites[-1]) - int(sites[0]) + 1 == len(sites) and not gathered):
         window = slice(int(sites[0]), int(sites[-1]) + 1) if len(sites) else slice(0, 0)
         return (
             np.ascontiguousarray(likelihoods[samples, window], dtype=np.float64),
             np.ascontiguousarray(observed[samples, window], dtype=np.bool_),
         )
-    return _gather_kernel(likelihoods[samples], observed[samples], sites)
+    # a consecutive run of a C-contiguous float64 source too: the parallel gather copies it over the samples
+    return _gather_kernel(likelihoods[samples], observed[samples],
+                          np.require(sites, dtype=np.int64, requirements=("C", "W")))
 
 
 @kernel(overloads=_OVERLOADS["_pair_bin_score"], cache=True, inline="always", nogil=True)

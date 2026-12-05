@@ -140,3 +140,45 @@ def test_projected_genotype_laws_share_the_allele_of_a_repeated_class():
     np.testing.assert_allclose(reference, np.log(1.0 - b), rtol=0, atol=1e-12)
     np.testing.assert_allclose(path_score(np.zeros((1, 2), dtype=np.int64), probabilities[:, :1], gl, seen, 0.0,
                                           cohort), np.log(1.0 - b), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_top_pair_masses_keep_the_largest_unordered_faithful_pairs_in_order(seed):
+    """The product's pair summary (4.34): the k largest unordered faithful pair masses (an ordered pair and its swap
+    summed), in decreasing mass, equal masses in (first, second) order, first <= second; k beyond the pairs pads
+    with mass 0. release_posteriors returns the same summary of its own faithful masses before the genotype laws."""
+    rng = np.random.default_rng(seed + 11)
+    n_states, n_bins, n_samples = 4, 5, 3
+    masses = rng.dirichlet(np.ones(n_states * n_states), size=(n_samples, n_bins)).transpose(0, 2, 1) * 0.9
+    masses = np.ascontiguousarray(masses)
+    masses[0, 1 * n_states + 2, 0] = masses[0, 2 * n_states + 1, 0] = 0.0      # an exact tie of two pairs at 0
+    masses[0, 0 * n_states + 3, 0] = masses[0, 3 * n_states + 0, 0] = 0.0
+    for k in (2, 4, 12):
+        states, top = fidelity.top_pair_masses(masses, n_states, k)
+        for n in range(n_samples):
+            for b in range(n_bins):
+                pairs = [(i, j, masses[n, i * n_states + j, b] + (masses[n, j * n_states + i, b] if i != j else 0.0))
+                         for i in range(n_states) for j in range(i, n_states)]
+                ranked = sorted(pairs, key=lambda p: -p[2])            # stable: equal masses keep (i, j) order
+                ranked += [(0, 0, 0.0)] * (k - len(ranked))
+                assert [tuple(map(int, s)) for s in states[n, b]] == [(i, j) for i, j, _ in ranked[:k]]
+                # float32 storage of probabilities: 1e-7 absolute is float32 rounding at 1
+                np.testing.assert_allclose(top[n, b], [m for _, _, m in ranked[:k]], rtol=0, atol=1e-7)
+    capable = np.array([1, 1, 0, 0])
+    raw = rng.normal(0.0, 3.0, size=(2, 16, 6))
+    raw = 0.5 * (raw + raw.reshape(2, 4, 4, 6).swapaxes(1, 2).reshape(raw.shape))
+    model = B.chain_model(rng.uniform(0.05, 0.3, size=5), 0.04, 0.3, len(capable))
+    paths = fidelity.label_paths(raw, model, capable, reverse=False)
+    other = fidelity.label_paths(raw, model, capable, reverse=True)
+    public_ids = np.arange(4, dtype=np.int32)
+    keys = np.tile(np.arange(4, dtype=np.int32), (6, 1))
+    qf, qaf, states, top = fidelity.release_posteriors(raw, model, capable, paths, other, public_ids, keys, pairs=3)
+    assert states.shape == (2, 6, 3, 2) and top.shape == (2, 6, 3)
+    # The faithful masses of all pairs sum to at most 1 (the rest is the panel-error states' mass).
+    assert np.all(top.sum(axis=2) <= 1.0 + 1e-6) and np.all(np.diff(top, axis=2) <= 0.0)
+    for n in range(2):
+        for b in range(6):
+            a, c = sorted((int(paths[n, 0, b]), int(paths[n, 1, b])))
+            hit = [m for (s0, s1), m in zip(states[n, b], top[n, b], strict=True) if (s0, s1) == (a, c)]
+            if hit:      # qF is this pair's mass, the smaller over both conventions (at most the stored mass)
+                assert qf[n, b] <= hit[0] + 1e-6

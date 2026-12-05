@@ -10,7 +10,7 @@ _GL_ROWS = (_F64_1, types.Array(types.float64, 1, "C", readonly=True))
 OVERLOADS.update({
     "child_reads._fill": tuple(
         (_F64_4, _F64_3, _F64_4, _F64_3, _F64_2, types.float64, _I64_1, observed, _I64_1, _F32_3, _F32_3,
-         _F64_2, _F64_3, _F64_1, _F64_1, _F64_2, _F64_2, _F64_3, types.float64)
+         _F64_2, _F64_3, _F64_1, _F64_1, _F64_2, _F64_2, _F64_3, types.float64, _F64_1, types.float64)
         for observed in (_BOOL_2, types.Array(types.boolean, 2, "C", readonly=True))),
     "read_transfer.read_ratio": tuple((_F64_1, _F32_3, types.int64, types.float64, types.float64, gl, types.boolean)
                                      for gl in _GL_ROWS),

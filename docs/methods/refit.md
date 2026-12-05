@@ -7,7 +7,7 @@ The sections below identify semantic units, not separately configurable pipeline
 <a id="fr01"></a>
 ## fr01 Refit scoring set and founder-pair table (released labels expanded to sites, founder view, untempered robust logs)
 
-Expand released painting labels onto sites and form untempered genotype evidence from the founder view under the [shared observation model](observation.md), using the painting's outlier and allele-misread rates. Score only samples admitted by the refit rule. Sites with no scoring sample retain their alleles; painting’s tempered bin objective is not reused as the site objective.
+Expand released painting labels onto sites and form untempered genotype evidence from the founder view under the [shared observation model](observation.md), using the painting's outlier and allele-misread rates. Score only samples admitted by the refit rule, each carrier cell at its held-out label weight ([fr08](#fr08)). Sites with no scoring sample retain their alleles; painting’s tempered bin objective is not reused as the site objective.
 
 Implementation: [science/refit/refit.py](../../haplotype_reconstruction/science/refit/refit.py), [science/painting/release.py](../../haplotype_reconstruction/science/painting/release.py).
 
@@ -77,8 +77,9 @@ order), classes pool with the next class of more carriers until a pool holds 4,0
 downward), and each pool's discordance coefficient c maximises sum log(1 - c + c exp(G)) over its cells on
 [0.5 / max(cells, 4,096), 1/2]; the class penalty is log((1 - c) / c). c is a working coefficient, not the probability
 that a call is wrong. One coefficient per class and run (4.21 A7: the arm frozen by gate G7', ADVICE2 16.2; per contig
-the estimates were unstable on TroMau's halves). The histograms are written after each contig's painting; the priors
-and every contig's moves run in the run-wide pedigree step.
+the estimates were unstable on TroMau's halves). The histograms score cells under the observation law at the run's site
+allele-loss rates ([fr09](#fr09)), so they follow the run's allele-loss fit: the histograms, the priors and every contig's
+moves run in the run-wide pedigree step.
 
 Implementation: [science/refit/refit.py](../../haplotype_reconstruction/science/refit/refit.py),
 [science/refit/run.py](../../haplotype_reconstruction/science/refit/run.py),
@@ -88,6 +89,234 @@ Parameters by name: `CARRIER_CLASS_EDGES`, `MINIMUM_CLASS_CELLS`, `GAIN_BIN_WIDT
 rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(cells) per contig for the histogram; O(classes x bins) for the pooled fit.
+
+<a id="fr08"></a>
+## fr08 Held-out carrier weights (the label's probability with the focal site removed)
+
+The carrier set is unchanged: a sample enters the table at a site when both its tracks are released singleton labels
+there (the release cascade of the painting, its 0.9 gate included). Each carrier cell is weighted by w, the painting's
+posterior mass of the carrier's released class pair at the site's bin (with that site's own evidence removed on the
+genotype-likelihood route; the full-data mass on the read-state route, below), and
+scored as `(1 - delta) P' + delta B` with `delta = 1 - w`, P' the refit's mixed likelihoods and B the cohort
+likelihood ([shared observation model](observation.md)): a wrong label explains the cell by a cohort draw, so the
+cell's outlier weight is `1 - (1 - eps)(1 - delta)`. Using the full-data posterior instead would let a cell that
+supports the old panel raise its own weight (the design review's item 9: a cavity probability .85 becomes .915 after
+the focal read).
+
+On the genotype-likelihood route (`read_classes = 1`) w is a fixed-model GL division with a top-four remainder
+approximation, computed without another decode. The painting's bin emission is a product of per-site factors
+`e_j(pair)`: the site's floored probability of its mixed likelihoods under the pair's genotype law (two copies of one
+class share one allele), raised to `1 / D`, D the bin's design effect at the release chain's strength
+(`PaintingTransitions.site_correlation`). Holding the chain, its copying model and the design effects fixed,
+`gamma_b^-j(pair) = [gamma_b(pair) / e_j(pair)] / sum_s gamma_b(s) / e_j(s)`. The painting product keeps the
+`PAIR_MASS_TOP` = 4 largest faithful unordered pair masses of each sample and bin (`ComponentPainting.pair_masses`,
+[pr12](painting.md#pr12)); they are divided by their own factors, and the remainder `1 - sum` by the factor of the
+unexplained-copy pair (BACKGROUND, BACKGROUND), the cohort ALT frequency's prediction. That double-BACKGROUND remainder
+is a proxy for a mixture of states: it holds the other pairs and every panel-error state, and a one-track panel error
+emits as (BACKGROUND, named). The refit recomputes the factors
+from the painting's states, the raw genotype likelihoods of every sample and the painting's emission law (the
+calibration's held-out reference law, its outlier rate and allele misread). A unit test checks the division against
+a decode without the focal site; on b_famhsd chr1 decoded on this route with the stored copying model, explicit
+single-site cavity decodes (below) at fixed design effects agreed with the division to a mean absolute error of 1.6e-5
+to 1.8e-5 in the released pair's mass, where the hold-out itself moved it by 3.2e-4 on average (correlation of the two
+shifts about 0.99).
+
+On the read-state route (`read_classes > 1`, every standing design and TroMau) w is the full-data read-state carrier
+weight: the stored full-data mass of the released pair, not a held-out mass. There the chain emits from read classes
+and the genotype-likelihood factor is not the site's factor. Explicit single-site cavity decodes measured the
+difference: one selected site hidden in every 25th bin (3 offsets), for all samples at once (that site's read counts
+zeroed and its genotype-likelihood row flat), the fine painting decoded again with the run's stored copying models and
+label-continuity outcome (4.33 runs b_famhsd chr1, 92,866 carrier cells per masking mode, and b_adq chr1, 45,346).
+Against the cavity mass the full-data mass shifted by a mean absolute 5.4e-6 to 6.8e-5 with design effects fixed (the
+same with them recomputed), the largest single shift 0.064. The genotype-likelihood division had 3 to 6.5 times that
+mean error there, of the cavity's sign in only 14 to 28 % of the cells that moved by more than 1e-4. On either route a
+carrier site the painting does not read (outside the selected sites) or an unobserved one keeps the stored mass of its
+bin's released pair; a released pair outside the stored pairs has w = 0. Memory: the read-state route adds a peak of
+about 154 MB on TroMau chr7; the genotype-likelihood route at most the grid plus one `WEIGHT_BLOCK_BYTES` block (1.21 GB
+on chr7).
+
+The run's class priors ([fr07](#fr07)) still score the unweighted start-state cells: the weights change the moves'
+gains, not the histogram the penalties come from (the priors are those of the unweighted refit; weighting the
+histogram too would move the thresholds and was not tested). Replays of 4.33 runs (b_famhsd chr1 and chr2, b_adq chr1,
+b_sr003 c1 and c2; gate and priors fixed; all read-state): flips right / wrong 83 / 80 → 81 / 60, fills right / wrong
+134 / 13 → 134 / 10, right calls withheld 718 → 733, wrong calls withheld 218 → 219. The gain is the weighting itself
+(the class A carriers of b_famhsd chr1: wrong flips 18 → 0).
+
+Implementation: [science/refit/weights.py](../../haplotype_reconstruction/science/refit/weights.py),
+[science/refit/run.py](../../haplotype_reconstruction/science/refit/run.py),
+[stages/refit/tasks.py](../../haplotype_reconstruction/stages/refit/tasks.py).
+
+Parameters by name: `PAIR_MASS_TOP`, `WEIGHT_BLOCK_BYTES`. Values, units and current rationale are in the [generated
+parameter reference](../reference/parameters.md).
+
+Cost and scope: O(N L) per component for the stored masses; on the genotype-likelihood route O(N L_s P) more for the
+factors (P stored pairs), the painting's mixed likelihoods at the selected sites built in sample blocks of at most
+`WEIGHT_BLOCK_BYTES`.
+
+<a id="fr09"></a>
+## fr09 Site allele-loss rates after the painting (held-out carriers, deployed read law, site mixture over both allele directions)
+
+The [observation law's allele-loss channel](observation.md#ob02) needs each site's signed rate $m_j$ (ALT loss or REF
+loss); it is estimated once the painting has found the copying structure, and read by the refit and every later stage.
+Every class of the estimator runs in both allele directions, the two directions sharing one share and one rate law, so
+the estimate is equivariant under swapping REF and ALT: the swapped data give the same sites and rates with the
+directions exchanged (a unit test checks the estimator, the channel and the refit cell). Only the painting's selected
+marker columns are rated (the sites it reads, where it predicts the latent dosages the redraw law needs); every other
+panel column keeps $m_j = 0$, and nothing beyond the painting's edges is rated.
+
+**Carriers, held out.** A site's carriers are its leave-one-site-out carriers, computed inside the fine painting's
+own release pass (`science/painting/held_out.py`): a sample carries the founder pair $\{a, b\}$ at selected site $j$
+when the faithful-copy posterior mass of the unordered pair of singleton named classes $\{a, b\}$ at $j$'s bin, without
+$j$'s evidence, reaches the painting's release gate $\tau$ (`minimum_release_posterior`; with $\tau \ge 1/2$ the pair is
+unique). This is the estimator's own rule, a posterior statement ("the founder pair here is known without the site's
+reads"): the Viterbi tracks, switch intervals and direct-support gates of the painting's release are not part of it,
+and the painting's own release is unchanged. Held out conditional on the run's fitted inputs: the copying model, the
+design effects, the tempering corrections of the read matrices, the calibration's reference law and read setup, the
+panel, the label-continuity outcome and the start alleles were fitted with every site, and that dependence remains.
+With those fixed, removing $j$ changes only bin $b$'s emission of each ordered track pair $p$, so
+$\gamma_b^{-j}(p) = \gamma_b(p) r_j(p) / \sum_q \gamma_b(q) r_j(q)$ with
+$r_j(p) = e^{-w \ell_j(p)} (A_j \cdot S_j) / (A_j \cdot (\phi_j \odot S_j))$: $A_j$ the class-resolved forward vector
+after site $j$'s class transition (from the message entering the bin), $S_j$ the backward vector after $j$ (from the
+message leaving it), $\phi_j$ the site's tempered read-class factors of $p$'s emission-label pair, $\ell_j$ its floored
+log genotype-likelihood term and $w$ the bin's tempering weight at the release strength. The read class and the
+panel-error state are carried across bins, so the class-resolved messages are needed; they are live in the decode,
+which is why the carriers are computed there and stored with the painting (`ComponentPainting.held_out_cells`, only
+the cells where the carrier differs from the release; `held_out_labels`). Every cell ends exact; pruning only skips
+work: (a) a cell without reads and without an informative likelihood at $j$ has nothing to remove; (b) by the mediant
+inequality $r_j(p)$ lies between $e^{-w\ell_j}/\max_c \phi_j(c)$ and $e^{-w\ell_j}/\min_c \phi_j(c)$ whatever the
+boundary classes, so with $R_j$ the log range of the site's total factor the best named pair's held-out mass lies in
+$[M/(M + (1-M)e^{R_j}), M/(M + (1-M)e^{-R_j})]$, and an interval on one side of $\tau$ keeps the full-data decision; (c)
+every other cell is computed exactly, the within-bin walks taken for the track pairs in decreasing full-data mass until
+the bounds of the rest cannot change the decision. On the genotype-likelihood route (`read_classes = 1`) $r_j$ depends
+only on the emission-label pair and the emission-label masses give every cell exactly. Checks: on synthetic batches a
+unit test compares every cell with the production chain run on the same emissions without the site (matrices
+recompiled, correction held), both routes; on b_famhsd chr1 the same comparison on 180 real cells agreed in every
+decision and to 2.7e-9 in mass; explicit single-site cavity decodes of the whole fine painting (one site per 25th bin,
+corrections, class chain, design effects and copying models fixed) agreed with the rule at every hidden cell (b_famhsd
+chr1 31,620, TroMau chr8 10,788). Of the cells, 0.7 % (b_famhsd chr1) and 4.9 % (TroMau chr8) needed the exact pass.
+
+Tried and replaced: the carriers came first from `observation_fit_folds` further decodes of the contig on the reference
+grid, each hiding every fold-th site of each reference window (interleaved; the calibration's contiguous parts called
+38 sites against 16 on the no-loss control b_d3p_f0). They cost 13 to 22 % of the run's CPU and hid a third of the
+sites at once, so a site's carriers came from a decode that also lacked its neighbours' evidence.
+
+**Cell laws under the deployed read model.** Each carrier cell is scored on its REF/ALT counts under the library read
+model the evidence stage fitted and made the genotype likelihoods with (per library hom error $e$, heterozygote ALT
+mean $h$, the heterozygote's beta-binomial inverse concentration), so the ordinary class's cell likelihood is the
+deployed $L$ up to a per-cell constant common to every class (a unit test checks the ordinary and both loss classes
+against the evidence stage's own likelihood kernel and the channel, cell by cell). The painting's misread $d$ (symmetric
+in the two alleles) and outlier redraw $\epsilon$ against the latent cohort law apply as in the refit. The site classes,
+each graded class in both allele directions:
+
+- ordinary: the deployed law $\lambda$;
+- allele loss at rate $m$: the observation law's channel of $\lambda$, ALT loss or REF loss, the lost branch being the
+  read model's own law of the surviving allele's homozygote (not a point mass), with $f = 0$;
+- conversion at rate $c$: one allele's reads read as the other in every genotype; REF to ALT ($e \to e + (1-e)c$ at
+  hom-REF, $h \to h + (1-h)c$, a hom-ALT cell's REF mean $e \to e(1-c)$) or its mirror image ALT to REF;
+- site misfit at rate $d'$: a site-specific redraw against the cohort law, $(1-d')\lambda(g) + d'\sum_{g'}q(g')
+  \lambda(g')$, which explains carriers without the allele and non-carriers with it alike (direction-free);
+- balance shift $b$: the heterozygote's ALT mean is the site's $b$ (an ALT deficit) or $1 - b$ (a REF deficit) instead
+  of the library's $h$ (partial allele bias).
+
+For every class, direction and rate the site's founder alleles (all rows, binary) are refitted by coordinate ascent to
+convergence (single-row flips, each flip taken when it strictly raises the profile; guard `MISS_ALLELE_SWEEPS`, every
+replayed design converges in at most 6 sweeps), from the painted panel's alleles; an uncalled one starts at the site's
+majority allele under the latent cohort law, the sign of $\sum_n (P_n(2) - P_n(0))$, so the start does not depend on
+the labels (swapping REF and ALT negates the sum term by term), and at an exactly balanced site both complementary
+starts are searched and the better profile kept (the two starts exchange under the swap; a single start broke
+equivariance there, Sol review C).
+Grids, one per class for both directions, all at uniform step 0.1 on model-derived identifiability half-spaces:
+conversion `MISS_CONVERSION_GRID` on $(0, 1/2]$ (0.1 to 0.5: minority read conversion; above $1/2$ allele identity
+flips and aliases loss); site misfit `MISS_MISFIT_GRID` on $(0, 1/2]$ (0.1 to 0.5: founder genotype stays the majority
+branch, $1 - d' \ge 1/2$; on whole-space grids $d' > 1/2$ accounted for all 156 true hard sites lost across the five
+simulated loss designs); balance shift `MISS_BALANCE_GRID` on $(0, 1/2)$ (0.1 to 0.4, mirror 0.6 to 0.9: above
+near-complete silencing where depth-1 heterozygotes are unidentifiable from loss); and allele loss `MISS_RATE_GRID` on
+the complementary half-space $[1/2, 1)$ (0.5 to 0.9: at least half of heterozygotes lose the allele, keeping its
+heterozygote mean $(1 - m)/2 \le 1/4$ strictly inside the balance-contested region so mild allelic imbalance never
+leaks into loss, and $m < 1$ so the lost allele retains observable evidence). Interior grid refinement (halving the
+step to 0.05 on the same intervals) changes 0 decisions on b2_tc2, TroMau, b_bc8 and b_famhsd and 1 on b_tc and
+b_d3p_f0, with no collapse on 2x depth designs, while pushing the largest share fits over 1 minute (67 to 99 s vs 3 to
+21 s at step 0.1).
+
+**The run's mixture.** ALT loss and REF loss at one rate $m_1$ of the loss grid, the two sharing one share; each of the
+conversion, misfit and balance classes a mixture over its own grid, every grid rate a component with its own share
+(each conversion rate's two directions sharing one, each balance value's ALT and REF deficits sharing one), so a
+class's site likelihood is a marginal over its rates. A per-site maximum over the grid would give the graded classes a per-site bonus the one-rate loss
+class lacks: on the replays below it took 12 to 21 % of the sites into the balance class in simulations without any
+site balance shift, and with them many true hard sites. For every $m_1$ the shares are at the maximum of the share log
+likelihood $\ell(x) = \sum_s \log \sum_g W_{sg} x_g$ over the simplex of the share groups ($W_{sg}$ the group's mean
+component likelihood at site $s$), a concave maximisation (the mixture-weight maximum likelihood; Koenker and Mizera
+2014). A simplex EM reaches it only slowly where shares are small: on b_bc8 it stopped at its 20,000-update guard in
+every $m_1$ with shares still moving (over an hour at 32 threads). It is solved by a primal log-barrier path:
+maximise $\ell(x) + \mu \sum_g \log x_g$ (strictly concave, so each maximiser is unique and independent of the start)
+by Newton steps on the 16 group shares under $\sum_g x_g = 1$, one parallel fixed-chunk pass over the sites per step for
+$\ell$, its gradient and its Hessian, with a backtracking line search inside the simplex (a step whose increase is
+below the objective's floating-point resolution taken in full); each centre exact (the Newton step moves no share in
+floating point), then $\mu / 10$, from $\mu = S / G$ and `MISS_SHARE_START`, until the barrier's duality gap $G\mu$
+is at the objective's floating-point resolution ($\epsilon_{\text{machine}} \max(1, |\ell|)$): the result is a
+finite-barrier solution, the maximiser to that resolution, with no tolerance of its own. The EM's own rule is then
+asserted (a plain EM update from the shares moves no share by more than `MISS_SHARE_TOLERANCE`), and the simplex KKT
+gap ($\max_g \partial_g \ell - x \cdot \nabla \ell$ per site) and whether the `MISS_SHARE_ITERATIONS` step guard was
+reached are recorded. Groups the data cannot tell apart (a flat optimal face) follow the barrier maximisers to the
+face's analytic centre (identical groups get equal shares): the tie rule, deterministic. A first version stopped at
+the first centre meeting the EM rule, which can sit far from the maximiser along nearly flat directions (Sol review
+C's fixture, 1,000 sites at relative likelihoods $(1, 1 + 10^{-10})$: $(0.5, 0.5)$ against the maximum $(0, 1)$; the
+barrier now ends at $(9 \times 10^{-7}, 1)$). The line-search constants and the factor 10 shape the path only. The $m_1$ with the largest total log likelihood is kept. A class's weight and share are its components' sums over both directions. A site is hard in a direction when its
+normalized profile-mixture weight of that direction's loss component at $m_1$, against every component, reaches
+`RELEASE_POSTERIOR` (the profiles maximise over the founder alleles with the same reads, so these are empirical
+weights on profile scores, not calibrated posterior probabilities); its deployed $m_j$ is its own best rate of that
+direction on the evaluated grid, signed by the direction (the gate is not recomputed at that rate). The conversion, misfit and balance classes only keep their sites out of the loss
+classes: they are not site-QC signals and change no other stage. The run's record (`founder_refit/miss_fit`) holds
+$m_1$, the class and component shares, per-class and per-direction site counts and every contig's hard sites with their
+signed rates and loss weights; the refit's histogram and moves, and every later stage, read it (their identities bind
+it), and the report writes `founder_refit/site_miss.csv` (with the lost allele) and `site_miss_fit.csv`.
+
+With the carrier weights ([fr08](#fr08)) the refit's carrier cell is `w P'_m + (1 - w) B_m`: the mixed likelihoods and
+the redraw on L_m at the site's rate, as every refit cell; the weight w is the painting's label posterior with the
+focal site removed, whose division removes the factor the first painting multiplied in, computed at m = 0 (the
+painting reads no allele-loss rate), so w is computed from the raw likelihoods and does not depend on the site's rate (the
+site is held out). On the read-state route w is the stored full-data mass and reads no likelihood.
+
+Validation (replays of saved 4.33 runs with the leave-one-site-out carriers, uniform half-space grids and converged
+sweeps, carrier weights 1 so that the rates' effect is isolated; at $m = 0$ the refit equals the stored refit on every
+component of every replayed run). Equivariance: a unit test checks the estimator (profile tables, shares, weights,
+signed rates), the channel and its read-class factors, the refit cell and the founder search's start (including an
+exactly balanced cohort) under swapping REF and ALT; at full scale the allele-swapped inputs of b_tc, b_f3c, b_famhsc,
+b2_k16b and b_d3p_f0 give the same hard sites and rates with the directions exchanged (largest profile difference
+9e-13 nats). With the alternatives as mixtures over their grids, the 11x short-read loss designs b_tc, b2_tc2 and b_f3c
+call 486 / 2, 498 / 0 and 379 / 0 hard sites (true / false; recall 80.9, 77.7 and 80.3 %), b_famhsc calls 474 / 0
+(70.4 %) and the 2x designs b2_k16b 80 / 0 (27.3 %) and p5_k24 92 / 0 (32.1 %); a per-site maximum over the grids on
+the earlier fold route called 477 / 2, 465 / 1, 342 / 0, 223 / 0 and 6 / 0 on the first five. The refit's ALT error on
+the hard sites' founder cells called in common falls from 42.0, 50.7, 38.4, 26.6, 19.0 and 19.0 % (4.33) to 8.1, 9.3,
+5.4, 6.4, 14.0 and 12.4 %. Recall is bounded by the deployed law: the symmetric misread lets a REF founder explain the
+few heterozygous carriers that keep their ALT reads at 2d per cell, and at 2x a lost heterozygote and a shifted allele
+balance give nearly the same counts. The controls without simulated loss call few sites: b_d3p_f0 7 (2 ALT, 5 REF;
+5 refit cells change, down from 18 on the fold route), b_famhsd 5 (5 ALT, 0 REF; 6 refit cells change) and b_bc8 none.
+TroMau calls 16 sites (13 ALT, 3 REF; rates 0.5 and 0.6); 7 refit cells change. The barrier share fit reaches the
+convex maximum on every replay (KKT gap $\le 10^{-14}$, never hitting the Newton-step guard) and agrees with plain EM
+wherever EM converged (all but b_bc8, where EM stopped at its 20,000-update guard after 1 h 51 min at 32 threads). A
+cheaper screen (flank carriers, then held-out decodes only for sites that could reach the gate) was tried and dropped:
+hiding a dense window of candidates wholesale in one decode called 224 TroMau sites through one region the fold and
+leave-one-site-out designs do not call, and bounding each decode to the observation fit's share of a window took as
+many decodes as the folds on every realistic contig.
+
+Implementation: [science/refit/miss.py](../../haplotype_reconstruction/science/refit/miss.py),
+[science/painting/held_out.py](../../haplotype_reconstruction/science/painting/held_out.py),
+[stages/refit/tasks.py](../../haplotype_reconstruction/stages/refit/tasks.py),
+[stages/refit/records.py](../../haplotype_reconstruction/stages/refit/records.py).
+
+Parameters by name: `MISS_RATE_GRID`, `MISS_CONVERSION_GRID`, `MISS_MISFIT_GRID`, `MISS_BALANCE_GRID`,
+`MISS_ALLELE_SWEEPS`, `MISS_COUNT_TABLE_DEPTH`, `MISS_SHARE_START`, `MISS_SHARE_TOLERANCE`, `MISS_SHARE_ITERATIONS`,
+`MISS_SHARE_CHUNK`, `MISS_LOG_FLOOR`, `MISS_SITE_TILE`, `HOMOZYGOTE_MISS_FACTOR`, `RELEASE_POSTERIOR`. Values, units and
+current rationale are in the [generated parameter reference](../reference/parameters.md).
+
+Cost and scope: the carriers inside the fine painting's release pass, per candidate cell the bound
+O(rows x classes) and per exact cell the within-bin walks O(sites in the bin x classes^2) per track pair processed
+(0.07 to 0.82 % of the cells exact on simulated designs, 3.62 % on TroMau, adding 0.02 to 0.73 % of the run's CPU on
+the 10 replayed designs, 0.43 % on TroMau); then O((1 + G) x sweeps x scored cells) per site over the ordinary law and
+the 33 class-direction rates, parallel over sites; the share fit O(sites x G^2) per Newton step over the 16 share
+groups, about 135 to 155 steps at the chosen $m_1$ (all five $m_1$ at 32 threads: b_bc8 2.36 M sites 20.7 s, b_famhsd
+2.36 M sites 20.0 s, TroMau 2.00 M sites 15.7 s, smaller designs 3.2 to 9.4 s).
 
 <a id="fr06"></a>
 ## fr06 Refit stage, product, records and downstream reach

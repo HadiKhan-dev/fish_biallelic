@@ -50,8 +50,10 @@ def _project(painting, positions):
     return dosage, 1 - (1 - painting.robustness_epsilon) * (1 - pair_error)
 
 
-def _score(ref, alt, error, balance, inverse, painted, redraw, cohort, eligible, rates, allele_misread=0.0):
-    """Sum each direction/rate's marginal log likelihood ratio in sample order."""
+def _score(ref, alt, error, balance, inverse, painted, redraw, cohort, eligible, rates, allele_misread=0.0, miss=None,
+           homozygote_factor=0.0):
+    """Sum each direction/rate's marginal log likelihood ratio in sample order. ``miss`` [L]: the sites' allele-loss
+    rates (refit fr09; None or 0: the clean law), applied to both hypotheses (_missed_scores)."""
     raw = count_log_likelihoods(ref, alt, error, balance, inverse)
     clean = painted[:, :, None] == np.arange(3)
     if allele_misread != 0.0:
@@ -71,6 +73,47 @@ def _score(ref, alt, error, balance, inverse, painted, redraw, cohort, eligible,
             excess = (error + (1 - 2 * error) * rate)[:, None]
             adjusted = hom_log_likelihood(minor, major, excess)
             ratio = np.logaddexp(other, log_prior[:, :, genotype] + adjusted) - baseline
+            scores[:, side, step] = np.where(used, ratio, 0.0).sum(axis=0)
+    if miss is not None and np.any(miss != 0.0):
+        rated = np.flatnonzero(miss != 0.0)
+        scores[rated] = _missed_scores(raw[:, rated], log_prior[:, rated], used[:, rated], ref[:, rated],
+                                       alt[:, rated], error, rates, miss[rated], homozygote_factor)
+    return scores
+
+
+def _channel_logs(logs, miss, homozygote_factor):
+    """log L_m of log likelihoods [N, L, 3] at the sites' signed allele-loss rates ``miss`` [L] (m > 0 ALT loss, m < 0
+    REF loss at |m|; science.shared.observation.miss_unordered)."""
+    out = logs.copy()
+    miss = np.asarray(miss, dtype=np.float64)[None, :]
+    rate = np.abs(miss)
+    alt = miss > 0.0
+    survivor = np.where(alt, logs[..., 0], logs[..., 2])        # the surviving allele's homozygote
+    lost = rate * homozygote_factor
+    with np.errstate(divide="ignore"):
+        out[..., 1] = np.logaddexp(np.log1p(-rate) + logs[..., 1], np.log(rate) + survivor)
+        if homozygote_factor != 0.0:
+            out[..., 2] = np.where(alt, np.logaddexp(np.log1p(-lost) + logs[..., 2], np.log(lost) + logs[..., 0]),
+                                   logs[..., 2])
+            out[..., 0] = np.where(alt, logs[..., 0],
+                                   np.logaddexp(np.log1p(-lost) + logs[..., 0], np.log(lost) + logs[..., 2]))
+    return out
+
+
+def _missed_scores(raw, log_prior, used, ref, alt, error, rates, miss, homozygote_factor):
+    """_score's direction/rate log likelihood ratios at sites with an allele-loss rate (either direction): both
+    hypotheses (the clean reads and a site error's rewritten homozygote) through the same loss law as the consumer,
+    which applies the channel to the rewritten likelihoods (stages.phase.tasks): a rewritten homozygote also changes a
+    lost heterozygote."""
+    baseline = logsumexp(_channel_logs(raw, miss, homozygote_factor) + log_prior, axis=2)
+    scores = np.empty((raw.shape[1], 2, len(rates)))
+    for side, (minor, major) in enumerate(((alt, ref), (ref, alt))):
+        genotype = 2 * side
+        for step, rate in enumerate(rates):
+            excess = (error + (1 - 2 * error) * rate)[:, None]
+            rewritten = raw.copy()
+            rewritten[..., genotype] = hom_log_likelihood(minor, major, excess)
+            ratio = logsumexp(_channel_logs(rewritten, miss, homozygote_factor) + log_prior, axis=2) - baseline
             scores[:, side, step] = np.where(used, ratio, 0.0).sum(axis=0)
     return scores
 
@@ -98,8 +141,11 @@ def _prevalence(log_bayes):
     return prevalence, gain
 
 
-def fit_site_error(painting, positions, counts, cohort, eligible, read_model, parameters, map_work):
-    """Score independent site blocks, then fit one prevalence over all supplied kept sites."""
+def fit_site_error(painting, positions, counts, cohort, eligible, read_model, parameters, map_work, miss=None,
+                   homozygote_factor=0.0):
+    """Score independent site blocks, then fit one prevalence over all supplied kept sites. ``miss`` float64[L]: the
+    sites' allele-loss rates on ``positions``' axis (None: 0), under which both hypotheses are scored (the consumer
+    applies the channel to the rewritten likelihoods)."""
     error, balance = read_model.error_and_heterozygote()
     inverse = read_model.heterozygote_inverse_concentration
     rates = np.asarray(parameters.site_error_rates)
@@ -114,7 +160,8 @@ def fit_site_error(painting, positions, counts, cohort, eligible, read_model, pa
         ref, alt = counts[:, block].transpose(2, 0, 1)
         columns = np.arange(block.start, block.stop, dtype=np.int64)
         law = dosage_frequencies(gather_laws(cohort, columns))
-        scores = _score(ref, alt, error, balance, inverse, painted, redraw, law, eligible, rates, painting.allele_misread)
+        scores = _score(ref, alt, error, balance, inverse, painted, redraw, law, eligible, rates, painting.allele_misread,
+                        None if miss is None else np.asarray(miss)[block], homozygote_factor)
         norm = logsumexp(scores, axis=(1, 2))
         log_bayes[block] = norm - np.log(2 * len(rates))
         conditional = np.exp(scores - norm[:, None, None])

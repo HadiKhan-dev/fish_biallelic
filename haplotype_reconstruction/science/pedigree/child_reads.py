@@ -38,7 +38,7 @@ from numba import prange
 from ...contracts.pedigree import ChildReads
 from ...core.errors import InvariantError
 from ...core.kernels import kernel
-from ..shared.observation import misread_unordered, ordered_class_likelihoods
+from ..shared.observation import miss_class_ratios, misread_unordered, ordered_class_likelihoods
 from .kernels.read_transfer import OVERLOADS
 from .read_gaps import append_site, configuration_ratios, identity_gap
 
@@ -47,11 +47,12 @@ __all__ = ["batch_reads", "join_reads", "resident_terms", "scalar_batch"]
 
 @kernel(overloads=OVERLOADS["child_reads._fill"], cache=True, parallel=True, nogil=True)
 def _fill(composed, laws, class_lik, gl, cohort, epsilon, chosen, observed, offsets, operator, ratio,
-          alt, counts, error, loss, survival, absent, weights, allele_misread):
+          alt, counts, error, loss, survival, absent, weights, allele_misread, miss, homozygote_factor):
     """Fill ``operator`` [K, R, D] and ``ratio`` [K, 4, C] (float32) of the batch's samples (prange) at their observed
     markers (``offsets`` [n + 1] each sample's slots; zero slots: no read state). ``composed`` [L, n, C, C] the class
-    operators between consecutive painting sites, ``laws`` [L, n, C], ``class_lik`` [n, L, 4, C], ``gl`` [n, L, 3] raw,
-    ``cohort`` [n, L] raw leave-one-out likelihood; ``chosen`` [M] the markers' painting sites, ``observed`` [n, M]."""
+    operators between consecutive painting sites, ``laws`` [L, n, C], ``class_lik`` [n, L, 4, C], ``gl`` [n, L, 3] raw
+    (through the allele-loss channel: L_m), ``cohort`` [n, L] raw leave-one-out likelihood (B_m); ``chosen`` [M] the
+    markers' painting sites, ``observed`` [n, M]; ``miss`` [L] the sites' allele-loss rates (miss_class_ratios)."""
     samples = observed.shape[0]
     markers = len(chosen)
     own = laws.shape[2]
@@ -87,6 +88,7 @@ def _fill(composed, laws, class_lik, gl, cohort, epsilon, chosen, observed, offs
             outlier = cohort[sample, site]
             configuration_ratios(class_lik[sample, site], laws[site, sample], alt, site,
                                  counts, error, loss, sample, kappa, allele_misread)
+            miss_class_ratios(kappa, g0, g1, g2, miss[site], homozygote_factor)
             t0, t1, t2 = misread_unordered(g0, g1, g2, allele_misread)
             redraw = epsilon * outlier
             denom0 = (1.0 - epsilon) * t0 + redraw
@@ -142,7 +144,8 @@ def batch_reads(sites, chosen: np.ndarray, observed: np.ndarray):
               np.ascontiguousarray(sites.laws, dtype=np.float64),
               np.ascontiguousarray(sites.class_lik, dtype=np.float64), np.ascontiguousarray(sites.gl, dtype=np.float64),
               np.ascontiguousarray(sites.cohort, dtype=np.float64), float(sites.epsilon), chosen, observed, offsets,
-              operator, ratio, alt, *args, float(sites.allele_misread))
+              operator, ratio, alt, *args, float(sites.allele_misread), sites.miss_rates(),
+              float(sites.homozygote_factor))
     return counts, initial, operator, ratio
 
 

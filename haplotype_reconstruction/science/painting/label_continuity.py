@@ -94,6 +94,7 @@ from . import fidelity, hmm
 from .parameters import PaintingParameters
 from .states import build_bins, build_states
 from .transitions import copying_transitions, edge_morgans
+from ..shared.observation import coded_source
 
 # Supported layouts for typed stage routes.
 _OVERLOADS = {
@@ -668,7 +669,7 @@ def _relabel_linked(
             resident = (
                 covered,
                 copy,
-                observed.resident_columns(selected_sites, copy, slice(0, covered)),
+                observed.resident_columns(selected_sites, coded_source(copy), slice(0, covered)),
                 np.arange(n_sites, dtype=np.int64),
                 np.asarray(selected_sites, dtype=np.int64),
             )

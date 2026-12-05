@@ -12,6 +12,7 @@ Step sequences (all through the real command line, real pools and checkpoints):
   to completion: every documented clean stop followed by a resume.
 - ``cores2``: `run --cores 2` (thread- and worker-count invariance against a wide run).
 - ``serial``: `run --serial` (one contig at a time).
+- ``swap``: `observations`, REF/ALT swap of `observations.bcf`, then two VCF-route runs (`orig/` and `swap/`).
 """
 
 from __future__ import annotations
@@ -116,6 +117,45 @@ class Design:
             step("pedigree", config, *common_scatter)
             parallel_contigs("phase")
             step("report", config, *common_scatter)
+        elif self.steps == "swap":
+            import time
+            from concurrent.futures import ThreadPoolExecutor
+
+            from .swap import swap_bcf
+
+            obs_dir = directory / "obs"
+            swapped_dir = directory / "obs_swapped"
+            step("observations", config, "--output", obs_dir, "--cores", cores)
+            t0 = time.perf_counter()
+            swap_bcf(obs_dir / "observations.bcf", swapped_dir / "observations.bcf")
+            steps.append(dict(command="swap_bcf", seconds=time.perf_counter() - t0))
+
+            def run_twin(twin: str, bcf: Path, twin_cores: int) -> dict:
+                seconds = cli(
+                    (
+                        "run", obs_dir / "inference.toml",
+                        "--vcf", bcf,
+                        "--output", directory / twin,
+                        "--scratch", scratch,
+                        "--cores", twin_cores,
+                    ),
+                    log=directory / f"build.{twin}.log",
+                    cwd=directory,
+                    timeout=3600,
+                )
+                return dict(command=f"run:{twin}", seconds=seconds)
+
+            if cores >= 2:
+                half = cores // 2
+                shares = (("orig", obs_dir / "observations.bcf", cores - half),
+                          ("swap", swapped_dir / "observations.bcf", half))
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    futures = [pool.submit(run_twin, twin, bcf, share) for twin, bcf, share in shares]
+                    for fut in futures:
+                        steps.append(fut.result())
+            else:
+                steps.append(run_twin("orig", obs_dir / "observations.bcf", 1))
+                steps.append(run_twin("swap", swapped_dir / "observations.bcf", 1))
         else:
             raise ValueError(f"unknown steps {self.steps!r}")
         if self.steps in ("run", "serial", "cores2"):
@@ -152,4 +192,22 @@ DESIGNS = {
     "equiv_resume": Design("equiv_resume", **_EQUIV, steps="resume", cost=1.5),
     "equiv_cores2": Design("equiv_cores2", **_EQUIV, steps="cores2", cost=3.0),
     "equiv_serial": Design("equiv_serial", **_EQUIV, steps="serial"),
+    # Standing REF/ALT swap test: biased short reads through observations -> swap -> two VCF-route runs.
+    # 2 x 65 Mb = 6.50 nominal Morgans keeps Tier B in the assessable low_material regime (~5.7 informative Morgans);
+    # 1100 sites/contig meets site_quality.minimum_calibration_sites (1000) so site QC runs on every contig.
+    "swap": Design(
+        "swap",
+        contigs=2,
+        length_bp=65_000_000,
+        sites=1100,
+        seed=406,
+        preset="short_read_cohort",
+        settings={
+            "simulation.reads.library_error_sigma": 0.35,
+            "quality.site_filter": "on",
+            "quality.sample_filter": "on",
+        },
+        steps="swap",
+        cost=1.5,
+    ),
 }

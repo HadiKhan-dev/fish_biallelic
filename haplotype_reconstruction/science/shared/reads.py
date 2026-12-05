@@ -64,6 +64,7 @@ __all__ = [
     "class_table",
     "deep_depth",
     "deep_rows",
+    "deep_count_rows",
     "table_depth",
     "survival_bins",
     "build_tables",
@@ -396,6 +397,42 @@ def deep_rows(depth: np.ndarray, minor: int, deep_tail: float) -> np.ndarray:
     if depth.ndim != 2 or depth.shape[1] == 0:
         return np.zeros(depth.shape[0] if depth.ndim else 0, dtype=bool)
     return depth.min(axis=1) >= deep_depth(minor, deep_tail)
+
+
+def _minimum_depth_signatures():
+    return tuple((types.Array(types.int32, 3, "C", readonly=readonly), types.Array(types.int64, 1, "C"), types.int64,
+                  types.int64, types.Array(types.int64, 1, "C")) for readonly in (False, True))
+
+
+@kernel(overloads=_minimum_depth_signatures(), cache=True, parallel=True, nogil=True)
+def _minimum_depth(counts, rows, first, last, out):
+    """out[i]: the smallest called depth (REF + ALT, int64) of sample rows[i] over contig columns [first, last), in
+    parallel over the samples."""
+    for i in prange(len(rows)):
+        r = rows[i]
+        smallest = np.int64(counts[r, first, 0]) + np.int64(counts[r, first, 1])
+        for t in range(first + 1, last):
+            depth = np.int64(counts[r, t, 0]) + np.int64(counts[r, t, 1])
+            if depth < smallest:
+                smallest = depth
+        out[i] = smallest
+
+
+def deep_count_rows(counts: np.ndarray, rows: np.ndarray, first: int, last: int, minor: int,
+                    deep_tail: float) -> np.ndarray:
+    """deep_rows of the samples ``rows`` over contig columns [first, last) of the REF/ALT counts int32[N, L, 2]
+    (the same values: deep_rows(counts[rows, first:last].sum(axis=2), ...)), the depths' minima in parallel on the
+    calling thread's Numba team without gathering the span; other count arrays take deep_rows itself."""
+    rows = np.asarray(rows)
+    if not (isinstance(counts, np.ndarray) and counts.dtype == np.int32 and counts.ndim == 3
+            and counts.flags.c_contiguous and rows.ndim == 1 and np.issubdtype(rows.dtype, np.integer)
+            and 0 <= first < last <= counts.shape[1]
+            and (not len(rows) or 0 <= rows.min() <= rows.max() < counts.shape[0])):
+        return deep_rows(np.asarray(counts[rows, first:last]).sum(axis=2), minor, deep_tail)
+    smallest = np.empty(len(rows), dtype=np.int64)
+    with bounded_team(len(rows)):
+        _minimum_depth(counts, np.require(rows, dtype=np.int64, requirements=("C", "W")), int(first), int(last), smallest)
+    return smallest >= deep_depth(minor, deep_tail)
 
 
 def table_depth(depth: np.ndarray, minor: int, parameters: ReadStateParameters) -> int:

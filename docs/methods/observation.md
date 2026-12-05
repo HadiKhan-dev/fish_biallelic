@@ -31,6 +31,54 @@ drawing its own reads. A carried named donor is scored by the recipient's own fa
 call has its own apparent allele under $F$, so its ALT-call probability for physical ALT probability $a_D$ is
 $e+(1-2e)[(1-d)a_D+d(1-a_D)]$.
 
+<a id="ob02"></a>
+## ob02 The allele-loss (miss) channel
+
+A site $j$ can lose the evidence of one allele at its variant cells: a caller misses the ALT allele at most carriers of
+a "hard" site, and the cell's retained reads look homozygous REF whatever its genotype (the simulator's reference
+blocks keep the block's depth and report zero ALT reads; in a joint call set ALT alignments are lost at a
+heterozygote). This is an observation event, not a departure of the genotype from the model, and it is modelled
+conditional on the retained depth, at the site's rate $m_j$, on the raw likelihoods before the misread and the redraw.
+The pipeline is equivariant under swapping the allele labels REF and ALT, so the loss runs in either direction with
+one law: ALT loss,
+
+$$L_m(0)=L(0),\qquad L_m(1)=(1-m_j)L(1)+m_jL(0),\qquad L_m(2)=(1-m_jf)L(2)+m_jfL(0),$$
+
+or REF loss, the same law with the labels exchanged,
+
+$$L_m(2)=L(2),\qquad L_m(1)=(1-m_j)L(1)+m_jL(2),\qquad L_m(0)=(1-m_jf)L(0)+m_jfL(2).$$
+
+A site's rate carries its direction as a sign (positive: ALT loss; negative: REF loss at the rate's magnitude). Then
+$L'(g)=(1-\epsilon)(K_dL_m)(g)+\epsilon B_m$ with $B_m=\sum_gq(g)L_m(g)$, $q$ the latent cohort law (the painting's
+predicted dosages; an evidence law fitted to the observed likelihoods would apply part of the loss twice). The miss
+acts on the read dosage after the misread channel, in both branches. $f$ (`HOMOZYGOTE_MISS_FACTOR`) is 0: a homozygote
+of the lost allele whose molecules are all lost has no molecule of the other allele left to report, and $f = 0.02$
+moved nothing beyond noise on the development replays. With read classes the class factor of a configuration
+multiplies $L(g)$, and a missed cell's retained reads are the set of the surviving allele, whose class factors are those
+of its homozygote (dosage 0 under ALT loss, dosage 2 under REF loss): the miss branch is split out before $K_d$,
+$(1-m_j)L(1)\kappa_1(c)+m_jL(0)\kappa_0(c)$ per ordered heterozygous configuration under ALT loss (likewise with
+$m_jf$ at the lost allele's homozygote, and with the labels exchanged under REF loss); each adjusted factor keeps
+$\sum_c\pi(c)\kappa'(c)=1$. At $m_j=0$ every value is unchanged.
+
+The rate is not identifiable before founders exist: under any law of the site the channel only reweights the dosages
+($x=(p_0+mp_1+mfp_2,(1-m)p_1,(1-mf)p_2)$ under ALT loss, the mirror image under REF loss), which an ordinary site with law $x$ reproduces exactly, and a cross is not
+in Hardy-Weinberg equilibrium. Discovery, local selection, assembly, the calibration and the first painting therefore
+keep $m=0$. $m_j$ is estimated after the painting from held-out copying structure ([fr09](refit.md#fr09)), and from
+the founder refit on every scoring route reads the contig's likelihoods through one view (`MissedLikelihoods`: each
+gather returns $L_m$): the refit's tables and histogram, the repaint (scalar emissions, the read-state site factors,
+the release posteriors), the pedigree (source emissions, child read terms, BACKGROUND's conditioned allele, the
+exclusion statistic, the map-scale frames) and family phase (own evidence, transmission passages, release kernels;
+the site-error rewrite of systematic sites passes the channel again, and the site-error fit scores both of its
+hypotheses under the same loss law).
+
+Implementation: [science/shared/observation.py](../../haplotype_reconstruction/science/shared/observation.py),
+[stages/refit/records.py](../../haplotype_reconstruction/stages/refit/records.py) (`missed_evidence`).
+
+Parameters by name: `HOMOZYGOTE_MISS_FACTOR`. Values, units and current rationale are in the
+[generated parameter reference](../reference/parameters.md).
+
+Cost and scope: O(1) per gathered cell; nothing at sites with $m=0$ (a contig without such a site keeps its source).
+
 <a id="ux01"></a>
 ## ux01 The unexplained copy
 

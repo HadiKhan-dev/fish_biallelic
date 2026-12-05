@@ -346,3 +346,45 @@ def test_site_error_score_and_adjust_likelihoods_match_closed_form():
         expected_gl = np.exp(logs - logsumexp(logs)).astype(np.float32)
         # Tolerance: float32 storage precision (~1e-6).
         np.testing.assert_allclose(out[row_idx], expected_gl, rtol=1e-6, atol=1e-6)
+
+
+def test_site_error_hypotheses_are_scored_under_the_consumers_loss_law():
+    """At a site with an ALT-loss rate (refit fr09) both site-error hypotheses pass the same channel the phase applies
+    to the rewritten likelihoods: an independent enumeration of the marginal likelihood ratio; rate 0 keeps the clean
+    formula exactly (unrated sites unchanged)."""
+    from haplotype_reconstruction.science.phase.site_error import _score
+
+    rng = np.random.default_rng(21)
+    samples, sites = 6, 3
+    ref = rng.integers(3, 12, (samples, sites))
+    alt = rng.integers(0, 4, (samples, sites))
+    error = np.full(samples, 0.01)
+    balance = np.full(samples, 0.48)
+    painted = rng.choice([0, 2], (samples, sites))
+    redraw = np.full((samples, sites), 0.02)
+    cohort = rng.dirichlet(np.ones(3), (samples, sites))
+    eligible = np.ones(samples, bool)
+    rates = np.array([0.02, 0.1])
+    miss = np.array([0.0, 0.8, 0.4])
+    clean = _score(ref, alt, error, balance, 0.0, painted, redraw, cohort, eligible, rates, 0.002)
+    lossy = _score(ref, alt, error, balance, 0.0, painted, redraw, cohort, eligible, rates, 0.002, miss, 0.0)
+    np.testing.assert_array_equal(lossy[0], clean[0])        # exact: the unrated site takes the clean path
+    raw = count_log_likelihoods(ref, alt, error, balance, 0.0)
+    prior = redraw[:, :, None] * cohort + (1 - redraw[:, :, None]) * ((painted[:, :, None] == np.arange(3))
+                                                                      @ misread_matrix(0.002))
+
+    def channel(l, m):
+        out = l.copy()
+        out[..., 1] = (1 - m) * l[..., 1] + m * l[..., 0]
+        return out
+
+    for j in (1, 2):
+        lik = np.exp(raw[:, j])
+        base = np.log((channel(lik, miss[j]) * prior[:, j]).sum(1))
+        for side, (minor, major) in enumerate(((alt[:, j], ref[:, j]), (ref[:, j], alt[:, j]))):
+            for step, rate in enumerate(rates):
+                rewritten = lik.copy()
+                rewritten[:, 2 * side] = np.exp(hom_log_likelihood(minor, major, error + (1 - 2 * error) * rate))
+                expected = (np.log((channel(rewritten, miss[j]) * prior[:, j]).sum(1)) - base).sum()
+                np.testing.assert_allclose(lossy[j, side, step], expected, rtol=1e-9, atol=1e-10)
+    assert not np.allclose(lossy[1], clean[1], rtol=1e-6, atol=1e-6)  # the law matters at a rated site

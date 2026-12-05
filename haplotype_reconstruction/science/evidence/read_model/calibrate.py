@@ -88,11 +88,19 @@ def block_scores(counts, positions, config: ReadModelParameters, depth, alt, mod
 
 
 def calibrate(
-    counts: np.ndarray, positions: np.ndarray, config: ReadModelParameters, *, map_work=map
+    counts: np.ndarray,
+    positions: np.ndarray,
+    config: ReadModelParameters,
+    *,
+    map_work=map,
+    search_alleles_reversed: bool = False,
 ) -> tuple[ReadModelFit | None, ReadModelDecision]:
     """Fit and select the contig's read model. Returns (ReadModelFit | None, ReadModelDecision).
 
-    Kernels run on the caller's Numba team; independent sample fits use its ordered ``map_work``.
+    When ``search_alleles_reversed`` is True, calibration fits and held-out scoring run in the contig's
+    canonical coding (``counts[..., ::-1]``) so global REF/ALT exchange yields identical optimization paths,
+    identifiability, and polish outcomes; fitted ALT-oriented parameters are then reflected back to the input
+    coding. Kernels run on the caller's Numba team; independent sample fits use its ordered ``map_work``.
     """
     if not config.enabled:
         return None, ReadModelDecision(
@@ -103,8 +111,10 @@ def calibrate(
             observations_used=0,
             high_depth_excluded=0,
         )
+    if search_alleles_reversed:
+        counts = counts[..., ::-1]
     training, heldout, depth, alt, used, high = histograms(counts, positions, config)
-    report = dict(
+    report: dict[str, object] = dict(
         fold_observations=(int(training.sum()), int(heldout.sum())), observations_used=used, high_depth_excluded=high
     )
     if training.sum() == 0 or heldout.sum() == 0:
@@ -117,12 +127,17 @@ def calibrate(
     try:
         shared = fits.fit_shared(training, depth, alt, config)
     except fits.SharedStationarityError as error:
+        diagnostics = (
+            fits.reflect_shared_diagnostics(error.diagnostics)
+            if search_alleles_reversed and error.diagnostics is not None
+            else error.diagnostics
+        )
         return None, ReadModelDecision(
             applied=False,
             selected=None,
             fallback_reason=str(error),
-            shared_fit_warning=error.diagnostics.reason,
-            shared_fit_diagnostics=error.diagnostics,
+            shared_fit_warning=None if diagnostics is None else diagnostics.reason,
+            shared_fit_diagnostics=diagnostics,
             **report,
         )
     except (ValueError, RuntimeError) as error:
@@ -149,6 +164,10 @@ def calibrate(
     tie_events = {
         "ev.read_model.select.band": dict(decisions=len(comparisons), inside_tie=int(near), wide=0, boundary=0)
     }
+    if search_alleles_reversed:
+        candidates = {name: fits.reflect_fit(fit) for name, fit in candidates.items()}
+        if report.get("shared_fit_diagnostics") is not None:
+            report["shared_fit_diagnostics"] = fits.reflect_shared_diagnostics(report["shared_fit_diagnostics"])
     common = dict(
         candidates=candidates,
         scores=scores,

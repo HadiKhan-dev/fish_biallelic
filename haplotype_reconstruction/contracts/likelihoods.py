@@ -237,6 +237,17 @@ def gather_likelihoods(source: Any, columns: Any, samples: slice = slice(None)) 
     return source.gather(samples, columns)
 
 
+class LikelihoodView:
+    """A borrowed view of a contig's genotype likelihoods that a science module transforms on every gather (the
+    observation law's allele-loss channel, science.shared.observation.MissedLikelihoods): ``shape`` and
+    ``gather(samples, columns)`` as a coded source, accepted wherever a CodedLikelihoods is."""
+
+    shape: tuple[int, int, int]
+
+    def gather(self, samples: slice, columns: Any) -> np.ndarray:  # pragma: no cover - interface
+        raise NotImplementedError
+
+
 @dataclass(frozen=True)
 class LikelihoodSlice:
     """A cheap site interval, kept lazy when discovery declares all contig tasks."""

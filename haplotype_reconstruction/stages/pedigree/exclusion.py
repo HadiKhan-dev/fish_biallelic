@@ -248,6 +248,10 @@ def run_stored(
         if request is not None:
             painting = painting_records.load(source, request.identity, emissions=False, key=request.key)
             cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
+        # 4.34: the observation law from the refit on (the site allele-loss channel)
+        from ..refit import records as refit_records
+
+        evidence = refit_records.missed_evidence(store, manifest, contig, evidence)
     return run(contig, evidence, dyads, parameters, log_weight, sample_count, threads=threads, file=file,
                identity=identity, sample_rates=sample_rates, sample_rate_profile=sample_rate_profile,
                allele_misread=allele_misread, rate_at_top=rate_at_top, sharing=sharing, cohort=cohort)

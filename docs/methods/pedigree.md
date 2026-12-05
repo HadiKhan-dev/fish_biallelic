@@ -9,6 +9,12 @@ The sections below identify semantic units, not separately configurable pipeline
 
 Pedigree preparation, map-scale frames and projected evidence read painting/refit_reference: the reference-resolution painting decoded again on the founder refit's founders (stage repaint, which runs in the pedigree step after every contig's refit). The order is painting -> founder refit -> second painting -> pedigree; the refit keeps the original painting as its input and never reads the second one. The second painting's record identity binds the reference painting's identity (hence the final assembly, the evidence, the working map, the run calibration and the fine painting) and the refit's. Both resolutions share the fine label-continuity outcome and the estimated contig genotype-outlier mass; reference-resolution copying chains are fitted separately. All pedigree bin constants keep their reference-bin units.
 
+**Observation law from the refit on (4.34).** Every likelihood the pedigree reads (source emissions, the children's
+markers and read terms, BACKGROUND's conditioned allele, the exclusion statistic, the map-scale frames) passes the
+[allele-loss channel](observation.md#ob02) at the run's site rates ([refit fr09](refit.md#fr09)), the same law as the
+repaint it reads; a missed heterozygote's REF-only reads then count as weak evidence against the variant, and its read
+class factors are those of dosage 0. At sites with $m=0$ (all sites of a run without hard sites) nothing changes.
+
 The pedigree decides by the amount of material, never by a count of chromosomes, contigs or components.
 The genome axis is the working-map coordinate of every scored painting bin: contigs in configured order, painting
 components in map order. For a component's selector probabilities theta, each boundary adds the Haldane distance

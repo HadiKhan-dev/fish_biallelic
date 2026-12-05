@@ -23,6 +23,7 @@ binomial in every candidate; only heterozygotes have an overdispersion parameter
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 from typing import Any, cast
 
@@ -956,11 +957,73 @@ def fit_joint(hist, depth, alt, pooled: ReadModelFit, config: ReadModelParameter
     )
 
 
+def _reflect_mixing(mixing: np.ndarray) -> np.ndarray:
+    """Reflect genotype-mixture logits (relative to genotype 2) under REF <-> ALT exchange."""
+    values = np.asarray(mixing, dtype=np.float64)
+    return np.stack((-values[..., 0], values[..., 1] - values[..., 0]), axis=-1)
+
+
+def _reflect_shared_vector(vector: tuple[float, ...] | list[float]) -> tuple[float, ...]:
+    """Reflect a shared-fit vector [logit(e), logit(balance), m0_0, m1_0, ...] under REF <-> ALT."""
+    arr = np.asarray(vector, dtype=np.float64).copy()
+    arr[1] = -arr[1]
+    if len(arr) > 2:
+        arr[2:] = _reflect_mixing(arr[2:].reshape(-1, 2)).ravel()
+    return tuple(arr.tolist())
+
+
+def reflect_shared_diagnostics(diagnostics: SharedFitDiagnostics) -> SharedFitDiagnostics:
+    """Express shared-fit start diagnostics in the opposite allele coding."""
+    starts = tuple(
+        replace(
+            start,
+            initial=(float(start.initial[0]), 1.0 - float(start.initial[1]))
+            if len(start.initial) == 2
+            else start.initial,
+            em_vector=None if start.em_vector is None else _reflect_shared_vector(start.em_vector),
+            vector=None if start.vector is None else _reflect_shared_vector(start.vector),
+        )
+        for start in diagnostics.starts
+    )
+    return replace(diagnostics, starts=starts)
+
+
+def reflect_fit(fit: ReadModelFit) -> ReadModelFit:
+    """Express a fitted read model in the opposite allele coding (REF <-> ALT).
+
+    Homozygote error and heterozygote concentration are invariant; heterozygote balance reflects as
+    b -> 1 - b (``balance_logit`` -> ``-balance_logit``), genotype-mixture logits relative to ALT/ALT
+    transform as (m0, m1) -> (-m0, m1 - m0), and pooled/joint ``hyper_mean[1]`` negates.
+    """
+    details = fit.details
+    if isinstance(details, SharedFitDetails):
+        details = replace(
+            details,
+            fit_diagnostics=reflect_shared_diagnostics(details.fit_diagnostics),
+            shared_fit_diagnostics=(
+                None
+                if details.shared_fit_diagnostics is None
+                else reflect_shared_diagnostics(details.shared_fit_diagnostics)
+            ),
+        )
+    elif isinstance(details, (PooledFitDetails, JointFitDetails)):
+        hyper_mean = np.array([details.hyper_mean[0], -details.hyper_mean[1]], dtype=np.float64)
+        details = replace(details, hyper_mean=hyper_mean)
+    return replace(
+        fit,
+        balance_logit=-np.asarray(fit.balance_logit, dtype=np.float64),
+        mixing=_reflect_mixing(fit.mixing),
+        details=details,
+    )
+
+
 __all__ = [
     "ReadModelFit",
     "fixed_model",
     "joint_objective",
     "log_predictive",
+    "reflect_fit",
+    "reflect_shared_diagnostics",
     "shared_objective",
     "SharedStationarityError",
     "fit_shared",

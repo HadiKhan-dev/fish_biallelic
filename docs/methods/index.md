@@ -41,6 +41,7 @@ Each carried core or accretion unit has one section. The [accretion register](..
 
 - [UX01](observation.md#ux01) — Core
 - [OB01](observation.md#ob01) — Core
+- [OB02](observation.md#ob02) — Core
 
 ## [Relatedness](relatedness.md)
 
@@ -300,6 +301,8 @@ Each carried core or accretion unit has one section. The [accretion register](..
 - [FR05](refit.md#fr05) — Core
 - [FR06](refit.md#fr06) — Core
 - [FR07](refit.md#fr07) — Core
+- [FR08](refit.md#fr08) — Core
+- [FR09](refit.md#fr09) — Core
 
 ## [Family phase](phase.md)
 

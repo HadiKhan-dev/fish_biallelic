@@ -37,6 +37,16 @@ untied painting frame, it withholds phase in high-support bins whose allele
 order disagrees with the painting relative to both flanks. Genotypes and
 phase-set joins are preserved. See [FP20](./phase.md#fp20).
 
+## Observation law (4.34)
+
+Family phase reads the contig's likelihoods through the [allele-loss channel](observation.md#ob02) at the run's site
+rates ([refit fr09](refit.md#fr09)): its own evidence, the transmission passages and the release kernels score $L_m$,
+with the redraw $B_m$ from the painting's latent cohort law, and the read-class factors split the miss branch before
+the misread. Where the site-error fit rewrites a systematic site's likelihoods from its counts, the rewritten values
+pass the channel again, and the fit itself scores both hypotheses (the clean reads and the rewritten homozygote) under
+the same loss law at rated sites: a rewritten hom-REF also changes a lost heterozygote's likelihood. At a hard site a missed heterozygote's REF-only reads do not carry a confidently released
+hom-REF call against a heterozygous model; at $m=0$ nothing changes.
+
 ## Read-class evidence
 
 Family phase uses painting's foreign-read share and its bin matrices

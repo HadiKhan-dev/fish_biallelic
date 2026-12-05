@@ -18,7 +18,7 @@ ANALYSIS_STAGES = FINAL_STAGES | {
     "calibration_read_setup", "calibration_reference", "calibration_outlier",
     "calibration_divisor_fit", "calibration_divisor", "calibration",
     "painting", "contamination_cells", "contamination",
-    "refit_histogram", "refit_priors", "refit", "repaint", "release",
+    "miss_profile", "miss_fit", "refit_histogram", "refit_priors", "refit", "repaint", "release",
 }
 # The observation pilot's rate and derivation feed relatedness and reconstruction.
 # Their keys include variable block, context, and fit suffixes.

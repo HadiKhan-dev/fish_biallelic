@@ -149,11 +149,21 @@ Cost and scope: O(n L_s); O(n B); O(n B S^2). These terms describe the unit’s 
 
 Compute the faithful Viterbi-pair posterior qF and its local allele-equivalence posterior qAF, and take the conservative value over the two conventions. These values feed staged release; they do not independently create a new acceptance threshold.
 
+The same pass summarises the release chain's pair posterior for the product (4.34): per sample and bin the `PAIR_MASS_TOP` largest posterior masses of unordered state pairs with both tracks copying faithfully (an ordered pair and its swap summed, the masses qF reads), in decreasing pre-storage (float64) mass, equal masses then by pair ID (`ComponentPainting.pair_states`, `pair_masses`; the stored masses are float32, so unequal ranked masses can appear equal in the payload); `1 - sum` is the rest of the posterior (other pairs and every panel-error state). Ineligible samples carry sentinel paths (-1) and computed pair masses that neither the family-phase ties (fp11) nor the refit's carrier weights (refit fr08) read. Four pairs held at least 0.99 of the mass in at least 99.7 % of eligible bins on the 4.33 replays (96.1 % on ti10); a dense posterior would be about 18 GB on a TroMau-sized run at K = 30, four pairs about 150 MB. The founder refit reads them ([fr08](refit.md#fr08)).
+
+In the fine painting (the painting stage's own, not the reference painting or the repaint) the same pass also gives
+every sample's leave-one-site-out carriers at its selected sites (4.34, `science/painting/held_out.py`): the singleton
+named pair whose faithful posterior mass at the site's bin, without the site's evidence, reaches $\tau$, from the
+class-resolved forward and backward messages of this pass with the copying model, design effects and tempering
+corrections held at their full-data values. The product stores only the cells where that carrier differs from the
+release (`ComponentPainting.held_out_cells`, `held_out_rows`; `held_out_routes` counts the cells by route); the site
+allele-loss estimator reads them ([fr09](refit.md#fr09)). The release itself does not change.
+
 Implementation: [science/painting/fidelity.py](../../haplotype_reconstruction/science/painting/fidelity.py).
 
 Parameters: supplied typed inputs and the stage’s [parameter record](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md). This unit has no additional independent setting.
 
-Cost and scope: O(n B S'^2); O(n B S^2 S). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Cost and scope: O(n B S'^2); O(n B S^2 S); the pair summary O(n B S^2 PAIR_MASS_TOP). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="pr13"></a>
 ## pr13 Release rule: staged gate, statuses, member sets, direct support, released switch counts
@@ -234,7 +244,7 @@ Cost and scope: O(N B S'^2). These terms describe the unit’s work/storage dime
 <a id="pr19"></a>
 ## pr19 Painting stage order, product, records and views
 
-The stage orchestrates model fitting, label continuity, decoding and release, in that order. It owns checkpoint progress and cache budgets; science computes models and batch results. Publish typed painting and model diagnostics with declared source identities. When the fine and reference targets differ, publish a second painting at reference_snps_per_bin under painting/reference, bound to the fine painting’s derivation. Apply exactly the fine painting’s label-continuity row maps, then fit the reference resolution’s own copying chain at the same estimated genotype-outlier mass and decode it. Pedigree preparation, map-scale estimation and projections read this reference painting; its per-bin rules retain their reference units. When the targets coincide, both readers use the fine product with no extra decode or publication. Founder refit, family phase, recombination, exports and evaluation use the fine painting; refit does not feed back into pedigree scoring.
+The stage orchestrates model fitting, label continuity, decoding and release, in that order. It owns checkpoint progress and cache budgets; science computes models and batch results. Publish typed painting and model diagnostics with declared source identities. When the fine and reference targets differ, publish a second painting at reference_snps_per_bin under painting/reference, bound to the fine painting’s derivation. Apply exactly the fine painting’s label-continuity row maps, then fit the reference resolution’s own copying chain at the same estimated genotype-outlier mass and decode it. Pedigree preparation, map-scale estimation and projections read this reference painting; its per-bin rules retain their reference units. When the targets coincide, both readers use the fine product with no extra decode or publication. Founder refit, family phase, recombination, exports and evaluation use the fine painting; refit does not feed back into pedigree scoring. Besides the released tracks, every component keeps its decoded pair path (`ComponentPainting.paths`: each track's Viterbi state in the run's convention and canonical track order, -1 for ineligible samples; family phase reads it inside guarded abstention gaps, [fp11](phase.md#fp11)) and the release chain's top faithful pair masses ([pr12](#pr12)); full posteriors are not stored. Product schema 3 (4.34).
 
 Implementation: [contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py), [science/painting/diagnostics.py](../../haplotype_reconstruction/science/painting/diagnostics.py), [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py), [science/painting/run.py](../../haplotype_reconstruction/science/painting/run.py), [stages/painting/records.py](../../haplotype_reconstruction/stages/painting/records.py).
 
@@ -566,7 +576,10 @@ distinct alleles in the bin, as at zero share. Copying fits, forward–backward,
 pedigree's map-scale frames read the same matrices. Samples deep at every site take the one-class computation and
 use the scalar likelihood.
 
-The repaint after the founder refit reads the calibration's held-out cohort redraw law, as it does at zero share.
+The repaint after the founder refit reads the calibration's held-out cohort redraw law, as it does at zero share. From 4.34 the repaint, and nothing before it, reads the likelihoods through the
+[allele-loss channel](observation.md#ob02) at the run's site rates ([refit fr09](refit.md#fr09)): its scalar emissions,
+read-state site factors and release posteriors; the fine and reference paintings and the calibration keep $m=0$ (the
+rate is not identifiable before founders exist).
 4.26 re-fitted that law on the refitted panels when a positive share met changed founder alleles, to keep it
 consistent with its donor label law; with that law gone the re-fit is gone too.
 

@@ -92,7 +92,8 @@ class SiteParts:
     laws float64 [L, n, C] class laws, class_lik float64 [n, L, 4, C]; gl float64 [n, L, 3] raw genotype likelihoods,
     seen bool [n, L] observed flags, cohort float64 [n, L] raw leave-one-out background likelihood, alt float64 [S, L] label ALT
     probabilities (BACKGROUND last), weight float64 [n, B] the bins' tempering weights, site_start / site_stop int64
-    [B] the bins' site ranges, epsilon the outlier rate."""
+    [B] the bins' site ranges, epsilon the outlier rate; miss float64 [L] the sites' allele-loss rates (None: 0) with gl
+    and cohort already through the channel (science.shared.observation), homozygote_factor its f."""
 
     deep: np.ndarray
     composed: np.ndarray
@@ -108,6 +109,14 @@ class SiteParts:
     epsilon: float
     foreign: ForeignReads | None = None
     allele_misread: float = 0.0
+    miss: np.ndarray | None = None
+    homozygote_factor: float = 0.0
+
+    def miss_rates(self) -> np.ndarray:
+        """float64 [L] the sites' allele-loss rates (zeros without the channel)."""
+        if self.miss is None:
+            return np.zeros(self.gl.shape[1], dtype=np.float64)
+        return np.ascontiguousarray(self.miss, dtype=np.float64)
 
 
 def pair_features(states: int) -> tuple[np.ndarray, np.ndarray]:
@@ -238,6 +247,8 @@ def batch_laws(
         _writable(markers.observed, np.bool_), _writable(markers.state_alt, np.float64),
         _writable(markers.site, np.int64), marker_start, marker_stop, *site_args, *foreign_args, out["background_alt"], lost,
         0.0 if sites is None else float(sites.allele_misread),
+        np.zeros(0, dtype=np.float64) if sites is None else sites.miss_rates(),
+        0.0 if sites is None else float(sites.homozygote_factor),
     )
     if np.any(lost):
         sample, block = map(int, np.argwhere(lost)[0])

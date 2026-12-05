@@ -11,6 +11,7 @@ import math
 __all__ = [
     "COPYING_RATE", "PATH_DIVISOR", "RESET_PROBABILITY_FLOOR", "UNEXPLAINED_COPY_MASS", "TRACT_SHARE", "TRACT_LENGTH_BP",
     "FAILURE_RATE", "FAILURE_LENGTH", "RELEASE_ERROR", "RELEASE_POSTERIOR", "RELEASE_LOG_ODDS",
+    "HOMOZYGOTE_MISS_FACTOR",
 ]
 
 # Resets per Morgan per homologue in the copying process (science/shared/copying.py): at a reset a homologue copies
@@ -58,3 +59,15 @@ FAILURE_LENGTH = 0.0025
 RELEASE_ERROR = 0.001
 RELEASE_POSTERIOR = 1.0 - RELEASE_ERROR
 RELEASE_LOG_ODDS = math.log((1.0 - RELEASE_ERROR) / RELEASE_ERROR)
+
+# --- The allele-loss (miss) channel of the observation law (release 4.34; science/shared/observation.py) ---------
+# At a site with an allele-loss rate m (estimated per site after the painting, science/refit/miss.py) one allele's
+# evidence is lost: ALT loss (rate m > 0) -- a heterozygote's ALT evidence is lost with probability m and its retained
+# reads are REF-like, L_m(1) = (1 - m) L(1) + m L(0) -- or, the same law with REF and ALT exchanged, REF loss (rate
+# recorded as -m), L_m(1) = (1 - m) L(1) + m L(2) (the pipeline is equivariant under swapping the allele labels). The
+# homozygote of the lost allele would be lost at the rate m f: L_m(2) = (1 - m f) L(2) + m f L(0) under ALT loss,
+# L_m(0) = (1 - m f) L(0) + m f L(2) under REF loss. f = 0: a homozygote whose molecules of the one allele are all
+# lost leaves none of the other allele to report, so a read set of the other allele at that homozygote needs a
+# separate mechanism, and the data support none (lab434m M3: f = 0.02 against 0 moved the refit's hard-site ALT error
+# by 0.2-1 point, within its sampling noise; Sol review rev434d item 1). Kept as a declared parameter at 0.
+HOMOZYGOTE_MISS_FACTOR = 0.0

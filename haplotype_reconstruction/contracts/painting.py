@@ -1,8 +1,8 @@
 """Painting records, supplied release views and explicit selective payload layout.
 
-Owns immutable state/bin/transition records and released calls, not raw Viterbi
-paths or posterior buffers. Panel row paths and optional packed emissions travel
-as independent top-level payload items; adapters supply assembly for panel views.
+Owns immutable state/bin/transition records, released calls, the decoded pair path and a top-k summary of the
+release chain's pair posterior (4.34), not full posterior buffers. Panel row paths and optional packed emissions
+travel as independent top-level payload items; adapters supply assembly for panel views.
 Pure release views perform no I/O.
 """
 
@@ -263,6 +263,13 @@ class ComponentPainting:
         emissions (the ordered-pair emissions are symmetric), kept for
         pedigree preparation when they fit the chromosome's cache budget,
         else None.
+    paths: int8[N, 2, B] the decoded pair path: each track's Viterbi state (class index, BACKGROUND = C) per bin in
+        the run's tie convention and the canonical track order (the states every released stage-1 track names);
+        -1 for ineligible samples. Family phase reads it inside abstention gaps (guarded tie boundaries, FP11).
+    pair_states: uint8[N, B, P, 2] and pair_masses: float32[N, B, P], P = PAIR_MASS_TOP: the release chain's P
+        largest posterior masses of unordered state pairs (first <= second) with both tracks copying faithfully (the
+        masses qF sums), in decreasing mass; 1 - their sum is the remainder (other pairs and every panel-error
+        state). The founder refit reads them as held-out carrier weights (FR08).
     """
 
     panel: ComponentPanel | None = record_field(
@@ -298,6 +305,42 @@ class ComponentPainting:
     model fitted at r = 0 and its label-pair masses), whatever the run's path and confidence strengths, which keep the
     labels and their release. The pedigree reads it as per-bin label-error allowances (A9 direction, A10 relationship,
     PD29 family vote): a working score, not a calibrated probability."""
+    paths: NDArray[np.int8] | None = record_field(
+        "call", axes=("N", "2", "B"), units="1", dtype="int8", default=None, kw_only=True
+    )
+    pair_states: NDArray[np.uint8] | None = record_field(
+        "state", axes=("N", "B", "P", "2"), units="1", dtype="uint8", default=None, kw_only=True
+    )
+    pair_masses: NDArray[np.float32] | None = record_field(
+        "state", axes=("N", "B", "P"), units="probability", dtype="float32", default=None, kw_only=True
+    )
+    held_out_cells: NDArray[np.int32] | None = record_field(
+        "call", axes=("K", "2"), units="1", dtype="int32", default=None, kw_only=True
+    )
+    """The fine painting (4.34): the (sample, selected-site index) cells whose leave-one-site-out carrier
+    (painting.held_out: the singleton named pair whose posterior mass without the site's evidence reaches the release
+    gate at the site's bin) differs from the released labels there; ``held_out_rows`` int16[K, 2] their carrier rows
+    (-1, -1: none). None when not computed (every other painting)."""
+    held_out_rows: NDArray[np.int16] | None = record_field(
+        "call", axes=("K", "2"), units="1", dtype="int16", default=None, kw_only=True
+    )
+    held_out_routes: NDArray[np.int64] | None = record_field(
+        "report", axes=("3",), units="cells", dtype="int64", default=None, kw_only=True
+    )
+    """Cells of eligible samples by held-out route (painting.held_out): nothing to remove, decided by the mediant
+    bound, computed exactly."""
+
+    def held_out_labels(self) -> np.ndarray:
+        """int16[N, 2, L_s]: the site allele-loss estimator's carriers at the selected sites (states.positions): the
+        released labels of each site's bin with the held-out cells replaced (held_out_cells)."""
+        if self.held_out_cells is None:
+            raise InvariantError("this painting carries no held-out carriers")
+        labels = np.array(self.site_labels(np.asarray(self.states.positions, dtype=np.int64)), dtype=np.int16)
+        cells = np.asarray(self.held_out_cells, dtype=np.int64).reshape(-1, 2)
+        rows = np.asarray(self.held_out_rows, dtype=np.int16).reshape(-1, 2)
+        labels[cells[:, 0], 0, cells[:, 1]] = rows[:, 0]
+        labels[cells[:, 0], 1, cells[:, 1]] = rows[:, 1]
+        return labels
 
     @property
     def interval(self) -> tuple[int, int]:
@@ -440,7 +483,9 @@ class LabelContinuity:
 
 # Payload versions of the painting product and its summary: the field defaults, the decoder and the stage's records
 # read these (one constant each). Painting 2 (4.30): reset transitions with a destination law, panel-error chain per bp.
-PAINTING_SCHEMA = 2
+# Painting 3 (4.34): the decoded pair path and the top faithful pair masses of every component.
+# Painting 4 (4.34): adds held_out_cells, held_out_rows and held_out_routes (leave-one-site-out carriers).
+PAINTING_SCHEMA = 4
 PAINTING_SUMMARY_SCHEMA = 1
 
 

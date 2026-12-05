@@ -450,7 +450,10 @@ def _phase_component(inputs, parameters, workspace):
     bin_edges = component_bin_edges(inputs.painting, inputs.refit.positions)
     map_work = workspace.map_work or map
     painting = inputs.painting
-    painting_ties = tie_boundaries((painting,), inputs.observations.positions, range(model.N), map_work=map_work)
+    # Guarded abstention gaps read the decoded classes where both solves support the flanks' orientation (FP11).
+    painting_ties = tie_boundaries(
+        (painting,), inputs.observations.positions, range(model.N), map_work=map_work, solves=(model.X, mirror.X)
+    )
     junctions, withheld, pairing, break_bins, tie_cuts = _forced_breaks(inputs, models, parents, bin_edges, painting_ties)
     site_indices, site_bins, site_alleles, panel_columns = _release_sites(inputs, bin_edges, model.B)
     site_gl = (
@@ -613,7 +616,10 @@ def phase_contig(
         mirrored.append(mirror_row)
         pairing_rows.append(pairing_row)
         positions_local = component.observations.positions
-        painting_ties = tie_boundaries((painted,), positions_local, range(n), map_work=workspace.map_work or map)
+        painting_ties = tie_boundaries(
+            (painted,), positions_local, range(n), map_work=workspace.map_work or map,
+            solves=tuple(solve.X for solve in state.result.solves),
+        )
         ties = tie_break_bins((painted,), positions_local, state.parents, bin_edges, boundaries=painting_ties)
         indices = lo + state.result.site_indices
 

@@ -132,6 +132,11 @@ class PhasePainting:
     emission_log_floor: float = field(metadata={"role": "state", "axes": (), "units": "nats", "dtype": "float64"})
     bins_per_reference_window: int = record_field("state", axes=(), units="bins", dtype="int64")
     allele_misread: float = record_field("state", axes=(), units="probability", dtype="float64", default=0.0)
+    # The painting's decoded pair path (ComponentPainting.paths; -1 for ineligible samples): the tie scan reads it
+    # inside guarded abstention gaps (FP11). None (hand-built inputs): the released tracks alone.
+    paths: np.ndarray | None = record_field(
+        "call", axes=("N", "2", "M"), units="1", dtype="int8", default=None, kw_only=True
+    )
 
 
 @dataclass(frozen=True)

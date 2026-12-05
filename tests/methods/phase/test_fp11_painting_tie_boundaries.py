@@ -167,3 +167,99 @@ def test_tie_break_bins_retains_internal_bins_only_for_unlinked_samples():
     forced_boundaries = {0: np.array([0], dtype=np.int64), 1: np.empty(0, dtype=np.int64), 2: np.empty(0, dtype=np.int64)}
     got_noninternal = tie_break_bins((p,), pos, parents, p.bins.edges, boundaries=forced_boundaries)
     assert got_noninternal == (set(), set(), set())
+
+
+# ------------------------------------------------------------------------------------ guarded abstention gaps (4.34)
+# Three one-site bins at 10, 20, 30 bp; four singleton classes A-D (class k = row k, member id k + 1) and BACKGROUND.
+_A, _B, _C, _D = 0, 1, 2, 3
+_NAMED, _LOW = 2, 1
+
+
+def _gap_painting(classes, status, decoded):
+    """PhasePainting of one sample: released classes [2, 3] (-1 abstained), statuses [2, 3] and the decoded path."""
+    classes = np.asarray(classes, dtype=np.int32)
+    status = np.asarray(status, dtype=np.uint8)
+    members = np.where(classes >= 0, classes + 1, 0).astype(np.int32)
+    positions = np.array([10, 20, 30], dtype=np.int64)
+    states = PhaseStates(positions, np.zeros((4, 3), dtype=np.int8), tuple((r,) for r in range(4)), np.full(3, 0.5), 5)
+    painting = PhasePainting(
+        states,
+        PhaseBins(np.arange(3), np.arange(1, 4), np.array([10.0, 20.0, 30.0]), np.array([10, 20, 30, 40])),
+        PhaseTransitions(np.full(2, 1e-15), np.full(5, 0.2), 0.0),
+        np.tile(np.arange(5, dtype=np.int32), (3, 1)),
+        np.array([True]),
+        classes[None].copy(),
+        classes[None].copy(),
+        status[None],
+        members[None],
+        ((), (0,), (1,), (2,), (3,)),
+        None,
+        0.005,
+        -50.0,
+        1,
+        sample_ids=("s0",),
+        panel_inference=np.zeros((4, 3), dtype=np.int8),
+        paths=np.asarray(decoded, dtype=np.int8)[None],
+    )
+    return painting, positions
+
+
+_GAP = ((2, 1, 2), (2, 1, 2))
+_GUARD_CASES = [
+    # name, released classes, statuses, decoded path, the two solves' homologue paths, ties without / with the guard
+    ("abstained gap (A,B)|.|(A,B), both solves direct (review fixture)", ((_A, -1, _A), (_B, -1, _B)), _GAP,
+     ((_A, _A, _A), (_B, _B, _B)), [((_A, _A, _A), (_B, _B, _B))] * 2, [0, 1], []),
+    ("gap (A,B)|.|(A,B), one solve swaps across it (unresolved orientation)", ((_A, -1, _A), (_B, -1, _B)), _GAP,
+     ((_A, _A, _A), (_B, _B, _B)), [((_A, _A, _A), (_B, _B, _B)), ((_A, _A, _B), (_B, _B, _A))], [0, 1], [0, 1]),
+    ("gap (A,B)|.|(A,B), both solves swap (the data disagree with the flank continuation)",
+     ((_A, -1, _A), (_B, -1, _B)), _GAP, ((_A, _A, _A), (_B, _B, _B)), [((_A, _A, _B), (_B, _B, _A))] * 2,
+     [0, 1], [0, 1]),
+    ("gap with indistinguishable copies (A,A)|.|(A,A)", ((_A, -1, _A), (_A, -1, _A)), _GAP,
+     ((_A, _A, _A), (_A, _A, _A)), [((_A, _A, _A), (_A, _A, _A))] * 2, [0, 1], [0, 1]),
+    ("gap with no informative continuation (A,B)|.|(C,D)", ((_A, -1, _C), (_B, -1, _D)), _GAP,
+     ((_A, _A, _C), (_B, _B, _D)), [((_A, _A, _C), (_B, _B, _D))] * 2, [0, 1], [0, 1]),
+    ("gap (A,B)|.|(A,C), shared anchor, solves direct", ((_A, -1, _A), (_B, -1, _C)), _GAP,
+     ((_A, _A, _A), (_B, _B, _C)), [((_A, _A, _A), (_B, _B, _C))] * 2, [0, 1], []),
+    ("gap at the component start .|(A,B)|(A,B)", ((-1, _A, _A), (-1, _B, _B)), ((1, 2, 2), (1, 2, 2)),
+     ((_A, _A, _A), (_B, _B, _B)), [((_A, _A, _A), (_B, _B, _B))] * 2, [0], [0]),
+    ("shared-label switch (A,B)->(A,C), no gap (review fixture)", ((_A, _A, _A), (_B, _C, _C)), ((2, 2, 2),) * 2,
+     ((_A, _A, _A), (_B, _C, _C)), [((_A, _A, _A), (_B, _C, _C))] * 2, [], []),
+    ("disjoint switch (A,B)->(C,D), no gap (review fixture)", ((_A, _C, _C), (_B, _D, _D)), ((2, 2, 2),) * 2,
+     ((_A, _C, _C), (_B, _D, _D)), [((_A, _C, _C), (_B, _D, _D))] * 2, [0], [0]),
+]
+
+
+@pytest.mark.parametrize("case", _GUARD_CASES, ids=[case[0] for case in _GUARD_CASES])
+def test_guarded_abstention_gaps_read_the_decoded_classes_only_where_both_solves_support_the_flanks(case):
+    """A LOW_POSTERIOR_ABSTENTION gap is scanned with the decoded classes only when both flanks are released and
+    distinguishable, the flank-to-flank ordered continuation is strict and both solves continue the flank rows in
+    that orientation; every other gap, and every boundary outside gaps, keeps today's tie (the review's fixtures and
+    the lab434m post_d2_fixtures table)."""
+    _, classes, status, decoded, solves, plain, guarded = case
+    painting, positions = _gap_painting(classes, status, decoded)
+    X = tuple(np.asarray(path, dtype=np.int64)[None] for path in solves)
+    assert tie_boundaries((painting,), positions, range(1))[0].tolist() == plain
+    assert tie_boundaries((painting,), positions, range(1), solves=X)[0].tolist() == guarded
+
+
+def test_guarded_gaps_need_the_decoded_path_one_component_and_both_solves():
+    """Without the painting's decoded path (a hand-built input) the scan is today's; several components cannot share
+    one component's solves; anything but exactly the two solves (default and mirror) of the component's shape is
+    refused, so an omitted mirror cannot let one solve fill a gap alone (4.34 review B #2)."""
+    from dataclasses import replace
+
+    from haplotype_reconstruction.core.errors import InvariantError
+    from haplotype_reconstruction.science.phase.painting_inputs import guarded_gaps
+
+    painting, positions = _gap_painting(((_A, -1, _A), (_B, -1, _B)), _GAP, ((_A, _A, _A), (_B, _B, _B)))
+    direct = np.asarray(((_A, _A, _A), (_B, _B, _B)), dtype=np.int64)[None]
+    plain = replace(painting, paths=None)
+    assert tie_boundaries((plain,), positions, range(1), solves=(direct, direct))[0].tolist() == [0, 1]
+    with pytest.raises(InvariantError, match="one painted component"):
+        tie_boundaries((painting, painting), positions, range(1), solves=(direct, direct))
+    for solves in ((), (direct,), (direct, direct, direct), (direct, direct[:, :, :2])):
+        with pytest.raises(InvariantError):
+            tie_boundaries((painting,), positions, range(1), solves=solves)
+        with pytest.raises(InvariantError):
+            guarded_gaps(painting, 0, solves)
+    assert guarded_gaps(painting, 0, (direct, direct)).tolist() == [False, True, False]

@@ -1,4 +1,4 @@
-"""Store schema-3 founder refits and reconstruct panels from painting views.
+"""Store founder refits (schema SCHEMA) and reconstruct panels from painting views.
 
 The envelope contains the versioned record codec product. Derived panels never enter storage;
 reads check the caller's expected derivation, never a physical record identifier.
@@ -12,6 +12,8 @@ from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import Any
 from weakref import WeakKeyDictionary
+
+import numpy as np
 
 from ...contracts.contigs import AnalysisContigs
 from ...contracts.painting import Painting
@@ -28,20 +30,26 @@ from ...store.container import CheckpointFile
 from ...store.protocol import NumericalPolicy, bound_payload_identity, publish, read_items, resume
 from ...store.store import CheckpointStore
 
-__all__ = ["FOUNDER_REFIT", "SUMMARY", "IDENTITY", "HISTOGRAM", "PRIORS", "SCHEMA", "Adapter", "write", "load"]
+__all__ = ["FOUNDER_REFIT", "SUMMARY", "IDENTITY", "HISTOGRAM", "PRIORS", "MISS_PROFILE", "MISS_FIT", "SCHEMA",
+           "Adapter", "write", "load", "site_miss", "missed_evidence"]
 FOUNDER_REFIT = "founder_refit"
 SUMMARY = "founder_refit/summary"
 IDENTITY = "identity/founder_refit"
 HISTOGRAM = "founder_refit/histogram"  # per contig: the start-state gain histogram by carrier class
 PRIORS = "founder_refit/priors"  # run: the class priors pooled over every analysed contig (N0run, ADVICE2 16.2)
-SCHEMA = 4  # 4.21: run-level class priors (G7' froze N0run)
+MISS_PROFILE = "founder_refit/miss_profile"  # per contig: the sites' profile log likelihoods of the allele-loss rate
+MISS_FIT = "founder_refit/miss_fit"  # run: the site-class mixture and every contig's site allele-loss rates (4.34)
+SCHEMA = 5  # 4.34: the site allele-loss rates (science.refit.miss) bind the histogram and the refit
 _PRODUCT_KEYS = {
     "refit": FOUNDER_REFIT,
     "summary": SUMMARY,
     "tie_sources": FOUNDER_REFIT,
     "histogram": HISTOGRAM,
     "priors": PRIORS,
+    "miss_profile": MISS_PROFILE,
+    "miss_fit": MISS_FIT,
 }
+_RUN_PRODUCTS = ("priors", "miss_fit")
 
 
 from ...store.identity import code_dependency_identity
@@ -59,12 +67,16 @@ def derivation(
     ties: TieSettings = TieSettings(),
     numerical_policy: NumericalPolicy | None = None,
     priors_identity: str = "",
+    miss_identity: str = "",
     product: str = "refit",
 ) -> str:
-    """A contig's refit (bound to the run's priors) or, with ``product`` = histogram, its gain histogram."""
+    """A contig's refit (bound to the run's priors and site allele-loss rates), with ``product`` = histogram its gain
+    histogram (bound to the rates), or with ``product`` = miss_profile its sites' allele-loss profile."""
     upstream = dict(painting=painting_identity, evidence=evidence_identity, payload=payload_identity)
     if product == "refit":
         upstream["priors"] = priors_identity
+    if product in ("refit", "histogram"):
+        upstream["miss"] = miss_identity
     return Derivation(
         code_dependency_identity(("science.refit", "stages.refit.tasks", "stages.refit.records")),
         dict(parameters=parameters, contig=contig, sample_ids=sample_ids, product=product),
@@ -84,6 +96,20 @@ def priors_derivation(parameters: RefitParameters, histograms: Mapping[str, str]
         dict(parameters=parameters, product="priors"),
         numerical_policy or NumericalPolicy.current(),
         dict(histograms),
+        tie_reverse=ties.reverse,
+        tie_keep=ties.keep,
+        schema=SCHEMA,
+    ).identity
+
+
+def miss_derivation(parameters: RefitParameters, profiles: Mapping[str, str], *, ties: TieSettings = TieSettings(),
+                    numerical_policy: NumericalPolicy | None = None) -> str:
+    """The run's site allele-loss fit over the analysed contigs' profile identities."""
+    return Derivation(
+        code_dependency_identity(("science.refit", "stages.refit.tasks", "stages.refit.records")),
+        dict(parameters=parameters, product="miss_fit"),
+        numerical_policy or NumericalPolicy.current(),
+        dict(profiles),
         tie_reverse=ties.reverse,
         tie_keep=ties.keep,
         schema=SCHEMA,
@@ -159,6 +185,9 @@ class Reader:
             # founder refit has no shared tie census (its carrier-specific relation is a local rule).
             require_schema(payload, SCHEMA)
             return ()
+        if self.product in ("miss_fit", "miss_profile", "histogram", "priors"):
+            require_schema(payload, SCHEMA)
+            return dict(payload)
         if self.product == "summary":
             require_schema(payload, SCHEMA)
             return from_payload(RefitSummary, {key: value for key, value in payload.items() if key != "schema"})
@@ -180,6 +209,8 @@ class _Bindings:
     pins: int
     priors: str | None = None
     priors_lock: Lock = field(default_factory=Lock)
+    miss: str | None = None
+    miss_lock: Lock = field(default_factory=Lock)
     upstream: dict[str, tuple[str, str, str]] = field(default_factory=dict)
     contig_locks: dict[str, Lock] = field(default_factory=dict)
 
@@ -207,6 +238,55 @@ def _derive_priors(store, manifest) -> str:
     identities = threaded_each(lambda c: expected(store, manifest, product="histogram", contig=c).identity, contigs)
     histograms = dict(zip(contigs, identities, strict=True))
     return priors_derivation(parameters, histograms, ties=ties, numerical_policy=policy)
+
+
+def _derive_miss(store, manifest) -> str:
+    parameters, ties, policy = _settings(manifest)
+    contigs = AnalysisContigs.from_manifest(manifest).included
+    identities = threaded_each(lambda c: expected(store, manifest, product="miss_profile", contig=c).identity, contigs)
+    return miss_derivation(parameters, dict(zip(contigs, identities, strict=True)), ties=ties, numerical_policy=policy)
+
+
+def _miss_identity(store, manifest) -> str:
+    """Bind the run's site allele-loss fit once across the contigs that request a histogram or a refit."""
+    bound = _bindings(store, manifest)
+    if bound is None:
+        return _derive_miss(store, manifest)
+    with bound.miss_lock:
+        if bound.miss is None:
+            bound.miss = _derive_miss(store, manifest)
+        return bound.miss
+
+
+def site_miss(store, manifest, contig: str):
+    """The contig's site allele-loss rates (contracts.refit.SiteMiss) from the run's published fit, or None when the
+    contig has no site with a nonzero rate. Raises when the fit is not published."""
+    from ...contracts.refit import SiteMiss
+
+    request = expected(store, manifest, product="miss_fit")
+    saved = resume(store.run, request.key, request.identity)
+    if saved is None:
+        raise InvariantError("the founder refit and every later stage require the run's site allele-loss fit")
+    require_schema(saved.payload, SCHEMA)
+    rates = saved.payload["contigs"].get(contig)
+    if rates is None or not len(rates["sites"]):
+        return None
+    return SiteMiss(np.asarray(rates["sites"], dtype=np.int64), np.asarray(rates["rates"], dtype=np.float64),
+                    float(saved.payload["homozygote_factor"]))
+
+
+def missed_evidence(store, manifest, contig: str, evidence):
+    """``evidence`` (a ContigEvidence or the painting's window evidence) with its genotype likelihoods seen through the
+    observation law's allele-loss channel at the run's site rates (science.shared.observation.MissedLikelihoods): the
+    input of every stage from the founder refit on. Unchanged (the same object) when the contig has no site with a
+    nonzero rate."""
+    from ...science.shared.observation import missed_view
+
+    site = site_miss(store, manifest, contig)
+    if site is None:
+        return evidence
+    rates = site.dense(evidence.likelihoods.shape[1])
+    return replace(evidence, likelihoods=missed_view(evidence.likelihoods, rates, site.homozygote_factor))
 
 
 def _priors_identity(store, manifest) -> str:
@@ -269,6 +349,8 @@ def expected(
     tie sources or gain histogram, or (contig None) the run's priors."""
     if product == "priors":
         return Reader(_priors_identity(store, manifest), product, key=PRIORS)
+    if product == "miss_fit":
+        return Reader(_miss_identity(store, manifest), product, key=MISS_FIT)
     if contig is None or contig not in manifest["contigs"]:
         raise InputError("refit reader requires a bound contig")
     if product not in _PRODUCT_KEYS:
@@ -284,8 +366,9 @@ def expected(
         payload_identity=payload_identity,
         ties=ties,
         numerical_policy=policy,
-        priors_identity="" if product == "histogram" else _priors_identity(store, manifest),
-        product="histogram" if product == "histogram" else "refit",
+        priors_identity="" if product in ("histogram", "miss_profile") else _priors_identity(store, manifest),
+        miss_identity="" if product == "miss_profile" else _miss_identity(store, manifest),
+        product=product if product in ("histogram", "miss_profile") else "refit",
     )
     return Reader(expected_identity, product, key=_PRODUCT_KEYS[product])
 
@@ -301,7 +384,7 @@ def result_reader(
     """Request the published product, attaching painted panels to a complete refit when requested."""
     if product not in _PRODUCT_KEYS:
         raise InputError(f"unsupported refit reader product {product!r}")
-    file = store.run if product == "priors" else store.contig(contig)
+    file = store.run if product in _RUN_PRODUCTS else store.contig(contig)
     if not file.has(_PRODUCT_KEYS[product]):
         return None
     request = expected(store, manifest, product=product, contig=contig)

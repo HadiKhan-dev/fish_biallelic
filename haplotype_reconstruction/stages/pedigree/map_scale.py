@@ -241,6 +241,8 @@ def _frame_evidence(store, manifest, contig, identity, contamination):
 
     # The frame builders gather the needed samples and sites through the same evidence
     # adapter as painting. Keep coded GLs coded until those gathers.
+    from ..refit import records as refit_records
+
     evidence = evidence_records.load(store.contig(contig), expected_identity=identity)
     if contamination is not None:
         # The graph already derived the decision identity. The owning stage applies its
@@ -250,10 +252,12 @@ def _frame_evidence(store, manifest, contig, identity, contamination):
             raise InvariantError("the run's contamination decision is not published")
         require_schema(saved.payload, contamination_records.SCHEMA)
         if not np.any(saved.payload["flagged"]):
-            return evidence, ()
-    return contamination_stage.corrected_evidence_with_rows(
+            # 4.34: the observation law from the refit on (the site allele-loss channel; bound through the repaint)
+            return refit_records.missed_evidence(store, manifest, contig, evidence), ()
+    evidence, corrected = contamination_stage.corrected_evidence_with_rows(
         store, manifest, contig, evidence, evidence_identity=identity
     )
+    return refit_records.missed_evidence(store, manifest, contig, evidence), corrected
 
 
 def _contig_reads(store, manifest, contig: str, context: tuple, *,

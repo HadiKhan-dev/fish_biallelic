@@ -122,6 +122,8 @@ OVERLOADS = {
             types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
             types.float64,
+            _F1,
+            types.float64,
         ),
     ),
     "read_source_kernels._backward": tuple(

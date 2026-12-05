@@ -1,0 +1,756 @@
+"""The site allele-loss rate m_j, estimated after the painting from held-out copying structure (4.34; lab434m M3-M5,
+code review rev434a).
+
+The observation law's miss channel (science.shared.observation) needs each site's signed rate m_j: ALT loss (m > 0,
+L_m(1) = (1 - m) L(1) + m L(0)) or REF loss (m < 0, the same law with the allele labels exchanged). Before founders
+exist it is not identifiable (a site with lost evidence of one allele is an ordinary site of another dosage law), so it
+is estimated after the painting, from the copying structure that the painting has found, and read from the founder
+refit on. Every class runs in both allele directions with the two directions sharing one prior share and one rate law,
+so the estimator is equivariant under swapping the allele labels (REF/ALT counts, likelihoods 0 <-> 2, the cohort law
+and the panel alleles): a swapped input swaps every direction and gives the same rates with their signs reversed.
+
+Sites. Only the painting's selected marker columns are rated (the sites the painting reads, where it predicts the
+latent dosages the redraw law needs); every other panel column keeps m = 0.
+
+Carriers, held out. A site's carriers are its leave-one-site-out carriers, computed in the fine painting's own decode
+(painting.held_out; ComponentPainting.held_out_labels): the singleton named pair whose faithful posterior mass at the
+site's bin, without the site's evidence, reaches the painting's release gate (unique, the gate being at least 1/2). Its
+own reads never decide who carries which founder there, and every site's profile, the input of the run's share fit, is
+held out alike. Held out conditional on the run's fitted inputs: the copying model, the design effects, the tempering
+corrections, the calibration's reference law and read setup, the panel and the start alleles were fitted with every
+site, and that dependence remains.
+
+Cell laws, the deployed read model. Each carrier cell is scored on its REF/ALT counts (r, a) under the library read
+model the evidence stage fitted and from which the genotype likelihoods were made (science.evidence.likelihoods: per
+library hom error e, heterozygote ALT mean h and the heterozygote's beta-binomial inverse concentration k), so the
+ordinary class's cell likelihood is the deployed L up to a per-cell constant (the binomial coefficient and the
+normalisation, common to every class), and the misread d and the outlier redraw eps (latent cohort law q) are the
+painting's, as the refit applies them: (1 - eps) (K_d lambda)(g) + eps sum_g' q(g') lambda(g'). The site classes,
+each graded class in both allele directions:
+    ordinary          lambda = the deployed law;
+    allele loss at m  the observation law's channel of lambda (the lost branch is the read model's own law of the
+                      surviving allele's homozygote, the lost allele's homozygote at m f, f = 0): ALT loss
+                      lambda_m(1) = (1 - m) lambda(1) + m lambda(0), REF loss lambda_m(1) = (1 - m) lambda(1) +
+                      m lambda(2);
+    conversion at c   one allele's reads read as the other at a site rate c in every genotype: REF -> ALT moves the
+                      ALT means e -> e + (1 - e) c, h -> h + (1 - h) c and a hom-ALT cell's REF mean e -> e (1 - c);
+                      ALT -> REF the mirror image (a hom-ALT cell's REF mean e -> e + (1 - e) c, h -> h (1 - c), a
+                      hom-REF cell's ALT mean e -> e (1 - c));
+    site misfit at d' a site-specific redraw against the cohort law: (1 - d') lambda(g) + d' sum_g' q(g') lambda(g')
+                      (direction-free);
+    balance shift b   the heterozygote's ALT mean is the site's b (an ALT deficit) or 1 - b (a REF deficit) instead of
+                      the library's h (k kept).
+For every class, direction and rate on its grid the site's founder alleles (all rows, binary) are refitted by
+coordinate ascent to convergence (single-row flips strictly raising the profile, guard MISS_ALLELE_SWEEPS, from the
+painting panel's alleles, an uncalled one started at the site's majority allele under the latent cohort law:
+_start_alleles) on the same cells.
+
+Run (fit_site_classes): a site mixture whose components are the ordinary law, ALT loss and REF loss at one rate m1 of
+the loss grid (the two sharing one share), and every rate of the conversion (both directions sharing each rate's
+share), misfit and balance (b and 1 - b sharing one share) grids, so a graded class's site likelihood is a marginal
+over its rates, never a per-site maximum (a maximum would give the graded classes a per-site bonus the one-rate loss
+class lacks). The shares are at their maximum likelihood (the concave share likelihood maximised by a log-barrier Newton
+path over the share groups, deterministic, until a plain EM update moves no share by more than MISS_SHARE_TOLERANCE:
+_shares) for every m1, and the m1 of the largest total log likelihood is kept. A site is hard in a direction when its
+normalized weight of that direction's loss component is at least RELEASE_POSTERIOR (against every component); its rate
+is its best rate of that direction on the evaluated grid, signed by the direction. Every other site keeps m = 0. The
+other classes only keep their sites out of the loss classes: they are not site-QC signals and change nothing else. A
+further class is one more block of the component table (_component_table).
+
+Method: docs/methods/refit.md#fr09
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+from numba import prange, types
+
+from ...core.errors import InvariantError
+from ...core.kernels import kernel
+from ..shared.cohort import gather_laws, painting_cohort
+from ..shared.observation import misread_unordered, miss_unordered
+from ..shared.parameters import HOMOZYGOTE_MISS_FACTOR, RELEASE_POSTERIOR
+from .parameters import (
+    MISS_ALLELE_SWEEPS,
+    MISS_BALANCE_GRID,
+    MISS_CONVERSION_GRID,
+    MISS_COUNT_TABLE_DEPTH,
+    MISS_LOG_FLOOR,
+    MISS_MISFIT_GRID,
+    MISS_RATE_GRID,
+    MISS_SHARE_CHUNK,
+    MISS_SHARE_ITERATIONS,
+    MISS_SHARE_START,
+    MISS_SHARE_TOLERANCE,
+    MISS_SITE_TILE,
+)
+
+__all__ = ["CLASSES", "CountLaw", "held_out_carriers", "site_profiles", "SiteProfiles",
+           "SiteClasses", "fit_site_classes", "site_rates", "class_weights"]
+
+CLASSES = ("ordinary", "loss", "conversion", "misfit", "balance")
+"""The site classes (each graded class in both allele directions), in the component table's block order
+(_component_table)."""
+
+_F = types.float64
+_I = types.int64
+_F1 = types.Array(_F, 1, "C")
+_F2 = types.Array(_F, 2, "C")
+_F4 = types.Array(_F, 4, "C")
+_COUNT_SIGNATURES = tuple(
+    (counts, types.Array(_F, 3, "C"), types.Array(types.boolean, 2, "C"), types.Array(_I, 2, "C"),
+     types.Array(_I, 2, "C"), types.Array(types.int8, 2, "C"), types.Array(types.int8, 2, "C"),
+     types.Array(types.boolean, 1, "C"), _F1, _F1, _F4, _F, _F, _F, _F,
+     _F1, _F1, _F1, _F1, _I, _F1, _F2, _F2, _F2, _F2, _F2, _F2, _F2)
+    for counts in (types.Array(types.int32, 3, "C"), types.Array(types.int32, 3, "C", readonly=True)))
+
+
+@dataclass(frozen=True)
+class SiteProfiles:
+    """One contig's profile tables: evidence site indices int64[S] (ascending), scored cells int64[S], and the profile
+    log likelihoods of the ordinary class float64[S] and of each graded class and direction float64[S, G]: ALT loss and
+    REF loss on ``loss_grid``, REF -> ALT and ALT -> REF conversion on ``conversion_grid``, site misfit on
+    ``misfit_grid``, an ALT deficit (heterozygote ALT mean b) and a REF deficit (1 - b) on ``balance_grid``."""
+
+    sites: np.ndarray
+    cells: np.ndarray
+    ordinary: np.ndarray
+    alt_loss: np.ndarray
+    ref_loss: np.ndarray
+    ref_to_alt: np.ndarray
+    alt_to_ref: np.ndarray
+    misfit: np.ndarray
+    alt_deficit: np.ndarray
+    ref_deficit: np.ndarray
+    loss_grid: np.ndarray
+    conversion_grid: np.ndarray
+    misfit_grid: np.ndarray
+    balance_grid: np.ndarray
+
+
+PROFILE_TABLES = ("ordinary", "alt_loss", "ref_loss", "ref_to_alt", "alt_to_ref", "misfit", "alt_deficit",
+                  "ref_deficit")
+"""SiteProfiles' per-site table fields, in _count_profiles' model order."""
+
+
+@dataclass(frozen=True)
+class SiteClasses:
+    """The run's site-class mixture: the loss classes' rate m1 (a value of its grid), the class shares (CLASSES order,
+    each the sum of its components' over both directions), the total log likelihood, the eligible sites, the hard
+    sites (normalized weight of one direction's loss component >= RELEASE_POSTERIOR), the sites whose normalized weight
+    of each class is at least one half (CLASSES order), the share fit's Newton steps, the component shares
+    (_component_table order), the hard sites per direction (ALT loss, REF loss), and the chosen fit's simplex KKT gap
+    (per site; 0 at the maximum) and whether any m1's fit reached the Newton-step guard (_shares)."""
+
+    hard_rate: float
+    shares: tuple[float, ...]
+    log_likelihood: float
+    eligible_sites: int
+    hard_sites: int
+    class_sites: tuple[int, ...]
+    iterations: int
+    component_shares: tuple[float, ...] = ()
+    direction_sites: tuple[int, int] = (0, 0)
+    kkt_gap: float = 0.0
+    capped: bool = False
+
+
+def held_out_carriers(painting) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Per component of ``painting`` (the fine painting): (evidence columns int64[S] of its selected sites, first and
+    second carrier rows int64[N, S], -1 where none), each site's leave-one-site-out carriers
+    (ComponentPainting.held_out_labels: the singleton named pair whose posterior mass without the site's evidence
+    reaches the release gate at the site's bin; painting.held_out)."""
+    out = []
+    for component in painting.components:
+        selected = np.asarray(component.states.site_indices, dtype=np.int64)
+        columns = np.asarray(component.panel.site_indices(), dtype=np.int64)[selected]
+        if not len(selected):
+            n_samples = int(component.labels.shape[0])
+            empty = np.empty((n_samples, 0), dtype=np.int64)
+            out.append((columns, empty, empty.copy()))
+            continue
+        labels = np.asarray(component.held_out_labels(), dtype=np.int64)
+        both = (labels[:, 0] >= 0) & (labels[:, 1] >= 0)
+        out.append((columns, np.where(both, labels[:, 0], -1), np.where(both, labels[:, 1], -1)))
+    return out
+
+
+@kernel(overloads=((_F2, _F, _F4),), cache=True, parallel=True, nogil=True)
+def _het_tables(means, inverse, out):
+    """out[t, n, :, j]: the heterozygote beta-binomial prefix sums of science.evidence.read_model.emission.prefix (rows
+    log(m + i k), log(1 - m + i k), log1p(i k) summed over i < j) at mean ``means[t, n]``, in its evaluation order."""
+    tables, samples = means.shape
+    depth = out.shape[3] - 1
+    for item in prange(tables * samples):
+        t, n = item // samples, item % samples
+        mean = means[t, n]
+        out[t, n, 0, 0] = 0.0
+        out[t, n, 1, 0] = 0.0
+        out[t, n, 2, 0] = 0.0
+        for j in range(depth):
+            shift = j * inverse
+            out[t, n, 0, j + 1] = out[t, n, 0, j] + math.log(mean + shift)
+            out[t, n, 1, j + 1] = out[t, n, 1, j] + math.log(1.0 - mean + shift)
+            out[t, n, 2, j + 1] = out[t, n, 2, j] + math.log1p(shift)
+
+
+@kernel(overloads=((_F4, _I, _I, _I, _I, _F, _F),), cache=True, inline="always", nogil=True)
+def _prefix_at(tables, t, n, row, count, mean, inverse):
+    """Row ``row`` of the prefix table ``tables[t, n]`` at ``count`` (_het_tables), continued past the table's depth
+    term by term in the same order."""
+    cap = tables.shape[3] - 1
+    if count <= cap:
+        return tables[t, n, row, count]
+    value = tables[t, n, row, cap]
+    for i in range(cap, count):
+        shift = i * inverse
+        if row == 0:
+            value += math.log(mean + shift)
+        elif row == 1:
+            value += math.log(1.0 - mean + shift)
+        else:
+            value += math.log1p(shift)
+    return value
+
+
+@kernel(overloads=((_F4, _I, _I, _F, _F, _I, _I),), cache=True, inline="always", nogil=True)
+def _het_log(tables, t, n, mean, inverse, alt, ref):
+    """The heterozygote's log count likelihood with the binomial coefficient omitted (cell_probabilities' l1)."""
+    return (_prefix_at(tables, t, n, 0, alt, mean, inverse) + _prefix_at(tables, t, n, 1, ref, mean, inverse)
+            - _prefix_at(tables, t, n, 2, alt + ref, mean, inverse))
+
+
+@kernel(overloads=_COUNT_SIGNATURES, cache=True, parallel=True, nogil=True)
+def _count_profiles(counts, laws, scored, first, second, start, alternate, balanced, error, het, tables, inverse,
+                    epsilon, misread, homozygote_factor, loss_grid, conversion_grid, misfit_grid, balance_grid,
+                    sweeps, ordinary, alt_loss, ref_loss, ref_to_alt, alt_to_ref, misfit, alt_deficit, ref_deficit):
+    """The profile log likelihoods of every class, direction and rate at every site of a tile (module docstring), in
+    parallel over sites. ``counts`` int32[N, T, 2] REF/ALT; ``tables`` the heterozygote prefix tables: [0] the library
+    means, [1 + i] REF -> ALT conversion rate i's, [1 + Gc + i] ALT -> REF rate i's, [1 + 2 Gc + i] balance value b_i,
+    [1 + 2 Gc + Gb + i] 1 - b_i. Model order: ordinary, ALT loss, REF loss, REF -> ALT, ALT -> REF, misfit, ALT deficit,
+    REF deficit. ``start`` int8[K, T] the search's start alleles; at a ``balanced`` site (bool[T]) the search also
+    starts from ``alternate`` (the uncalled alleles at the other allele) and the larger of the two profiles is kept
+    (_start_alleles: the two starts exchange under swapping REF and ALT)."""
+    n_samples, n_sites, _ = counts.shape
+    n_rows = start.shape[0]
+    g_loss, g_conv, g_mis, g_bal = len(loss_grid), len(conversion_grid), len(misfit_grid), len(balance_grid)
+    models = 1 + 2 * g_loss + 2 * g_conv + g_mis + 2 * g_bal
+    keep = 1.0 - epsilon
+    for s in prange(n_sites):
+        cells = 0
+        for n in range(n_samples):
+            if scored[n, s]:
+                cells += 1
+        if cells == 0:
+            ordinary[s] = 0.0
+            for i in range(g_loss):
+                alt_loss[s, i] = 0.0
+                ref_loss[s, i] = 0.0
+            for i in range(g_conv):
+                ref_to_alt[s, i] = 0.0
+                alt_to_ref[s, i] = 0.0
+            for i in range(g_mis):
+                misfit[s, i] = 0.0
+            for i in range(g_bal):
+                alt_deficit[s, i] = 0.0
+                ref_deficit[s, i] = 0.0
+            continue
+        index = np.empty(cells, dtype=np.int64)
+        k = 0
+        for n in range(n_samples):
+            if scored[n, s]:
+                index[k] = n
+                k += 1
+        # every cell's unnormalised count likelihoods, on one per-cell scale shared by every class
+        base = np.empty((cells, 3))
+        converted = np.empty((cells, 2 * g_conv, 3))
+        shifted = np.empty((cells, 2 * g_bal))
+        scale = np.empty(cells)
+        lc = np.empty((2 * g_conv, 3))
+        lb = np.empty(2 * g_bal)
+        for c in range(cells):
+            n = index[c]
+            ref = np.int64(counts[n, s, 0])
+            alt = np.int64(counts[n, s, 1])
+            e = error[n]
+            h = het[n]
+            l0 = alt * math.log(e) + ref * math.log1p(-e)
+            l1 = _het_log(tables, 0, n, h, inverse, alt, ref)
+            l2 = ref * math.log(e) + alt * math.log1p(-e)
+            top = max(l0, max(l1, l2))
+            for i in range(g_conv):
+                rate = conversion_grid[i]
+                up = e + (1.0 - e) * rate
+                down = e * (1.0 - rate)
+                # REF -> ALT: ALT means rise at hom-REF and het cells, a hom-ALT cell's REF mean falls
+                lc[i, 0] = alt * math.log(up) + ref * math.log1p(-up)
+                lc[i, 1] = _het_log(tables, 1 + i, n, h + (1.0 - h) * rate, inverse, alt, ref)
+                lc[i, 2] = ref * math.log(down) + alt * math.log1p(-down)
+                # ALT -> REF: the mirror image
+                lc[g_conv + i, 0] = alt * math.log(down) + ref * math.log1p(-down)
+                lc[g_conv + i, 1] = _het_log(tables, 1 + g_conv + i, n, h * (1.0 - rate), inverse, alt, ref)
+                lc[g_conv + i, 2] = ref * math.log(up) + alt * math.log1p(-up)
+                top = max(top, max(lc[i, 0], max(lc[i, 1], lc[i, 2])))
+                top = max(top, max(lc[g_conv + i, 0], max(lc[g_conv + i, 1], lc[g_conv + i, 2])))
+            for i in range(g_bal):
+                lb[i] = _het_log(tables, 1 + 2 * g_conv + i, n, balance_grid[i], inverse, alt, ref)
+                lb[g_bal + i] = _het_log(tables, 1 + 2 * g_conv + g_bal + i, n, 1.0 - balance_grid[i], inverse,
+                                         alt, ref)
+                top = max(top, max(lb[i], lb[g_bal + i]))
+            scale[c] = top
+            base[c, 0] = math.exp(l0 - top)
+            base[c, 1] = math.exp(l1 - top)
+            base[c, 2] = math.exp(l2 - top)
+            for i in range(2 * g_conv):
+                for g in range(3):
+                    converted[c, i, g] = math.exp(lc[i, g] - top)
+            for i in range(2 * g_bal):
+                shifted[c, i] = math.exp(lb[i] - top)
+        table = np.empty((cells, 3))
+        alleles = np.empty(n_rows, dtype=np.int64)
+        for t in range(models):
+            for c in range(cells):
+                n = index[c]
+                q0 = laws[n, s, 0]
+                q2 = laws[n, s, 1]
+                q1 = max(0.0, (1.0 - q0) - q2)
+                x0, x1, x2 = base[c, 0], base[c, 1], base[c, 2]
+                if t == 0:
+                    pass
+                elif t <= 2 * g_loss:
+                    # the observation law's channel at the signed rate: ALT loss, then REF loss
+                    signed = loss_grid[t - 1] if t <= g_loss else -loss_grid[t - 1 - g_loss]
+                    x0, x1, x2 = miss_unordered(x0, x1, x2, signed, homozygote_factor)
+                elif t <= 2 * g_loss + 2 * g_conv:
+                    i = t - 1 - 2 * g_loss
+                    x0, x1, x2 = converted[c, i, 0], converted[c, i, 1], converted[c, i, 2]
+                elif t <= 2 * g_loss + 2 * g_conv + g_mis:
+                    rate = misfit_grid[t - 1 - 2 * g_loss - 2 * g_conv]
+                    drawn = rate * (q0 * x0 + q1 * x1 + q2 * x2)
+                    x0, x1, x2 = (1.0 - rate) * x0 + drawn, (1.0 - rate) * x1 + drawn, (1.0 - rate) * x2 + drawn
+                else:
+                    x1 = shifted[c, t - 1 - 2 * g_loss - 2 * g_conv - g_mis]
+                redraw = epsilon * (q0 * x0 + q1 * x1 + q2 * x2)
+                y0, y1, y2 = misread_unordered(x0, x1, x2, misread)
+                table[c, 0] = scale[c] + math.log(max(keep * y0 + redraw, MISS_LOG_FLOOR))
+                table[c, 1] = scale[c] + math.log(max(keep * y1 + redraw, MISS_LOG_FLOOR))
+                table[c, 2] = scale[c] + math.log(max(keep * y2 + redraw, MISS_LOG_FLOOR))
+            best_total = -np.inf
+            for attempt in range(2 if balanced[s] else 1):
+                for r in range(n_rows):
+                    alleles[r] = start[r, s] if attempt == 0 else alternate[r, s]
+                for _ in range(sweeps):
+                    changed = False
+                    for row in range(n_rows):
+                        delta = 0.0
+                        involved = False
+                        for c in range(cells):
+                            n = index[c]
+                            a = first[n, s]
+                            b = second[n, s]
+                            if a != row and b != row:
+                                continue
+                            involved = True
+                            old = alleles[a] + alleles[b]
+                            flip = 1 - 2 * alleles[row]          # +1 REF -> ALT, -1 ALT -> REF
+                            new = old + flip * ((a == row) + (b == row))
+                            delta += table[c, new] - table[c, old]
+                        if involved and delta > 0.0:              # strictly better: the ascent cannot cycle
+                            alleles[row] = 1 - alleles[row]
+                            changed = True
+                    if not changed:
+                        break
+                total = 0.0
+                for c in range(cells):
+                    n = index[c]
+                    total += table[c, alleles[first[n, s]] + alleles[second[n, s]]]
+                best_total = max(best_total, total)
+            total = best_total
+            if t == 0:
+                ordinary[s] = total
+            elif t <= g_loss:
+                alt_loss[s, t - 1] = total
+            elif t <= 2 * g_loss:
+                ref_loss[s, t - 1 - g_loss] = total
+            elif t <= 2 * g_loss + g_conv:
+                ref_to_alt[s, t - 1 - 2 * g_loss] = total
+            elif t <= 2 * g_loss + 2 * g_conv:
+                alt_to_ref[s, t - 1 - 2 * g_loss - g_conv] = total
+            elif t <= 2 * g_loss + 2 * g_conv + g_mis:
+                misfit[s, t - 1 - 2 * g_loss - 2 * g_conv] = total
+            elif t <= 2 * g_loss + 2 * g_conv + g_mis + g_bal:
+                alt_deficit[s, t - 1 - 2 * g_loss - 2 * g_conv - g_mis] = total
+            else:
+                ref_deficit[s, t - 1 - 2 * g_loss - 2 * g_conv - g_mis - g_bal] = total
+
+
+def _dense_counts(evidence) -> np.ndarray:
+    counts = evidence.counts
+    if counts is None:
+        raise ValueError("the site allele-loss profile requires the evidence's read counts")
+    counts = counts if isinstance(counts, np.ndarray) else counts.materialise()
+    return np.ascontiguousarray(counts, dtype=np.int32)
+
+
+def _dense_observed(evidence) -> np.ndarray:
+    observed = evidence.observed
+    observed = observed if isinstance(observed, np.ndarray) else observed.materialise()
+    return np.asarray(observed, dtype=np.bool_)
+
+
+class CountLaw:
+    """A contig's counts, observation flags, latent cohort law and deployed read law (the heterozygote prefix tables)
+    for site_profiles."""
+
+    def __init__(self, painting, evidence, error, heterozygote, inverse, epsilon, misread):
+        self.counts = _dense_counts(evidence)
+        self.observed = _dense_observed(evidence.founder_view())
+        self.cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
+        self.grids = [np.ascontiguousarray(g, dtype=np.float64)
+                      for g in (MISS_RATE_GRID, MISS_CONVERSION_GRID, MISS_MISFIT_GRID, MISS_BALANCE_GRID)]
+        _, conversion_grid, _, balance_grid = self.grids
+        self.epsilon = float(painting.robustness_epsilon if epsilon is None else epsilon)
+        self.misread = float(painting.allele_misread if misread is None else misread)
+        self.error = np.ascontiguousarray(error, dtype=np.float64)
+        self.heterozygote = np.ascontiguousarray(heterozygote, dtype=np.float64)
+        self.inverse = float(inverse)
+        h = self.heterozygote
+        # heterozygote prefix tables: the library means, each conversion rate's in both directions, each balance
+        # value's and its mirror's (_count_profiles)
+        means = np.vstack([h[None, :]] + [(h + (1.0 - h) * c)[None, :] for c in conversion_grid]
+                          + [(h * (1.0 - c))[None, :] for c in conversion_grid]
+                          + [np.full((1, len(h)), b) for b in balance_grid]
+                          + [np.full((1, len(h)), 1.0 - b) for b in balance_grid])
+        depth = int(min(MISS_COUNT_TABLE_DEPTH, int(self.counts.sum(axis=2).max(initial=0))))
+        self.tables = np.empty((means.shape[0], means.shape[1], 3, depth + 1))
+        _het_tables(np.ascontiguousarray(means), self.inverse, self.tables)
+
+    def readable(self, tile):
+        """(bool[N, T] the tile's observed cells with reads, int32[N, T, 2] its counts, float64[N, T, 2] its latent
+        cohort laws) at the evidence columns ``tile``."""
+        tile_counts = np.ascontiguousarray(self.counts[:, tile])
+        laws = np.ascontiguousarray(gather_laws(self.cohort, tile), dtype=np.float64)
+        return self.observed[:, tile] & (tile_counts.sum(axis=2) > 0), tile_counts, laws
+
+
+def _start_alleles(released: np.ndarray, laws: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(start int8[K, T], alternate int8[K, T], balanced bool[T]): the founder search's start alleles, the panel's
+    released alleles, an uncalled one (-1) set to the site's majority allele under the latent cohort law ``laws``
+    float64[N, T, 2] (P(0), P(2) per sample): the sign of sum_n (P(2) - P(0)), the signed difference of the two
+    homozygotes (ALT above zero, REF below). At an exactly balanced site with an uncalled allele both complementary
+    starts are searched (``alternate``: the uncalled alleles at ALT) and the better profile kept (_count_profiles). A
+    rule of the data, not of the labels: swapping REF and ALT negates the sum term by term, swaps the start and
+    exchanges the two balanced starts."""
+    q0, q2 = laws[..., 0], laws[..., 1]
+    difference = np.sum(q2 - q0, axis=0)
+    majority = (difference > 0.0).astype(np.int8)
+    uncalled = released < 0
+    start = np.ascontiguousarray(np.where(uncalled, majority[None, :], released), dtype=np.int8)
+    balanced = np.ascontiguousarray((difference == 0.0) & uncalled.any(axis=0))
+    alternate = np.ascontiguousarray(np.where(uncalled & balanced[None, :], 1, start), dtype=np.int8)
+    return start, alternate, balanced
+
+
+def site_profiles(painting, carriers, evidence, error, heterozygote, inverse, *, epsilon=None, misread=None,
+                  sweeps: int = MISS_ALLELE_SWEEPS, homozygote_factor: float = HOMOZYGOTE_MISS_FACTOR,
+                  law: CountLaw | None = None) -> SiteProfiles:
+    """One contig's profile tables over the sites of ``carriers`` (module docstring): per component of ``painting``
+    (evidence columns int64[S] among its selected sites, first and second carrier rows int64[N, S], -1 where not
+    released; held_out_carriers). ``evidence``: the contig's evidence with its read counts (its founder
+    view's observations are read); ``error``, ``heterozygote`` float64[N] and ``inverse``: the deployed library read
+    model (ReadModelFit.error_and_heterozygote, heterozygote_inverse_concentration); ``epsilon`` and ``misread``: the
+    painting's (default)."""
+    law = law or CountLaw(painting, evidence, error, heterozygote, inverse, epsilon, misread)
+    loss_grid, conversion_grid, misfit_grid, balance_grid = law.grids
+    widths = (1, len(loss_grid), len(loss_grid), len(conversion_grid), len(conversion_grid), len(misfit_grid),
+              len(balance_grid), len(balance_grid))
+    parts = []
+    for component, (columns, first, second) in zip(painting.components, carriers, strict=True):
+        if not len(columns):
+            continue
+        selected = np.asarray(component.states.site_indices, dtype=np.int64)
+        own = np.asarray(component.panel.site_indices(), dtype=np.int64)[selected]
+        released = np.asarray(component.panel.released)[:, selected[np.searchsorted(own, columns)]]
+        out = [np.empty(len(columns)) if w == 1 and i == 0 else np.empty((len(columns), w))
+               for i, w in enumerate(widths)]
+        cells = np.empty(len(columns), dtype=np.int64)
+        # site tiles bound the gathered counts and laws (dimension-only: no value depends on the tile)
+        for left in range(0, len(columns), MISS_SITE_TILE):
+            right = min(len(columns), left + MISS_SITE_TILE)
+            readable, tile_counts, laws = law.readable(columns[left:right])
+            scored = np.ascontiguousarray(readable & (first[:, left:right] >= 0) & (second[:, left:right] >= 0))
+            start, alternate, balanced = _start_alleles(released[:, left:right], laws)
+            _count_profiles(tile_counts, laws, scored, np.ascontiguousarray(first[:, left:right]),
+                            np.ascontiguousarray(second[:, left:right]), start, alternate, balanced,
+                            law.error, law.heterozygote, law.tables, law.inverse, law.epsilon, law.misread,
+                            float(homozygote_factor), *law.grids, int(sweeps), *(array[left:right] for array in out))
+            cells[left:right] = scored.sum(axis=0)
+        parts.append((columns, cells, *out))
+    if not parts:
+        empty = [np.zeros(0) if i == 0 else np.zeros((0, w)) for i, w in enumerate(widths)]
+        return SiteProfiles(np.zeros(0, np.int64), np.zeros(0, np.int64), *empty, *law.grids)
+    sites = np.concatenate([p[0] for p in parts])
+    order = np.argsort(sites, kind="stable")
+    tables_out = [np.concatenate([p[i] for p in parts])[order] for i in range(1, 2 + len(PROFILE_TABLES))]
+    return SiteProfiles(sites[order], *tables_out, *law.grids)
+
+
+def _component_table(profile: SiteProfiles, eligible: np.ndarray, column: int) -> np.ndarray:
+    """float64[S_eligible, C]: the mixture's components' site log likelihoods, in class order (CLASSES): ordinary; ALT
+    loss and REF loss at the loss grid's rate ``column``; every conversion rate REF -> ALT then ALT -> REF; every
+    misfit rate; every balance value as an ALT deficit then as a REF deficit. A further class is one more block here
+    and in _component_groups."""
+    return np.concatenate((profile.ordinary[eligible, None], profile.alt_loss[eligible, column:column + 1],
+                           profile.ref_loss[eligible, column:column + 1], profile.ref_to_alt[eligible],
+                           profile.alt_to_ref[eligible], profile.misfit[eligible], profile.alt_deficit[eligible],
+                           profile.ref_deficit[eligible]), axis=1)
+
+
+def _component_groups(profile: SiteProfiles) -> tuple[np.ndarray, np.ndarray]:
+    """(int64[C] each component's class (CLASSES index), int64[C] its share group): a component's mirror image under
+    the allele swap shares its group (the two loss directions; each conversion rate's two directions; each balance
+    value's ALT and REF deficits), so the two directions always carry one share between them."""
+    g_conv, g_mis, g_bal = len(profile.conversion_grid), len(profile.misfit_grid), len(profile.balance_grid)
+    classes = np.repeat(np.arange(len(CLASSES), dtype=np.int64), [1, 2, 2 * g_conv, g_mis, 2 * g_bal])
+    conversion = np.tile(np.arange(g_conv), 2)
+    balance = np.tile(np.arange(g_bal), 2)
+    groups = np.concatenate(([0, 1, 1], 2 + conversion, 2 + g_conv + np.arange(g_mis),
+                             2 + g_conv + g_mis + balance)).astype(np.int64)
+    return classes, groups
+
+
+@kernel(overloads=((_F2, _F1, _I, _F2),), cache=True, parallel=True, nogil=True)
+def _share_sums(weights, share, chunk, partial):
+    """partial[b]: chunk b's sums (in site order) of log D_s, of W_sg / D_s (the gradient of the log likelihood, [G])
+    and of W_sg W_sh / D_s^2 (minus its Hessian, upper triangle of [G, G] row-major), D_s = sum_g W_sg x_g; fixed
+    chunks make the totals the same on any thread count."""
+    n_sites, n = weights.shape
+    for b in prange(partial.shape[0]):
+        for k in range(partial.shape[1]):
+            partial[b, k] = 0.0
+        ratio = np.empty(n)
+        for s in range(b * chunk, min(n_sites, (b + 1) * chunk)):
+            mixed = 0.0
+            for g in range(n):
+                mixed += weights[s, g] * share[g]
+            partial[b, 0] += math.log(mixed)
+            for g in range(n):
+                ratio[g] = weights[s, g] / mixed
+                partial[b, 1 + g] += ratio[g]
+            for g in range(n):
+                if ratio[g] != 0.0:
+                    base = 1 + n + g * n
+                    for h in range(g, n):
+                        partial[b, base + h] += ratio[g] * ratio[h]
+
+
+@kernel(overloads=((_F2, _F1, _I, _F1),), cache=True, parallel=True, nogil=True)
+def _share_log_sums(weights, share, chunk, partial):
+    """partial[b]: chunk b's sum (in site order) of log D_s, minus infinity where a D_s is not positive."""
+    n_sites, n = weights.shape
+    for b in prange(partial.shape[0]):
+        total = 0.0
+        for s in range(b * chunk, min(n_sites, (b + 1) * chunk)):
+            mixed = 0.0
+            for g in range(n):
+                mixed += weights[s, g] * share[g]
+            if mixed > 0.0:
+                total += math.log(mixed)
+            else:
+                total = -math.inf
+        partial[b] = total
+
+
+def _group_weights(table: np.ndarray, groups: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(float64[S, G] each site's mean component likelihood per share group, relative to the site's best component;
+    the sites' best log likelihoods [S]; the groups' sizes [G]). With x the group shares, a component's share is
+    x_g / size_g, so the mixture's site likelihood is exp(top_s) sum_g W_sg x_g: the group form is the same mixture."""
+    top = table.max(axis=1)
+    n_groups = int(groups.max()) + 1
+    size = np.bincount(groups, minlength=n_groups).astype(np.float64)
+    weights = np.zeros((len(table), n_groups))
+    for k in range(table.shape[1]):                     # fixed order: the same sums on every run
+        weights[:, groups[k]] += np.exp(table[:, k] - top) / size[groups[k]]
+    return weights, top, size
+
+
+def _shares(table: np.ndarray, groups: np.ndarray | None = None) -> tuple[np.ndarray, float, int, float, bool]:
+    """(the component shares float64[K], the total log likelihood, Newton steps, KKT gap, guard reached) of a mixture whose components have the
+    per-site log likelihoods ``table`` [S, K] and share groups ``groups`` int64[K] (default: each its own; a group's
+    members carry equal shares), at the maximum of the share log likelihood l(x) = sum_s log(sum_g W_sg x_g) over the
+    simplex of the group shares x (_group_weights).
+
+    l is concave, so its maximum is a convex problem (the mixture-weight maximum likelihood; Koenker & Mizera 2014);
+    a simplex EM crawls where shares are small (on b_bc8 it reached its update guard at 20,000 updates per m1 with
+    shares still moving). Solved by a primal log-barrier path: max l(x) + mu sum_g log x_g on the simplex, strictly
+    concave, so each barrier maximiser is unique and does not depend on the start; Newton steps on the G group shares
+    under sum x = 1 (one pass over the sites per step: D, the gradient and the Hessian, _share_sums), each step's
+    length chosen by backtracking on the barrier objective inside the simplex (a step whose increase is below the
+    objective's floating-point resolution taken in full), each centre exact (the Newton step moves no share in
+    floating point), then mu / 10, from mu = S / G and MISS_SHARE_START (each minority group; the first component's group
+    holds the rest). As mu -> 0 the maximisers tend to the maximum of l; where groups cannot be told apart (collinear
+    columns, a flat optimal face) to the face's analytic centre (the tie rule: identical groups end with equal
+    shares). The barrier is taken down until its duality gap G mu is at the objective's floating-point resolution
+    (eps max(1, |l|)), so the result is the maximiser to that resolution with no tolerance of its own. Then the EM's own
+    rule is asserted (a plain EM update from the shares moves no component share by more than MISS_SHARE_TOLERANCE),
+    and the simplex KKT gap (max_g dl/dx_g - x . grad l, per site) and whether the MISS_SHARE_ITERATIONS Newton-step
+    guard was reached are returned with (shares, log likelihood, steps). The line-search constants (sufficient increase 1e-4 of the
+    decrement, halving, 0.99 of the step to the simplex's boundary) and the factor 10 shape the path only: the result
+    is fixed by the stopping rule."""
+    components = table.shape[1]
+    groups = np.arange(components, dtype=np.int64) if groups is None else np.asarray(groups, dtype=np.int64)
+    weights, top, size = _group_weights(table, groups)
+    n_sites, n = weights.shape
+    chunks = max(1, -(-n_sites // MISS_SHARE_CHUNK))
+    partial = np.empty((chunks, 1 + n + n * n))
+    logs = np.empty(chunks)
+    upper = np.triu(np.ones((n, n), dtype=bool), 1)
+
+    def sums(x):
+        _share_sums(weights, x, MISS_SHARE_CHUNK, partial)
+        total = partial.sum(axis=0)
+        curvature = total[1 + n:].reshape(n, n).copy()
+        curvature.T[upper] = curvature[upper]
+        return float(total[0]), total[1:1 + n], curvature
+
+    def log_likelihood(x):
+        _share_log_sums(weights, x, MISS_SHARE_CHUNK, logs)
+        return float(logs.sum())
+
+    eps = float(np.finfo(np.float64).eps)
+    noise_scale = max(64.0, math.sqrt(n_sites)) * eps
+    x = np.full(n, MISS_SHARE_START)
+    x[groups[0]] = 1.0 - MISS_SHARE_START * (n - 1)
+    log_l, gradient, curvature = sums(x)
+    mu = n_sites / n
+    steps = 0
+    while True:
+        prev_noise_step = math.inf
+        while steps < MISS_SHARE_ITERATIONS:              # centre at mu
+            matrix = curvature + np.diag(mu / x ** 2)
+            rhs = gradient + mu / x
+            try:
+                toward = np.linalg.solve(matrix, rhs)
+                ones = np.linalg.solve(matrix, np.ones(n))
+            except np.linalg.LinAlgError:
+                break
+            step = toward - (toward.sum() / ones.sum()) * ones   # Newton step under sum x = 1
+            max_step = float(np.max(np.abs(step)))
+            decrement = float(step @ matrix @ step)
+            barrier = log_l + mu * float(np.log(x).sum())
+            noise = noise_scale * max(1.0, abs(barrier))
+            # every centre exact up to float64 rounding: stop once the Newton step is within 16 ULP of zero
+            # (prevents 1-2 ULP ping-pong) or the quadratic decrement is non-positive
+            if not decrement > 0.0 or not max_step > 16.0 * eps:
+                break
+            shrinking = step < 0
+            first_length = min(1.0, 0.99 * float(np.min(-x[shrinking] / step[shrinking]))) if np.any(shrinking) else 1.0
+            length = first_length
+            accepted = None
+            while length * decrement > noise:             # an increase still above the site-sum noise floor
+                trial = x + length * step
+                trial /= trial.sum()
+                if np.all(trial > 0.0):
+                    value = log_likelihood(trial) + mu * float(np.log(trial).sum())
+                    if value >= barrier + 1e-4 * length * decrement:
+                        accepted = trial
+                        break
+                length *= 0.5
+            if accepted is None:
+                # inside the site-sum floating-point noise floor: take the full Newton step while it keeps
+                # contracting (quadratic convergence hits float64 precision in 1-2 steps without oscillating)
+                if max_step >= 0.5 * prev_noise_step:
+                    break
+                trial = x + first_length * step
+                trial /= trial.sum()
+                if not (np.all(trial > 0.0) and log_likelihood(trial) + mu * float(np.log(trial).sum())
+                        >= barrier - noise):
+                    break
+                prev_noise_step = max_step
+                accepted = trial
+            else:
+                prev_noise_step = math.inf
+            x = accepted
+            log_l, gradient, curvature = sums(x)
+            steps += 1
+        # the barrier's duality gap G mu down to the shifted objective's and Hessian's floating-point resolution
+        scale_bound = max(1.0, abs(log_l), float(np.max(np.diag(curvature))))
+        if steps >= MISS_SHARE_ITERATIONS or n * mu <= eps * scale_bound:
+            break
+        mu /= 10.0
+    capped = steps >= MISS_SHARE_ITERATIONS
+    updated = x * gradient / n_sites                      # the plain EM update from x: the EM's own rule, asserted
+    updated /= updated.sum()
+    moved = float(np.max(np.abs((updated - x) / size)))
+    if not capped and not moved <= MISS_SHARE_TOLERANCE:
+        raise InvariantError(f"share fit ended with an EM move {moved:.3g} above MISS_SHARE_TOLERANCE")
+    kkt = float(np.max(gradient) / n_sites - 1.0)         # max_g dl/dx_g - x . grad l, per site: >= 0, 0 at the maximum
+    return x[groups] / size[groups], log_l + float(top.sum()), steps, kkt, capped
+
+
+def class_weights(table: np.ndarray, share: np.ndarray) -> np.ndarray:
+    """float64[S, K]: each site's normalized component weights under the shares (the mixture's E-step)."""
+    with np.errstate(divide="ignore"):
+        log = table + np.log(share)[None, :]
+    log -= log.max(axis=1, keepdims=True)
+    weights = np.exp(log)
+    return weights / weights.sum(axis=1, keepdims=True)
+
+
+def fit_site_classes(profiles: list[SiteProfiles]) -> tuple[SiteClasses, list[np.ndarray]]:
+    """The run's site mixture over every contig's eligible sites (at least one scored cell) and each contig's
+    normalized loss weights float64[S, 2] (ALT loss, REF loss; 0 at ineligible sites): for every rate m1 of the loss
+    grid the share groups' shares (_shares over _component_table), and the m1 of the largest total log likelihood. A
+    class's weight is the sum of its components'. Deterministic: contigs in the given order."""
+    empty = SiteClasses(0.0, (1.0,) + (0.0,) * (len(CLASSES) - 1), 0.0, 0, 0, (0,) * len(CLASSES), 0)
+    if not profiles:
+        return empty, []
+    loss_grid = profiles[0].loss_grid
+    eligible = [p.cells >= 1 for p in profiles]
+    if not any(np.any(e) for e in eligible):
+        return empty, [np.zeros((len(p.sites), 2)) for p in profiles]
+    classes, groups = _component_groups(profiles[0])
+    starts = np.flatnonzero(np.r_[True, classes[1:] != classes[:-1]])
+    best = None
+    capped = False
+    for column in range(len(loss_grid)):
+        table = np.concatenate([_component_table(p, e, column) for p, e in zip(profiles, eligible, strict=True)])
+        share, total, iterations, kkt, column_capped = _shares(table, groups)
+        capped |= column_capped
+        if best is None or total > best[0]:
+            best = (total, column, share, iterations, kkt)
+    total, column, share, iterations, kkt = best
+    weights_out = []
+    hard = np.zeros(2, dtype=np.int64)
+    class_sites = np.zeros(len(CLASSES), dtype=np.int64)
+    for p, e in zip(profiles, eligible, strict=True):
+        loss = np.zeros((len(p.sites), 2), dtype=np.float64)
+        if np.any(e):
+            components = class_weights(_component_table(p, e, column), share)
+            loss[e] = components[:, 1:3]                    # the ALT-loss and REF-loss components
+            class_sites += (np.add.reduceat(components, starts, axis=1) >= 0.5).sum(axis=0)
+        hard += (loss >= RELEASE_POSTERIOR).sum(axis=0)
+        weights_out.append(loss)
+    class_shares = np.add.reduceat(share, starts)
+    fit = SiteClasses(float(loss_grid[column]), tuple(float(x) for x in class_shares), float(total),
+                      int(sum(int(e.sum()) for e in eligible)), int(hard.sum()), tuple(int(x) for x in class_sites),
+                      iterations, tuple(float(x) for x in share), (int(hard[0]), int(hard[1])), kkt, bool(capped))
+    return fit, weights_out
+
+
+def site_rates(profiles: SiteProfiles, weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(sites int64[M], signed rates float64[M]) of one contig: the hard sites (a direction's normalized loss weight
+    ``weight`` [S, 2] >= RELEASE_POSTERIOR, at least one scored cell) and their best rates of that direction on the
+    evaluated grid, positive for ALT loss and negative for REF loss; every other site has m = 0."""
+    scored = profiles.cells >= 1
+    alt = (weight[:, 0] >= RELEASE_POSTERIOR) & scored
+    ref = (weight[:, 1] >= RELEASE_POSTERIOR) & scored
+    hard = alt | ref
+    if not np.any(hard):
+        return np.zeros(0, np.int64), np.zeros(0, np.float64)
+    grid = profiles.loss_grid
+    rates = np.where(alt, grid[np.argmax(profiles.alt_loss, axis=1)], -grid[np.argmax(profiles.ref_loss, axis=1)])
+    return profiles.sites[hard].astype(np.int64), rates[hard].astype(np.float64)

@@ -17,11 +17,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from numba import types
+from numba import prange, types
 
 from ...contracts.likelihoods import gather_likelihoods, likelihood_window_sites
 from ...contracts.observations import gather_observed
-from ...core.kernels import kernel
+from ...core.kernels import bounded_team, kernel
 
 COHORT_PRIOR = 0.5
 """Pseudo-observations per genotype class, preserving a positive law even with no observations."""
@@ -231,12 +231,53 @@ def dosage_window(source, left: int, right: int) -> np.ndarray:
 
 
 def gather_laws(source, columns, samples=slice(None)):
-    """Read compact dosage laws in the caller's sample and marker order."""
+    """Read compact dosage laws in the caller's sample and marker order. A C-contiguous float32 or float64 array
+    [N, L, D] is gathered at integer marker indices in parallel on the calling thread's Numba team (_gather_into, the
+    same values)."""
     if isinstance(source, np.ndarray):
+        rows = _row_index(source, samples)
+        index = np.asarray(columns)
+        if (rows is not None and source.ndim == 3 and index.ndim == 1 and np.issubdtype(index.dtype, np.integer)
+                and (not len(index) or 0 <= index.min() <= index.max() < source.shape[1])):
+            out = np.empty((len(rows), len(index), source.shape[2]), dtype=source.dtype)
+            with bounded_team(len(rows) * -(-len(index) // LEAVE_ONE_OUT_BLOCK)):
+                _gather_into(source, rows, np.require(index, dtype=np.int64, requirements=("C", "W")), out)
+            return out
         if isinstance(samples, slice):
             return source[samples, columns]
         return source[np.asarray(samples)[:, None], np.asarray(columns)[None, :]]
     return source.gather(samples, columns)
+
+
+def _row_index(source: np.ndarray, samples) -> np.ndarray | None:
+    """int64 row indices of ``samples`` (a slice or a non-negative integer array) into a C-contiguous float32 or
+    float64 array ``source``, or None where the parallel gathers do not apply."""
+    if not (source.dtype in (np.float32, np.float64) and source.flags.c_contiguous):
+        return None
+    if isinstance(samples, slice):
+        return np.arange(len(source), dtype=np.int64)[samples]
+    index = np.asarray(samples)
+    if index.ndim == 1 and np.issubdtype(index.dtype, np.integer) and (
+            not len(index) or 0 <= index.min() <= index.max() < len(source)):
+        return np.require(index, dtype=np.int64, requirements=("C", "W"))
+    return None  # NumPy indexing then wraps or refuses the out-of-range indices as before
+
+
+@kernel(overloads=tuple((types.Array(dtype, 3, "C", readonly=readonly), types.Array(_I, 1, "C"),
+                         types.Array(_I, 1, "C"), types.Array(dtype, 3, "C"))
+                        for dtype in (types.float32, _F) for readonly in (False, True)),
+        cache=True, parallel=True, nogil=True)
+def _gather_into(source, rows, columns, out):
+    """out[i, j] = source[rows[i], columns[j]] in parallel over rows and column blocks."""
+    n, m, depth = out.shape
+    blocks = (m + LEAVE_ONE_OUT_BLOCK - 1) // LEAVE_ONE_OUT_BLOCK
+    for task in prange(n * blocks):
+        i, block = task // blocks, task % blocks
+        r = rows[i]
+        for j in range(block * LEAVE_ONE_OUT_BLOCK, min(m, (block + 1) * LEAVE_ONE_OUT_BLOCK)):
+            c = columns[j]
+            for k in range(depth):
+                out[i, j, k] = source[r, c, k]
 
 
 @dataclass(frozen=True)
@@ -273,8 +314,7 @@ class PaintingCohort:
             if not np.any(found):
                 continue
             use = index[found]
-            own = gather_laws(piece.own, use, samples)
-            predicted = painting_leave_one_out(own, piece.sums[use], len(piece.own))
+            predicted = _leave_one_out_rows(piece.own, piece.sums, samples, use)
             if np.all(found):
                 return predicted
             if result is None:
@@ -298,3 +338,53 @@ def painting_cohort(painting, evidence_positions, evidence_laws):
 def painting_leave_one_out(own: np.ndarray, total: np.ndarray, samples: int) -> np.ndarray:
     """Use the sum of predicted dosage laws at each site to exclude the scored library."""
     return (total - own) / (samples - 1)
+
+
+# Columns per work item of the parallel leave-one-out gather (dimension-only scheduling: no effect on any value).
+LEAVE_ONE_OUT_BLOCK = 4096
+
+
+def _leave_one_out_signatures():
+    out = []
+    for dtype in (types.float32, _F):
+        for readonly_own in (False, True):
+            for readonly_sums in (False, True):
+                out.append((types.Array(dtype, 3, "C", readonly=readonly_own),
+                            types.Array(_F, 2, "C", readonly=readonly_sums), types.Array(_I, 1, "C"),
+                            types.Array(_I, 1, "C"), _F, _F3))
+    return tuple(out)
+
+
+@kernel(overloads=_leave_one_out_signatures(), cache=True, parallel=True, nogil=True)
+def _leave_one_out_into(own, sums, rows, columns, divisor, out):
+    """out[i, j] = (sums[columns[j]] - own[rows[i], columns[j]]) / divisor in float64, in parallel over rows and column
+    blocks: painting_leave_one_out of gather_laws(own, columns, rows), the same operations per value."""
+    n, m, depth = out.shape
+    blocks = (m + LEAVE_ONE_OUT_BLOCK - 1) // LEAVE_ONE_OUT_BLOCK
+    for task in prange(n * blocks):
+        i, block = task // blocks, task % blocks
+        r = rows[i]
+        for j in range(block * LEAVE_ONE_OUT_BLOCK, min(m, (block + 1) * LEAVE_ONE_OUT_BLOCK)):
+            c = columns[j]
+            for k in range(depth):
+                out[i, j, k] = (sums[c, k] - np.float64(own[r, c, k])) / divisor
+
+
+def _leave_one_out_rows(own, sums, samples, columns: np.ndarray) -> np.ndarray:
+    """painting_leave_one_out(gather_laws(own, columns, samples), sums[columns], len(own)): one parallel gather on the
+    calling thread's Numba team (_leave_one_out_into, the same values) for C-contiguous float32 or float64 laws own
+    [N, L, D] and float64 sums [L, D] at a slice or integer index array of samples; any other input takes the NumPy
+    steps."""
+    rows = None
+    if (isinstance(own, np.ndarray) and own.ndim == 3 and isinstance(sums, np.ndarray) and sums.ndim == 2
+            and sums.dtype == np.float64 and sums.flags.c_contiguous and sums.shape == own.shape[1:] and len(own) > 1):
+        rows = _row_index(own, samples)
+    if rows is None:
+        return painting_leave_one_out(gather_laws(own, columns, samples), sums[columns], len(own))
+    columns = np.require(columns, dtype=np.int64, requirements=("C", "W"))
+    if len(columns) and not 0 <= columns.min() <= columns.max() < own.shape[1]:
+        return painting_leave_one_out(gather_laws(own, columns, samples), sums[columns], len(own))
+    out = np.empty((len(rows), len(columns), own.shape[2]))
+    with bounded_team(len(rows) * -(-len(columns) // LEAVE_ONE_OUT_BLOCK)):
+        _leave_one_out_into(own, sums, rows, columns, float(len(own) - 1), out)
+    return out

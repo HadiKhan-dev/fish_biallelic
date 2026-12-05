@@ -16,7 +16,7 @@ from numpy.typing import NDArray
 from haplotype_reconstruction.science.evidence.quality.parameters import SampleQualityParameters
 
 from ..core.ties import TieCounts
-from .likelihoods import CodedLikelihoods
+from .likelihoods import CodedLikelihoods, LikelihoodView
 from .observations import PairArray
 from .roles import freeze_record_arrays, frozen_array, record_field, schema_field
 
@@ -86,7 +86,7 @@ class ContigEvidence:
         object.__setattr__(self, "positions", frozen_array(self.positions, np.int64))
         if self.counts is not None and not isinstance(self.counts, PairArray):
             object.__setattr__(self, "counts", frozen_array(self.counts, np.int32))
-        if not isinstance(self.likelihoods, CodedLikelihoods):
+        if not isinstance(self.likelihoods, (CodedLikelihoods, LikelihoodView)):
             object.__setattr__(self, "likelihoods", frozen_array(self.likelihoods, np.float64))
         if not isinstance(self.observed, PairArray):
             object.__setattr__(self, "observed", frozen_array(self.observed, np.bool_))

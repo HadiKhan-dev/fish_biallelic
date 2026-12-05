@@ -7,9 +7,18 @@ import pytest
 from numpy.testing import assert_allclose
 from scipy.stats import betabinom, binom
 
+from haplotype_reconstruction.contracts.evidence import JointFitDetails, PooledFitDetails, SharedFitDetails
+from haplotype_reconstruction.contracts.likelihoods import gather_likelihoods
+from haplotype_reconstruction.contracts.source import ContigReads
+from haplotype_reconstruction.science.evidence.parameters import EvidenceParameters
+from haplotype_reconstruction.science.evidence.quality.parameters import (
+    SampleQualityParameters,
+    SiteQualityParameters,
+)
 from haplotype_reconstruction.science.evidence.read_model import calibrate as calibration
 from haplotype_reconstruction.science.evidence.read_model import fit
 from haplotype_reconstruction.science.evidence.read_model.parameters import ReadModelParameters
+from haplotype_reconstruction.science.evidence.run import prepare_contig
 from tests.methods.evidence import _builders as eb
 
 
@@ -117,3 +126,199 @@ def test_calibration_retains_usable_candidates_when_a_more_complex_fit_fails(mon
         assert result.complex_fit_failure == "non-finite objective in training fit"
         expected = {fit.BINOMIAL, fit.SAMPLE_BINOMIAL} if failure == "fit_joint" else {fit.BINOMIAL}
         assert set(result.candidates) == expected
+
+
+# Continuous parameter comparisons use rtol >= 1e-9, atol >= 1e-10 (AGENTS 2.6),
+# well above float rounding/involution drift and far below any fitted parameter scale.
+_EQ_RTOL = 1e-9
+_EQ_ATOL = 1e-10
+
+
+def _assert_fit_mirrored(orig: fit.ReadModelFit, swapped: fit.ReadModelFit) -> None:
+    assert orig.name == swapped.name
+    assert orig.success == swapped.success
+    assert_allclose(swapped.error_logit, orig.error_logit, rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    assert_allclose(swapped.balance_logit, -orig.balance_logit, rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    orig_err, orig_het = orig.error_and_heterozygote()
+    swap_err, swap_het = swapped.error_and_heterozygote()
+    assert_allclose(swap_err, orig_err, rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    assert_allclose(swap_het, 1.0 - orig_het, rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    if orig.log_concentration is None:
+        assert swapped.log_concentration is None
+    else:
+        assert swapped.log_concentration is not None
+        assert_allclose(swapped.log_concentration, orig.log_concentration, rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    expected_mixing = np.column_stack((-orig.mixing[:, 0], orig.mixing[:, 1] - orig.mixing[:, 0]))
+    assert_allclose(swapped.mixing, expected_mixing, rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    if isinstance(orig.details, SharedFitDetails):
+        assert isinstance(swapped.details, SharedFitDetails)
+        for s_orig, s_swap in zip(orig.details.fit_diagnostics.starts, swapped.details.fit_diagnostics.starts, strict=True):
+            assert s_orig.failure == s_swap.failure
+            assert s_orig.polish_converged == s_swap.polish_converged
+            assert s_orig.polish_iterations == s_swap.polish_iterations
+            if s_orig.vector is not None:
+                v_orig = np.asarray(s_orig.vector, float)
+                v_swap = np.asarray(s_swap.vector, float)
+                assert_allclose(v_swap[0], v_orig[0], rtol=_EQ_RTOL, atol=_EQ_ATOL)
+                assert_allclose(v_swap[1], -v_orig[1], rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    elif isinstance(orig.details, PooledFitDetails):
+        assert isinstance(swapped.details, PooledFitDetails)
+        assert orig.details.sample_fit_failures == swapped.details.sample_fit_failures
+        assert orig.details.polish_failures == swapped.details.polish_failures
+        assert orig.details.identifiable_sample_effects == swapped.details.identifiable_sample_effects
+        assert_allclose(swapped.details.hyper_mean[0], orig.details.hyper_mean[0], rtol=_EQ_RTOL, atol=_EQ_ATOL)
+        assert_allclose(swapped.details.hyper_mean[1], -orig.details.hyper_mean[1], rtol=_EQ_RTOL, atol=_EQ_ATOL)
+        assert_allclose(swapped.details.hyper_variance, orig.details.hyper_variance, rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    elif isinstance(orig.details, JointFitDetails):
+        assert isinstance(swapped.details, JointFitDetails)
+        assert orig.details.polish_steps == swapped.details.polish_steps
+        assert orig.details.polish_converged == swapped.details.polish_converged
+        assert_allclose(swapped.details.hyper_mean[0], orig.details.hyper_mean[0], rtol=_EQ_RTOL, atol=_EQ_ATOL)
+        assert_allclose(swapped.details.hyper_mean[1], -orig.details.hyper_mean[1], rtol=_EQ_RTOL, atol=_EQ_ATOL)
+        assert_allclose(swapped.details.hyper_variance, orig.details.hyper_variance, rtol=_EQ_RTOL, atol=_EQ_ATOL)
+
+
+@pytest.mark.method_unit("ec17", "ec18", "ec19", "ec20", "ec21")
+def test_calibration_and_prepare_contig_mirror_under_ref_alt_swap(rng):
+    """Calibration fits in the contig's canonical frame and reflects fitted parameters to input coding."""
+    n_samples, n_sites = 12, 600
+    positions = np.cumsum(rng.integers(100, 1000, size=n_sites)).astype(np.int64)
+    freqs = rng.uniform(0.15, 0.85, size=n_sites)
+    genotypes = rng.binomial(2, freqs[None, :], size=(n_samples, n_sites)).astype(np.int8)
+    total = rng.poisson(10.0, size=(n_samples, n_sites))
+    sample_error = np.linspace(0.005, 0.03, n_samples)[:, None]
+    sample_balance = np.linspace(0.41, 0.47, n_samples)[:, None]
+    p_alt = np.where(genotypes == 0, sample_error, np.where(genotypes == 2, 1.0 - sample_error, sample_balance))
+    # Overdisperse heterozygotes via a latent Beta draw so sample_joint improves on sample_binomial.
+    het = genotypes == 1
+    if het.any():
+        kappa = 15.0
+        het_p = rng.beta(sample_balance * kappa, (1.0 - sample_balance) * kappa, size=(n_samples, n_sites))
+        p_alt = np.where(het, het_p, p_alt)
+    alt_reads = rng.binomial(total, p_alt)
+    counts = np.stack((total - alt_reads, alt_reads), axis=2).astype(np.int32)
+    swapped_counts = np.ascontiguousarray(counts[..., ::-1])
+
+    rm_config = ReadModelParameters(fold_window_bp=20_000)
+    model_orig, dec_orig = calibration.calibrate(counts, positions, rm_config, search_alleles_reversed=False)
+    model_swap, dec_swap = calibration.calibrate(swapped_counts, positions, rm_config, search_alleles_reversed=True)
+    assert model_orig is not None and model_swap is not None
+    assert dec_orig.applied and dec_swap.applied
+    assert dec_orig.selected == dec_swap.selected == fit.SAMPLE_JOINT
+    assert dec_orig.fold_observations == dec_swap.fold_observations
+    assert dec_orig.observations_used == dec_swap.observations_used
+    assert set(dec_orig.candidates) == set(dec_swap.candidates) == {
+        fit.BINOMIAL, fit.SAMPLE_BINOMIAL, fit.SAMPLE_JOINT,
+    }
+    for name in dec_orig.candidates:
+        _assert_fit_mirrored(dec_orig.candidates[name], dec_swap.candidates[name])
+    _, _, depth, alt, _, _ = calibration.histograms(counts, positions, rm_config)
+    for name in dec_orig.candidates:
+        ll_orig = fit.log_predictive(dec_orig.candidates[name], depth, alt)
+        ll_swap = fit.log_predictive(dec_swap.candidates[name], depth, depth - alt)
+        assert_allclose(ll_swap, ll_orig, rtol=_EQ_RTOL, atol=_EQ_ATOL)
+
+    sample_ids = tuple(f"s{i:02d}" for i in range(n_samples))
+    ev_config = EvidenceParameters(
+        read_model=rm_config,
+        site_quality=SiteQualityParameters(enabled=False),
+        sample_quality=SampleQualityParameters(enabled=False),
+    )
+    prep_orig = prepare_contig(ContigReads("c1", sample_ids, positions, counts), ev_config, search_alleles_reversed=False)
+    prep_swap = prepare_contig(
+        ContigReads("c1", sample_ids, positions, swapped_counts), ev_config, search_alleles_reversed=True
+    )
+    assert prep_orig.decisions.read_model.selected == prep_swap.decisions.read_model.selected
+    gl_orig = gather_likelihoods(prep_orig.evidence.likelihoods, slice(None))
+    gl_swap = gather_likelihoods(prep_swap.evidence.likelihoods, slice(None))
+    assert_allclose(gl_swap, gl_orig[..., ::-1], rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    assert_allclose(prep_swap.evidence.cohort_frequencies, prep_orig.evidence.cohort_frequencies[..., ::-1],
+                    rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    # Leave-one-out frequencies are stored in float32.
+    assert_allclose(prep_swap.evidence.loo_frequencies, prep_orig.evidence.loo_frequencies[..., ::-1],
+                    rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.method_unit("ec19", "ec20")
+def test_boundary_polish_and_indefinite_hessian_remain_equivariant():
+    """A sample lacking hom-ALT sits on the mixing bound with weak curvature: raw coding flips polish_failures,
+    while canonical-frame calibration keeps identifiability, polish outcomes and mirrored fits exact."""
+    rng = np.random.default_rng(1)
+    positions, counts, _ = eb.simulate_counts(rng, n_samples=8, n_sites=300, depth=6.0, error=0.01, balance=0.45)
+    g0 = rng.binomial(2, 0.15, size=300)
+    g0[g0 == 2] = 1
+    d0 = rng.poisson(4.0, size=300)
+    a0 = rng.binomial(d0, np.choose(g0, (0.005, 0.45, 0.995)))
+    counts[0, :, 1] = a0
+    counts[0, :, 0] = d0 - a0
+    swapped = np.ascontiguousarray(counts[..., ::-1])
+    config = ReadModelParameters(fold_window_bp=10_000)
+
+    _, dec_orig = calibration.calibrate(counts, positions, config, search_alleles_reversed=False)
+    _, dec_raw_swap = calibration.calibrate(swapped, positions, config, search_alleles_reversed=False)
+    _, dec_canon_swap = calibration.calibrate(swapped, positions, config, search_alleles_reversed=True)
+
+    # Confirm the synthetic fixture reproduces a raw-coding polish/curvature boundary asymmetry.
+    raw_orig_pooled = dec_orig.candidates[fit.SAMPLE_BINOMIAL].details
+    raw_swap_pooled = dec_raw_swap.candidates[fit.SAMPLE_BINOMIAL].details
+    assert raw_orig_pooled.polish_failures != raw_swap_pooled.polish_failures
+    assert min(raw_orig_pooled.identifiable_sample_effects) < counts.shape[0]
+
+    assert dec_orig.selected == dec_canon_swap.selected
+    for name in dec_orig.candidates:
+        _assert_fit_mirrored(dec_orig.candidates[name], dec_canon_swap.candidates[name])
+
+    # Boundary-mixing reflection preserves predictive likelihoods without clipping m1 - m0.
+    boundary = fit.ReadModelFit(
+        name=fit.SAMPLE_BINOMIAL,
+        error_logit=np.array([-4.5]),
+        balance_logit=np.array([-0.2]),
+        log_concentration=None,
+        mixing=np.array([[-25.0, 25.0]]),
+        success=True,
+        details=PooledFitDetails(
+            sample_fit_failures=0, polish_failures=0,
+            hyper_mean=np.array([-4.5, -0.2]), hyper_variance=np.array([0.1, 0.1]),
+            identifiable_sample_effects=(1, 1), approximation="diagonal Laplace empirical Bayes",
+        ),
+    )
+    reflected = fit.reflect_fit(boundary)
+    assert_allclose(reflected.mixing, [[25.0, 50.0]], rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    depth = np.array([10, 10, 10], np.int64)
+    alt = np.array([0, 5, 10], np.int64)
+    assert_allclose(fit.log_predictive(reflected, depth, depth - alt), fit.log_predictive(boundary, depth, alt),
+                    rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    roundtrip = fit.reflect_fit(reflected)
+    assert_allclose(roundtrip.balance_logit, boundary.balance_logit, rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    assert_allclose(roundtrip.mixing, boundary.mixing, rtol=_EQ_RTOL, atol=_EQ_ATOL)
+
+
+@pytest.mark.method_unit("ec17", "ec18")
+def test_shared_stationarity_error_diagnostics_mirror_under_ref_alt_swap(monkeypatch):
+    positions = np.arange(1, 21, dtype=np.int64) * 10_000
+    counts = np.full((3, len(positions), 2), 4, dtype=np.int32)
+    config = ReadModelParameters(fold_window_bp=10_000)
+    raw = dict(
+        reason="shared_endpoints_unresolved",
+        starts=[
+            dict(
+                initial=(0.01, 0.35),
+                em_vector=[-4.6, -0.3, -1.0, 0.5],
+                vector=[-4.5, -0.25, -1.2, 0.4],
+                polish_converged=True,
+                polish_iterations=2,
+            )
+        ],
+        pairwise_distances=[],
+        successful_start_indices=(0,),
+        best_successful_start=0,
+        likelihood_tie_nats=1.0,
+    )
+    monkeypatch.setattr(fit, "fit_shared", lambda *args, **kwargs: (_ for _ in ()).throw(fit.SharedStationarityError("unresolved", raw)))
+    model, decision = calibration.calibrate(counts, positions, config, search_alleles_reversed=True)
+    assert model is None and not decision.applied
+    assert decision.shared_fit_warning == "shared_endpoints_unresolved"
+    start = decision.shared_fit_diagnostics.starts[0]
+    assert_allclose(start.initial, (0.01, 0.65), rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    assert_allclose(start.em_vector, (-4.6, 0.3, 1.0, 1.5), rtol=_EQ_RTOL, atol=_EQ_ATOL)
+    assert_allclose(start.vector, (-4.5, 0.25, 1.2, 1.6), rtol=_EQ_RTOL, atol=_EQ_ATOL)

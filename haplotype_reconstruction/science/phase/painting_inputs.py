@@ -2,8 +2,10 @@
 
 tie_boundaries finds the marker boundaries where the painting's track order was set by a tie rather than data: a
 sample whose order is not anchored by a linked parent or by enough children
-releases its phase sets broken there. Coverage is the span of every component in which a sample was painted
-(eligible); recombination decodes meioses inside coverage only. A component without painted sites uses
+releases its phase sets broken there. Inside an abstention gap whose cross-gap orientation is supported (both flanks
+released and distinguishable, a strict ordered continuation, both phase solves agreeing; guarded_gaps) the scan reads
+the painting's decoded classes instead of the abstention. Coverage is the span of every component in which a sample
+was painted (eligible); recombination decodes meioses inside coverage only. A component without painted sites uses
 EMPTY_COMPONENT_BIN_SITES-site bins over its panel positions.
 """
 
@@ -11,7 +13,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from ...contracts.painting import PaintedChunk, coalesce_chunks
+from ...contracts.painting import PaintedChunk, TrackStatus, coalesce_chunks
+from ...core.errors import InvariantError
 from .parameters import EMPTY_COMPONENT_BIN_SITES
 
 
@@ -49,7 +52,99 @@ def _track_changes(before, after, local_keys, bin_index, n_classes, class_of):
     return 1, 1
 
 
-def tie_boundaries(painting, positions, samples, *, map_work=map):
+def _decoded_releases(painted):
+    """(member sets extended by every anchored class's rows, per-state status, label and member id) of the painting's
+    decoded classes: an anchored singleton class is SINGLETON_NAMED, a larger one POOLED_EQUIVALENCE, an unanchored
+    class UNANCHORED_TRAJECTORY and BACKGROUND (state C) BACKGROUND, the last two with no candidate rows."""
+    classes = painted.states.classes
+    anchored = np.any(np.asarray(painted.states.named_alleles) >= 0, axis=1)
+    sets = list(painted.member_sets)
+    index = {rows: i for i, rows in enumerate(sets)}
+    n_states = len(classes) + 1
+    status = np.full(n_states, TrackStatus.BACKGROUND, dtype=np.uint8)
+    labels = np.full(n_states, -1, dtype=np.int32)
+    members = np.zeros(n_states, dtype=np.int32)
+    for state, rows in enumerate(classes):
+        if not anchored[state]:
+            status[state] = TrackStatus.UNANCHORED_TRAJECTORY
+            continue
+        rows = tuple(int(row) for row in rows)
+        if rows not in index:
+            index[rows] = len(sets)
+            sets.append(rows)
+        members[state] = index[rows]
+        status[state] = TrackStatus.SINGLETON_NAMED if len(rows) == 1 else TrackStatus.POOLED_EQUIVALENCE
+        labels[state] = rows[0] if len(rows) == 1 else -1
+    return tuple(sets), status, labels, members
+
+
+def _require_solves(painted, solves):
+    """Refuse anything but the component's two phase solves (default and mirror), each a label path [N, 2, B]: an
+    omitted or extra solve would change which gaps both solves support (4.34 review B #2)."""
+    if solves is None or len(solves) != 2:
+        raise InvariantError("guarded tie boundaries need exactly the default and the mirror phase solves")
+    shape = np.asarray(painted.status).shape
+    for labels in solves:
+        if np.shape(labels) != shape:
+            raise InvariantError(f"a phase solve's label paths {np.shape(labels)} differ from the painting's {shape}")
+
+
+def guarded_gaps(painted, sample, solves):
+    """bool[B]: the bins of ``sample`` where the tie scan reads the decoded classes (FP11, 4.34).
+
+    A gap is a maximal run of bins where both tracks abstain at low posterior (LOW_POSTERIOR_ABSTENTION). Its
+    decoded classes replace the abstention only when the gap's cross-gap orientation is supported: it is inside the
+    component (a released bin on each side); both tracks of both flank bins are released with candidate rows and the
+    two tracks of each flank share no row (the copies are distinguishable); the flank-to-flank ordered continuation is
+    strict (the direct track pairing keeps a different number of candidate-row continuities than the swapped one); and
+    every phase solve in ``solves`` (default and mirror label paths X int [N, 2, B]; for linked samples their family
+    chains) continues the flank tracks in that same orientation, its homologue labels carrying the flank tracks' rows
+    one way and not the other. Every other gap keeps its released abstention, so its boundaries are scanned as before.
+    """
+    _require_solves(painted, solves)
+    status = np.asarray(painted.status[sample])
+    low = (status[0] == TrackStatus.LOW_POSTERIOR_ABSTENTION) & (status[1] == TrackStatus.LOW_POSTERIOR_ABSTENTION)
+    n_bins = len(low)
+    fill = np.zeros(n_bins, dtype=bool)
+    if not low.any() or not painted.eligible[sample]:
+        return fill
+    sets = painted.member_sets
+    ids = np.asarray(painted.member_ids[sample])
+    state_rows = [frozenset(int(row) for row in rows) for rows in painted.states.classes] + [frozenset()]
+    starts = np.flatnonzero(low & ~np.r_[False, low[:-1]])
+    stops = np.flatnonzero(low & ~np.r_[low[1:], False]) + 1
+    for g0, g1 in zip(starts.tolist(), stops.tolist(), strict=True):
+        if g0 == 0 or g1 >= n_bins:
+            continue
+        left = [frozenset(sets[int(ids[track, g0 - 1])]) for track in (0, 1)]
+        right = [frozenset(sets[int(ids[track, g1])]) for track in (0, 1)]
+        if not all(left) or not all(right) or left[0] & left[1] or right[0] & right[1]:
+            continue
+        direct = int(not left[0] & right[0]) + int(not left[1] & right[1])
+        swapped = int(not left[0] & right[1]) + int(not left[1] & right[0])
+        if direct == swapped:
+            continue
+        preferred = direct < swapped
+        supported = True
+        for labels in solves:
+            path = np.asarray(labels[sample])
+            at_left = [[bool(state_rows[int(path[h, g0 - 1])] & left[t]) for t in (0, 1)] for h in (0, 1)]
+            at_right = [[bool(state_rows[int(path[h, g1])] & right[t]) for t in (0, 1)] for h in (0, 1)]
+            keeps = (at_left[0][0] and at_right[0][0] and at_left[1][1] and at_right[1][1]) or (
+                at_left[0][1] and at_right[0][1] and at_left[1][0] and at_right[1][0]
+            )
+            crosses = (at_left[0][0] and at_right[0][1] and at_left[1][1] and at_right[1][0]) or (
+                at_left[0][1] and at_right[0][0] and at_left[1][0] and at_right[1][1]
+            )
+            if keeps == crosses or keeps != preferred:
+                supported = False
+                break
+        if supported:
+            fill[g0:g1] = True
+    return fill
+
+
+def tie_boundaries(painting, positions, samples, *, map_work=map, solves=None):
     """{sample: int64 marker boundaries (i = between sites i and i + 1) where a painting tie set the track order}.
 
     Diploid painting emissions are symmetric in track order and the label transitions after a boundary are
@@ -58,9 +153,18 @@ def tie_boundaries(painting, positions, samples, *, map_work=map):
     are compared by their released candidate rows and, among equal label changes, by allele-visible changes
     (local allele-class keys); a boundary is a tie unless the scaffold's continuation is lexicographically
     strictly better than the swapped one.
+
+    ``solves``: the component's two phase solves' label paths (default and mirror, X int [N, 2, B]; exactly two, one
+    painted component only; InvariantError otherwise). With them and the painting's decoded pair path (PhasePainting.paths), the tracks inside each guarded
+    abstention gap (guarded_gaps) are the decoded classes before the scan; the candidates, the direct-versus-swapped
+    criterion and every other boundary are unchanged.
     """
     pos = np.asarray(positions, dtype=np.int64)
     found = {int(sample): [] for sample in samples}
+    if solves is not None and len(painting) != 1:
+        raise InvariantError("guarded tie boundaries read the solves of one painted component")
+    if solves is not None and not len(solves) == 2:
+        _require_solves(painting[0], solves)
     for painted in painting:
         if len(painted.bins.edges) <= 1:
             continue
@@ -69,17 +173,36 @@ def tie_boundaries(painting, positions, samples, *, map_work=map):
         classes = painted.states.classes
         n_classes = len(classes)
         class_of = {int(row): index for index, members in enumerate(classes) for row in members}
+        decoded = getattr(painted, "paths", None)
+        if solves is not None:
+            _require_solves(painted, solves)
+        guarded = solves is not None and decoded is not None
+        if guarded:
+            member_sets, state_status, state_labels, state_members = _decoded_releases(painted)
+        else:
+            member_sets = painted.member_sets
+
+        def sample_tracks(sample):
+            """(labels, classes, status, member ids) [2, B] of the sample, guarded gaps decoded."""
+            tracks = (painted.labels[sample], painted.classes[sample], painted.status[sample],
+                      painted.member_ids[sample])
+            if not guarded:
+                return tracks
+            fill = guarded_gaps(painted, sample, solves)
+            if not fill.any():
+                return tracks
+            path = np.asarray(decoded[sample], dtype=np.int64)[:, fill]
+            labels, classes_, status, members = (np.array(grid, copy=True) for grid in tracks)
+            labels[:, fill] = state_labels[path]
+            classes_[:, fill] = path
+            status[:, fill] = state_status[path]
+            members[:, fill] = state_members[path]
+            return labels, classes_, status, members
+
         def sample_boundaries(sample):
             boundaries = []
             chunks = (
-                coalesce_chunks(
-                    painted.bins.edges,
-                    painted.labels[sample],
-                    painted.classes[sample],
-                    painted.status[sample],
-                    painted.member_ids[sample],
-                    painted.member_sets,
-                )
+                coalesce_chunks(painted.bins.edges, *sample_tracks(sample), member_sets)
                 if painted.eligible[sample]
                 else []
             )
@@ -159,4 +282,4 @@ def coverage(painting, positions, samples):
     return np.asarray(ranges, dtype=np.int64).reshape(-1, 2), np.asarray(offsets, dtype=np.int64)
 
 
-__all__ = ["PaintedChunk", "component_bin_edges", "tie_boundaries", "tie_break_bins", "coverage"]
+__all__ = ["PaintedChunk", "component_bin_edges", "guarded_gaps", "tie_boundaries", "tie_break_bins", "coverage"]

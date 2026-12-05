@@ -1,5 +1,78 @@
 # Changelog
 
+## 4.34.0 (5 December 2026)
+
+4.34 adds site-level allele-loss modelling with exact in-decode leave-one-site-out carriers, guarded family-phase ties from the decoded pair path, parallel read-state emission helpers, and REF/ALT-equivariant evidence calibration:
+- **Exact held-out carriers and signed site-level allele loss (A-miss).**
+  - Painting computes exact leave-one-site-out carrier posteriors inside the read-state decode (`science/painting/held_out.py`, replacing `stages/painting/held_out.py`), keeping extra decode CPU to 0.02–0.73 % across ten benchmark designs (0.43 % on TroMau).
+  - Founder refit fits a signed, REF/ALT-equivariant site-level allele-loss mixture (`science/shared/observation.py`, `science/refit/miss.py`) separating hard allele loss from gene conversion, local misfit and allelic balance on uniform step-0.1 identifiability-derived half-space grids (`loss` 0.5–0.9, `conversion` 0.1–0.5, `misfit` 0.1–0.5, `balance` 0.1–0.4).
+  - Site-allele coordinate ascent runs to convergence (`MISS_ALLELE_SWEEPS = 32`, settling within 6 sweeps on every tested design), and the mixture shares are solved by a primal log-barrier Newton solver (`_shares`; 3.2–20.7 s at 32 threads, TroMau 15.7 s with KKT gap `9.35e-12`, core use `0.980` across the benchmark).
+  - Across the 30 simulated designs, sample genotype errors fall by **33.56 %** (483,310 → 321,122; −63 to −66 % on realistic short-read crosses and −32 to −34 % on structured long-read crosses) and founder allele errors fall by 0.52 % (1,266,540 → 1,260,018).
+  - `miss_profile` and `miss_fit` together add 0.75 % of total benchmark CPU (0.89 % across the 11 standing designs).
+  - [Methods](docs/methods/refit.md)
+- **Guarded family-phase ties and refit carrier weights (B-post).**
+  - Family phase adds guarded ties from the decoded pair path (D2), reducing phase sets across the 30 simulated designs by **40.9 %** (54,019 → 31,915) and on TroMau by **35.5 %** (16,676 → 10,754; tie breaks 28,922 → 21,963) while keeping total switch errors slightly lower (1,367 → 1,358). On `k16b` and `f3c4`, merging fragmented phase sets (4,840 → 1,524, N50 5.89 → 13.65 Mb on `k16b`; 1,442 → 938, N50 17.24 → 19.77 Mb on `f3c4`) exposes 5 and 8 additional long switches while cutting total switches on `k16b` (182 → 177) and genotype errors across both.
+  - Founder refit weights site updates by the held-out carrier posteriors (D3). The remaining post-decode candidate (D4) was tested and kept unchanged.
+- **Parallel read-state emission helpers and flat peak memory (S1).**
+  - Parallelized read-state emission gather/coding helpers (`science/painting/{emissions,read_decode,read_inputs,read_operator}.py`, `science/shared/{cohort,observation,reads}.py`), raising exclusive `b_tc` decode core use from 0.830 to 0.862 (`full_held_out` 0.842) with bit-identical outputs (`max_continuous_diff = 0.0`).
+  - `stages/painting/compute.py` releases coalesced `fit_emissions` when `held_out=True`, keeping peak memory flat (~10.9 GiB on `b_tc`, 10.34 GiB on TroMau).
+- **REF/ALT-equivariant evidence read-model calibration (EQ).**
+  - Evidence read-model calibration runs in a canonical allele frame (`search_alleles_reversed`) and reflects fitted parameters and shared diagnostics back to VCF orientation (`science/evidence/read_model/{fit,calibrate}.py`, `science/evidence/run.py`). [Methods](docs/methods/evidence.md)
+  - Added a standing end-to-end REF/ALT swap test (`tests/pipeline/test_swap.py`, `tests/support/swap.py`) to the pipeline suite (0 s added to full-suite critical path).
+  - Whole-genome VCF-route swap pairs on `tc` (120/120 Tier B edges) and `d3p_f0` (98/98 Tier B edges) have zero scientific differences outside tie-counting diagnostics across every stage (`evidence:record`, `founders`, `assembly`, `painting`, `contamination`, `family_phase:samples_vcf`, `recombination`, `export` identical; continuous summaries within `<= 1.2e-10`).
+- **Records and outputs.**
+  - Painting record schema bumped to `4` (adds `held_out_cells`, `held_out_rows`, `held_out_routes`).
+  - Added `founder_refit/miss_fit` checkpoint record and `founder_refit/site_miss.csv`, `founder_refit/site_miss_fit.csv` reports.
+- **TroMau real data.**
+  - Tier B releases the exact same 68 parent edges (66 full + 2 partial; `only_433 = []`, `only_434 = []`).
+  - Phase sets drop 35.5 % (16,676 → 10,754); crossovers 830 → 836 across 1,496 meioses.
+  - `site_miss_fit` selects `hard_rate = 0.5` with 16 hard allele-loss sites (13 ALT, 3 REF) out of 1,995,167 eligible sites (119 share iterations, KKT gap `9.35e-12`, `share_guard_reached = False`).
+  - Total CPU 78.49 CPU-h (+4.1 % vs 4.33's 75.42 CPU-h); 1h 46m wall time on a 76-core Ice Lake node, 10.34 GiB memory pressure.
+- **Validation and benchmark notes.**
+  - Full test suite on 1 full node: 3,403 passed, 0 failed (including `test_swap.py`). Fast suite on the integrated repository: 3,323 passed, 0 failed; documentation check 54 pages, 0 errors, 0 warnings. Five independent adversarial review rounds (Reviews A–E) addressed.
+  - On the 30 simulated designs (`k24` retired from the benchmark), parent edges match 4.33 on 29 of 30 designs (2,386 → 2,384 correct, 1 → 1 extra); the single difference is child `F1_A3_2` in `sr003` shifting by one bootstrap draw across the 0.95 gate (`0.950 → 0.949`, `lobo = 1.0`, `state_support2 = 0.999915`).
+  - Raw benchmark CPU-h rose ~11–12 % across untouched stages (`selection` +19.5 %, `pedigree` +19.5 %, `discovery` +15.8 %) because 4.34 arms ran on Ice Lake nodes while 4.33 baselines ran on Sapphire Rapids; on-stage `miss_profile + miss_fit` CPU was 0.75 % of total.
+
+### Standing designs against 4.33
+
+| Design | Founder allele errors | Sample genotype errors | Genotypes released (%) | Phased share (%) | Phase switch errors (long) | Correct parent edges (missing) |
+|---|---|---|---|---|---|---|
+| Clean long-read half-sib control | 21,263 → 21,259 | 11,514 → 11,525 | 99.48 → 99.48 | 99.9 → 99.9 | 8 (4) → 6 (4) | 98 (0) → 98 (0) |
+| Long-read half-sib cross with structure and artefacts | 72,933 → 72,533 | 16,857 → 11,525 | 94.24 → 94.27 | 99.4 → 99.2 | 39 (9) → 39 (9) | 98 (0) → 98 (0) |
+| Realistic long reads, structure, artefacts; no foreign reads | 73,568 → 73,569 | 4,247 → 4,251 | 98.89 → 98.89 | 99.7 → 99.6 | 16 (9) → 16 (9) | 98 (0) → 98 (0) |
+| The same with 0.03 % foreign reads | 79,170 → 79,176 | 4,558 → 4,585 | 98.84 → 98.84 | 99.7 → 99.7 | 54 (7) → 53 (7) | 98 (0) → 98 (0) |
+| The same with 0.1 % foreign reads | 76,469 → 76,462 | 5,235 → 5,249 | 98.69 → 98.69 | 99.7 → 99.7 | 26 (9) → 28 (10) | 98 (0) → 98 (0) |
+| The same with 0.25 % foreign reads | 77,453 → 77,449 | 7,550 → 7,552 | 98.55 → 98.55 | 99.7 → 99.6 | 27 (6) → 27 (6) | 98 (0) → 98 (0) |
+| Long reads with 1 % foreign reads, contamination control on | 27,650 → 27,643 | 96,187 → 96,157 | 95.60 → 95.60 | 95.7 → 95.7 | 12 (12) → 12 (12) | 33 (65) → 33 (65) |
+| Clean short-read backcross control | 609 → 609 | 4,071 → 4,071 | 99.47 → 99.47 | 97.2 → 97.2 | 2 (0) → 2 (0) | 120 (0) → 120 (0) |
+| Realistic short-read TroMau-like cross | 13,173 → 12,688 | 20,427 → 6,982 | 98.08 → 98.06 | 99.7 → 99.7 | 60 (0) → 56 (0) | 120 (4) → 120 (4) |
+| The same with 0.3 % foreign reads | 13,187 → 12,674 | 21,769 → 7,939 | 97.76 → 97.74 | 99.7 → 99.6 | 83 (0) → 81 (0) | 120 (4) → 118 (6) |
+| Realistic short-read low-material F3 cross | 116,888 → 116,487 | 19,692 → 6,786 | 98.47 → 98.45 | 100.0 → 99.9 | 16 (7) → 15 (6) | none to find → none to find |
+
+### Stress designs and further seeds against 4.33
+
+| Design | Founder allele errors | Sample genotype errors | Genotypes released (%) | Phased share (%) | Phase switch errors (long) | Correct parent edges (missing) |
+|---|---|---|---|---|---|---|
+| TroMau-like cross with sample-specific stretches on 0.2 % of each homologue | 13,314 → 12,830 | 20,112 → 6,918 | 97.45 → 97.43 | 98.5 → 98.4 | 84 (0) → 80 (0) | 34 (90) → 34 (90) |
+| TroMau-like cross with sample-specific stretches on 1 % of each homologue | 13,461 → 13,007 | 18,283 → 6,541 | 95.07 → 95.05 | 99.4 → 99.1 | 11 (1) → 11 (1) | 3 (121) → 3 (121) |
+| Clean long-read half-sib control, seed 2 | 12,169 → 12,096 | 4,634 → 4,638 | 99.42 → 99.42 | 99.6 → 99.6 | 0 (0) → 0 (0) | 92 (6) → 92 (6) |
+| Clean long-read half-sib control, seed 3 | 75,113 → 75,107 | 3,265 → 3,273 | 99.58 → 99.58 | 100.0 → 100.0 | 66 (0) → 66 (0) | 98 (0) → 98 (0) |
+| Long-read half-sib cross with structure and artefacts, seed 2 | 50,355 → 49,968 | 13,898 → 9,158 | 95.58 → 95.59 | 99.5 → 99.3 | 10 (0) → 4 (0) | 98 (0) → 98 (0) |
+| Long-read half-sib cross with structure and artefacts, seed 3 | 11,141 → 10,744 | 16,030 → 10,918 | 93.95 → 93.97 | 99.4 → 99.1 | 72 (9) → 69 (10) | 98 (0) → 98 (0) |
+| Realistic long reads, no foreign reads, seed 2 | 56,081 → 56,085 | 5,059 → 5,061 | 98.90 → 98.90 | 99.8 → 99.8 | 14 (0) → 14 (0) | 98 (0) → 98 (0) |
+| Realistic long reads, no foreign reads, seed 3 | 55,152 → 55,149 | 4,674 → 4,678 | 99.01 → 99.01 | 99.7 → 99.7 | 32 (12) → 32 (12) | 98 (0) → 98 (0) |
+| Realistic long reads, no foreign reads, seed 4 | 49,369 → 49,363 | 4,686 → 4,690 | 98.87 → 98.87 | 99.3 → 99.2 | 53 (6) → 53 (6) | 98 (0) → 98 (0) |
+| Realistic long reads, no foreign reads, seed 5 | 62,077 → 62,068 | 5,881 → 5,893 | 98.89 → 98.89 | 99.8 → 99.7 | 8 (8) → 8 (8) | 98 (0) → 98 (0) |
+| Clean short-read backcross control, seed 2 | 3,253 → 3,253 | 4,159 → 4,159 | 99.61 → 99.61 | 95.9 → 95.9 | 4 (0) → 4 (0) | 120 (0) → 120 (0) |
+| Clean short-read backcross control, seed 3 | 4,489 → 4,488 | 3,722 → 3,722 | 99.62 → 99.62 | 99.2 → 99.1 | 0 (0) → 0 (0) | 120 (0) → 120 (0) |
+| Realistic short-read TroMau-like cross, seed 2 | 5,145 → 4,570 | 23,985 → 8,281 | 98.20 → 98.17 | 100.0 → 100.0 | 110 (1) → 110 (1) | 122 (2) → 122 (2) |
+| Realistic short-read TroMau-like cross, seed 3 | 20,450 → 19,868 | 24,325 → 8,441 | 98.15 → 98.12 | 99.8 → 99.8 | 84 (0) → 98 (0) | 110 (14) → 110 (14) |
+| TroMau-like cross with 0.3 % foreign reads, seed 2 | 5,067 → 4,518 | 23,696 → 8,774 | 97.90 → 97.88 | 99.7 → 99.7 | 80 (1) → 80 (2) | 118 (6) → 118 (6) |
+| Realistic short-read low-material F3 cross, seed 2 | 127,666 → 127,313 | 19,886 → 7,837 | 98.35 → 98.32 | 100.0 → 99.9 | 26 (1) → 26 (1) | none to find → none to find |
+| Realistic short-read low-material F3 cross, seed 3 | 9,816 → 9,460 | 19,659 → 8,822 | 98.39 → 98.37 | 100.0 → 99.9 | 111 (3) → 107 (3) | none to find → none to find |
+| Realistic short-read low-material F3 cross, seed 4 | 70,365 → 70,005 | 17,249 → 5,755 | 98.45 → 98.43 | 100.0 → 99.9 | 77 (13) → 84 (21) | none to find → none to find |
+| Short reads, 16 founder haplotypes, 140 samples, 2x | 49,694 → 49,577 | 38,000 → 36,941 | 60.23 → 60.22 | 99.6 → 98.1 | 182 (0) → 177 (5) | none found → none found |
+
 ## 4.33.0 (4 December 2026)
 
 4.33 rationalises the pedigree decisions (model audit, section G):

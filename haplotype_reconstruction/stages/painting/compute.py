@@ -22,11 +22,13 @@ from ...science.painting import emissions, fidelity
 from ...science.painting.emissions import ArraySource, EmissionBuilder
 from ...science.painting.label_continuity import relabel_component
 from ...science.painting.parameters import (
-    EMISSION_CACHE_MAX_BYTES, LABEL_ERROR_CORRELATION, READ_STATE_BATCH_BYTES, READ_TABLE_CACHE_BYTES, PaintingParameters,
+    EMISSION_CACHE_MAX_BYTES, LABEL_ERROR_CORRELATION, PAIR_MASS_TOP, READ_STATE_BATCH_BYTES, READ_TABLE_CACHE_BYTES,
+    PaintingParameters,
 )
 from ...science.painting.run import (ComponentDecoding, PaintingEvidence, _raw_batches,
                                       component_model, decoding_grid, decoding_model, decode_batch, release_component)
 from ...science.painting.states import PaintingStates, build_states, build_bins, with_cohort
+from ...science.shared.observation import coded_source
 from ...science.painting.transitions import PaintingTransitions, destination_law
 
 class PaintingProgress(Protocol):
@@ -55,6 +57,40 @@ def _read_state(builder: Any) -> tuple[Any, np.ndarray | None]:
         columns = builder.keywords.get("columns", columns)
         builder = builder.func
     return (builder if hasattr(builder, "sample_bytes") else None), columns
+
+
+def _genotype_law(builder: Any) -> tuple[np.ndarray, float]:
+    """(cohort genotype law float64[L, 3], allele misread) of the emissions without read state behind ``builder`` (the
+    ``cohort`` and ``allele_misread`` keywords bound in its partials, as tempered_emissions and windowed_emissions
+    take them)."""
+    stack = [builder]
+    cohort, misread = None, 0.0
+    while stack:
+        item = stack.pop()
+        if isinstance(item, partial):
+            cohort = item.keywords.get("cohort", cohort)
+            misread = float(item.keywords.get("allele_misread", misread))
+            stack.append(item.func)
+            stack.extend(argument for argument in item.args if isinstance(argument, partial))
+    if cohort is None:
+        raise InvariantError("held-out carriers on the genotype-likelihood route need the emissions' cohort law")
+    return np.asarray(cohort), misread
+
+
+def _genotype_rows(builder, likelihoods, observed, sites, start, stop, robustness_epsilon):
+    """(mixed genotype likelihoods float64[n, L_s, 3], observed bool[n, L_s]) of samples [start, stop) at the selected
+    evidence columns ``sites``: the base emissions' mixing (the outlier rate and allele misread against the cohort
+    law; painting.emissions.mix_window), for the genotype-likelihood route's held-out carriers."""
+    from ...science.shared.cohort import gather_laws
+    from ...science.shared.observation import background_likelihoods
+
+    cohort, misread = _genotype_law(builder)
+    _, columns = _read_state(builder)
+    selection = slice(start, stop)
+    values, seen = emissions.gather_sites(likelihoods, observed, sites, selection)
+    background = background_likelihoods(values, gather_laws(cohort, emissions.contig_columns(sites, columns),
+                                                            selection))
+    return emissions.mix_window(values, background, robustness_epsilon, misread), seen
 
 
 def _decoder_bytes(states: PaintingStates, n_bins: int) -> int:
@@ -144,6 +180,7 @@ def decode_component(
     progress_key: str = "",
     label_errors: bool = False,
     fit_emissions: dict | None = None,
+    held_out: bool = False,
 ) -> ComponentDecoding:
     """Decode every sample of one component (all samples of ``likelihoods``).
 
@@ -167,6 +204,8 @@ def decode_component(
     over that strength's emissions (the path emissions rescaled by emissions.confidence_scale, with the read state's
     matrices at its weights) and ``label_model``, the copying model fitted at it (required when the strength differs
     from both run strengths). The labels, their release and the packed emissions do not depend on it.
+    ``held_out``: also the leave-one-site-out carriers of every sample and selected site from the release pass
+    (painting.held_out; ComponentDecoding.held_out).
     """
     n_samples = likelihoods.shape[0]
     states, bins = decoding_grid(panel, config)
@@ -197,6 +236,14 @@ def decode_component(
             qaf=np.zeros((n_samples, 0)),
             model=None,
             label_error=np.zeros((n_samples, 0, 3), dtype=np.float32) if label_errors else None,
+            pair_states=np.zeros((n_samples, 0, PAIR_MASS_TOP, 2), dtype=np.uint8),
+            pair_masses=np.zeros((n_samples, 0, PAIR_MASS_TOP), dtype=np.float32),
+            held_out=(
+                np.zeros((n_samples, 0), dtype=np.int64),
+                np.zeros((n_samples, 0), dtype=np.int64),
+                np.zeros((n_samples, 0), dtype=np.int8),
+                np.zeros((n_samples, 0), dtype=np.float64),
+            ) if held_out else None,
         )
     if model is None:
         raise InvariantError("a nonempty painting component requires its assembled-panel model")
@@ -240,10 +287,20 @@ def decode_component(
     support = np.empty((n_samples, 2, n_bins), dtype=np.bool_)
     eligible = np.empty(n_samples, dtype=np.bool_)
     label_error = np.full((n_samples, n_bins, 3), np.nan, dtype=np.float32) if label_errors else None
+    pair_states = np.empty((n_samples, n_bins, PAIR_MASS_TOP, 2), dtype=np.uint8)
+    pair_masses = np.empty((n_samples, n_bins, PAIR_MASS_TOP), dtype=np.float32)
     laws = np.empty((n_samples, states.n_sites, 2), dtype=np.float32)
+    # held-out carriers (first and second state, -1 none), route and mass per sample and selected site
+    carriers = None
+    if held_out:
+        carriers = (np.full((n_samples, states.n_sites), -1, dtype=np.int16),
+                np.full((n_samples, states.n_sites), -1, dtype=np.int16),
+                np.zeros((n_samples, states.n_sites), dtype=np.int8),
+                np.full((n_samples, states.n_sites), np.nan, dtype=np.float32))
+        budget += sum(array.nbytes for array in carriers)
     site_bin = np.repeat(np.arange(n_bins, dtype=np.int64), bins.stops - bins.starts)
     dosage_inputs = (site_bin, np.vstack((states.alt_probability(), states.background_frequency)))
-    budget += laws.nbytes
+    budget += laws.nbytes + pair_states.nbytes + pair_masses.nbytes
     # Progress records hold fixed blocks of PROGRESS_BLOCK_SAMPLES samples, so their keys and contents do not depend on
     # the CPU-sized decode batch: a run and its shell workflow publish the same records, and a resume on another node
     # reuses every block it finds. A batch is skipped when all its samples were restored.
@@ -253,7 +310,7 @@ def decode_component(
     if progress is not None:
         for block in range(0, n_samples, PROGRESS_BLOCK_SAMPLES):
             saved = progress.load(f"{progress_key}/decode/{block}")
-            if saved is None:
+            if saved is None or (carriers is not None and "held_first" not in saved):
                 continue
             end = min(block + PROGRESS_BLOCK_SAMPLES, n_samples)
             paths[block:end], masks[block:end] = saved["paths"], saved["masks"]
@@ -261,7 +318,11 @@ def decode_component(
             support[block:end], eligible[block:end] = saved["support"], saved["eligible"]
             if label_error is not None:
                 label_error[block:end] = saved["label_error"]
+            pair_states[block:end], pair_masses[block:end] = saved["pair_states"], saved["pair_masses"]
             laws[block:end] = saved["genotype_laws"]
+            if carriers is not None:
+                for array, name in zip(carriers, ("held_first", "held_second", "held_route", "held_mass"), strict=True):
+                    array[block:end] = saved[name]
             done[block:end] = True
             saved_blocks.add(block)
         restored = {start for start in range(0, n_samples, size) if done[start : min(start + size, n_samples)].all()}
@@ -322,13 +383,20 @@ def decode_component(
             raw, batch_eligible, batch_observed, informative, states, bins, model, capable,
             local_keys, public_ids, config, reverse=reverse,
             confidence=None if confident is None else (confidence_model, confident), errors=label_errors,
-            label=label, genotypes=dosage_inputs,
+            label=label, genotypes=dosage_inputs, held_out=carriers is not None,
+            genotype_rows=None if carriers is None or hasattr(raw, "path_only") else _genotype_rows(
+                emission_builder, likelihoods, observed, sites, start, stop, robustness_epsilon),
         )
+        if carriers is not None:
+            for array, value in zip(carriers, decoded[-1], strict=True):
+                array[start:stop] = value
+            decoded = decoded[:-1]
         batch_paths, batch_masks, batch_switches, batch_qf, batch_qaf, batch_support = decoded[:6]
+        pair_states[start:stop], pair_masses[start:stop] = decoded[6], decoded[7]
         laws[start:stop] = decoded[-1]
         if label_error is not None:
-            label_error[start:stop, :, 0] = decoded[6]
-            label_error[start:stop, :, 1:] = np.transpose(decoded[7], (0, 2, 1))
+            label_error[start:stop, :, 0] = decoded[8]
+            label_error[start:stop, :, 1:] = np.transpose(decoded[9], (0, 2, 1))
         del confident, label
         qf[start:stop], qaf[start:stop] = batch_qf, batch_qaf
         del raw
@@ -355,7 +423,11 @@ def decode_component(
                         support=support[block:end],
                         eligible=eligible[block:end],
                         genotype_laws=laws[block:end],
+                        pair_states=pair_states[block:end],
+                        pair_masses=pair_masses[block:end],
                         **({} if label_error is None else dict(label_error=label_error[block:end])),
+                        **({} if carriers is None else {name: array[block:end] for array, name in zip(
+                            carriers, ("held_first", "held_second", "held_route", "held_mass"), strict=True)}),
                     ),
                 )
                 saved_blocks.add(block)
@@ -377,6 +449,9 @@ def decode_component(
         model=model,
         label_error=label_error,
         genotype_laws=laws,
+        pair_states=pair_states,
+        pair_masses=pair_masses,
+        held_out=carriers,
     )
 
 
@@ -413,7 +488,8 @@ def _component_sources(
     copy = likelihoods.resident_columns(sites)
     resident = (
         copy,
-        observed.resident_columns(sites, copy),
+        # the observation copy borrows the coded copy's codes (under the allele-loss view: its source)
+        observed.resident_columns(sites, coded_source(copy)),
         np.arange(len(sites), dtype=np.int64),
         np.asarray(sites, dtype=np.int64),
     )
@@ -439,6 +515,7 @@ def paint_chromosome(
     site_correlation: float,
     confidence_correlation: float | None = None,
     label_errors: bool = False,
+    held_out: bool = False,
 ) -> Painting:
     """Label continuity, then the painting of every component of one chromosome.
 
@@ -451,6 +528,8 @@ def paint_chromosome(
     A supplied label_continuity fixes the fine painting's
     row outcome: apply it before fitting this resolution's own chain and do not search again. ``emission_builder``
     (None: resident tempered emissions under the evidence's own cohort law, ``evidence.loo_frequencies``).
+    ``held_out``: each component's product also carries the leave-one-site-out carriers of the site allele-loss
+    estimator where they differ from the release (painting.held_out; the fine painting, refit fr09).
     """
     if emission_builder is None:
         emission_builder = partial(emissions.tempered_emissions, cohort=evidence.loo_frequencies,
@@ -582,9 +661,13 @@ def paint_chromosome(
                     )
         if (confidence and not fit_emissions.get(release_correlation)) or (
             label_strength and not fit_emissions.get(float(LABEL_ERROR_CORRELATION))
-        ):
-            # A restored model has no in-memory actions. Rebuild the path batch with its deferred strengths.
+        ) or (held_out and any(
+            hasattr(batch[0], "path_only") and batch[0].held_out_at is None
+            for batch in fit_emissions.get(release_correlation, {}).values()
+        )):
+            # A restored model or coalesced fit buffer has no in-memory actions for the release decode.
             fit_emissions.pop(float(site_correlation), None)
+            fit_emissions.pop(release_correlation, None)
         decoding = decode_component(
             painted,
             component_likelihoods,
@@ -604,6 +687,7 @@ def paint_chromosome(
             progress_key=f"c{component_index}",
             label_errors=label_errors,
             fit_emissions=fit_emissions,
+            held_out=held_out,
         )
         if decoding.packed_emissions is not None:
             cache_remaining -= decoding.packed_emissions.nbytes

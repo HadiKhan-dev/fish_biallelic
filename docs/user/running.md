@@ -127,8 +127,9 @@ commands cannot satisfy a genome-wide prerequisite by omitting its other contigs
 The painting's outlier rate and evidence strengths are estimated once per run from
 every analysed contig's final assembly. A run restricted with `--contigs` or
 `--max-contigs` that reaches painting first assembles every analysed contig and
-calibrates, then paints and publishes gain histograms for the selected contigs.
-The run-wide refit priors require the histograms of all analysed contigs.
+calibrates, then paints and publishes site allele-loss profiles for the selected contigs.
+The run-wide site allele-loss fit requires the profiles of all analysed contigs; the
+refit-priors step then creates every contig's refit histogram and pools the priors.
 For parallel jobs on shared storage, use the [workflow commands](workflow.md).
 
 ## Resume and source identity

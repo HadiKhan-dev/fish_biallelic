@@ -1456,6 +1456,12 @@ Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconst
 | `packed_emissions` | `NDArray[np.float64] &#124; None` | state | ('N', 'S*(S+1)/2', 'B') | nats | float64 | False | `None` |
 | `label_error` | `NDArray[np.float32] &#124; None` | report | ('N', 'B', '3') | probability | float32 | True | `None` |
 | `genotype_laws` | `NDArray[np.float32] &#124; None` | state | ('N', 'L', '2') | probability | float32 | False | `None` |
+| `paths` | `NDArray[np.int8] &#124; None` | call | ('N', '2', 'B') | 1 | int8 | True | `None` |
+| `pair_states` | `NDArray[np.uint8] &#124; None` | state | ('N', 'B', 'P', '2') | 1 | uint8 | True | `None` |
+| `pair_masses` | `NDArray[np.float32] &#124; None` | state | ('N', 'B', 'P') | probability | float32 | True | `None` |
+| `held_out_cells` | `NDArray[np.int32] &#124; None` | call | ('K', '2') | 1 | int32 | True | `None` |
+| `held_out_rows` | `NDArray[np.int16] &#124; None` | call | ('K', '2') | 1 | int16 | True | `None` |
+| `held_out_routes` | `NDArray[np.int64] &#124; None` | report | ('3',) | cells | int64 | True | `None` |
 
 ## painting.RelabelMove
 
@@ -3134,6 +3140,7 @@ Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruc
 | `emission_log_floor` | `float` | state | () | nats | float64 | True | `required` |
 | `bins_per_reference_window` | `int` | state | () | bins | int64 | True | `required` |
 | `allele_misread` | `float` | state | () | probability | float64 | True | `0.0` |
+| `paths` | `np.ndarray &#124; None` | call | ('N', '2', 'M') | 1 | int8 | True | `None` |
 
 ## phase.PhaseRefit
 
@@ -3513,6 +3520,16 @@ Source: [haplotype_reconstruction/contracts/refit.py](../../haplotype_reconstruc
 | `gain_nats` | `NDArray[np.float64]` | report | ('Q',) | nats | float64 | True | `required` |
 | `filled` | `NDArray[np.bool_]` | report | ('Q',) | 1 | bool | True | `required` |
 | `panel` | `ComponentPanel &#124; None` | state | () | 1 | ComponentPanel &#124; None | False | `None` |
+
+## refit.SiteMiss
+
+Source: [haplotype_reconstruction/contracts/refit.py](../../haplotype_reconstruction/contracts/refit.py).
+
+| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
+|---|---|---|---|---|---|---|---|
+| `sites` | `NDArray[np.int64]` | state | ('M',) | site | int64 | True | `required` |
+| `rates` | `NDArray[np.float64]` | state | ('M',) | probability | float64 | True | `required` |
+| `homozygote_factor` | `float` | state | () | 1 | float64 | True | `0.0` |
 
 ## refit.FounderRefit
 

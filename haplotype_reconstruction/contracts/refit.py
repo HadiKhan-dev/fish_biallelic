@@ -39,6 +39,28 @@ class ComponentRefit:
 
 
 @dataclass(frozen=True)
+class SiteMiss:
+    """A contig's site allele-loss rates (science.refit.miss): the evidence site indices int64[M] with a nonzero rate,
+    their signed rates float64[M] (m > 0 ALT loss, m < 0 REF loss at |m|: the direction travels with the rate) and the
+    homozygote factor f of the observation law (science.shared.observation). Every unlisted site has m = 0."""
+
+    sites: NDArray[np.int64] = record_field("state", axes=("M",), units="site", dtype="int64")
+    rates: NDArray[np.float64] = record_field("state", axes=("M",), units="probability", dtype="float64")
+    homozygote_factor: float = record_field("state", axes=(), units="1", dtype="float64", default=0.0)
+
+    def __post_init__(self) -> None:
+        freeze_record_arrays(self)
+
+    def dense(self, n_sites: int) -> np.ndarray | None:
+        """float64[n_sites] signed rates on the evidence axis, or None when every rate is 0."""
+        if not len(self.sites):
+            return None
+        out = np.zeros(int(n_sites), dtype=np.float64)
+        out[np.asarray(self.sites, dtype=np.int64)] = self.rates
+        return out
+
+
+@dataclass(frozen=True)
 class FounderRefit:
     """One contig refit; no changes to the immutable painting or pedigree inputs."""
 

@@ -194,6 +194,7 @@ base column, position, meaning and unit, including the pedigree tables.
 | `relatedness/half_sib_links.csv` | Recorded sorted family-pair order |
 | `pedigree/*.csv` | Stable input order where a `sample` column exists; otherwise recorded order |
 | `founder_refit/summary.csv`, `family_phase/summary.csv` | One recorded summary per contig |
+| `founder_refit/site_miss.csv`, `site_miss_fit.csv` | The sites with an allele-loss rate (the lost allele, ALT or REF, and the rate), contigs in configuration order and positions ascending; one row with the run's site-class mixture ([methods fr09](../methods/refit.md#fr09)) |
 | `recombination/map.csv`, `recombination/crossovers.csv`, `recombination/meioses.csv`, `recombination/coverage.csv`, `recombination/junctions.csv`, `recombination/junction_members.csv`, `recombination/summary.csv` | bins, edges, calls or loci in recorded order; genome-wide tables concatenate contigs in configuration order |
 | `ties/decisions.csv` | Contigs, stage order, record-group string, kind string; run-level pedigree last |
 | `simulation/truth_pedigree.csv` | Analysed samples in pedigree order; parent names may identify unsequenced individuals |

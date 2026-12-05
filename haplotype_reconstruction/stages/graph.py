@@ -162,9 +162,11 @@ def build_graph(
                 Node(l2, (discovery, l1, context2), maps),
                 Node(assembly, (l2, ev), maps),
                 Node(painting, (assembly, ev, _key("calibration")), maps),
+                # 4.34: the contig's site allele-loss profile; the run's fit sets the refit's observation law
+                Node(_key("miss_profile", c), (painting, ev)),
                 # 4.21 A7 (N0run): the contig's gain histogram, then its moves under the run's class priors
-                Node(_key("refit_histogram", c), (painting, ev)),
-                Node(refit, (painting, ev, _key("refit_priors"))),
+                Node(_key("refit_histogram", c), (painting, ev, _key("miss_fit"))),
+                Node(refit, (painting, ev, _key("refit_priors"), _key("miss_fit"))),
                 # 4.22 QC A: the contig's contamination statistics; the repaint reads the run's decision
                 Node(_key("contamination_cells", c), (painting, ev)),
                 # 4.21 P (B1): the reference decode on the refit founders, read by the pedigree
@@ -187,6 +189,8 @@ def build_graph(
     calibration_inputs = setups + tuple(_key("calibration_reference", c) for c in calibrated)
     nodes.append(Node(_key("calibration_outlier"), calibration_inputs))
     nodes.append(Node(_key("calibration"), (_key("calibration_outlier"),) + divisors))
+    # the run's site allele-loss fit pools every analysed contig's profile (4.34, science.refit.miss)
+    nodes.append(Node(_key("miss_fit"), tuple(_key("miss_profile", c) for c in calibrated)))
     # the founder refit's class priors pool every analysed contig's gain histogram (ADVICE2 16.2, N0run frozen by G7')
     nodes.append(Node(_key("refit_priors"), tuple(_key("refit_histogram", c) for c in calibrated)))
     # the run's contamination decision pools every analysed contig's statistics (4.22 QC A)
@@ -298,7 +302,7 @@ def workflow_cut(
         # early relatedness and refits whose inputs are in the cut, to a fixed point: a contig's refit needs the run's
         # priors, which need every analysed contig's histogram (4.21 A7)
         early = {"relatedness", "refit", "refit_histogram", "refit_priors", "contamination_cells", "contamination",
-                 "repaint"}
+                 "repaint", "miss_profile", "miss_fit"}
         while True:
             added = {
                 node.key for node in graph.nodes
@@ -333,7 +337,8 @@ def workflow_cut(
     excluded = graph.analysis is not None and contig in graph.analysis.excluded
     if step == "reconstruct" and (not calibrated or excluded):
         selected = {k for k in selected
-                    if k.stage not in {"painting", "refit", "refit_histogram", "contamination_cells", "repaint"}}
+                    if k.stage not in {"painting", "refit", "refit_histogram", "contamination_cells", "repaint",
+                                       "miss_profile"}}
     prerequisites = {p for n in graph.nodes if n.key in selected for p in n.dependencies} - selected
     if calibration_round:
         # Every calibration record's identity binds all final assemblies, even in rounds that read earlier fits.
@@ -466,7 +471,7 @@ def execution_options(
             if key.stage in ("observation_fits", "observation")
             else 3 * scale
             if key.stage in ("refit", "refit_histogram", "refit_priors", "contamination_cells", "contamination",
-                             "repaint")
+                             "repaint", "miss_profile", "miss_fit")
             else 2 * scale
             if key.stage == "relatedness"
             else scale
@@ -478,7 +483,7 @@ def execution_options(
         for key in cut.nodes
     }
     chain_stages = {name for name, stage in STAGES.items() if "reconstruct" in stage.steps} - {
-        "painting", "refit", "refit_histogram", "contamination_cells"
+        "painting", "refit", "refit_histogram", "contamination_cells", "miss_profile"
     }
     chains = tuple(
         ChainPlan(c, costs[c], tuple(key for key in cut.nodes if key.scope == c and key.stage in chain_stages))
@@ -742,6 +747,11 @@ def pedigree_scatter_cut(graph, step, contig):
             dependencies += (TaskKey("repaint", "contig", contig),)
         graph = replace(graph, nodes=(*graph.nodes, Node(key, dependencies)))
         selected = (key,)
+    elif step == "refit-priors":
+        # 4.34: the run's site allele-loss fit, then every analysed contig's gain histogram under it, then the priors
+        histograms = tuple(TaskKey("refit_histogram", "contig", c) for c in graph.contigs
+                           if c in graph.analysis.included)
+        selected = (TaskKey("miss_fit", "run"), *histograms, TaskKey("refit_priors", "run"))
     else:
         stage = "pedigree" if step == "gather" else step.replace("-", "_")
         selected = (TaskKey(stage, "run"),)

@@ -423,6 +423,9 @@ _OVERLOADS = {
             types.Array(types.int32, 2, "C", readonly=False, aligned=True),
         ),
     ),
+    "top_pair_masses": (
+        (types.Array(types.float64, 3, "C", readonly=False, aligned=True), types.int64, types.int64),
+    ),
 }
 
 
@@ -1302,6 +1305,48 @@ def masses_from_pairs(faithful_mass, masks, other_masks, public_ids, local_keys)
     return qf, qaf
 
 
+@kernel(overloads=_OVERLOADS["top_pair_masses"], cache=True, parallel=True, nogil=True)
+def top_pair_masses(faithful_mass, n_states, k):
+    """(states uint8 [N, B, k, 2], masses float32 [N, B, k]): per sample and bin the k largest posterior masses of
+    unordered label pairs (first <= second) with both tracks copying faithfully, from ``faithful_mass`` [N, S*S, B]
+    (the ordered pair and its swap summed: the masses qF reads), in decreasing mass, equal masses in (first, second)
+    order. 1 - their sum is the remainder (other pairs and every state with a panel-error track). Slots beyond the
+    S (S + 1) / 2 pairs hold pair (0, 0) at mass 0. O(k S^2) per sample and bin, no allocation; parallel over both."""
+    n_samples, _, n_bins = faithful_mass.shape
+    states = np.zeros((n_samples, n_bins, k, 2), dtype=np.uint8)
+    masses = np.zeros((n_samples, n_bins, k), dtype=np.float32)
+    n_pairs = n_states * (n_states + 1) // 2
+    for task in prange(n_samples * n_bins):
+        sample, bin_index = task // n_bins, task % n_bins
+        last_mass = np.inf
+        last_index = -1
+        for slot in range(min(k, n_pairs)):
+            best_mass = -1.0
+            best_index = -1
+            best_first = 0
+            best_second = 0
+            index = 0
+            for first in range(n_states):
+                for second in range(first, n_states):
+                    mass = faithful_mass[sample, first * n_states + second, bin_index]
+                    if second != first:
+                        mass += faithful_mass[sample, second * n_states + first, bin_index]
+                    # after the previous slot in (mass descending, index ascending) order
+                    after = mass < last_mass or (mass == last_mass and index > last_index)
+                    if after and mass > best_mass:
+                        best_mass = mass
+                        best_index = index
+                        best_first = first
+                        best_second = second
+                    index += 1
+            states[sample, bin_index, slot, 0] = best_first
+            states[sample, bin_index, slot, 1] = best_second
+            masses[sample, bin_index, slot] = min(1.0, max(0.0, best_mass))
+            last_mass = best_mass
+            last_index = best_index
+    return states, masses
+
+
 @kernel(overloads=_OVERLOADS["label_errors"], cache=True, parallel=True, nogil=True)
 def label_errors(label_mass, paths, local_keys):
     """(u float64 [N, B], v float64 [N, 2, B]): the label-error statistic of the released labels ``paths`` (ADVICE2
@@ -1798,11 +1843,18 @@ def decode_candidates(
 
 
 def release_posteriors(
-    raw, model: ChainModel, capable, paths, other_paths, public_ids, local_keys, *, errors: bool = False, genotypes=None
+    raw, model: ChainModel, capable, paths, other_paths, public_ids, local_keys, *, errors: bool = False, genotypes=None,
+    pairs: int = 0, held_out=None,
 ):
     """qF and qAF float64[N,B], the smaller faithful Viterbi-pair mass over both conventions; with ``errors`` also the
     label-error statistic (u [N, B], v [N, 2, B]) of the released convention's labels ``paths`` (label_errors), from
-    the same forward-backward pass."""
+    the same forward-backward pass; with ``pairs`` > 0 also the ``pairs`` largest faithful unordered pair masses
+    (top_pair_masses: states, masses), before the genotype laws. ``held_out``: None, or (named, tau, emission log
+    floor, complete, (alt rows, mixed genotype likelihoods, tempering weights, candidate cells, bin starts, stops)):
+    the leave-one-site-out carriers of every sample and selected site from the emission-label masses
+    (painting.held_out.held_out_gl_carriers) returned last."""
+    if held_out is not None and genotypes is None:
+        raise ValueError("held-out carriers on the genotype-likelihood route read the emission-label masses")
     tracks = track_states(capable)
     emissions = structured_emissions(raw, tracks)
     *_, masses = chain_statistics(
@@ -1819,8 +1871,9 @@ def release_posteriors(
     )
     del emissions
     width = len(capable) * len(capable)
+    faithful = np.ascontiguousarray(masses[:, :width])
     qf, qaf = masses_from_pairs(
-        np.ascontiguousarray(masses[:, :width]),
+        faithful,
         np.left_shift(np.int64(1), paths.astype(np.int64)),
         np.left_shift(np.int64(1), other_paths.astype(np.int64)),
         np.ascontiguousarray(public_ids),
@@ -1833,10 +1886,19 @@ def release_posteriors(
             np.ascontiguousarray(local_keys, dtype=np.int32),
         )
         out += (u, v)
+    if pairs:
+        out += top_pair_masses(faithful, len(capable), int(pairs))
+    del faithful
     if genotypes is not None:
         from .genotype_laws import dosage_laws
 
         # The redraw law's dosages from the emission-label pair masses.
         emitted = masses[:, (1 + int(errors)) * width:]
         out += (dosage_laws(emitted, *genotypes),)
+        if held_out is not None:
+            from .held_out import held_out_gl_carriers
+
+            named, tau, log_floor, _, (alt, mixed, weight, candidate, starts, stops) = held_out
+            out += (held_out_gl_carriers(emitted, alt, mixed, weight, candidate, np.ones(raw.shape[0], dtype=np.bool_),
+                                         starts, stops, named, tau, log_floor),)
     return out

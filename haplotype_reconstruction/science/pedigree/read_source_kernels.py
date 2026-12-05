@@ -9,7 +9,7 @@ from numba import prange
 
 from ...core.kernels import kernel
 from ..painting.api import apply_bin
-from ..shared.observation import misread_ordered, ordered_class_likelihoods
+from ..shared.observation import miss_class_ratios, misread_ordered, ordered_class_likelihoods
 from .kernels.preparation import OVERLOADS
 from .read_gaps import configuration_ratios, site_adjoint, site_row
 from .sources import reset_backward, reset_forward
@@ -399,7 +399,7 @@ def _site_factor(q1, q2, raw_gl, b_cohort, kappa, epsilon, tempered, out, allele
 def _background_alt(
     background_law, entering, beta, has_reads, marker_gl, marker_observed, state_alt, marker_site, marker_start,
     marker_stop, site_start, site_stop, alt, composed, laws, class_lik, gl, seen, cohort, epsilon, weight,
-    counts, error, loss, survival, absent, depth, donor_weights, result, lost, allele_misread=0.0,
+    counts, error, loss, survival, absent, depth, donor_weights, result, lost, allele_misread, miss, homozygote_factor,
 ):
     """result [N, M]: BACKGROUND's transmitted ALT probability per candidate and marker (one task per candidate and
     bin). A fractional BACKGROUND frequency q is conditioned on the candidate's reads: sum over the untransmitted
@@ -478,6 +478,9 @@ def _background_alt(
             cohort_gl[k] = cohort[candidate, site]
             configuration_ratios(class_lik[candidate, site], laws[site, candidate], alt, site,
                                  counts, error, loss, candidate, kappa[k], allele_misread)
+            # gl is L_m: a missed cell's class factors are the surviving allele's homozygote's
+            # (science.shared.observation)
+            miss_class_ratios(kappa[k], g0, g1, g2, miss[site], homozygote_factor)
         numerator = np.zeros(last_marker - first_marker, dtype=np.float64)
         marginal = np.zeros(last_marker - first_marker, dtype=np.float64)
         for second in range(states):

@@ -41,6 +41,8 @@ FILES = {
     "tables.TRUTH_PEDIGREE_COLUMNS": "simulation/truth_pedigree.csv",
     "tables.REFIT_EXCLUDED_COLUMNS": "founder_refit/excluded_samples.csv",
     "tables.REFIT_SUMMARY_COLUMNS": "founder_refit/summary.csv",
+    "tables.SITE_MISS_COLUMNS": "founder_refit/site_miss.csv",
+    "tables.SITE_MISS_FIT_COLUMNS": "founder_refit/site_miss_fit.csv",
     "tables.PHASE_SUMMARY_COLUMNS": "family_phase/summary.csv",
     "recombination.SPAN_COLUMNS": "recombination/coverage.csv",
     "recombination.CROSSOVER_COLUMNS": "recombination/crossovers.csv",

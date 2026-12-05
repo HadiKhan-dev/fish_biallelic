@@ -28,7 +28,7 @@ from ...core.errors import InputError
 from ...core.kernels import kernel
 from ..painting import api as painting_hmm
 from ..shared.cohort import gather_laws, painting_cohort
-from ..shared.observation import background_likelihoods, mix_likelihoods
+from ..shared.observation import background_likelihoods, miss_rates, mix_likelihoods
 from ..shared.recombination import haldane_fraction
 from . import child_reads, projection, read_sources
 from .kernels.preparation import OVERLOADS
@@ -156,6 +156,7 @@ def _site_parts(
     flags, and the bins' tempering weights at the path strength (the read builder's own)."""
     deep, composed, laws, class_lik = read_builder.site_parts(sites, samples)
     gl, seen = painting_hmm.gather_sites(evidence.likelihoods, evidence.observed, sites, samples)
+    miss, homozygote_factor = miss_rates(evidence.likelihoods, sites)  # gl is L_m (science.shared.observation)
     states, bins = painted.states, painted.bins
     group = max(1, int(painting_config.reference_snps_per_bin) // int(painting_config.snps_per_bin))
     alt = np.vstack([states.alt_probability(), np.asarray(states.background_frequency)[None, :]])
@@ -168,6 +169,8 @@ def _site_parts(
         epsilon=float(robustness_epsilon),
         allele_misread=allele_misread,
         foreign=foreign_reads(read_builder, sites, samples),
+        miss=miss,
+        homozygote_factor=homozygote_factor,
     )
 
 

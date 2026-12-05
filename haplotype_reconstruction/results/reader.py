@@ -397,6 +397,15 @@ class Results(ProductInputs):
             if (row := self._read(records, "summary", c)) is not None
         )
 
+    def site_miss(self) -> dict[str, Any] | None:
+        """The run's site allele-loss fit (record founder_refit/miss_fit: the site-class mixture and every contig's hard
+        sites with their positions, rates and posteriors), None before it is published."""
+        from ..stages.refit import records
+
+        if not self._has(None, records.MISS_FIT):
+            return None
+        return self._read(records, "miss_fit")
+
     def phase_summaries(self, *, elapsed_seconds: Mapping[str, float] | None = None) -> tuple[PhaseSummary, ...]:
         """Read available phase summaries without inferring any absent report field."""
         from ..stages.phase import records
