@@ -620,7 +620,12 @@ not ask again and insert no separate benchmark unless a new material risk appear
 
 ### 5.6 Durable state, interruptions and the clock
 
-- Keep important work on shared project or home storage; node-local scratch only for reproducible, disposable data.
+- Keep durable project outputs, checkpoints, run logs and handoffs on shared project RDS. Put personal caches and
+  other bulk working files under `/rds/user/ahk39/hpc-work`. Reserve `/home/ahk39` for small configuration and
+  live tool state. Use node-local scratch only for reproducible, disposable data.
+  Before running the suite or submitting a job, set `XDG_CACHE_HOME=/rds/user/ahk39/hpc-work/.home-storage/.cache`
+  and `HR_SUITE_RUNS=$XDG_CACHE_HOME/haplotype-reconstruction/suite-runs` in the job environment. Verify that both
+  resolve to RDS from the launch environment. The suite and Numba cache otherwise fall back to the home cache.
   Write outputs atomically where practical (temporary file, validate, rename).
 - Keep a progress file with each step, its outcome and a `NEXT:` line; check for an existing result before redoing
   work; write results before returning. A cut-off agent is interrupted, not passed or failed. Coordinators keep the
