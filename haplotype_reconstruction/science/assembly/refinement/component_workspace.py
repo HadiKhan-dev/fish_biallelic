@@ -37,7 +37,7 @@ from haplotype_reconstruction.science.shared.emissions import (
 from ..pairs import emission_pair_index as pair_index
 from .capabilities import EvidenceWindows
 from ...shared.copying import bin_switch_cost
-from ...shared.parameters import PATH_DIVISOR
+from ..parameters import path_strength
 from .objective import pair_code7
 from .overloads import overloads_for
 from .parameters import DEFAULT_GENOTYPE_ERROR, DEFAULT_RESET_RATE, MAP_PROBABILITY_FLOOR
@@ -186,6 +186,7 @@ class ComponentWorkspace:
         message_step: int | None = None,
         latent: Sequence[NDArray[np.int16] | None] | None = None,
         search_alleles_reversed: bool = False,
+        corrected: bool = False,
     ) -> None:
         if genetic_map is None:
             raise ValueError("founder refinement needs the contig's genetic map (map-derived switch costs)")
@@ -219,9 +220,11 @@ class ComponentWorkspace:
         positions = np.concatenate([np.asarray(panel.positions, np.int64) for panel in self.panels])
         self.hazards = map_hazards(positions, genetic_map, reset_rate, map_probability_floor)
         # The binned surrogate's uniform cost of a diplotype state change: the copying process's cost of a change
-        # across this component's typical gap between bins, at the path strength (docs/methods/genetic_map.md#cp01).
+        # across this component's typical gap between bins, at assembly's path strength (parameters.path_strength:
+        # the cost alone where ``evidence`` carries the read-sharing correction, ``corrected``, else the shared path
+        # divisor; docs/methods/genetic_map.md#cp01).
         # It ranks offers only; acceptance uses the per-homologue costs of the map hazards.
-        self.penalty = PATH_DIVISOR * bin_switch_cost(
+        self.penalty = path_strength(corrected) * bin_switch_cost(
             [panel.positions for panel in self.panels],
             self.bin_size,
             max(int(panel.rows) for panel in self.panels),

@@ -47,7 +47,12 @@ class RelationshipParameters:
             "provenance": (
                 "PD28; scale 1-q per bin; at most 0.03% wrong bins; no uninformative-bin penalty. 4.21 (ADVICE2 "
                 "11.1): the FLOOR of the per-unit, per-bin error min(1/2, max(0.001, sum of the members' u)), u the "
-                "reference painting's probability that a member's released pair is wrong."
+                "reference painting's probability that a member's released pair is wrong. Since 4.35 the PAIR units "
+                "read the run's own floor, (x + 1/2) / (sum(1 - q) + 1 / (2 d)) over the pairs the neutral fit links "
+                "(science.pedigree.allowances; 3e-6 to 1.3e-3 on the validation designs); this declared value stays "
+                "the floor of the TRIO units (true full-sib trios fail at 0.04 to 26 times the pair rate, above "
+                "0.001 on contaminated and structured designs, and no label-free choice of trios gave a robust "
+                "estimate) and of every unit of a run that links no pair."
             ),
         },
     )

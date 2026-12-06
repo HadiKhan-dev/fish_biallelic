@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 from haplotype_reconstruction.core.ties import WIDE_CLASS_QUANTA as WIDE_CLASS_QUANTA
 
-from ..shared.parameters import TRACT_LENGTH_BP, TRACT_SHARE
+from ..shared.parameters import PATH_DIVISOR, TRACT_LENGTH_BP, TRACT_SHARE
 from .count_rule.parameters import CountRuleParameters
 from .refinement.parameters import RefinementParameters
 
@@ -187,9 +187,13 @@ class AssemblyParameters:
     cost_scale: scale of the per-founder cost c = cost_scale x (mean sites per block / 200) x S x B
         (count_rule.criterion.founder_cost) of the join and founder refinement.
     read_classes: read-state classes per sample of the final assembly's tail exchange (science.assembly.
-        tail_exchange; 1 = the move is off, the default; 3, 5, 7, 9 = 2 minor + 3 as in the painting). The move prices
-        every exchange of two founder rows' tails by the cohort's read-state likelihood at the painting's path
-        strength (PaintingParameters.path_divisor) and read-state settings.
+        tail_exchange; 3, the default, 5, 7, 9 = 2 minor + 3 as in the painting; 1 = assembly reads no read state).
+        The move prices every exchange of two founder rows' tails by the cohort's read-state likelihood at the
+        painting's path strength (PaintingParameters.path_divisor) and read-state settings. With more than one
+        class every role's scoring view also takes the read-sharing correction (science.assembly.evidence), always
+        from the three-class chain, and the join and the refinement surrogate charge the copying cost alone
+        (path_strength). With 1 the tail exchange is off, the scoring view is the centred view itself and both keep
+        the shared path divisor.
     """
 
     batch_size: int = field(
@@ -279,6 +283,29 @@ class AssemblyParameters:
         },
     )
 
+
+# The path strength of assembly's binned objectives where their evidence carries the read-sharing correction
+# (release 4.35): the multiplier of the copying process's cost of a change in the join's penalty (join/emissions.py
+# base_switch_penalty) and in the refinement proposal surrogate's (refinement/component_workspace.py). Until 4.34
+# both read the shared PATH_DIVISOR (4), which stands for the dependence of summed site evidence on shared reads.
+# The scoring view now removes the repeated heterozygote penalty that reads spanning sites cause
+# (science/assembly/evidence.py), and on known truth the best path on the true panel is then nearest the true path
+# at the copying model's own cost (lab435, agents/d2_objective: wrong founder pair on long reads 5.2 % at 4 c
+# without the correction, 0.59 % at c with it; the clean short-read control is worse at 4 c than at c with it).
+# Where the view is not corrected both keep PATH_DIVISOR (path_strength below). Discovery, local selection, the
+# observation pilot and the painting keep PATH_DIVISOR. The refinement's exact objective F never read either
+# constant (its cost is c per homologue).
+ASSEMBLY_PATH_DIVISOR = 1.0
+
+
+def path_strength(corrected: bool) -> float:
+    """The multiplier of the copying process's cost of a change in assembly's binned objectives (the join's penalty
+    and the refinement proposal surrogate's), decided here for both: ASSEMBLY_PATH_DIVISOR where the evidence they
+    read carries the read-sharing correction (``corrected``: AssemblyEvidence.corrected, the role's scoring view has
+    corrected cells), the shared PATH_DIVISOR where it does not ([assembly] read_classes = 1, or a contig all of
+    whose samples bypass the read state). The cost alone on uncorrected evidence failed on known truth
+    (science/shared/parameters.py PATH_DIVISOR), so the strength follows the view, never the setting alone."""
+    return ASSEMBLY_PATH_DIVISOR if corrected else PATH_DIVISOR
 
 # Join search settings (docs/methods/assembly.md#aj12 through #aj29).
 # Batch-length factor of the join's switch penalty (docs/methods/assembly.md#aj02): 1 while the batch's output (mean

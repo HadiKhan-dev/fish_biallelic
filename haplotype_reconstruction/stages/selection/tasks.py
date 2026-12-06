@@ -28,7 +28,7 @@ from ...contracts.discovery import DiscoveredBlock
 from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.likelihoods import CodedLikelihoods, gather_likelihoods
 from ...contracts.observations import PairArray, dense_observed
-from ...contracts.panels import ComponentPanel, LocalPanel, materialise
+from ...contracts.panels import ComponentPanel, LocalPanel, materialise_released
 from ...contracts.selection import ContextProposal, RefitSummary
 from ...core.errors import InvariantError, SettingsError
 from ...core.ties import TieCount, TieCounts
@@ -568,7 +568,8 @@ def _expand_refit(state: RoundState, assembled: AssemblyResult | AssemblyProduct
     panels = tuple(item.panel for item in state.previous)
     expansion = context_expansion(
         panels,
-        materialise(assembled.components, assembled.prepared),
+        # the context refit reads the assembled founders' released calls, as local selection released them
+        materialise_released(assembled.components, assembled.prepared),
         state.evidence,
         session.genetic_map,
         session.parameters,

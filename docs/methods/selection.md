@@ -292,7 +292,7 @@ Cost and scope: Additional reductions within the release E-step; no independent 
 <a id="ls24"></a>
 ## ls24 Tied-alternative consensus release and the next round's representative
 
-Intersect panel row content across tied outcomes, withhold cells where released alleles disagree, average ALT probabilities and take minimum support. Maximise unknown-slot uncertainty over alternatives, order rows canonically and recompute unknown mass. The next round sees this conservative release, not every latent alternative.
+Intersect panel row content across tied outcomes, withhold cells where released alleles disagree, keep the least confident alternative's ALT probability (1/2 where the alternatives lie on different sides of 1/2) and take minimum support. Assembly reads a founder allele from this stored posterior at the release level ([prepared panels](assembly.md#prepared-panels)): with the least confident alternative's value it calls a cell only where every alternative's posterior reaches the level on the same side, the agreement the consensus asks of the released calls; the alternatives' mean would call a cell that one alternative holds at 0.99 and another at 0.75. Among rows of equal calls the alternatives' mean ALT probability orders the rows. Maximise unknown-slot uncertainty over alternatives, order rows canonically and recompute unknown mass. The next round sees this conservative release, not every latent alternative.
 
 Implementation: [science/selection/rounds.py](../../haplotype_reconstruction/science/selection/rounds.py).
 

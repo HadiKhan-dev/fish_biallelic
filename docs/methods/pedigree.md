@@ -768,9 +768,11 @@ At a bin boundary, the selector stays with probability 1 − theta and switches 
 prepared meiotic selector probabilities (numerically bounded by `transmission_switch_floor` and 1/2).
 
 At an informative bin the emission is 1 − m if the copied child's and selected parent's local painted classes
-agree, and m otherwise, with the bin's allowance m = min(1/2, max(0.01, v_c + v_p)): v the painting's per-bin
+agree, and m otherwise, with the bin's allowance m = min(1/2, max(m_run, v_c + v_p)): v the painting's per-bin
 label-error statistic of each sample's matched homologue (the reference painting's posterior allocation of expected
-lost copies; 4.21 h, A9, read from the painting's untempered chain). The floor 0.01 is `DirectionParameters.mismatch_probability`, 4.20's constant. These
+lost copies; 4.21 h, A9, read from the painting's untempered chain). The floor m_run is the run's own label mismatch
+([label allowances](#label-allowances), 4.35); `DirectionParameters.mismatch_probability` (0.01, 4.20's constant) is
+read only by a run that links no pair. These
 allowances are data-dependent working scores: penalties stay finite and one bin's contrast is bounded, but no union
 bound or validity under any dependence is claimed. If either sample
 has an unknown painted label in that bin, the copy emission is 1: the bin supplies no class comparison. Scheduled
@@ -782,8 +784,73 @@ probability theta / (T − 1), derived by dividing the change mass uniformly ove
 whole-component trajectories. This is not a free junction-rate constant. When T = 1, no trajectory change is
 possible. At each boundary, preserve only homologue alignments that minimise that sample's switches, averaging
 straight and crossed alignments equally when tied. Apply this independently to parent and child. Sum over the
-four-state paths, rescaling at each bin and accumulating natural log mass, and add independent component log
-likelihoods. The stored quantity is `transmission_log_likelihood`, in nats.
+four-state paths exactly, with one scale per child homologue: each child homologue's two selector masses are
+normalised on their own and that chain's natural log mass is carried beside them; the two chains are brought to a
+common scale only at an ambiguous child alignment, where they mix, and the total is the log-sum of the two chains.
+Add independent component log likelihoods. The stored quantity is `transmission_log_likelihood`, in nats; a material
+unit receives the growth of the log total mass over its bins. The sum is not rescaled jointly across the four states:
+the two child homologues exchange mass only where the child's alignment is ambiguous, so over a long stretch one of
+them can fall more than the float64 range (about 745 nats) behind the other and still explain the rest of the
+component better (a chain that far behind at an ambiguous alignment contributes nothing there and takes the leading
+chain's mass: exact to rounding).
+Releases up to 4.34 rescaled the four masses together at every bin, dropped that homologue for good and returned
+totals up to thousands of nats too low on 1–14 % of the (pair, chromosome, orientation) units of the validation
+designs (at the allowance floor 0.01 a homologue is lost after about 160 net mismatching bins); the unit cap of the
+direction model kept every released call the same on the six designs replayed.
+
+<a id="label-allowances"></a>
+**Label allowances (4.35).** Two consumers price a wrong painted label of a linked parent-offspring pair, and each
+reads the rate of the event it prices, estimated once per run, without labels, from the pairs the neutral fit below
+links as parent and offspring (the fit without any direction evidence: before every release decision, and
+independent of both allowances).
+
+- *The direction kernel's mismatch m_run, also the family transmission vote's per-label floor ([PD29](#pd29)).* The
+  kernel's own allowance on the linked pairs. Every contig stores its transmission blocks at the values of
+  `direction_mismatch_grid` (half decades from 1e-6 to 0.1: a numerical resolution, not a model constant); the
+  estimate is the grid value with the largest profile log likelihood of the linked pairs, each pair scored in both
+  orientations and counted in its better one (no orientation is known yet), plus the log prior below. The parabola
+  through the three grid values around the maximum is recorded as the grid's refinement check.
+  The decision reads the blocks stored at that value. This is not the rate of a wrong label: the kernel also pays
+  where two nearly identical panel classes carry one haplotype, over whole stretches of a few units; on the
+  validation designs it is 1.4e-5 (clean short reads) to 1.7e-2 (contaminated reads), where truly copied homologues
+  carry different classes in 1e-5 to 8e-4 of the bins.
+- *The relationship model's isolated error of a pair unit ([PD28](#pd28)).* (x + 1/2) / (sum(1 − q) + 1 / (2 d))
+  over the linked pairs' bins with both released pairs known: x the bins where the two pairs share no local class,
+  q the cohort chance of a shared class at the bin (1 − q is the chance that a wrong label shows), d the declared
+  `isolated_error`. On the validation designs it is within a factor of two of the rate measured on the true pairs
+  on 22 of 25 (3e-6 to 1.3e-3 per bin).
+
+*The prior.* Each estimate is the posterior mode of its rate under the prior m^(1/2) exp(−m / (2 d)), d the declared
+value of that rate: the half count of the Jeffreys (continuity) term of a rate estimated from a count, with the prior
+exposure 1 / (2 d) that puts the prior's mode at the declared value; no constant is added. An estimate that the data
+cannot resolve therefore does not replace the declared value: with exposure tending to zero both estimates are the
+declared values exactly; pairs that show no event in exposure E give 1 / (2 E + 1 / d); with the exposures of real
+runs (1e5 to 1e6 bins) the prior moves an estimate by less than 0.5 %. For the pair unit the mode is the closed form
+above; for the kernel's mismatch the log prior (1/2) log m − m / (2 d) is added to the profile. Nothing bounds an
+estimate from below except the material: a clean run with much material and no event gets an allowance near 1 / (2 E)
+(3e-6 on a simulated clean short-read design). What then limits an over-confident allowance is the rest of each
+model, which stays as declared: a unit's allowance is the larger of the estimate and the painting's own stated label
+uncertainty at the bin; the relationship model explains an incompatible bin by its failure process whenever that is
+cheaper (at the declared process a failure of one bin costs about 2.5e-4 on bins of 0.2 cM, so an allowance below
+that changes a linked pair's log likelihood by at most about 1.5 nats per lone incompatible bin against the declared
+1e-3); and its trio units keep the declared `isolated_error`.
+
+*What the pair estimate is fitted on.* The pooled pair rate is fitted on the pairs that the sibling guard then tests
+under the parent-offspring hypothesis, and it counts every incompatible bin of those pairs as an isolated error,
+including bins inside a failure tract, whose process stays declared. Both push in known directions: tract bins raise
+the estimate, and selecting the linked pairs lowers it, because the pairs a fit links are the cleaner ones (on the
+validation designs the rate on the released pairs is below the rate on all true pairs by at most 2.5 times). The
+estimate does not use the guard's verdicts, and the guard's alternative processes are not fitted.
+
+Both count equalities of bin-local painted classes, which exchanging the REF and ALT labels does not change. Two
+things stay declared. The relationship model's trio units keep `isolated_error`: true full-sib trios fail at 0.04 to
+26 times the pair rate between designs (above the declared 1e-3 on contaminated and structured designs), trios of
+released sibships miss the sibships whose parents are not sequenced, trios pooled within relatedness families are
+dominated by a single non-sib trio, and a mixture over the model's own four processes is biased low where the errors
+sit in few trios. The failure process (`failure_region_rate`, `failure_region_length`) stays declared: an entry rate
+and a length are not identifiable from the 0 to 60 incompatible bins a run's linked pairs show. A run whose neutral
+fit links no pair with known bins keeps the declared values; it has no edge to orient or test. The allowances in
+force, the counts and the profile are written to `pedigree/summary.json` (`label_allowances`).
 
 For each material unit compare the forward and reverse joint log likelihoods, d = log L(c ← p) − log L(p ← c).
 A unit's contrast carries direction only through the transmitting meiosis: where the transmitted homologue shows a
@@ -1294,7 +1361,10 @@ The distance of prepared selector boundary theta is `−0.5 log(1−2 theta)` Mo
 bins; there is no extra switch floor in this evidence. Each component starts independently in the stationary law
 of a continuous-time S/N process. With R = lambda_in + lambda_out and pi_N = lambda_in/R, a known-bin gap g gives
 `P(S→N) = pi_N (1−exp(−R g))` and `P(N→S) = (1−pi_N) (1−exp(−R g))`.
-S emits one with probability `isolated_error * (1−q_t)` and zero with the complementary probability; an isolated
+S emits one with probability `e * (1−q_t)` and zero with the complementary probability, e the unit's isolated error
+min(1/2, max(floor, sum of the members' u)): the floor is the run's own pair allowance for a pair unit
+([label allowances](#label-allowances), 4.35) and `isolated_error` for a trio unit (and for every unit of a run that
+links no pair); an isolated
 painting error can show infeasibility only where the chance law permits it. N emits a cohort chance chain with first-bin P(0)=q_t,
 `P(1|previous 1)=s`, and `P(1|previous 0)=min(1−1e−6,(1−q_t)(1−s)/q_t)`.
 Use a scaled forward sum and accumulate natural log likelihoods. The four processes, in stored order, are
@@ -1388,11 +1458,12 @@ ln(K_b - 1) more and erode true-parent votes at large K_b). The joint law comes 
 statistic of the member (h, from the untempered chain, on its scheduled homologues): v_t the probability that label t
 is wrong and u that the pair is wrong. Since the pair is right exactly when both released classes are carried,
 u = P(label 0 wrong or label 1 wrong) and p11 = v_0 + v_1 - u, p10 = v_0 - p11, p01 = v_1 - p11, p00 = 1 - u. The floor
-stays because the posterior is overconfident: each marginal lies in [0.01, 1/2] (`DirectionParameters.mismatch_probability`,
-PD06's convention), p11 is clipped to what the marginals allow, and every error pattern is at least its independence
-value at the floor (p10, p01 >= 0.01 (1 - 0.01), p11 >= 0.01^2), p00 being the remainder. No pattern is zero, so every
-emission is positive: a hypothesis needing a wrong label is penalised, never excluded. Without label errors the law is
-4.21's, (1 - 0.01)^2, 0.01 (1 - 0.01), 0.01 (1 - 0.01), 0.01^2. The per-bin posterior marginals enter every bin as
+stays because the posterior is overconfident: each marginal lies in [delta, 1/2], delta the run's own label mismatch
+([label allowances](#label-allowances), 4.35; `DirectionParameters.mismatch_probability`, 0.01, for a run that links
+no pair: PD06's convention), p11 is clipped to what the marginals allow, and every error pattern is at least its
+independence value at the floor (p10, p01 >= delta (1 - delta), p11 >= delta^2), p00 being the remainder. No pattern is
+zero, so every emission is positive: a hypothesis needing a wrong label is penalised, never excluded. Without label
+errors the law is (1 - delta)^2, delta (1 - delta), delta (1 - delta), delta^2. The per-bin posterior marginals enter every bin as
 emissions; their dependence along the chain is not modelled. Bins without both labels emit 1. A witness may instead be a half child of latent 0 or of latent
 1 (one homologue through a meiotic selector over that diploid's homologues, the other a free founder mosaic under
 the same law, summed), a direct observation of a latent diploid (a sequenced parent of the family; under PAR only

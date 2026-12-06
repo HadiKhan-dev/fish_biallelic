@@ -272,8 +272,10 @@ def reference_normalisers(panels, evidence, genetic_map, founders, reset_rate=CO
 
 
 # ---------------------------------------------------------------------------------------------- package glue
-def workspace(synthetic, *, resident=True, capacity=None, message_step=None, min_sites_per_bin=1, max_bins=100):
-    """The package's ComponentWorkspace over a synthetic component (the stage's construction, explicit storage)."""
+def workspace(synthetic, *, resident=True, capacity=None, message_step=None, min_sites_per_bin=1, max_bins=100,
+              corrected=False):
+    """The package's ComponentWorkspace over a synthetic component (the stage's construction, explicit storage).
+    ``corrected``: the evidence is said to carry the read-sharing correction (the surrogate's path strength)."""
     from haplotype_reconstruction.science.assembly.refinement.component_workspace import ComponentWorkspace
     from haplotype_reconstruction.stages.assembly.storage import Windows
 
@@ -290,6 +292,7 @@ def workspace(synthetic, *, resident=True, capacity=None, message_step=None, min
         genetic_map=synthetic.genetic_map,
         windows_factory=factory,
         message_step=message_step,
+        corrected=corrected,
     )
 
 

@@ -51,6 +51,9 @@ class RefinementSettings:
         default=None, repr=False, compare=False, metadata={"stored": False}
     )
     search_alleles_reversed: bool = False
+    # The component's evidence carries the read-sharing correction (AssemblyEvidence.corrected): the path strength of
+    # the proposal surrogate's penalty (science.assembly.parameters.path_strength).
+    corrected: bool = False
 
 
 def _tie_record(counter):

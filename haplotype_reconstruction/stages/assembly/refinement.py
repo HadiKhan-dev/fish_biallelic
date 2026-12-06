@@ -93,6 +93,7 @@ def refine_component(
             windows_factory=windows_factory,
             message_step=storage.message_step,
             search_alleles_reversed=settings.search_alleles_reversed,
+            corrected=settings.corrected,
         )
         component, result = science_refine_component(
             number,
@@ -137,6 +138,7 @@ def refine(
         session.ties.reverse,
         session.ties.census,
         search_alleles_reversed=session.inputs.search_alleles_reversed,
+        corrected=session.inputs.evidence.corrected,
     )
     records = None if session.records is None else session.records.scoped(refined_key(state.level))
     tasks = []

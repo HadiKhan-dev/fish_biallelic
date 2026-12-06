@@ -66,13 +66,30 @@ def run(
     if request is None or selected is None:
         raise SettingsError(f"{contig}: assembly needs published selection round {previous}")
     evidence_request, evidence, _, source = _chain_evidence(reader, store, contig)
+    # the posterior level at which assembly reads a founder allele of a local panel: local selection's release level
+    # (science.assembly.prepared); one value for the role's prepared panels and its correction's objective sites
+    release_level = float(resolved.parameters.local_selection.release.min_call_probability)
     from ...engine.cpu import spare_threads, thread_team
     from ...science.assembly.evidence import DEPTH_ROWS
 
     # The views are built in this serial chain step, which the contig's other work waits for: the task's CPUs plus
     # its lane's idle ones.
     with thread_team(spare_threads(DEPTH_ROWS)):
-        view = source()  # no assembly arrays live in the cached chain tuple
+        memory = None
+        if int(resolved.parameters.assembly.read_classes) > 1:
+            # The read chain of the scoring view's read-sharing correction, on the objective sites of this role's
+            # selected panels (science.assembly.evidence); it lives only while the view is built.
+            from ...science.assembly.prepared import prepare_panels
+            from ..assembly.read_memory import open_read_memory
+
+            # the prepared panels the role's completion step publishes (the same pure function of the selected
+            # panels and of the release level): the correction's objective sites are the sites of their reading
+            memory = open_read_memory(
+                root, contig, resolved.parameters.painting, prepare_panels(tuple(selected), release_level),
+                len(source.positions), evidence=evidence, label="" if context is None else f" context {context}",
+            )
+        view = source(memory)  # no assembly arrays live in the cached chain tuple
+        del memory
     if context is None:
         from ...engine.workers import release_resident_namespace
 
@@ -95,6 +112,7 @@ def run(
         AssemblyInputs(
             tuple(selected), view, working_maps(store, reader.manifest, maps).for_contig(contig),
             search_alleles_reversed=evidence.search_alleles_reversed,
+            release_level=release_level,
         ),
         resolved.parameters.assembly,
         Role.FINAL if context is None else Role.CONTEXT,

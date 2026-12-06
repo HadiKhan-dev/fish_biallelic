@@ -119,6 +119,19 @@ class ScoringNumerics:
             ),
         },
     )
+    direction_mismatch_grid: tuple[float, ...] = field(
+        default=(1e-6, 3e-6, 1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 0.1),
+        metadata={
+            "provenance": (
+                "PD06 (4.35); values of the direction kernel's mismatch allowance at which every contig stores its "
+                "transmission blocks, so that the decision can take the run's own allowance "
+                "without re-reading a contig (half decades from 1e-6 to 0.1; 0.01, the declared value used when a "
+                "run links no pair, is one of them). Numerical resolution of the estimate (a factor 3.2 between "
+                "neighbours; the decision records the parabola optimum through the three values around the "
+                "maximum as its refinement check), not a model constant."
+            ),
+        },
+    )
     direction_coin_share_grid: int = field(
         default=100,
         metadata={
@@ -271,6 +284,7 @@ ORDER_MINIMUM_UNIT_WEIGHT = SCORING_NUMERICS.order_minimum_unit_weight
 ORDER_VARIANCE_OFFSET = SCORING_NUMERICS.order_variance_offset
 DIRECTION_RELIABILITY_GRID = SCORING_NUMERICS.direction_reliability_grid
 DIRECTION_COIN_SHARE_GRID = SCORING_NUMERICS.direction_coin_share_grid
+DIRECTION_MISMATCH_GRID = SCORING_NUMERICS.direction_mismatch_grid
 JUNCTION_UNREACHABLE_STATE = SCORING_NUMERICS.junction_unreachable_state
 JUNCTION_UNREACHABLE_COUNT = SCORING_NUMERICS.junction_unreachable_count
 

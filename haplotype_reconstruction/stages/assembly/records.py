@@ -541,14 +541,17 @@ def assembly_identity(
 
     required = {"panels", "evidence", "payload", "map"}
     # tail_exchange: what the final role's tail exchange reads beyond these (stages.assembly.tail_exchange.
-    # source_identity); present exactly when that move is on.
-    if not required <= set(upstream) <= required | {"tail_exchange"}:
+    # source_identity); present exactly when that move is on. read_memory: the same digest for the read chain of
+    # the scoring view's read-sharing correction (stages.assembly.read_memory); present in every role whose view
+    # takes the correction.
+    if not required <= set(upstream) <= required | {"tail_exchange", "read_memory"}:
         raise InvariantError(f"assembly identity needs {sorted(required)}")
     settings = identity_value(parameters)
     if role == "context":
         settings.pop("refinement", None)
         settings.pop("minimum_levels", None)
-        settings.pop("read_classes", None)  # the tail exchange is a move of the final role only
+        if "read_memory" not in upstream:
+            settings.pop("read_classes", None)  # read_classes = 1: no role reads a read state
         if "tail_exchange" in upstream:
             raise InvariantError("a context assembly has no tail exchange")
     elif role != "final":
@@ -574,19 +577,20 @@ class Reader:
     records: RecordCapability | None = None
 
     def decode(self, payload: Mapping[str, Any]) -> Any:
-        from haplotype_reconstruction.contracts.panels import materialise
+        from haplotype_reconstruction.contracts.panels import materialise_released
 
         require_schema(payload, self.schema)
         prepared = self.prepared if self.records is None else _read_prepared(self.records)
         if self.product in ("founders", "assembly"):
             result = decode_product(payload, prepared=prepared)
-            return result if self.product == "assembly" else materialise(result.components, result.prepared)
+            # a reader outside assembly gets the founders' released calls (contracts.panels.released_reading)
+            return result if self.product == "assembly" else materialise_released(result.components, result.prepared)
         components = decode_components(payload["components"])
         if "exchange" in payload:  # the final product read as stage panels
             from .exchange import apply_exchange
 
             prepared = apply_exchange(prepared, payload["exchange"])
-        return materialise(components, prepared)
+        return materialise_released(components, prepared)
 
 
 def _read_prepared(records: RecordCapability) -> tuple[PreparedPanel, ...]:
@@ -636,10 +640,18 @@ def expected(store, manifest, *, contig, round_name=None, upstream=None, levels=
             map=map_identity(store, manifest, contig),
         )
     parameters = from_payload(AssemblyParameters, manifest["parameters"]["assembly"])
-    if round_name is None and int(parameters.read_classes) > 1 and "tail_exchange" not in upstream:
+    if int(parameters.read_classes) > 1:
         from .tail_exchange import source_identity
 
-        upstream = dict(upstream, tail_exchange=source_identity(store, manifest))
+        # one digest: the read chain of every role's scoring view and of the final role's tail exchange
+        read_source = None
+        if "read_memory" not in upstream:
+            read_source = source_identity(store, manifest)
+            upstream = dict(upstream, read_memory=read_source)
+        if round_name is None and "tail_exchange" not in upstream:
+            upstream = dict(
+                upstream, tail_exchange=source_identity(store, manifest) if read_source is None else read_source
+            )
     root = assembly_identity(
         parameters,
         upstream,

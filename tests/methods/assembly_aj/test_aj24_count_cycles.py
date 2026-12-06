@@ -120,8 +120,10 @@ def count_history(summary):
     return history
 
 
-# Joins whose searches close count cycles (a born path deleted again), some ambiguously.
-CYCLING = [("recomb", 5), ("recomb", 6), ("big", 0), ("big", 2)]
+# Joins whose searches close count cycles (a born path deleted again), some ambiguously. Each of these seeds closes
+# a cycle at assembly path strengths 1, 2 and 4 alike (("big", 2) did so only at 2 and 4), so the fixtures do not
+# depend on parameters.ASSEMBLY_PATH_DIVISOR.
+CYCLING = [("recomb", 5), ("recomb", 6), ("big", 0), ("big", 3)]
 DESIGNS = dict(recomb=dict(recomb=0.3, alias=True), big=dict(blocks=6, founders=6, samples=80, recomb=0.3))
 
 

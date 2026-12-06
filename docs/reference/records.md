@@ -169,6 +169,7 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `genetic_map` | `ChromosomeGeneticMap` | state | () | 1 | ChromosomeGeneticMap | True | `required` |
 | `reverse` | `bool` | state | () | 1 | bool | True | `False` |
 | `tie_keep` | `tuple[str, ...]` | state | () | 1 | tuple[str, ...] | True | `()` |
+| `corrected` | `bool` | state | () | 1 | bool | True | `False` |
 | `census` | `Callable[[TieCensus], None] &#124; None` | diagnostic | () | 1 | census capability | False | `None` |
 
 ## assembly.JoinInputs
@@ -182,6 +183,8 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `offsets` | `NDArray[np.int64]` | state | ('n+1',) | site | int64 | True | `required` |
 | `samples` | `NDArray[np.int64]` | state | ('S',) | 1 | int64 | True | `required` |
 | `cohort` | `NDArray[np.float64] &#124; None` | state | ('L', '3') | probability | float64 | True | `None` |
+| `plain` | `NDArray[np.float64] &#124; None` | evidence | ('N', 'L_contig', '3') | 1 | float64 | True | `None` |
+| `columns` | `NDArray[np.int64] &#124; None` | state | ('L',) | site | int64 | True | `None` |
 
 ## assembly.ReleaseFamily
 
@@ -1679,6 +1682,24 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `capped_children` | `tuple[int, ...]` | report | ('C',) | 1 | int64 | True | `()` |
 | `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
 
+## pedigree.LabelAllowances
+
+Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
+
+| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
+|---|---|---|---|---|---|---|---|
+| `mismatch` | `float` | state | () | probability | float | True | `required` |
+| `pair_error` | `float` | state | () | probability | float | True | `required` |
+| `estimated` | `bool` | state | () | 1 | bool | True | `required` |
+| `linked_pairs` | `int` | report | () | 1 | int | True | `required` |
+| `pair_bins` | `float` | report | () | painting bins | float | True | `required` |
+| `incompatible_bins` | `float` | report | () | painting bins | float | True | `required` |
+| `chance_exposure` | `float` | report | () | painting bins | float | True | `required` |
+| `mismatch_grid` | `tuple[float, ...]` | report | () | probability | tuple[float, ...] | True | `required` |
+| `profile_log_likelihood` | `tuple[float, ...]` | report | () | nats | tuple[float, ...] | True | `required` |
+| `refined_mismatch` | `float` | report | () | probability | float | True | `required` |
+| `resolution_floor` | `float` | report | () | probability | float | True | `required` |
+
 ## pedigree.GenomeScores
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
@@ -1720,6 +1741,11 @@ Decision input: the run's material units, summed from every informative contig's
 | `contig_working_morgans` | `np.ndarray &#124; None` | report | ('C',) | Morgans | float64 | True | `None` |
 | `contig_markers` | `np.ndarray &#124; None` | report | ('C',) | 1 | int64 | True | `None` |
 | `chromosome_summary` | `tuple[ChromosomeSummaryView, ...]` | obs | () | 1 | tuple[ChromosomeSummaryView, ...] | True | `()` |
+| `transmission_grid` | `np.ndarray &#124; None` | evidence | ('H', 'D', 'G') | nats | float64 | True | `None` |
+| `pair_incompatible` | `np.ndarray &#124; None` | evidence | ('H', 'D') | painting bins | float64 | True | `None` |
+| `pair_chance_exposure` | `np.ndarray &#124; None` | evidence | ('H', 'D') | painting bins | float64 | True | `None` |
+| `pair_bins` | `np.ndarray &#124; None` | evidence | ('H', 'D') | painting bins | float64 | True | `None` |
+| `label_allowances` | `LabelAllowances &#124; None` | state | () | 1 | LabelAllowances &#124; None | True | `None` |
 
 ## pedigree.ExclusionEvidence
 
@@ -2189,7 +2215,8 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `regime` | `str` | state | () | 1 | str | True | `'standard'` |
 | `material` | `MaterialChoice &#124; None` | report | () | 1 | MaterialChoice &#124; None | True | `None` |
 | `map_scale` | `MapScaleEstimate &#124; None` | report | () | 1 | MapScaleEstimate &#124; None | True | `None` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `11` |
+| `label_allowances` | `LabelAllowances &#124; None` | report | () | 1 | LabelAllowances &#124; None | True | `None` |
+| `schema` | `int` | diagnostic | () | 1 | int | True | `12` |
 
 ## pedigree.PedigreeResult
 
@@ -2722,6 +2749,8 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `contigs` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
 | `dyads` | `np.ndarray` | state | ('D', '2') | 1 | int64 | True | `required` |
 | `trios` | `np.ndarray` | state | ('T', '3') | 1 | int64 | True | `required` |
+| `pair_error` | `float &#124; None` | state | () | probability | float &#124; None | True | `None` |
+| `label_mismatch` | `float &#124; None` | state | () | probability | float &#124; None | True | `None` |
 
 ## pedigree.RelationshipChance
 
@@ -2762,6 +2791,7 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `children` | `np.ndarray` | state | ('E',) | 1 | int64 | True | `required` |
 | `offsets` | `np.ndarray` | state | ('E+1',) | 1 | int64 | True | `required` |
 | `members` | `np.ndarray` | state | ('M',) | 1 | int64 | True | `required` |
+| `delta` | `float &#124; None` | state | () | probability | float &#124; None | True | `None` |
 
 ## pedigree.TransmissionEvidence
 
@@ -2892,7 +2922,7 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-Composite evidence of one informative contig as its pieces of the genome's material units (record ``pedigree/floored_scores``, schema 5; DESIGN_417 I1). A piece is the run of a painting component's bins between two whole-Morgan cuts of the genome axis (MaterialParameters.unit_morgans); ``offset_morgans`` is the genome coordinate of the contig's first scored bin (the working Morgans of every earlier informative contig, configured order) and ``end_morgans`` the coordinate after its last component. Every piece field is a sum of per-bin increments of one never-restarted chain, so the stacking sums pieces into units exactly; the units (and the tail rule) never enter this record. floor: float64 [N] the screen's M1 floor of each child on this contig (CompactM1.floors); the stacking spreads the genome deficit of the floors over all units by bins (DESIGN_417 D7). component_count, scored_component_count: painting components / prepared components. junction_dyads: int64 [D, 2] (child c, parent p) dyads the decision orients: both directions of every eligible edge, in row-major order (the same for every contig of a run). working_morgans: the contig's configured working-map distance (its scored components' Haldane length).
+Composite evidence of one informative contig as its pieces of the genome's material units (record ``pedigree/floored_scores``, schema 6; DESIGN_417 I1). A piece is the run of a painting component's bins between two whole-Morgan cuts of the genome axis (MaterialParameters.unit_morgans); ``offset_morgans`` is the genome coordinate of the contig's first scored bin (the working Morgans of every earlier informative contig, configured order) and ``end_morgans`` the coordinate after its last component. Every piece field is a sum of per-bin increments of one never-restarted chain, so the stacking sums pieces into units exactly; the units (and the tail rule) never enter this record. floor: float64 [N] the screen's M1 floor of each child on this contig (CompactM1.floors); the stacking spreads the genome deficit of the floors over all units by bins (DESIGN_417 D7). component_count, scored_component_count: painting components / prepared components. junction_dyads: int64 [D, 2] (child c, parent p) dyads the decision orients: both directions of every eligible edge, in row-major order (the same for every contig of a run). working_morgans: the contig's configured working-map distance (its scored components' Haldane length).
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
@@ -2906,7 +2936,7 @@ Composite evidence of one informative contig as its pieces of the genome's mater
 | `floor` | `np.ndarray` | state | ('N',) | nats | float64 | True | `required` |
 | `working_morgans` | `float` | report | () | Morgans | float64 | True | `required` |
 | `pieces` | `BlockScores` | state | () | 1 | BlockScores | True | `required` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `5` |
+| `schema` | `int` | diagnostic | () | 1 | int | True | `6` |
 
 ## pedigree.MapBlock
 
@@ -2940,6 +2970,10 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `junctions` | `np.ndarray` | evidence | ('P', 'N') | painting bins | float64 | True | `required` |
 | `callable_bins` | `np.ndarray` | evidence | ('P', 'N') | painting bins | float64 | True | `required` |
 | `transmission_log_likelihood` | `np.ndarray` | evidence | ('P', 'D') | nats | float64 | True | `required` |
+| `transmission_grid` | `np.ndarray &#124; None` | evidence | ('P', 'D', 'G') | nats | float64 | True | `None` |
+| `pair_incompatible` | `np.ndarray &#124; None` | evidence | ('P', 'D') | painting bins | float64 | True | `None` |
+| `pair_chance_exposure` | `np.ndarray &#124; None` | evidence | ('P', 'D') | painting bins | float64 | True | `None` |
+| `pair_bins` | `np.ndarray &#124; None` | evidence | ('P', 'D') | painting bins | float64 | True | `None` |
 
 ## pedigree.CompactM1
 

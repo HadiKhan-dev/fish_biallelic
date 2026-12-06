@@ -58,6 +58,39 @@ def edge_index(edges: np.ndarray, n_samples: int, children: np.ndarray, parents:
 
 
 @dataclass(frozen=True)
+class LabelAllowances:
+    """The run's own allowances for a wrong painted label, estimated once at the decision's start from the pairs its
+    neutral fit links as parent and offspring, before any release decision (science.pedigree.allowances; 4.35).
+
+    mismatch: the direction kernel's per-bin mismatch allowance and the family transmission vote's per-label floor
+        delta: the kernel's own value on the linked pairs, on the stored grid (the posterior mode under the prior
+        centred on the declared value, science.pedigree.allowances).
+    pair_error: the relationship model's isolated error of a PAIR unit: (incompatible_bins + 1/2) /
+        (chance_exposure + 1 / (2 d)), d the declared isolated error (the same prior).
+    estimated: False when the run links no pair with known bins; both values are then the declared ones.
+    linked_pairs, pair_bins, incompatible_bins, chance_exposure: the linked pairs, their bins with both released
+        pairs known, those where the two share no local class (x), and the sum of 1 - q over the known bins.
+    mismatch_grid, profile_log_likelihood: the grid and the linked pairs' profile log likelihood on it (each pair
+        in its better orientation), relative to its maximum.
+    refined_mismatch: the optimum of the parabola through the three grid values around the maximum (the grid's
+        refinement check; equal to mismatch at an end of the grid).
+    resolution_floor: 1 / (2 pair_bins), below which the linked pairs alone cannot resolve an allowance (half an
+        event); reported, not applied: the prior keeps an unresolved estimate at the declared value."""
+
+    mismatch: float = record_field("state", units="probability", dtype="float")
+    pair_error: float = record_field("state", units="probability", dtype="float")
+    estimated: bool = record_field("state", dtype="bool")
+    linked_pairs: int = record_field("report", dtype="int")
+    pair_bins: float = record_field("report", units="painting bins", dtype="float")
+    incompatible_bins: float = record_field("report", units="painting bins", dtype="float")
+    chance_exposure: float = record_field("report", units="painting bins", dtype="float")
+    mismatch_grid: tuple[float, ...] = record_field("report", units="probability", dtype="tuple[float, ...]")
+    profile_log_likelihood: tuple[float, ...] = record_field("report", units="nats", dtype="tuple[float, ...]")
+    refined_mismatch: float = record_field("report", units="probability", dtype="float")
+    resolution_floor: float = record_field("report", units="probability", dtype="float")
+
+
+@dataclass(frozen=True)
 class GenomeScores:
     """Decision input: the run's material units, summed from every informative contig's pieces (not a record).
 
@@ -126,6 +159,23 @@ class GenomeScores:
     chromosome_summary: tuple[ChromosomeSummaryView, ...] = record_field(
         "obs", dtype="tuple[ChromosomeSummaryView, ...]", default=(), kw_only=True
     )
+    # 4.35: the inputs of the run's own label allowances (science.pedigree.allowances), summed over units like every
+    # piece field. transmission_grid float64 [H, D, G]: transmission_log_likelihood at each value of the mismatch
+    # grid (numerical_parameters.DIRECTION_MISMATCH_GRID); pair_incompatible / pair_chance_exposure / pair_bins
+    # float64 [H, D]: per dyad the bins where both released pairs are known and share no local class, the sum of
+    # 1 - q over the bins where both are known (q the cohort chance of a shared class), and those bins' number.
+    # None in fixtures without them and after the decision's start, which keeps only the selected blocks.
+    transmission_grid: np.ndarray | None = record_field(
+        "evidence", axes=("H", "D", "G"), units="nats", dtype="float64", default=None, kw_only=True)
+    pair_incompatible: np.ndarray | None = record_field(
+        "evidence", axes=("H", "D"), units="painting bins", dtype="float64", default=None, kw_only=True)
+    pair_chance_exposure: np.ndarray | None = record_field(
+        "evidence", axes=("H", "D"), units="painting bins", dtype="float64", default=None, kw_only=True)
+    pair_bins: np.ndarray | None = record_field(
+        "evidence", axes=("H", "D"), units="painting bins", dtype="float64", default=None, kw_only=True)
+    # the allowances in force (None: fixtures without the grid; every consumer then reads its declared value)
+    label_allowances: LabelAllowances | None = record_field(
+        "state", dtype="LabelAllowances | None", default=None, kw_only=True)
 
     @property
     def regime_basis_morgans(self) -> float:
@@ -799,7 +849,11 @@ class Pedigree:
     map_scale: MapScaleEstimate | None = record_field(
         "report", dtype="MapScaleEstimate | None", default=None, kw_only=True
     )
-    schema: int = schema_field(11)
+    # 4.35: the run's own label allowances (None: a run that scored no grid, or a not-assessable run)
+    label_allowances: LabelAllowances | None = record_field(
+        "report", dtype="LabelAllowances | None", default=None, kw_only=True
+    )
+    schema: int = schema_field(12)
 
 
 @dataclass(frozen=True)
@@ -1453,6 +1507,13 @@ class RelationshipRequest:
     contigs: tuple[str, ...] = record_field("obs", dtype="tuple[str, ...]")
     dyads: np.ndarray = record_field("state", axes=("D", "2"), dtype="int64")
     trios: np.ndarray = record_field("state", axes=("T", "3"), dtype="int64")
+    # 4.35: the run's label allowances the request was frozen with (LabelAllowances): pair_error is the isolated
+    # error of the PAIR units (the trio units keep RelationshipParameters.isolated_error), label_mismatch the family
+    # transmission vote's delta. None: the declared values (fixtures; a run that links no pair).
+    pair_error: float | None = record_field("state", units="probability", dtype="float | None", default=None,
+                                            kw_only=True)
+    label_mismatch: float | None = record_field("state", units="probability", dtype="float | None", default=None,
+                                                kw_only=True)
 
     def __post_init__(self) -> None:
         for rows, width in ((self.dyads, 2), (self.trios, 3)):
@@ -1520,6 +1581,9 @@ class TransmissionRequest:
     children: np.ndarray = record_field("state", axes=("E",), dtype="int64")
     offsets: np.ndarray = record_field("state", axes=("E+1",), dtype="int64")
     members: np.ndarray = record_field("state", axes=("M",), dtype="int64")
+    # 4.35: the per-label floor delta of the vote's allowances, the run's own label mismatch (LabelAllowances);
+    # None: DirectionParameters.mismatch_probability (fixtures; a run that links no pair).
+    delta: float | None = record_field("state", units="probability", dtype="float | None", default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         n, e = len(self.sample_ids), len(self.parents)
@@ -1537,6 +1601,8 @@ class TransmissionRequest:
         digest = hashlib.sha256(json.dumps([list(self.sample_ids), list(self.contigs)]).encode())
         for rows in (self.parents, self.children, self.offsets, self.members):
             digest.update(np.ascontiguousarray(rows, dtype=np.int64).tobytes())
+        if self.delta is not None:
+            digest.update(repr(float(self.delta)).encode())
         return digest.hexdigest()
 
 
@@ -1805,7 +1871,7 @@ class PreparedChromosome:
 @dataclass(frozen=True)
 class ChromosomeScores:
     """Composite evidence of one informative contig as its pieces of the genome's material units (record
-    ``pedigree/floored_scores``, schema 5; DESIGN_417 I1).
+    ``pedigree/floored_scores``, schema 6; DESIGN_417 I1).
 
     A piece is the run of a painting component's bins between two whole-Morgan cuts of the genome axis
     (MaterialParameters.unit_morgans); ``offset_morgans`` is the genome coordinate of the contig's first scored bin
@@ -1829,7 +1895,7 @@ class ChromosomeScores:
     floor: np.ndarray = record_field("state", axes=("N",), units="nats", dtype="float64")
     working_morgans: float = record_field("report", axes=(), units="Morgans", dtype="float64")
     pieces: BlockScores = record_field("state", dtype="BlockScores")
-    schema: int = schema_field(5)
+    schema: int = schema_field(6)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -1867,6 +1933,16 @@ class BlockScores:
     junctions: np.ndarray = record_field("evidence", axes=("P", "N"), units="painting bins", dtype="float64")
     callable_bins: np.ndarray = record_field("evidence", axes=("P", "N"), units="painting bins", dtype="float64")
     transmission_log_likelihood: np.ndarray = record_field("evidence", axes=("P", "D"), units="nats", dtype="float64")
+    # 4.35 (GenomeScores documents them): the transmission blocks on the mismatch grid and the pair counts of the
+    # run's label allowances; transmission_log_likelihood is the grid's slice at the declared value.
+    transmission_grid: np.ndarray | None = record_field(
+        "evidence", axes=("P", "D", "G"), units="nats", dtype="float64", default=None, kw_only=True)
+    pair_incompatible: np.ndarray | None = record_field(
+        "evidence", axes=("P", "D"), units="painting bins", dtype="float64", default=None, kw_only=True)
+    pair_chance_exposure: np.ndarray | None = record_field(
+        "evidence", axes=("P", "D"), units="painting bins", dtype="float64", default=None, kw_only=True)
+    pair_bins: np.ndarray | None = record_field(
+        "evidence", axes=("P", "D"), units="painting bins", dtype="float64", default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)

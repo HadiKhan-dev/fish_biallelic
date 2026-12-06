@@ -13,8 +13,39 @@ import numpy as np
 
 from ...contracts.pedigree import BlockScores, ChromosomeScores
 from ...core.errors import InvariantError
-from . import blocks, exposure, junctions, read_block_forward, transmission
+from . import allowances, blocks, exposure, junctions, read_block_forward, relationship, transmission
+from .numerical_parameters import DIRECTION_MISMATCH_GRID
 from .resident import resident
+from .workspace_parameters import PEDIGREE_WORKSPACE
+
+
+def _DECLARED_GRID_INDEX(parameters) -> int:
+    """The grid value that is the declared mismatch (the record's transmission_log_likelihood: what a run that links
+    no pair, and fixtures without the grid, read)."""
+    return allowances._grid_index(parameters.direction.mismatch_probability)
+
+
+def _pair_counts(schedule, dyads, description, claim_threads):
+    """(incompatible, chance exposure, bins) float64 [pieces, D] of one component: per piece and dyad the bins where
+    both released pairs are known and share no local class (x), the sum of 1 - q over the bins where both are known
+    (q the cohort chance of a shared class at the bin, relationship.pair_chance), and those bins' number: the counts
+    of the relationship model's pair allowance (science.pedigree.allowances). Sequences come from the relationship
+    model's own parallel kernel, in bounded chunks of dyads."""
+    show = 1.0 - relationship.pair_chance(schedule.classes, schedule.known)
+    out = np.zeros((3, len(description), len(dyads)))
+    step = int(PEDIGREE_WORKSPACE.relationship_sequence_chunk)
+    for first in range(0, len(dyads), step):
+        claim_threads()
+        last = min(first + step, len(dyads))
+        sequence = relationship.pair_sequence(schedule.classes, schedule.known, dyads[first:last])
+        for row, piece in enumerate(description):
+            part = sequence[:, piece.first_bin:piece.stop_bin]
+            seen = part >= 0
+            out[0, row, first:last] = np.count_nonzero(part == 1, axis=1)
+            out[1, row, first:last] = seen @ show[piece.first_bin:piece.stop_bin]
+            out[2, row, first:last] = np.count_nonzero(seen, axis=1)
+        del sequence
+    return out[0], out[1], out[2]
 
 
 def score(prepared, compact, chromosome, panel, eligibility, parameters, offset, last, claim_threads=lambda: None, *,
@@ -39,7 +70,8 @@ def score(prepared, compact, chromosome, panel, eligibility, parameters, offset,
     np.fill_diagonal(oriented, False)
     dyads = np.ascontiguousarray(np.argwhere(oriented), dtype=np.int64)
     parts = {key: [] for key in ("zero", "one_raw", "two", "edge_matched", "edge_exposed", "pair_explained",
-        "pair_exposed", "junctions", "callable_bins", "transmission_log_likelihood", "total_bins", "informative_markers")}
+        "pair_exposed", "junctions", "callable_bins", "transmission_log_likelihood", "total_bins", "informative_markers",
+        "transmission_grid", "pair_incompatible", "pair_chance_exposure", "pair_bins")}
     descriptors = []
     reverse = parameters.reverse_conventions if reverse is None else reverse
     start = float(offset)
@@ -89,14 +121,25 @@ def score(prepared, compact, chromosome, panel, eligibility, parameters, offset,
             parts["total_bins"].append(float(stop - first))
             parts["informative_markers"].append(int(component.bin_sizes[first:stop].sum()))
         claim_threads()
-        parts["transmission_log_likelihood"].append(transmission.blocks(
-            dyads, np.array(schedule.pairs, dtype=np.int64, order="C", copy=True),
-            np.array(schedule.classes, dtype=np.int64, order="C", copy=True),
-            np.array(schedule.known, order="C", copy=True),
-            np.array(component.selector_switch_probability, copy=True), int(schedule.n_trajectories),
-            float(parameters.direction.mismatch_probability),
-            np.array(transmission.homologue_errors(schedule), dtype=np.float64, order="C", copy=True),
-            axis, len(description)).T)
+        # The transmission blocks at every value of the mismatch grid (the decision takes the run's own allowance
+        # among them, science.pedigree.allowances), and the pair counts of the relationship model's pair allowance.
+        scheduled = (np.array(schedule.pairs, dtype=np.int64, order="C", copy=True),
+                     np.array(schedule.classes, dtype=np.int64, order="C", copy=True),
+                     np.array(schedule.known, order="C", copy=True))
+        switch = np.array(component.selector_switch_probability, copy=True)
+        errors = np.array(transmission.homologue_errors(schedule), dtype=np.float64, order="C", copy=True)
+        grid_blocks = []
+        for mismatch in DIRECTION_MISMATCH_GRID:
+            claim_threads()
+            grid_blocks.append(transmission.blocks(dyads, *scheduled, switch, int(schedule.n_trajectories),
+                                                   float(mismatch), errors, axis, len(description)).T)
+        parts["transmission_grid"].append(np.stack(grid_blocks, axis=2))
+        parts["transmission_log_likelihood"].append(grid_blocks[_DECLARED_GRID_INDEX(parameters)])
+        del grid_blocks
+        claim_threads()
+        counts = _pair_counts(schedule, dyads, description, claim_threads)
+        for key, value in zip(("pair_incompatible", "pair_chance_exposure", "pair_bins"), counts, strict=True):
+            parts[key].append(value)
         del state
     data = {key: np.ascontiguousarray(np.concatenate(value), dtype=np.float64)
             for key, value in parts.items() if key not in ("total_bins", "informative_markers")}

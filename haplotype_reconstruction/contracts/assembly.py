@@ -212,7 +212,9 @@ class JoinSettings:
 
     The map covers the task's absolute genomic positions. L1 ignores the horizon
     controls; later levels use them. The three nested records are the owning science parameter types, shared
-    directly with each join consumer.
+    directly with each join consumer. ``corrected``: the batch's evidence carries the read-sharing correction
+    (AssemblyEvidence.corrected); it decides the path strength of the join's penalty
+    (science.assembly.parameters.path_strength).
     """
 
     linker: LinkerParameters = record_field("state", dtype="LinkerParameters")
@@ -224,6 +226,7 @@ class JoinSettings:
     genetic_map: ChromosomeGeneticMap = record_field("state", dtype="ChromosomeGeneticMap")
     reverse: bool = record_field("state", default=False, kw_only=True, dtype="bool")
     tie_keep: tuple[str, ...] = record_field("state", default=(), kw_only=True, dtype="tuple[str, ...]")
+    corrected: bool = record_field("state", default=False, kw_only=True, dtype="bool")
     census: Callable[[TieCensus], None] | None = record_field(
         "diagnostic", default=None, kw_only=True, stored=False, dtype="census capability"
     )
@@ -247,9 +250,27 @@ class JoinInputs:
         "state", axes=("L", "3"), units="probability", dtype="float64", default=None, kw_only=True
     )
     """The sites' cohort genotype frequencies in gl's column order (ContigEvidence.cohort_frequencies)."""
+    plain: NDArray[np.float64] | None = record_field(
+        "evidence", axes=("N", "L_contig", "3"), dtype="float64", default=None, kw_only=True
+    )
+    """The contig's centred view without the read-sharing correction (AssemblyEvidence.neutral, borrowed), when gl
+    carries the correction: the linker reads it at ``samples`` and ``columns``. None: the linker reads gl."""
+    columns: NDArray[np.int64] | None = record_field(
+        "state", axes=("L",), units="site", dtype="int64", default=None, kw_only=True
+    )
+    """Contig site index of each column of gl (with ``plain``)."""
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
+
+    def linker_gl(self, index: int, sites: NDArray[np.int64]) -> NDArray[np.float32]:
+        """float32[S, len(sites), 3]: the linker's evidence at the local ``sites`` of input component ``index``:
+        the uncorrected centred view (``plain``) when gl carries the read-sharing correction, else gl."""
+        columns = self.offsets[index] + np.asarray(sites, dtype=np.int64)
+        if self.plain is None or self.columns is None:
+            return np.ascontiguousarray(self.gl[:, columns])
+        rows = np.asarray(self.samples, dtype=np.int64)
+        return np.ascontiguousarray(self.plain[np.ix_(rows, self.columns[columns])], dtype=np.float32)
 
     def block_gl(self, index: int) -> NDArray[np.float32]:
         """Return the S by L_index by 3 evidence view for one input component."""

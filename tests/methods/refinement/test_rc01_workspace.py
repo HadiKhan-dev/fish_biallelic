@@ -103,9 +103,12 @@ def test_robust_emission_error_is_fixed():
         )
 
 
-def test_surrogate_penalty_is_the_path_divisor_times_the_copying_cost_at_the_bin_gap():
-    """The binned surrogate's switch penalty: path divisor x c(rho, largest row count) across the median map distance
-    between the centres of adjacent bins of the component's sites, at the workspace's reset rate."""
+def test_surrogate_penalty_is_the_path_strength_of_the_view_times_the_copying_cost_at_the_bin_gap():
+    """The binned surrogate's switch penalty: assembly's path strength x c(rho, largest row count) across the median
+    map distance between the centres of adjacent bins of the component's sites, at the workspace's reset rate. The
+    strength is the copying cost alone where the evidence carries the read-sharing correction and the shared path
+    divisor where it does not (the default of a workspace: science.assembly.parameters.path_strength)."""
+    from haplotype_reconstruction.science.assembly.parameters import ASSEMBLY_PATH_DIVISOR
     from haplotype_reconstruction.science.shared.parameters import COPYING_RATE, PATH_DIVISOR
 
     syn = B.make_component(5, founders=4, blocks=3, sites=8, samples=4)
@@ -119,6 +122,9 @@ def test_surrogate_penalty_is_the_path_divisor_times_the_copying_cost_at_the_bin
         morgans = float(np.median([syn.genetic_map.interval_morgans(a, b) for a, b in zip(centres[:-1], centres[1:])]))
         rho = -math.expm1(-COPYING_RATE * morgans)
         rows = max(panel.rows for panel in syn.panels)
-        expected = PATH_DIVISOR * (math.log1p(-rho * (1.0 - 1.0 / rows)) - math.log(rho / rows))
+        cost = math.log1p(-rho * (1.0 - 1.0 / rows)) - math.log(rho / rows)
         # 1e-9 relative: closed-form logs of float64 values, far above rounding.
-        np.testing.assert_allclose(ws.penalty, expected, rtol=1e-9, atol=1e-10)
+        np.testing.assert_allclose(ws.penalty, PATH_DIVISOR * cost, rtol=1e-9, atol=1e-10)
+        corrected = B.workspace(syn, min_sites_per_bin=min_sites_per_bin, corrected=True)
+        assert corrected.bin_size == ws.bin_size
+        np.testing.assert_allclose(corrected.penalty, ASSEMBLY_PATH_DIVISOR * cost, rtol=1e-9, atol=1e-10)

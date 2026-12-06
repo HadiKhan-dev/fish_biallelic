@@ -435,6 +435,60 @@ class ReadEmissionBuilder:
                     rows[shallow], contig, self.survivals[library])
         return deep, composed, laws, class_lik
 
+    def site_operators(self, sites, samples, columns=None, laws=False):
+        """(deep bool[n], composed operators float64[L, n, C, C]) of the sample batch ``samples`` at the selected
+        contig columns ``sites``: site_parts' first two parts without the class likelihoods, for a consumer
+        that reads only the chain's memory (science.assembly.evidence: the read-sharing correction). With ``laws``
+        a third part, the class laws float64[L, n, C] (site_parts' third part). C is always 2 minor + 3; a sample
+        bypassing the read state (flagged in the first array) keeps identity operators and class 0's law.
+        Nothing is cached: the values are the ones site_parts returns."""
+        sites = np.asarray(sites, dtype=np.int64)
+        contig = contig_columns(sites, columns)
+        start, stop, _ = samples.indices(self.counts.shape[0])
+        rows = np.arange(start, stop)
+        n_classes = 2 * self.minor + 3
+        deep = np.zeros(len(rows), dtype=bool)
+
+        def chain(batch, survival):
+            parts = self._depth_chain(batch, contig, survival)
+            return parts[0], (reads.site_laws_fast(parts[1], parts[3], parts[4], parts[5]) if laws else None)
+
+        def result(composed, class_laws):
+            return (deep, composed, class_laws) if laws else (deep, composed)
+
+        def blank():
+            composed = np.zeros((len(sites), len(rows), n_classes, n_classes))
+            composed[..., np.arange(n_classes), np.arange(n_classes)] = 1.0
+            class_laws = np.zeros((len(sites), len(rows), n_classes))
+            class_laws[..., 0] = 1.0
+            return composed, class_laws
+
+        if not len(sites) or not len(rows):
+            return result(*blank())
+        first, last = int(contig[0]), int(contig[-1]) + 1
+        libraries = np.unique(self.library[rows])
+        if len(libraries) == 1 and not self._bypassed(rows, first, last).any():
+            return result(*chain(rows, self.survivals[int(libraries[0])]))
+        composed, class_laws = blank()
+        for library in libraries:
+            local = np.flatnonzero(self.library[rows] == library)           # positions within the batch
+            bypassed = self._bypassed(rows[local], first, last)
+            deep[local[bypassed]] = True
+            shallow = local[~bypassed]
+            if len(shallow):
+                part, law = chain(rows[shallow], self.survivals[library])
+                composed[:, shallow] = part
+                if laws:
+                    class_laws[:, shallow] = law
+        return result(composed, class_laws)
+
+    def without_sharing(self, samples) -> np.ndarray:
+        """bool[n]: the samples of the batch ``samples`` whose library has no read sharing (survival zero at every
+        gap, ReadSurvival.carry_bp None): their chain is memoryless, each operator row the next site's class law."""
+        start, stop, _ = samples.indices(self.counts.shape[0])
+        memoryless = np.array([law.carry_bp is None for law in self.survivals], dtype=bool)
+        return memoryless[np.asarray(self.library[start:stop], dtype=np.int64)]
+
     def foreign_depth(self, rows) -> np.ndarray:
         """float64[n]: the Poisson mean foreign depth m = 2 share covering of the samples ``rows`` (an index array or a
         slice), zero for QC A's corrected rows (class docstring). The painting's operators, the pedigree's read gaps
@@ -551,6 +605,19 @@ class ReadEmissionBuilder:
             self._statistics["hits"] += 1
             return self._last[1]
         self._statistics["misses"] += 1
+        composed, posterior, posterior_kept, covering_depth, local_sites, tables, ref, alt = self._depth_chain(
+            rows, sites, survival)
+        laws = reads.site_laws_fast(posterior, covering_depth, local_sites, tables)
+        class_lik = reads.class_likelihoods_fast(ref, alt, self.error_rate[rows], posterior_kept, tables)
+        parts = composed, laws, class_lik
+        self._last = (key, parts)
+        self._store(key, parts)
+        return parts
+
+    def _depth_chain(self, rows, sites, survival):
+        """(composed operators [L_kept, n, C, C], offset posterior, its kept sites, covering depth, local site
+        indices, tables, REF counts, ALT counts at the kept sites) of the samples ``rows`` (one library, none deep) at
+        the selected contig columns ``sites``: the depth chain every label-independent part is built from."""
         pilot_width = self._offset_widths[self.library[rows[0]]]
         adaptive = pilot_width > self.parameters.offsets
         parameters = replace(self.parameters, offsets=pilot_width) if adaptive else self.parameters
@@ -580,12 +647,7 @@ class ReadEmissionBuilder:
             composed = reads.compose_operators_fast(operators, kept)
             ref, alt, posterior_kept = ref[:, kept], alt[:, kept], posterior[kept]
         del operators
-        laws = reads.site_laws_fast(posterior, covering_depth, local_sites, tables)
-        class_lik = reads.class_likelihoods_fast(ref, alt, self.error_rate[rows], posterior_kept, tables)
-        parts = composed, laws, class_lik
-        self._last = (key, parts)
-        self._store(key, parts)
-        return parts
+        return composed, posterior, posterior_kept, covering_depth, local_sites, tables, ref, alt
 
     def _store(self, key, parts):
         size = sum(int(a.nbytes) for a in parts)

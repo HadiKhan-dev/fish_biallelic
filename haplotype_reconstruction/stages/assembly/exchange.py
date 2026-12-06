@@ -69,7 +69,7 @@ from haplotype_reconstruction.science.assembly.refinement.workspace import sampl
 
 from .storage import Windows
 
-SCHEMA = 4
+SCHEMA = 5
 # The reason of an equal-F family of one fixed-K fit (count._terminal_family); such a family describes the panel
 # it was computed on and is replaced when the exchange changes that panel.
 _EQUAL_F = "same_k_equal_F"
@@ -95,6 +95,7 @@ def _workspace(panels, latent, evidence, settings: RefinementSettings) -> Compon
         windows_factory=_windows,
         latent=None if all(item is None for item in latent) else tuple(latent),
         search_alleles_reversed=settings.search_alleles_reversed,
+        corrected=settings.corrected,
     )
 
 
@@ -197,7 +198,8 @@ def exchange_component(
     panels: the completion's prepared panels of the component; evidence: float32 (S, L_c, 3) its centred scoring
     view (component_evidence); context, settings: those of its level's refinement; families: the release families
     lying in the component; team: the task's thread team. Exchange rows: [(component-local block, source row,
-    start, stop, donor, alleles)] in commitment order. A fit that fails to converge within the sweep cap,
+    start, stop, donor, alleles, released)] in commitment order (alleles = the row's reading, released = its
+    released calls; both None for a splice row). A fit that fails to converge within the sweep cap,
     stops at the window work limit, or changes retained family paths restores the iteration's snapshot
     and ends the step.
     """
@@ -400,18 +402,24 @@ def exchange_components(
         result.append(changed)
         reports.append(report)
         rows.extend(
-            (component.start + block, source, start, stop, donor, alleles)
-            for block, source, start, stop, donor, alleles in added
+            (component.start + block, source, start, stop, donor, alleles, released)
+            for block, source, start, stop, donor, alleles, released in added
         )
     record = encode_exchange(rows)
     record["report"] = dict(components=reports, commitments=sum(r["commitments"] for r in reports))
     return tuple(result), record, tuple(remaining)
 
 
-def encode_exchange(rows: Sequence[tuple[int, int, int, int, int, np.ndarray | None]]) -> dict[str, Any]:
+def encode_exchange(
+    rows: Sequence[tuple[int, int, int, int, int, np.ndarray | None, np.ndarray | None]]
+) -> dict[str, Any]:
     """Prepared panel, source, block-local site range and donor per row, in commitment order.
-    Only diplotype rows (donor -1) contribute cells to the flat alleles array."""
+    Only diplotype rows (donor -1) contribute cells to the two flat allele arrays: ``alleles`` (the row as assembly
+    reads it) and ``released`` (the row's released calls; science.assembly.exchange.with_exchange_row)."""
     alleles = [np.asarray(r[5], np.int8) for r in rows if r[4] == -1]
+    released = [np.asarray(r[6], np.int8) for r in rows if r[4] == -1]
+    if any(a.shape != b.shape for a, b in zip(alleles, released, strict=True)):
+        raise ValueError("an exchange row's read and released alleles cover the same sites")
     return dict(
         schema=SCHEMA,
         block=np.asarray([r[0] for r in rows], np.int64),
@@ -420,11 +428,15 @@ def encode_exchange(rows: Sequence[tuple[int, int, int, int, int, np.ndarray | N
         stop=np.asarray([r[3] for r in rows], np.int64),
         donor=np.asarray([r[4] for r in rows], np.int64),
         alleles=np.concatenate(alleles) if alleles else np.empty(0, np.int8),
+        released=np.concatenate(released) if released else np.empty(0, np.int8),
     )
 
 
-def exchange_rows(record: Mapping[str, Any] | None) -> list[tuple[int, int, int, int, int, np.ndarray | None]]:
-    """[(prepared panel, source, start, stop, donor, alleles)] in append order. Splices have no alleles payload."""
+def exchange_rows(
+    record: Mapping[str, Any] | None
+) -> list[tuple[int, int, int, int, int, np.ndarray | None, np.ndarray | None]]:
+    """[(prepared panel, source, start, stop, donor, alleles, released alleles)] in append order. Splices have no
+    allele payload (both None)."""
     if not record:
         return []
     if int(record.get("schema", 0)) != SCHEMA:
@@ -438,12 +450,13 @@ def exchange_rows(record: Mapping[str, Any] | None) -> list[tuple[int, int, int,
         np.asarray(record["donor"]).tolist(),
         strict=True,
     ):
-        alleles = None
+        alleles = released = None
         if donor == -1:
             next_cell = cell + stop - start
             alleles = np.asarray(record["alleles"][cell:next_cell], np.int8)
+            released = np.asarray(record["released"][cell:next_cell], np.int8)
             cell = next_cell
-        rows.append((block, source, start, stop, donor, alleles))
+        rows.append((block, source, start, stop, donor, alleles, released))
     return rows
 
 
@@ -451,9 +464,9 @@ def apply_exchange(prepared: Sequence[PreparedPanel], record: Mapping[str, Any] 
     """The completion's prepared panels with the record's exchange rows appended, in commitment order (a later row
     may use an earlier exchange row as its source or donor)."""
     panels = list(prepared)
-    for block, source, start, stop, donor, alleles in exchange_rows(record):
+    for block, source, start, stop, donor, alleles, released in exchange_rows(record):
         if donor == -1:
-            panels[block] = with_exchange_row(panels[block], source, start, stop, alleles)
+            panels[block] = with_exchange_row(panels[block], source, start, stop, alleles, released)
         else:
             panels[block] = with_splice_row(panels[block], source, donor, start, stop)
     return tuple(panels)
@@ -467,7 +480,7 @@ def latent_identities(
     (ComponentWorkspace(latent=...))."""
     counts = [panel.rows for panel in prepared]
     latent: list[np.ndarray | None] = [None] * len(counts)
-    for block, source, start, stop, donor, _ in exchange_rows(record):
+    for block, source, start, stop, donor, _, _ in exchange_rows(record):
         sites = prepared[block].sites
         if donor == -1:
             latent[block] = extended_identity(latent[block], counts[block], sites, source, start, stop)

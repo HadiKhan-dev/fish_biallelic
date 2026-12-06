@@ -50,7 +50,9 @@ def run(
         )
         for c in prepared.components
     ]
-    delta = parameters.direction.mismatch_probability  # the floor of every label's allowance (science.member_allowances)
+    # the floor of every label's allowance (science.member_allowances): the run's own label mismatch when the request
+    # carries it (4.35, science.pedigree.allowances), else the declared value
+    delta = parameters.direction.mismatch_probability if request.delta is None else float(request.delta)
     plans = [science.component_plan(schedule, theta, parameters) for schedule, theta in parts]
     edges = range(len(request.parents))
     members = tuple(

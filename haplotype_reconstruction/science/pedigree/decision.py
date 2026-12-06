@@ -29,7 +29,7 @@ from ...core.numerics import ordered_sum
 from ...core.ties import TieCounter
 from . import alternatives as alternatives_module
 from . import orientation as orientation_module
-from . import release, selection
+from . import allowances, release, selection
 from .alternatives import Alternatives
 from .eligibility import ParentEligibility
 from .order import OrderFit
@@ -137,24 +137,31 @@ def start_inputs(scores: GenomeScores, eligibility: ParentEligibility, config: P
     window = direction_windows(scores.working_morgans, config.direction.window_morgans)
     exposure = selection.build_exposure(scores, alternatives, config.exposure)
 
-    def evidence(**model):
+    def evidence(log_likelihood=None, **model):
         return junction_evidence(
             scores.junctions,
             scores.callable_bins,
             scores.total_bins,
             failure,
             scores.junction_dyads,
-            scores.transmission_log_likelihood,
+            scores.transmission_log_likelihood if log_likelihood is None else log_likelihood,
             window=window,
             window_cap=config.direction.window_cap,
             pair_failure=config.direction.pair_failure_probability,
             **model,
         )
 
+    # The neutral fit (no direction evidence: junction evidence of an all-zero transmission table compares nothing)
+    # names the pairs the configuration evidence links as parent and offspring. The run's label allowances are
+    # estimated on them (science.pedigree.allowances, 4.35) and select the transmission blocks every later step
+    # reads; the direction model then reads the same pairs.
+    neutral = DecisionInputs(alternatives, exposure, evidence(np.zeros_like(scores.transmission_log_likelihood)),
+                             regime=scores.regime, sample_order=sample_order)
+    reference, structural = _linked_pairs(scores, neutral, config)
+    _, _, forward, reverse = orientation_module._unordered_dyads(scores.junction_dyads, alternatives.n_samples)
+    scores = allowances.apply(scores, forward, reverse, reference, config)
     reliability, coin_share, reference_pairs, reference_units = _direction_model(
-        scores, DecisionInputs(alternatives, exposure, evidence(), regime=scores.regime, sample_order=sample_order),
-        failure, config
-    )
+        scores, evidence(), failure, config, reference, structural)
     inputs = DecisionInputs(
         alternatives,
         exposure,
@@ -177,22 +184,20 @@ def full_selection(inputs: DecisionInputs, config: PedigreeParameters) -> FullSe
     return FullSelection(full, orientation, adjusted, trace, counter)
 
 
-def _direction_model(scores: GenomeScores, inputs: DecisionInputs, failure: np.ndarray,
-                     config: PedigreeParameters) -> tuple[float, float, int, int]:
-    """The run's own direction model (orientation.direction_model) from the pairs its configuration evidence links.
+def _linked_pairs(scores: GenomeScores, neutral: DecisionInputs, config: PedigreeParameters
+                  ) -> tuple[np.ndarray, np.ndarray]:
+    """(reference, structural): the pairs the configuration evidence links, and their orientation log odds.
 
-    One full-data fit with every pair's direction evidence left out (its unit log odds zero) names, in each
-    sample's local configuration, the pairs the configuration evidence links as parent and offspring: the reference
-    pairs. The same solve's orientation log odds, bounded by the pair-level failure, are each pair's orientation
-    prior. No label, relatedness family or released edge enters; the mixture decides which reference pairs are
-    informative. Its ties are not the decision's (own counter, discarded)."""
-    junctions = inputs.junctions
-    neutral = replace(inputs, junctions=replace(
-        junctions, pair_log_odds=np.zeros_like(junctions.pair_log_odds), compared=np.zeros_like(junctions.compared)))
+    One full-data fit with every pair's direction evidence left out (``neutral``: junction evidence whose unit log
+    odds are zero and compare nothing) names, in each sample's local configuration, the pairs the configuration
+    evidence links as parent and offspring: the reference pairs (indices on the evidence's unordered pair axis).
+    The same solve's orientation log odds are each pair's structural orientation. No label, relatedness family,
+    released edge or label allowance enters. Its ties are not the decision's (own counter, discarded)."""
+    junctions = neutral.junctions
     trace: dict = {}
     full, _, _ = selection.fit(np.ones(len(scores.contigs)), neutral, config, trace, counter=TieCounter())
-    rows = inputs.alternatives.rows
-    samples = inputs.alternatives.n_samples
+    rows = neutral.alternatives.rows
+    samples = neutral.alternatives.n_samples
     linked = np.zeros((samples, samples), dtype=np.bool_)
     for child, row in enumerate(full.local_row.tolist()):
         if row >= 0:
@@ -202,6 +207,16 @@ def _direction_model(scores: GenomeScores, inputs: DecisionInputs, failure: np.n
     reference = np.flatnonzero(linked[junctions.pair_child, junctions.pair_parent])
     structural = np.asarray(trace["orientation_log_odds"])[junctions.pair_child[reference],
                                                             junctions.pair_parent[reference]]
+    return reference, structural
+
+
+def _direction_model(scores: GenomeScores, junctions, failure: np.ndarray, config: PedigreeParameters,
+                     reference: np.ndarray, structural: np.ndarray) -> tuple[float, float, int, int]:
+    """The run's own direction model (orientation.direction_model) from the pairs its configuration evidence links
+    (``_linked_pairs``): their unit contrasts of the transmission blocks in force (``junctions``: the junction
+    evidence of those blocks), with the structural orientation, bounded by the pair-level failure, as each pair's
+    orientation prior. The mixture decides which reference pairs are informative."""
+    samples = len(scores.sample_ids)
     return orientation_module.direction_model(
         orientation_module.reference_contrasts(scores.junction_dyads, scores.transmission_log_likelihood, samples,
                                                len(junctions.total_bins), reference),

@@ -46,6 +46,7 @@ from haplotype_reconstruction.science.painting.read_pairs import ORDERED_CODES, 
 __all__ = [
     "TailExchangeSource",
     "ReadTerms",
+    "open_builder",
     "open_read_terms",
     "source_identity",
     "offers_candidates",
@@ -160,18 +161,18 @@ def offers_candidates(components: Sequence[FounderComponent]) -> bool:
     return any(int(c.founders) >= 2 and int(c.stop) - int(c.start) >= 2 for c in components)
 
 
-def open_read_terms(source: TailExchangeSource) -> ReadTerms | None:
-    """The contig's read terms from its evidence records, or None when the read state is off (read_classes = 1)."""
-    if int(source.painting.read_classes) == 1:
-        return None
+def open_builder(source: TailExchangeSource, *, evidence=None):
+    """(read-state builder, painting parameters with the run's detection threshold, reader, store, evidence, founder
+    view) of the contig's read model from its evidence records (``evidence``: the contig's evidence when the caller
+    already holds it). The caller checks that the read state is on (read_classes > 1)."""
     from ..evidence import records as evidence_records
     from ..inputs.products import task_inputs
-    from ..observation import records as observation_records
     from ..painting.read_state import run_detection, stage_builder, with_detection
 
     reader, store = task_inputs(source.root)
     request = evidence_records.result_reader(store, reader.manifest, product="evidence", contig=source.contig)
-    evidence = reader.require(request, source.contig)
+    if evidence is None:
+        evidence = reader.require(request, source.contig)
     founder = evidence.founder_view()
     # The run's family-wise read-sharing detection threshold, from every analysed contig's evidence record: the
     # same z* the calibration records for the paintings.
@@ -180,7 +181,17 @@ def open_read_terms(source: TailExchangeSource) -> ReadTerms | None:
         None, store.contig(source.contig), request.identity, evidence.cohort_frequencies, None, painting,
         unit_batches=True,
     )
-    builder.cache_bytes = 0    # this consumer holds its own batch; the builder's parts cache would double it
+    builder.cache_bytes = 0    # each consumer holds its own batch; the builder's parts cache would double it
+    return builder, painting, reader, store, evidence, founder
+
+
+def open_read_terms(source: TailExchangeSource) -> ReadTerms | None:
+    """The contig's read terms from its evidence records, or None when the read state is off (read_classes = 1)."""
+    if int(source.painting.read_classes) == 1:
+        return None
+    from ..observation import records as observation_records
+
+    builder, painting, reader, store, evidence, founder = open_builder(source)
     read = ReadTerms(
         builder, founder.likelihoods, evidence.loo_frequencies,
         observation_records.outlier_rate_blocks(reader, store), observation_records.allele_misread(),

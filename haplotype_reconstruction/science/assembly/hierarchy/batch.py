@@ -122,9 +122,12 @@ def join_view(task: JoinTask) -> str:
     )
 
 
-def join_inputs(task: JoinTask, scoring: np.ndarray, cohort: np.ndarray | None = None) -> JoinInputs:
+def join_inputs(
+    task: JoinTask, scoring: np.ndarray, cohort: np.ndarray | None = None, plain: np.ndarray | None = None
+) -> JoinInputs:
     """The batch's materialised input components and their evidence (``cohort``: the contig's cohort genotype
-    frequencies [L, 3], taken at the batch's sites)."""
+    frequencies [L, 3], taken at the batch's sites; ``plain``: the contig's uncorrected centred view when
+    ``scoring`` carries the read-sharing correction, borrowed for the linker)."""
     blocks = _input_blocks(task)
     sites = np.concatenate([block.site_indices() for block in blocks])
     offsets: np.ndarray = np.zeros(len(blocks) + 1, dtype=np.int64)
@@ -139,12 +142,13 @@ def join_inputs(task: JoinTask, scoring: np.ndarray, cohort: np.ndarray | None =
     return JoinInputs(
         blocks=blocks, gl=gl, offsets=offsets, samples=task.samples,
         cohort=None if cohort is None else np.ascontiguousarray(cohort[sites], dtype=np.float64),
+        plain=plain, columns=None if plain is None else np.ascontiguousarray(sites, dtype=np.int64),
     )
 
 
 def _run_single(
     task: JoinTask, scoring: np.ndarray, budget, *, report_switches=False, max_branches=MAX_BRANCHES, progress=None,
-    cohort=None,
+    cohort=None, plain=None,
 ) -> JoinRecord:
     """Join one batch (see the module docstring); results never depend on the budget.
 
@@ -154,7 +158,7 @@ def _run_single(
         task,
         _search(
             task, scoring, budget, report_switches=report_switches, max_branches=max_branches, progress=progress,
-            cohort=cohort,
+            cohort=cohort, plain=plain,
         ),
     )
 
@@ -170,7 +174,8 @@ class _LocalJoin:
 
 
 def _search(
-    task: JoinTask, scoring: np.ndarray, budget, *, report_switches, max_branches, progress=None, cohort=None
+    task: JoinTask, scoring: np.ndarray, budget, *, report_switches, max_branches, progress=None, cohort=None,
+    plain=None,
 ) -> _LocalJoin:
     """The join search of one batch in local row terms; its outcome reads only the batch's join view (and, with a
     census attached, the census label). ``progress`` (core.progress) reaches the panel search; a resumed search
@@ -191,7 +196,7 @@ def _search(
     workspace = linker_em.LinkerWorkspace(
         map_tasks=ordered_map, lane_threads=None if budget is None else budget.threads, census=settings.census
     )
-    inputs = join_inputs(task, scoring, cohort)
+    inputs = join_inputs(task, scoring, cohort, plain)
     # The batch's content label (valley-census keys): its inputs, without settings or evidence identity.
     label = (
         f"join/{task.prepared[0].positions[0]}-{task.prepared[-1].positions[-1]}/"
@@ -239,6 +244,7 @@ def _search(
         max_branches=max_branches,
         progress=progress,
         genetic_map=settings.genetic_map,
+        corrected=settings.corrected,
     )
     return _LocalJoin(
         outcome=outcome,
@@ -302,7 +308,8 @@ def _record(task: JoinTask, searched: _LocalJoin) -> JoinRecord:
 
 
 def run_batch(
-    task: JoinTask, scoring: np.ndarray, budget, *, progress: Progress | None = None, cohort: np.ndarray | None = None
+    task: JoinTask, scoring: np.ndarray, budget, *, progress: Progress | None = None, cohort: np.ndarray | None = None,
+    plain: np.ndarray | None = None,
 ) -> JoinRecord:
     """Compare a complete bounded Cartesian input family on one common cohort.
 
@@ -315,7 +322,7 @@ def run_batch(
     publishes the record the uninterrupted batch would have published.
     """
     if not task.branches:
-        return _run_single(task, scoring, budget, progress=progress, cohort=cohort)
+        return _run_single(task, scoring, budget, progress=progress, cohort=cohort, plain=plain)
     from ..alternatives import terminal_winners
     from ..orders import panel_key
 
@@ -349,7 +356,8 @@ def run_batch(
                 # multiply that allowance by an independent per-input replay budget.
                 # Unperformed inner histories remain explicit source uncertainty.
                 searched = _search(
-                    branch, scoring, budget, report_switches=True, max_branches=1, progress=progress, cohort=cohort
+                    branch, scoring, budget, report_switches=True, max_branches=1, progress=progress, cohort=cohort,
+                    plain=plain,
                 )
                 search_of_view[view] = len(searches)
                 searches.append(searched)

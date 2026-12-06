@@ -34,9 +34,12 @@ Decision order, per component with at least three founders:
 
 1. Every sample's maximum path under the objective is painted over unordered founder pairs.
 2. Row v is locked to u on a maximal run of sites where every sample whose path uses v is in the state {u, v},
-   u != v; the samples using v anywhere in the run are its carriers.
+   u != v; the samples using v anywhere in the run are its carriers. Each such run is also offered extended: the
+   maximal interval containing it on which some carrier uses v and every carrier using v is in {u, v}, with the
+   same carriers (samples outside the carriers are not read).
 3. An anchor is a founder w (not u, not v) that a sample using v at an end of the run pairs with v at the
-   neighbouring site outside it. Every anchor gives one candidate.
+   neighbouring site outside it; an extended run also keeps its strict run's anchors. Every anchor gives one
+   candidate; an extended candidate equal to an earlier one is dropped.
 4. The exchange row X, on the run's objective sites: X = v where u = v, X = 1 - w where u != v, uncalled where a
    needed call is missing. Where u != v the pair {w, X} has the dosage of {u, v}; where u = v != w it is one dose
    off and the objective charges it. No allele is estimated from evidence.
@@ -46,7 +49,7 @@ Decision order, per component with at least three founders:
 6. Score every non-copy candidate on every sample. The whole-cohort gain must exceed the fixed-K acceptance
    quantum q = 2^-9 nats, both with all samples and after removing the most-gaining sample. The trial must also
    pass both carrier-support comparisons below. Commit the largest passing whole-cohort gain, breaking ties by
-   v, start and w in ascending order. Repaint and derive the candidates again after every commitment.
+   v, start, stop and w in ascending order. Repaint and derive the candidates again after every commitment.
 7. After a pass with commitments the component gets the ordinary fixed-K fit of its level, with the polish when
    the run has one, on the panels that now hold the exchange rows; if the fit changes the panel the pass runs
    again. An equal-F family of the old panel is replaced by the family of that fit.
@@ -59,9 +62,20 @@ S = sum over C of d_s + sum outside C of min(0, d_s). An exchange requires both 
   of founder rows. Given the current painting, an edit can be named by a boundary, its inside direction, row v
   and the rank of the anchor among founders other than v and its inside partner. The inside partner and the
   maximal locked run follow from the painting. The logarithm is the cost of choosing one such descriptor with
-  uniform weights and equal starting weights for an edit and for keeping the panel.
+  uniform weights and equal starting weights for an edit and for keeping the panel. With extended runs (below) a
+  descriptor names a strict run or its extension, so a complete code would add at most log 2 = 0.69 nats; the
+  cost leaves it out, and no decision measured on the benchmark lies within that margin.
 - S − max(0, max over C of d_s) must exceed q. This allows any one carrier's entire improvement to reflect its
   private path. A genuine change seen in a single carrier can consequently be withheld.
+
+Why extended runs. A lock is defined over every sample whose path uses v, so one sample outside the carriers that
+takes v with another partner, often by a near tie of its maximum path, ends the strict run there, and the move over
+the whole stretch is never offered. The extended run is built from the carriers alone and is offered beside the
+strict run. It changes the search, not the acceptance: the exact objective still charges that sample's loss in full,
+and only the carriers supply positive evidence (S above). On 188 simulated contigs of 17 designs, replaying the
+pass on saved inputs with and without extended runs, the outcome changed on two contigs, each by one extra
+commitment that lowered the founder allele errors (one-to-one called-allele mismatches against the true founders:
+10,848 to 6,861 and 1,577 to 1,545); on the other 186 the commitments and panels were identical.
 
 The first comparison charges the search on the fitted painting. The second checks whether evidence remains in
 other carriers. The objective uses clipped genotype likelihoods and maximum paths, so neither comparison provides
@@ -78,8 +92,10 @@ Limits. The leave-one-out condition is a support safeguard, not an identifiabili
 carriers are derived from all samples. The move cannot supply an allele that no row holds, reaches only runs with
 a third row to anchor on, and leaves the part of an excursion outside the locked run. The objective can prefer a
 split that is not the true one. Cost per round: one painting, O(S L K^2), and one exact score of the whole
-component per candidate, with at most min(K - 2, 2S) anchors per run and at most K runs per site; rounds are one
-per commitment plus one. A block holds at most 32,766 prepared rows (the int16 code of uncalled alleles): trial
+component per candidate, with at most K - 2 anchors per run (min(K - 2, 2S) for a strict run), at most K runs
+per site and at most one extended run per run (165 scored candidates became 857 on the 188 contigs above); rounds
+are one per commitment
+plus one. A block holds at most 32,766 prepared rows (the int16 code of uncalled alleles): trial
 panels are built in batches within it and a commitment beyond it is an error.
 
 ## site exchange

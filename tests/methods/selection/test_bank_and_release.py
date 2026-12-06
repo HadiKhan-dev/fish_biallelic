@@ -252,9 +252,42 @@ def test_tied_panel_consensus_intersects_rows_and_combines_released_uncertainty(
     assert_array_equal(result.calls, [[-1, -1], [0, -1]])
     assert_array_equal(result.support, [[0, 0], [2, 0]])
     assert_array_equal(result.unknown_slots, [1, 0])
-    # Each shared row's ALT probability is the arithmetic mean of both compatible fits.
-    assert_allclose(result.alt_probability, [[0.5, 0.5], [0.15, 0.25]], rtol=0, atol=1e-10)
+    # Each shared row's ALT probability is the least confident of the compatible fits' (here both on the REF side).
+    # Stored values copied from the inputs: the tolerance only allows for the float conversion of the literals.
+    assert_allclose(result.alt_probability, [[0.5, 0.5], [0.2, 0.3]], rtol=0, atol=1e-10)
     assert result.unknown_mass == 0.25  # one unknown copy among four
+
+
+@pytest.mark.method_unit("ls24")
+def test_tied_panel_consensus_stores_a_posterior_that_reads_as_a_call_only_where_every_alternative_does(monkeypatch):
+    from haplotype_reconstruction.science.assembly.prepared import read_alleles
+
+    # the shared row [1, 1, 0]: site 0 is held at 0.99 by one alternative and 0.75 by the other, site 1 at 0.99 and
+    # 0.90, site 2 on different sides of 1/2 (0.10 and 0.60)
+    first = _outcome([[1, 1, 0], [0, 0, 1]], probability=[[0.99, 0.99, 0.10], [0.05, 0.05, 0.95]])
+    peer = _outcome([[1, 1, 0], [0, 1, 1]], probability=[[0.75, 0.90, 0.60], [0.05, 0.95, 0.95]])
+
+    def released(calls):
+        return PathRelease(np.array(calls, dtype=np.int8), np.full((2, 3), 0.95), np.full((2, 3), 3.0),
+                           0.0, np.array([True, True]), np.zeros(2, dtype=np.int8), 0.0)
+
+    own = released([[1, 1, 0], [0, 0, 1]])
+    other = released([[-1, 1, -1], [0, 1, 1]])
+    monkeypatch.setattr(rounds, "release", lambda *args, **kwargs: other)
+    level = PathReleaseParameters().min_call_probability
+    result, withheld = rounds._consensus_panel(_task(first.fit.panel), first, own, [first, peer], None,
+                                              PathReleaseParameters())
+    assert withheld == 1
+    (shared,) = np.flatnonzero((result.calls >= 0).any(axis=1))
+    assert_array_equal(result.calls[shared], [-1, 1, -1])
+    # values copied from the alternatives (0.75, 0.90) or the exact constant 1/2: equal by construction
+    assert_array_equal(result.alt_probability[shared], [0.75, 0.90, 0.5])
+    reading = read_alleles(result.alt_probability, result.kept, level)
+    assert_array_equal(reading[shared], [-1, 1, -1])  # the alternatives' mean (0.87, 0.945, 0.35) would read site 0 as ALT
+    assert_array_equal(reading[1 - shared], [-1, -1, -1])
+    # REF and ALT exchanged: the mirrored posteriors give the mirrored stored value
+    assert_array_equal(rounds._least_confident([[0.01, 0.01, 0.90], [0.25, 0.10, 0.40]]), [0.25, 0.10, 0.5])
+    assert_array_equal(rounds._least_confident([[0.5, 0.85], [0.5, 0.85]]), [0.5, 0.85])
 
 
 @pytest.mark.method_unit("ls30")

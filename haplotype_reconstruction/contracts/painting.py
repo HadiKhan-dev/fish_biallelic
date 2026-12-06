@@ -22,7 +22,7 @@ from haplotype_reconstruction.science.painting.parameters import PaintingParamet
 from ..core.errors import InvariantError
 from ..core.kernels import kernel
 from ..core.ties import TieCounts
-from .panels import ComponentPanel, FounderComponent, PreparedPanel, materialise
+from .panels import ComponentPanel, FounderComponent, PreparedPanel, materialise_released
 from .payload import from_payload, to_payload
 from .roles import freeze_record_arrays, record_field, require_schema, schema_field
 
@@ -706,7 +706,7 @@ def painting_from_payload(
         prepared, components = assembly
         if len(components) != count:
             raise InvariantError("assembly component count disagrees with painting")
-        panels = materialise(
+        panels = materialise_released(
             tuple(replace(component, rows=rows) for component, rows in zip(components, payload["rows"], strict=True)),
             prepared,
         )

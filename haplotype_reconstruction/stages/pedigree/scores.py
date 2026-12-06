@@ -20,6 +20,7 @@ from ...core.digest import array_digest
 from ...core.errors import InputError
 from ...engine.cpu import claim_threads, thread_team
 from ...science.pedigree.block_scoring import score
+from ...science.pedigree.numerical_parameters import DIRECTION_MISMATCH_GRID
 from ...science.pedigree.pair_bound_screen import RankedPieces
 from ...science.pedigree.parameters import PedigreeParameters
 from ...science.pedigree.resident import transmission_settings
@@ -32,9 +33,10 @@ KEY = "pedigree/floored_scores"
 
 
 class ScoresAdapter:
-    """Schema-5 piece record (one form for every run)."""
+    """Schema-6 piece record (one form for every run; 6: the transmission blocks on the mismatch grid and the pair
+    counts of the run's label allowances)."""
 
-    schema = 5
+    schema = 6
 
     def encode(self, value: ChromosomeScores) -> Mapping[str, Any]:
         return {"schema": self.schema, **to_payload(value)}
@@ -67,6 +69,7 @@ def derivation(
             scoring=parameters.scoring,
             transmission_failure=transmission_settings(parameters),
             direction_mismatch_probability=parameters.direction.mismatch_probability,
+            direction_mismatch_grid=DIRECTION_MISMATCH_GRID,
             score_schema=ScoresAdapter.schema,
             m1_values="fixed-genome-profile",
             partition=(material.unit_morgans, material.tail_morgans, material.switch_clip,

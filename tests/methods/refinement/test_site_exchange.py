@@ -295,7 +295,7 @@ def test_splice_preserves_shared_unknown_completion_and_non_objective_call():
     prepared[block] = replace(
         panel, inference=inference, released=released, alt_probability=probability, support=support, kept=block_kept,
     )
-    first = (block, 1, 21, 40, -1, inference[2, 21:])
+    first = (block, 1, 21, 40, -1, inference[2, 21:], inference[2, 21:])
     first_record = encode_exchange([first])
     panels, latent = apply_exchange(prepared, first_record), latent_identities(prepared, first_record)
     source = simulated.component.rows.copy()

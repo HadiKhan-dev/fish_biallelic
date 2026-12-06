@@ -15,9 +15,15 @@ The move, on one component after its last refinement fit:
 1. Paint: every sample's maximum path under the refinement objective F over unordered founder pairs (paint; the
    objective's site terms and map-derived switch costs; canonical ties).
 2. Locked runs: row v is locked to u on a maximal run of sites where every sample whose path uses v is in the
-   state {u, v}, u != v. Its carriers are the samples that use v anywhere in the run.
+   state {u, v}, u != v. Its carriers are the samples that use v anywhere in the run. The run is also offered
+   extended: the maximal interval containing it on which some carrier uses v and every carrier using v is in
+   {u, v}, with the same carriers. Samples outside the carriers are not read, so one sample whose maximum path
+   takes v with another partner (often by a near tie) cannot hide the whole stretch from the search; step 6 still
+   charges that sample's loss in full and takes positive evidence from the carriers only.
 3. Anchors: every founder w (not u, not v) that a sample using v at an end of the run pairs with v at the
-   neighbouring site outside it. One candidate per anchor: up to min(K - 2, 2 x carriers) per run.
+   neighbouring site outside it; an extended run also keeps its strict run's anchors. One candidate per anchor: up
+   to min(K - 2, 2 x carriers) per strict run and K - 2 per extended run (the samples at its ends need not be
+   carriers); an extended candidate equal to an earlier one is dropped.
 4. Exchange row X on the run's objective sites: X = v where u = v; X = 1 - w where u != v; uncalled where a needed
    call is missing. Where u != v the pair {w, X} has the dosage of {u, v}; where u = v != w it is one dose off and the
    exact objective charges it. No allele is estimated from evidence (PreparedPanel.inference stays free of feedback).
@@ -28,16 +34,19 @@ The move, on one component after its last refinement fit:
 6. Every non-copy candidate must improve the cohort objective, including after deleting its most-gaining sample.
    Its carrier-backed gain must cover the conditional edit cost and remain positive after deleting the strongest
    carrier (shared_exchange_support). Each comparison uses the same acceptance quantum. Commit the largest passing
-   cohort gain, breaking ties by (v, start, w), then repaint and derive the candidates again.
+   cohort gain, breaking ties by (v, start, stop, w), then repaint and derive the candidates again.
 
 An accepted X becomes one appended prepared row in each block of its run: the source row (the row v's path held)
 on all four published fields outside the run's sites, X inside. Outside the run an uncalled allele of the appended
 row is the SAME latent allele as the source row's (latent identity, component_workspace.coded_leaf), so the
 objective's unknown-allele classes there are those of the source row.
 
-Cost per round: one painting O(S L K^2); candidates are at most K locked runs per site times A anchors,
-A <= min(K - 2, 2S); each is scored over the whole component by the refinement engine, O(S L K^2). Exact scoring over
-the run with boundary messages would remove one factor L and is not built. Every sample is scored for every
+Cost per round: one painting O(S L K^2); candidates are at most K locked runs per site, each with at most one
+extended run, times A anchors, A <= K - 2; an extended run reads its carriers' states outward from the
+strict run to the first site that fails, O(carriers x its length). Each candidate is scored over the whole component
+by the refinement engine, O(S L K^2). Exact scoring over the run with boundary messages would remove one factor L and
+is not built. Measured on 188 simulated contigs of 17 designs (K 6 to 16), the extended runs raise the scored
+candidates from 165 to 857 (x5.2); a pass takes 0.1 to 6 s on 24 threads. Every sample is scored for every
 candidate (no carrier-only shortcut). Uncalled alleles are coded in int16 as -2 - row (LEAF_ROW_CAPACITY rows per
 block): trial panels are built in batches that respect it, and a committed row that would exceed it raises.
 
@@ -450,15 +459,68 @@ def pair_tables(founders: int) -> tuple[np.ndarray, np.ndarray]:
     return upper[0].astype(np.int64), upper[1].astype(np.int64)
 
 
-def candidates(states: np.ndarray, partner: np.ndarray) -> list[dict[str, Any]]:
-    """Locked runs with an anchor: dicts v, u, w, start, stop (component sites, half-open), carriers (sample rows).
+def _run_anchors(states: np.ndarray, v: int, inside: int, outside: int, first, second) -> set[int]:
+    """Founders that a sample using v at site ``inside`` pairs with v at site ``outside`` (an empty set off the
+    component)."""
+    if outside < 0 or outside >= states.shape[1]:
+        return set()
+    at_end = states[:, inside]
+    users = (at_end >= 0) & ((first[at_end] == v) | (second[at_end] == v))
+    beyond = states[users, outside]
+    beyond = beyond[beyond >= 0]
+    a, b = first[beyond], second[beyond]
+    return set(np.where(a == v, b, a)[(a == v) | (b == v)].tolist())
 
-    states: paint's int16 (S, L); partner: locked_partners' int16 (K, L). carriers: every sample whose path uses v
-    at some site of the run. One candidate per distinct anchor w: a founder (not u, not v) that a sample using v at
-    an end of the run pairs with v at the neighbouring site outside it. Order: v, start, w ascending."""
+
+def _extended_bounds(
+    states: np.ndarray, v: int, u: int, carriers: np.ndarray, left: int, right: int, first, second
+) -> tuple[int, int]:
+    """[start, stop): the maximal site interval containing the strict run [left, right) on which some carrier uses v
+    and every carrier that uses v is in the state {u, v}. Only the carriers' states are read. Each side is scanned
+    outward in windows that double from the run's length; the result does not depend on the windows."""
+    sites = states.shape[1]
+
+    def holds(lo: int, hi: int) -> np.ndarray:
+        block = states[carriers, lo:hi]
+        using = (block >= 0) & ((first[block] == v) | (second[block] == v))
+        partner = np.where(first[block] == v, second[block], first[block])
+        return using.any(axis=0) & ~(using & (partner != u)).any(axis=0)
+
+    stop, site, width = sites, right, max(1, right - left)
+    while site < sites:
+        hi = min(sites, site + width)
+        failed = np.flatnonzero(~holds(site, hi))
+        if len(failed):
+            stop = site + int(failed[0])
+            break
+        site, width = hi, 2 * width
+    start, site, width = 0, left, max(1, right - left)
+    while site > 0:
+        lo = max(0, site - width)
+        failed = np.flatnonzero(~holds(lo, site))
+        if len(failed):
+            start = lo + int(failed[-1]) + 1
+            break
+        site, width = lo, 2 * width
+    return start, stop
+
+
+def candidates(states: np.ndarray, partner: np.ndarray) -> list[dict[str, Any]]:
+    """Locked runs with an anchor, strict and extended: dicts v, u, w, start, stop (component sites, half-open),
+    carriers (sample rows), extended (bool).
+
+    states: paint's int16 (S, L); partner: locked_partners' int16 (K, L). A strict run is a maximal run of sites
+    where partner[v] = u >= 0; its carriers are every sample whose path uses v at some site of it. Its extended run
+    is the maximal interval containing it on which some carrier uses v and every carrier using v is in the state
+    {u, v} (samples outside the carriers are not read); it is offered, with the same carriers, when it is longer
+    than the strict run. One candidate per distinct anchor w: a founder (not u, not v) that a sample using v at an
+    end of the run pairs with v at the neighbouring site outside it; an extended run also keeps its strict run's
+    anchors. A candidate equal to an earlier one on (v, u, w, start, stop) is dropped. Painted states only, no
+    allele. Order: v, start, stop, w ascending."""
     founders, sites = partner.shape
     first, second = pair_tables(founders)
     found = []
+    offered: set[tuple[int, int, int, int, int]] = set()
     for v in range(founders):
         row = partner[v]
         bounds = np.r_[0, np.flatnonzero(row[1:] != row[:-1]) + 1, sites]
@@ -466,24 +528,28 @@ def candidates(states: np.ndarray, partner: np.ndarray) -> list[dict[str, Any]]:
             u = int(row[left])
             if u < 0:
                 continue
-            anchors: set[int] = set()
-            for inside, outside in ((left, left - 1), (right - 1, right)):
-                if outside < 0 or outside >= sites:
-                    continue
-                at_end = states[:, inside]
-                users = (at_end >= 0) & ((first[at_end] == v) | (second[at_end] == v))
-                beyond = states[users, outside]
-                beyond = beyond[beyond >= 0]
-                a, b = first[beyond], second[beyond]
-                anchors.update(np.where(a == v, b, a)[(a == v) | (b == v)].tolist())
-            anchors -= {u, v}
-            if not anchors:
-                continue
             block = states[:, left:right]
             uses = ((block >= 0) & ((first[block] == v) | (second[block] == v))).any(axis=1)
             carriers = [int(s) for s in np.flatnonzero(uses)]
-            for w in sorted(anchors):
-                found.append(dict(v=v, u=u, w=int(w), start=int(left), stop=int(right), carriers=carriers))
+            anchors = _run_anchors(states, v, left, left - 1, first, second)
+            anchors |= _run_anchors(states, v, right - 1, right, first, second)
+            for w in sorted(anchors - {u, v}):
+                offered.add((v, u, int(w), int(left), int(right)))
+                found.append(dict(v=v, u=u, w=int(w), start=int(left), stop=int(right), carriers=carriers,
+                                  extended=False))
+            start, stop = _extended_bounds(states, v, u, np.asarray(carriers, np.intp), left, right, first, second)
+            if (start, stop) == (left, right):
+                continue
+            anchors |= _run_anchors(states, v, start, start - 1, first, second)
+            anchors |= _run_anchors(states, v, stop - 1, stop, first, second)
+            for w in sorted(anchors - {u, v}):
+                key = (v, u, int(w), int(start), int(stop))
+                if key in offered:
+                    continue
+                offered.add(key)
+                found.append(dict(v=v, u=u, w=int(w), start=int(start), stop=int(stop), carriers=carriers,
+                                  extended=True))
+    found.sort(key=lambda candidate: (candidate["v"], candidate["start"], candidate["stop"], candidate["w"]))
     return found
 
 
@@ -510,16 +576,24 @@ def is_copy(x: np.ndarray, haps: np.ndarray, sites: np.ndarray) -> bool:
     return bool(np.any(~np.any(both & (haps != x[None, :]), axis=1)))
 
 
-def with_exchange_row(panel: PreparedPanel, source: int, start: int, stop: int, alleles: np.ndarray) -> PreparedPanel:
+def with_exchange_row(
+    panel: PreparedPanel, source: int, start: int, stop: int, alleles: np.ndarray, released: np.ndarray
+) -> PreparedPanel:
     """The prepared panel with one exchange row appended.
 
     The new row is the block's row ``source`` on every field, except on the block-local sites [start, stop) of the
-    run, where inference and released are ``alleles`` (int8, -1 uncalled), the ALT probability is the allele (0.5
-    where uncalled) and no supporter is recorded. Inside the run a completion fill or a call at a site outside the
-    objective that belonged to the source row's content is not carried over."""
-    alleles = np.asarray(alleles, np.int8)
-    if alleles.shape != (stop - start,) or not 0 <= start < stop <= panel.sites or not 0 <= source < panel.rows:
-        raise ValueError("exchange row needs a source row and the alleles of its block-local site range")
+    run. There its inference is ``alleles``, the exchange row built from what assembly reads of the three rows, and
+    its released calls are ``released``, the same rule applied to the three rows' released calls (both int8, -1
+    uncalled): an allele that local selection withheld from one of the rows is withheld from the exchange row too,
+    whatever assembly read there, so the stages after assembly and the published panel hold released alleles only.
+    The ALT probability is the read allele (0.5 where uncalled) and no supporter is recorded. Inside the run a call
+    at a site outside the objective that belonged to the source row's content is not carried over."""
+    alleles, released = np.asarray(alleles, np.int8), np.asarray(released, np.int8)
+    if (
+        alleles.shape != (stop - start,) or released.shape != alleles.shape
+        or not 0 <= start < stop <= panel.sites or not 0 <= source < panel.rows
+    ):
+        raise ValueError("exchange row needs a source row and the read and released alleles of its site range")
     if panel.rows + 1 > LEAF_ROW_CAPACITY:
         raise InvariantError("a block cannot hold more prepared rows than the int16 code of uncalled alleles")
 
@@ -531,7 +605,7 @@ def with_exchange_row(panel: PreparedPanel, source: int, start: int, stop: int, 
 
     return replace(
         panel,
-        released=extended("released", alleles),
+        released=extended("released", released),
         inference=extended("inference", alleles),
         alt_probability=extended("alt_probability", np.where(alleles >= 0, alleles, 0.5).astype(np.float64)),
         support=extended("support", np.zeros(stop - start)),
@@ -592,8 +666,21 @@ def coded_alleles(
     return frozen(np.concatenate(parts, axis=1), np.int16)
 
 
-def _entries(candidate: dict[str, Any], x: np.ndarray, rows: np.ndarray, offsets: np.ndarray) -> list[tuple]:
-    """[(block, source row, block-local start, stop, alleles)] of one candidate's exchange row."""
+def released_alleles(panels: Sequence[PreparedPanel], rows: np.ndarray) -> np.ndarray:
+    """int8 (K, L), read-only: the founder paths' released calls at kept sites (-1 where local selection withheld the
+    allele and at every not-kept site): what the stages after assembly read of these rows."""
+    parts = []
+    for block, panel in enumerate(panels):
+        part = np.array(np.asarray(panel.released)[rows[:, block]], dtype=np.int8)
+        part[:, ~np.asarray(panel.kept, np.bool_)] = -1
+        parts.append(part)
+    return frozen(np.concatenate(parts, axis=1), np.int8)
+
+
+def _entries(
+    candidate: dict[str, Any], x: np.ndarray, released: np.ndarray, rows: np.ndarray, offsets: np.ndarray
+) -> list[tuple]:
+    """[(block, source row, block-local start, stop, alleles, released alleles)] of one candidate's exchange row."""
     v, left, right = candidate["v"], candidate["start"], candidate["stop"]
     first_block = int(np.searchsorted(offsets, left, side="right") - 1)
     last_block = int(np.searchsorted(offsets, right - 1, side="right") - 1)
@@ -601,7 +688,10 @@ def _entries(candidate: dict[str, Any], x: np.ndarray, rows: np.ndarray, offsets
     for block in range(first_block, last_block + 1):
         lo, hi = int(offsets[block]), int(offsets[block + 1])
         start, stop = max(left, lo), min(right, hi)
-        entries.append((block, int(rows[v, block]), start - lo, stop - lo, x[start - left : stop - left]))
+        entries.append((
+            block, int(rows[v, block]), start - lo, stop - lo,
+            x[start - left : stop - left], released[start - left : stop - left],
+        ))
     return entries
 
 
@@ -631,7 +721,8 @@ def shared_exchange_support(
     """Carrier-backed gain, gain after the strongest carrier is removed, and the conditional edit cost in nats.
 
     Retain every cohort loss. Only old carriers supply positive evidence about the locked row.
-    On the old paint a boundary, its inside direction, v and the rank of w given v,u identify a trial.
+    On the old paint a boundary, its inside direction, v and the rank of w given v,u identify a trial up to the
+    choice between a strict run and its extension, which the cost does not count (at most log 2 nats more).
     """
     carrier_gain = delta[np.asarray(carriers, np.intp)]
     supported = float(np.minimum(delta, 0.0).sum() + np.maximum(carrier_gain, 0.0).sum())
@@ -661,9 +752,10 @@ def exchange_pass(
     team: the caller's thread team (engine.per_sample's budget; team.threads() chunks the locked-run scan).
 
     Returns (rows, panels, latent, entries, report). entries: the appended rows in commitment order
-    [(block, source row, start, stop, -1, alleles)]. report: rounds (candidates, copies, scored, passing, F of the
-    round's panel), accepted (v, u, w, sites, carriers, per-sample gains, F before and after), F_committed (the
-    expected exact score of the returned panel; None without a commitment).
+    [(block, source row, start, stop, -1, alleles, released alleles)] (alleles: the row as assembly reads it;
+    released alleles: the same rule on the three rows' released calls, with_exchange_row). report: rounds (candidates, copies, scored, passing, F of the
+    round's panel), accepted (v, u, w, sites, carriers, extended, per-sample gains, F before and after),
+    F_committed (the expected exact score of the returned panel; None without a commitment).
     """
     rows = np.ascontiguousarray(rows, np.int64).copy()
     panels, latent = list(panels), list(latent)
@@ -679,6 +771,7 @@ def exchange_pass(
     committed: float | None = None
     while True:
         haps = coded_alleles(panels, rows, latent)
+        calls = released_alleles(panels, rows)
         states = paint(haps, evidence, kept, hazards)
         partner = locked_partners(frozen(states, np.int16), founders, max(1, int(team.threads())))
         found = candidates(states, partner)
@@ -691,6 +784,9 @@ def exchange_pass(
             run = np.where(haps[:, left:right] >= 0, haps[:, left:right], -1).astype(np.int8)
             v, u, w = (run[candidate[name]] for name in ("v", "u", "w"))
             x = np.where(sites, exchange_row(v, u, w), v).astype(np.int8)
+            # the row's released calls: the same rule on the released calls of the three rows (not on the reading)
+            v_released, u_released, w_released = (calls[candidate[name], left:right] for name in ("v", "u", "w"))
+            x_released = np.where(sites, exchange_row(v_released, u_released, w_released), v_released).astype(np.int8)
             if is_copy(x, run, sites):
                 record["copies"] += 1
                 continue
@@ -701,7 +797,7 @@ def exchange_pass(
                 start_bp=int(positions[left]),
                 stop_bp=int(positions[right - 1]),
             )
-            trials.append((candidate, _entries(candidate, x, rows, offsets)))
+            trials.append((candidate, _entries(candidate, x, x_released, rows, offsets)))
         if not trials:
             break
         best = None
@@ -709,12 +805,12 @@ def exchange_pass(
             trial_panels, trial_latent, paths = list(panels), list(latent), []
             for candidate, entries in batch:
                 path = rows.copy()
-                for block, source, start, stop, alleles in entries:
+                for block, source, start, stop, alleles, released in entries:
                     panel = trial_panels[block]
                     trial_latent[block] = extended_identity(
                         trial_latent[block], panel.rows, panel.sites, source, start, stop
                     )
-                    trial_panels[block] = with_exchange_row(panel, source, start, stop, alleles)
+                    trial_panels[block] = with_exchange_row(panel, source, start, stop, alleles, released)
                     path[candidate["v"], block] = panel.rows
                 paths.append(path)
             engine = build(trial_panels, trial_latent)
@@ -742,19 +838,21 @@ def exchange_pass(
                     candidate.update(carrier_backed_gain=backed, carrier_residual=residual,
                                      edit_code_nats=description, component_sites=int(haps.shape[1]))
                     record["passing"] += 1
-                    key = (-gain, candidate["v"], candidate["start"], candidate["w"])
+                    key = (-gain, candidate["v"], candidate["start"], candidate["stop"], candidate["w"])
                     if best is None or key < best[0]:
                         changes = [[int(s), float(delta[s])] for s in np.flatnonzero(delta != 0.0)]
                         best = (key, candidate, entries, changes)
         if best is None:
             break
         _, candidate, entries, changes = best
-        for block, source, start, stop, alleles in entries:
+        for block, source, start, stop, alleles, released in entries:
             panel = panels[block]
             latent[block] = extended_identity(latent[block], panel.rows, panel.sites, source, start, stop)
-            panels[block] = with_exchange_row(panel, source, start, stop, alleles)
+            panels[block] = with_exchange_row(panel, source, start, stop, alleles, released)
             rows[candidate["v"], block] = panel.rows
-            entries_out.append((block, source, start, stop, -1, np.asarray(alleles, np.int8)))
+            entries_out.append(
+                (block, source, start, stop, -1, np.asarray(alleles, np.int8), np.asarray(released, np.int8))
+            )
         committed = float(candidate["F_after"])
         report["accepted"].append(
             dict(candidate, sample_gains=changes, rows=len(entries), round=len(report["rounds"]) - 1)
@@ -873,7 +971,7 @@ def _site_trial(rows, panels, latent, a, b, block, site):
             )
             trial_panels[block] = with_splice_row(current, source, donor, site, panel.sites)
             trial_rows[founder, block] = current.rows
-            entries.append((block, source, site, panel.sites, donor, None))
+            entries.append((block, source, site, panel.sites, donor, None, None))
     suffix = slice(block + bool(site), None)
     trial_rows[[a, b], suffix] = rows[[b, a], suffix]
     return trial_rows, trial_panels, trial_latent, entries
@@ -894,7 +992,8 @@ def site_exchange_pass(
 ) -> tuple[np.ndarray, list[PreparedPanel], list[np.ndarray | None], list[tuple], dict[str, Any]]:
     """Offer up to 2K priced cuts per round and commit the best supported gain under the exact objective.
 
-    Inputs and return values follow exchange_pass. A splice entry carries the donor row instead of alleles.
+    Inputs and return values follow exchange_pass. A splice entry carries the donor row instead of alleles (both
+    allele items None): a splice row copies every field of its two rows, the released calls included.
     eligible is a bool mask of component-local sites permitted by release families. Each round counts passing
     coarse cuts that the family or capacity rule excludes.
     """
@@ -980,6 +1079,7 @@ def site_exchange_pass(
 __all__ = [
     "candidates",
     "coded_alleles",
+    "released_alleles",
     "exchange_pass",
     "exchange_row",
     "extended_identity",

@@ -44,7 +44,10 @@ Every stage that prices a change reads this model.
   between the centres (middle sites) of adjacent bins as the objective cuts them, bins starting anew in every
   block. The motivation for the path divisor (4, the value the painting's path strength uses) is that summed
   per-site evidence overstates what a stretch of sites says about a path, because reads span sites; its value is
-  empirical. The join's K is the largest founder count of the joined components, at every level of the
+  empirical. The join and the surrogate read assembly's own strength instead: the cost alone
+  (`ASSEMBLY_PATH_DIVISOR`, 1) where assembly's scoring view removes the repeated heterozygote penalty that shared
+  reads cause ([assembly evidence view](assembly.md#read-sharing)), the path divisor where the view is not
+  corrected; discovery keeps the path divisor. The join's K is the largest founder count of the joined components, at every level of the
   hierarchy; a batch-length factor outside this model multiplies its penalty for long batches (assembly methods,
   aj02), and its exploratory painting, a proposal device, runs at half the unmultiplied penalty. Discovery's copy chooses
   among the K rows and the unknown copy. The surrogate's K is the component's largest row count; it ranks offers
@@ -65,7 +68,7 @@ Implementation: [science/shared/copying.py](../../haplotype_reconstruction/scien
 [science/discovery/fixed_k/workspace.py](../../haplotype_reconstruction/science/discovery/fixed_k/workspace.py),
 [science/assembly/refinement/component_workspace.py](../../haplotype_reconstruction/science/assembly/refinement/component_workspace.py).
 
-Parameters by name: `COPYING_RATE`, `PATH_DIVISOR`. Values and provenance are in the
+Parameters by name: `COPYING_RATE`, `PATH_DIVISOR`, `ASSEMBLY_PATH_DIVISOR`. Values and provenance are in the
 [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: one pass over a unit's blocks and O(bins) map look-ups for the typical gap in the join and the surrogate; discovery maps a block's discovery sites (at most a few hundred); the cost itself is closed form.

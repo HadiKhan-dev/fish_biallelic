@@ -40,6 +40,8 @@ __all__ = [
     "FounderComponents",
     "materialise_one",
     "materialise",
+    "materialise_released",
+    "released_reading",
     "relabel_rows",
     "partner_changes",
     "unknown_copy_mass",
@@ -66,12 +68,14 @@ class PreparedPanel:
     positions: int64[L] genomic positions, strictly increasing.
     kept: bool[L] discovery sites (base ``keep_flags``); only kept sites enter a likelihood.
     released: int8[R, L] published founder alleles: the local-selection calls (calls at not-kept sites are carried
-        as local selection released them).
-    inference: int8[R, L] local-selection calls with not-kept sites set to -1. Every likelihood of assembly,
-        founder refinement and painting reads these, and so does the count rule's row geometry (nearest rows,
+        as local selection released them). The stages after assembly read these at the kept sites
+        (:func:`materialise_released`).
+    inference: int8[R, L] the alleles assembly reads: local selection's posterior at its release level, without
+        the supporter rule (science.assembly.prepared.read_alleles), -1 at not-kept sites. Every likelihood of
+        assembly and founder refinement reads these, and so does the count rule's row geometry (nearest rows,
         shadows, novelty).
-    alt_probability: float64[R, L] ALT pseudo-probability of each founder allele (local selection's value; 0.5
-        where uncalled).
+    alt_probability: float64[R, L] posterior P(ALT) of each founder allele (local selection's one-bit conditional
+        posterior at every kept site, released or not; 0.5 at not-kept sites).
     support: float64[R, L] directional site supporters (local selection; carried for reports).
     """
 
@@ -197,7 +201,9 @@ class ComponentPanel:
     start, stop, rows, break_before, break_after, count_call: as in :class:`FounderComponent`.
     positions: int64[L] positions of the component's sites.
     released: int8[K, L] published alleles (founder refit replaces them).
-    inference: int8[K, L] the calls at kept sites (what painting and pedigree read).
+    inference: int8[K, L] the calls at kept sites that the panel's reader works from: inside assembly the prepared
+        rows' reading of the posterior (PreparedPanel.inference; :func:`materialise`), after assembly the released
+        calls (:func:`materialise_released`: what painting, founder refit, pedigree and phase read).
     kept: bool[L] discovery sites.
     alt_probability: float64[K, L]; support: float64[K, L].
     atomic_offsets: int64[B] site offset of each prepared panel (atomic span) inside the
@@ -327,6 +333,24 @@ def materialise(components: Sequence[FounderComponent], prepared: Sequence[Prepa
     return tuple(materialise_one(index, component, prepared) for index, component in enumerate(components))
 
 
+def released_reading(panel: ComponentPanel) -> ComponentPanel:
+    """The component as the stages after assembly read it: ``inference`` = the released calls at the kept sites
+    (-1 elsewhere), every other field unchanged.
+
+    Inside assembly a prepared row's ``inference`` is the reading of its posterior that the emissions use
+    (science.assembly.prepared.read_alleles). What assembly hands on is which prepared rows each founder copies; the
+    alleles the later stages work from are the calls local selection released for those rows (and the alleles of the
+    exchange rows assembly appended), exactly as they were before 4.35."""
+    kept = np.asarray(panel.kept, dtype=bool)
+    calls = np.where(kept[None, :], np.asarray(panel.released), -1).astype(np.int8)
+    return replace(panel, inference=calls)
+
+
+def materialise_released(components: Sequence[FounderComponent], prepared: Sequence[PreparedPanel]) -> ComponentPanels:
+    """:func:`materialise` for a reader outside assembly: every component in its :func:`released_reading`."""
+    return tuple(released_reading(panel) for panel in materialise(components, prepared))
+
+
 def relabel_rows(panel: ComponentPanel, row_maps: ArrayLike) -> ComponentPanel:
     """Relabel founders span by span: in atomic span a, new founder k carries old founder
     ``row_maps[a, k]`` (row_maps: int[B, K], each row a permutation of 0 .. K - 1).
@@ -358,7 +382,9 @@ class LocalPanel:
     calls: int8[K, L] released founder alleles; -1 where the release rule withheld the allele and
         at every site that is not a discovery site.
     alt_probability: float64[K, L] fitted probability that the founder carries ALT (the one-bit
-        conditional posterior of the fitted path model); 0.5 at sites that are not discovery sites.
+        conditional posterior of the fitted path model); 0.5 at sites that are not discovery sites. For a row
+        merged from tied alternative panels: the least confident alternative's (1/2 where they lie on different
+        sides of 1/2), so a reading of it at a level calls only what every alternative's posterior calls.
     support: float64[K, L] favourable carriers behind each release decision (the number of
         samples whose own evidence favours the allele and that more likely than not carry the
         founder there); 0 at sites that are not discovery sites.

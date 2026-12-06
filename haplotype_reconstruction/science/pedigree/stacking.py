@@ -34,6 +34,8 @@ _PIECE = (
     "zero", "two", "edge_matched", "edge_exposed", "pair_explained", "pair_exposed", "junctions", "callable_bins",
     "transmission_log_likelihood", "total_bins", "one_raw",
 )
+# 4.35: the label allowances' inputs, summed like every piece field when the records carry them (all or none)
+_ALLOWANCE = ("transmission_grid", "pair_incompatible", "pair_chance_exposure", "pair_bins")
 
 
 def stack(
@@ -69,6 +71,7 @@ def stack(
     keys = edges[:, 0] * n + edges[:, 1]
     count = axis.units
     sums: dict[str, np.ndarray] = {}
+    names: tuple[str, ...] = _PIECE
     occupied = np.zeros(count, dtype=np.bool_)
     working = np.zeros(count)
     markers = np.zeros(count, dtype=np.int64)
@@ -97,9 +100,15 @@ def stack(
         if len(nominal) and (nominal.min() < 0 or nominal.max() >= count or np.any(np.diff(nominal) < 0)):
             raise InputError(f"{value.contig}: score pieces lie outside the genome's units")
         if not sums:
-            sums = {name: np.zeros((count, *np.shape(getattr(b, name))[1:])) for name in _PIECE}
+            carried = tuple(name for name in _ALLOWANCE if getattr(b, name) is not None)
+            if carried and carried != _ALLOWANCE:
+                raise InputError("chromosome scores carry part of the label allowances' inputs")
+            names = _PIECE + carried
+            sums = {name: np.zeros((count, *np.shape(getattr(b, name))[1:])) for name in names}
+        elif any((getattr(b, name) is not None) != (name in sums) for name in _ALLOWANCE):
+            raise InputError("chromosome scores differ in the label allowances' inputs")
         for row, unit in enumerate(nominal):
-            for name in _PIECE:
+            for name in names:
                 sums[name][unit] += getattr(b, name)[row]
             working[unit] += b.descriptors[row].working_morgans
             markers[unit] += int(b.informative_markers[row])
@@ -157,6 +166,10 @@ def stack(
         informative_markers=np.ascontiguousarray(markers[rows]),
         junction_dyads=dyads,
         transmission_log_likelihood=unit["transmission_log_likelihood"],
+        transmission_grid=unit.get("transmission_grid"),
+        pair_incompatible=unit.get("pair_incompatible"),
+        pair_chance_exposure=unit.get("pair_chance_exposure"),
+        pair_bins=unit.get("pair_bins"),
         working_morgans=np.ascontiguousarray(working[rows]),
         material_morgans=float(morgans),
         regime=regime,

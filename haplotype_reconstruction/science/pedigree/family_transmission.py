@@ -256,6 +256,8 @@ def request(sample_ids, contigs, before, guard_record, relatedness, relationship
     req = TransmissionRequest(
         tuple(sample_ids), tuple(contigs), np.asarray(parents, dtype=np.int64), np.asarray(children, dtype=np.int64),
         offsets, np.asarray(members, dtype=np.int64),
+        # the run's own label mismatch as the vote's per-label floor (4.35; None: the declared value)
+        delta=getattr(relationship_request, "label_mismatch", None),
     )
     return req, witnesses
 

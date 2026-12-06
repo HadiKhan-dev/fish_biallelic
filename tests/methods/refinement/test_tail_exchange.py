@@ -285,7 +285,7 @@ def test_two_tail_commits_inside_a_family_compose_and_round_trip(tmp_path, monke
         storage=None,
         inputs=SimpleNamespace(
             genetic_map=problem.genetic_map,
-            evidence=SimpleNamespace(scoring=problem.evidence),
+            evidence=SimpleNamespace(scoring=problem.evidence, corrected=False),
             search_alleles_reversed=False,
         ),
         parent=SimpleNamespace(scope="synthetic"),

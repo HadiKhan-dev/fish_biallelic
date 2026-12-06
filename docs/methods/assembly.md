@@ -13,11 +13,26 @@ When every discovery site is kept and no founder sample is excluded, the evidenc
 
 The application chain caches count-free raw/founder evidence and exact depth keys. It hashes identity-checked count windows in bounded sample batches, discarding each decoded batch after use. An `AssemblyEvidenceSource` carries only immutable inputs and keys through selection; the assembly consumer constructs its own view on demand. Scoring and masked-neutral arrays are not kept in the chain cache between consumers. The paired evidence-v2 checkpoint reconstructs coded counts and masks from its GL pair table/code stream; only fallback rows retain those dense fields. Exact reconstructed count rows and founder-mask rows enter the depth-key hash in canonical little-endian order.
 
-Implementation: [science/assembly/evidence.py](../../haplotype_reconstruction/science/assembly/evidence.py).
+<a id="read-sharing"></a>
+**Read sharing.** The neutral view is the centred view itself; the scoring view carries one correction. The objectives that read the scoring view (the joins' binned emissions, the count step, founder refinement with its proposals and guard, the diplotype and site exchanges) score a sample's sites as independent observations. Reads span sites, and what neighbouring sites share is which homologue their reads sampled: a heterozygote covered by one homologue's reads looks homozygous at every site of the stretch, and site by site it is charged the heterozygote's penalty again at each. The scoring view removes the repeated part. Call a sample's *objective sites* the kept sites with a called row of the role's selected panels at which its likelihoods are informative. At an objective site j that looks homozygous (max(L(0), L(2)) > L(1)), when the sample's previous informative site also looked homozygous,
 
-Parameters: supplied typed inputs and the stage’s [parameter record](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md). This unit has no additional independent setting.
+    log L'(1) = log L(1) + phi_j (log max(L(0), L(2)) - log L(1)),
 
-Cost and scope: O(N L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+where phi_j is the *stay probability* of the sample's single-homologue read classes under its library's fitted three-class [read chain](painting.md) (reads of both homologues, of homologue 1 only, of homologue 2 only). For a single-homologue class h, s_h is the probability that the class persists from the sample's previous objective site to j (the diagonal entry of the chain's operators composed over the sites between); phi_j is the mean of s_1 and s_2, clipped to [0, 1]. Only the heterozygote of the raw triple moves: L(0) and L(2) are unchanged there, and the corrected triple is then centred as every other cell on its own cohort likelihood (with the outlier mixture and the allele misread), so in the centred view the homozygote values of a corrected cell fall where its heterozygote rises; the floor and the predictive codes of pairs with unknown alleles read those centred values.
+
+Two memories run along a sample, over the whole contig. phi restarts at each of the sample's objective sites and composes the chain over every site in between. The condition on the previous site is the look of the sample's previous informative kept cell, whether or not an objective reads that site: after a cell that showed both alleles a homozygous look is charged in full once (the reads were sampling both homologues, so the look is a change of read class and evidence against a heterozygous pair), and a homozygous-looking kept cell that no objective reads lets the next objective site be corrected. phi is 0 at a sample's first objective site and for a sample that bypasses the read state (deep at every site): their cells stay the uncorrected ones bit for bit. It is not 0 where no read is shared: a class then persists only by chance, and s_h is the site's class law of h (the chance that fresh reads again cover one homologue, one half at depth 1). A library without detected read sharing takes the same chain at survival zero and is corrected by that mass. The rule exchanges with REF and ALT, reads no panel and adds no declared constant.
+
+What it replaces and why. Without the correction the join and the refinement's proposal surrogate need the cost of a change multiplied by the shared path divisor (4), which stands for this dependence. On known truth (71 simulated contigs of ten designs, the best path on the true panel under the refinement objective), the sample-sites given a wrong founder pair fell on long reads from 5.2 % (divisor 4, no correction) to 0.59 % with the correction at the copying model's own cost (the exact read-state kernel: 0.27 to 0.49 %), on short reads from 0.061 % to 0.048 %, and on the clean control from 0.084 % to 0.053 %, where the correction with divisor 4 was worse than without (lab435, agents/d2_objective). No planted tail exchange, merge or drop of founder rows was preferred on the corrected evidence. A second form was tried in its place: the shared-read fraction the chain implies, q_h = 2 s_h^(1/n) - 1 at the implied depth n = -log2 law_j(h) (n reads each kept or drawn afresh from either homologue persist with probability ((1 + q) / 2)^n), which is zero without shared reads. It reaches nearly the same paths on the true panel (0.70 % on long reads, 0.047 % on short reads, 0.055 % on the clean control), but in whole-pipeline runs it made a wrong link or lost a founder row at junctions with few carriers on each of three clean long-read seeds, where the stay probability did not (lab435); the stay probability was kept. Neither form has a measured margin at those junctions: the outcome there follows the search's trajectory. Its known weakness is the one the second form removes: it is not zero without shared reads and it falls with depth at a fixed shared fraction, so part of what it does is a depth-dependent discount of independent evidence. What the correction misses against the read-state kernel: persistence is charged only where a pair's two founders differ, so the edges of homozygous-by-descent segments are located less sharply. The floor of the centred site term is still needed.
+
+The strength follows the view, per role and contig. The view carries the correction when at least one of its cells differs from the centred view; its joins and its refinement surrogate then charge the copying cost alone (`ASSEMBLY_PATH_DIVISOR`, 1). Where no cell differs the scoring view is the centred view bit for bit and both keep the shared path divisor, because the cost alone on uncorrected evidence failed on known truth: that is the case with `[assembly] read_classes = 1`, and for a contig all of whose samples bypass the read state. One function decides it from the view (`science.assembly.parameters.path_strength`); the join's settings and the refinement's carry the view's flag, and their identities bind it. The view is corrected per sample: one sample with a corrected cell makes the strength the cost alone for the whole contig, and the samples deep at every site then read the uncorrected evidence at that strength. A library without read sharing is corrected by the chance mass above and read at the cost alone; neither the known-truth check nor the whole-pipeline comparisons covered such a library: every library of every design, the short-read ones included, shares reads.
+
+Not corrected: the neutral view (level planning and the linker read it: the linker's model was not tested on the corrected view); discovery and local selection (there the correction removes true homozygotes' evidence); the tail exchange (it carries the exact read state) and the painting. The chain is the one the tail exchange opens ([founder refinement](founder_refinement.md#tail-exchange)): the painting's read-state builder fitted from the evidence records with the run's detection threshold, own classes only, always three classes here. Its identity (the read-state settings, every analysed contig's evidence identity and the observation product) is bound into every assembly role's identity. The corrected cells pass through an exponential and a logarithm, so the last bits of the scoring view, and with them the identity of a join (which binds the digest of its evidence), can differ between node types with different mathematical libraries: a level resumed on another node type then computes its joins again instead of reusing them, a cost and never a different kind of result.
+
+Implementation: [science/assembly/evidence.py](../../haplotype_reconstruction/science/assembly/evidence.py), [stages/assembly/read_memory.py](../../haplotype_reconstruction/stages/assembly/read_memory.py), [science/painting/read_inputs.py](../../haplotype_reconstruction/science/painting/read_inputs.py) (`site_operators`).
+
+Parameters: supplied typed inputs and the stage’s [parameter record](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md). By name: `read_classes`, `ASSEMBLY_PATH_DIVISOR`, `PATH_DIVISOR`.
+
+Cost and scope: O(N L), plus one pass of the read chain's depth operators over the contig per role (O(N L) with the chain's offset width squared). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="u02"></a>
 ## u02 Roles, identity binding, level loop, stop rule and refinement hand-off
@@ -32,16 +47,47 @@ Cost and scope: O(levels). These terms describe the unit’s work/storage dimens
 
 <a id="u03"></a>
 <a id="prepared-panels"></a>
-## u03 Prepared panels: local selection's panels as released
+## u03 Prepared panels: local selection's panels, read at the release level without the supporter rule
 
-Assembly starts from each block's local panel as local selection released it: `released` is its calls, `inference`
-the same calls with not-kept sites unknown (every likelihood of assembly, founder refinement and painting reads it),
-with local selection's ALT probabilities and supporters. An allele local selection left unknown stays unknown; the
-[founder refit](refit.md) fills it later from the painted carriers when its posterior reaches the [error budget of a
-released call](release.md). The record keeps its key, `completion`, the seam at which a final or context assembly
-starts and resumes.
+Assembly starts from each block's local panel. Local selection releases an allele when its posterior reaches the
+release level (`min_call_probability`) and enough carriers support it (`min_supporters`, or a context witness).
+`inference`, what every likelihood of assembly and founder refinement and the count rule's row geometry read, is the
+posterior local selection stored for the allele, read at the same level with the supporter rule left out: ALT when
+P(ALT) reaches the level, REF when P(REF) does, unknown otherwise and at every not-kept site. A posterior exactly at
+the level is a call, and the rule is the same with REF and ALT exchanged. The level is the release's own setting,
+passed to assembly; assembly declares none. For a row that local selection merged from tied alternative panels the
+stored posterior is the least confident alternative's ([tie consensus](selection.md#ls24)), so the reading calls its
+allele only where every alternative's posterior reaches the level on the same side.
 
-No allele is filled here. A completion step that filled unknown alleles (a cross-fitted carrier EM, whole-bin leave-out
+`released` stays local selection's calls, supporter rule included. They are what is published and what every stage
+after assembly reads: the painting, the context refit, the [founder refit](refit.md), the pedigree and the phase work
+from the released calls of the prepared rows the final assembly linked. A row that assembly itself appends keeps the
+two apart in the same way: a diplotype-exchange row's reading is built from the reading of its three rows and its
+released calls by the same rule from their released calls, and a splice row copies each field of its two rows. An allele local selection left unreleased
+stays unreleased there; the founder refit fills it later from the painted carriers when its posterior reaches the
+[error budget of a released call](release.md). The record keeps its key, `completion`, the seam at which a final or
+context assembly starts and resumes.
+
+The supporter rule is not applied in what assembly reads because a cell with a confident posterior and a single
+carrier is informative for linking, and reading it as unknown costs links where few samples carry a founder. On the
+236 wrong-link events of 30 simulated designs the refinement objective prefers the repair of 14 events with the
+released calls and of 44 with perfect alleles; of the 30 events that only perfect alleles turn, 15 turn when the
+withheld cells alone are filled. Reading the withheld cells whose posterior reaches the level turns 6 of 110 events
+on 12 of the designs with none lost and no planted error preferred, and a replay of the last refinement on 24
+simulated chromosomes with this reading leaves 34,030 founder allele errors against 35,357, with no chromosome-scale
+change.
+
+Two other readings were tried. Reading the posterior at the three levels the emission codes have (REF, unknown, ALT:
+a call from posterior 3/4) adds the cells of confidence 0.75 to 0.85, where the posterior is overconfident (about
+29 % of them are wrong), and with them the search took exchanges that no other reading took: one chromosome went from
+8,066 to 37,061 founder allele errors, another gained 10,112 with its long phase switches rising from 6 to 13, and a
+shared test run went from 387 to 502 founder errors and misses; it was rejected. An emission that integrates over the
+posterior (five allele levels in the pair codes) prefers the same repairs as this reading, about 2 % of the event
+founder errors, at 1.0 to 1.3 times the kernel cost, and is not built. The posterior itself is not calibrated where it
+is confident (a stated error below 1e-12 is wrong 0.03 % of the time), which no reading of it changes; those errors
+are rows that are not one founder and systematic sites.
+
+No allele is estimated here. A completion step that filled unknown alleles (a cross-fitted carrier EM, whole-bin leave-out
 "cavity" fills, boundary class links and an occupancy gate) was tested against known truth on four simulated designs
 and its fill posterior was not calibrated: fills it called at a
 posterior of at least 0.999 were wrong 0.5 to 46 % of the time where the gate released them and 17 to 55 % where the
@@ -189,11 +235,11 @@ Cost and scope: O(S L K^2). These terms describe the unit’s work/storage dimen
 <a id="aj02"></a>
 ## aj02 Join objective V_s and LL (Viterbi over unordered path pairs; uniform penalty; free start)
 
-Score unordered path pairs with a free-start Viterbi recurrence and the uniform copying penalty, then combine per-sample values in the declared reduction. The penalty is that of the [copying process](genetic_map.md#cp01): the path divisor times the cost of a change across the typical gap between the batch's bins on the working map, for the largest founder count of the joined components. This base penalty is the same rule at every level of the hierarchy. A batch-length factor multiplies it: 1 while the batch's output (mean block length times blocks) has at most `LENGTH_FLAT_SITES` sites, else the square root of output sites over `LENGTH_REFERENCE_SITES`. The factor is not part of the copying model: it limits the influence of evidence accumulated over a long batch on the choice of links. It is an inherited empirical threshold, with a step from 1 to 1.58 at `LENGTH_FLAT_SITES` (without it a design with 16 founder haplotypes lost a third more founder alleles than with it); what it stands for has not been measured, and its principled form belongs with the dependence of summed site evidence. The batch's size also enters through its bins: a batch whose bins are widened to stay within `max_bins` has a larger gap between bins and a smaller base penalty. The penalty is charged once per change of a sample's unordered pair between bins, whether one homologue changes or both, an approximation of the per-homologue model. This exact objective drives all same-count comparisons. Bound and removal sums retain their specifically declared forms; an approximation is not substituted at acceptance.
+Score unordered path pairs with a free-start Viterbi recurrence and the uniform copying penalty, then combine per-sample values in the declared reduction. The penalty is that of the [copying process](genetic_map.md#cp01): assembly's path strength (the cost alone, `ASSEMBLY_PATH_DIVISOR` = 1, where the batch's evidence carries the [read-sharing correction](#read-sharing); the shared path divisor where it does not) times the cost of a change across the typical gap between the batch's bins on the working map, for the largest founder count of the joined components. This base penalty is the same rule at every level of the hierarchy. A batch-length factor multiplies it: 1 while the batch's output (mean block length times blocks) has at most `LENGTH_FLAT_SITES` sites, else the square root of output sites over `LENGTH_REFERENCE_SITES`. The factor is not part of the copying model: it limits the influence of evidence accumulated over a long batch on the choice of links. It is an inherited empirical threshold, with a step from 1 to 1.58 at `LENGTH_FLAT_SITES` (without it a design with 16 founder haplotypes lost a third more founder alleles than with it); what it stands for has not been measured, and its principled form belongs with the dependence of summed site evidence. The batch's size also enters through its bins: a batch whose bins are widened to stay within `max_bins` has a larger gap between bins and a smaller base penalty. The penalty is charged once per change of a sample's unordered pair between bins, whether one homologue changes or both, an approximation of the per-homologue model. This exact objective drives all same-count comparisons. Bound and removal sums retain their specifically declared forms; an approximation is not substituted at acceptance.
 
 Implementation: [science/assembly/join/objective.py](../../haplotype_reconstruction/science/assembly/join/objective.py), [science/assembly/pairs.py](../../haplotype_reconstruction/science/assembly/pairs.py).
 
-Parameters by name: `COPYING_RATE`, `PATH_DIVISOR`, `LENGTH_FLAT_SITES`, `LENGTH_REFERENCE_SITES`. Values and provenance are in the [generated parameter reference](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md).
+Parameters by name: `COPYING_RATE`, `ASSEMBLY_PATH_DIVISOR`, `PATH_DIVISOR`, `LENGTH_FLAT_SITES`, `LENGTH_REFERENCE_SITES`. Values and provenance are in the [generated parameter reference](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md).
 
 Cost and scope: O(S m K^2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -222,7 +268,7 @@ Cost and scope: O(S m K^2). These terms describe the unit’s work/storage dimen
 <a id="aj05"></a>
 ## aj05 Linker observation model (proxies, emission sites, pair codes, robust float32 logs)
 
-Build linkage proxies, selected emission sites and founder-pair codes, then float32 log emissions of the centred mixed likelihoods under the [shared observation model](observation.md), with allele misreads in the retained branch and raw cohort likelihood in the redraw and the centering denominator. Keep the model inputs separate from the join objective and from released hard calls. Proxy reduction is a proposal device, not replacement scientific evidence.
+Build linkage proxies, selected emission sites and founder-pair codes, then float32 log emissions of the centred mixed likelihoods under the [shared observation model](observation.md), with allele misreads in the retained branch and raw cohort likelihood in the redraw and the centering denominator. Keep the model inputs separate from the join objective and from released hard calls. Proxy reduction is a proposal device, not replacement scientific evidence. The linker reads the centred view without the [read-sharing correction](#read-sharing) (the neutral view, at the batch's samples and its proxy sites); the join objective reads the corrected scoring view.
 
 Implementation: [science/assembly/linker/emissions.py](../../haplotype_reconstruction/science/assembly/linker/emissions.py), [science/assembly/linker/proxies.py](../../haplotype_reconstruction/science/assembly/linker/proxies.py), [science/assembly/linker/em.py](../../haplotype_reconstruction/science/assembly/linker/em.py).
 

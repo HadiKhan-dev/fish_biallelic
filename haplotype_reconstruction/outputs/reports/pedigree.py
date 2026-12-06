@@ -603,6 +603,8 @@ def write_pedigree(
                 painted_junctions_per_morgan=_painted_junction_summary(rates),
                 material=None if product.material is None else record_mapping(product.material),
                 map_scale=None if product.map_scale is None else record_mapping(product.map_scale),
+                label_allowances=(None if product.label_allowances is None
+                                  else record_mapping(product.label_allowances)),
             ),
         )
     )

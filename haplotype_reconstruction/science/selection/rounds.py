@@ -103,16 +103,28 @@ def _best_outcome(outcomes, tolerance, ties, *, reverse: bool) -> tuple[SearchOu
     return winner, (list(tied.values()) if len(tied) > 1 else [])
 
 
+def _least_confident(probabilities) -> np.ndarray:
+    """float64[L]: of the alternatives' P(ALT) of one founder allele (float[A, L]), the one nearest 1/2 where they
+    all lie on one side of 1/2, and 1/2 where they do not. A reading of it at a level (science.assembly.prepared.
+    read_alleles) therefore calls an allele only where EVERY alternative's posterior reaches the level on the same
+    side: the agreement the consensus asks of the released calls, asked of the posteriors too. The mean of the
+    alternatives would call a cell that one alternative holds at 0.99 and another at 0.75, which the consensus
+    withholds. Exchanging REF and ALT (p -> 1 - p) exchanges the two sides."""
+    stacked = np.asarray(probabilities, dtype=np.float64)
+    low, high = stacked.min(axis=0), stacked.max(axis=0)
+    return np.where(low >= 0.5, low, np.where(high <= 0.5, high, 0.5))
+
+
 def _consensus_panel(
     task, outcome, path_release, alternatives, prepared, release_config, context=None, *, census_sink=None
 ):
     """The LocalPanel released for tied alternative panels, and the founder rows it
     withholds. A founder row that every alternative contains keeps a call where all alternatives'
-    releases of that row agree (-1 elsewhere), their mean ALT probability and their smallest
-    support; the other rows are withheld (calls -1, ALT probability 1/2, support 0); unknown slots
-    are the largest over the alternatives; rows are
-    in the order of their released content. Nothing depends on which alternative represents the
-    others."""
+    releases of that row agree (-1 elsewhere), the least confident alternative's ALT probability
+    (``_least_confident``) and their smallest support; the other rows are withheld (calls -1, ALT
+    probability 1/2, support 0); unknown slots are the largest over the alternatives; rows are
+    in the order of their released content and, among equal calls, of the alternatives' mean ALT
+    probability. Nothing depends on which alternative represents the others."""
     released = []
     for alternative in alternatives:
         own = (
@@ -143,6 +155,7 @@ def _consensus_panel(
     k, length = representative.calls.shape
     calls = np.full((k, length), -1, dtype=np.int8)
     alt_probability = np.full((k, length), 0.5)
+    mean_probability = np.full((k, length), 0.5)  # the row order's second key only
     support = np.zeros((k, length))
     for target, key in enumerate(sorted(shared)):
         rows = []
@@ -153,10 +166,11 @@ def _consensus_panel(
         for other_calls, _p, _s in rows[1:]:
             agreed[agreed != other_calls] = -1
         calls[target] = agreed
-        alt_probability[target] = np.mean([row[1] for row in rows], axis=0)
+        alt_probability[target] = _least_confident([row[1] for row in rows])
+        mean_probability[target] = np.mean([row[1] for row in rows], axis=0)
         support[target] = np.min([row[2] for row in rows], axis=0)
     slots = np.max(np.vstack([panel.unknown_slots for _fitted, panel in released]), axis=0).astype(np.int8)
-    order = np.lexsort(np.vstack([alt_probability.T[::-1], calls.T[::-1]]))
+    order = np.lexsort(np.vstack([mean_probability.T[::-1], calls.T[::-1]]))
     return (
         replace(
             representative,

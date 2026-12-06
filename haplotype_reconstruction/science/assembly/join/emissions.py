@@ -33,7 +33,7 @@ import numpy as np
 from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel
-from haplotype_reconstruction.science.shared.copying import PATH_DIVISOR, bin_switch_cost
+from haplotype_reconstruction.science.shared.copying import bin_switch_cost
 from haplotype_reconstruction.science.shared.emissions import (
     CENTER,
     centred_likelihoods,
@@ -43,6 +43,7 @@ from haplotype_reconstruction.science.shared.emissions import (
 )
 
 from ..pairs import emission_pair_index as pair_index
+from ..parameters import path_strength
 from ..parameters import BINS_PER_BLOCK as _BINS_PER_BLOCK
 from ..parameters import LENGTH_FLAT_SITES as _LENGTH_FLAT_SITES
 from ..parameters import LENGTH_REFERENCE_SITES as _LENGTH_REFERENCE_SITES
@@ -58,18 +59,19 @@ if TYPE_CHECKING:
 # Bin size bounds: about 20 bins per input block, between 10 and 100 sites per bin.
 
 
-def base_switch_penalty(blocks: Sequence[ComponentPanel], bin_sites: int, genetic_map) -> float:
+def base_switch_penalty(blocks: Sequence[ComponentPanel], bin_sites: int, genetic_map, corrected: bool) -> float:
     """The copying-model part of the join's penalty per change of a sample's unordered state between bins (nats).
 
-    PATH_DIVISOR x c(rho, K): the copying process's cost of one homologue changing founder across the typical gap
+    path strength x c(rho, K): the copying process's cost of one homologue changing founder across the typical gap
     between adjacent bins (science.shared.copying.bin_switch_cost: median map distance between the centres of the
     batch's bins, which start anew in every block as binned_emissions lays them out; K the largest founder count
-    among the input blocks), at the path strength every path decision on summed site evidence uses. ``blocks``:
+    among the input blocks), at assembly's path strength (parameters.path_strength: the cost alone where the
+    batch's evidence carries the read-sharing correction, ``corrected``, else the shared path divisor). ``blocks``:
     the batch's input components in genomic order; ``bin_sites``: the batch's sites per bin (:func:`sites_per_bin`);
     ``genetic_map``: the contig's working map.
     """
     founders = max(int(block.founders) for block in blocks)
-    return PATH_DIVISOR * bin_switch_cost([block.positions for block in blocks], bin_sites, founders, genetic_map)
+    return path_strength(corrected) * bin_switch_cost([block.positions for block in blocks], bin_sites, founders, genetic_map)
 
 
 def length_factor(site_counts: Sequence[int]) -> float:
@@ -83,10 +85,12 @@ def length_factor(site_counts: Sequence[int]) -> float:
     return math.sqrt(output_sites / _LENGTH_REFERENCE_SITES)
 
 
-def switch_penalty(blocks: Sequence[ComponentPanel], bin_sites: int, genetic_map) -> float:
+def switch_penalty(blocks: Sequence[ComponentPanel], bin_sites: int, genetic_map, corrected: bool) -> float:
     """The join's penalty per change of a sample's unordered state between bins (nats): base_switch_penalty x
     length_factor of the batch's blocks."""
-    return base_switch_penalty(blocks, bin_sites, genetic_map) * length_factor([len(block.positions) for block in blocks])
+    return base_switch_penalty(blocks, bin_sites, genetic_map, corrected) * length_factor(
+        [len(block.positions) for block in blocks]
+    )
 
 
 def bin_size(site_counts: Sequence[int]) -> int:

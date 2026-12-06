@@ -16,8 +16,9 @@ estimates its own rate of changes per component.
 Per homologue and per gap: the refinement objective charges c on each sample's own gaps; local selection
 redraws at rate r on the gaps between a block's sites, from fitted founder frequencies with an unknown
 mass; the painting starts its own estimate of the rate of changes at the same number. Binned objectives
-(discovery's fixed-K cost, the join, the refinement proposal surrogate) take one scalar per unit,
-PATH_DIVISOR x c at the typical gap between their bins, and charge it once per change of a sample's
+(discovery's fixed-K cost, the join, the refinement proposal surrogate) take one scalar per unit, a path
+strength (PATH_DIVISOR in discovery, science.assembly.parameters.ASSEMBLY_PATH_DIVISOR in the join and the
+surrogate) x c at the typical gap between their bins, and charge it once per change of a sample's
 unordered pair whether one homologue changes or both. Every one of these is an approximation of the
 uniform-reset model in its own way; the methods page (docs/methods/genetic_map.md#cp01) and the
 parameters module say how each was tested.

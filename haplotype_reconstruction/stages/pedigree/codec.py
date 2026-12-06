@@ -22,9 +22,10 @@ __all__ = ["PedigreeAdapter"]
 
 
 class PedigreeAdapter:
-    """Lossless schema-11 fields (11: no Tier A, no prior-sensitivity fits), decoded to read-only arrays by the shared record codec codec."""
+    """Lossless schema-12 fields (11: no Tier A, no prior-sensitivity fits; 12: the run's label allowances), decoded
+    to read-only arrays by the shared record codec codec."""
 
-    schema = 11
+    schema = 12
 
     def encode(self, product: records.Pedigree) -> Mapping[str, Any]:
         require_schema({"schema": product.schema}, self.schema)

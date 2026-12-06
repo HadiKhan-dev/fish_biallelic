@@ -545,9 +545,10 @@ def published_identity(store: CheckpointStore, manifest: Mapping[str, Any], *, c
 
 
 class RequestAdapter:
-    """Independently checked decision request; schema 2, no scientific reconstruction."""
+    """Independently checked decision request; schema 3 (the relationship request carries the run's label allowances),
+    no scientific reconstruction."""
 
-    schema = 2
+    schema = 3
 
     def encode(self, request: ExclusionRequest) -> Mapping[str, Any]:
         return {"schema": self.schema, **to_payload(request)}

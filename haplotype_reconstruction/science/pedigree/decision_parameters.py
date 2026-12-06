@@ -74,7 +74,11 @@ class DirectionParameters:
                 "hypothesis needs, so an over-confident posterior is never more decisive than 4.20 in either. "
                 "Decision replays at 0.001, 0.01 and 0.1, all with the 4.21 vote algebra (before R4b), agreed at "
                 "Tier B for a real multi-generation cross, the TroMau cross and large known-truth simulations; 0.1 "
-                "added false full-fit edges in a 30-founder known-truth simulation."
+                "added false full-fit edges in a 30-founder known-truth simulation. Since 4.35 the value in force is "
+                "the run's own (science.pedigree.allowances: the direction kernel's own mismatch on "
+                "the pairs the neutral fit links, 1.4e-5 to 1.7e-2 on the validation designs); this declared value "
+                "is read only by a run that links no pair, and names the stored grid's slice kept in the piece "
+                "record."
             ),
         },
     )

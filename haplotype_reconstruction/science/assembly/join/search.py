@@ -410,6 +410,7 @@ class PanelSearch:
         merge: Any = None,
         progress: Progress | None = None,
         genetic_map: Any,
+        corrected: bool = False,
     ) -> None:
         self.tie_settings = tie_settings
         self.choice_plan = choice_plan
@@ -453,7 +454,7 @@ class PanelSearch:
         self.sites_per_bin = emissions.sites_per_bin(site_counts, config.max_bins)
         # The copying process's switch cost at the path strength, across this batch's bins (the base penalty), times
         # the batch-length factor (emissions.switch_penalty).
-        self.base_penalty = emissions.base_switch_penalty(inputs.blocks, self.sites_per_bin, genetic_map)
+        self.base_penalty = emissions.base_switch_penalty(inputs.blocks, self.sites_per_bin, genetic_map, corrected)
         self.penalty = self.base_penalty * emissions.length_factor(site_counts)
         self.cost = count_criterion.founder_cost(site_counts, self.samples, cost_scale)
         self.layout = (
@@ -1704,6 +1705,7 @@ def search_panel(
     replay_merge: str = "on",
     progress: Progress | None = None,
     genetic_map: Any,
+    corrected: bool = False,
 ) -> JoinOutcome:
     """The certified panel of one joined batch.
 
@@ -1764,6 +1766,7 @@ def search_panel(
             merge=merge,
             progress=progress,
             genetic_map=genetic_map,
+            corrected=corrected,
         )
         shared_layout = last_search.layout
         try:
@@ -1801,7 +1804,7 @@ def search_panel(
                 *shared_layout.arrays(),
                 np.ascontiguousarray(panel, dtype=np.int64),
                 emissions.switch_penalty(
-                    inputs.blocks, emissions.sites_per_bin(site_counts, config.max_bins), genetic_map
+                    inputs.blocks, emissions.sites_per_bin(site_counts, config.max_bins), genetic_map, corrected
                 ),
                 int(inputs.sample_count),
             ).sum()

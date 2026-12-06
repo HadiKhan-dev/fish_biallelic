@@ -159,7 +159,8 @@ def _block_data(inputs: JoinInputs, config: LinkerParameters, index: int) -> _Bl
     source_rows = np.ascontiguousarray(block.rows[:, spans])
     codes = pair_codes(alleles, source_rows)
     classes = GENOTYPE_CODES if np.all(alleles >= 0) else PREDICTIVE_CODES
-    likelihoods = np.ascontiguousarray(inputs.gl[:, inputs.offsets[index] + sites])
+    # the centred view without the read-sharing correction (the linker's model was not tested on the corrected view)
+    likelihoods = inputs.linker_gl(index, sites)
     return _BlockData(
         log_emissions(likelihoods, classes),
         codes,

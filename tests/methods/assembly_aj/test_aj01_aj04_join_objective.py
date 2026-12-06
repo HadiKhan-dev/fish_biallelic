@@ -92,11 +92,12 @@ def test_exact_join_scores_match_pair_dp_for_reordered_samples(penalty):
 
 
 @pytest.mark.method_unit("aj02")
-def test_switch_penalty_is_the_path_divisor_times_the_copying_cost_times_the_batch_length_factor():
+def test_switch_penalty_is_the_path_strength_of_the_view_times_the_copying_cost_times_the_batch_length_factor():
     from types import SimpleNamespace
 
     from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
     from haplotype_reconstruction.science.assembly.join.emissions import base_switch_penalty, length_factor, switch_penalty
+    from haplotype_reconstruction.science.assembly.parameters import ASSEMBLY_PATH_DIVISOR
     from haplotype_reconstruction.science.shared.parameters import COPYING_RATE, PATH_DIVISOR
 
     genetic_map = ChromosomeGeneticMap("test", default_rate_cm_per_mb=5.0)
@@ -108,27 +109,30 @@ def test_switch_penalty_is_the_path_divisor_times_the_copying_cost_times_the_bat
             for b in range(count)
         )
 
-    def expected(bp, founders):
+    def expected(bp, founders, strength=ASSEMBLY_PATH_DIVISOR):
         rho = 1.0 - math.exp(-COPYING_RATE * bp * 5e-8)
-        return PATH_DIVISOR * (math.log(1.0 - rho * (1.0 - 1.0 / founders)) - math.log(rho / founders))
+        return strength * (math.log(1.0 - rho * (1.0 - 1.0 / founders)) - math.log(rho / founders))
 
     # 1e-9 relative: closed-form logs of float64 values, far above rounding.
     tol = dict(rtol=1e-9, atol=1e-10)
-    assert_allclose(switch_penalty(blocks(2), 10, genetic_map), expected(4500, 6), **tol)
+    assert_allclose(switch_penalty(blocks(2), 10, genetic_map, True), expected(4500, 6), **tol)
     # A batch twenty times longer has the same base penalty; above 5,000 output sites the batch-length factor
     # sqrt(output sites / 2,000) multiplies it (8,000 sites: a factor of 2).
-    assert_allclose(base_switch_penalty(blocks(40), 10, genetic_map), expected(4500, 6), **tol)
-    assert_allclose(switch_penalty(blocks(40), 10, genetic_map), 2.0 * expected(4500, 6), **tol)
+    assert_allclose(base_switch_penalty(blocks(40), 10, genetic_map, True), expected(4500, 6), **tol)
+    assert_allclose(switch_penalty(blocks(40), 10, genetic_map, True), 2.0 * expected(4500, 6), **tol)
     assert length_factor([200] * 25) == 1.0  # 5,000 output sites: still flat (the factor is exactly 1 by construction)
     assert_allclose(length_factor([200] * 26), math.sqrt(5200 / 2000), **tol)
     assert_allclose(length_factor([3000, 5000]), math.sqrt(8000 / 2000), **tol)  # mean block length x blocks
     # Wider bins are further apart, so a reset is likelier and a change cheaper; more founders make it dearer.
-    assert_allclose(switch_penalty(blocks(2), 100, genetic_map), expected(45000, 6), **tol)
-    assert switch_penalty(blocks(2), 100, genetic_map) < switch_penalty(blocks(2), 10, genetic_map)
-    assert_allclose(switch_penalty(blocks(2, founders=30), 10, genetic_map), expected(4500, 30), **tol)
+    assert_allclose(switch_penalty(blocks(2), 100, genetic_map, True), expected(45000, 6), **tol)
+    assert switch_penalty(blocks(2), 100, genetic_map, True) < switch_penalty(blocks(2), 10, genetic_map, True)
+    assert_allclose(switch_penalty(blocks(2, founders=30), 10, genetic_map, True), expected(4500, 30), **tol)
     # Components with different founder counts: the largest.
     mixed = (*blocks(1, founders=4), SimpleNamespace(positions=np.arange(200, 400, dtype=np.int64) * 450, founders=9))
-    assert_allclose(switch_penalty(mixed, 10, genetic_map), expected(4500, 9), **tol)
+    assert_allclose(switch_penalty(mixed, 10, genetic_map, True), expected(4500, 9), **tol)
+    # where the batch's evidence does not carry the read-sharing correction the shared path divisor multiplies the cost
+    assert_allclose(switch_penalty(blocks(2), 10, genetic_map, False), expected(4500, 6, PATH_DIVISOR), **tol)
+    assert_allclose(base_switch_penalty(blocks(40), 10, genetic_map, False), expected(4500, 6, PATH_DIVISOR), **tol)
 
 
 @pytest.mark.method_unit("aj03")

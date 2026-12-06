@@ -2,7 +2,8 @@
 (four states (h, s) uniform at a component start; selector stay/switch 1 - theta / theta bounded by the switch floor
 and 1/2; copy emission 1 - m or m with m = min(1/2, max(floor, v_c + v_p)), 1 at an unknown label; the three
 unexplained homologues as founder mosaics with change probability theta / (T - 1) along minimum-switch alignments,
-tied alignments averaged; components add)."""
+tied alignments averaged; components add). The sum over the four-state paths is exact: a child homologue that lags
+the other by more than the float64 range and leads later is never dropped (4.35)."""
 
 import math
 
@@ -93,7 +94,7 @@ def test_agrees_with_an_independent_path_sum(seed):
     dyads = np.array([[0, 1], [1, 0], [2, 0], [0, 2]])
     got = transmission.log_likelihood(dyads, [part], [theta], FLOOR)
     expected = [reference(int(c), int(p), part, theta) for c, p in dyads]
-    # forward recursion with per-bin rescaling against a plain path sum of < 20 terms per bin: 1e-10 nats
+    # log-space forward recursion against a plain path sum of < 20 terms per bin: 1e-10 nats
     np.testing.assert_allclose(got, expected, rtol=0, atol=1e-10)
 
 
@@ -215,3 +216,198 @@ def test_cost_does_not_depend_on_the_founder_count():
         theta = np.full(bins - 1, 0.1)
         value = transmission.log_likelihood(np.array([[0, 1]]), [part], [theta], FLOOR)[0]
         np.testing.assert_allclose(value, 3 * (bins - 1) * math.log(0.9), rtol=1e-9)
+
+
+# ---------------------------------------------------------------------------------------------- exact sum (4.35)
+def _recursion(child, parent, part, theta, floor=FLOOR, scaled=False):
+    """The documented model by a plain four-state recursion in Python: (cumulative log mass after each bin
+    float64 [B], the smallest relative state mass met). ``scaled=False`` keeps every state's log mass (log-sum-exp:
+    nothing can be lost); ``scaled=True`` is the arithmetic of releases up to 4.34 (the four masses rescaled together
+    at every bin), valid only while no state underflows."""
+    pairs, classes, known = part.pairs, part.classes, part.known
+    errors = np.zeros(classes.shape) if part.homologue_error is None else part.homologue_error
+    bins = pairs.shape[1]
+    alternative = 1.0 / max(1, part.n_trajectories - 1)
+
+    def log_emission(b, h, s):
+        if not (known[child, b] and known[parent, b]):
+            return 0.0
+        m = min(0.5, max(floor, errors[child, b, h] + errors[parent, b, s]))
+        return math.log(1.0 - m if classes[child, b, h] == classes[parent, b, s] else m)
+
+    def alignments(sample, b):
+        left, right = pairs[sample, b], pairs[sample, b + 1]
+        costs = (int(left[0] != right[0]) + int(left[1] != right[1]), int(left[0] != right[1]) + int(left[1] != right[0]))
+        return [x for x in (0, 1) if costs[x] == min(costs)], min(costs)
+
+    log_mass = np.array([[math.log(0.25) + log_emission(0, h, s) for s in (0, 1)] for h in (0, 1)])
+    offset = 0.0  # mosaic terms of the parent, and the scale removed so far when ``scaled``
+    cumulative = np.empty(bins)
+    smallest = 0.0
+    for b in range(bins):
+        if b:
+            th = min(0.5, max(SWITCH_FLOOR, theta[b - 1]))
+            child_options, _ = alignments(child, b - 1)
+            parent_options, parent_changes = alignments(parent, b - 1)
+            offset += parent_changes * math.log(th * alternative) + (2 - parent_changes) * math.log(1.0 - th)
+            new = np.full((2, 2), -np.inf)
+            for cx in child_options:
+                for h in (0, 1):
+                    h2 = h ^ cx
+                    changed = pairs[child, b - 1, 1 - h] != pairs[child, b, 1 - h2]
+                    cw = math.log((th * alternative if changed else 1.0 - th) / len(child_options))
+                    for px in parent_options:
+                        for s in (0, 1):
+                            for switch in (0, 1):
+                                s2 = (s ^ switch) ^ px
+                                value = (log_mass[h, s] + cw + math.log((th if switch else 1.0 - th) / len(parent_options))
+                                         + log_emission(b, h2, s2))
+                                new[h2, s2] = np.logaddexp(new[h2, s2], value)
+            log_mass = new
+        total = np.logaddexp.reduce(log_mass.ravel())
+        smallest = min(smallest, float(log_mass.min() - total))
+        if scaled:
+            # the 4.34 arithmetic: probabilities normalised to sum one; a state below the smallest float64 becomes 0
+            mass = np.exp(log_mass - total)
+            with np.errstate(divide="ignore"):
+                log_mass = np.log(mass)
+            offset += total
+            total = 0.0
+        cumulative[b] = offset + total
+    return cumulative, smallest
+
+
+def _two_chain_component(first=220, second=440, theta=0.002):
+    """Child (sample 0) carries trajectories 0 and 1 at every bin, the parent (sample 1) trajectories 2 and 3: no
+    alignment is ever ambiguous, so the child's two homologues never exchange mass. Trajectory 2 carries trajectory
+    1's class over the first ``first`` bins and trajectory 0's class over the following ``second`` bins; trajectory 3
+    matches nothing. Copying child homologue 1 explains the first stretch without a mismatch and pays one at every
+    later bin; copying homologue 0 pays at every bin of the first stretch and at none later, and is the better
+    explanation of the whole component when ``second`` > ``first``."""
+    bins = first + second
+    table = np.zeros((4, bins), dtype=np.int64)
+    table[1] = 1
+    table[3] = 5
+    table[2, :first] = 1
+    pairs = np.zeros((2, bins, 2), dtype=np.int64)
+    pairs[0] = [0, 1]
+    pairs[1] = [2, 3]
+    return schedule(pairs, table), np.full(bins - 1, theta)
+
+
+def test_a_child_homologue_that_lags_beyond_the_float_range_and_leads_later_is_kept():
+    """The regression fixture of the 4.35 fix (lab435 D5; v_d3p2 chr18 F2_c3 | F1_6 in miniature): at the end of the
+    first stretch the homologue that explains the whole component is more than 745 nats (the smallest float64) behind
+    the other. A pass that rescales the four masses together drops it and returns the other homologue's total, about
+    a thousand nats too low and below the probability of a single path of the model."""
+    first, second, theta = 220, 440, 0.002
+    part, thetas = _two_chain_component(first, second, theta)
+    dyads = np.array([[0, 1]])
+    cumulative, smallest = _recursion(0, 1, part, thetas)
+    assert smallest < -745.0  # the fixture does what it is for: a state beyond the float64 range that later leads
+    got = transmission.log_likelihood(dyads, [part], [thetas], FLOOR)[0]
+    # the same sum by a plain log-space recursion: totals of about -1e3 nats, rounding of about 1e-11
+    np.testing.assert_allclose(got, cumulative[-1], rtol=1e-9, atol=1e-9)
+    # one path of the model: child homologue 0 copied from parental trajectory 2 throughout (start 1/4; at every
+    # boundary the selector stays, the child's other homologue and the parent's two mosaics do not change)
+    one_path = (math.log(0.25) + first * math.log(FLOOR) + second * math.log(1.0 - FLOOR)
+                + 4 * (first + second - 1) * math.log(1.0 - theta))
+    assert got >= one_path  # a sum over paths is never below one of its paths
+    # the jointly rescaled arithmetic of 4.34 loses that homologue: about (second - first) mismatches too low
+    lost = _recursion(0, 1, part, thetas, scaled=True)[0][-1]
+    assert lost < one_path - 500.0
+    # the blocks are the growth of the log total mass over their bins
+    block_of_bin = np.repeat(np.arange(3), (first + second) // 3).astype(np.int64)
+    blocks = transmission.blocks(dyads, np.ascontiguousarray(part.pairs), np.ascontiguousarray(part.classes),
+                                 np.ascontiguousarray(part.known), np.ascontiguousarray(thetas), part.n_trajectories,
+                                 FLOOR, transmission.homologue_errors(part), block_of_bin, 3)[0]
+    ends = np.flatnonzero(np.diff(np.append(block_of_bin, 3)))
+    expected = np.diff(np.concatenate(([0.0], cumulative[ends])))
+    # differences of cumulative sums of about 1e3 nats: 1e-8 nats is far above their rounding
+    np.testing.assert_allclose(blocks, expected, rtol=1e-9, atol=1e-8)
+    np.testing.assert_allclose(blocks.sum(), got, rtol=1e-9, atol=1e-8)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_equals_the_rescaled_pass_where_no_state_is_lost(seed):
+    """Where every state stays inside the float64 range the exact sum and the 4.34 arithmetic are the same number."""
+    rng = np.random.default_rng(640 + seed)
+    part, theta = random_component(rng, n=3, bins=60, errors=seed % 2 == 0)
+    dyads = np.array([[0, 1], [1, 0], [2, 1], [0, 2]])
+    got = transmission.log_likelihood(dyads, [part], [theta], FLOOR)
+    for value, (c, p) in zip(got, dyads):
+        rescaled, smallest = _recursion(int(c), int(p), part, theta, scaled=True)
+        assert smallest > -300.0  # nothing near the float64 range in this fixture
+        exact, _ = _recursion(int(c), int(p), part, theta)
+        # sixty bins of sums of a few terms: 1e-9 nats is far above rounding
+        np.testing.assert_allclose(value, rescaled[-1], rtol=0, atol=1e-9)
+        np.testing.assert_allclose(value, exact[-1], rtol=0, atol=1e-9)
+
+
+def _tie_component(first, second, theta=0.002):
+    """``_two_chain_component`` with an ambiguous child alignment between the two stretches: the child (sample 0)
+    carries trajectories 0 and 1 over the first ``first`` bins and 4 and 5 afterwards, so both of its homologues
+    change at that boundary, the straight and the crossed alignments tie and its two homologue chains mix there.
+    Before it the chain of homologue 1 leads (trajectory 1 carries the parental trajectory 2's class, trajectory 0
+    does not); after it the chain of homologue 0 leads (trajectory 4 carries trajectory 2's class, trajectory 5 does
+    not), fed through the tie by the chain that led before."""
+    bins = first + second
+    table = np.zeros((6, bins), dtype=np.int64)
+    table[1] = 1
+    table[2, :first] = 1
+    table[2, first:] = 7
+    table[3] = 5
+    table[4] = 7
+    table[5] = 9
+    pairs = np.zeros((2, bins, 2), dtype=np.int64)
+    pairs[0, :first] = [0, 1]
+    pairs[0, first:] = [4, 5]
+    pairs[1] = [2, 3]
+    return schedule(pairs, table), np.full(bins - 1, theta)
+
+
+@pytest.mark.parametrize("first", [20, 220])
+def test_the_two_chains_mix_exactly_at_an_ambiguous_alignment(first):
+    """The kernel keeps one scale per child homologue and brings the two to a common scale only where they mix. At
+    the tie the lagging chain is 92 nats behind (``first`` = 20: both contribute) or 1,011 nats behind (220: beyond
+    the float64 range, so it contributes nothing and takes the leading chain's mass); the sum equals the plain
+    log-space recursion in both cases."""
+    second = 300
+    part, thetas = _tie_component(first, second)
+    dyads = np.array([[0, 1], [1, 0]])
+    exact = [_recursion(int(c), int(p), part, thetas) for c, p in dyads]
+    if first == 220:
+        assert exact[0][1] < -745.0  # a state beyond the float64 range before the tie
+    got = transmission.log_likelihood(dyads, [part], [thetas], FLOOR)
+    # totals of a few hundred nats from sums of a few terms per bin: 1e-9 relative is far above rounding
+    np.testing.assert_allclose(got, [e[0][-1] for e in exact], rtol=1e-9, atol=1e-9)
+    block_of_bin = np.minimum(np.arange(first + second) * 3 // (first + second), 2).astype(np.int64)
+    blocks = transmission.blocks(dyads, np.ascontiguousarray(part.pairs), np.ascontiguousarray(part.classes),
+                                 np.ascontiguousarray(part.known), np.ascontiguousarray(thetas), part.n_trajectories,
+                                 FLOOR, transmission.homologue_errors(part), block_of_bin, 3)
+    ends = np.flatnonzero(np.diff(np.append(block_of_bin, 3)))
+    for row, (cumulative, _) in zip(blocks, exact):
+        # differences of cumulative sums of up to 1e3 nats: 1e-8 nats is far above their rounding
+        np.testing.assert_allclose(row, np.diff(np.concatenate(([0.0], cumulative[ends]))), rtol=1e-9, atol=1e-8)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_long_random_components_equal_the_log_space_recursion(seed):
+    """Random schedules with frequent ties, unknown bins and label errors, at a small allowance floor (large gaps
+    between the two chains): totals and blocks equal the plain log-space recursion."""
+    rng = np.random.default_rng(660 + seed)
+    part, theta = random_component(rng, n=3, bins=240, errors=seed % 2 == 0)
+    theta = np.maximum(theta * 0.05, 1e-4)
+    dyads = np.array([[0, 1], [1, 0], [2, 1], [0, 2]])
+    floor = 1e-6
+    got = transmission.log_likelihood(dyads, [part], [theta], floor)
+    block_of_bin = np.minimum(np.arange(240) * 4 // 240, 3).astype(np.int64)
+    blocks = transmission.blocks(dyads, np.ascontiguousarray(part.pairs), np.ascontiguousarray(part.classes),
+                                 np.ascontiguousarray(part.known), np.ascontiguousarray(theta), part.n_trajectories,
+                                 floor, transmission.homologue_errors(part), block_of_bin, 4)
+    ends = np.flatnonzero(np.diff(np.append(block_of_bin, 4)))
+    for value, row, (c, p) in zip(got, blocks, dyads):
+        cumulative, _ = _recursion(int(c), int(p), part, theta, floor=floor)
+        # sums of up to a few thousand nats: 1e-9 relative is far above rounding
+        np.testing.assert_allclose(value, cumulative[-1], rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(row, np.diff(np.concatenate(([0.0], cumulative[ends]))), rtol=1e-9, atol=1e-8)

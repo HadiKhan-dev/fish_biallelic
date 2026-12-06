@@ -115,7 +115,8 @@ def exclusion_request(
     dyads = count.target_dyads(decided.tier_b, rows, decided.eligibility).reshape(-1, 2)
     before = api.edges(decided.partial_b, sample_ids)
     families = guard.edge_families(sample_ids, before.parents, before.children, relatedness, parameters)
-    relationship = guard.relationship_request(families, sample_ids, contigs, parameters)
+    relationship = guard.relationship_request(families, sample_ids, contigs, parameters,
+                                              allowances=decided.scores.label_allowances)
     dyads.setflags(write=False)
     if len(configured_morgans) != len(contigs):
         raise InputError("exclusion weights must follow the configured contig axis")
@@ -345,6 +346,7 @@ def assemble(
         retained=PedigreeRetained(decided, released.count_release, released.orientation_ranks, released.request),
         reports_complete=True,
         regime=decided.scores.regime,
+        label_allowances=decided.scores.label_allowances,
     )
     return PedigreeResult(product, decided, released.count_release, released.orientation_ranks, released.exclusion)
 

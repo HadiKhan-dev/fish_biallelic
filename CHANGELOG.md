@@ -1,5 +1,90 @@
 # Changelog
 
+## 4.35.0 (6 December 2026)
+
+4.35 gives assembly a read-sharing correction of each sample's evidence in place of the path divisor in its joins and proposals (B-dep), lets assembly read local selection's stored posteriors without the supporter rule, offers the diplotype exchange the whole stretch of a locked row, fixes the pedigree's direction likelihood and estimates the pedigree's two label-error allowances from the run (B-post):
+- **Read-sharing correction in assembly (B-dep).**
+  - Reads span sites, and what neighbouring sites share is which homologue their reads sampled: a heterozygote covered by one homologue's reads looks homozygous site after site and was charged the heterozygote's penalty again at each. Assembly's scoring view now removes the repeated part (`science/assembly/evidence.py`, `stages/assembly/read_memory.py`): at a site that looks homozygous after a previous informative site that also did, `log L'(het) = log L(het) + phi (log L(best hom) − log L(het))`, with `phi` the stay probability of the sample's single-homologue read classes under its library's fitted read chain, composed over the sites in between. The rule exchanges with REF and ALT, reads no panel and adds no declared constant.
+  - The joins, the count step, founder refinement (proposals and guard) and the diplotype and site exchanges read the corrected view. Where a role's view carries the correction, its joins and the refinement's proposal surrogate charge the copying cost alone (`ASSEMBLY_PATH_DIVISOR = 1`); where it carries none (`[assembly] read_classes = 1`) they keep the shared path divisor (`science.assembly.parameters.path_strength`).
+  - Known-truth check where it acts (71 simulated contigs of ten designs, best path on the true panel): sample-sites given a wrong founder pair fall on long reads from 5.2 % to 0.59 %, on short reads from 0.061 % to 0.048 % and on the clean control from 0.084 % to 0.053 %.
+  - A second form, the shared-read fraction the chain implies (zero without shared reads), reaches nearly the same paths on the true panel but end to end it made a wrong link or lost a founder row at junctions with few carriers on each of the three clean long-read seeds, where the stay probability did not; the stay probability was kept (neither form has a measured margin at those junctions). Its known weakness: it is not zero for a library without shared reads (no benchmark design or TroMau has one).
+  - Unchanged, with the evidence in the methods text: discovery and local selection (no panel-free correction is safe there: true homozygotes lose evidence), the centred floor, the painting's divisors, the batch-length factor and the tail weight stay declared.
+  - [Methods](docs/methods/assembly.md#read-sharing)
+- **Assembly reads local selection's posteriors without the supporter rule (B-post, assembly half).**
+  - `inference`, what every likelihood of assembly and founder refinement reads, is now local selection's stored posterior read at the release's own level (`min_call_probability`) with the supporter rule left out: a confident cell with a single carrier informs linking. `released` keeps local selection's calls, supporter rule included, and everything after assembly reads it (`science/assembly/prepared.py`, `contracts/panels.py`, `stages/assembly/completion.py`). A diplotype-exchange row builds both fields by the same rule from its three rows; a splice row copies each.
+  - Where it acts: on 30 simulated designs this reading turns 6 of 110 wrong-link events with none lost and no planted error preferred; a replay of the last refinement on 24 simulated chromosomes leaves 34,030 founder allele errors against 35,357. A three-level reading (calls from posterior 3/4) was rejected: it took exchanges no other reading took (one chromosome 8,066 → 37,061 founder allele errors).
+  - [Methods](docs/methods/assembly.md#u03)
+- **Extended locked runs in the diplotype exchange.**
+  - A row locked to a partner on a run of sites is now also offered over the maximal interval on which its carriers stay in that pair state; one sample outside the carriers no longer ends the run (`science/assembly/exchange.py`). Acceptance is unchanged: the exact objective still charges every sample. On 188 simulated contigs of 17 designs the outcome changed on two, each by one extra commitment that lowered founder allele errors (10,848 → 6,861, 1,577 → 1,545).
+  - [Methods](docs/methods/founder_refinement.md)
+- **Pedigree direction likelihood (fix) and estimated label allowances (B-post).**
+  - Fix: the direction kernel's rescaled forward sum lost states by underflow where one chain of a child homologue lagged far behind the other (4.34 and earlier). The kernel now carries one scale per child-homologue chain in linear space (`science/pedigree/transmission.py`); it equals a log-space reference to 1.3e-9 nats and takes 0.72–0.80× of 4.34's kernel time.
+  - The allowance for a wrong painted label in the direction kernel and the family transmission vote (declared 0.01) and the isolated error of a pair unit (declared 1e-3) are now estimated once per run from the pairs the neutral fit links, before any release decision (`science/pedigree/allowances.py`): the kernel's own maximum-likelihood mismatch on a grid, and `(x + 1/2) / (Σ(1 − q) + 1 / (2 d))` for the pair error, each centred on its declared value `d` so that a run with little linked material keeps it. The trio allowance (1e-3) and the failure process stay declared.
+  - New record `pedigree.LabelAllowances` and `label_allowances` in the pedigree summary; pedigree record schemas bumped.
+  - [Methods](docs/methods/pedigree.md#label-allowances)
+- **Release benchmark against 4.34 (30 simulated designs; tables below).**
+  - Sample genotype errors 321,122 → 313,728 (−2.3 %), lower on 27 of 30 designs (up on the realistic long-read design without foreign reads, +30, and on two F3 seeds, +285 and +242).
+  - Correct parent edges 2,384 → 2,405 (missing 578 → 557): clean long-read seed 2 +6, realistic short-read seed 3 +14, the 0.3 % foreign-read design +4, realistic short-read seed 2 −2, the 1 % stretch design −1; extra edges 1 → 1 (the same edge in both releases).
+  - Phase switch errors 1,358 → 1,448, long ones 133 → 127. The increase lies in located limits (below: the clean long-read control +109, the four F3 seeds +78, the 1 % stretch design +26); the other 24 designs fall by 123.
+  - Founder allele errors 1,260,018 → 1,249,102 (−0.9 %). The designs where they jump (realistic long-read seeds 4 and 5, structure seed 3, F3 seed 3, realistic short-read seed 2, the second 0.3 % foreign-read seed) show no matching rise in genotype or long switch errors; the three examined (long-read seeds 4 and 5, structure seed 3) are founder labels exchanged at junctions carried by the cohort, where the evaluation charges one label's alleles to the other over the rest of the chromosome.
+  - Genotypes released change by −0.08 to +0.01 points except on the three long-read structure designs (−0.37 to −0.59, below).
+  - CPU 538.4 → 503.4 h (−6.5 %); per design −19 % to +15 % (the largest rise on a part node shared with other jobs; 4.35's runs used Ice Lake, Sapphire Rapids and part nodes). REF/ALT swap pair: tc and d3p_f0 (whole-genome VCF route) are equivariant: no difference beyond tolerance outside the search and tie diagnostics, Tier B 120 = 120 and 98 = 98 shared edges.
+- **Known limits, located.**
+  - Low-material parent edges cross the release cut in both directions between seeds: on the second realistic short-read seed two edges are withheld (`F2_1_2 ← F1_A2_1`, role probability 0.904 → 0.732; the partial `F1_A2_1 ← T1`, now below the state support), while the third seed gains 14 and the 0.3 % foreign-read seed 4; no false edge is added anywhere.
+  - On the 1 % stretch design `F2_4_9 ← F1_A2_0` becomes a partial edge: the true second parent `F1_A3_1` now enters as a scored pair (state support 4e-87), which splits the exact-configuration bootstrap 0.977 → 0.946 against 0.95.
+  - On the clean long-read control four samples carry 18 single sites of a 350 kb window on chromosome 2 (pair 2/3, four carriers) whose founder-2 and founder-3 alleles the panel exchanges (109 switch-error counts, none long; chromosome 2's founder allele errors fall 6,614 → 6,047). It comes with the posterior reading and lies at the few-carrier junction where no form of the correction has a measured margin.
+  - The short-read low-material F3 seeds gain single-site switches (+26, +41, +6, +5 on the four seeds; long ones 31 → 32), the class located in the earlier forms of the correction.
+  - On the 1 % stretch design one site of chromosome 2 (13,356,758 bp) is phased against its neighbours in 13 samples, each carrying founder 3 there with founder 1 or 6 (26 isolated switch counts, none long); chromosome 2's genotype errors fall 1,209 → 1,103.
+  - Genotypes released fall 0.37–0.59 points on the three long-read structure designs: at least 99.6 % of the newly withheld cells are correct heterozygotes at depth 1–4, withheld because the painting calibration's robustness epsilon (4.34 code) rose 14–21 %. The epsilon and the misread rate are weakly identified jointly and moved by 1.2–1.8 standard errors; the panel content behind them is not wrong, and pedigree edges are identical.
+  - The count step under the corrected view can delete a true founder row that carries few samples on long reads (its evidence shrinks against an unchanged founder cost). A variant that tests counts on the plain view did not keep the row and added a spurious one, so it was not adopted; on the benchmark seeds it has cost no edge.
+  - A sample whose two unsequenced parents are both children of one sequenced founder can be released as that founder's child (one realistic short-read seed, `F2_7_4 ← T1`, the benchmark's one extra edge, also in 4.34): a double grandparent shares a parent's kinship and the relationship alternatives do not include it.
+- **TroMau real data (no truth).**
+  - Tier B releases 66 parent edges in both releases, plus the same number of partial edges. Two full sibs (`2021cicX14537329`, `2021cicX14537317`; the complete relationships of both releases name the same two parents for each) exchange which one is released with both parents: the first's role probability falls from 0.958 to 0.740 against the 0.95 cut, the second's unit-resampling support now passes (0.9994 → 0.9959); the other keeps one parent as a partial edge in both. No parent is newly named.
+  - Phase sets 10,754 → 10,784 (tie breaks 21,963 → 24,456); phased share of heterozygotes 96.22 → 96.15 %; painted switches 10,931 → 11,561; crossovers 836 → 835 over 1,491 → 1,492 meioses; hard allele-loss sites 16 → 15; founder rows unchanged except chromosome 5 (8 → 9).
+  - Label allowances estimated on 69 linked pairs: mismatch 0.01 (the declared value), pair error 0.00081.
+  - CPU 78.49 → 75.99 h (−3.2 %; assembly 35.99 → 34.66 h).
+- **Validation.** Full suite on the frozen candidate (code identical to the release; docstrings differ): 3,452 passed, 0 failed. Fast suite on the release tree: 3,372 passed; on the integrated repository 3,372 passed, 0 failed; documentation check 54 pages, 0 errors, 0 warnings. One review by a fresh Claude reviewer (Sol unavailable): no code defect; its two wording findings are fixed. Known-truth checks where each part acts are given with the parts above.
+
+### Standing designs against 4.34
+
+| Design | Founder allele errors | Sample genotype errors | Genotypes released (%) | Phased share (%) | Phase switch errors (long) | Correct parent edges (missing) |
+|---|---|---|---|---|---|---|
+| Clean long-read half-sib control | 21,259 → 7,447 | 11,525 → 11,025 | 99.48 → 99.46 | 99.9 → 99.7 | 6 (4) → 115 (4) | 98 (0) → 98 (0) |
+| Long-read half-sib cross with structure and artefacts | 72,533 → 71,235 | 11,525 → 11,163 | 94.27 → 93.90 | 99.2 → 99.2 | 39 (9) → 47 (9) | 98 (0) → 98 (0) |
+| Realistic long reads, structure, artefacts; no foreign reads | 73,569 → 75,915 | 4,251 → 4,281 | 98.89 → 98.86 | 99.6 → 99.6 | 16 (9) → 13 (5) | 98 (0) → 98 (0) |
+| The same with 0.03 % foreign reads | 79,176 → 75,200 | 4,585 → 4,449 | 98.84 → 98.82 | 99.7 → 99.6 | 53 (7) → 44 (8) | 98 (0) → 98 (0) |
+| The same with 0.1 % foreign reads | 76,462 → 73,939 | 5,249 → 5,184 | 98.69 → 98.67 | 99.7 → 99.6 | 28 (10) → 23 (5) | 98 (0) → 98 (0) |
+| The same with 0.25 % foreign reads | 77,449 → 77,432 | 7,552 → 7,473 | 98.55 → 98.52 | 99.6 → 99.6 | 27 (6) → 23 (6) | 98 (0) → 98 (0) |
+| Long reads with 1 % foreign reads, contamination control on | 27,643 → 13,074 | 96,157 → 93,397 | 95.60 → 95.61 | 95.7 → 96.4 | 12 (12) → 13 (13) | 33 (65) → 33 (65) |
+| Clean short-read backcross control | 609 → 599 | 4,071 → 4,014 | 99.47 → 99.44 | 97.2 → 97.2 | 2 (0) → 2 (0) | 120 (0) → 120 (0) |
+| Realistic short-read TroMau-like cross | 12,688 → 12,768 | 6,982 → 6,846 | 98.06 → 98.06 | 99.7 → 99.7 | 56 (0) → 56 (0) | 120 (4) → 120 (4) |
+| The same with 0.3 % foreign reads | 12,674 → 12,751 | 7,939 → 7,889 | 97.74 → 97.74 | 99.6 → 99.9 | 81 (0) → 81 (0) | 118 (6) → 122 (2) |
+| Realistic short-read low-material F3 cross | 116,487 → 116,180 | 6,786 → 6,667 | 98.45 → 98.44 | 99.9 → 99.9 | 15 (6) → 41 (9) | none to find → none to find |
+
+### Stress designs and further seeds against 4.34
+
+| Design | Founder allele errors | Sample genotype errors | Genotypes released (%) | Phased share (%) | Phase switch errors (long) | Correct parent edges (missing) |
+|---|---|---|---|---|---|---|
+| TroMau-like cross with sample-specific stretches on 0.2 % of each homologue | 12,830 → 12,064 | 6,918 → 6,854 | 97.43 → 97.42 | 98.4 → 98.4 | 80 (0) → 58 (0) | 34 (90) → 34 (90) |
+| TroMau-like cross with sample-specific stretches on 1 % of each homologue | 13,007 → 13,175 | 6,541 → 6,408 | 95.05 → 95.04 | 99.1 → 99.1 | 11 (1) → 37 (1) | 3 (121) → 2 (122) |
+| Clean long-read half-sib control, seed 2 | 12,096 → 8,058 | 4,638 → 4,226 | 99.42 → 99.41 | 99.6 → 99.6 | 0 (0) → 0 (0) | 92 (6) → 98 (0) |
+| Clean long-read half-sib control, seed 3 | 75,107 → 413 | 3,273 → 3,119 | 99.58 → 99.57 | 100.0 → 99.9 | 66 (0) → 18 (0) | 98 (0) → 98 (0) |
+| Long-read half-sib cross with structure and artefacts, seed 2 | 49,968 → 49,588 | 9,158 → 8,830 | 95.59 → 95.00 | 99.3 → 99.3 | 4 (0) → 4 (0) | 98 (0) → 98 (0) |
+| Long-read half-sib cross with structure and artefacts, seed 3 | 10,744 → 19,416 | 10,918 → 10,618 | 93.97 → 93.38 | 99.1 → 99.0 | 69 (10) → 69 (9) | 98 (0) → 98 (0) |
+| Realistic long reads, no foreign reads, seed 2 | 56,085 → 55,040 | 5,061 → 4,567 | 98.90 → 98.88 | 99.8 → 99.8 | 14 (0) → 14 (0) | 98 (0) → 98 (0) |
+| Realistic long reads, no foreign reads, seed 3 | 55,149 → 56,933 | 4,678 → 4,649 | 99.01 → 99.00 | 99.7 → 99.7 | 32 (12) → 32 (12) | 98 (0) → 98 (0) |
+| Realistic long reads, no foreign reads, seed 4 | 49,363 → 110,340 | 4,690 → 4,513 | 98.87 → 98.84 | 99.2 → 99.5 | 53 (6) → 52 (7) | 98 (0) → 98 (0) |
+| Realistic long reads, no foreign reads, seed 5 | 62,068 → 115,260 | 5,893 → 5,749 | 98.89 → 98.81 | 99.7 → 99.6 | 8 (8) → 8 (8) | 98 (0) → 98 (0) |
+| Clean short-read backcross control, seed 2 | 3,253 → 1,916 | 4,159 → 4,070 | 99.61 → 99.59 | 95.9 → 95.9 | 4 (0) → 4 (0) | 120 (0) → 120 (0) |
+| Clean short-read backcross control, seed 3 | 4,488 → 2,633 | 3,722 → 3,494 | 99.62 → 99.62 | 99.1 → 99.3 | 0 (0) → 0 (0) | 120 (0) → 120 (0) |
+| Realistic short-read TroMau-like cross, seed 2 | 4,570 → 8,228 | 8,281 → 7,984 | 98.17 → 98.18 | 100.0 → 99.8 | 110 (1) → 68 (1) | 122 (2) → 120 (4) |
+| Realistic short-read TroMau-like cross, seed 3 | 19,868 → 9,986 | 8,441 → 8,231 | 98.12 → 98.11 | 99.8 → 99.9 | 98 (0) → 108 (0) | 110 (14) → 124 (0) |
+| TroMau-like cross with 0.3 % foreign reads, seed 2 | 4,518 → 7,655 | 8,774 → 8,741 | 97.88 → 97.87 | 99.7 → 99.7 | 80 (2) → 80 (2) | 118 (6) → 118 (6) |
+| Realistic short-read low-material F3 cross, seed 2 | 127,313 → 120,155 | 7,837 → 8,122 | 98.32 → 98.30 | 99.9 → 99.9 | 26 (1) → 67 (0) | none to find → none to find |
+| Realistic short-read low-material F3 cross, seed 3 | 9,460 → 26,079 | 8,822 → 9,064 | 98.37 → 98.37 | 99.9 → 99.9 | 107 (3) → 113 (3) | none to find → none to find |
+| Realistic short-read low-material F3 cross, seed 4 | 70,005 → 43,648 | 5,755 → 5,652 | 98.43 → 98.43 | 99.9 → 99.9 | 84 (21) → 89 (20) | none to find → none to find |
+| Short reads, 16 founder haplotypes, 140 samples, 2x | 49,577 → 51,975 | 36,941 → 36,449 | 60.22 → 60.17 | 98.1 → 98.1 | 177 (5) → 169 (5) | none found → none found |
+
 ## 4.34.0 (5 December 2026)
 
 4.34 adds site-level allele-loss modelling with exact in-decode leave-one-site-out carriers, guarded family-phase ties from the decoded pair path, parallel read-state emission helpers, and REF/ALT-equivariant evidence calibration:

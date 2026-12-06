@@ -25,7 +25,7 @@ from ...contracts.evidence import ContigEvidence
 from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.observations import gather_observed
 from ...contracts.painting import Painting
-from ...contracts.panels import materialise
+from ...contracts.panels import materialise_released
 from ...contracts.payload import to_payload
 from ...contracts.roles import require_schema
 from ...core.errors import InvariantError
@@ -296,7 +296,7 @@ def run_contig(
                 # step. Results do not depend on the batch size (per-sample statistics are summed in sample order).
                 batch = max(1, max(threads, max_threads or threads) if batch_samples is None else batch_samples)
                 return paint_chromosome(
-                    materialise(assembly[1], assembly[0]),
+                    materialise_released(assembly[1], assembly[0]),
                     source,
                     parameters,
                     genetic_map,
@@ -336,7 +336,7 @@ def run_contig(
                         if source.payload_identity != payload_identity:
                             raise InvariantError("reference painting evidence payload binding differs")
                         return paint_chromosome(
-                            materialise(assembly[1], assembly[0]), source, reference_parameters, genetic_map,
+                            materialise_released(assembly[1], assembly[0]), source, reference_parameters, genetic_map,
                             batch_samples=batch, reverse=ties.reverse, emission_cache_bytes=emission_cache_bytes,
                             emission_builder=emission_builder(source, batch),
                             progress=_Progress(file, reference_identity), label_continuity=result.label_continuity,

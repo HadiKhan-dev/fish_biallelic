@@ -7,7 +7,7 @@ Method: docs/methods/assembly.md#u02. Inputs are borrowed without mutation.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -44,6 +44,9 @@ class AssemblyInputs:
     genetic_map: ChromosomeGeneticMap
     panels_identity: str | None = None
     search_alleles_reversed: bool = False
+    # The posterior at which local selection releases an allele (its PathReleaseParameters.min_call_probability):
+    # assembly reads the panels' stored posterior at this level (science.assembly.prepared.read_alleles).
+    release_level: float = field(kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -82,9 +85,11 @@ def next_context(level: int, refined, joined, previous):
 
 
 def join_settings(
-    parameters: AssemblyParameters, genetic_map: ChromosomeGeneticMap, level: int, ties: TieSettings
+    parameters: AssemblyParameters, genetic_map: ChromosomeGeneticMap, level: int, ties: TieSettings, *,
+    corrected: bool = False,
 ) -> JoinSettings:
-    """Capture the owned parameter records and the batch context."""
+    """Capture the owned parameter records and the batch context. ``corrected``: the role's scoring view carries
+    the read-sharing correction (AssemblyEvidence.corrected)."""
 
     return JoinSettings(
         parameters.linker,
@@ -96,6 +101,7 @@ def join_settings(
         genetic_map,
         reverse=ties.reverse,
         tie_keep=ties.keep,
+        corrected=bool(corrected),
         census=ties.census,
     )
 

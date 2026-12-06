@@ -261,7 +261,12 @@ class PathReleaseParameters:
         default=0.85,
         metadata={
             "units": "probability",
-            "provenance": "Release an allele only when its one-bit conditional posterior reaches 0.85.",
+            "provenance": (
+                "Release an allele only when its one-bit conditional posterior reaches 0.85. The release is what "
+                "local selection itself uses (candidate bank, context witness), what is published and what the stages "
+                "after assembly read. Assembly's emissions read the stored posterior at this same level, without the "
+                "supporter rule (science.assembly.prepared.read_alleles)."
+            ),
         },
     )
     min_supporters: float = field(
@@ -269,7 +274,10 @@ class PathReleaseParameters:
         metadata={
             "units": "samples or expected carrier mass",
             ("provenance"): (
-                "Require favourable carrier count or mass at least 2 unless an explicit context witness rescues it."
+                "Require favourable carrier count or mass at least 2 unless an explicit context witness rescues it. "
+                "The rule belongs to the release: it is not applied in what assembly's emissions read, because a "
+                "confident allele with one carrier is informative for linking (on known truth, of the 30 wrong-link "
+                "events that perfect alleles would turn, 15 turn when the withheld cells alone are filled)."
             ),
         },
     )

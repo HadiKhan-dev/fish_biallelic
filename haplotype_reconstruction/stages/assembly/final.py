@@ -115,7 +115,10 @@ def advance(session: AssemblySession, state: HierarchyState, *, cores: int = 1) 
         state.components,
         state.prepared,
         session.inputs.evidence,
-        join_settings(session.parameters, session.inputs.genetic_map, state.level, session.ties),
+        join_settings(
+            session.parameters, session.inputs.genetic_map, state.level, session.ties,
+            corrected=session.inputs.evidence.corrected,
+        ),
         batch_size=session.parameters.batch_size,
         min_informative=session.parameters.min_boundary_informative_samples,
         records=None if records is None else records.scoped(f"l{state.level}"),
@@ -285,6 +288,7 @@ def run_exchange(
         session.ties.reverse,
         session.ties.census,
         search_alleles_reversed=session.inputs.search_alleles_reversed,
+        corrected=session.inputs.evidence.corrected,
     )
     contexts = [macro_context(component, l1_context) for component in components]
     team = RefinementTeam(cores, current_budget())
@@ -381,6 +385,7 @@ def publish_refinement_index(session: AssemblySession, state: HierarchyState, jo
         session.inputs.genetic_map,
         session.ties.reverse,
         search_alleles_reversed=session.inputs.search_alleles_reversed,
+        corrected=session.inputs.evidence.corrected,
     )
     scope = records.scoped(refined_key(state.level))
     entries = []

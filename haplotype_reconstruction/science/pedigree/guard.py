@@ -93,11 +93,14 @@ def check_partner_map(family: EdgeFamily, limit: int, *, current=True):
     }
 
 
-def relationship_request(families, sample_ids, contigs, config: PedigreeParameters | None = None):
+def relationship_request(families, sample_ids, contigs, config: PedigreeParameters | None = None, *,
+                         allowances=None):
     """Score the original pair and every original family member, including linked ones.
 
     Cleaning can admit a linked member after a premise is withdrawn. Requesting
-    the whole original family covers both returning and removed witnesses.
+    the whole original family covers both returning and removed witnesses. ``allowances``: the run's label
+    allowances (LabelAllowances, or None), frozen into the request: the pair units' isolated error and the family
+    transmission vote's delta; None, or allowances that were not estimated, leave the declared values.
     """
     parameters = (config or PedigreeParameters()).relationship
     dyads, trios = set(), set()
@@ -114,6 +117,8 @@ def relationship_request(families, sample_ids, contigs, config: PedigreeParamete
         tuple(contigs),
         np.array(sorted(dyads), dtype=np.int64).reshape(-1, 2),
         np.array(sorted(trios), dtype=np.int64).reshape(-1, 3),
+        pair_error=None if allowances is None or not allowances.estimated else float(allowances.pair_error),
+        label_mismatch=None if allowances is None or not allowances.estimated else float(allowances.mismatch),
     )
 
 

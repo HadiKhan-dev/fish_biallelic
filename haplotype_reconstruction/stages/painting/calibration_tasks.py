@@ -10,7 +10,7 @@ from time import perf_counter, process_time
 import numpy as np
 
 from ...contracts.contigs import AnalysisContigs
-from ...contracts.panels import materialise
+from ...contracts.panels import materialise_released
 from ...core.concurrency import threaded_each
 from ...core.errors import InvariantError, SettingsError
 from ...engine.cpu import CpuBudget, budget_context, thread_team
@@ -60,7 +60,7 @@ def _fit(root, contig, resolved, maps, cores, function, *, allele_misread=0.0, r
     batch = max(1, cores)
     painting = resolved.parameters.painting
     file = store.contig(contig)
-    panels = materialise(assembled.components, assembled.prepared)
+    panels = materialise_released(assembled.components, assembled.prepared)
     with read_evidence(file, ev.identity) as source:
         if reference_background:
             source = replace(source, loo_frequencies=records.reference_law(store, manifest, contig, source.loo_frequencies))

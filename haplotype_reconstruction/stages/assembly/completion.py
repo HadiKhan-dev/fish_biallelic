@@ -1,7 +1,8 @@
 """Publish the prepared panels and construct the shared assembly evidence view.
 
-The prepared panels are local selection's panels as released (science.assembly.prepared; 4.32 removed the completion
-fills, model audit section F). The record keeps its key, ``completion``: it is the seam at which a final or context
+The prepared panels are local selection's panels, read from their stored posterior at the release level without the
+supporter rule (science.assembly.prepared; 4.32 removed the completion fills, model audit section F). The record keeps
+its key, ``completion``: it is the seam at which a final or context
 assembly starts and resumes. No scientific result depends on worker allocation.
 Method: docs/methods/assembly.md#prepared-panels.
 """
@@ -46,7 +47,9 @@ def complete_stage(inputs: AssemblyInputs, records: RecordCapability | None) -> 
             stored = records.load(COMPLETION)
             assert stored is not None
             return decode_completion(stored)
-        product = CompletionProduct(prepare_panels(inputs.panels), dict(tie_events=to_payload(TieCounts(()))))
+        product = CompletionProduct(
+            prepare_panels(inputs.panels, inputs.release_level), dict(tie_events=to_payload(TieCounts(())))
+        )
         if records is not None:
             records.save(COMPLETION, encode_completion(product))
         return product

@@ -61,7 +61,8 @@ def derivation(
             schema=RelationshipAdapter.schema,
         ),
         numerical_policy or NumericalPolicy.current(),
-        dict(prepared=prepared_identity, dyads=array_digest(request.dyads), trios=array_digest(request.trios)),
+        dict(prepared=prepared_identity, dyads=array_digest(request.dyads), trios=array_digest(request.trios),
+             pair_error=request.pair_error),
         parameters.reverse_conventions,
     ).identity
 
@@ -113,9 +114,13 @@ def score_schedules(
         distances = science.haldane_distances(theta)
         if len(distances) != part.classes.shape[1]:
             raise InputError("relationship theta and scheduled bin axes differ")
-        for rows, result, observe, chance, persistence in (
-            (request.dyads, pair, science.pair_sequence, q, s),
-            (request.trios, trio, science.trio_sequence, qt, st),
+        # The floor of a unit's isolated error: the run's own pair allowance for the pair units when the request
+        # carries it (4.35, science.pedigree.allowances); the declared value for the trio units and otherwise.
+        declared = parameters.relationship.isolated_error
+        pair_floor = declared if request.pair_error is None else float(request.pair_error)
+        for rows, result, observe, chance, persistence, floor in (
+            (request.dyads, pair, science.pair_sequence, q, s, pair_floor),
+            (request.trios, trio, science.trio_sequence, qt, st, declared),
         ):
             for first in range(0, len(rows), sequence_chunk):
                 last = min(first + sequence_chunk, len(rows))
@@ -124,7 +129,7 @@ def score_schedules(
                 result[first:last] += science.process_log_likelihoods(
                     x, distances, chance, persistence, rates,
                     isolated_error=science.unit_isolated_errors(
-                        part.pair_error, rows[first:last], parameters.relationship.isolated_error
+                        part.pair_error, rows[first:last], floor
                     ),
                 )
                 del x
