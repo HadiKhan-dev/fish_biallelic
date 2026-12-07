@@ -37,7 +37,7 @@ def _case(n_samples=20):
 
 def _paint(panel, source, params, **kwargs):
     return paint_chromosome((panel,), source, params, pb.genetic_map(), reverse=False, robustness_epsilon=0.001,
-                            site_correlation=0.0, **kwargs)
+                            site_correlation=0.0, copy_mass=pb.COPY_MASS, **kwargs)
 
 
 class _Partial:
@@ -84,8 +84,13 @@ def test_pair_summary_survives_partial_restore_and_the_painting_records(tmp_path
     assert np.any(original.pair_states[..., 0] != original.pair_states[..., 1])     # two-class pairs occur
     records.write(file, "pair-summary-painting", resumed, summarise(resumed))
     loaded = records.load(file, "pair-summary-painting", emissions=False)
-    assert loaded is not None and loaded.schema == PAINTING_SCHEMA == 4
+    assert loaded is not None and loaded.schema == PAINTING_SCHEMA == 5
     for name in NEW_FIELDS:
         value = getattr(loaded.components[0], name)
         assert value.dtype == expected[name][0], name
         assert np.array_equal(value, getattr(original, name)), name                   # exact: stored and read back
+    # The published calls (4.36, discrete): the same after a partial restore, and read back exactly.
+    for name in ("published_status", "published_member_ids"):
+        assert np.array_equal(getattr(restored, name), getattr(original, name)), name
+        assert np.array_equal(getattr(loaded.components[0], name), getattr(original, name)), name
+    assert loaded.components[0].member_sets == original.member_sets

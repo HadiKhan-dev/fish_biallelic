@@ -12,13 +12,16 @@ and the panel alleles): a swapped input swaps every direction and gives the same
 Sites. Only the painting's selected marker columns are rated (the sites the painting reads, where it predicts the
 latent dosages the redraw law needs); every other panel column keeps m = 0.
 
-Carriers, held out. A site's carriers are its leave-one-site-out carriers, computed in the fine painting's own decode
-(painting.held_out; ComponentPainting.held_out_labels): the singleton named pair whose faithful posterior mass at the
-site's bin, without the site's evidence, reaches the painting's release gate (unique, the gate being at least 1/2). Its
-own reads never decide who carries which founder there, and every site's profile, the input of the run's share fit, is
-held out alike. Held out conditional on the run's fitted inputs: the copying model, the design effects, the tempering
-corrections, the calibration's reference law and read setup, the panel and the start alleles were fitted with every
-site, and that dependence remains.
+Carriers, held out. A site's carriers are the founder refit's posterior carriers (science.refit.weights, 4.36): each
+sample's decoded pair where both tracks are singleton anchored classes, with no release gate, each cell weighted by the
+pair's faithful posterior mass at the site's bin WITHOUT the site's evidence (carrier_masses: the held-out mass on the
+genotype-likelihood route, the full-data mass on the read-state route). A cell of weight w is scored as
+w lambda(g) + (1 - w) B, B = sum_g q(g) lambda(g) the cohort draw of the same class law: a carrier the posterior doubts
+explains its reads as a sample that does not carry the pair, so its own reads cannot make it a confident carrier, and
+every site's profile, the input of the run's share fit, is held out alike (a cell of weight 0 is not scored). Held out
+conditional on the run's fitted inputs: the copying model, the design effects, the tempering corrections, the
+calibration's reference law and read setup, the panel and the start alleles were fitted with every site, and that
+dependence remains.
 
 Cell laws, the deployed read model. Each carrier cell is scored on its REF/ALT counts (r, a) under the library read
 model the evidence stage fitted and from which the genotype likelihoods were made (science.evidence.likelihoods: per
@@ -88,7 +91,7 @@ from .parameters import (
     MISS_SITE_TILE,
 )
 
-__all__ = ["CLASSES", "CountLaw", "held_out_carriers", "site_profiles", "SiteProfiles",
+__all__ = ["CLASSES", "CountLaw", "posterior_carriers", "site_profiles", "SiteProfiles",
            "SiteClasses", "fit_site_classes", "site_rates", "class_weights"]
 
 CLASSES = ("ordinary", "loss", "conversion", "misfit", "balance")
@@ -101,7 +104,7 @@ _F1 = types.Array(_F, 1, "C")
 _F2 = types.Array(_F, 2, "C")
 _F4 = types.Array(_F, 4, "C")
 _COUNT_SIGNATURES = tuple(
-    (counts, types.Array(_F, 3, "C"), types.Array(types.boolean, 2, "C"), types.Array(_I, 2, "C"),
+    (counts, types.Array(_F, 3, "C"), types.Array(types.boolean, 2, "C"), _F2, types.Array(_I, 2, "C"),
      types.Array(_I, 2, "C"), types.Array(types.int8, 2, "C"), types.Array(types.int8, 2, "C"),
      types.Array(types.boolean, 1, "C"), _F1, _F1, _F4, _F, _F, _F, _F,
      _F1, _F1, _F1, _F1, _I, _F1, _F2, _F2, _F2, _F2, _F2, _F2, _F2)
@@ -158,23 +161,37 @@ class SiteClasses:
     capped: bool = False
 
 
-def held_out_carriers(painting) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+def posterior_carriers(painting, evidence, emission_cohort) -> list[tuple[np.ndarray, np.ndarray, np.ndarray,
+                                                                         np.ndarray]]:
     """Per component of ``painting`` (the fine painting): (evidence columns int64[S] of its selected sites, first and
-    second carrier rows int64[N, S], -1 where none), each site's leave-one-site-out carriers
-    (ComponentPainting.held_out_labels: the singleton named pair whose posterior mass without the site's evidence
-    reaches the release gate at the site's bin; painting.held_out)."""
+    second carrier rows int64[N, S], -1 where none, and each cell's held-out pair mass float64[N, S]), the founder
+    refit's posterior carriers at the selected sites (science.refit.weights.carrier_labels and carrier_masses; module
+    docstring). ``evidence``: the contig's evidence (its founder view's likelihoods and the observation flags);
+    ``emission_cohort``: the redraw law of the painting's emissions (the calibration's reference law)."""
+    from ...contracts.likelihoods import gather_likelihoods
+    from .weights import carrier_labels, carrier_masses
+
+    founder = evidence.founder_view()
+    observed = _dense_observed(evidence)
     out = []
     for component in painting.components:
         selected = np.asarray(component.states.site_indices, dtype=np.int64)
-        columns = np.asarray(component.panel.site_indices(), dtype=np.int64)[selected]
+        panel = component.panel
+        sites = np.asarray(panel.site_indices(), dtype=np.int64)
+        columns = sites[selected]
+        n_samples = int(component.labels.shape[0])
         if not len(selected):
-            n_samples = int(component.labels.shape[0])
             empty = np.empty((n_samples, 0), dtype=np.int64)
-            out.append((columns, empty, empty.copy()))
+            out.append((columns, empty, empty.copy(), np.empty((n_samples, 0))))
             continue
-        labels = np.asarray(component.held_out_labels(), dtype=np.int64)
+        labels = np.asarray(carrier_labels(component, np.asarray(component.states.positions)), dtype=np.int64)
+        raw = gather_likelihoods(founder.likelihoods, sites)
+        weight = carrier_masses(painting, component, panel, raw, observed[:, sites], sites, emission_cohort)
+        weight = np.ascontiguousarray(weight[:, selected, 0])
+        del raw
         both = (labels[:, 0] >= 0) & (labels[:, 1] >= 0)
-        out.append((columns, np.where(both, labels[:, 0], -1), np.where(both, labels[:, 1], -1)))
+        out.append((columns, np.where(both, labels[:, 0], -1), np.where(both, labels[:, 1], -1),
+                    np.where(both, weight, 0.0)))
     return out
 
 
@@ -224,16 +241,17 @@ def _het_log(tables, t, n, mean, inverse, alt, ref):
 
 
 @kernel(overloads=_COUNT_SIGNATURES, cache=True, parallel=True, nogil=True)
-def _count_profiles(counts, laws, scored, first, second, start, alternate, balanced, error, het, tables, inverse,
-                    epsilon, misread, homozygote_factor, loss_grid, conversion_grid, misfit_grid, balance_grid,
+def _count_profiles(counts, laws, scored, weight, first, second, start, alternate, balanced, error, het, tables,
+                    inverse, epsilon, misread, homozygote_factor, loss_grid, conversion_grid, misfit_grid, balance_grid,
                     sweeps, ordinary, alt_loss, ref_loss, ref_to_alt, alt_to_ref, misfit, alt_deficit, ref_deficit):
     """The profile log likelihoods of every class, direction and rate at every site of a tile (module docstring), in
-    parallel over sites. ``counts`` int32[N, T, 2] REF/ALT; ``tables`` the heterozygote prefix tables: [0] the library
-    means, [1 + i] REF -> ALT conversion rate i's, [1 + Gc + i] ALT -> REF rate i's, [1 + 2 Gc + i] balance value b_i,
-    [1 + 2 Gc + Gb + i] 1 - b_i. Model order: ordinary, ALT loss, REF loss, REF -> ALT, ALT -> REF, misfit, ALT deficit,
-    REF deficit. ``start`` int8[K, T] the search's start alleles; at a ``balanced`` site (bool[T]) the search also
-    starts from ``alternate`` (the uncalled alleles at the other allele) and the larger of the two profiles is kept
-    (_start_alleles: the two starts exchange under swapping REF and ALT)."""
+    parallel over sites. ``counts`` int32[N, T, 2] REF/ALT; ``weight`` float64[N, T] each scored cell's carrier mass w
+    (its law w lambda + (1 - w) B, B the class law's cohort draw); ``tables`` the heterozygote prefix tables: [0] the
+    library means, [1 + i] REF -> ALT conversion rate i's, [1 + Gc + i] ALT -> REF rate i's, [1 + 2 Gc + i] balance
+    value b_i, [1 + 2 Gc + Gb + i] 1 - b_i. Model order: ordinary, ALT loss, REF loss, REF -> ALT, ALT -> REF, misfit,
+    ALT deficit, REF deficit. ``start`` int8[K, T] the search's start alleles; at a ``balanced`` site (bool[T]) the
+    search also starts from ``alternate`` (the uncalled alleles at the other allele) and the larger of the two profiles
+    is kept (_start_alleles: the two starts exchange under swapping REF and ALT)."""
     n_samples, n_sites, _ = counts.shape
     n_rows = start.shape[0]
     g_loss, g_conv, g_mis, g_bal = len(loss_grid), len(conversion_grid), len(misfit_grid), len(balance_grid)
@@ -333,11 +351,15 @@ def _count_profiles(counts, laws, scored, first, second, start, alternate, balan
                     x0, x1, x2 = (1.0 - rate) * x0 + drawn, (1.0 - rate) * x1 + drawn, (1.0 - rate) * x2 + drawn
                 else:
                     x1 = shifted[c, t - 1 - 2 * g_loss - 2 * g_conv - g_mis]
-                redraw = epsilon * (q0 * x0 + q1 * x1 + q2 * x2)
+                drawn = q0 * x0 + q1 * x1 + q2 * x2
+                redraw = epsilon * drawn
                 y0, y1, y2 = misread_unordered(x0, x1, x2, misread)
-                table[c, 0] = scale[c] + math.log(max(keep * y0 + redraw, MISS_LOG_FLOOR))
-                table[c, 1] = scale[c] + math.log(max(keep * y1 + redraw, MISS_LOG_FLOOR))
-                table[c, 2] = scale[c] + math.log(max(keep * y2 + redraw, MISS_LOG_FLOOR))
+                # a carrier of mass w: its law with w, a cohort draw of the same class law with 1 - w (w = 1: the law)
+                w = weight[n, s]
+                other = (1.0 - w) * drawn
+                table[c, 0] = scale[c] + math.log(max(w * (keep * y0 + redraw) + other, MISS_LOG_FLOOR))
+                table[c, 1] = scale[c] + math.log(max(w * (keep * y1 + redraw) + other, MISS_LOG_FLOOR))
+                table[c, 2] = scale[c] + math.log(max(w * (keep * y2 + redraw) + other, MISS_LOG_FLOOR))
             best_total = -np.inf
             for attempt in range(2 if balanced[s] else 1):
                 for r in range(n_rows):
@@ -458,17 +480,17 @@ def site_profiles(painting, carriers, evidence, error, heterozygote, inverse, *,
                   sweeps: int = MISS_ALLELE_SWEEPS, homozygote_factor: float = HOMOZYGOTE_MISS_FACTOR,
                   law: CountLaw | None = None) -> SiteProfiles:
     """One contig's profile tables over the sites of ``carriers`` (module docstring): per component of ``painting``
-    (evidence columns int64[S] among its selected sites, first and second carrier rows int64[N, S], -1 where not
-    released; held_out_carriers). ``evidence``: the contig's evidence with its read counts (its founder
-    view's observations are read); ``error``, ``heterozygote`` float64[N] and ``inverse``: the deployed library read
-    model (ReadModelFit.error_and_heterozygote, heterozygote_inverse_concentration); ``epsilon`` and ``misread``: the
-    painting's (default)."""
+    (evidence columns int64[S] among its selected sites, first and second carrier rows int64[N, S], -1 where none, and
+    the cells' carrier masses float64[N, S]; posterior_carriers). ``evidence``: the contig's evidence with its read
+    counts (its founder view's observations are read); ``error``, ``heterozygote`` float64[N] and ``inverse``: the
+    deployed library read model (ReadModelFit.error_and_heterozygote, heterozygote_inverse_concentration); ``epsilon``
+    and ``misread``: the painting's (default)."""
     law = law or CountLaw(painting, evidence, error, heterozygote, inverse, epsilon, misread)
     loss_grid, conversion_grid, misfit_grid, balance_grid = law.grids
     widths = (1, len(loss_grid), len(loss_grid), len(conversion_grid), len(conversion_grid), len(misfit_grid),
               len(balance_grid), len(balance_grid))
     parts = []
-    for component, (columns, first, second) in zip(painting.components, carriers, strict=True):
+    for component, (columns, first, second, weight) in zip(painting.components, carriers, strict=True):
         if not len(columns):
             continue
         selected = np.asarray(component.states.site_indices, dtype=np.int64)
@@ -481,9 +503,11 @@ def site_profiles(painting, carriers, evidence, error, heterozygote, inverse, *,
         for left in range(0, len(columns), MISS_SITE_TILE):
             right = min(len(columns), left + MISS_SITE_TILE)
             readable, tile_counts, laws = law.readable(columns[left:right])
-            scored = np.ascontiguousarray(readable & (first[:, left:right] >= 0) & (second[:, left:right] >= 0))
+            tile_weight = np.ascontiguousarray(weight[:, left:right], dtype=np.float64)
+            scored = np.ascontiguousarray(readable & (first[:, left:right] >= 0) & (second[:, left:right] >= 0)
+                                          & (tile_weight > 0.0))
             start, alternate, balanced = _start_alleles(released[:, left:right], laws)
-            _count_profiles(tile_counts, laws, scored, np.ascontiguousarray(first[:, left:right]),
+            _count_profiles(tile_counts, laws, scored, tile_weight, np.ascontiguousarray(first[:, left:right]),
                             np.ascontiguousarray(second[:, left:right]), start, alternate, balanced,
                             law.error, law.heterozygote, law.tables, law.inverse, law.epsilon, law.misread,
                             float(homozygote_factor), *law.grids, int(sweeps), *(array[left:right] for array in out))

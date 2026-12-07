@@ -82,7 +82,7 @@ def test_selector_intervals_and_configured_chromosome_material_include_map_tails
     config = paint.config(snps_per_bin=2, reference_snps_per_bin=2, read_classes=1)
     painted = paint_chromosome(
         (paint.make_panel(inference, positions=positions),), source, config, map_,
-        reverse=False, robustness_epsilon=0.001, site_correlation=0.0, batch_samples=3,
+        reverse=False, robustness_epsilon=0.001, site_correlation=0.0, batch_samples=3, copy_mass=paint.COPY_MASS,
     )
     evidence = ContigEvidence(
         payload_identity="", contig="c1", sample_ids=source.sample_ids, counts=None, positions=positions,

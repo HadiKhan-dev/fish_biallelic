@@ -10,6 +10,16 @@ import pytest
 # Baselines by design: called fraction, genotype error, founder error (errors + missing), phased share, correct edges.
 # core .744/.00009/.0011/.962/116; lowdepth .076/.00033/.0113/.593/32;
 # longread .639/.00007/.0010/.877/94; structure .643/.00006/.0108/.725/24.
+# 4.36: the founder refit publishes its one-carrier calls unknown (docs/methods/release.md): on the structure run
+# 552 such calls (0.18 % locally wrong) move from errors-or-called to missing, founder error .0112 -> .0126 (replayed
+# on the shared run); the ceiling keeps its former relative margin (about 11 %). The other designs moved by at most
+# .0009 (lowdepth .0113 -> .0121) and keep theirs.
+# 4.36: the unexplained copy's mass is estimated per contig (D-proc); on the structure design's long blocks (about
+# 19 cM) the estimate is 0.098-0.137 and the painting withholds correct calls (known limit, CHANGELOG 4.36): called
+# .646 -> .543 (genotype errors 15 -> 14, edges 23 -> 26); the floor keeps its 4-point margin below the new value.
+# 4.36: with the contamination screen and the founder refit reading the label posterior, 123 more founder alleles
+# of the structure run's chr2 are published unknown (errors 87 -> 88; missing 112 -> 235): founder error .0127 -> .0158;
+# the ceiling keeps its relative margin (about 11 %).
 # The called fraction is that of genotypes released at the 0.1 % error budget (docs/methods/release.md). On these sparse
 # designs (1,500 sites per 25-30 Mb) the genotype posterior is capped by the departure rate where reads say little, so
 # the budget withholds many genotypes (at 1x, all but 7.6 %), while those released are 5 to 30 times more accurate than
@@ -21,7 +31,7 @@ import pytest
         ("core", 0.70, 0.003, 0.003, 0.73, 110),
         ("lowdepth", 0.06, 0.010, 0.025, 0.12, 25),
         ("longread", 0.60, 0.004, 0.006, 0.29, 85),
-        ("structure", 0.60, 0.004, 0.012, 0.45, 16),
+        ("structure", 0.50, 0.004, 0.018, 0.45, 16),
     ],
 )
 def test_truth_accuracy(run_path, design, call_floor, genotype_ceiling, founder_ceiling, phase_floor, edge_floor):

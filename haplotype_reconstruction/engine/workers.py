@@ -73,7 +73,6 @@ __all__ = [
     "retain",
     "release_resident",
     "resident_value",
-    "resident_get",
     "resident_or_load",
     "release_resident_namespace",
     "SharedValue",
@@ -347,7 +346,6 @@ RETIRE_JOIN_SECONDS = 1.0
 # Liveness bound on a retired worker's exit: still alive after this long counts as hung.
 RETIRE_EXIT_SECONDS = 300.0
 RECYCLE_CHECK_SECONDS = 0.2
-FORKSERVER = mp.get_context("forkserver")
 _GUARD_LOCK = threading.RLock()
 _GUARD_DEPTH = 0
 _GUARD_SAVED = None
@@ -506,13 +504,6 @@ def resident_value(reference: ResidentRef) -> Any:
 
 
 _Loaded = TypeVar("_Loaded")
-
-
-def resident_get(key: str) -> Any | None:
-    """The value an earlier action of the running affinity retained under ``key``, or None if absent."""
-    if _ACTIVE_AFFINITY is None:
-        return None
-    return _RESIDENT.get((_ACTIVE_AFFINITY, key))
 
 
 def resident_or_load(key: str, load: Callable[[], _Loaded]) -> _Loaded:

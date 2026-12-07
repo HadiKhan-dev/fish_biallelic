@@ -218,3 +218,24 @@ def test_pair_units_read_the_requested_allowance_and_trio_units_the_declared_one
     assert relationship_stage.derivation(parameters, "prepared", RelationshipRequest(ids, ("chr1",), dyads, trios), 0) \
         != relationship_stage.derivation(parameters, "prepared",
                                          RelationshipRequest(ids, ("chr1",), dyads, trios, pair_error=1e-5), 0)
+
+
+def test_pair_counts_weigh_each_bin_by_the_posterior_probability_that_both_pairs_are_right():
+    rng = np.random.default_rng(73)
+    plain = _schedule(rng)
+    error = rng.uniform(0.0, 0.7, size=plain.known.shape)
+    part = replace(plain, pair_error=error)
+    dyads = np.array([(c, p) for c in range(5) for p in range(5) if c != p], dtype=np.int64)
+    pieces = [SimpleNamespace(first_bin=0, stop_bin=15), SimpleNamespace(first_bin=15, stop_bin=40)]
+    x, exposure, bins = block_scoring._pair_counts(part, dyads, pieces, lambda: None)
+    q = relationship_science.pair_chance(part.classes, part.known)
+    for d, (c, p) in enumerate(dyads.tolist()):
+        for row, piece in enumerate(pieces):
+            span = range(piece.first_bin, piece.stop_bin)
+            seen = [t for t in span if part.known[c, t] and part.known[p, t]]
+            w = {t: max(0.0, 1.0 - error[c, t] - error[p, t]) for t in seen}
+            apart = [t for t in seen if not set(part.classes[c, t]) & set(part.classes[p, t])]
+            # sums of at most 25 weights below one, in another order: 1e-9 is far above rounding
+            np.testing.assert_allclose(x[row, d], sum(w[t] for t in apart), rtol=1e-9, atol=1e-9)
+            np.testing.assert_allclose(bins[row, d], sum(w.values()), rtol=1e-9, atol=1e-9)
+            np.testing.assert_allclose(exposure[row, d], sum(w[t] * (1.0 - q[t]) for t in seen), rtol=1e-9, atol=1e-9)

@@ -44,7 +44,7 @@ from .allele_evidence import allele_evidence, allele_prior, flip_probabilities
 from .inputs import _state_alleles, edge_rates
 from .junctions import JunctionInputs, junction_candidates, withheld_joins
 from .model import LabelModel
-from .painting_inputs import component_bin_edges, tie_boundaries, tie_break_bins
+from .painting_inputs import component_bin_edges, paint_parity, tie_boundaries, tie_break_bins
 from .parameters import SITE_WINDOW, PhaseParameters
 from .release import ReleaseInputs, release_sample, shared_windows
 
@@ -479,15 +479,19 @@ def _phase_component(inputs, parameters, workspace):
         workspace,
     )
     high = high_noncopy(models, releases, parameters.phase_posterior, map_work=map_work)
-    singleton = np.asarray([rows[0] if len(rows) == 1 else -1 for rows in painting.member_sets], dtype=np.intp)
+    # Each painting state's allele on the original painting panel: the painting's order of a phased heterozygote
+    # under its label posterior (paint_parity, FP20).
+    paint_states = _state_alleles(painting.states, painting.panel_inference, painting.states.n_states)
 
     def agree_sample(sample):
         agreed = agreement(releases[0][sample], releases[1][sample], site_bins)
         if painting.eligible[sample] and high[sample].any():
             tie_starts = np.searchsorted(site_indices, painting_ties[sample], side="right")
             withhold_local_phase(
-                agreed, high[sample], site_bins, tie_starts, singleton[painting.member_ids[sample]],
-                painting.panel_inference, panel_columns,
+                agreed, high[sample], site_bins, tie_starts,
+                lambda value: paint_parity(
+                    painting, sample, value.calls, value.undetermined, site_bins, panel_columns, paint_states
+                ),
             )
         return agreed
 

@@ -11,9 +11,10 @@ law). Emission of an unordered painted pair {x, y} given true classes (u, v): th
 error pattern under the orientation x <- u, y <- v, plus that of x <- v, y <- u when x != y (_emit); bins without
 both labels emit 1. Each member and bin carries its error-pattern law (4.22 R4b;
 family_transmission.member_allowances): both right, label 0 wrong only, label 1 wrong only, both wrong, a wrong
-label's whole mass given to whichever class a hypothesis needs, from the reference painting's untempered label-error
-statistic (u, v_0, v_1) under the 4.20 floor (only the member's labels can be wrong: the latent trajectories'
-classes are not painted); ``mdelta`` float64 [M, B, 4] per member, ``dm`` float64 [B, 4] for one member. The profile
+label's whole mass given to whichever class a hypothesis needs, from the label posterior's (u, v_0, v_1) of the
+released labels (prepare.posterior_labels, 4.36) under the run's floor (only the member's labels can be wrong: the
+latent trajectories' classes are not painted); ``mdelta`` float64 [M, B, 4] per member, ``dm`` float64 [B, 4] for
+one member. The profile
 log likelihood maximises over the latent paths and the flexible members' roles (MAP-EM with exact selector
 posteriors, pair-path Viterbi M steps, exact homologue-label flip moves and role updates; monotone); member
 selectors are summed exactly.

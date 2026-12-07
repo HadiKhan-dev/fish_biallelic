@@ -8,12 +8,13 @@ from haplotype_reconstruction.science.painting import hmm
 from haplotype_reconstruction.science.painting.release import release_tracks, track_members
 from haplotype_reconstruction.science.painting.run import release_component
 from haplotype_reconstruction.science.painting.states import build_bins, build_states, local_allele_keys
+from haplotype_reconstruction.science.shared.parameters import RELEASE_POSTERIOR
 from haplotype_reconstruction.stages.painting.compute import decode_component
 from tests.methods.painting import _builders as B
 
 pytestmark = pytest.mark.method_unit("pr13")
 
-TAU = 0.9
+TAU = 0.9  # the rule's threshold argument in the unit cases below (any tau >= 1/2; the run's levels at the end)
 
 
 def _states():
@@ -151,12 +152,23 @@ def test_released_component_keeps_the_rule_and_zeroes_ineligible_switches():
     model = B.fitted_model(case, config, observed=observed)
     decoding = decode_component(case.panel, case.likelihoods, observed, case.evidence_sites, config, B.genetic_map(),
                                 model=model, robustness_epsilon=0.01, site_correlation=0.1, batch_samples=6,
-                                reverse=False, emission_builder=B.builder(case.cohort))
+                                reverse=False, emission_builder=B.builder(case.cohort), copy_mass=B.COPY_MASS)
     component = release_component(case.panel, decoding, config)
     assert not component.eligible[5] and component.switch_counts[5] == 0
     assert np.all(component.status[5] == T.INELIGIBLE_NO_EVIDENCE)
-    failed = (decoding.qf < TAU) & (decoding.qaf < TAU) & component.eligible[:, None]
-    assert np.all(component.status.transpose(0, 2, 1)[failed] == T.LOW_POSTERIOR_ABSTENTION)
+    # The evidence release at minimum_release_posterior and the published calls at the shared release posterior: a
+    # pair below a level at both stages abstains there, one at or above it at stage 1 is released there.
+    eligible = component.eligible[:, None]
+    for tau, status in ((config.minimum_release_posterior, component.status),
+                        (RELEASE_POSTERIOR, component.published_status)):
+        status = status.transpose(0, 2, 1)
+        failed = (decoding.qf < tau) & (decoding.qaf < tau) & eligible
+        assert np.all(status[failed] == T.LOW_POSTERIOR_ABSTENTION)
+        passed = (decoding.qf >= tau) & eligible
+        assert np.any(passed) and not np.any(status[passed] == T.LOW_POSTERIOR_ABSTENTION)
+    # Every published call is an evidence call.
+    published = component.published_status != T.LOW_POSTERIOR_ABSTENTION
+    assert not np.any(published & (component.status == T.LOW_POSTERIOR_ABSTENTION))
     np.testing.assert_array_equal(component.direct, decoding.support & (component.classes >= 0))
     named = component.status == T.SINGLETON_NAMED
     for n, t, b in zip(*np.nonzero(named)):

@@ -269,7 +269,15 @@ class ComponentPainting:
     pair_states: uint8[N, B, P, 2] and pair_masses: float32[N, B, P], P = PAIR_MASS_TOP: the release chain's P
         largest posterior masses of unordered state pairs (first <= second) with both tracks copying faithfully (the
         masses qF sums), in decreasing mass; 1 - their sum is the remainder (other pairs and every panel-error
-        state). The founder refit reads them as held-out carrier weights (FR08).
+        state). The contamination screen reads them as the painted genotype's law, the founder refit as held-out
+        carrier weights (FR08), the pedigree as the label posterior of its junction schedules, and the family phase
+        in its site errors and local-phase withholding (4.36).
+    published_status: uint8[N, 2, B] and published_member_ids: int32[N, 2, B] (indices into ``member_sets``): the
+        published calls, the same release rule at the shared release posterior RELEASE_POSTERIOR (4.36). The
+        release above (labels .. member_ids) is at the evidence level minimum_release_posterior and is read by the
+        pedigree's schedules and map-scale frames and the family phase's tie boundaries; user-facing outputs and the
+        founder release read :meth:`published_view`. None in products made without them (every published track is
+        then the release).
     """
 
     panel: ComponentPanel | None = record_field(
@@ -287,6 +295,12 @@ class ComponentPainting:
     member_ids: NDArray[np.int32] = record_field("call", axes=("N", "2", "B"), units="1", dtype="int32")
     member_sets: tuple[tuple[int, ...], ...] = record_field("call", axes=(), units="1", dtype="tuple[int]")
     switch_counts: NDArray[np.int64] = record_field("call", axes=("N",), units="1", dtype="int64")
+    published_status: NDArray[np.uint8] | None = record_field(
+        "call", axes=("N", "2", "B"), units="1", dtype="uint8", default=None, kw_only=True
+    )
+    published_member_ids: NDArray[np.int32] | None = record_field(
+        "call", axes=("N", "2", "B"), units="1", dtype="int32", default=None, kw_only=True
+    )
     packed_emissions: NDArray[np.float64] | None = record_field(
         "state", axes=("N", "S*(S+1)/2", "B"), units="nats", dtype="float64", stored=False, default=None, kw_only=True
     )
@@ -303,8 +317,10 @@ class ComponentPainting:
     two copies of one class), from the label-pair mass summed over all fidelity states; NaN where nothing is released.
     4.22 (R5f): read from the untempered chain (science.painting.parameters.LABEL_ERROR_CORRELATION = 0: the copying
     model fitted at r = 0 and its label-pair masses), whatever the run's path and confidence strengths, which keep the
-    labels and their release. The pedigree reads it as per-bin label-error allowances (A9 direction, A10 relationship,
-    PD29 family vote): a working score, not a calibrated probability."""
+    labels and their release. A working score, not a calibrated probability. Since 4.36 the pedigree reads the label
+    posterior from ``pair_masses`` instead (science.pedigree.prepare.posterior_labels; on nine known-truth designs h
+    missed far more wrong labels at h ~ 0); it reads this statistic only from products without pair masses. Family
+    phase still reads it (science.phase.site_error)."""
     paths: NDArray[np.int8] | None = record_field(
         "call", axes=("N", "2", "B"), units="1", dtype="int8", default=None, kw_only=True
     )
@@ -329,6 +345,28 @@ class ComponentPainting:
     )
     """Cells of eligible samples by held-out route (painting.held_out): nothing to remove, decided by the mediant
     bound, computed exactly."""
+
+    def published_view(self) -> ComponentPainting:
+        """This component with its published calls (published_status) in place of the evidence release: the same
+        record, whose labels, classes, status, direct flags and member ids are those of the release rule at
+        RELEASE_POSTERIOR. A published stage-1 track keeps its evidence label and class (the same decoded state); a
+        LOCAL_ALLELE_EQUIVALENCE track names its bin's local key of the decoded state; abstaining and interval
+        tracks name no class. Itself when the product has no published calls."""
+        if self.published_status is None:
+            return self
+        status = np.asarray(self.published_status)
+        local = status == int(TrackStatus.LOCAL_ALLELE_EQUIVALENCE)
+        stage_one = np.isin(status, _STAGE_ONE_STATUSES)
+        classes = np.where(stage_one, self.classes, -1).astype(np.int32)
+        if np.any(local):
+            sample, track, bin_index = np.nonzero(local)
+            states = np.asarray(self.paths, dtype=np.int64)[sample, track, bin_index]
+            classes[sample, track, bin_index] = np.asarray(self.local_keys)[bin_index, states]
+        labels = np.where(status == int(TrackStatus.SINGLETON_NAMED), self.labels, -1).astype(np.int32)
+        return replace(
+            self, labels=labels, classes=classes, status=status, direct=np.asarray(self.direct) & (classes >= 0),
+            member_ids=np.asarray(self.published_member_ids), published_status=None, published_member_ids=None,
+        )
 
     def held_out_labels(self) -> np.ndarray:
         """int16[N, 2, L_s]: the site allele-loss estimator's carriers at the selected sites (states.positions): the
@@ -485,7 +523,12 @@ class LabelContinuity:
 # read these (one constant each). Painting 2 (4.30): reset transitions with a destination law, panel-error chain per bp.
 # Painting 3 (4.34): the decoded pair path and the top faithful pair masses of every component.
 # Painting 4 (4.34): adds held_out_cells, held_out_rows and held_out_routes (leave-one-site-out carriers).
-PAINTING_SCHEMA = 4
+# Painting 5 (4.36): adds published_status and published_member_ids (the calls at the shared release posterior).
+PAINTING_SCHEMA = 5
+_STAGE_ONE_STATUSES = np.asarray(
+    [TrackStatus.SINGLETON_NAMED, TrackStatus.POOLED_EQUIVALENCE, TrackStatus.BACKGROUND,
+     TrackStatus.UNANCHORED_TRAJECTORY], dtype=np.uint8,
+)
 PAINTING_SUMMARY_SCHEMA = 1
 
 
@@ -505,6 +548,11 @@ class Painting:
     emission_divisor: float = record_field("state", axes=(), units="1", dtype="float64")
     path_divisor: float = record_field("state", axes=(), units="1", dtype="float64")
     allele_misread: float = record_field("state", axes=(), units="probability", dtype="float64", default=0.0)
+
+    def published(self) -> Painting:
+        """The painting with every component's published calls (ComponentPainting.published_view): what the
+        painting outputs, the pair sharing and the founder release read."""
+        return replace(self, components=tuple(component.published_view() for component in self.components))
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)

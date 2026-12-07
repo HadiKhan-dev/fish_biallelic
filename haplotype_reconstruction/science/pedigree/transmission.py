@@ -5,7 +5,8 @@ are founder mosaics. Minimum-switch homologue alignments are averaged at each bo
 Unknown painted labels suppress the bin's copy emission. Components have independent phase.
 The probability that two truly copied homologues' painted classes differ is, per bin and state,
 m = min(1/2, max(m_floor, v_child + v_parent)) (ADVICE2 11.1): the union bound on either painted label being wrong,
-from the reference painting's per-track label errors v, never below the 4.20 constant m_floor and never above 1/2.
+from the label posterior's probability v that each released label is wrong (prepare.posterior_labels, 4.36),
+never below the run's floor m_floor and never above 1/2.
 
 The forward sum keeps one scale per child homologue (release 4.35). The four states are (child homologue, parental
 selector); the two child homologues exchange mass only where the child's minimum-switch alignment is ambiguous, so

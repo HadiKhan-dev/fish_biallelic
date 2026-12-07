@@ -1,7 +1,7 @@
 """FP18: gauge-sample anchor partitions and orientation-certainty set ends. The anchor ranking (panel-allele
 resemblance to homologue 0 of the most probable pair, pair labels first/last within their score, label index
 otherwise, label order without informative sites) is a strict total order; set ends at the first later heterozygous bin
-losing orientation certainty; NaN does not stop a set; the set statistic's witness sites."""
+losing orientation certainty; NaN does not stop a set; the set statistic does not read the run's outlier rate."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import pytest
 
 from haplotype_reconstruction.contracts.phase import PhaseRates
 from haplotype_reconstruction.science.phase import release_kernels as rk
-from haplotype_reconstruction.science.phase.release import anchor_mask, bin_orientation, release_sample, set_orientation
+from haplotype_reconstruction.science.phase.release import anchor_mask, bin_orientation, release_sample
 from haplotype_reconstruction.science.phase.parameters import PhaseParameters
 from tests.methods.phase import _fp_builders as fb
 
@@ -118,25 +118,11 @@ def test_bin_orientation_is_the_median_over_confident_heterozygous_sites(seed):
     assert np.isnan(got[B - 1])
 
 
-def test_set_orientation_drops_sites_the_labels_alone_make_confidently_homozygous():
-    """Site 0 is heterozygous only through the departure (labels alone: homozygous with 0.95): not a witness; site 1
-    is a witness; the bin's statistic is site 1's certainty."""
-    ordered = np.array([[0.02, 0.0], [0.49, 0.95], [0.49, 0.02], [0.0, 0.03]])
-    label_only = np.array([[0.95, 0.3], [0.0, 0.6], [0.0, 0.1], [0.05, 0.0]])
-    site_bin = np.array([0, 0])
-    plain = bin_orientation(ordered.copy(), site_bin, 0.9, 1)
-    np.testing.assert_allclose(plain, [np.median([0.5, 0.95 / 0.97])], rtol=1e-9)
-    witness = set_orientation(ordered.copy(), label_only, site_bin, 0.9, 1)
-    np.testing.assert_allclose(witness, [0.95 / 0.97], rtol=1e-9)
-    none = set_orientation(ordered[:, :1].copy(), label_only[:, :1], site_bin[:1], 0.9, 1)
-    assert np.isnan(none[0])  # a bin without a witness is untested
-
-
 # ------------------------------------------------------------------------------------------- gauge sample release
 S, B, SITES = 4, 6, 2
 
 
-def _gauge_release(pairs, alleles, gl=None, break_bins=(), E=None, *, label_switch=0.05):
+def _gauge_release(pairs, alleles, gl=None, break_bins=(), E=None, *, label_switch=0.05, epsilon=0.005):
     """Release of one gauge sample (no parents, no children) whose MAP labels are ``pairs``."""
     E = fb.pair_emissions(pairs, S)[None] if E is None else E
     rates = PhaseRates(np.full(B - 1, label_switch), np.full(B - 1, 0.01), np.full(B - 1, 1e-3), np.full(B - 1, 0.3))
@@ -148,7 +134,8 @@ def _gauge_release(pairs, alleles, gl=None, break_bins=(), E=None, *, label_swit
     # The fixture's own release levels (genotype 0.9, phase 0.99): these tests check how sets are anchored and ended,
     # and their weak heterozygous reads reach 0.99, not the default budget.
     config = PhaseParameters(genotype_posterior=0.9, phase_posterior=0.99)
-    return release_sample(model, 0, fb.release_context(site_bin, alleles, gl, config=config, break_bins=break_bins)), site_bin
+    context = fb.release_context(site_bin, alleles, gl, config=config, break_bins=break_bins, epsilon=epsilon)
+    return release_sample(model, 0, context), site_bin
 
 
 def _alleles(by_label):
@@ -204,3 +191,20 @@ def test_a_partition_without_a_confident_heterozygous_anchor_releases_no_phase()
     assert het[after].any()
     assert released.undetermined[after & het].all()
     assert not released.undetermined[~after].any()
+
+
+@pytest.mark.parametrize("epsilon", [0.005, 0.0087, 1e-6])
+def test_the_set_statistic_does_not_read_the_runs_outlier_rate(epsilon):
+    """Labels 1 and 2 tie throughout (equal emissions with label 0) and carry the same allele except at bin 3, where
+    label 2 carries label 0's allele, so the pair (0, 2) cannot produce the heterozygous reads there. Which of the two
+    labels the sample carries says nothing about its frame: with no departure in the set statistic the reads select
+    (0, 1) at bin 3, the bin's sites are witnesses with certain orientation, and the set continues at every outlier
+    rate (a departure of 0.005 in the statistic would let (0, 2) produce the heterozygote in either order, certainty
+    about 3/4, and end the set at bin 3)."""
+    pairs = [(0, 1)] * B
+    E = fb.pair_emissions(pairs, S)[None]
+    E[0, 0, 2, :] = E[0, 2, 0, :] = 0.0
+    alleles = _alleles([[0] * B, [1] * B, [1, 1, 1, 0, 1, 1], [0] * B])
+    released, site_bin = _gauge_release(pairs, alleles, E=E, label_switch=0.005, epsilon=epsilon)
+    assert released.set_breaks == ()
+    assert released.undetermined[site_bin != 3].sum() == 0

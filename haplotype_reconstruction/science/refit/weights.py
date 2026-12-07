@@ -1,13 +1,18 @@
-"""Held-out carrier weights of the founder refit (FR08, 4.34).
+"""Posterior carrier masses of the founder refit (FR08, 4.34; posterior carriers, 4.36).
 
-A carrier cell (sample n painted with both tracks named at panel site j) enters the refit table with the
-weight w = the painting's posterior mass of the carrier's released class pair at the site's bin WITH THE SITE'S OWN
-EVIDENCE REMOVED, and is scored as
+The refit's carriers are the painting's decoded pair path (ComponentPainting.paths) wherever both tracks are singleton
+anchored classes, with no release gate (carrier_pairs). A carrier cell (sample n at panel site j) enters the refit
+table with the weight w = the painting's posterior mass of the carrier's class pair at the site's bin WITH THE SITE'S
+OWN EVIDENCE REMOVED, and is scored as
 
     (1 - delta) P' + delta B,    delta = 1 - w,
 
 P' the refit's mixed likelihoods (science.shared.observation) and B the cohort likelihood: a wrong label explains the
-cell by a cohort draw. The carrier set (the released labels) is unchanged; only its cells' weights are.
+cell by a cohort draw. Every count the refit makes (carrier classes, supporters) counts the cell by the carrier's mass
+of the ROW it counts for: the summed (held-out) mass of the stored pairs that contain the row's class, whatever the
+partner (a sample carries a row with every pair that names it). The remainder 1 - sum of the stored masses carries no
+row and no pair: it is mostly the panel-error states, which emit as BACKGROUND, and rare pairs, so in the likelihood
+it is part of the cohort draw B and in the counts it counts as no carrier.
 
 Held out exactly, without another decode: the painting's emission of a bin is a product of per-site factors, each
 site's (floored) probability under the state pair raised to 1 / D, D = 1 + (n - 1) r the bin's design effect at the
@@ -16,7 +21,8 @@ posterior therefore factors as gamma_b(s) = gamma_b^-j(s) e_j(s) / Z, and
 
     gamma_b^-j(pair) = [gamma_b(pair) / e_j(pair)] / sum_s gamma_b(s) / e_j(s),
 
-holding the chain, its model and the design effects fixed. The product keeps the PAIR_MASS_TOP largest faithful pair
+holding the chain, its model and the design effects fixed (a row's held-out mass sums the held-out masses of the
+stored pairs that contain it). The product keeps the PAIR_MASS_TOP largest faithful pair
 masses per bin (ComponentPainting.pair_masses) and their remainder r = 1 - sum: the stored pairs are divided by their
 own factors, the remainder by the factor of the unexplained-copy pair (BACKGROUND, BACKGROUND), the cohort ALT
 frequency's prediction (the remainder is mostly panel-error states, which emit as BACKGROUND, and rare pairs). The
@@ -30,7 +36,7 @@ hardly moves its bin's pair posterior), so the full-data mass equals the held-ou
 genotype-likelihood division predicted larger shifts of mostly the wrong sign (docs/methods/refit.md#fr08).
 
 A carrier site the painting does not read (a panel site outside the selected sites, or unobserved) keeps the full-data
-mass. A released pair outside the stored pairs has weight 0.
+mass. A carrier pair outside the stored pairs has weight 0 (its rows keep the masses of the stored pairs naming them).
 """
 
 from __future__ import annotations
@@ -46,7 +52,8 @@ from ..painting.parameters import INFORMATIVE_SPREAD
 from ..shared.cohort import gather_laws
 from ..shared.observation import misread_unordered
 
-__all__ = ["design_effects", "painting_mixed", "held_out_pair_masses", "released_pairs", "carrier_weights"]
+__all__ = ["design_effects", "painting_mixed", "held_out_pair_masses", "held_out_masses", "carrier_pairs",
+           "carrier_labels", "carrier_masses"]
 
 def _ro(dtype, ndim):
     return types.Array(dtype, ndim, "C", readonly=True, aligned=True)
@@ -69,7 +76,7 @@ _OVERLOADS = {
          _ro(types.int64, 1), _ro(types.float64, 2), _ro(types.uint8, 4), _ro(types.float32, 3),
          _ro(types.int64, 3), types.float64),
     ),
-    "_released_masses": (
+    "_carrier_bin_masses": (
         (_ro(types.uint8, 4), _ro(types.float32, 3), _ro(types.int64, 3)),
     ),
 }
@@ -104,13 +111,14 @@ def _site_log_factor(mixed, sample, site, first_q, second_q, shared, floor_proba
 @kernel(overloads=_OVERLOADS["_held_out_kernel"], cache=True, parallel=True, nogil=True)
 def _held_out_kernel(mixed, observed, alt, background, site_bin, divisor, pair_states, pair_masses, released,
                      floor_probability):
-    """float64[N, L_s]: per sample and selected site, the held-out mass of the released class pair ``released``
-    int64 [N, B, 2] (-1: none, weight 1) of the site's bin (module docstring). ``alt`` [S, L_s] holds every state's
-    ALT probability (BACKGROUND last). Parallel over samples."""
+    """float64[N, L_s, 3]: per sample and selected site, the held-out masses of the carrier class pair ``released``
+    int64 [N, B, 2] (track order; -1: none, masses 1) of the site's bin: [0] of the pair, [1] of track 0's class
+    and [2] of track 1's class (each summed over the stored pairs that contain it; module docstring). ``alt``
+    [S, L_s] holds every state's ALT probability (BACKGROUND last). Parallel over samples."""
     n_samples, n_sites, _ = mixed.shape
     n_classes = alt.shape[0] - 1
     top = pair_masses.shape[2]
-    out = np.ones((n_samples, n_sites))
+    out = np.ones((n_samples, n_sites, 3))
     for sample in prange(n_samples):
         for site in range(n_sites):
             b = site_bin[site]
@@ -121,38 +129,56 @@ def _held_out_kernel(mixed, observed, alt, background, site_bin, divisor, pair_s
             first = min(a0, a1)
             second = max(a0, a1)
             stored = 0.0
-            mass_released = 0.0
             for slot in range(top):
-                mass = np.float64(pair_masses[sample, b, slot])
-                stored += mass
-                if pair_states[sample, b, slot, 0] == first and pair_states[sample, b, slot, 1] == second:
-                    mass_released += mass
+                stored += np.float64(pair_masses[sample, b, slot])
             remainder = max(0.0, 1.0 - stored)
-            if mass_released <= 0.0:
-                out[sample, site] = 0.0
-                continue
-            if not observed[sample, site]:
-                # nothing to hold out: the stored full-data mass, as at the sites the painting does not read
-                out[sample, site] = mass_released
-                continue
+            # Without the focal site's factor each stored pair keeps its mass (an unobserved site: the full-data
+            # masses, as at the sites the painting does not read); with it, its mass over its own factor.
+            held = observed[sample, site]
+            own = 0.0
             d = divisor[sample, b]
-            own = _site_log_factor(mixed, sample, site, alt[first, site], alt[second, site],
-                                   first == second and first < n_classes, floor_probability, d)
+            if held:
+                own = _site_log_factor(mixed, sample, site, alt[first, site], alt[second, site],
+                                       first == second and first < n_classes, floor_probability, d)
             total = 0.0
+            pair = 0.0
+            row0 = 0.0
+            row1 = 0.0
             for slot in range(top):
                 mass = np.float64(pair_masses[sample, b, slot])
                 if mass <= 0.0:
                     continue
                 s0 = np.int64(pair_states[sample, b, slot, 0])
                 s1 = np.int64(pair_states[sample, b, slot, 1])
-                factor = _site_log_factor(mixed, sample, site, alt[s0, site], alt[s1, site],
-                                          s0 == s1 and s0 < n_classes, floor_probability, d)
-                total += mass * math.exp(own - factor)
+                term = mass
+                if held:
+                    factor = _site_log_factor(mixed, sample, site, alt[s0, site], alt[s1, site],
+                                              s0 == s1 and s0 < n_classes, floor_probability, d)
+                    term = mass * math.exp(own - factor)
+                total += term
+                if s0 == first and s1 == second:
+                    pair += term
+                if s0 == a0 or s1 == a0:
+                    row0 += term
+                if s0 == a1 or s1 == a1:
+                    row1 += term
+            if not held:
+                out[sample, site, 0] = pair
+                out[sample, site, 1] = row0
+                out[sample, site, 2] = row1
+                continue
             if remainder > 0.0:
                 factor = _site_log_factor(mixed, sample, site, background[site], background[site], False,
                                           floor_probability, d)
                 total += remainder * math.exp(own - factor)
-            out[sample, site] = min(1.0, mass_released / total)
+            if total <= 0.0:
+                out[sample, site, 0] = 0.0
+                out[sample, site, 1] = 0.0
+                out[sample, site, 2] = 0.0
+                continue
+            out[sample, site, 0] = min(1.0, pair / total)
+            out[sample, site, 1] = min(1.0, row0 / total)
+            out[sample, site, 2] = min(1.0, row1 / total)
     return out
 
 
@@ -220,8 +246,17 @@ def design_effects(mixed, observed, bin_starts, correlation, bins_per_reference_
 
 def held_out_pair_masses(component, pair_states, pair_masses, mixed, observed, released, *, emission_log_floor,
                          bins_per_reference_window, divisor=None):
-    """float64[n, L_s]: the held-out mass of ``released`` int64 [n, B, 2] (each sample's released class pair per
-    bin; -1 none) at every selected site of ``component`` (its states, bins and release-chain strength
+    """float64[n, L_s]: the held-out mass of the pair ``released`` (held_out_masses' first plane)."""
+    return held_out_masses(component, pair_states, pair_masses, mixed, observed, released,
+                           emission_log_floor=emission_log_floor, bins_per_reference_window=bins_per_reference_window,
+                           divisor=divisor)[:, :, 0]
+
+
+def held_out_masses(component, pair_states, pair_masses, mixed, observed, released, *, emission_log_floor,
+                    bins_per_reference_window, divisor=None):
+    """float64[n, L_s, 3]: the held-out masses of ``released`` int64 [n, B, 2] (each sample's carrier class pair per
+    bin in track order; -1 none): of the pair and of each track's class (_held_out_kernel), at every selected site of
+    ``component`` (its states, bins and release-chain strength
     ``transitions.site_correlation``), from the stored pairs ``pair_states`` uint8 [n, B, P, 2] and ``pair_masses``
     float32 [n, B, P] of the same n samples and the painting's mixed likelihoods ``mixed`` float64 [n, L_s, 3] with
     observation flags ``observed`` bool [n, L_s] at the selected sites (module docstring); ``divisor`` float64
@@ -247,97 +282,134 @@ def held_out_pair_masses(component, pair_states, pair_masses, mixed, observed, r
     )
 
 
-def released_pairs(component):
-    """int64[N, B, 2]: each sample's released class pair per bin where both tracks are named (the refit's carriers),
-    else -1."""
-    labels = np.asarray(component.labels)
-    named = (labels[:, 0, :] >= 0) & (labels[:, 1, :] >= 0)
-    classes = np.transpose(np.asarray(component.classes, dtype=np.int64), (0, 2, 1))
-    return np.where(named[:, :, None], classes, -1)
+def carrier_pairs(component):
+    """int64[N, B, 2]: each sample's carrier class pair per bin in track order, the decoded pair path
+    (ComponentPainting.paths) where both tracks are singleton anchored classes and the sample is eligible, else -1:
+    the refit's carriers, read with their posterior masses and no release gate (module docstring)."""
+    if component.paths is None:
+        from ...core.errors import InvariantError
+
+        raise InvariantError("the refit's posterior carriers need the painting's decoded pair path")
+    states = component.states
+    anchored = np.asarray(states.anchored, dtype=bool)
+    singleton = np.zeros(states.n_states, dtype=bool)
+    singleton[:-1] = anchored & np.asarray([len(members) == 1 for members in states.classes], dtype=bool)
+    paths = np.asarray(component.paths, dtype=np.int64)
+    named = (paths >= 0) & singleton[np.maximum(paths, 0)] & np.asarray(component.eligible, dtype=bool)[:, None, None]
+    both = named[:, 0, :] & named[:, 1, :]
+    return np.where(both[:, :, None], np.transpose(paths, (0, 2, 1)), -1)
 
 
-def carrier_weights(painting, component, panel, gl, observed, sites, emission_cohort):
-    """float64[N, L]: the held-out weight w of every sample's released class pair at each panel site of ``component``
-    (1 where the sample does not have both tracks named there; the full-data mass on the read-state route; module
-    docstring). ``gl`` float64 [N, L, 3]: the raw
-    genotype likelihoods at the panel sites; ``observed`` bool [N, L] every sample's observation flags there (the
-    painting reads every sample); ``sites`` int64 [L] the panel sites' evidence columns; ``emission_cohort`` the
-    redraw law of the painting's emissions (the calibration's reference law)."""
+def carrier_labels(component, positions):
+    """int16[N, 2, L]: the founder rows of the carrier pairs (carrier_pairs) at bp ``positions`` (sorted); -1 outside
+    the bins and where a sample has no carrier pair (the carrier set of the refit and of the site allele-loss
+    estimator)."""
+    positions = np.asarray(positions, dtype=np.int64)
+    n_samples = len(component.eligible)
+    result = np.full((n_samples, 2, len(positions)), -1, dtype=np.int16)
+    bins = component.bins
+    if bins.n_bins == 0:
+        return result
+    pairs = carrier_pairs(component)
+    rows = np.full(component.states.n_states, -1, dtype=np.int64)
+    for state, members in enumerate(component.states.classes):
+        if len(members) == 1:
+            rows[state] = members[0]
+    labels = np.where(pairs >= 0, rows[np.maximum(pairs, 0)], -1)
+    site_bin = np.searchsorted(bins.edges, positions, side="right") - 1
+    inside = (site_bin >= 0) & (site_bin < bins.n_bins)
+    result[:, :, inside] = np.transpose(labels[:, site_bin[inside], :], (0, 2, 1))
+    return result
+
+
+def carrier_masses(painting, component, panel, gl, observed, sites, emission_cohort):
+    """float64[N, L, 3]: the posterior masses of every sample's carrier pair (carrier_pairs) at each panel site of
+    ``component``: [0] of the pair (held out at the painted sites on the genotype-likelihood route, the weight w of
+    the cell's mixture), [1] and [2] of track 0's and track 1's class (the masses the refit's counts read); 1 where
+    the sample has no carrier pair; the full-data masses on the read-state route (module docstring). ``gl``
+    float64 [N, L, 3]: the raw genotype likelihoods at the panel sites; ``observed`` bool [N, L] every sample's
+    observation flags there (the painting reads every sample); ``sites`` int64 [L] the panel sites' evidence columns;
+    ``emission_cohort`` the redraw law of the painting's emissions (the calibration's reference law)."""
     from ...core.errors import InvariantError
     from .parameters import WEIGHT_BLOCK_BYTES
 
     n_samples = len(component.eligible)
-    weights = np.ones((n_samples, len(sites)))
+    masses = np.ones((n_samples, len(sites), 3))
     bins = component.bins
     if bins.n_bins == 0:
-        return weights
+        return masses
     if component.pair_masses is None or component.pair_states is None:
-        raise InvariantError("the refit's held-out carrier weights need the painting's pair masses")
-    released = released_pairs(component)
+        raise InvariantError("the refit's posterior carrier masses need the painting's pair masses")
+    carriers = carrier_pairs(component)
     positions = np.asarray(panel.positions, dtype=np.int64)
     site_bin = np.searchsorted(bins.edges, positions, side="right") - 1
     inside = np.flatnonzero((site_bin >= 0) & (site_bin < bins.n_bins))
     inside_bin = site_bin[inside]
     selected = np.asarray(component.states.site_indices, dtype=np.int64)
     columns = np.asarray(sites, dtype=np.int64)[selected]
-    # Panel sites the painting never reads keep the full-data mass of their bin's released pair (stored float32 and
-    # uint8, read in place: _released_masses).
-    full = _full_masses(component, released)
     gl_route = painting.parameters.read_classes == 1
     group = painting.parameters.reference_snps_per_bin // painting.parameters.snps_per_bin
-    # Sample blocks bound every temporary of the weights: per sample the panel-site row of the full mass (8 L bytes)
-    # and, on the genotype-likelihood route, the mixed likelihoods, redraw laws, held-out masses and observation flags
-    # at the selected sites (24 + 16 + 8 + 1 bytes each).
-    per_sample = 8 * len(sites) + (49 * len(selected) if gl_route else 0)
+    # Sample blocks bound every temporary of the masses: per sample the bin row of the full masses and the panel-site
+    # row of the masses (24 (B + L) bytes) and, on the genotype-likelihood route, the mixed likelihoods, redraw laws,
+    # held-out masses and observation flags at the selected sites (24 + 16 + 24 + 1 bytes each).
+    per_sample = 24 * (bins.n_bins + len(sites)) + (65 * len(selected) if gl_route else 0)
     block = max(1, int(WEIGHT_BLOCK_BYTES // max(1, per_sample)))
     starts = np.asarray(bins.starts, dtype=np.int64)
     for start in range(0, n_samples, block):
         stop = min(n_samples, start + block)
-        if len(inside) == len(sites):
-            # mode "clip" writes into out without the buffer mode "raise" makes (the indices are bins of the component)
-            np.take(full[start:stop], inside_bin, axis=1, out=weights[start:stop], mode="clip")
-        else:
-            weights[start:stop, inside] = full[start:stop][:, inside_bin]
+        # Panel sites the painting never reads keep the full-data masses of their bin's carrier pair (stored float32
+        # and uint8, read in place: _carrier_bin_masses).
+        full = _carrier_bin_masses(_frozen(component.pair_states[start:stop], np.uint8),
+                                   _frozen(component.pair_masses[start:stop], np.float32),
+                                   _frozen(carriers[start:stop], np.int64))
+        masses[start:stop, inside, :] = full[:, inside_bin, :]
+        del full
         if not gl_route:
-            # Read-state route: the full-data mass (module docstring).
+            # Read-state route: the full-data masses (module docstring).
             continue
         laws = gather_laws(emission_cohort, columns, slice(start, stop))
         mixed, counts = painting_mixed(gl[start:stop], selected, laws, observed[start:stop],
                                        painting.robustness_epsilon, painting.allele_misread, starts)
         del laws
-        weights[start:stop, selected] = held_out_pair_masses(
+        masses[start:stop, selected, :] = held_out_masses(
             component, component.pair_states[start:stop], component.pair_masses[start:stop], mixed,
-            np.asarray(observed[start:stop])[:, selected], released[start:stop],
+            np.asarray(observed[start:stop])[:, selected], carriers[start:stop],
             emission_log_floor=painting.parameters.emission_log_floor, bins_per_reference_window=group,
             divisor=_divisors(counts, component.transitions.site_correlation, group),
         )
         del mixed, counts
-    return weights
+    return masses
 
 
-@kernel(overloads=_OVERLOADS["_released_masses"], cache=True, parallel=True, nogil=True)
-def _released_masses(pair_states, pair_masses, released):
-    """float64[N, B]: the stored mass of each sample's released class pair per bin (1 where none is released), read
-    from the stored uint8 pairs and float32 masses in place. Parallel over samples."""
+@kernel(overloads=_OVERLOADS["_carrier_bin_masses"], cache=True, parallel=True, nogil=True)
+def _carrier_bin_masses(pair_states, pair_masses, carriers):
+    """float64[N, B, 3]: the stored masses of each sample's carrier class pair per bin (track order): [0] of the pair,
+    [1] and [2] of each track's class summed over the stored pairs that contain it (1 where the sample has no carrier
+    pair), read from the stored uint8 pairs and float32 masses in place. Parallel over samples."""
     n_samples, n_bins, top, _ = pair_states.shape
-    out = np.ones((n_samples, n_bins))
+    out = np.ones((n_samples, n_bins, 3))
     for sample in prange(n_samples):
         for b in range(n_bins):
-            a0 = released[sample, b, 0]
-            a1 = released[sample, b, 1]
+            a0 = carriers[sample, b, 0]
+            a1 = carriers[sample, b, 1]
             if a0 < 0 or a1 < 0:
                 continue
             first = min(a0, a1)
             second = max(a0, a1)
-            mass = 0.0
+            pair = 0.0
+            row0 = 0.0
+            row1 = 0.0
             for slot in range(top):
-                if pair_states[sample, b, slot, 0] == first and pair_states[sample, b, slot, 1] == second:
-                    mass += np.float64(pair_masses[sample, b, slot])
-            out[sample, b] = mass
+                mass = np.float64(pair_masses[sample, b, slot])
+                s0 = np.int64(pair_states[sample, b, slot, 0])
+                s1 = np.int64(pair_states[sample, b, slot, 1])
+                if s0 == first and s1 == second:
+                    pair += mass
+                if s0 == a0 or s1 == a0:
+                    row0 += mass
+                if s0 == a1 or s1 == a1:
+                    row1 += mass
+            out[sample, b, 0] = pair
+            out[sample, b, 1] = row0
+            out[sample, b, 2] = row1
     return out
-
-
-def _full_masses(component, released):
-    """float64[N, B]: the stored mass of each sample's released class pair per bin (1 where none is released)."""
-    return _released_masses(_frozen(component.pair_states, np.uint8), _frozen(component.pair_masses, np.float32),
-                            _frozen(released, np.int64))

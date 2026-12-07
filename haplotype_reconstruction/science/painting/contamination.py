@@ -19,8 +19,20 @@ mosaic, not Hardy-Weinberg proportions at the cohort frequency: an HWE own-genot
 alpha and hid contamination by relatives (QC section 4). Painted genotypes agree with the truth at ~99.8 % of sites
 even in a 30 %-contaminated library, so painting does not absorb the contamination it is measured against.
 
+The painted genotype is read from the label pair posterior, not from a released label (4.36): at a site, the genotype
+law is the mass of the top faithful pairs (ComponentPainting.pair_masses) whose two states are classes called there,
+by ALT dosage (painted_genotype_laws). The rest of the mass (the remainder of the top pairs: other faithful pairs and
+every panel-error state; pairs naming BACKGROUND, an unanchored class or a class uncalled at the site) names no
+genotype, so the site counts with weight W = the named mass (a soft abstention). Given the named pairs, the population
+law's likelihood of a site is the mixture over their genotypes, sum_g w_g Bin(k; d, p_g), raised to the power W. A
+site whose named mass sits on one dosage keeps additive cells, weighted by W; a site split between dosages is kept
+as itself (soft sites) and enters as its mixture, the marginal likelihood maximised by EM over the soft sites'
+genotypes (fit_population). The donor law and the same-homozygote residual read the genotype laws' expected cells
+(the products of the two laws), a plug-in: exact where both laws sit on one dosage.
+
 Estimation uses additive sufficient statistics, so pooling contigs is a sum and each likelihood evaluation is O(cells):
-population cells (g, q bin) with q binned at a resolution far below any alpha of interest; donor cells (g, g_D).
+population cells (g, q bin) with q binned at a resolution far below any alpha of interest, plus the soft sites;
+donor cells (g, g_D).
 alpha is profiled on a fixed grid, then refined by golden-section search inside the best grid interval. Flagging
 compares the alpha excess to the cohort's empirical spread. When the cohort median hits the zero boundary, a large
 excess can also qualify if the profile fit strongly favours contamination over alpha = 0. That reference fits a
@@ -32,9 +44,13 @@ Method: docs/methods/painting.md#contamination
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import cached_property
 
 import numpy as np
+from numba import prange, types
 
+from ...core.errors import InvariantError
+from ...core.kernels import kernel
 from ..shared.alleles import complement_calls
 from ..shared.observation import mix_likelihoods
 
@@ -95,100 +111,247 @@ def leave_one_out_frequency(alt_i, depth_i, fraction_sum, observed_count) -> np.
     return np.divide(fraction_sum - own, others, out=np.full(len(alt_i), np.nan), where=others > 0)
 
 
-def population_cells(alt_i, depth_i, genotype_i, q) -> tuple[np.ndarray, np.ndarray]:
-    """Sufficient statistics (ALT, REF) [3, Q_BINS] of library i's reads at sites with a painted genotype and a q."""
-    use = (genotype_i >= 0) & (depth_i > 0) & np.isfinite(q)
-    g = genotype_i[use].astype(np.int64)
-    b = np.minimum((q[use] * Q_BINS).astype(np.int64), Q_BINS - 1)
-    cell = g * Q_BINS + b
-    k = alt_i[use].astype(np.float64)
-    d = depth_i[use].astype(np.float64)
-    alt_cells = np.bincount(cell, weights=k, minlength=3 * Q_BINS).reshape(3, Q_BINS)
-    ref_cells = np.bincount(cell, weights=d - k, minlength=3 * Q_BINS).reshape(3, Q_BINS)
-    return alt_cells, ref_cells
+@dataclass(frozen=True)
+class SoftSites:
+    """Library sites whose painted genotype law is split between dosages (painted_genotype_laws), kept one by one for
+    the population law's mixture: q bin int64[M], ALT and total read counts [M] (integer-valued, any numeric dtype),
+    and the law [M, 3] (float32 or float64; its sum is the site's weight W, computed in float64)."""
+
+    bins: np.ndarray
+    alt: np.ndarray
+    depth: np.ndarray
+    law: np.ndarray
+
+    @staticmethod
+    def empty() -> SoftSites:
+        return SoftSites(np.zeros(0, np.int64), np.zeros(0), np.zeros(0), np.zeros((0, 3)))
+
+    @staticmethod
+    def concatenate(parts) -> SoftSites:
+        parts = [part for part in parts if len(part.bins)]
+        if not parts:
+            return SoftSites.empty()
+        return SoftSites(*(np.concatenate([getattr(part, name) for part in parts])
+                           for name in ("bins", "alt", "depth", "law")))
+
+    @cached_property
+    def _reads(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """The sites' distinct (q bin, ALT, depth) read cells: the bin, ALT and depth of each distinct cell [U] and
+        each site's cell [M]. A site's binomial terms depend on it only through its read cell, so every evaluation
+        computes them once per cell (U is far below M at low depth)."""
+        alt = self.alt.astype(np.int64)
+        depth = self.depth.astype(np.int64)
+        span = int(depth.max()) + 1
+        cells, site = np.unique((self.bins * span + alt) * span + depth, return_inverse=True)
+        return (cells // (span * span), ((cells // span) % span).astype(np.float64), (cells % span).astype(np.float64),
+                site.ravel())
+
+    @cached_property
+    def _law(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """The law by genotype [3, M], the sites' named mass W [M], W summed per read cell [U] and sum W log W."""
+        law = np.ascontiguousarray(self.law.T, dtype=np.float64)
+        weight = law[0] + law[1] + law[2]
+        site = self._reads[3]
+        return law, weight, np.bincount(site, weights=weight, minlength=len(self._reads[0])), float(
+            np.dot(weight, np.log(weight)))
+
+    def posterior(self, p: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+        """Under the ALT probability p [3, Q_BINS] of each painted genotype and q bin: the sites' marginal log
+        likelihood, sum over sites of W log sum_g (law_g / W) p_g^k (1 - p_g)^(d - k) (the binomial coefficient is
+        common to every genotype and alpha, so dropped as in the cells), and their reads split over the genotypes by
+        the posterior responsibility law_g f_g / sum_h law_h f_h, times W, as (ALT, REF) [3, Q_BINS] cells (the E-step
+        of fit_population)."""
+        alt_cells = np.zeros((3, Q_BINS))
+        ref_cells = np.zeros((3, Q_BINS))
+        if not len(self.bins):
+            return 0.0, alt_cells, ref_cells
+        bins, alt, depth, _ = self._reads
+        ref = depth - alt
+        log_f = [alt * np.log(p[g, bins]) + ref * np.log1p(-p[g, bins]) for g in range(3)]  # per read cell
+        value, shares = self._mixture(log_f, shares=True)  # W r_g summed per read cell [3, U]
+        for g in range(3):
+            alt_cells[g] = np.bincount(bins, weights=shares[g] * alt, minlength=Q_BINS)
+            ref_cells[g] = np.bincount(bins, weights=shares[g] * ref, minlength=Q_BINS)
+        return value, alt_cells, ref_cells
+
+    def log_likelihood(self, p: np.ndarray) -> float:
+        """The marginal log likelihood of posterior()."""
+        return self.posterior(p)[0]
+
+    def null_log_likelihood(self, theta: np.ndarray) -> float:
+        """The marginal log likelihood at alpha = 0, where each genotype's ALT probability theta [3] is common to every
+        q bin (no per-bin lookups, no expected cells)."""
+        if not len(self.bins):
+            return 0.0
+        _, alt, depth, _ = self._reads
+        return self._mixture([alt * np.log(theta[g]) + (depth - alt) * np.log1p(-theta[g]) for g in range(3)])[0]
+
+    def _mixture(self, log_f, *, shares: bool = False) -> tuple[float, np.ndarray | None]:
+        """sum over sites of W log sum_g (law_g / W) f_g from log f_g [3][U] per read cell, and with ``shares`` the
+        sites' W r_g summed per read cell [3, U]. The terms are scaled by the cell's largest f_g; a site whose named
+        genotypes' terms all underflow against an unnamed genotype's is scaled by its own largest named term instead
+        (the same value). The value is sum W log(total) - sum W log W + sum over cells of the cell's scale times its
+        summed W (the last two fixed or per cell); the site terms are one pass of _mixture_kernel."""
+        site = self._reads[3]
+        law, weight, cell_weight, weight_log_weight = self._law
+        log_f = np.ascontiguousarray(np.stack(log_f), dtype=np.float64)
+        top = np.maximum(np.maximum(log_f[0], log_f[1]), log_f[2])
+        scaled = np.exp(log_f - top)
+        cells = np.zeros((3, len(top) if shares else 0))
+        total = np.empty(len(site))
+        shift = _mixture_kernel(log_f, top, scaled, site, law, weight, cells, total)
+        value = float(np.dot(weight, np.log(total))) - weight_log_weight + float(np.dot(top, cell_weight)) + shift
+        return value, cells if shares else None
 
 
-def donor_cells(alt_i, depth_i, genotype_i, genotype_d) -> tuple[np.ndarray, np.ndarray]:
-    """Sufficient statistics (ALT, REF) [3, 3] over (g_i, g_D) at sites where both are painted."""
-    use = (genotype_i >= 0) & (genotype_d >= 0) & (depth_i > 0)
-    cell = genotype_i[use].astype(np.int64) * 3 + genotype_d[use].astype(np.int64)
-    k = alt_i[use].astype(np.float64)
-    d = depth_i[use].astype(np.float64)
-    return (np.bincount(cell, weights=k, minlength=9).reshape(3, 3),
-            np.bincount(cell, weights=d - k, minlength=9).reshape(3, 3))
+def population_cells(alt_i, depth_i, law_i, q) -> tuple[np.ndarray, np.ndarray, SoftSites]:
+    """Sufficient statistics of library i's reads at sites with painted genotype mass and a q: (ALT, REF) [3, Q_BINS]
+    of the sites whose law sits on one dosage, each weighted by its mass W, and the sites split between dosages
+    (SoftSites). ``law_i`` float [L, 3] (painted_genotype_laws)."""
+    law_i = np.asarray(law_i)
+    # dosages with mass, column by column (numpy's reductions over a length-3 axis are slow); W > 0 iff one has mass
+    dosages = (law_i[:, 0] > 0).view(np.int8) + (law_i[:, 1] > 0).view(np.int8) + (law_i[:, 2] > 0).view(np.int8)
+    use = (depth_i > 0) & np.isfinite(q)
+    single = np.flatnonzero(use & (dosages == 1))
+    split = np.flatnonzero(use & (dosages > 1))
+    law = law_i[single].astype(np.float64)
+    w = law[:, 0] + law[:, 1] + law[:, 2]
+    g = (law[:, 1] > 0) + 2 * (law[:, 2] > 0).astype(np.int64)  # the one dosage with mass
+    cell = g * Q_BINS + np.minimum((q[single] * Q_BINS).astype(np.int64), Q_BINS - 1)
+    k = alt_i[single].astype(np.float64)
+    d = depth_i[single].astype(np.float64)
+    alt_cells = np.bincount(cell, weights=w * k, minlength=3 * Q_BINS).reshape(3, Q_BINS)
+    ref_cells = np.bincount(cell, weights=w * (d - k), minlength=3 * Q_BINS).reshape(3, Q_BINS)
+    soft = SoftSites(np.minimum((q[split] * Q_BINS).astype(np.int64), Q_BINS - 1), alt_i[split].astype(np.float64),
+                     depth_i[split].astype(np.float64), law_i[split].astype(np.float64))
+    return alt_cells, ref_cells, soft
 
 
-def _profile_alpha(log_likelihood) -> tuple[float, float, float]:
-    """(alpha_hat, l(alpha_hat), l(0)) of a one-parameter log likelihood: grid, then golden section in the best
-    grid interval."""
-    values = np.array([log_likelihood(a) for a in ALPHA_GRID])
-    best = int(np.argmax(values))
-    lo = ALPHA_GRID[max(best - 1, 0)]
-    hi = ALPHA_GRID[min(best + 1, len(ALPHA_GRID) - 1)]
+def _profile(alt_cells, ref_cells, heterozygote: float, foreign: np.ndarray) -> AlphaFit:
+    """Joint profile over the own error grid and alpha of a cells log likelihood, sum over cells (g, x) of
+    A log p + R log(1 - p) with p = (1 - alpha) theta_e(g) + alpha foreign(x) (foreign: the q-bin centres or the donor's
+    phi): for every error, the alpha grid, then a golden section in the best grid interval; the best error's fit and
+    the best alpha = 0 value. All errors at once (the golden sections run in lockstep); p as theta + alpha (foreign -
+    theta) and the sums over cells as products with the flattened cells (few array operations per golden step)."""
+    theta = np.stack((ERROR_GRID, np.full(len(ERROR_GRID), heterozygote), 1.0 - ERROR_GRID), axis=1)  # [E, 3]
+    shift = foreign - theta[:, None, :, None]  # [E, 1, 3, X]
+    alt_flat = np.ascontiguousarray(alt_cells, dtype=np.float64).ravel()
+    ref_flat = np.ascontiguousarray(ref_cells, dtype=np.float64).ravel()
+    width = alt_flat.size
+
+    def values(alpha: np.ndarray) -> np.ndarray:  # alpha [E, k] -> log likelihoods [E, k]
+        p = alpha[:, :, None, None] * shift
+        p += theta[:, None, :, None]
+        np.clip(p, _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR, out=p)
+        flat = p.reshape(-1, width)
+        # log(1 - p), not log1p(-p): numpy vectorises log only; 1 - p rounds by 1e-16, far below any scale here
+        return (np.log(flat) @ alt_flat + np.log(1.0 - flat) @ ref_flat).reshape(alpha.shape)
+
+    n_errors = len(ERROR_GRID)
+    grid = values(np.broadcast_to(ALPHA_GRID, (n_errors, len(ALPHA_GRID))))
+    best = np.argmax(grid, axis=1)
+    lo = ALPHA_GRID[np.maximum(best - 1, 0)]
+    hi = ALPHA_GRID[np.minimum(best + 1, len(ALPHA_GRID) - 1)]
     ratio = (np.sqrt(5.0) - 1.0) / 2.0
     a, b = hi - ratio * (hi - lo), lo + ratio * (hi - lo)
-    fa, fb = log_likelihood(a), log_likelihood(b)
+    fa, fb = values(a[:, None])[:, 0], values(b[:, None])[:, 0]
     for _ in range(GOLDEN_STEPS):
-        if fa >= fb:
-            hi, b, fb = b, a, fa
-            a = hi - ratio * (hi - lo)
-            fa = log_likelihood(a)
-        else:
-            lo, a, fa = a, b, fb
-            b = lo + ratio * (hi - lo)
-            fb = log_likelihood(b)
-    candidates = ((float(ALPHA_GRID[best]), float(values[best])), (a, fa), (b, fb))
-    alpha, value = max(candidates, key=lambda item: (item[1], -item[0]))
-    return alpha, value, float(values[0])
+        left = fa >= fb  # keep [lo, b] (else [a, hi])
+        lo, hi = np.where(left, lo, a), np.where(left, b, hi)
+        x = np.where(left, hi - ratio * (hi - lo), lo + ratio * (hi - lo))
+        fx = values(x[:, None])[:, 0]
+        a, b, fa, fb = np.where(left, x, b), np.where(left, a, x), np.where(left, fx, fb), np.where(left, fa, fx)
+    alphas = np.stack((ALPHA_GRID[best], a, b), axis=1)
+    scores = np.stack((grid[np.arange(n_errors), best], fa, fb), axis=1)
+    top = scores.max(axis=1)
+    alpha = np.where(scores == top[:, None], alphas, np.inf).min(axis=1)  # ties: the smaller alpha
+    e = int(np.argmax(top))  # ties: the first (smallest) error
+    return AlphaFit(alpha=float(alpha[e]), error=float(ERROR_GRID[e]), log_likelihood=float(top[e]),
+                    log_likelihood_null=float(grid[:, 0].max()))
 
 
-def _profile(log_likelihood) -> AlphaFit:
-    """Joint profile over the own error grid and alpha: log_likelihood(alpha, error)."""
-    best = None
-    null = -np.inf
-    for error in ERROR_GRID:
-        alpha, value, at_zero = _profile_alpha(lambda a, e=error: log_likelihood(a, e))
-        null = max(null, at_zero)
-        if best is None or value > best[2]:
-            best = (alpha, float(error), value)
-    return AlphaFit(alpha=best[0], error=best[1], log_likelihood=best[2], log_likelihood_null=null)
+def fit_population(alt_cells, ref_cells, heterozygote: float, soft: SoftSites | None = None, *,
+                   support_from: float = 0.0) -> AlphaFit:
+    """alpha and the own error under the population law from (g, q-bin) cells and the soft sites (their genotype
+    mixture); q at the bin centre; the heterozygote ALT mean h from the evidence read model.
 
+    With soft sites the marginal likelihood (cells plus each soft site's mixture over its painted genotype law) is
+    maximised by EM over the soft sites' genotypes: the E-step splits each soft site's reads over g by its posterior
+    responsibility at the current fit (SoftSites.posterior), the M-step is the cells profile on the cells plus those
+    expected reads. It starts from the cells' own fit. EM never lowers the marginal likelihood, so it stops at the first
+    step that does not raise it (len(ALPHA_GRID) steps bound the loop for termination only). The fit then reports the
+    marginal log likelihood and its best value at alpha = 0 over the error grid (exact: no latent maximisation).
 
-def fit_population(alt_cells, ref_cells, heterozygote: float) -> AlphaFit:
-    """alpha and the own error under the population law from (g, q-bin) cells; q at the bin centre; the heterozygote
-    ALT mean h from the evidence read model."""
+    zero_alpha_support is computed for alpha >= support_from and is 0 below: population_flags reads it only for alpha
+    >= support_floor(...), so a caller passing that bound skips the reference where no decision reads it."""
     centres = (np.arange(Q_BINS) + 0.5) / Q_BINS
+    soft = SoftSites.empty() if soft is None else soft
 
-    def log_likelihood(alpha: float, error: float) -> float:
+    def probabilities(alpha: float, error: float) -> np.ndarray:
         theta = own_probabilities(error, heterozygote)[:, None]
-        p = np.clip((1.0 - alpha) * theta + alpha * centres[None, :], _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
-        return float((alt_cells * np.log(p) + ref_cells * np.log1p(-p)).sum())
+        return np.clip((1.0 - alpha) * theta + alpha * centres[None, :], _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
 
-    fit = _profile(log_likelihood)
-    if fit.alpha == 0.0:
+    def profile(cells_alt, cells_ref) -> AlphaFit:
+        return _profile(np.asarray(cells_alt, dtype=np.float64), np.asarray(cells_ref, dtype=np.float64), heterozygote,
+                        centres)
+
+    fit = profile(alt_cells, ref_cells)
+    expected_alt = expected_ref = np.zeros((3, Q_BINS))
+    if len(soft.bins):
+
+        def marginal(alpha: float, error: float) -> tuple[float, np.ndarray, np.ndarray]:
+            p = probabilities(alpha, error)
+            value, soft_alt, soft_ref = soft.posterior(p)
+            return float((alt_cells * np.log(p) + ref_cells * np.log1p(-p)).sum()) + value, soft_alt, soft_ref
+
+        value, expected_alt, expected_ref = marginal(fit.alpha, fit.error)
+        for _ in range(len(ALPHA_GRID)):
+            step = profile(alt_cells + expected_alt, ref_cells + expected_ref)
+            step_value, step_alt, step_ref = marginal(step.alpha, step.error)
+            if not step_value > value:
+                break
+            fit, value, expected_alt, expected_ref = step, step_value, step_alt, step_ref
+        nulls = []
+        for error in ERROR_GRID:  # alpha = 0: each genotype's ALT probability is common to every q bin
+            theta = np.clip(own_probabilities(float(error), heterozygote), _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
+            cells = float((alt_cells.sum(axis=1) * np.log(theta) + ref_cells.sum(axis=1) * np.log1p(-theta)).sum())
+            nulls.append(cells + soft.null_log_likelihood(theta))
+        best_null = int(np.argmax(nulls))  # ties: the first (smallest) error, as the profile
+        null, null_error = float(nulls[best_null]), float(ERROR_GRID[best_null])
+        if null > value:  # EM stopped below the best alpha = 0 fit, which is then the maximum
+            return AlphaFit(alpha=0.0, error=null_error, log_likelihood=null, log_likelihood_null=null)
+        fit = AlphaFit(alpha=fit.alpha, error=fit.error, log_likelihood=value, log_likelihood_null=null)
+    if fit.alpha == 0.0 or fit.alpha < support_from:
         return fit
 
     # At alpha = 0, fit a constant ALT fraction for each painted genotype.
-    # This reference can explain own-error and balance shifts unconnected to q.
-    alt = alt_cells.sum(axis=1)
-    ref = ref_cells.sum(axis=1)
-    depth = alt + ref
-    fraction = np.divide(alt, depth, out=np.full(3, 0.5), where=depth > 0)
-    p = np.clip(fraction, _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
-    null = max(fit.log_likelihood_null, float((alt * np.log(p) + ref * np.log1p(-p)).sum()))
+    # This reference can explain own-error and balance shifts unconnected to q. With soft sites the fractions are
+    # fitted by the same EM (closed-form M-step: each genotype's ALT share of its cells' and expected reads), starting
+    # from the responsibilities at the fit, and the reference is the marginal likelihood there.
+    cells_alt, cells_ref = alt_cells.sum(axis=1), ref_cells.sum(axis=1)
+
+    def reference_at(soft_alt, soft_ref) -> tuple[float, np.ndarray, np.ndarray]:
+        alt = cells_alt + soft_alt.sum(axis=1)
+        depth = alt + cells_ref + soft_ref.sum(axis=1)
+        p = np.clip(np.divide(alt, depth, out=np.full(3, 0.5), where=depth > 0), _PROBABILITY_FLOOR,
+                    1.0 - _PROBABILITY_FLOOR)
+        value, next_alt, next_ref = soft.posterior(np.repeat(p[:, None], Q_BINS, axis=1))
+        return float((cells_alt * np.log(p) + cells_ref * np.log1p(-p)).sum()) + value, next_alt, next_ref
+
+    reference, soft_alt, soft_ref = reference_at(expected_alt, expected_ref)
+    for _ in range(len(ALPHA_GRID) if len(soft.bins) else 0):
+        step_value, step_alt, step_ref = reference_at(soft_alt, soft_ref)
+        if not step_value > reference:
+            break
+        reference, soft_alt, soft_ref = step_value, step_alt, step_ref
+    null = max(fit.log_likelihood_null, reference)
     return replace(fit, zero_alpha_support=max(0.0, 2.0 * (fit.log_likelihood - null)))
 
 
 def fit_donor(alt_cells, ref_cells, heterozygote: float, donor_error: float) -> AlphaFit:
     """alpha and the own error under one donor's law from (g, g_D) cells."""
-    phi = donor_probabilities(donor_error)[None, :]
-
-    def log_likelihood(alpha: float, error: float) -> float:
-        theta = own_probabilities(error, heterozygote)[:, None]
-        p = np.clip((1.0 - alpha) * theta + alpha * phi, _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
-        return float((alt_cells * np.log(p) + ref_cells * np.log1p(-p)).sum())
-
-    return _profile(log_likelihood)
+    return _profile(np.asarray(alt_cells, dtype=np.float64), np.asarray(ref_cells, dtype=np.float64), heterozygote,
+                    donor_probabilities(donor_error))
 
 
 def same_homozygote_fraction(alt_cells, ref_cells) -> float:
@@ -234,6 +397,12 @@ def robust_z(statistics: np.ndarray) -> np.ndarray:
     return (x - centre) / (_NORMAL_MAD_SCALE * mad)
 
 
+def support_floor(alpha_floor: float, z_floor: float) -> float:
+    """The smallest alpha whose zero_alpha_support population_flags reads: its zero-median fallback requires a large
+    excess, alpha >= one minimum meaningful excess (the fallback MAD) times the z floor."""
+    return _NORMAL_MAD_SCALE * alpha_floor * z_floor
+
+
 def population_flags(population, *, alpha_floor: float, z_floor: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the fitted shares, cohort robust z scores and flags used for correction."""
     alpha = np.array([fit.alpha for fit in population])
@@ -245,32 +414,33 @@ def population_flags(population, *, alpha_floor: float, z_floor: float) -> tuple
         # Nonnegative shares with median zero have MAD zero. Use one minimum
         # meaningful excess as the fallback MAD and require support over the
         # zero-alpha reference with a fitted read fraction per genotype.
-        large_excess = alpha >= _NORMAL_MAD_SCALE * alpha_floor * z_floor
+        large_excess = alpha >= support_floor(alpha_floor, z_floor)
         supported = np.array([fit.zero_alpha_support >= z_floor**2 for fit in population])
         flagged |= above_floor & large_excess & supported
     return alpha, z, flagged
 
 
-def donor_frequency(genotype_d, donor_error: float, donor_likelihoods, leave_one_out, background, *,
+def donor_frequency(law_d, donor_error: float, donor_likelihoods, leave_one_out, background, *,
                     epsilon: float, allele_misread: float) -> np.ndarray:
     """Donor ALT-read probabilities in a common allele coding.
 
-    Use phi(g_D) at painted sites. Else average phi under the donor genotype posterior, formed from a
-    Hardy-Weinberg prior at the leave-one-out allele frequency and the shared observation likelihood of
-    the donor's raw GL. The redraw uses the scored donor's leave-one-out background likelihood.
+    phi averaged over the donor's painted genotype law (painted_genotype_laws, float [L, 3], mass W <= 1); the
+    unnamed mass 1 - W averages phi under the donor genotype posterior, formed from a Hardy-Weinberg prior at the
+    leave-one-out allele frequency and the shared observation likelihood of the donor's raw GL. The redraw uses the
+    scored donor's leave-one-out background likelihood.
     """
     phi = donor_probabilities(donor_error)
-    painted = genotype_d >= 0
-    unpainted = ~painted
-    out = np.empty(len(genotype_d), dtype=np.float64)
-    out[painted] = phi[genotype_d[painted].astype(np.int64)]
-    if unpainted.any():
-        qq = np.nan_to_num(leave_one_out[unpainted], nan=0.5)
+    law_d = np.asarray(law_d, dtype=np.float64)
+    weight = np.clip(law_d.sum(axis=1), 0.0, 1.0)
+    out = law_d @ phi
+    unnamed = weight < 1.0
+    if unnamed.any():
+        qq = np.nan_to_num(leave_one_out[unnamed], nan=0.5)
         prior = np.stack(((1.0 - qq) ** 2, 2.0 * qq * (1.0 - qq), qq**2), axis=1)
-        mixed = mix_likelihoods(donor_likelihoods[None, unpainted], background[None, unpainted], epsilon, allele_misread)[0]
+        mixed = mix_likelihoods(donor_likelihoods[None, unnamed], background[None, unnamed], epsilon, allele_misread)[0]
         posterior = mixed * prior
         posterior /= np.maximum(posterior.sum(axis=1, keepdims=True), np.finfo(np.float64).tiny)
-        out[unpainted] = posterior @ phi
+        out[unnamed] += (1.0 - weight[unnamed]) * (posterior @ phi)
     return out
 
 
@@ -291,22 +461,26 @@ def corrected_likelihoods(alt_i, depth_i, error: float, heterozygote: float, alp
     return value
 
 
-def painted_genotypes(
+def painted_genotype_laws(
     painting, positions: np.ndarray, rows=None, *, search_alleles_reversed: bool = False
 ) -> np.ndarray:
-    """int8 [N, L] (or [len(rows), L] for the given sample rows) painted genotype
-    (ALT dosage of the two released classes) of every sample at the given evidence
-    positions in the requested coding; -1 where a track abstains, a class is uncalled at the site, or the site is not
-    a painting site. A class
-    value below C names a class (a local key is its group's smallest class, whose alleles are the group's over the
-    bin); C (unknown) and negative values abstain."""
+    """float32 [N, L, 3] (or [len(rows), L, 3] for the given sample rows): each sample's painted genotype law at the
+    given evidence positions in the requested coding, from the label pair posterior. Entry g is the mass of the top
+    faithful unordered pairs (ComponentPainting.pair_states / pair_masses, decreasing, PAIR_MASS_TOP of them) whose two
+    states are classes called at the site with ALT dosage g. Pairs naming BACKGROUND, an unanchored class or a class
+    uncalled at the site, and the remainder 1 - sum(pair_masses) (other faithful pairs, every panel-error state), name
+    no genotype: the sum over g is the site's named mass W <= 1. An entry below the float32 resolution of W (W + entry
+    == W) is not resolved by the product and is zero. Zero at sites outside the painting and for samples without pair
+    masses (ineligible)."""
     positions = np.asarray(positions, dtype=np.int64)
     selected = list(range(len(painting.sample_ids))) if rows is None else [int(r) for r in rows]
-    out = np.full((len(selected), len(positions)), -1, dtype=np.int8)
+    out = np.zeros((len(selected), len(positions), 3), dtype=np.float32)
     for component in painting.components:
         bins, states = component.bins, component.states
         if bins.n_bins == 0:
             continue
+        if component.pair_masses is None or component.pair_states is None:
+            raise InvariantError("the contamination screen reads the painting's pair masses (painting schema >= 3)")
         site_positions = np.asarray(states.positions, dtype=np.int64)
         columns = np.searchsorted(positions, site_positions)
         hit = (columns < len(positions)) & (positions[np.minimum(columns, len(positions) - 1)] == site_positions)
@@ -314,46 +488,124 @@ def painted_genotypes(
         if search_alleles_reversed:
             named = complement_calls(named)
         n_classes = named.shape[0]
-        site_bin = np.repeat(np.arange(bins.n_bins), np.asarray(bins.stops) - np.asarray(bins.starts))
-        sites = np.arange(len(site_bin))
-        classes = np.asarray(component.classes)  # [N, 2, B]
-        for slot, row in enumerate(selected):
-            first, second = classes[row, 0, site_bin], classes[row, 1, site_bin]
-            valid = (first >= 0) & (second >= 0) & (first < n_classes) & (second < n_classes)
-            a = np.where(valid, named[np.where(valid, first, 0), sites], -1)
-            b = np.where(valid, named[np.where(valid, second, 0), sites], -1)
-            genotype = np.where((a >= 0) & (b >= 0), a + b, -1).astype(np.int8)
-            out[slot, columns[hit]] = genotype[hit]
+        # every state's allele per site: classes their call (-1 uncalled), BACKGROUND and unanchored -1 (no genotype)
+        state_alleles = np.full((n_classes + 1, named.shape[1]), -1, dtype=np.int8)
+        state_alleles[:n_classes] = named
+        site_bin = np.repeat(np.arange(bins.n_bins, dtype=np.int64), np.asarray(bins.stops) - np.asarray(bins.starts))
+        _genotype_law_kernel(state_alleles, site_bin, np.array(component.pair_states, dtype=np.uint8),
+                             np.array(component.pair_masses, dtype=np.float32), np.asarray(selected, dtype=np.int64),
+                             np.where(hit, columns, -1).astype(np.int64), out)
     return out
 
 
-def genotype_indicators(genotypes) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """float64 [N, L] indicators of painted genotype 0, 1, 2 (built once per contig for every donor block)."""
-    return tuple((genotypes == g).astype(np.float64) for g in range(3))
+_I8_2 = types.Array(types.int8, 2, "C")
+_I64_1 = types.Array(types.int64, 1, "C")
+_U8_4 = types.Array(types.uint8, 4, "C")
+_F32_3 = types.Array(types.float32, 3, "C")
 
 
-def donor_cell_rows(alt, depth, genotypes, lo: int, hi: int, indicators=None) -> tuple[np.ndarray, np.ndarray]:
-    """Donor sufficient statistics of libraries lo..hi-1 against every donor D: ALT and REF read sums
-    [hi - lo, N, 3, 3] over sites where both are painted, (g_i, g_D) cells; nine indicator products (BLAS).
-    ``indicators``: genotype_indicators(genotypes), shared by every block (rebuilding them per block multiplied the
-    memory by the concurrent blocks)."""
-    donors = genotype_indicators(genotypes) if indicators is None else indicators
+@kernel(overloads=((_I8_2, _I64_1, _U8_4, _F32_3, _I64_1, _I64_1, _F32_3),), cache=True, parallel=True, nogil=True)
+def _genotype_law_kernel(state_alleles, site_bin, pair_states, pair_masses, rows, columns, out):
+    """painted_genotype_laws for one component: out[slot, columns[s], g] = the float32 sum, in pair order, of the
+    masses pair_masses[rows[slot], b, p] of the pairs of bin b = site_bin[s] whose two states have alleles called at
+    site s (state_alleles [states, L_s], -1 uncalled or no genotype) summing to g, for every site with columns[s] >= 0.
+    The product resolves the law only to its float32 precision: an entry that leaves the site's named mass W unchanged
+    (W + entry rounds to W, below half a unit in the last place of W, where the top entry is itself rounded) is not
+    resolved against it and names nothing (zero). Parallel over samples; each writes its own rows."""
+    n_states = state_alleles.shape[0]
+    n_pairs = pair_masses.shape[2]
+    for slot in prange(rows.shape[0]):
+        row = rows[slot]
+        for s in range(site_bin.shape[0]):
+            column = columns[s]
+            if column < 0:
+                continue
+            b = site_bin[s]
+            law0 = np.float32(0.0)
+            law1 = np.float32(0.0)
+            law2 = np.float32(0.0)
+            for p in range(n_pairs):
+                first, second = pair_states[row, b, p, 0], pair_states[row, b, p, 1]
+                if first >= n_states or second >= n_states:
+                    continue
+                a, c = state_alleles[first, s], state_alleles[second, s]
+                if a < 0 or c < 0:
+                    continue
+                dosage = a + c
+                if dosage == 0:
+                    law0 += pair_masses[row, b, p]
+                elif dosage == 1:
+                    law1 += pair_masses[row, b, p]
+                else:
+                    law2 += pair_masses[row, b, p]
+            weight = law0 + law1 + law2
+            out[slot, column, 0] = law0 if weight + law0 != weight else np.float32(0.0)
+            out[slot, column, 1] = law1 if weight + law1 != weight else np.float32(0.0)
+            out[slot, column, 2] = law2 if weight + law2 != weight else np.float32(0.0)
+
+
+_F64_1 = types.Array(types.float64, 1, "C")
+_F64_2 = types.Array(types.float64, 2, "C")
+_TINY = float(np.finfo(np.float64).tiny)
+
+
+@kernel(overloads=((_F64_2, _F64_1, _F64_2, _I64_1, _F64_2, _F64_1, _F64_2, _F64_1),), cache=True, nogil=True)
+def _mixture_kernel(log_f, top, scaled, site, law, weight, cells, total):
+    """SoftSites._mixture's site terms in one pass: total[s] = sum_g law[g, s] scaled[g, c], c = site[s] (scaled [3, U]
+    = f_g over the read cell's largest f, top [U] its log). A site whose named terms all underflow (total below the
+    smallest normal) is scaled by its own largest named log f_g instead; the return value is the sum of such sites'
+    W_s (own - top_c). With cells [3, U] (zeros), each site's W_s r_g = W_s law_g scaled_g / total is added to its read
+    cell in site order; with cells [3, 0], none. The logarithms stay with the caller (numpy's vectorised log).
+    Sequential: the caller's threads fit libraries in parallel."""
+    accumulate = cells.shape[1] > 0
+    shift = 0.0
+    for s in range(site.shape[0]):
+        c = site[s]
+        t0 = law[0, s] * scaled[0, c]
+        t1 = law[1, s] * scaled[1, c]
+        t2 = law[2, s] * scaled[2, c]
+        here = t0 + t1 + t2
+        if here < _TINY:
+            own = -np.inf
+            for g in range(3):
+                if law[g, s] > 0.0 and log_f[g, c] > own:
+                    own = log_f[g, c]
+            t0 = law[0, s] * np.exp(min(log_f[0, c] - own, 0.0)) if law[0, s] > 0.0 else 0.0
+            t1 = law[1, s] * np.exp(min(log_f[1, c] - own, 0.0)) if law[1, s] > 0.0 else 0.0
+            t2 = law[2, s] * np.exp(min(log_f[2, c] - own, 0.0)) if law[2, s] > 0.0 else 0.0
+            here = t0 + t1 + t2
+            shift += weight[s] * (own - top[c])
+        total[s] = here
+        if accumulate:
+            scale = weight[s] / here
+            cells[0, c] += t0 * scale
+            cells[1, c] += t1 * scale
+            cells[2, c] += t2 * scale
+    return shift
+
+
+def donor_cell_rows(alt, depth, laws, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
+    """Donor sufficient statistics of libraries lo..hi-1 against every donor D: expected ALT and REF read sums
+    [hi - lo, N, 3, 3] in (g_i, g_D) cells, each site weighted by the product of the two painted genotype laws
+    (``laws`` float [3][N, L]: law component g of every sample, painted_genotype_laws split once per contig and shared
+    by every block); nine weighted products (BLAS)."""
     rows_alt = np.asarray(alt[lo:hi], dtype=np.float64)
     rows_ref = np.asarray(depth[lo:hi], dtype=np.float64) - rows_alt
-    alt_cells = np.empty((hi - lo, genotypes.shape[0], 3, 3))
+    alt_cells = np.empty((hi - lo, laws[0].shape[0], 3, 3))
     ref_cells = np.empty_like(alt_cells)
     for g in range(3):
-        mask = donors[g][lo:hi]
+        mask = laws[g][lo:hi]
         weighted_alt, weighted_ref = rows_alt * mask, rows_ref * mask
         for h in range(3):
-            alt_cells[:, :, g, h] = weighted_alt @ donors[h].T
-            ref_cells[:, :, g, h] = weighted_ref @ donors[h].T
+            alt_cells[:, :, g, h] = weighted_alt @ laws[h].T
+            ref_cells[:, :, g, h] = weighted_ref @ laws[h].T
     return alt_cells, ref_cells
 
 
-def all_donor_cells(alt, depth, genotypes) -> tuple[np.ndarray, np.ndarray]:
-    """Donor sufficient statistics of every ordered pair (i, D): [N, N, 3, 3] ALT and REF read sums."""
-    return donor_cell_rows(alt, depth, genotypes, 0, genotypes.shape[0])
+def law_components(laws) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """float64 [N, L] law component g = 0, 1, 2 of painted_genotype_laws (built once per contig for every block)."""
+    laws = np.asarray(laws)
+    return tuple(np.ascontiguousarray(laws[..., g], dtype=np.float64) for g in range(3))
 
 
 @dataclass(frozen=True)
@@ -411,23 +663,23 @@ __all__ = [
     "AlphaFit",
     "ERROR_GRID",
     "LibraryContamination",
-    "all_donor_cells",
-    "decide",
-    "donor_cell_rows",
-    "donor_statistics",
-    "genotype_indicators",
-    "painted_genotypes",
+    "SoftSites",
     "cohort_sums",
     "corrected_likelihoods",
-    "donor_cells",
+    "decide",
+    "donor_cell_rows",
     "donor_frequency",
     "donor_probabilities",
+    "donor_statistics",
     "fit_donor",
     "fit_population",
+    "law_components",
     "leave_one_out_frequency",
     "own_probabilities",
-    "population_flags",
+    "painted_genotype_laws",
     "population_cells",
+    "population_flags",
     "robust_z",
     "same_homozygote_fraction",
+    "support_floor",
 ]

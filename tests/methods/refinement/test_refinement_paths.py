@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
-from haplotype_reconstruction.contracts.assembly import ComponentRefinement
+from haplotype_reconstruction.contracts.assembly import ComponentRefinement, CountDecisionRecord
 from haplotype_reconstruction.science.assembly.refinement import costs
 from haplotype_reconstruction.science.assembly.refinement.run import macro_context
 from haplotype_reconstruction.stages.assembly import records
@@ -114,6 +114,10 @@ def test_typed_component_roundtrip_and_derivation_depend_on_ordered_macro_alphab
     assert restored.reason == result.reason
     assert restored.window_stop.domain == result.window_stop.domain
     assert restored.work_counters == result.work_counters
+    # A stored refinement with count decisions decodes at the record's current schema (4.36: schema 3).
+    decision = CountDecisionRecord("deletion", "r1", 2, False, True, False, margin=1.5, band=(0.0, 1.0))
+    with_decision = replace(result, decisions=(decision,))
+    assert records.decode_refinement(records.encode_refinement(with_decision)).decisions == (decision,)
 
 
 @pytest.mark.method_unit("rs11")

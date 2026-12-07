@@ -133,12 +133,6 @@ def classify(morgans: float, units: int, parameters: PedigreeParameters) -> Regi
     return Regime(value.regime, value)
 
 
-def classify_layouts(layouts: Sequence[Layout], parameters: PedigreeParameters) -> tuple[Regime, MaterialAxis]:
-    """The regime and axis of the prepared informative contigs (nominal unit count in the statement)."""
-    value = axis(layouts, parameters.material)
-    return classify(value.morgans, value.units, parameters), value
-
-
 def effective(parameters: PedigreeParameters, regime: str) -> PedigreeParameters:
     """The release rule of a regime: the low-material band's minimums and resampling thresholds, else as released."""
     if regime != "low_material":

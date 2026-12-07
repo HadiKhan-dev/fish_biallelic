@@ -17,7 +17,6 @@ from haplotype_reconstruction.science.painting.transitions import (
     reset_probabilities,
     track_transition,
 )
-from haplotype_reconstruction.science.shared.parameters import UNEXPLAINED_COPY_MASS
 from tests.methods.painting import _builders as B
 
 pytestmark = pytest.mark.method_unit("pr05")
@@ -35,13 +34,13 @@ def test_reset_probability_closed_form_limits_and_floor():
 
 @pytest.mark.parametrize("n_states", [1, 2, 4, 31])
 def test_destination_law_is_background_at_the_unexplained_mass_and_equal_class_shares(n_states):
-    law = destination_law(n_states)
+    law = destination_law(n_states, B.COPY_MASS)
     np.testing.assert_allclose(law.sum(), 1.0, rtol=0, atol=1e-12)
     if n_states == 1:
         assert law.tolist() == [1.0]  # BACKGROUND alone
         return
-    assert law[-1] == UNEXPLAINED_COPY_MASS  # exact: the stored constant
-    np.testing.assert_allclose(law[:-1], (1 - UNEXPLAINED_COPY_MASS) / (n_states - 1), rtol=1e-12)
+    assert law[-1] == B.COPY_MASS  # exact: the given mass stored
+    np.testing.assert_allclose(law[:-1], (1 - B.COPY_MASS) / (n_states - 1), rtol=1e-12)
     # with the mass at 1 / S the law is uniform: the painting's chain before release 4.30
     np.testing.assert_allclose(destination_law(n_states, 1.0 / n_states), 1.0 / n_states, rtol=1e-12)
 
@@ -50,7 +49,7 @@ def test_destination_law_is_background_at_the_unexplained_mass_and_equal_class_s
 def test_track_transition_rows_sum_to_one_and_keep_the_destination_law(n_states, rng):
     morgans = rng.uniform(0.0, 0.5, size=20)
     morgans[3] = 0.0
-    table = copying_transitions(morgans, n_states, 4.0)
+    table = copying_transitions(morgans, n_states, 4.0, mass=B.COPY_MASS)
     track = table.track()
     law = np.asarray(table.destination)
     for edge in range(len(morgans)):
@@ -82,7 +81,9 @@ def test_fitting_and_decoding_use_the_same_expression(rng):
     bins = build_bins(states.positions, 10, 20)
     genetic_map = B.genetic_map()
     morgans = edge_morgans(bins.centers, genetic_map)
-    model = fidelity.model_for(morgans, states.n_states, 2.5, 0.01, 1e-4, 0.1, edge_bp=np.diff(bins.centers))
+    model = fidelity.model_for(morgans, states.n_states, 2.5, 0.01, 1e-4, 0.1, edge_bp=np.diff(bins.centers),
+                               mass=B.COPY_MASS)
+    assert model.mass == B.COPY_MASS  # exact: the destination law stores the given mass
     _, transitions, _, _, _ = decoding_model(states, bins, np.arange(60), genetic_map, model)
     # The estimator's model and the decoder's published record carry one transition per edge (exact: same arithmetic).
     np.testing.assert_array_equal(model.transition, transitions.track())
@@ -96,7 +97,7 @@ def test_rate_objective_is_the_documented_expected_log_likelihood():
     changes = np.array([0.3, 0.5, 1.5, 2.5])
     background_stays = np.array([0.1, 0.2, 0.4, 0.3])
     tracks, rate = 10.0, 6.0
-    law = destination_law(4)
+    law = destination_law(4, B.COPY_MASS)
     expected = 0.0
     for m, sb, d in zip(changes[1:], background_stays[1:], morgans[1:]):  # zero-length edges carry no information
         rho = 1 - math.exp(-rate * d)

@@ -14,16 +14,26 @@ the alternatives.
   genotype is called where its posterior reaches ``genotype_posterior``; otherwise both alleles are unknown.
 - Phase of a sample with a linked parent is anchored by parental origin (homologue k is the slot assigned to the
   slot-k parent: its copy where the chain's source is 0/1).
-  A sample without a linked parent but with children is anchored by its children's chains. A sample with neither is a
+  A sample without a linked parent but with children is anchored by its children's chains: its homologue order is a
+  convention that only they tie to its alleles, so the uncertainty of that order (with one child, the mirrored
+  configuration costs only that child's tempered emissions) is no uncertainty about the phase of its sites relative to
+  one another. In each interval between its forced breaks other than painting ties, its ordered posteriors are
+  therefore those relative to its frame at the interval's first confidently heterozygous bin (P(heterozygous) >=
+  ``phase_posterior``): P(M) post(. | M) + P(M') swap(post(. | M')), where M keeps each label pair's more probable
+  orientation at that bin (``frame_mask``; an exact tie keeps the gauge's), M' holds the other orientations and swap
+  exchanges the homologues. This is the exact posterior of the phase relative to the anchor: where the chain given M'
+  mirrors the chain given M it equals the conditioned posterior, and where the children orient parts of the interval
+  independently of the anchor (across a tie, or a label change on the homologue the sample's own transitions leave
+  uncertain) those parts keep their uncertainty. An interval without such a bin keeps the unconditioned posterior.
+  A sample with neither is a
   gauge sample: its chromosome is partitioned at hard cuts (forced breaks, below) and at every heterozygous bin where,
   given the current partition's anchor, the orientation of its alleles is uncertain: the median over the bin's
   witness sites of max(P01, P10) / (P01 + P10) falls below ``set_posterior`` (a wrong continuation misphases the rest
-  of the set). This set statistic uses its own site model, ``set_site_deviation`` against a uniform genotype
-  (parameters.py). A witness is a site
-  confidently heterozygous (P(heterozygous) >= ``genotype_posterior``) under that model that the labels alone (the
-  same site model with no departure) do not make confidently homozygous; its certainty is the set model's
-  (``set_orientation``). A site heterozygous only through the departure has P01 = P10 under every frame and is no
-  evidence about the frame.
+  of the set). The set statistic reads the release's site model with no departure: the label pair, its panel-allele
+  flips and the run's misread channel (``_piece_orientation``). A departure moves one homologue off its label at one
+  site; it says nothing about which homologue carries which label, the frame a set continues, and an isolated one
+  is absorbed by the median over the bin's witness sites (the sites confidently heterozygous, P(heterozygous) >=
+  ``genotype_posterior``, under that model). The per-site phase calls keep the departure (below).
   Uncertainty about which labels a sample carries does not break its phase where the
   candidate labels carry the same alleles at its sites (the orientation is then still determined). Each partition is
   anchored at its first confidently heterozygous bin (P(heterozygous) >= ``phase_posterior``) by the gauge "homologue
@@ -90,9 +100,6 @@ class ReleaseInputs:
     # The solve's per-window contiguous copies of site_alleles and flips (shared_windows), shared by all samples.
     shared_windows: dict | None = record_field("diagnostic", units="1", dtype="dict | None", stored=False, default=None)
 
-    def __post_init__(self):
-        self.config.validate_set_posterior(self.allele_misread)
-
 
 def shared_windows(site_bin: np.ndarray, alleles: np.ndarray, flips: np.ndarray) -> dict:
     """{(lo, hi): (alleles [S, w], flips [S, w])} contiguous, for the release's site windows (RELEASE_WINDOW)."""
@@ -138,28 +145,12 @@ def label_pair_posterior(post, labs0, labs1, S):
 
 
 def bin_orientation(ordered, site_bin, tau_g, B):
-    """Per-bin median orientation certainty over confidently heterozygous sites; NaN without such a site."""
+    """Per-bin median orientation certainty over confidently heterozygous sites; NaN without such a site.
+
+    With ``ordered`` the release's site posteriors at no departure (epsilon 0) this is the set statistic: a site is
+    then heterozygous only where a candidate label pair, or a flip of a panel allele, makes it so, so every confident
+    site is a witness about the frame."""
     return kernels.orientation(ordered, site_bin, float(tau_g), int(B))
-
-
-def set_orientation(ordered, label_only, site_bin, tau_g, B):
-    """The set statistic per bin: bin_orientation over the bin's witness sites, float64 [B] (NaN without one).
-
-    ordered float64 [4, m]: the sites' ordered allele posteriors under the set statistic's site model
-    (``set_site_deviation`` against a uniform genotype); label_only [4, m]: the same posteriors with no departure
-    (epsilon 0), under which a site is heterozygous only where a candidate label pair, or a flip of a panel allele,
-    makes it so. A confidently heterozygous site (P(heterozygous) >= tau_g under the set model) is a witness unless
-    the labels alone make it confidently homozygous (P(00) + P(11) >= tau_g at epsilon 0): then it is heterozygous
-    only through the departure, has P01 = P10 under every frame, carries no evidence about the frame, and in a bin
-    with one or two confident sites would decide the median. Every other confident site stays, with its set-model
-    certainty, so a label pair whose alleles cannot produce the reads still enters at 50/50 wherever some candidate
-    pair explains part of the heterozygote. Where no confident site is label-homozygous this is
-    bin_orientation(ordered). ``ordered`` is overwritten (both callers own it).
-    """
-    homozygous = label_only[0] + label_only[3] >= tau_g
-    ordered[1, homozygous] = 0.0
-    ordered[2, homozygous] = 0.0
-    return bin_orientation(ordered, site_bin, tau_g, B)
 
 
 def anchor_mask(pair_posterior, labels0, labels1, alleles):
@@ -192,6 +183,22 @@ def anchor_mask(pair_posterior, labels0, labels1, alleles):
     rank = np.empty(S, dtype=np.int64)
     rank[np.lexsort((tie, -resemblance))] = np.arange(S)
     return rank[labels0][:, None] < rank[labels1][None, :]
+
+
+def frame_mask(pair_posterior, labels0, labels1, alleles):
+    """The frame mask bool [n0, n1] of a sample anchored by its children, at its anchor bin.
+
+    pair_posterior float64 [S, S]: the bin's unconditioned ordered label-pair posterior, which its children's chains
+    orient; labels0 [n0], labels1 [n1]: the block states' labels there; alleles int8 [S, k]: the panel alleles at the
+    bin's k sites. Each pair of distinct labels keeps its more probable orientation, P(x, y) > P(y, x); a pair whose
+    two orientations are exactly equally probable (its children give it no frame) keeps the gauge's (``anchor_mask``),
+    as a sample without children would. Homozygous pairs are always allowed. One ordering of every unordered pair is
+    kept; the complement holds the other orderings, the other frame M' of the release's mixture."""
+    forward = pair_posterior[labels0[:, None], labels1[None, :]]
+    backward = pair_posterior[labels1[None, :], labels0[:, None]]
+    gauge = anchor_mask(pair_posterior, labels0, labels1, alleles)
+    homozygous = labels0[:, None] == labels1[None, :]
+    return (forward > backward) | ((forward == backward) & (gauge | homozygous))
 
 
 def _site_posteriors(post, site_bin, alleles, gl, cohort, epsilon, flips, lo=0, hi=None, shared=None, allele_misread=0.0):
@@ -233,10 +240,10 @@ def sample_flips(model, n, ctx):
     return ctx.flips, state, flip
 
 
-def _piece_orientation(lp, site_bin, alleles, gl, cohort, epsilon, flips, tau_g, lo_bin, hi_bin, windowed=True, allele_misread=0.0):
-    """set_orientation of the bins [lo_bin, hi_bin), float64 [hi_bin - lo_bin], under their label-pair posteriors
-    ``lp`` [hi_bin - lo_bin, S, S] (site model: departure ``epsilon`` against ``cohort``), using whole-bin site
-    windows as the workspace bound."""
+def _piece_orientation(lp, site_bin, alleles, gl, flips, tau_g, lo_bin, hi_bin, windowed=True, allele_misread=0.0):
+    """The set statistic of the bins [lo_bin, hi_bin), float64 [hi_bin - lo_bin], under their label-pair posteriors
+    ``lp`` [hi_bin - lo_bin, S, S]: bin_orientation of the release's site posteriors at no departure (epsilon 0, so
+    no genotype law enters), using whole-bin site windows as the workspace bound."""
     bins = hi_bin - lo_bin
     lo = int(np.searchsorted(site_bin, lo_bin, side="left"))
     hi = int(np.searchsorted(site_bin, hi_bin, side="left"))
@@ -246,19 +253,19 @@ def _piece_orientation(lp, site_bin, alleles, gl, cohort, epsilon, flips, tau_g,
     for left, right in site_windows(site_bin, lo, hi, window=RELEASE_WINDOW) if windowed else ((lo, hi),):
         local = site_bin[left:right] - lo_bin
         window_alleles = np.ascontiguousarray(alleles[:, left:right])
-        window_cohort = dosage_window(cohort, left, right)
         window_flips = tuple(np.ascontiguousarray(a[:, left:right]) for a in flips)
         window_gl = gl[left:right]
-        ordered = kernels.site_posteriors(lp, local, window_alleles, window_gl, window_cohort, epsilon, *window_flips, allele_misread)
-        label_only = kernels.site_posteriors(lp, local, window_alleles, window_gl, window_cohort, 0.0, *window_flips, allele_misread)
-        values = set_orientation(ordered, label_only, local, tau_g, bins)
+        label_only = kernels.site_posteriors(
+            lp, local, window_alleles, window_gl, dosage_window(None, left, right), 0.0, *window_flips, allele_misread
+        )
+        values = bin_orientation(label_only, local, tau_g, bins)
         orientation[local[0] : local[-1] + 1] = values[local[0] : local[-1] + 1]
     return orientation
 
 
 def _bridged_ties(ties, orientation, tau_s):
     """The painting-tie cuts (bins) that a sample anchored by its children bridges: those where the orientation
-    certainty (``orientation``, set_orientation under its children-anchored posterior) at the nearest bin with a
+    certainty (``orientation``, the set statistic under its children-anchored posterior) at the nearest bin with a
     witness site on each side (before the cut's bin, and at or after it) reaches tau_s. A cut without such a bin on one
     side is kept."""
     informative = np.flatnonzero(~np.isnan(orientation))
@@ -308,7 +315,8 @@ def release_sample(model: LabelModel, n: int, ctx: ReleaseInputs, *, map_work=No
     map0, map1 = model.X[n, 0], model.X[n, 1]
     het_bins = np.flatnonzero(map0 != map1)
     partitioned = gauge and len(het_bins) > 0
-    if partitioned:
+    framed = not anchored_by_parent and children > 0 and len(het_bins) > 0
+    if partitioned or framed:
         # The anchored posteriors below reuse the unanchored chain's messages.
         alpha, beta = kernels.chain_messages(em, T0, T1, TG)
         post = kernels.posterior_bins(alpha, beta)
@@ -359,9 +367,7 @@ def release_sample(model: LabelModel, n: int, ctx: ReleaseInputs, *, map_work=No
                     hi = min(hard, lo + width)
                     forward = kernels.forward_from(last, em, T0, T1, TG, lo, hi)
                     lp = anchored(forward, beta[lo:hi], lo, hi)
-                    orientation = _piece_orientation(
-                        lp, site_bin, alleles, gl, None, config.set_site_deviation, flips, tau_g, lo, hi, windowed, ctx.allele_misread
-                    )
+                    orientation = _piece_orientation(lp, site_bin, alleles, gl, flips, tau_g, lo, hi, windowed, ctx.allele_misread)
                     tested = het_bins[np.searchsorted(het_bins, lo) : np.searchsorted(het_bins, hi)]
                     failing = next(
                         (int(b) for b in tested if het_conf[b] >= tau_g and orientation[b - lo] < tau_s), None
@@ -385,6 +391,68 @@ def release_sample(model: LabelModel, n: int, ctx: ReleaseInputs, *, map_work=No
         )
         set_breaks = [edge for interval in released for edge in interval]
         alpha = beta = None  # the chain messages are not read below
+    elif framed:
+        # Relative to the frame at each interval's anchor; ties do not bound an interval (the children's chains
+        # orient the sample across them, and _bridged_ties decides which ties stay breaks).
+        posts = gposts.copy()  # an interval without an anchor keeps the unconditioned posterior
+        het_conf = 1.0 - np.einsum("bxx->b", gposts)
+        candidates = het_bins[het_conf[het_bins] >= tau_p]
+        tie_cuts = {int(b) for b in ctx.tie_bins}
+        boundaries = [0, *[c for c in cuts if c not in tie_cuts], B]
+
+        def conditioned(start, hard, anchor, mask):
+            """Label-pair posteriors [hard - start, S, S] of the complete chain restricted to ``mask`` at the anchor,
+            and the log partition function of that restriction."""
+            out = np.empty((hard - start, S, S))
+            if anchor > start:
+                before = kernels.backward_to(beta[anchor], em, T0, T1, TG, start, anchor, mask)
+                out[: anchor - start] = label_pair_posterior(
+                    kernels.posterior_bins(alpha[start:anchor], before), labs0[start:anchor], labs1[start:anchor], S
+                )
+            last = kernels.restricted(alpha[anchor], mask)
+            out[anchor - start] = label_pair_posterior(
+                kernels.posterior_bins(last[None], beta[anchor : anchor + 1]), labs0[anchor : anchor + 1],
+                labs1[anchor : anchor + 1], S,
+            )[0]
+            if anchor + 1 < hard:
+                forward = kernels.forward_from(last, em, T0, T1, TG, anchor + 1, hard)
+                out[anchor + 1 - start :] = label_pair_posterior(
+                    kernels.posterior_bins(forward, beta[anchor + 1 : hard]), labs0[anchor + 1 : hard],
+                    labs1[anchor + 1 : hard], S,
+                )
+            return out, float(np.logaddexp.reduce((last + beta[anchor]).ravel()))
+
+        def framed_interval(bounds):
+            # Writes only the interval's own bins: the posterior relative to the frame at its anchor,
+            # P(M) post(. | M) + P(M') swap(post(. | M')), with M the anchor's more probable orientation of every label
+            # pair (frame_mask), M' the other one and swap exchanging the homologues.
+            start, hard = bounds
+            following = int(np.searchsorted(candidates, start))
+            if following == len(candidates) or candidates[following] >= hard:
+                return
+            anchor = int(candidates[following])
+            first_site, end_site = np.searchsorted(site_bin, (anchor, anchor + 1))
+            mask = frame_mask(gposts[anchor], labs0[anchor], labs1[anchor], alleles[:, first_site:end_site])
+            major, z_major = conditioned(start, hard, anchor, mask)
+            minority = np.ascontiguousarray(~mask)
+            if not minority.any():
+                posts[start:hard] = major
+                return
+            minor, z_minor = conditioned(start, hard, anchor, minority)
+            if not np.isfinite(z_minor):  # the other orientation carries no mass
+                posts[start:hard] = major
+                return
+            weight = 1.0 / (1.0 + np.exp(min(700.0, z_minor - z_major)))  # P(M)
+            posts[start:hard] = weight * major + (1.0 - weight) * minor.transpose(0, 2, 1)
+
+        intervals = list(zip(boundaries[:-1], boundaries[1:], strict=True))
+        if map_work is not None and len(intervals) > 1:
+            map_work(framed_interval, intervals)
+        else:
+            for bounds in intervals:
+                framed_interval(bounds)
+        set_breaks = cuts
+        alpha = beta = None  # the chain messages are not read below
     else:
         posts = gposts
         set_breaks = cuts
@@ -401,22 +469,18 @@ def release_sample(model: LabelModel, n: int, ctx: ReleaseInputs, *, map_work=No
         ordered = _site_posteriors(
             posts, site_bin, alleles, gl, law, ctx.robust_epsilon, flips, left, right, shared=shared, allele_misread=ctx.allele_misread
         )
-        # With no gauge partition the unanchored and ordered release use the same site posteriors.
+        # Without an anchored chain the unanchored and ordered release use the same site posteriors.
         genotype = ordered
-        if partitioned:
+        if partitioned or framed:
             genotype = _site_posteriors(
                 gposts, site_bin, alleles, gl, law, ctx.robust_epsilon, flips, left, right, shared=shared, allele_misread=ctx.allele_misread
             )
         if orientation is not None and right > left:
             bins = site_bin[left:right]
             first, last = int(bins[0]), int(bins[-1]) + 1
-            # Tie bridging uses the gauge set statistic: its site model and its witnesses.
-            uniform = dosage_window(None, left, right)
-            oriented = _site_posteriors(
-                posts, site_bin, alleles, gl, uniform, config.set_site_deviation, flips, left, right, shared=shared, allele_misread=ctx.allele_misread
-            )
-            label_only = _site_posteriors(posts, site_bin, alleles, gl, uniform, 0.0, flips, left, right, shared=shared, allele_misread=ctx.allele_misread)
-            orientation[first:last] = set_orientation(oriented, label_only, bins - first, tau_g, last - first)
+            # Tie bridging uses the gauge set statistic: the site model at no departure (no genotype law enters).
+            label_only = _site_posteriors(posts, site_bin, alleles, gl, law, 0.0, flips, left, right, shared=shared, allele_misread=ctx.allele_misread)
+            orientation[first:last] = bin_orientation(label_only, bins - first, tau_g, last - first)
         kernels.site_calls(
             genotype, ordered, tau_g, tau_p, calls[left:right], undetermined[left:right],
             None if scores is None else scores[:, left:right],
@@ -460,6 +524,6 @@ __all__ = [
     "sample_flips",
     "release_sample",
     "bin_orientation",
-    "set_orientation",
     "anchor_mask",
+    "frame_mask",
 ]

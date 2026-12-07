@@ -5,8 +5,9 @@ contig's cells, before the repaint). Order of the run: painting -> contamination
 pedigree -> family phase. The founder refit keeps the uncorrected evidence (known-truth runs: contamination left the
 founders unchanged; it damaged the painting the pedigree reads and the pedigree).
 
-- contamination_cells(c): the contig's painted genotypes (the painting product), the evidence counts and read model ->
-  each library's population-law cells (g, q bin), every ordered pair's donor-law cells (g_i, g_D), the cohort's
+- contamination_cells(c): the contig's painted genotype laws (the painting product's label pair posterior), the
+  evidence counts and read model -> each library's population-law cells (g, q bin) and soft sites (split between
+  dosages), every ordered pair's expected donor-law cells (g_i, g_D), the cohort's
   per-site allele-1 fraction sums, and the read model's heterozygote allele-1 mean per library, all in the contig's
   canonical search coding.
 - contamination: the cells summed over the analysed contigs; per library the population-law alpha and own error, the
@@ -89,7 +90,7 @@ def cells_run(root: str, contig: str, resolved: ResolvedConfiguration, *, team: 
             alt = counts[:, :, 0 if reflect else 1].astype(np.int64)
             depth = counts.sum(axis=2, dtype=np.int64)
             del counts
-            genotypes = science.painted_genotypes(
+            laws = science.painted_genotype_laws(
                 painting, np.asarray(arrays["positions"]), search_alleles_reversed=reflect,
             )
             sample_ids = tuple(str(x) for x in reader.manifest["sample_ids"])
@@ -100,39 +101,61 @@ def cells_run(root: str, contig: str, resolved: ResolvedConfiguration, *, team: 
 
             def population(i: int):
                 q = science.leave_one_out_frequency(alt[i], depth[i], fraction_sum, observed_count)
-                return science.population_cells(alt[i], depth[i], genotypes[i], q)
+                return science.population_cells(alt[i], depth[i], laws[i], q)
 
             cells = threaded_each(population, range(n))
             # one block of library rows per thread of the task's team (at most _DONOR_BLOCK rows), sharing the
-            # genotype indicators built once for the contig
+            # law components built once for the contig
             width = max(1, min(_DONOR_BLOCK, -(-n // max(1, int(team)))))
             blocks = [(start, min(n, start + width)) for start in range(0, n, width)]
-            indicators = science.genotype_indicators(genotypes)
+            components = science.law_components(laws)
+            painted_mass = laws.sum(axis=(1, 2), dtype=np.float64)
+            del laws
             donor_alt = np.empty((n, n, 3, 3))
             donor_ref = np.empty((n, n, 3, 3))
 
             def donor_block(bounds):
                 lo, hi = bounds
-                block_alt, block_ref = science.donor_cell_rows(alt, depth, genotypes, lo, hi, indicators)
+                block_alt, block_ref = science.donor_cell_rows(alt, depth, components, lo, hi)
                 donor_alt[lo:hi], donor_ref[lo:hi] = block_alt, block_ref
 
             threaded_each(donor_block, blocks)
             _, heterozygote = _read_model(decisions, n)
             if reflect:
                 heterozygote = 1.0 - heterozygote
+            soft = [c[2] for c in cells]
             publish(file, CELLS, request.identity, dict(
                 schema=SCHEMA,
                 sample_ids=list(sample_ids),
                 population_alt=np.stack([c[0] for c in cells]),
                 population_ref=np.stack([c[1] for c in cells]),
+                # the sites split between dosages, library by library in sample order (science.SoftSites)
+                soft_sites=np.asarray([len(s.bins) for s in soft], dtype=np.int64),
+                soft_bins=np.concatenate([s.bins for s in soft]).astype(np.int16),
+                soft_alt=np.concatenate([s.alt for s in soft]).astype(np.int32),
+                soft_depth=np.concatenate([s.depth for s in soft]).astype(np.int32),
+                soft_law=np.concatenate([s.law for s in soft]).astype(np.float32),
                 donor_alt=donor_alt,
                 donor_ref=donor_ref,
                 heterozygote=heterozygote,
-                painted_sites=(genotypes >= 0).sum(axis=1).astype(np.int64),
+                painted_sites=painted_mass,
                 fraction_sum=fraction_sum,
                 observed_count=observed_count.astype(np.int32),
             ))
     return request.identity
+
+
+def _soft_sites(payload) -> list:
+    """A contig's soft sites (cells payload), one science.SoftSites per library in sample order."""
+    counts = np.asarray(payload["soft_sites"], dtype=np.int64)
+    stops = np.cumsum(counts)
+    bins = np.asarray(payload["soft_bins"], dtype=np.int64)
+    # counts and laws as stored (int32, float32): SoftSites widens them per library where it computes
+    alt = np.asarray(payload["soft_alt"])
+    depth = np.asarray(payload["soft_depth"])
+    law = np.asarray(payload["soft_law"]).reshape(-1, 3)
+    return [science.SoftSites(bins[a:b], alt[a:b], depth[a:b], law[a:b])
+            for a, b in zip(stops - counts, stops, strict=True)]
 
 
 def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
@@ -146,7 +169,7 @@ def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
     with claim(store.run, CONTAMINATION, request.identity, blocking=False) as needed:
         if needed:
             totals: dict[str, Any] = {}
-            heterozygotes, sites = [], []
+            heterozygotes, sites, soft_parts = [], [], []
             for contig in AnalysisContigs.from_manifest(manifest).included:
                 part = expected(store, manifest, product="cells", contig=contig)
                 saved = resume(store.contig(contig), CELLS, part.identity)
@@ -160,13 +183,18 @@ def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
                     totals[name] = value if name not in totals else totals[name] + value
                 heterozygotes.append(np.asarray(payload["heterozygote"], dtype=np.float64))
                 sites.append(np.asarray(payload["painted_sites"], dtype=np.float64))
+                soft_parts.append(_soft_sites(payload))
                 sample_ids = tuple(payload["sample_ids"])
             weights = np.maximum(np.stack(sites), 1.0)
             heterozygote = (np.stack(heterozygotes) * weights).sum(axis=0) / weights.sum(axis=0)
             n = len(heterozygote)
+            soft = [science.SoftSites.concatenate([part[i] for part in soft_parts]) for i in range(n)]
+            del soft_parts
+            # the zero-alpha reference only where the flag's zero-median fallback can read it
+            support_from = science.support_floor(CONTAMINATION_ALPHA_FLOOR, CONTAMINATION_Z_FLOOR)
             population = threaded_each(
                 lambda i: science.fit_population(totals["population_alt"][i], totals["population_ref"][i],
-                                                 float(heterozygote[i])),
+                                                 float(heterozygote[i]), soft[i], support_from=support_from),
                 range(n),
             )
             _, _, flags = science.population_flags(
@@ -238,8 +266,8 @@ def corrected_evidence_with_rows(
 ) -> tuple[ContigEvidence, tuple[int, ...]]:
     """Return corrected evidence and the sample indices whose likelihoods were replaced.
 
-    The donor law uses the donor's painted genotype, or its likelihood row scored under the painting's
-    observation law where unpainted. The replacement rows hold raw GLs for subsequent scoring.
+    The donor law uses the donor's painted genotype law, and for its unnamed mass its likelihood row scored under the
+    painting's observation law. The replacement rows hold raw GLs for subsequent scoring.
     Derive the evidence record identity here when correction needs it and the caller lacks it.
     """
     from ..evidence import records as evidence_records
@@ -272,7 +300,7 @@ def corrected_evidence_with_rows(
         if painting is None:
             raise InvariantError(f"{contig}: the donor law requires the contig's painting")
         cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
-        painted = science.painted_genotypes(
+        painted = science.painted_genotype_laws(
             painting, np.asarray(evidence.positions), rows=donors, search_alleles_reversed=reflect,
         )
     likelihoods = np.array(gather_likelihoods(evidence.likelihoods, slice(None)), dtype=np.float64)

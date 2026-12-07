@@ -30,7 +30,7 @@ from ..painting import api as painting_hmm
 from ..shared.cohort import gather_laws, painting_cohort
 from ..shared.observation import background_likelihoods, miss_rates, mix_likelihoods
 from ..shared.recombination import haldane_fraction
-from . import child_reads, projection, read_sources
+from . import child_reads, junctions, projection, read_sources
 from .kernels.preparation import OVERLOADS
 from .read_gaps import foreign_reads
 from .numerical_parameters import INFORMATIVE_GL_SPREAD, SELECTOR_SWITCH_FLOOR
@@ -341,8 +341,7 @@ def _prepare_component(
         painted, evidence, sites, markers, painting_config, robustness_epsilon, transition, theta, available,
         claim_threads, index, cohort, site_correlation, read_builder, allele_misread=allele_misread,
     )
-    unknown = (painted.status == _BACKGROUND_STATUS) | (painted.status == _UNANCHORED_STATUS)
-    state_classes = np.where(unknown, -1, painted.classes).astype(np.int16)
+    state_classes, label_error = posterior_labels(painted, named_alleles, bin_sizes)
     return PreparedComponent(
         component_index=index,
         named_alleles=named_alleles,
@@ -355,14 +354,13 @@ def _prepare_component(
         selector_switch_probability=np.ascontiguousarray(theta),
         genotype_likelihoods=gl,
         observed=observed,
-        state_classes=np.ascontiguousarray(np.transpose(state_classes, (0, 2, 1))),
+        state_classes=state_classes,
         selector_fallback_bp=np.ascontiguousarray(
             chromosome_map.fallback_bp(bins.centers[:-1], bins.centers[1:]), dtype=np.float64
         ),
-        # Per-bin label-error allowances of A9 and A10 (ADVICE2 11.1), tracks in the order of state_classes.
-        label_error=(
-            None if painted.label_error is None else np.ascontiguousarray(painted.label_error, dtype=np.float32)
-        ),
+        # The label posterior's per-bin probabilities that the released labels are wrong (A9, A10, PD29), tracks in
+        # the order of state_classes (posterior_labels).
+        label_error=label_error,
         child_reads=reads,
         background_frequency=background_frequency,
         # the painting's estimated panel-error chain (a sample's copy locally not its row's), per bin edge in bp
@@ -375,6 +373,69 @@ def _prepare_component(
             )[:, [0, 1], [1, 0]]
         ),
     )
+
+
+def posterior_labels(
+    painted: ComponentPainting, named_alleles: np.ndarray, bin_sizes: np.ndarray
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """(state_classes int16 [N, B, 2], label_error float32 [N, B, 3] or None): the released painted classes the
+    junction schedules read (PS19; -1 where a track is not released, is BACKGROUND or names an unanchored class) and
+    the label posterior's probabilities that they are wrong (A9, A10, PD29; 4.36).
+
+    The posterior is the release chain's stored label pair masses (``pair_states`` / ``pair_masses``, the
+    PAIR_MASS_TOP largest faithful unordered pairs): a bin's true label pair is one of those pairs with its mass, or,
+    with the remainder 1 - sum of the masses, any other pair or a panel-error copy; a BACKGROUND or unanchored label
+    carries no founder class. Labels compare as the schedule compares them, by bin-local class at the selected markers
+    (junctions.local_classes: equal alleles at every selected marker of the bin are one class). With c_0, c_1 the
+    released labels' local classes: u = 1 - the mass of pairs whose classes are the multiset {c_0, c_1}; for
+    c_0 != c_1, v_t = 1 - the mass of pairs carrying c_t; for c_0 = c_1 = c, v_0 = v_1 = 1 - (1/2) sum of mass x
+    copies of c (the expected share of the two copies that is wrong, dosage-aware). The remainder carries no class,
+    so it counts as error mass: a wrong label's class goes wherever each consumer's error law sends it. NaN where a
+    label is unknown (the consumers emit nothing there: bins below the release stay silent, docs/methods/pedigree.md
+    #label-posterior).
+
+    A product without pair masses (fixtures) keeps the painting's label-error statistic."""
+    unknown = (painted.status == _BACKGROUND_STATUS) | (painted.status == _UNANCHORED_STATUS)
+    released = np.where(unknown, -1, painted.classes).astype(np.int64)                  # [N, 2, B]
+    state_classes = np.ascontiguousarray(np.transpose(released, (0, 2, 1)).astype(np.int16))   # [N, B, 2]
+    if painted.pair_masses is None or painted.pair_states is None:
+        return state_classes, (None if painted.label_error is None
+                               else np.ascontiguousarray(painted.label_error, dtype=np.float32))
+    states = painted.states
+    n_classes = int(states.n_classes)
+    anchored = np.concatenate((np.asarray(states.anchored, dtype=np.bool_), [False]))  # [S], BACKGROUND last
+    sizes = np.asarray(bin_sizes, dtype=np.int64)
+    stops = np.cumsum(sizes).astype(np.int64)
+    local = junctions.local_classes(np.asarray(named_alleles, dtype=np.int8), stops - sizes, stops)  # [B, C]
+    n_samples, n_bins = released.shape[0], released.shape[2]
+    # each state's local class per bin; BACKGROUND and unanchored classes match no label
+    keys = np.full((n_bins, n_classes + 1), -1, dtype=np.int64)
+    keys[:, :n_classes] = np.where(anchored[None, :n_classes], local, -1)
+    columns = np.arange(n_bins)[None, :]
+    labels = np.minimum(np.maximum(released, 0), n_classes)
+    k0, k1 = keys[columns, labels[:, 0]], keys[columns, labels[:, 1]]
+    c0 = np.where((released[:, 0] >= 0) & (k0 >= 0), k0, -2)                                # [N, B]; -2: no class
+    c1 = np.where((released[:, 1] >= 0) & (k1 >= 0), k1, -2)
+    pair_states = np.asarray(painted.pair_states, dtype=np.int64)                        # [N, B, P, 2]
+    mass = np.nan_to_num(np.asarray(painted.pair_masses, dtype=np.float64), nan=0.0)      # [N, B, P]
+    k1 = keys[columns[..., None], np.minimum(pair_states[..., 0], n_classes)]
+    k2 = keys[columns[..., None], np.minimum(pair_states[..., 1], n_classes)]
+    a, b = c0[..., None], c1[..., None]
+    pair = (mass * (((k1 == a) & (k2 == b)) | ((k1 == b) & (k2 == a)))).sum(axis=2)
+    first = (mass * ((k1 == a) | (k2 == a))).sum(axis=2)
+    second = (mass * ((k1 == b) | (k2 == b))).sum(axis=2)
+    dose = (mass * ((k1 == a).astype(np.float64) + (k2 == a))).sum(axis=2)
+    same = c0 == c1
+    error = np.empty((n_samples, n_bins, 3), dtype=np.float64)
+    error[..., 0] = 1.0 - pair
+    error[..., 1] = np.where(same, 1.0 - 0.5 * dose, 1.0 - first)
+    error[..., 2] = np.where(same, 1.0 - 0.5 * dose, 1.0 - second)
+    np.clip(error, 0.0, 1.0, out=error)
+    known = (c0 >= 0, c1 >= 0)
+    error[..., 0][~(known[0] & known[1])] = np.nan
+    error[..., 1][~known[0]] = np.nan
+    error[..., 2][~known[1]] = np.nan
+    return state_classes, np.ascontiguousarray(error, dtype=np.float32)
 
 
 def prepare_chromosome(

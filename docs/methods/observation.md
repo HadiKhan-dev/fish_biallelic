@@ -113,11 +113,19 @@ below 1e-300 is taken as 1e-300, which the cell redraw keeps far away in product
 law, removes the evidence of confident cells wherever the cohort is nearly fixed (on a constructed block it
 left 497 of 800 alleles called, 146 of them wrong, against 800 and 0 without it). A cell's robustness is its redraw.
 
-How a copy comes to be unexplained is a separate, declared process in each of three forms
-(`science/shared/parameters.py`):
+How a copy comes to be unexplained is a separate process in each of three forms (`science/shared/parameters.py`):
 
-- an absent haplotype, a label of the [copying process](genetic_map.md#cp01) with stationary mass
-  `UNEXPLAINED_COPY_MASS` per copy, a sample's two copies independent: read by discovery's fit and panel score, the
+- an absent haplotype, a label of the [copying process](genetic_map.md#cp01) with stationary mass w per copy, a
+  sample's two copies independent. w is not declared: it is estimated per contig from discovery's own fits, the
+  Jeffreys share $\hat w = (x + 1/2)/(n + 1)$ of the x unknown copies (each selected panel's MAP unknown-copy counts)
+  among the n copies of samples with depth over the contig's discovered blocks (`UnexplainedCopyEstimate`, read
+  from discovery's block records without decoding the panels). Discovery and the observation pilot, which run before
+  any estimate exists, start from $1/(2N)$, one copy among the cohort's 2N homologues; the MAP share a fit returns
+  moves by at most 40 % over w from 0.001 to 0.02 (lab436 d_proc: tc 0.0035-0.0040, ti10 0.0148-0.0177, adq
+  0.019-0.026), so the start does not decide the estimate. Against simulation truth the estimate follows the true
+  share of copies more than 10 % unexplained (tc 0.0026 against 0.0025, ti2 0.0052 against 0.0048, ti10 0.0172
+  against 0.0154) and on read-stretch designs also absorbs read misfit (adq 0.0235 against 0.0024). The mass is read
+  by discovery's fit and panel score, the
   pilot decode and local selection (whose normalised copying model holds the mass as a stationary label), and by the
   painting, whose BACKGROUND label is this copy: the copying process resets onto it with probability w and onto each
   founder class with (1 - w) / C, and it emits from one site vector, the sample mean of the leave-one-out cohort ALT
@@ -139,12 +147,14 @@ On the standing simulated crosses, without injected stretches, every unexplained
 copy-windows $10^{-5}$ to $10^{-3}$, about 1 % at 16 founder haplotypes, runs of about 25 kb), and parent-child painted
 incompatibility has 0.01 to 0.035 runs per edge per Morgan of 4 to 30 kb. The declared failure values are larger than
 that measured rate because the not-a-copy state also absorbs panel misfit; they were chosen on whole-pipeline runs
-on known-truth designs. The painting needs the mass and the law together: the cohort law alone, on a BACKGROUND
+on known-truth designs. The tract and failure values stay declared: the linker's own likelihood does not identify the
+tract (it peaks at the shortest length, absorbing site misfit), and linked pairs do not identify the failure
+(lab436 d_proc). The painting needs the mass and the law together: the cohort law alone, on a BACKGROUND
 label of mass 1/S (0.11 at eight founders), withheld true parent edges.
 
 Implementation: [science/shared/misfit.py](../../haplotype_reconstruction/science/shared/misfit.py), [science/shared/parameters.py](../../haplotype_reconstruction/science/shared/parameters.py).
 
-Parameters by name: `UNEXPLAINED_COPY_MASS`, `TRACT_SHARE`, `TRACT_LENGTH_BP`, `FAILURE_RATE`, `FAILURE_LENGTH`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `TRACT_SHARE`, `TRACT_LENGTH_BP`, `FAILURE_RATE`, `FAILURE_LENGTH`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L) per block for the law's tables; the codes are O(K L).
 

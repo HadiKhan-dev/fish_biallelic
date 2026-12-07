@@ -28,7 +28,7 @@ from ...store.store import CheckpointStore
 
 CELLS = "painting/contamination_cells"
 CONTAMINATION = "painting/contamination"
-SCHEMA = 1
+SCHEMA = 2  # 2 (4.36): cells carry the soft sites; painted genotypes from the label pair posterior
 _CODE = ("science.painting.contamination", "stages.painting.contamination", "stages.painting.contamination_records")
 
 __all__ = [

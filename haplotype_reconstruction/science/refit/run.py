@@ -15,18 +15,22 @@ from ..shared.cohort import gather_laws, painting_cohort
 from ..shared.observation import background_likelihoods, miss_likelihoods, mix_likelihoods
 from ..shared.parameters import RELEASE_LOG_ODDS
 from .parameters import CARRIER_CLASS_EDGES, RefitParameters
-from .refit import AcceptancePriors, class_priors, refit_alleles, start_gain_histogram
-from .weights import carrier_weights
+from .refit import AcceptancePriors, class_priors, refit_alleles, start_gain_histogram, withhold_unidentified
+from .weights import carrier_labels, carrier_masses
 
 if TYPE_CHECKING:
     from ...contracts.evidence import ContigEvidence
     from ...contracts.painting import Painting
 
 
-def _components(painting: Painting, evidence: ContigEvidence, config: RefitParameters, site_miss: SiteMiss | None = None):
-    """(units, inputs): the painted components with their panels and sites, and the per-component reader of labels,
-    mixed likelihoods and observed cells (the painting's outlier rate; with ``site_miss`` the observation law's
-    allele-loss channel at the run's site rates, science.refit.miss)."""
+def _components(painting: Painting, evidence: ContigEvidence, config: RefitParameters, site_miss: SiteMiss | None = None,
+                emission_cohort=None):
+    """(units, inputs): the painted components with their panels and sites, and the per-component reader of carrier
+    labels, mixed likelihoods, observed cells and carrier masses (the painting's outlier rate; with ``site_miss`` the
+    observation law's allele-loss channel at the run's site rates, science.refit.miss; ``emission_cohort`` the redraw
+    law of the painting's emissions, None: the evidence's cohort law)."""
+    if emission_cohort is None:
+        emission_cohort = evidence.loo_frequencies
     founder = evidence.founder_view()
     units = []
     for component in painting.components:
@@ -38,51 +42,55 @@ def _components(painting: Painting, evidence: ContigEvidence, config: RefitParam
     cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
     rates = None if site_miss is None else site_miss.dense(evidence.n_sites)
 
-    def inputs(component, panel, sites, *, weights=None):
-        """(labels, mixed likelihoods, observed) of one component; with ``weights`` (the painting's emission law, FR08)
-        each carrier cell is the mixture w P' + (1 - w) B of its carrier weight w (science.refit.weights: on the
-        genotype-likelihood route the fixed-model GL division with a top-four remainder approximation, on the
-        read-state route the full-data read-state carrier weight).
+    def inputs(component, panel, sites):
+        """(carrier labels, mixed likelihoods, observed, carrier masses) of one component. The carriers are the decoded
+        pair path wherever both tracks name a singleton anchored class (science.refit.weights.carrier_labels, no
+        release gate); each carrier cell is the mixture w P' + (1 - w) B of its pair's mass w (FR08,
+        science.refit.weights.carrier_masses: on the genotype-likelihood route the fixed-model GL division with a
+        top-four remainder approximation, on the read-state route the full-data read-state mass), and the masses of
+        each track's row are what the refit's counts read.
 
         The cell is scored under the refit's observation law: the allele-loss channel at the site rates (FR09: L_m before
         the misread and the redraw, so P' and B are both on L_m; m = 0 leaves L unchanged). The weight w is the
         painting's label posterior with the focal site removed: the division removes the factor the painting itself
         multiplied in, which the first painting computed at m = 0, so w reads the raw likelihoods. It does not depend
         on the focal site's observation law (the site is held out)."""
-        labels = component.site_labels(panel.positions)
+        labels = carrier_labels(component, panel.positions)
         raw = gather_likelihoods(founder.likelihoods, sites)
         gl = raw if rates is None else miss_likelihoods(raw, rates[sites], site_miss.homozygote_factor)
         background = background_likelihoods(gl, gather_laws(cohort, sites))
         likelihoods = mix_likelihoods(gl, background, painting.robustness_epsilon, painting.allele_misread)
-        if weights is not None:
-            w = carrier_weights(painting, component, panel, raw, evidence.observed[:, sites], sites, weights)
-            # one [N, L] temporary: (1 - w) B in place
-            wb = np.subtract(1.0, w)
-            wb *= background
-            likelihoods *= w[:, :, None]
-            likelihoods += wb[:, :, None]
-            del wb
-        del gl, raw, background
-        return labels, likelihoods, np.ascontiguousarray(founder.observed[:, sites])
+        masses = carrier_masses(painting, component, panel, raw, evidence.observed[:, sites], sites, emission_cohort)
+        # one [N, L] temporary: (1 - w) B in place
+        w = masses[:, :, 0]
+        wb = np.subtract(1.0, w)
+        wb *= background
+        likelihoods *= w[:, :, None]
+        likelihoods += wb[:, :, None]
+        del wb, gl, raw, background
+        return labels, likelihoods, np.ascontiguousarray(founder.observed[:, sites]), masses
 
     return units, inputs
 
 
 def chromosome_histogram(painting: Painting, evidence: ContigEvidence, config: RefitParameters,
-                         site_miss: SiteMiss | None = None) -> np.ndarray:
+                         site_miss: SiteMiss | None = None, emission_cohort=None) -> np.ndarray:
     """Pass 1 (ADVICE2 12.2): the contig's start-state single-flip gain histogram by carrier class, int64 counts (a sum
     over contigs is exact in any order). The run's class priors pool every analysed contig's histogram (N0run, the arm
-    frozen by gate G7', ADVICE2 16.2: one coefficient per class and run). ``site_miss``: the run's site allele-loss rates
-    (the refit's observation law)."""
-    units, inputs = _components(painting, evidence, config, site_miss)
+    frozen by gate G7', ADVICE2 16.2: one coefficient per class and run). The gains and classes are the refit's own:
+    the posterior carriers with each cell mixed by its pair mass and the classes of the expected carrier counts
+    (4.36). ``site_miss``: the run's site allele-loss rates (the refit's observation law); ``emission_cohort``: the
+    redraw law of the painting's emissions (the carrier masses; None: the evidence's cohort law)."""
+    units, inputs = _components(painting, evidence, config, site_miss, emission_cohort)
     histogram = None
     for component, panel, sites in units:
-        labels, likelihoods, observed = inputs(component, panel, sites)
+        labels, likelihoods, observed, masses = inputs(component, panel, sites)
         part = start_gain_histogram(
-            panel.released, labels[:, 0], labels[:, 1], likelihoods, observed, np.arange(len(sites), dtype=np.int64)
+            panel.released, labels[:, 0], labels[:, 1], likelihoods, observed, np.arange(len(sites), dtype=np.int64),
+            mass_first=masses[:, :, 1], mass_second=masses[:, :, 2],
         )
         histogram = part if histogram is None else histogram + part
-        del labels, likelihoods, observed
+        del labels, likelihoods, observed, masses
     return histogram if histogram is not None else np.zeros((len(CARRIER_CLASS_EDGES) + 1, 1), dtype=np.int64)
 
 
@@ -108,16 +116,18 @@ def refit_chromosome(
     ``evidence`` is the contig's evidence (its founder view is used here). ``priors``: the run's class priors
     (run_priors over every analysed contig); without them the contig's own histogram (a one-contig run).
     ``emission_cohort``: the redraw law of the painting's own emissions (the calibration's reference law; None: the
-    evidence's cohort law, as a painting without calibration reads). Every carrier cell is weighted by the held-out
-    probability of its released class pair (FR08, science.refit.weights; the full-data mass on the read-state route);
-    the class priors' histogram (chromosome_histogram) scores the unweighted cells. ``site_miss``: the run's site
-    allele-loss rates on this contig (FR09, science.refit.miss; None: m = 0 everywhere).
+    evidence's cohort law, as a painting without calibration reads). The carriers are the decoded pair path with no
+    release gate; every carrier cell is weighted by the held-out probability of its class pair (FR08,
+    science.refit.weights; the full-data mass on the read-state route) and every count (carrier classes, supporters)
+    counts each carrier by its mass of the row (4.36); the class priors' histogram (chromosome_histogram) scores the
+    same cells. ``site_miss``: the run's site allele-loss rates on this contig (FR09, science.refit.miss; None: m = 0
+    everywhere).
     """
     if emission_cohort is None:
         emission_cohort = evidence.loo_frequencies
-    units, inputs = _components(painting, evidence, config, site_miss)
+    units, inputs = _components(painting, evidence, config, site_miss, emission_cohort)
     if priors is None:
-        priors = run_priors([chromosome_histogram(painting, evidence, config, site_miss)])
+        priors = run_priors([chromosome_histogram(painting, evidence, config, site_miss, emission_cohort)])
     classes = len(priors.cells)
     changed_by_class = np.zeros(classes, dtype=np.int64)
     filled_by_class = np.zeros(classes, dtype=np.int64)
@@ -125,7 +135,7 @@ def refit_chromosome(
     certificate = np.zeros(3, dtype=np.int64)
     components = []
     for component, panel, sites in units:
-        labels, likelihoods, observed = inputs(component, panel, sites, weights=emission_cohort)
+        labels, likelihoods, observed, masses = inputs(component, panel, sites)
         refit_calls, gain, guard, cell_class, residual = refit_alleles(
             panel.released,
             labels[:, 0],
@@ -141,8 +151,11 @@ def refit_chromosome(
             coordinate_sweeps=config.coordinate_sweeps,
             min_supporters=config.min_supporters,
             reverse=reverse,
+            mass_first=masses[:, :, 1],
+            mass_second=masses[:, :, 2],
+            pair_mass=masses[:, :, 0],
         )
-        del labels, likelihoods, observed
+        del labels, likelihoods, observed, masses
         rows, columns = np.nonzero(refit_calls != panel.released)
         filled = panel.released[rows, columns] < 0
         released = refit_calls[rows, columns] >= 0
@@ -153,11 +166,15 @@ def refit_chromosome(
         guard_sites += int(np.count_nonzero(guard))
         certificate += residual.sum(axis=1)
         inference = np.where(panel.inference >= 0, refit_calls, -1).astype(np.int8)
+        # Published calls: a called cell the refit scores but cannot identify (one scoring carrier) is released
+        # unknown; the inference keeps it (withhold_unidentified). The changed cells and class counts above are the
+        # refit's moves.
+        published = withhold_unidentified(refit_calls, cell_class, priors.threshold)
         components.append(
             ComponentRefit(
-                released=refit_calls,
+                released=published,
                 inference=inference,
-                panel=replace(panel, released=refit_calls, inference=inference),
+                panel=replace(panel, released=published, inference=inference),
                 changed_rows=rows.astype(np.int64),
                 changed_sites=columns.astype(np.int64),
                 gain_nats=gain[rows, columns],

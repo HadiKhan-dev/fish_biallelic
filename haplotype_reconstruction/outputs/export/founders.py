@@ -202,7 +202,8 @@ def write_founder_vcf(
         header += (
             f"##unobserved_founder_alleles={int(sum(withheld))}\n"
             '##unobserved_founder_alleles_rule="a founder allele is written as . when no sample whose '
-            'released painting names that founder at the site has read depth there (release 2.2)"\n'
+            'published painting (at the shared release posterior) names that founder at the site has read depth '
+            'there (release 2.2; published calls 4.36)"\n'
         )
     if sites.full_length:
         header += common_allele_line()

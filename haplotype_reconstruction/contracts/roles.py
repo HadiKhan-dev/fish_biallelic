@@ -23,7 +23,6 @@ from ..core.errors import InputError
 __all__ = [
     "FieldRole",
     "FieldSpec",
-    "ROLES",
     "record_field",
     "schema_field",
     "field_specs",
@@ -42,9 +41,6 @@ class FieldRole(StrEnum):
     CALL = "call"
     REPORT = "report"
     DIAGNOSTIC = "diagnostic"
-
-
-ROLES = tuple(role.value for role in FieldRole)
 
 
 @dataclass(frozen=True)

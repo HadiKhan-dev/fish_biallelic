@@ -403,37 +403,6 @@ def bound_run(
     return adapter.decode(adapter.encode(product))
 
 
-def merge_child_bounds(
-    contig: str,
-    compact: CompactM1,
-    blocks: Sequence[tuple[tuple[int, int], PairBounds]],
-) -> PairBounds:
-    """Join complete, disjoint child ranges for one contig, in canonical order."""
-    offsets = pair_bound_screen.retained_pair_offsets(compact)
-    bounds = np.empty(offsets[-1], dtype=np.float32)
-    cursor = 0
-    parts = []
-    for (start, stop), part in sorted(blocks, key=lambda block: block[0]):
-        if start != cursor or not start < stop <= compact.n_samples or part.contig != contig:
-            raise InputError(f"{contig}: invalid M2 ranking child block {(start, stop)}")
-        destination = bounds[offsets[start]:offsets[stop]]
-        if part.bounds.shape != destination.shape:
-            raise InputError(f"{contig}: invalid number of pair keys for children {(start, stop)}")
-        destination[:] = part.bounds
-        if isinstance(part, RankedBounds) and part.pieces is not None:
-            parts.append(part.pieces)
-        cursor = stop
-    if cursor != compact.n_samples:
-        raise InputError(f"{contig}: missing M2 ranking child blocks from {cursor} onward")
-    if parts:
-        cuts = parts[0].cuts
-        if not all(np.array_equal(p.cuts, cuts) for p in parts):
-            raise InputError(f"{contig}: inconsistent material cuts in M2 child blocks")
-        return RankedBounds(contig, bounds, pieces=pair_bound_screen.RankedPieces(
-            np.concatenate([p.trios for p in parts]), cuts, np.concatenate([p.values for p in parts])))
-    return PairBounds(contig, bounds)
-
-
 def load_ranked_pieces(file: CheckpointFile, identity: str) -> pair_bound_screen.RankedPieces | None:
     """Read optional pieces from the rank record with its expected derivation."""
     from ...store.protocol import read_items

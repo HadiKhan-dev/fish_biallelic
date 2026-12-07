@@ -244,9 +244,11 @@ def run_contig(
     census: bool = False,
     read_setup: Any = None,
     reference_law: Callable | None = None,
+    copy_mass: float,
 ) -> Painting:
     """Resume or execute model -> continuity -> decode -> release; publish product last. ``reference_law`` maps the
-    evidence law to the redraw law the painting's emissions read."""
+    evidence law to the redraw law the painting's emissions read. ``copy_mass``: the contig's estimate of the
+    unexplained copy's mass (stages.discovery.records.copy_mass)."""
     complete = {records.PAINTING: expected, records.SUMMARY: expected, records.IDENTITY: expected}
     builders: dict[str, Callable[..., Any]] = {}
 
@@ -310,6 +312,7 @@ def run_contig(
                     robustness_epsilon=robustness_epsilon, allele_misread=allele_misread, site_correlation=site_correlation,
                     confidence_correlation=confidence_correlation,
                     held_out=True,  # the site allele-loss estimator's carriers (painting.held_out, refit fr09)
+                    copy_mass=copy_mass,
                 )
 
             wall, cpu = time.perf_counter(), time.process_time()
@@ -342,7 +345,7 @@ def run_contig(
                             progress=_Progress(file, reference_identity), label_continuity=result.label_continuity,
                             label_errors=True,  # the painting the pedigree reads carries the label errors (A9, A10)
                             robustness_epsilon=robustness_epsilon, allele_misread=allele_misread, site_correlation=site_correlation,
-                            confidence_correlation=confidence_correlation,
+                            confidence_correlation=confidence_correlation, copy_mass=copy_mass,
                         )
 
                     if evidence is None:
@@ -374,6 +377,7 @@ def run(
     from ..assembly import records as assembly_records
     from ..painting.tasks import run_contig
     from ..painting import records
+    from ..discovery import records as discovery_records
     from ..evidence import records as evidence_records
     from ..relatedness.working_map import working_maps
 
@@ -409,6 +413,7 @@ def run(
         census=ties.census is not None,
         read_setup=read_setup,
         reference_law=lambda evidence: calibration_records.reference_law(store, reader.manifest, contig, evidence),
+        copy_mass=discovery_records.copy_mass(store, reader.manifest, contig).mass,
     )
     identities = {RecordKey(contig, key): expected for key in (
         records.PAINTING, records.SUMMARY, records.IDENTITY

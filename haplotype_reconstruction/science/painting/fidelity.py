@@ -54,7 +54,6 @@ from .parameters import (
     MINIMUM_SWITCH_PROBABILITY, RATE_BOUNDS,
     RATE_GRID_POINTS, SHARE_BOUNDS, VITERBI_TIE,
 )
-from ..shared.parameters import UNEXPLAINED_COPY_MASS
 from .transitions import destination_law, reset_probabilities, track_transition
 
 @dataclass(frozen=True)
@@ -1456,6 +1455,12 @@ class ChainModel:
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
 
+    @property
+    def mass(self) -> float:
+        """BACKGROUND's destination mass (the last label's): the contig's unexplained copy's mass the model was fitted
+        at; 1 for a component with BACKGROUND alone (destination_law gives [1] at any mass)."""
+        return float(self.destination[-1])
+
 
 def _round_log(value: float, step: float, low: float, high: float) -> float:
     value = min(high, max(low, float(value)))
@@ -1587,9 +1592,10 @@ def fidelity_update(counts, edge_bp: np.ndarray, previous: tuple[float, float]) 
 
 def model_for(
     morgans: np.ndarray, n_labels: int, rate: float, share: float, error_rate: float, site_correlation: float,
-    trajectory=(), *, edge_bp: np.ndarray, mass: float = UNEXPLAINED_COPY_MASS,
+    trajectory=(), *, edge_bp: np.ndarray, mass: float,
 ) -> ChainModel:
-    """The chain model at the given values; ``edge_bp`` float64[B - 1] the edges' lengths in bp (bin centres)."""
+    """The chain model at the given values; ``edge_bp`` float64[B - 1] the edges' lengths in bp (bin centres); ``mass``
+    BACKGROUND's destination mass, the contig's estimate of the unexplained copy's mass."""
     return ChainModel(
         rate=float(rate),
         share=float(share),
@@ -1635,9 +1641,10 @@ def check_em_log_likelihoods(log_likelihoods, *, site_correlation: float = math.
 
 def estimate_chain(
     raw_batches, capable: np.ndarray, morgans: np.ndarray, config, *, site_correlation: float, final_likelihood: bool = False,
-    edge_bp: np.ndarray,
+    edge_bp: np.ndarray, mass: float,
 ) -> ChainModel:
-    """EM estimate of (r, share, rate) over all eligible samples of a component. ``raw_batches()`` yields (tempered label
+    """EM estimate of (r, share, rate) over all eligible samples of a component, BACKGROUND's destination mass held at
+    ``mass`` (the contig's estimate of the unexplained copy's mass, contracts.discovery.UnexplainedCopyEstimate). ``raw_batches()`` yields (tempered label
     emissions float64[n, S*S, B], eligible bool[n]) batch by batch, for every sample; it is called once per update.
 
     From the fixed starting values (PaintingParameters.initial_*), ``estimation_iterations`` updates, each an exact
@@ -1661,7 +1668,7 @@ def estimate_chain(
         share, error_rate = SHARE_BOUNDS[0], ERROR_RATE_BOUNDS[1]
     site_correlation = float(site_correlation)
     trajectory = []
-    destination = destination_law(n_labels)
+    destination = destination_law(n_labels, mass)  # BACKGROUND at the contig's unexplained copy's mass (not estimated here)
     for _ in range(int(config.estimation_iterations)):
         transition = track_transition(reset_probabilities(morgans, rate), destination)
         fidelity_edges = fidelity_table(edge_bp, share, error_rate)
@@ -1717,6 +1724,7 @@ def estimate_chain(
         site_correlation,
         trajectory,
         edge_bp=edge_bp,
+        mass=mass,
     )
     if not final_likelihood:
         return model

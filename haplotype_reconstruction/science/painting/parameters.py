@@ -9,6 +9,7 @@ import numpy as np
 from ...core.ties import noise_quantum
 from ...core.errors import SettingsError
 from ..shared.copying import COPYING_RATE, PATH_DIVISOR
+from ..shared.parameters import RELEASE_POSTERIOR
 
 # Reset-rate bounds (per Morgan), the panel-error chain's bounds (stationary error share; total rate per bp) and fixed
 # search step counts. A reached estimate bound is reported, not rejected: a share at 1e-6 indicates no support for
@@ -576,7 +577,11 @@ class PaintingParameters:
     emission_log_floor: lower bound of each site's log emission (nats).
     minimum_release_posterior: tau of the release rule; a track pair is released when the posterior probability
         that both tracks copy its unordered class pair faithfully (no panel error) is >= tau, or (stage 2) that of
-        its local allele-equivalence pair, if directly read-supported. Predeclared 10% posterior-error budget.
+        its local allele-equivalence pair, if directly read-supported. The evidence level of the release the
+        pedigree's schedules and map-scale frames and the family phase's tie boundaries read (the other internal
+        readers read the label-pair posterior, 4.36); the published calls
+        (ComponentPainting.published_status, published_view) apply the same rule at the shared release posterior
+        1 - RELEASE_ERROR.
     label_continuity_minimum_switch_gain: a row-suffix relabelling must lower
         the painted switch total by at least this many switches.
     label_continuity_maximum_loser_ratio: samples whose painted switches rise
@@ -792,9 +797,12 @@ class PaintingParameters:
         default=0.9,
         metadata={
             "provenance": (
-                "Minimum faithful-copy pair posterior (probability). The refit, pedigree and family phase read the "
-                "released labels as evidence and absorb label errors in their own models, so this is not the error "
-                "budget of a user-facing call (docs/methods/release.md): at the budget parent edges were lost."
+                "Evidence level (probability) of the release read by the pedigree's schedules and map-scale frames and "
+                "the family phase's tie boundaries, which absorb label errors in their own models (the contamination "
+                "screen, the founder refit and the pedigree's label errors read the label-pair posterior, 4.36); not "
+                "user-facing: the published calls use RELEASE_POSTERIOR (docs/methods/release.md). Moving the 4.35 "
+                "readers to the budget instead made the contamination screen flag a clean parent on one design "
+                "(correct parent edges 33 to 28) and raised phase sets 8-45 % on known truth (4.36)."
             ),
             "role": "state",
             "axes": (),
@@ -889,6 +897,9 @@ class PaintingParameters:
             raise SettingsError("read_classes must be 1, 3, 5, 7 or 9")
         if not 0.0 <= self.foreign_read_share < 1.0:
             raise SettingsError("painting.foreign_read_share must be in [0, 1)")
+        if not 0.5 <= self.minimum_release_posterior <= RELEASE_POSTERIOR:
+            # >= 1/2: one released pair per bin; <= the published level: every published call is an evidence call
+            raise SettingsError("minimum_release_posterior must be in [0.5, RELEASE_POSTERIOR]")
 
 
 __all__ = [

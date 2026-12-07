@@ -24,7 +24,7 @@ from typing import Protocol, cast
 import numpy as np
 
 from ...contracts.assembly import AssemblyProduct
-from ...contracts.discovery import DiscoveredBlock
+from ...contracts.discovery import DiscoveredBlock, UnexplainedCopyEstimate
 from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.likelihoods import CodedLikelihoods, gather_likelihoods
 from ...contracts.observations import PairArray, dense_observed
@@ -74,7 +74,9 @@ __all__ = [
 ]
 
 
-BlockSettings = tuple[SelectionParameters, DiscoveryParameters, float]
+# (selection parameters, discovery parameters, the copying rate per Morgan, the contig's estimate of the unexplained
+# copy's mass: contracts.discovery.UnexplainedCopyEstimate, from the contig's discovered blocks)
+BlockSettings = tuple[SelectionParameters, DiscoveryParameters, float, float]
 
 
 class FounderEvidence(Protocol):
@@ -448,6 +450,7 @@ def context_expansion(
     genetic_map: ChromosomeGeneticMap,
     parameters: SelectionParameters,
     *,
+    unknown_mass: float,
     outlier_rate: float,
     allele_misread: float = 0.0,
     scope: SelectionRecords | None = None,
@@ -477,6 +480,7 @@ def context_expansion(
         evidence.positions,
         genetic_map,
         parameters,
+        unknown_mass=unknown_mass,
         census_key=f"{contig}/{round_name}/refit",
         search_alleles_reversed=getattr(evidence, "search_alleles_reversed", False),
     )
@@ -541,6 +545,7 @@ class RoundState:
     index: int
     previous: tuple[BlockSelection, ...] | None
     selected_calls: tuple[tuple[np.ndarray, ...], ...]
+    unknown_mass: float  # the contig's estimate of the unexplained copy's mass (UnexplainedCopyEstimate.of(discovered))
 
 
 def _scopes(session: SelectionSession) -> tuple[SelectionRecords, ...]:
@@ -573,6 +578,7 @@ def _expand_refit(state: RoundState, assembled: AssemblyResult | AssemblyProduct
         state.evidence,
         session.genetic_map,
         session.parameters,
+        unknown_mass=state.unknown_mass,
         outlier_rate=session.outlier_rate, allele_misread=session.allele_misread,
         scope=scope,
         contig=session.contig,
@@ -600,7 +606,10 @@ def _expand_blocks(state: RoundState, proposals: Sequence[ContextProposal] | Non
     blocks = round_tasks(
         state.initial, state.index, state.previous, state.selected_calls, proposals, label=session.contig
     )
-    settings = (session.parameters, session.discovery_parameters, session.parameters.model.redraw_rate_per_morgan)
+    settings = (
+        session.parameters, session.discovery_parameters, session.parameters.model.redraw_rate_per_morgan,
+        state.unknown_mass,
+    )
     expansion = round_expansion(
         blocks,
         settings,
@@ -654,6 +663,8 @@ def _enter_round(
         index,
         previous,
         _selected_calls(scopes[:index], previous),
+        # The unexplained copy's mass every round reads: the contig's estimate from its discovered blocks.
+        UnexplainedCopyEstimate.of(discovered).mass,
     )
     if index == 0:
         return _expand_blocks(state, None)

@@ -6,7 +6,7 @@ import numpy as np
 
 from ...contracts.pedigree import PreparedChromosome, TransmissionEvidence, TransmissionRequest
 from ...core.errors import InputError
-from ...engine.cpu import CpuBudget, current_budget, thread_team
+from ...engine.cpu import current_budget, thread_team
 from ...science.pedigree import family_transmission as science
 from ...science.pedigree import junctions
 from ...science.pedigree.numerical_parameters import TRANSMISSION_SWITCH_FLOOR
@@ -14,11 +14,6 @@ from ...science.pedigree.parameters import PedigreeParameters
 from ..framework import RecordKey, ResourceRequest, Task, TaskKey
 
 PREPARED = "pedigree/prepared"
-
-
-def _mapper(width: int):
-    """Ordered map for direct callers with an explicit fixed thread budget."""
-    return CpuBudget.fixed(width).thread_map
 
 
 def _concurrent(function, items):

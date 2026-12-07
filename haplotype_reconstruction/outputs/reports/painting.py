@@ -356,7 +356,8 @@ def sample_switch_table(painting, input_ids=None):
 
 
 def contig_painting(output: str | Path, results: Results, contig: str):
-    """Publish all painting tables from the typed results report view."""
+    """Publish all painting tables from the typed results report view: the published calls (at the shared release
+    posterior, Painting.published), not the evidence release later stages read."""
     view = results.painting_report(contig)
     assert view is not None  # the writer runs after the contig's painting task published it
     return contig_part(
@@ -364,7 +365,7 @@ def contig_painting(output: str | Path, results: Results, contig: str):
         "painting",
         contig,
         painting_frames(
-            view.painting,
+            view.painting.published(),
             view.positions,
             view.observed,
             view.searches,

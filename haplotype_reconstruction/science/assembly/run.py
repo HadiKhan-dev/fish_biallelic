@@ -7,6 +7,7 @@ Method: docs/methods/assembly.md#u02. Inputs are borrowed without mutation.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -47,6 +48,9 @@ class AssemblyInputs:
     # The posterior at which local selection releases an allele (its PathReleaseParameters.min_call_probability):
     # assembly reads the panels' stored posterior at this level (science.assembly.prepared.read_alleles).
     release_level: float = field(kw_only=True)
+    # The fit that calibrated the panels' posterior (science.shared.calibration.CalibrationFit.summary), recorded in
+    # the completion summary; None when the panels were not calibrated (a direct caller).
+    calibration: Mapping[str, Any] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)

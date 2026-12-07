@@ -65,12 +65,21 @@ def run(
     selected = None if request is None else reader.read(request, contig)
     if request is None or selected is None:
         raise SettingsError(f"{contig}: assembly needs published selection round {previous}")
-    evidence_request, evidence, _, source = _chain_evidence(reader, store, contig)
+    evidence_request, evidence, founder, source = _chain_evidence(reader, store, contig)
     # the posterior level at which assembly reads a founder allele of a local panel: local selection's release level
     # (science.assembly.prepared); one value for the role's prepared panels and its correction's objective sites
     release_level = float(resolved.parameters.local_selection.release.min_call_probability)
     from ...engine.cpu import spare_threads, thread_team
     from ...science.assembly.evidence import DEPTH_ROWS
+    from ..inputs.calibration import calibrated_panels
+
+    # The selected panels' posterior calibrated against held-out carriers and failed sites, one fit for the contig's
+    # panels of this round (science.shared.calibration): every likelihood of assembly reads the calibrated P(ALT);
+    # local selection's released calls are unchanged. The fit is recorded in the role's completion summary.
+    selected, calibration = calibrated_panels(
+        store, reader.manifest, contig, selected, founder, threads=spare_threads(max(1, len(selected))),
+        label="" if context is None else f" context {context}",
+    )
 
     # The views are built in this serial chain step, which the contig's other work waits for: the task's CPUs plus
     # its lane's idle ones.
@@ -113,6 +122,7 @@ def run(
             tuple(selected), view, working_maps(store, reader.manifest, maps).for_contig(contig),
             search_alleles_reversed=evidence.search_alleles_reversed,
             release_level=release_level,
+            calibration=calibration.summary(),
         ),
         resolved.parameters.assembly,
         Role.FINAL if context is None else Role.CONTEXT,

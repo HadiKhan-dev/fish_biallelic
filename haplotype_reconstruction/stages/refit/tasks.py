@@ -167,10 +167,13 @@ def histogram_run(root: str, contig: str, resolved: ResolvedConfiguration, *, te
     file = store.contig(contig)
     with claim(file, request.key, request.identity, blocking=False) as needed:
         if needed:
+            from ..painting import calibration_records
             painting = required_product(reader, painting_records, "painting", contig)
             evidence = required_dense_evidence(reader, contig)
+            # the carrier masses read the painting's emission law (the calibration's held-out redraw law), as the refit
+            cohort = calibration_records.reference_law(store, reader.manifest, contig, evidence.loo_frequencies)
             histogram = chromosome_histogram(painting, evidence, resolved.parameters.founder_refit,
-                                             records.site_miss(store, reader.manifest, contig))
+                                             records.site_miss(store, reader.manifest, contig), emission_cohort=cohort)
             publish(file, request.key, request.identity, dict(schema=records.SCHEMA, histogram=histogram))
     return request.identity
 
@@ -192,10 +195,11 @@ def _read_model(reader, manifest, contig, n_samples):
 
 def miss_profile_run(root: str, contig: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
     """The contig's site allele-loss profile (science.refit.miss.site_profiles) after its painting: the sites' class
-    profiles on read counts with each site's leave-one-site-out carriers, which the fine painting's decode computed
-    (painting.held_out; ComponentPainting.held_out_labels)."""
-    from ...science.refit.miss import CountLaw, held_out_carriers, site_profiles
+    profiles on read counts with the refit's posterior carriers, each cell weighted by its held-out pair mass
+    (science.refit.miss.posterior_carriers)."""
+    from ...science.refit.miss import CountLaw, posterior_carriers, site_profiles
     from ..evidence import records as evidence_records
+    from ..painting import calibration_records
     from ..painting import records as painting_records
 
     reader, store = task_inputs(root)
@@ -212,7 +216,9 @@ def miss_profile_run(root: str, contig: str, resolved: ResolvedConfiguration, *,
             model = _read_model(reader, manifest, contig, len(evidence.sample_ids))
             error, heterozygote = model.error_and_heterozygote()
             wall, cpu = time.perf_counter(), time.process_time()
-            carriers = held_out_carriers(painting)
+            # the carrier masses read the painting's emission law (the calibration's held-out redraw law), as the refit
+            carriers = posterior_carriers(painting, evidence, calibration_records.reference_law(
+                store, manifest, contig, evidence.loo_frequencies))
             inverse = model.heterozygote_inverse_concentration
             law = CountLaw(painting, evidence, error, heterozygote, inverse, None, None)
             profiles = site_profiles(painting, carriers, evidence, error, heterozygote, inverse, law=law)

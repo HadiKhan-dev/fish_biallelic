@@ -60,7 +60,7 @@ from .moves import (
     soft_births,
 )
 from .panel import FixedKSolution, deduplicate, known_content_key, solution_tie_mask, unknown_alleles, whole_class_cut
-from ..shared.misfit import cohort_law, site_frequency
+from ..shared.misfit import cohort_law, site_frequency, start_copy_mass
 from .parameters import DiscoveryParameters, SearchParameters
 from .residual_births import ResidualInputs
 
@@ -418,9 +418,12 @@ class SearchState:
         self.quanta = BlockQuanta.for_scale(block_scale(likelihood, observed, self.cohort))
         self.counter = TieCounter()
         self.content = lambda solution: solution.key
+        # The unexplained copy's mass: discovery runs before the contig's estimate exists and starts from 1 / (2N)
+        # (science.shared.misfit.start_copy_mass; N, the block's samples).
+        self.unknown_copy_mass = start_copy_mass(likelihood.shape[0])
         self.workspace = prepare_workspace(
             likelihood, observed, config.model, self.quanta, bin_reset=bin_reset, cohort=self.cohort, reverse=reverse,
-            threads=threads,
+            threads=threads, unknown_copy_mass=self.unknown_copy_mass,
         )
         self.growth = growth_inputs(likelihood, observed, self.counter, reverse=reverse, keep=keep)
         self.residual_inputs = ResidualInputs(likelihood, observed, reverse=reverse, keep=keep, diagnostics=diagnostics)
@@ -431,7 +434,7 @@ class SearchState:
             observed if every else observed[self.active],
             uniform_intervals(likelihood.shape[1], bin_reset, config.model.snps_per_bin) if intervals is None
             else intervals,
-            config.model.unknown_copy_mass,
+            self.unknown_copy_mass,
             cohort=self.cohort if every else self.cohort[self.active],
             site_frequency=site_frequency(self.cohort),
             threads=threads,

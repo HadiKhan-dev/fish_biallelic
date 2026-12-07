@@ -1,6 +1,6 @@
 """Founder sharing of every sample pair (PR20), computed from a run's published paintings.
 
-A view over the public Results methods: the painting is read through its stage request (its released calls, without
+A view over the public Results methods: the painting is read through its stage request (its published calls, without
 panels or the emission cache) and counted by contracts.pair_sharing. Results never opens input files, so the caller
 supplies the run's configured maps; each used contig's map must have the identity the run bound. Lengths are measured
 on the run's working map: the configured maps, or, when ``[genetic_map] rate_estimate = "adopt"`` adopted the
@@ -26,9 +26,10 @@ __all__ = ["painting_calls", "pair_sharing", "working_maps"]
 
 
 def painting_calls(results: Results, contig: str) -> Painting | None:
-    """The contig's released painting calls (no panels, no emission cache); None before painting publishes."""
+    """The contig's published painting calls (Painting.published: the release at the shared release posterior; no
+    panels, no emission cache); None before painting publishes."""
     request = results.stage_request("painting", contig)
-    return None if request is None else results.read(request, contig)
+    return None if request is None else results.read(request, contig).published()
 
 
 def working_maps(results: Results, genetic_maps: GeneticMapSet) -> GeneticMapSet:

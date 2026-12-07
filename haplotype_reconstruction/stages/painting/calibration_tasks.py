@@ -48,6 +48,7 @@ def _fit(root, contig, resolved, maps, cores, function, *, allele_misread=0.0, r
     ``cores`` sets the requested sample batch. The scheduler controls the kernel team.
     """
     from ..assembly import records as assembly_records
+    from ..discovery import records as discovery_records
     from ..evidence import records as evidence_records
     from ..relatedness.working_map import working_maps
     from .tasks import read_evidence, windowed_emissions, _at_batch_boundary
@@ -75,6 +76,8 @@ def _fit(root, contig, resolved, maps, cores, function, *, allele_misread=0.0, r
         )
         if function in (science.divisor_unit, science.divisor_scores):
             options["allele_misread"] = allele_misread
+        # BACKGROUND's mass in every model fit: the contig's estimate of the unexplained copy's mass (as the painting)
+        options["copy_mass"] = discovery_records.copy_mass(store, manifest, contig).mass
         value = function(
             panels,
             source,

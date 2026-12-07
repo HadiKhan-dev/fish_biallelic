@@ -95,6 +95,7 @@ Each carried core or accretion unit has one section. The [accretion register](..
 - [DI27](discovery.md#di27) — Core
 - [DI28](discovery.md#di28) — Core
 - [DI29](discovery.md#di29) — Accretion
+- [DI30](discovery.md#di30) — Core
 
 ## [Local panel selection](selection.md)
 

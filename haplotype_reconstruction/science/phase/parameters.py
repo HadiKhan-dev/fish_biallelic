@@ -58,22 +58,23 @@ class PhaseParameters:
         mask, requiring as strong support for uncertain origin as for calling a copy source.
       set_posterior: a gauge sample's phase set continues while the orientation of its alleles, given the set's
         anchor, stays at or above this value at its heterozygous bins (the median over a bin's witness sites, those
-        confidently heterozygous under the set statistic's site model that the labels alone do not make confidently
-        homozygous, of max(P01, P10) / (P01 + P10), release.py); uncertainty about which labels it carries does not
-        break a set. The shared release posterior; the statistic is a median of per-site orientation
-        certainties, a decision statistic, not a calibrated probability that a whole set or a continuation is right
-        (longer sets still carry an upstream identity error over more sites). The set statistic uses its own site
-        model, set_site_deviation against a uniform genotype.
-      set_site_deviation: the set statistic's departure (each homologue departs with e = 1 - sqrt(1 - d) to an
-        allele drawn with probability 1/2), 4.20's working value. It has two jobs: a label pair whose panel alleles cannot produce the reads
-        keeps a 50/50 orientation instead of dropping out of the statistic (with no departure, label uncertainty
-        vanishes exactly where the reads contradict it, and such near-ties released long switches; a site that the
-        labels alone make confidently homozygous is heterozygous only through the departure and is not a witness,
-        release.py), and the certainty it gives an ideal heterozygous witness (reads (0, 1, 0)),
-        R / (R + (e/2)^2) with R = a^2 t + (a + e/2)^2 - a^2, a = 1 - e, t = (1 - m)^2 + m^2 (validate_set_posterior),
-        must lie above set_posterior, so such a site never ends a set by itself, while near-ties decided by the label
-        prior still do. The check is a guard that an ideal witness can pass; a site with other reads can be more or
-        less certain.
+        confidently heterozygous under the set statistic's site model, of max(P01, P10) / (P01 + P10), release.py);
+        uncertainty about which labels it carries does not break a set. The shared release posterior; the statistic
+        is a median of per-site orientation certainties, a decision statistic, not a calibrated probability that a
+        whole set or a continuation is right (longer sets still carry an upstream identity error over more sites).
+        The set statistic reads the release's site model with no departure: the label pair, its panel-allele flips
+        and the run's misread channel (release.py). Derivation: a departure (eps above) moves one homologue off its
+        label at one site, so it carries no evidence about which homologue carries which label, the frame a set
+        continues; an isolated departure is absorbed by the median over the bin's witness sites, and the per-site
+        phase calls keep it (phase_posterior). A fully determined heterozygous witness (one label pair, no flip) then
+        has certainty exactly 1 for every misread rate, and the statistic falls below this value only through the
+        label-pair posterior and the panel-allele flips. A departure inside the statistic double-counts the median's
+        robustness: on the 4.35 benchmark (30 simulated designs, two contigs each) the run's own eps there added 5.7 %
+        phase sets (k16b, eps 0.0087: +83 %) and removed no switch, while no departure gives 1.5 % fewer sets than 4.20's
+        working 0.001 against a uniform genotype, with the same switches and long switches (767, 48) and no more
+        continuations across a true switch (86 vs 90; lab436 f_set). 4.20 kept that departure so that a label pair
+        whose alleles cannot produce the reads entered at 50/50 instead of dropping out, against near-ties released
+        as long switches; the benchmark shows no such switch without it.
         Phase sets also break at junction candidates for samples carrying both labels unless a parental homologue
         pins them, and, for samples without a linked parent, at painting tie boundaries (release.py); a sample with
         children keeps a tie break only where its children-anchored orientation certainty (the same statistic) at
@@ -188,16 +189,6 @@ class PhaseParameters:
             "units": "probability",
         },
     )
-    set_site_deviation: float = field(
-        default=0.001,
-        metadata={
-            "provenance": (
-                "4.20's working site departure against a uniform genotype, kept for the phase-set statistic only "
-                "(4.21 D3: the run's outlier rate capped every common heterozygote below set_posterior)."
-            ),
-            "units": "probability",
-        },
-    )
     site_error_rates: tuple[float, ...] = field(
         default=(2.0**-10, 2.0**-9, 2.0**-8, 2.0**-7, 2.0**-6, 2.0**-5, 2.0**-4, 2.0**-3),
         metadata={
@@ -243,30 +234,10 @@ class PhaseParameters:
                 raise SettingsError(f"family_phase.{name} must lie strictly between 0.5 and 1")
         if self.set_posterior < self.phase_posterior:
             raise SettingsError("family_phase.set_posterior must be at least phase_posterior")
-        if not 0 < self.set_site_deviation < 0.5:
-            raise SettingsError("family_phase.set_site_deviation must lie strictly between 0 and 0.5")
         if not self.junction_pin_nats > 0:
             raise SettingsError("family_phase.junction_pin_nats must be positive")
         if not self.gain_quantum > 0 or not self.tie_quantum >= 0:
             raise SettingsError("family_phase quanta must be positive")
-
-    def validate_set_posterior(self, allele_misread: float) -> None:
-        """Check the witness threshold under the run's observation channel."""
-        deviation = self.set_site_deviation
-        het_likelihood = (1 - allele_misread) ** 2 + allele_misread**2
-        # The site model (release_kernels.site_posteriors) at a fully determined heterozygote under the set model's
-        # uniform genotype law: each homologue departs with e = 1 - sqrt(1 - deviation) to an allele drawn with
-        # probability 1/2; the right order has a^2 t + (a + e/2)^2 - a^2, the wrong order (e/2)^2 (two departures).
-        e = 1.0 - (1.0 - deviation) ** 0.5
-        a = 1.0 - e
-        right = a * a * het_likelihood + (a + e / 2) ** 2 - a * a
-        ceiling = right / (right + (e / 2) ** 2)
-        if not self.set_posterior < ceiling:
-            raise SettingsError(
-                f"family_phase.set_posterior {self.set_posterior} must lie below {ceiling:.12g}, the orientation "
-                f"certainty of a fully determined heterozygous site at set_site_deviation {deviation} "
-                f"and allele_misread {allele_misread}"
-            )
 
     def protected_for(self, contig):
         """Closed bp intervals of ``contig`` where meiosis chains reset (reference-order breakpoints)."""

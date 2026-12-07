@@ -250,16 +250,6 @@ class ScoringNumerics:
         },
     )
 
-    pair_null_relative_guard: float = field(
-        default=1e-12,
-        metadata={
-            "provenance": (
-                "PS15; dimensionless relative padding 1e-12 inflates null-row maxima for conservative pair "
-                "bounds."
-            ),
-        },
-    )
-
     exclusion_tiny: float = field(
         default=1e-300,
         metadata={
@@ -300,5 +290,4 @@ SELECTIVE_UPPER_STATE_FACTOR = SCORING_NUMERICS.selective_upper_state_factor
 SELECTIVE_BOUND_ULPS = SCORING_NUMERICS.selective_bound_ulps
 SELECTIVE_SUM_ULPS = SCORING_NUMERICS.selective_sum_ulps
 SELECTIVE_FRONTIER_ULPS = SCORING_NUMERICS.selective_frontier_ulps
-PAIR_NULL_RELATIVE_GUARD = SCORING_NUMERICS.pair_null_relative_guard
 EXCLUSION_TINY = SCORING_NUMERICS.exclusion_tiny

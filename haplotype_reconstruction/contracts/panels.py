@@ -36,8 +36,6 @@ __all__ = [
     "LocalPanel",
     "PartnerChange",
     "ComponentPanels",
-    "PreparedPanels",
-    "FounderComponents",
     "materialise_one",
     "materialise",
     "materialise_released",
@@ -47,8 +45,6 @@ __all__ = [
     "unknown_copy_mass",
     "SITE_FOUNDER_FIELDS",
     "SPAN_FOUNDER_FIELDS",
-    "REASON",
-    "METHOD",
 ]
 
 
@@ -286,8 +282,6 @@ class ComponentPanel:
 
 
 ComponentPanels = tuple[ComponentPanel, ...]
-PreparedPanels = tuple[PreparedPanel, ...]
-FounderComponents = tuple[FounderComponent, ...]
 
 # Founder-axis arrays of a ComponentPanel, by axis layout: per site (K, L) or per span (K, B).
 SITE_FOUNDER_FIELDS = ("released", "inference", "alt_probability", "support")
@@ -426,10 +420,6 @@ def unknown_copy_mass(unknown_slots: np.ndarray, has_depth: np.ndarray) -> float
     depth over their 2 copies each (0 when no sample has depth)."""
     has_depth = np.asarray(has_depth, dtype=bool)
     return float(np.asarray(unknown_slots)[has_depth].sum() / max(2 * int(has_depth.sum()), 1))
-
-
-REASON = "local_duplicate_partner_change"
-METHOD = "duplicate-partner-v1"
 
 
 @dataclass(frozen=True)

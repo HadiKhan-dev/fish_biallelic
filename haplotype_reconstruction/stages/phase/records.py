@@ -149,6 +149,8 @@ def canonical_component_inputs(
         sample_ids=sample_ids,
         panel_inference=painted.panel.inference,
         paths=painted.paths,
+        pair_states=painted.pair_states,
+        pair_masses=painted.pair_masses,
     )
     fitted = PhaseRefit(source, panel.inference, *chromosome_prior_counts([c.inference for c in refit.components]))
     phase_map = PhaseMap(

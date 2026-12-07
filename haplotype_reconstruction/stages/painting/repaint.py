@@ -158,6 +158,10 @@ def run(
             )
             # 4.34: the observation law from the refit on reads the run's site allele-loss rates (science.refit.miss)
             site_miss = refit_records.site_miss(store, reader.manifest, contig)
+            # BACKGROUND's mass: the contig's estimate of the unexplained copy's mass, as the fine painting's
+            from ..discovery import records as discovery_records
+
+            copy_mass = discovery_records.copy_mass(store, reader.manifest, contig).mass
 
             def compute(source: ContigEvidence | WindowEvidence, corrected_rows: tuple[int, ...] = ()) -> Painting:
                 if source.payload_identity != payload_identity:
@@ -190,6 +194,7 @@ def run(
                     robustness_epsilon=calibration["robustness_epsilon"], allele_misread=calibration["allele_misread"],
                     site_correlation=calibration["path_correlation"],
                     confidence_correlation=calibration["confidence_correlation"],
+                    copy_mass=copy_mass,
                 )
 
             from . import contamination as contamination_stage

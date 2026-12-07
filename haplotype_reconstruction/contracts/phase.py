@@ -137,6 +137,15 @@ class PhasePainting:
     paths: np.ndarray | None = record_field(
         "call", axes=("N", "2", "M"), units="1", dtype="int8", default=None, kw_only=True
     )
+    # The painting's label posterior (ComponentPainting.pair_states / pair_masses, 4.36): the PAIR_MASS_TOP largest
+    # faithful unordered state pairs and their masses per sample and bin. Local-phase withholding and the site-error
+    # fit read them instead of a release level; None (hand-built inputs): the released tracks.
+    pair_states: np.ndarray | None = record_field(
+        "state", axes=("N", "M", "P", "2"), units="1", dtype="uint8", default=None, kw_only=True
+    )
+    pair_masses: np.ndarray | None = record_field(
+        "state", axes=("N", "M", "P"), units="probability", dtype="float32", default=None, kw_only=True
+    )
 
 
 @dataclass(frozen=True)

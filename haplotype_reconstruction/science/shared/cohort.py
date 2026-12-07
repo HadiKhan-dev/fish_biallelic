@@ -166,11 +166,6 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
     return full_caps, loo_caps, loo_fits
 
 
-def _fit_sites(likelihoods, observed, prior, iterations, tolerance, out):
-    """The full-cohort EM, also used by the brute-force leave-one-out reference."""
-    _fit_window(likelihoods, observed, prior, iterations, tolerance, out, None)
-
-
 def _frequencies(likelihoods, observed, n_sites, excluded, map_work, loo, diagnostics=None):
     keep = None if excluded is None or not np.any(excluded) else ~np.asarray(excluded, dtype=np.bool_)
     width = likelihood_window_sites(likelihoods) if not isinstance(likelihoods, np.ndarray) else 4096
@@ -198,11 +193,6 @@ def _frequencies(likelihoods, observed, n_sites, excluded, map_work, loo, diagno
     if diagnostics is not None:
         diagnostics.update(full_fits=n_sites, loo_fits=loo_fits, full_em_capped=full_caps, loo_em_capped=loo_caps)
     return full
-
-
-def cohort_genotype_frequencies(likelihoods, observed, n_sites: int, *, excluded=None, map_work=map) -> np.ndarray:
-    """Full-cohort float64[L, 3] genotype law, used by reference comparisons."""
-    return _frequencies(likelihoods, observed, n_sites, excluded, map_work, None)
 
 
 def leave_one_out_frequencies(

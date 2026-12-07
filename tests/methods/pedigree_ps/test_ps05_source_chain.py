@@ -33,7 +33,7 @@ def _laws(seed, states, bins, unavailable=(), *, class_symmetric=False):
         from haplotype_reconstruction.contracts.pedigree import HammingTransition
         from haplotype_reconstruction.science.painting.transitions import destination_law
 
-        transition = HammingTransition(transition.reset, destination_law(states))
+        transition = HammingTransition(transition.reset, destination_law(states, 0.01))  # a fixture mass
     selector = rng.uniform(0.01, 0.3, size=bins - 1)
     named = rng.integers(0, 2, size=(states - 1, int(sizes.sum()))).astype(np.int8)
     gl = B.genotype_likelihoods(rng, n, int(sizes.sum()))

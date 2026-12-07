@@ -4,9 +4,10 @@ tie_boundaries finds the marker boundaries where the painting's track order was 
 sample whose order is not anchored by a linked parent or by enough children
 releases its phase sets broken there. Inside an abstention gap whose cross-gap orientation is supported (both flanks
 released and distinguishable, a strict ordered continuation, both phase solves agreeing; guarded_gaps) the scan reads
-the painting's decoded classes instead of the abstention. Coverage is the span of every component in which a sample
-was painted (eligible); recombination decodes meioses inside coverage only. A component without painted sites uses
-EMPTY_COMPONENT_BIN_SITES-site bins over its panel positions.
+the painting's decoded classes instead of the abstention. paint_parity gives the painting's allele order at phased
+heterozygotes from its label posterior (local-phase withholding, 4.36). Coverage is the span of every component in
+which a sample was painted (eligible); recombination decodes meioses inside coverage only. A component without painted
+sites uses EMPTY_COMPONENT_BIN_SITES-site bins over its panel positions.
 """
 
 from __future__ import annotations
@@ -76,6 +77,43 @@ def _decoded_releases(painted):
         status[state] = TrackStatus.SINGLETON_NAMED if len(rows) == 1 else TrackStatus.POOLED_EQUIVALENCE
         labels[state] = rows[0] if len(rows) == 1 else -1
     return tuple(sets), status, labels, members
+
+
+def paint_parity(painted, sample, calls, undetermined, site_bin, panel_cols, state_alleles):
+    """int8 [L_r]: at each phased heterozygote of ``calls`` (int8 [L_r, 2]; ``undetermined`` bool [L_r]) the allele
+    order the painting gives it relative to the call, 1 where the painting's track 0 carries the call's second allele,
+    0 where it carries the first, -1 where the painting gives no order (local-phase withholding, FP20; 4.36).
+
+    The painting's label posterior instead of its release: each stored top faithful pair {x, y} of the site's bin
+    (pair_states / pair_masses) is placed on the decoded tracks (``paths``) by the order that keeps more of the decoded
+    pair (an equal count leaves it unplaced), and is comparable where its two placed states' alleles (``state_alleles``
+    int8 [S, L_c], the common allele of a state's rows, -1 unknown; columns ``panel_cols``) are known and differ. The
+    site takes the order that carries a strict majority of the bin's whole posterior mass; unplaced and incomparable
+    pairs and the remainder (1 - the stored top masses) carry no order and count against both. Products without the
+    pair masses read the released singleton tracks. O(L_r P).
+    """
+    g0, g1 = np.asarray(calls).T
+    phased = (g0 >= 0) & (g1 >= 0) & (g0 != g1) & ~np.asarray(undetermined)
+    if getattr(painted, "paths", None) is None or getattr(painted, "pair_masses", None) is None:
+        singleton = np.asarray([rows[0] if len(rows) == 1 else -1 for rows in painted.member_sets], dtype=np.intp)
+        a, b = singleton[np.asarray(painted.member_ids[sample])][:, site_bin]
+        a0, a1 = painted.panel_inference[a, panel_cols], painted.panel_inference[b, panel_cols]
+        comparable = phased & (a >= 0) & (b >= 0) & (a0 >= 0) & (a1 >= 0) & (a0 != a1)
+        return np.where(comparable, (a0 != g0).astype(np.int8), np.int8(-1))
+    d0, d1 = (np.asarray(painted.paths[sample, track], dtype=np.int64)[site_bin][:, None] for track in (0, 1))
+    pairs = np.asarray(painted.pair_states[sample], dtype=np.int64)[site_bin]
+    masses = np.asarray(painted.pair_masses[sample], dtype=np.float64)[site_bin]
+    x, y = pairs[..., 0], pairs[..., 1]
+    direct = (x == d0).astype(np.int8) + (y == d1)
+    swapped = (y == d0).astype(np.int8) + (x == d1)
+    first, second = np.where(direct > swapped, x, y), np.where(direct > swapped, y, x)
+    columns = np.asarray(panel_cols, dtype=np.int64)[:, None]
+    a0, a1 = state_alleles[first, columns], state_alleles[second, columns]
+    comparable = (direct != swapped) & (a0 >= 0) & (a1 >= 0) & (a0 != a1)
+    second_first = np.where(comparable & (a0 != g0[:, None]), masses, 0.0).sum(axis=1)
+    first_first = np.where(comparable & (a0 == g0[:, None]), masses, 0.0).sum(axis=1)
+    parity = np.where(second_first > 0.5, np.int8(1), np.where(first_first > 0.5, np.int8(0), np.int8(-1)))
+    return np.where(phased, parity, np.int8(-1)).astype(np.int8)
 
 
 def _require_solves(painted, solves):
@@ -282,4 +320,7 @@ def coverage(painting, positions, samples):
     return np.asarray(ranges, dtype=np.int64).reshape(-1, 2), np.asarray(offsets, dtype=np.int64)
 
 
-__all__ = ["PaintedChunk", "component_bin_edges", "guarded_gaps", "tie_boundaries", "tie_break_bins", "coverage"]
+__all__ = [
+    "PaintedChunk", "component_bin_edges", "guarded_gaps", "paint_parity", "tie_boundaries", "tie_break_bins",
+    "coverage",
+]

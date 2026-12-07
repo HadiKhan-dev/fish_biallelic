@@ -13,8 +13,6 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from ..shared.parameters import UNEXPLAINED_COPY_MASS
-
 import numpy as np
 
 from ...core.ties import tie_quantum
@@ -24,8 +22,11 @@ from ...core.ties import tie_quantum
 class FixedKModelParameters:
     """The hard fixed-K factorisation H (K binary rows) x A (each sample's unordered row pair).
 
-    unknown_copy_mass: the stationary probability that a copy is unexplained (w): a state pays
-        PATH_DIVISOR x log((1 - w) / (K w)) per unknown copy where it begins.
+    The unexplained copy's mass w (a state pays PATH_DIVISOR x log((1 - w) / (K w)) per unknown copy where it begins)
+    is no setting: discovery runs before the contig's estimate exists and starts from 1 / (2N) for a cohort of N
+    samples (science.shared.misfit.start_copy_mass), one copy among the cohort's 2N homologues; its fits supply the
+    estimate the later stages read (contracts.discovery.UnexplainedCopyEstimate). The MAP unknown share a fit returns
+    moves by at most 40 % over w from 0.001 to 0.02 (lab436 d_proc), so the start does not decide the estimate.
     snps_per_bin: sites per bin of the switching Viterbi cost (one bin per site when a block has
         at most this many discovery sites).
     A switch of a sample's diploid state between adjacent bins costs the copying process's cost of a change at the
@@ -33,16 +34,6 @@ class FixedKModelParameters:
     max_iterations: coordinate-descent iterations (A step + H step) per fit.
     """
 
-    unknown_copy_mass: float = field(
-        default=UNEXPLAINED_COPY_MASS,
-        metadata={
-            "units": "probability per copy",
-            "provenance": (
-                "The run's mass of an unexplained copy (science.shared.parameters.UNEXPLAINED_COPY_MASS): a state "
-                "pays the copy's prior odds against a row where it begins (fixed_k.workspace.unknown_entry)."
-            ),
-        },
-    )
     snps_per_bin: int = field(
         default=10,
         metadata={

@@ -46,7 +46,6 @@ from .material_parameters import MaterialParameters
 __all__ = ["MapScaleFit", "fit", "estimate_record", "route_of", "consistency", "joint_interval", "unit_segments"]
 
 _PER_BP = 1e-8  # cM/Mb to Morgans per bp
-_FILE_SCALE = 1e6  # file-map coordinates as pseudo-bp: 1 cM -> 1e6, so a "rate" of 1 cM/Mb is the file map itself
 
 
 @dataclass(frozen=True)

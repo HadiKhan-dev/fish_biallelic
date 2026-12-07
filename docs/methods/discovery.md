@@ -38,7 +38,7 @@ Enumerate unordered known-row pairs, a known row with one unknown copy, then two
 
 Implementation: [science/discovery/api.py](../../haplotype_reconstruction/science/discovery/api.py), [science/discovery/fixed_k/workspace.py](../../haplotype_reconstruction/science/discovery/fixed_k/workspace.py).
 
-Parameters by name: `unknown_copy_mass`, `snps_per_bin`, `release`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `snps_per_bin`, `release`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -49,9 +49,9 @@ Find the minimum whole-block state cost and retain every state within the inclus
 
 Implementation: [science/discovery/fixed_k/assign.py](../../haplotype_reconstruction/science/discovery/fixed_k/assign.py), [science/discovery/fixed_k/fit.py](../../haplotype_reconstruction/science/discovery/fixed_k/fit.py).
 
-A change of a sample's diploid state between adjacent bins costs the [copying process](genetic_map.md#cp01)'s cost of a change across the block's typical gap between bins on the working map, a copy choosing among the K rows and the unknown copy, times the path divisor. One penalty is charged per change of the unordered pair, whether one copy changes or both, and the unknown copy counts as one more label: approximations of the per-homologue model. A state besides pays the prior odds of an unknown copy against one of the K rows, log((1 - w) / (K w)) at the copy's mass w, times the path divisor, for each unknown copy it holds at the first bin and, at a change, for each unknown copy beyond those of the state it comes from (an unknown copy that continues through a change of the other copy pays nothing again). This is a path penalty derived from w, not the stationary per-copy process: the diploid change is one charge, and the odds are clipped at zero, which never binds while w < 1/(K + 1) (w = 0.01, K up to 30). The observation pilot, which runs before relatedness, prices its blocks on the configured map; its strict fits use these costs, and its decode, which estimates the outlier rate, charges the copying cost and the unknown copy's odds without the path divisor.
+A change of a sample's diploid state between adjacent bins costs the [copying process](genetic_map.md#cp01)'s cost of a change across the block's typical gap between bins on the working map, a copy choosing among the K rows and the unknown copy, times the path divisor. One penalty is charged per change of the unordered pair, whether one copy changes or both, and the unknown copy counts as one more label: approximations of the per-homologue model. A state besides pays the prior odds of an unknown copy against one of the K rows, log((1 - w) / (K w)) at the copy's mass w, times the path divisor, for each unknown copy it holds at the first bin and, at a change, for each unknown copy beyond those of the state it comes from (an unknown copy that continues through a change of the other copy pays nothing again). This is a path penalty derived from w, not the stationary per-copy process: the diploid change is one charge. The odds are not clipped: once w > 1/(K + 1) the unknown copy is the likelier label and its odds are a credit, the same prior read the other way. Discovery runs before the contig's estimate of w exists ([ux01](observation.md#ux01)) and fits at its start, w = 1/(2N) for a cohort of N samples (one copy among its 2N homologues; below 1/(K + 1) whenever 2N > K + 1, so its odds stay a charge); its fits supply the estimate local selection and the painting read. Local selection's bank refits use these fits at that estimate, which can pass 1/(K + 1) at large K (1/31 = 0.032 at K = 30). The observation pilot, which runs before relatedness, prices its blocks on the configured map; its strict fits use these costs, and its decode, which estimates the outlier rate, charges the copying cost and the unknown copy's odds without the path divisor.
 
-Parameters by name: `snps_per_bin`, `unknown_copy_mass`, `COPYING_RATE`, `PATH_DIVISOR`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `snps_per_bin`, `COPYING_RATE`, `PATH_DIVISOR`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N K² B) state comparisons on binned evidence; B is determined by the named binning parameter.
 
@@ -121,7 +121,7 @@ Known-truth check (lab431, E2; 13 simulated designs, 13,197 discovery blocks of 
 
 Implementation: [science/discovery/marginal.py](../../haplotype_reconstruction/science/discovery/marginal.py), [science/discovery/search.py](../../haplotype_reconstruction/science/discovery/search.py), [science/shared/copying_model.py](../../haplotype_reconstruction/science/shared/copying_model.py).
 
-Parameters by name: `unknown_copy_mass` (the model's), `COPYING_RATE`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `COPYING_RATE` (the unexplained copy's mass is discovery's start, 1/(2N): [di04](#di04)). Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L S²) per scored panel (one forward pass, S = K + 1 copying states), independent candidates in parallel.
 
@@ -310,7 +310,7 @@ Cost and scope: O(K L x memberships per founder); O(N L); O(N K L). These terms 
 <a id="di27"></a>
 ## di27 Block product: latent, latent_unknown, tied alternatives, shared calls, unknown_mass
 
-Keep the latent representative separately from released calls and unknown-copy mass. Form shared calls across the winning same-count alternatives, retaining known-content alternatives only where distinct. A tied fit can therefore have no distinct released alternative while its search ambiguity flag remains true.
+Keep the latent representative separately from released calls and unknown-copy mass. The block also stores its counts: the selected panel's unknown copies (the samples' MAP unknown-copy counts) among the 2 copies of every sample with an observed discovery site (0 and 0 for a block without a selected panel), beside the panel in its published record, so that the contig's estimate of the unexplained copy's mass ([ux01](observation.md#ux01)) is read without decoding the panels. Form shared calls across the winning same-count alternatives, retaining known-content alternatives only where distinct. A tied fit can therefore have no distinct released alternative while its search ambiguity flag remains true.
 
 Implementation: [science/discovery/release.py](../../haplotype_reconstruction/science/discovery/release.py).
 
@@ -341,6 +341,79 @@ Implementation: [science/discovery/__init__.py](../../haplotype_reconstruction/s
 Parameters: supplied typed inputs and the stage’s [parameter record](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md). This unit has no additional independent setting.
 
 Cost and scope: Constant work for a disabled event; enabled recording grows with emitted counters/events.
+
+<a id="di30"></a>
+## di30 Calibration of the search posterior
+
+Local selection's posterior P(ALT) of a founder allele (discovery's and selection's release kernel reads the summed
+log-likelihood ratios of the allele's informative carriers as log odds) is overconfident on known truth: carriers
+that are not what the search assigned (a chimeric row, a wrong state, a contaminated read set) add ratios that are not
+independent evidence, and a site can lie outside the panel's model altogether. The posterior is therefore calibrated
+from the panels' own data, without truth, at the first contig-level step after local selection: the input of every
+assembly role (the context roles read the initial and first rounds' panels, the final role the last round's). Every
+likelihood of assembly reads the calibrated posterior: the prepared panels' allele reading at the release level, their
+stored probabilities, and the read-sharing correction's objective sites. Local selection's released calls and its
+stored product are unchanged; what the context refit reads changes only through the context assembly's components.
+
+The calibration has two terms, fitted once per contig and round on the round's panels.
+
+- Held-out carriers (the confidence map). Each sample takes its best diploid state given the panel's MAP rows: a row
+  pair, a row and an unexplained copy (the cohort law, [ux01](observation.md#ux01)), or two unexplained copies, an
+  unexplained copy paying the entry cost `PATH_DIVISOR` x log((1 - w) / (K w)) (unclipped, as discovery's fit) for
+  the contig's estimated mass w. A carrier's ratio d = log L(ALT) - log L(REF) holds its partner's allele fixed (an unexplained partner draws
+  from the cell's cohort frequency; a homozygous state compares the two homozygotes); only ratios beyond the release
+  kernel's cell tie count. Each informative carrier is held out: with E_-n the rest of the cell's evidence and
+  a = d sign(E_-n), the probability h that the rest favours the right allele maximises
+  sum [log(1 - h) + log(1 + e^(logit h + a))] over the carriers of each bin of |E_-n| (the two-point mixture whose
+  likelihood ratio between a right and a wrong rest is e^a). The map is the isotonic maximum-likelihood fit,
+  non-decreasing in |E_-n|: adjacent bins that violate the order are pooled and re-maximised on their summed
+  log-likelihood profiles. Each profile is concave in h, so this is the exact constrained maximum, and a bin whose
+  profile is flat (few or uninformative carriers) cannot move its informative neighbours. A cell of stored
+  |logit P| in a bin reads that bin's h for its MAP allele.
+- Failed sites (the site term). At each kept site llr = log P(observed samples | cohort law) - log P(observed
+  samples | assigned states); the share s of sites outside the panel's model is the maximum-likelihood weight of a
+  two-class mixture over sites (EM), and phi = s e^llr / (s e^llr + 1 - s) is the site's failure posterior. At a
+  failed site a founder allele is a cohort draw, ALT with the site's cohort frequency f.
+
+P_calibrated(ALT) = (1 - phi) P_map(ALT) + phi f. Exchanging REF and ALT maps P to 1 - P and f to 1 - f and leaves
+the ratios and llr unchanged, so the calibration is equivariant. A stored posterior of exactly 1/2 stays 1/2 before
+the site term; such a cell takes the cohort's more frequent allele in the MAP rows, and a row with no determined
+allele takes no copy.
+
+Identifiability. One bin identifies only the probability q that a held-out carrier's effective allele agrees with
+the rest; a carrier error rate r and a cell error rate 1 - h give q = h (1 - r) + (1 - h) r. The map reads all
+disagreement as cell error, so where carrier errors are independent of the cell it is conservative: at a planted
+carrier error rate r and no cell errors it states P(wrong) = r. Row-identity errors (a row that copies another founder
+over a stretch) leave the carriers consistent with the stored allele and are not seen by any carrier statistic.
+
+Known truth (30 simulated designs, the stored posteriors of discovery, the three selection rounds and the two context
+refits replayed on a weighted sample of cells): the stored posteriors are overconfident by factors of 2 to 150 at
+stated errors below 0.05, and releasing at `science.shared.parameters.RELEASE_ERROR` leaves 0.046 to 0.069 % of
+released cells wrong per stage (over the budget on 2 to 8 designs). The calibrated posterior, fitted per contig, leaves
+0.013 to 0.027 % wrong and is calibrated in every bin of stated error from 1e-4 to 0.5 pooled over the designs, except
+underconfidence by a factor of about 2.5 between 0.02 and 0.2 in the second context refit; it releases 6 to 10 % fewer
+cells. Counting every cell of the three selection rounds through the built calibration, the stored posteriors leave
+0.059 to 0.063 % wrong (over the budget on 14 or 15 designs per round) and the calibrated ones 0.018 to 0.022 %, over
+the budget on f3c in every round (0.113 to 0.118 %) and on f3c2 in the last (0.110 %); pooled, one bin of the last
+round, stated errors between 1e-4 and 2e-4, is wrong 2.2 times as often as stated, far below the budget. Where the stored posterior is already calibrated the calibration changes little.
+Local selection's stored posterior is exactly 0 or 1 for most cells, so on a design whose confident cells are wrong at
+about the budget the map states about the budget for all of them (one design of the 30 then has almost no cell above
+the budget's posterior; assembly reads alleles at local selection's release level, not at the budget). A fit per run
+instead of per contig lowers the wrong share by at most 0.003 percentage points. Discovery's own posterior is not
+calibrated: no output depends on it after local selection.
+
+Implementation: [science/shared/calibration.py](../../haplotype_reconstruction/science/shared/calibration.py),
+[stages/inputs/calibration.py](../../haplotype_reconstruction/stages/inputs/calibration.py),
+[stages/assembly/tasks.py](../../haplotype_reconstruction/stages/assembly/tasks.py).
+
+Parameters: none independent. The bins of |E_-n| and of the aligned ratio and the grid of logit h
+(`science.shared.parameters.CALIBRATION_EVIDENCE_EDGES`, `science.shared.parameters.CALIBRATION_TERM_EDGES`,
+`science.shared.parameters.CALIBRATION_LOGIT_GRID`) are computational resolution: grids twice as fine below 40 nats
+move a released wrong share by at most 0.003 percentage points, less than the spread between replicate designs. The
+fit is recorded in each assembly role's completion summary (`calibration`: the map, s, the carriers and sites fitted).
+
+Cost and scope: O(N K^2 L) pair scores and O(N L) carrier ratios per block (a sample carries at most two rows), in
+parallel over blocks; one fit per contig and round.
 
 <!-- named mechanism anchors -->
 

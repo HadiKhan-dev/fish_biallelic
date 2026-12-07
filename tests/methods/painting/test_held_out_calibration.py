@@ -15,7 +15,7 @@ def test_changing_held_out_values_cannot_change_their_predicted_genotype_laws():
     case = builders.simulated_component(620, n_samples=4, n_sites=24, n_founders=2, depth=7.0)
     parameters = builders.config(snps_per_bin=4, reference_snps_per_bin=8, calibration_folds=2)
     options = dict(fold=1, folds=2, batch_samples=4, reverse=False, divisor=2.0,
-                   emission_builder=builders.builder(case.cohort))
+                   emission_builder=builders.builder(case.cohort), copy_mass=builders.COPY_MASS)
 
     def laws_for(likelihoods):
         data = builders.evidence(likelihoods, case.observed, case.cohort)
@@ -38,7 +38,8 @@ def test_single_divisor_replay_and_shared_fold_score_the_same_observed_cells(fol
         snps_per_bin=4, reference_snps_per_bin=8, calibration_folds=2, divisor_grid=(1.0, 2.0),
     )
     data = builders.evidence(case.likelihoods, case.observed, case.cohort)
-    options = dict(batch_samples=4, reverse=False, emission_builder=builders.builder(case.cohort))
+    options = dict(batch_samples=4, reverse=False, emission_builder=builders.builder(case.cohort),
+                   copy_mass=builders.COPY_MASS)
     inputs = ((case.panel,), data, parameters, builders.genetic_map(), 0.01)
     scores = divisor_scores(*inputs, folds=(fold,), **options)
     assert [(divisor, idx) for divisor, idx, *_ in scores] == [(1.0, fold), (2.0, fold)]

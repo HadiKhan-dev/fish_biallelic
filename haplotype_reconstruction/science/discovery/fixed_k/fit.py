@@ -44,6 +44,7 @@ from ..panel import (
     panel_key,
     unique_rows,
 )
+from ...shared.misfit import start_copy_mass
 from ..parameters import FixedKModelParameters
 from .assign import assign, haplotype_patterns, meet_pairs, pair_indices
 from .update import (
@@ -1038,12 +1039,17 @@ def prepare_workspace(
     cohort: np.ndarray | None = None,
     reverse: bool = False,
     threads: ThreadSource = 1,
+    unknown_copy_mass: float | None = None,
 ) -> FixedKWorkspace:
     """A block's fixed-K workspace with uniform winning-category tie evidence in every path. ``cohort``: the cells'
     leave-one-out cohort homozygote shares float[N, L, 2] in the likelihoods' allele frame (the unexplained copy's law,
-    science.shared.misfit); None = the uniform allele law."""
+    science.shared.misfit); None = the uniform allele law. ``unknown_copy_mass``: the unexplained copy's mass w; None =
+    discovery's start 1 / (2N) over the N rows of ``likelihoods`` (science.shared.misfit.start_copy_mass)."""
+    if unknown_copy_mass is None:
+        unknown_copy_mass = start_copy_mass(likelihoods.shape[0])
     return FixedKWorkspace(
-        likelihoods, observed, model, quanta, bin_reset=bin_reset, cohort=cohort, reverse=reverse, threads=threads
+        likelihoods, observed, model, quanta, bin_reset=bin_reset, cohort=cohort, reverse=reverse, threads=threads,
+        unknown_copy_mass=unknown_copy_mass,
     )
 
 

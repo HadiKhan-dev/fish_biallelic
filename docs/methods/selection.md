@@ -12,11 +12,11 @@ The candidate bank, path search and tie consensus use the contig allele coding d
 <a id="ls01"></a>
 ## ls01 Copying model and block log likelihood
 
-Evaluate the diploid copying model for a binary panel on the block’s discovery sites. Preserve ordered recurrence products and the direct-division fallback for subnormal normalisers. Missing evidence is neutral. The copying likelihood is distinct from the regularised panel-selection objective.
+Evaluate the diploid copying model for a binary panel on the block’s discovery sites. Preserve ordered recurrence products and the direct-division fallback for subnormal normalisers. Missing evidence is neutral. The copying likelihood is distinct from the regularised panel-selection objective. The unexplained copy's stationary mass is the contig's estimate from discovery's fits ([ux01](observation.md#ux01)), which the stage reads with discovery's blocks and passes with every round's settings; it is no setting.
 
 Implementation: [science/selection/__init__.py](../../haplotype_reconstruction/science/selection/__init__.py), [science/shared/copying_model.py](../../haplotype_reconstruction/science/shared/copying_model.py).
 
-Parameters by name: `unknown_mass`, `redraw_rate_per_morgan`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `redraw_rate_per_morgan`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L S^2); O(N L K^2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -226,7 +226,7 @@ Fit discovery-derived sources, reuse complete endpoint keys, and select each sou
 
 Implementation: [science/selection/bank.py](../../haplotype_reconstruction/science/selection/bank.py).
 
-Parameters by name: `max_iterations`, `unknown_copy_mass`, `release`, `improvement`, `WIDE_CLASS_QUANTA`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `max_iterations`, `release`, `improvement`, `WIDE_CLASS_QUANTA`, `model` (the fixed-K refits and the panel score at the contig's estimated unexplained copy's mass, [ux01](observation.md#ux01)). Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: Fixed-count discovery fits and one forward pass per admitted source panel; cost is bounded by source/start budgets.
 
@@ -285,7 +285,7 @@ At each observed site aggregate posterior mass into zero, one and two unknown-co
 
 Implementation: [science/shared/copying_model.py](../../haplotype_reconstruction/science/shared/copying_model.py), [science/selection/rounds.py](../../haplotype_reconstruction/science/selection/rounds.py), [science/selection/run.py](../../haplotype_reconstruction/science/selection/run.py), [stages/selection/tasks.py](../../haplotype_reconstruction/stages/selection/tasks.py), [contracts/panels.py](../../haplotype_reconstruction/contracts/panels.py).
 
-Parameters by name: `unknown_count_band`, `unknown_mass`, `release`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `unknown_count_band`, `release`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: Additional reductions within the release E-step; no independent model fit.
 
@@ -318,18 +318,18 @@ Restrict evidence to kept discovery sites, match complete component coverage, an
 
 Implementation: [science/selection/context_refit.py](../../haplotype_reconstruction/science/selection/context_refit.py).
 
-Parameters by name: `redraw_rate_per_morgan`, `unknown_mass`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `redraw_rate_per_morgan`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(K_c L_c log K_c). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="ls27"></a>
 ## ls27 Context-refit bin HMM: emission grid and cavity weights
 
-Construct pair emissions in ascending site order, centre/exponentiate each bin and normalise forward/backward recurrences. A called founder emits its allele, an uncalled founder allele the frequency of the panel's calls at the site, and the background state [the unexplained copy](observation.md#ux01)'s law at its mass `unknown_mass`: one background copy is ALT with the cell's cohort ALT frequency, two draw the cohort genotype. Compute cavity weights on this same grid. Background-count summaries are diagnostic; no memory route may change the recurrence or candidate set.
+Construct pair emissions in ascending site order, centre/exponentiate each bin and normalise forward/backward recurrences. A called founder emits its allele, an uncalled founder allele the frequency of the panel's calls at the site, and the background state [the unexplained copy](observation.md#ux01)'s law at its mass, the contig's estimate: one background copy is ALT with the cell's cohort ALT frequency, two draw the cohort genotype. Compute cavity weights on this same grid. Background-count summaries are diagnostic; no memory route may change the recurrence or candidate set.
 
 Implementation: [science/selection/context_refit.py](../../haplotype_reconstruction/science/selection/context_refit.py).
 
-Parameters by name:, `unknown_mass`, `redraw_rate_per_morgan`, `context_refit`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `redraw_rate_per_morgan`, `context_refit`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L_c S^2); O(N L_c); O(N B S^2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 

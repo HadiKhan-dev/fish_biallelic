@@ -1778,10 +1778,12 @@ class PreparedComponent:
     selector_fallback_bp: float64 [B-1] the part of each boundary's bin-centre interval (bp) that the working map
                        measures at its fallback rate (all of it on a map-free contig, the stretches beyond a map
                        file's knots otherwise): the material under an estimated fallback rate (DESIGN_RELEASE).
-    label_error:       float32 [N, B, 3] the reference painting's (u, v_0, v_1) per sample and bin (ComponentPainting.
-                       label_error, ADVICE2 11.1): u the probability that the released pair of local classes is wrong,
-                       v_t that track t's label is wrong; NaN where nothing is released; None for fixtures without it
-                       (every allowance then sits at its floor).
+    label_error:       float32 [N, B, 3] the label posterior's (u, v_0, v_1) per sample and bin of the released labels
+                       (science.pedigree.prepare.posterior_labels, 4.36: from the painting's stored label pair masses,
+                       the remainder as error): u the probability that the released pair of local classes is wrong,
+                       v_t that track t's label is wrong; NaN where nothing is released; the painting's label-error
+                       statistic for products without pair masses; None for fixtures without either (every allowance
+                       then sits at its floor).
     child_reads:       every sample's read state as a child (ChildReads); None when the painting carries no read state
                        (one read class).
     background_frequency: float64 [M] BACKGROUND's ALT law at the selected markers, the painting's

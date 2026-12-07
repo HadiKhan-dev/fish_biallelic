@@ -65,7 +65,7 @@ def test_best_outcome_keeps_distinct_complete_ties_of_the_preferred_count():
 def test_round_retains_incumbent_and_only_reuses_evidence_only_release(previous_rescue):
     gl, observed = _ref_evidence(4)
     task = _task(np.zeros((1, gl.shape[1]), dtype=np.int64))
-    config = (SelectionParameters(), DiscoveryParameters(), 3.0)
+    config = (SelectionParameters(), DiscoveryParameters(), 3.0, 0.01)  # the last: a fixture unexplained copy's mass
     first = rounds.select_block(task, gl, observed, config, reverse=False)
     assert_array_equal(first.release.calls, task.latent)
     assert_array_equal(first.release.supporters, np.full(task.latent.shape, 4))
@@ -87,7 +87,7 @@ def test_initial_bank_deduplicates_rows_but_keeps_distinct_start_mass():
     start = np.array([a, b, a])
     starts, rows, summary = bank.candidate_bank(
         gl, observed, start, (), DiscoveryParameters(), CandidateBankParameters(), reverse=False, bin_reset=1e-4,
-        alternatives=(start[::-1], np.array([b, a, b])),
+        alternatives=(start[::-1], np.array([b, a, b])), unknown_mass=0.01,
     )
     assert len(starts) == 2 and summary is None
     assert {int((panel == a).all(axis=1).sum()) for panel in starts} == {1, 2}
@@ -118,6 +118,7 @@ def test_bank_uses_each_releases_own_latent_row_and_deduplicates_complete_starts
     monkeypatch.setattr(bank, "_bank_search", lambda *args, **kwargs: (chosen, ((called, latent), (called, latent)), "BIC"))
     starts, rows, summary = bank.candidate_bank(
         gl, observed, own, (called,), DiscoveryParameters(), CandidateBankParameters(), reverse=False, bin_reset=1e-4,
+        unknown_mass=0.01,  # a fixture mass
     )
     assert summary == "BIC"
     assert len(starts) == 1
@@ -151,6 +152,7 @@ def test_bank_ranks_by_the_marginal_score_not_the_fit_and_scores_each_panel_once
     selected, _starts, summary = bank._bank_search(
         data["gl"], data["observed"], truth, (truth[:1], overfit, overfit), DiscoveryParameters(),
         CandidateBankParameters(), reverse=False, bin_reset=1e-3, intervals=np.full(truth.shape[1] - 1, 0.01),
+        unknown_mass=0.01,  # a fixture mass
     )
     keys = [score.solution.key for score in seen]
     assert len(keys) == len(set(keys)) == summary.scored
@@ -294,7 +296,7 @@ def test_tied_panel_consensus_stores_a_posterior_that_reads_as_a_call_only_where
 def test_selection_round_publishes_block_and_memo_before_checked_completion(tmp_path):
     gl, observed = _ref_evidence(4)
     task = _task(np.zeros((1, gl.shape[1]), dtype=np.int64))
-    config = (SelectionParameters(), DiscoveryParameters(), 3.0)
+    config = (SelectionParameters(), DiscoveryParameters(), 3.0, 0.01)  # the last: a fixture unexplained copy's mass
     calculated = rounds.select_block(task, gl, observed, config, reverse=False)
     file = CheckpointFile(tmp_path / "c1.ckpt", name="c1", kind="contig")
     file.put("earlier-stage", {"complete": True})

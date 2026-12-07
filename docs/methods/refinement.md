@@ -4,7 +4,7 @@ Refinement optimises a maximum-path copying objective at fixed founder count, th
 
 The sections below identify semantic units, not separately configurable pipeline steps. [Outputs](../user/outputs.md), [record contracts](../reference/records.md) and [costs](../developer/costs.md) describe their public boundaries.
 
-Every deletion is decided by the ordinary count rule; there is no separate zero-gain cleanup. Count-rule settings and count-decision records are schema 2.
+Every deletion is decided by the ordinary count rule; there is no separate zero-gain cleanup. Count-rule settings and count-decision records are schema 3 (margins and bands in nats, the path-code rule).
 
 <a id="rc01"></a>
 ## rc01 Component workspace: objective site mask, informative samples, coded leaves, map hazards, normalisers
@@ -13,7 +13,7 @@ Restrict objective sites to kept sites with at least one called inference row; m
 
 Implementation: [science/assembly/refinement/capabilities.py](../../haplotype_reconstruction/science/assembly/refinement/capabilities.py), [science/assembly/refinement/costs.py](../../haplotype_reconstruction/science/assembly/refinement/costs.py), [science/assembly/refinement/component_workspace.py](../../haplotype_reconstruction/science/assembly/refinement/component_workspace.py).
 
-Parameters by name: `reset_rate`, `map_probability_floor`, `allele_misread`, `cost_scale`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `reset_rate`, `map_probability_floor`, `allele_misread`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 

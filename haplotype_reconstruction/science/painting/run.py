@@ -31,6 +31,7 @@ from ...core.errors import InputError, InvariantError
 from . import emissions, fidelity, hmm
 from .emissions import ArraySource, EmissionBuilder
 from .parameters import MAXIMUM_MASK_STATES, PAIR_MASS_TOP, READ_STATE_BATCH_BYTES, PaintingParameters
+from ..shared.parameters import RELEASE_POSTERIOR
 from .release import release_tracks, track_members
 from .states import PaintingBins, PaintingStates, build_bins, build_states, local_allele_keys
 from .transitions import PaintingTransitions, copying_transitions, edge_morgans
@@ -167,6 +168,7 @@ def component_model(
     final_likelihood: bool = False,
     fit_workspace_bytes: int = READ_STATE_BATCH_BYTES,
     emission_sink: Callable | None = None,
+    copy_mass: float,
 ) -> fidelity.ChainModel | None:
     """The component's copying model (rho, a, b; painting.fidelity.estimate_chain), estimated from all its samples on
     the assembled panel, or None without bins. Label continuity then uses it unchanged: a relabelling renames states
@@ -241,6 +243,7 @@ def component_model(
         edge_morgans(bins.centers, genetic_map),
         config, site_correlation=site_correlation, final_likelihood=final_likelihood,
         edge_bp=np.diff(np.asarray(bins.centers, dtype=np.float64)),
+        mass=copy_mass,  # BACKGROUND's destination mass: the contig's estimate of the unexplained copy's mass
     )
 
 
@@ -288,6 +291,9 @@ def release_component(
         stage_two=decoding.qf < config.minimum_release_posterior,
         anchored=states.anchored,
     )
+    # The published calls: the same rule at the shared release posterior (user-facing outputs and the founder
+    # release read them through ComponentPainting.published_view; the evidence release above feeds later stages).
+    published_status, published_member_ids, member_sets = _published_release(states, decoding, member_sets)
     switch_counts = decoding.switch_counts.copy()
     switch_counts[~decoding.eligible] = 0
     held_cells = held_rows = held_routes = None
@@ -318,6 +324,8 @@ def release_component(
         member_ids=member_ids,
         member_sets=member_sets,
         switch_counts=switch_counts,
+        published_status=published_status,
+        published_member_ids=published_member_ids,
         packed_emissions=decoding.packed_emissions,
         label_error=label_error,
         genotype_laws=decoding.genotype_laws,
@@ -328,6 +336,32 @@ def release_component(
         held_out_rows=held_rows,
         held_out_routes=held_routes,
     )
+
+
+def _published_release(states, decoding, member_sets):
+    """(status uint8[N, 2, B], member_ids int32[N, 2, B], member_sets): the release rule (release_tracks,
+    track_members) at the shared release posterior RELEASE_POSTERIOR. Its member sets are appended to the evidence
+    release's ``member_sets`` (whose ids are unchanged); a released published track is a released evidence track
+    with the same decoded state, so its labels and classes follow from ``status``, the evidence release and the
+    decoded path (ComponentPainting.published_view; minimum_release_posterior <= RELEASE_POSTERIOR is a setting check).
+    Equal to the evidence status where the two levels agree."""
+    _, classes, published = release_tracks(
+        states, decoding.paths, decoding.eligible, decoding.qf, decoding.qaf, decoding.local_keys, decoding.support,
+        RELEASE_POSTERIOR, masks=decoding.masks,
+    )
+    ids, sets = track_members(
+        published, classes, decoding.local_keys, states.classes, masks=decoding.masks,
+        stage_two=decoding.qf < RELEASE_POSTERIOR, anchored=states.anchored,
+    )
+    merged = list(member_sets)
+    index = {rows: position for position, rows in enumerate(merged)}
+    remap = np.empty(len(sets), dtype=np.int32)
+    for position, rows in enumerate(sets):
+        if rows not in index:
+            index[rows] = len(merged)
+            merged.append(rows)
+        remap[position] = index[rows]
+    return published.astype(np.uint8), remap[ids], tuple(merged)
 
 
 def _held_out_overrides(states, decoding, labels):
@@ -370,6 +404,7 @@ def decoding_model(states, bins, evidence_sites, genetic_map, model):
         edge_morgans(bins.centers, genetic_map),
         n_states,
         model.rate,
+        mass=model.mass,
         error_share=model.share,
         error_rate=model.error_rate,
         site_correlation=model.site_correlation,

@@ -3,8 +3,9 @@
 Each track (homologue) of a sample copies a label: a trajectory class or BACKGROUND (S labels, BACKGROUND last). Along
 the genetic map a track resets as in the shared copying process (docs/methods/genetic_map.md#cp01): across an edge of
 d Morgans (between two bin centres, on the contig's map) it resets with probability rho = 1 - exp(-r d) and then copies
-a label drawn from the destination law pi: BACKGROUND with the unexplained copy's mass w
-(science.shared.parameters.UNEXPLAINED_COPY_MASS: a copy that no class explains, docs/methods/observation.md#ux01),
+a label drawn from the destination law pi: BACKGROUND with the unexplained copy's mass w (a copy that no class
+explains, docs/methods/observation.md#ux01: the contig's estimate from discovery's fits, contracts.discovery
+UnexplainedCopyEstimate, which the painting stage reads and the chain model carries),
 each of the C = S - 1 classes with (1 - w) / C (cp01's uniform founder draw). Per track
 
     P(i -> i) = 1 - rho (1 - pi_i),    P(i -> j) = rho pi_j  (j != i),
@@ -24,7 +25,6 @@ import math
 import numpy as np
 
 from ...contracts.painting import PaintingTransitions
-from ..shared.parameters import UNEXPLAINED_COPY_MASS
 from .parameters import MINIMUM_SWITCH_PROBABILITY
 
 def edge_morgans(centers: np.ndarray, genetic_map) -> np.ndarray:
@@ -39,7 +39,7 @@ def reset_probabilities(morgans: np.ndarray, rate: float) -> np.ndarray:
     return np.clip(-np.expm1(-float(rate) * morgans), MINIMUM_SWITCH_PROBABILITY, 1.0 - MINIMUM_SWITCH_PROBABILITY)
 
 
-def destination_law(n_states: int, mass: float = UNEXPLAINED_COPY_MASS) -> np.ndarray:
+def destination_law(n_states: int, mass: float) -> np.ndarray:
     """float64[S]: pi, BACKGROUND (the last label) ``mass``, each of the S - 1 classes (1 - mass) / (S - 1); [1] for a
     component with BACKGROUND alone."""
     n_states = int(n_states)
@@ -76,7 +76,7 @@ def copying_transitions(
     n_states: int,
     rate: float,
     *,
-    mass: float = UNEXPLAINED_COPY_MASS,
+    mass: float,
     error_share: float = 0.0,
     error_rate: float = 0.0,
     site_correlation: float = 0.0,

@@ -15,24 +15,31 @@ from haplotype_reconstruction.science.refit.parameters import (
     STABLE_SORT_COMPARISON_LIMIT,
     RefitParameters,
 )
-from haplotype_reconstruction.science.refit.refit import _decision_order, _stable_argsort, refit_alleles
+from haplotype_reconstruction.science.refit.refit import (
+    _decision_order,
+    _stable_argsort,
+    refit_alleles,
+    withhold_unidentified,
+)
 from haplotype_reconstruction.science.refit.run import run_priors, summary
 from haplotype_reconstruction.stages.refit import records
 from haplotype_reconstruction.store.container import CheckpointFile
 from haplotype_reconstruction.store.protocol import CheckpointMismatch
 
 
-def fit(calls, tracks, likelihoods, observed, sites, *, penalty=2.0, min_supporters=2, reverse=False):
+def fit(calls, tracks, likelihoods, observed, sites, *, penalty=2.0, min_supporters=2, reverse=False, masses=None):
     # Match production Evidence records (read-only buffers) so refit_alleles hits declared cached overloads.
     gl = np.ascontiguousarray(likelihoods, dtype=np.float64)
     gl.flags.writeable = False
     obs = np.ascontiguousarray(observed, dtype=bool)
     obs.flags.writeable = False
+    # masses: float64 [N, L] each carrier's posterior mass of its row, the same on both tracks and for the pair.
+    weights = {} if masses is None else dict(mass_first=masses, mass_second=masses, pair_mass=masses)
     return refit_alleles(
         calls, tracks[:, 0], tracks[:, 1], gl, obs, sites,
         thresholds=np.array([np.inf] + [penalty] * 6),
         cohort_alt=np.full(gl.shape[1], 0.5),
-        coordinate_sweeps=3, min_supporters=min_supporters, reverse=reverse,
+        coordinate_sweeps=3, min_supporters=min_supporters, reverse=reverse, **weights,
     )
 
 
@@ -69,6 +76,72 @@ def test_departures_require_both_a_net_gain_and_own_row_support(penalty, min_sup
     assert_array_equal(alleles, [[want]])
     assert not guard[0]
     assert_array_equal(residual[:, 0], [0, refused, 0])
+
+
+@pytest.mark.method_unit("fr02")
+@pytest.mark.parametrize("swap_alleles", [False, True])
+def test_calls_the_refit_cannot_identify_are_published_unknown(swap_alleles):
+    """Three samples painted homozygous for the one row; their reads support every call. Site 0 has three scoring
+    carriers (a class prior: decided, kept), site 1 one (scored without a prior: not identified, published unknown),
+    site 2 none (no observed sample: not scored, keeps its call for the export's carrier rule), site 3 is unknown and
+    filled by two carriers. Swapping REF and ALT (calls and dosages reversed) swaps the published alleles and
+    withholds the same cell."""
+    calls = np.array([[0, 1, 0, -1]], dtype=np.int8)
+    tracks = np.zeros((3, 2, 4), dtype=np.int16)
+    likelihoods = np.tile(np.array([[0.9, 0.05, 0.05], [0.05, 0.05, 0.9], [0.9, 0.05, 0.05], [0.05, 0.05, 0.9]]),
+                          (3, 1, 1))
+    observed = np.array([[True, True, False, True], [True, False, False, True], [True, False, False, False]])
+    if swap_alleles:
+        calls = np.where(calls >= 0, 1 - calls, -1).astype(np.int8)
+        likelihoods = likelihoods[..., ::-1]
+    thresholds = np.array([np.inf] + [2.0] * 6)
+    alleles, _, _, classes, _ = fit(calls, tracks, likelihoods, observed, [0, 1, 2, 3])
+    want = np.array([[0, 1, 0, 1]], dtype=np.int8)
+    if swap_alleles:
+        want = 1 - want
+    assert_array_equal(alleles, want)  # the refit itself keeps the unidentified calls (the inference panel's)
+    assert_array_equal(classes, [[2, 0, -1, 1]])
+    published = withhold_unidentified(alleles, classes, thresholds)
+    assert published.dtype == np.int8
+    assert_array_equal(published, [[want[0, 0], -1, want[0, 2], want[0, 3]]])
+    assert_array_equal(alleles, want)  # inputs are not changed
+
+
+@pytest.mark.method_unit("fr02")
+def test_masses_of_one_give_the_integer_refit_exactly():
+    """Posterior carriers (4.36): carriers of mass 1 are the integer counts of the certain-carrier refit, every output
+    equal (exact: the same counts reach the same integer decisions, and the gains are the same sums)."""
+    rng = np.random.default_rng(5)
+    n, rows, sites = 12, 4, 30
+    calls = rng.integers(0, 2, (rows, sites)).astype(np.int8)
+    tracks = rng.integers(0, rows, (n, 2, sites)).astype(np.int16)
+    tracks[rng.random((n, 2, sites)) < 0.1] = -1
+    likelihoods = rng.dirichlet([1.0, 1.0, 1.0], size=(n, sites))
+    observed = rng.random((n, sites)) < 0.8
+    plain = fit(calls, tracks, likelihoods, observed, np.arange(sites))
+    ones = fit(calls, tracks, likelihoods, observed, np.arange(sites), masses=np.ones((n, sites)))
+    for got, want in zip(ones, plain, strict=True):
+        assert_array_equal(got, want)
+
+
+@pytest.mark.method_unit("fr02")
+@pytest.mark.parametrize(("second_mass", "carrier_class"), [(0.3, 0), (0.7, 1)])
+def test_a_doubtful_second_carrier_does_not_make_a_lone_carrier_a_pair(second_mass, carrier_class):
+    """The identification rule in posterior form: the carrier class counts the expected carriers sum_i m_i rounded to
+    the nearest integer. One sure carrier and one of mass 0.3 (expected 1.3) is one carrier, class 0: the call never
+    departs (a wrong allele and a sample that does not carry the row are the same observation); with mass 0.7
+    (expected 1.7) they are two, class 1, and the cell is decided."""
+    calls = np.array([[0]], dtype=np.int8)
+    tracks = np.zeros((3, 2, 1), dtype=np.int16)
+    likelihoods = np.tile([0.05, 0.05, 0.9], (3, 1, 1))
+    masses = np.array([[1.0], [second_mass], [0.0]])
+    alleles, _, _, classes, _ = fit(calls, tracks, likelihoods, np.ones((3, 1), dtype=bool), [0], penalty=0.5,
+                                    masses=masses)
+    assert_array_equal(classes, [[carrier_class]])
+    if carrier_class == 0:
+        assert_array_equal(alleles, [[0]])            # the lone carrier's call stays
+    else:
+        assert_array_equal(alleles, [[1]])            # two carriers both favour the alternative
 
 
 @pytest.mark.method_unit("fr03")

@@ -20,6 +20,9 @@ from haplotype_reconstruction.science.painting.emissions import tempered_emissio
 from haplotype_reconstruction.science.painting.parameters import PaintingParameters
 
 READ_ERROR = 0.01
+# The unexplained copy's mass of the fixtures (BACKGROUND's destination mass; a fixture value: the painting stage reads
+# the contig's estimate from discovery, contracts.discovery.UnexplainedCopyEstimate).
+COPY_MASS = 0.01
 
 
 def genetic_map(rate_cm_per_mb: float = 5.0) -> ChromosomeGeneticMap:
@@ -141,7 +144,7 @@ def fitted_model(case, painting_config, *, observed=None, epsilon=0.01, correlat
     return component_model(
         case.panel, case.likelihoods, case.observed if observed is None else observed, case.evidence_sites,
         painting_config, genetic_map(), robustness_epsilon=epsilon, site_correlation=correlation,
-        batch_samples=case.likelihoods.shape[0], emission_builder=builder(case.cohort),
+        batch_samples=case.likelihoods.shape[0], emission_builder=builder(case.cohort), copy_mass=COPY_MASS,
     )
 
 

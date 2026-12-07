@@ -150,16 +150,17 @@ def _disputed_bins(high, frame_starts, site_bin, parity):
     return np.repeat(mask, np.diff(np.r_[group_starts, len(site_bin)]))
 
 
-def withhold_local_phase(agreed, high, site_bin, tie_starts, paint_rows, paint_alleles, panel_cols):
-    """Update phase flags and scores of the newly agreed release in the native phase frames."""
+def withhold_local_phase(agreed, high, site_bin, tie_starts, parity):
+    """Update phase flags and scores of the newly agreed release in the native phase frames. ``parity`` int8 [L_r]:
+    the painting's allele order at each phased heterozygote relative to the call (1 reversed, 0 the same, -1 none;
+    painting_inputs.paint_parity), or a callable of ``agreed`` returning it, evaluated only where it is needed."""
     if not len(site_bin) or not high.any():
         return
     g0, g1 = agreed.calls.T
     phased = (g0 >= 0) & (g1 >= 0) & (g0 != g1) & ~agreed.undetermined
-    a, b = paint_rows[:, site_bin]
-    a0, a1 = paint_alleles[a, panel_cols], paint_alleles[b, panel_cols]
-    comparable = phased & (a >= 0) & (b >= 0) & (a0 >= 0) & (a1 >= 0) & (a0 != a1)
-    parity = np.where(comparable, (a0 != g0).astype(np.int8), np.int8(-1))
+    if callable(parity):
+        parity = parity(agreed)
+    parity = np.where(phased, parity, np.int8(-1))
     frame_starts = np.union1d(agreed.set_starts, tie_starts)
     mask = _disputed_bins(high, frame_starts, site_bin, parity) & phased
     agreed.undetermined[mask] = True

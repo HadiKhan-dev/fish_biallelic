@@ -191,7 +191,7 @@ def test_the_fine_painting_carries_its_held_out_carriers_through_a_partial_resto
 
     def paint(**kwargs):
         return paint_chromosome((panel,), source, params, B.genetic_map(), reverse=False, robustness_epsilon=0.001,
-                                site_correlation=0.0, held_out=True, **kwargs).components[0]
+                                site_correlation=0.0, held_out=True, copy_mass=B.COPY_MASS, **kwargs).components[0]
 
     whole = paint(batch_samples=8, progress=progress)
     resumed = paint(batch_samples=3, progress=_Partial(_Progress(file, progress.identity)))

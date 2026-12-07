@@ -34,8 +34,8 @@ from .records import COMPLETION, RecordCapability, decode_completion, encode_com
 
 
 def complete_stage(inputs: AssemblyInputs, records: RecordCapability | None) -> CompletionProduct:
-    """Resume the published prepared panels, or prepare and publish them once. The summary holds only the (empty) tie
-    events that the tie report reads at this seam."""
+    """Resume the published prepared panels, or prepare and publish them once. The summary holds the (empty) tie
+    events that the tie report reads at this seam and the fit that calibrated the panels' posterior."""
     ownership = (
         nullcontext(True)
         if records is None
@@ -47,9 +47,10 @@ def complete_stage(inputs: AssemblyInputs, records: RecordCapability | None) -> 
             stored = records.load(COMPLETION)
             assert stored is not None
             return decode_completion(stored)
-        product = CompletionProduct(
-            prepare_panels(inputs.panels, inputs.release_level), dict(tie_events=to_payload(TieCounts(())))
-        )
+        summary = dict(tie_events=to_payload(TieCounts(())))
+        if inputs.calibration is not None:
+            summary["calibration"] = dict(inputs.calibration)
+        product = CompletionProduct(prepare_panels(inputs.panels, inputs.release_level), summary)
         if records is not None:
             records.save(COMPLETION, encode_completion(product))
         return product

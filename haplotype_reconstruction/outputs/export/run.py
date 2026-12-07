@@ -218,7 +218,7 @@ def write_manifest(
         founder_identity="chromosome AND release-segment local; H0 across segments is not an identity",
         unobserved_founder_alleles=(
             "released founder alleles that no painted carrier observes (no "
-            "sample painted with the founder there has read depth) are '.'; "
+            "sample whose published painting names the founder there has read depth) are '.'; "
             "counts per contig (unobserved_founder_alleles) and component "
             "(withheld_unobserved_alleles)"
         ),

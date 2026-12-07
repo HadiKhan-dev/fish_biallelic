@@ -26,8 +26,7 @@ from .read_forward import read_arguments, score_path
 from .read_transfer import carry_bin
 from .scheduling import balanced_units, chain_work
 
-__all__ = ["aggregate", "component_contrasts", "PROXY_MODEL"]
-PROXY_MODEL = "relative-proxy-v1"
+__all__ = ["aggregate", "component_contrasts"]
 
 
 def aggregate(

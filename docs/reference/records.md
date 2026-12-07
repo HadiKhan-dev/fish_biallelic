@@ -831,6 +831,8 @@ Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_recons
 | `alt_probability` | `NDArray[np.float64]` | state | ('K', 'L') | probability | float64 | True | `required` |
 | `support` | `NDArray[np.int32]` | report | ('K', 'L') | count | int32 | True | `required` |
 | `unknown_mass` | `float` | state | () | 1 | float | True | `required` |
+| `unknown_copies` | `int` | state | () | count | int | True | `required` |
+| `copies` | `int` | state | () | count | int | True | `required` |
 | `nll` | `float` | state | () | nats | float64 | True | `required` |
 | `search` | `DiscoverySearchStatus` | state | () | 1 | DiscoverySearchStatus | True | `required` |
 | `latent_unknown` | `NDArray[np.bool_] &#124; None` | state | ('K', 'L_kept') | 1 | bool | True | `None` |
@@ -851,6 +853,17 @@ Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_recons
 | `block` | `int` | state | () | block | int | True | `required` |
 | `kind` | `Literal['uninformative', 'discovered']` | state | () | 1 | str | True | `required` |
 | `result` | `DiscoveredBlock &#124; None` | state | () | 1 | DiscoveredBlock &#124; None | True | `required` |
+| `unknown_copies` | `int` | state | () | count | int | True | `required` |
+| `copies` | `int` | state | () | count | int | True | `required` |
+
+## discovery.UnexplainedCopyEstimate
+
+Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_reconstruction/contracts/discovery.py).
+
+| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
+|---|---|---|---|---|---|---|---|
+| `unknown_copies` | `int` | state | () | count | int | True | `required` |
+| `copies` | `int` | state | () | count | int | True | `required` |
 
 ## evidence.ContigEvidence
 
@@ -1456,6 +1469,8 @@ Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconst
 | `member_ids` | `NDArray[np.int32]` | call | ('N', '2', 'B') | 1 | int32 | True | `required` |
 | `member_sets` | `tuple[tuple[int, ...], ...]` | call | () | 1 | tuple[int] | True | `required` |
 | `switch_counts` | `NDArray[np.int64]` | call | ('N',) | 1 | int64 | True | `required` |
+| `published_status` | `NDArray[np.uint8] &#124; None` | call | ('N', '2', 'B') | 1 | uint8 | True | `None` |
+| `published_member_ids` | `NDArray[np.int32] &#124; None` | call | ('N', '2', 'B') | 1 | int32 | True | `None` |
 | `packed_emissions` | `NDArray[np.float64] &#124; None` | state | ('N', 'S*(S+1)/2', 'B') | nats | float64 | False | `None` |
 | `label_error` | `NDArray[np.float32] &#124; None` | report | ('N', 'B', '3') | probability | float32 | True | `None` |
 | `genotype_laws` | `NDArray[np.float32] &#124; None` | state | ('N', 'L', '2') | probability | float32 | False | `None` |
@@ -3175,6 +3190,8 @@ Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruc
 | `bins_per_reference_window` | `int` | state | () | bins | int64 | True | `required` |
 | `allele_misread` | `float` | state | () | probability | float64 | True | `0.0` |
 | `paths` | `np.ndarray &#124; None` | call | ('N', '2', 'M') | 1 | int8 | True | `None` |
+| `pair_states` | `np.ndarray &#124; None` | state | ('N', 'M', 'P', '2') | 1 | uint8 | True | `None` |
+| `pair_masses` | `np.ndarray &#124; None` | state | ('N', 'M', 'P') | probability | float32 | True | `None` |
 
 ## phase.PhaseRefit
 

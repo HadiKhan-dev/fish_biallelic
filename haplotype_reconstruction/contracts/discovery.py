@@ -17,11 +17,12 @@ from ..core.errors import InvariantError
 from .roles import freeze_record_arrays, record_field, schema_field
 
 # Version of a block's published result: 2 since the panel score became the marginal likelihood (no mean-field
-# failure counts).
-BLOCK_SCHEMA = 2
+# failure counts); 3 since it carries its unknown-copy counts (the contig's estimate of the unexplained copy's mass).
+BLOCK_SCHEMA = 3
 
 __all__ = [
-    "BLOCK_SCHEMA", "DiscoveryPlan", "DiscoveryOmission", "DiscoverySearchStatus", "DiscoveredBlock", "DiscoveryBlockResult"
+    "BLOCK_SCHEMA", "DiscoveryPlan", "DiscoveryOmission", "DiscoverySearchStatus", "DiscoveredBlock", "DiscoveryBlockResult",
+    "UnexplainedCopyEstimate",
 ]
 
 
@@ -91,7 +92,10 @@ class DiscoveredBlock:
     latent int8[K,L_kept] contains the representative's binary rows; latent_unknown
     marks cells with no positively weighted observed carrier. Released calls are
     conservative across alternatives with distinct known content, always at the
-    winning K. support is int32, not a posterior. nll is the selected solution's
+    winning K. unknown_copies and copies: the selected panel's unknown copies (the samples' MAP unknown-copy
+    counts, ``LocalPanel.unknown_slots``) among the 2 copies of every sample with an observed discovery site; 0 and 0
+    for a block without a selected panel (no fitted answer says which copies the panel leaves unexplained).
+    support is int32, not a posterior. nll is the selected solution's
     fsum negative log likelihood; inf and K=0 denote unresolved search.
     ambiguous/tied_alternatives count the winning set before deduplication and
     are stored calls projected from search (decoding checks consistency).
@@ -108,6 +112,8 @@ class DiscoveredBlock:
     alt_probability: NDArray[np.float64] = record_field("state", axes=("K", "L"), units="probability", dtype="float64")
     support: NDArray[np.int32] = record_field("report", axes=("K", "L"), units="count", dtype="int32")
     unknown_mass: float = record_field("state", axes=(), units="1", dtype="float")
+    unknown_copies: int = record_field("state", axes=(), units="count", dtype="int")
+    copies: int = record_field("state", axes=(), units="count", dtype="int")
     nll: float = record_field("state", axes=(), units="nats", dtype="float64")
     search: DiscoverySearchStatus = record_field("state", axes=(), units="1", dtype="DiscoverySearchStatus")
     latent_unknown: NDArray[np.bool_] | None = record_field(
@@ -144,12 +150,16 @@ class DiscoveryBlockResult:
 
     kind='uninformative' requires result=None; kind='discovered' requires a block.
     An unresolved block remains discovered, with its explicit search.unresolved call.
+    unknown_copies, copies: the block's counts (DiscoveredBlock; 0 and 0 when uninformative), stored beside the block so
+    that the contig's estimate (UnexplainedCopyEstimate) reads them without decoding the panels.
     """
 
     schema: int = schema_field(BLOCK_SCHEMA)
     block: int = record_field("state", dtype="int", units="block")
     kind: Literal["uninformative", "discovered"] = record_field("state", dtype="str")
     result: DiscoveredBlock | None = record_field("state", dtype="DiscoveredBlock | None")
+    unknown_copies: int = record_field("state", dtype="int", units="count", init=False)
+    copies: int = record_field("state", dtype="int", units="count", init=False)
 
     def __post_init__(self) -> None:
         if self.kind not in ("uninformative", "discovered"):
@@ -158,3 +168,33 @@ class DiscoveryBlockResult:
             raise InvariantError("discovery result kind disagrees with its block")
         if self.result is not None and self.result.block != self.block:
             raise InvariantError("discovery result block index disagrees")
+        object.__setattr__(self, "unknown_copies", 0 if self.result is None else int(self.result.unknown_copies))
+        object.__setattr__(self, "copies", 0 if self.result is None else int(self.result.copies))
+
+
+@dataclass(frozen=True)
+class UnexplainedCopyEstimate:
+    """A contig's estimate of the unexplained copy's mass w (science.shared.parameters, "The unexplained stretch"),
+    the input local selection and the painting read from discovery: the unknown copies and the copies with depth summed
+    over the contig's discovered blocks (DiscoveryBlockResult.unknown_copies, .copies); ``mass`` is
+    (x + 1/2) / (n + 1) (science.shared.misfit.copy_mass_estimate)."""
+
+    unknown_copies: int = record_field("state", dtype="int", units="count")
+    copies: int = record_field("state", dtype="int", units="count")
+
+    def __post_init__(self) -> None:
+        if not 0 <= int(self.unknown_copies) <= int(self.copies):
+            raise InvariantError("unknown copies must lie between 0 and the copies with depth")
+
+    @property
+    def mass(self) -> float:
+        """(x + 1/2) / (n + 1): the Jeffreys estimate of a binomial share (1/2 without copies). It depends on neither
+        K nor the allele coding: a copy is unknown when no panel row explains it."""
+        return (int(self.unknown_copies) + 0.5) / (int(self.copies) + 1.0)
+
+    @classmethod
+    def of(cls, blocks) -> "UnexplainedCopyEstimate":
+        """The estimate over records carrying ``unknown_copies`` and ``copies`` (DiscoveredBlock or
+        DiscoveryBlockResult); None entries (uninformative blocks) count nothing."""
+        present = [block for block in blocks if block is not None]
+        return cls(sum(int(block.unknown_copies) for block in present), sum(int(block.copies) for block in present))

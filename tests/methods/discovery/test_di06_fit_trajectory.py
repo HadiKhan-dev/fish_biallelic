@@ -16,6 +16,9 @@ from haplotype_reconstruction.science.discovery.fixed_k.fit import (
 from haplotype_reconstruction.science.discovery.panel import panel_key
 from haplotype_reconstruction.science.discovery.parameters import FixedKModelParameters
 
+# The unexplained copy's mass of these fixtures: small, so that unknown copies stay costly (a fixture value).
+MASS = 1e-6
+
 pytestmark = pytest.mark.method_unit("di06")
 
 # Per-sample Viterbi and total NLL versus the independent reference: well above last-bit reassociation drift
@@ -85,7 +88,7 @@ def _usage_tie_fixture():
         dtype=np.float64,
     )
     observed = np.ones((3, 2), dtype=bool)
-    model = FixedKModelParameters(unknown_copy_mass=1e-6, snps_per_bin=10)
+    model = FixedKModelParameters(snps_per_bin=10)
     h0 = np.array([[0, 0], [0, 1]], dtype=np.int64)
     return gl, observed, model, h0
 
@@ -217,7 +220,7 @@ def test_cycle_guard_returns_the_lowest_nll_state_first_visited_within_the_quant
 
 def test_usage_tie_row_order_changes_single_schedule_trajectory():
     gl, observed, model, h0 = _usage_tie_fixture()
-    workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
+    workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET, unknown_copy_mass=MASS)
 
     (forward_a,) = fit_starts(workspace, [h0], max_iterations=10, schedule_reverse=False)
     (forward_b,) = fit_starts(workspace, [h0[::-1]], max_iterations=10, schedule_reverse=False)
@@ -232,7 +235,7 @@ def test_usage_tie_row_order_changes_single_schedule_trajectory():
 
 def test_fit_families_carries_both_usage_schedules_only_when_tied():
     gl, observed, model, h0 = _usage_tie_fixture()
-    workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
+    workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET, unknown_copy_mass=MASS)
 
     (family,) = fit_families(workspace, [h0], max_iterations=10)
     assert len(family) == 2
@@ -246,7 +249,7 @@ def test_fit_families_carries_both_usage_schedules_only_when_tied():
     }
 
     # Reordering input rows to fit_families canonicalises the start and yields the exact same family.
-    ws2 = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
+    ws2 = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET, unknown_copy_mass=MASS)
     (family_perm,) = fit_families(ws2, [h0[::-1]], max_iterations=10)
     assert [panel_key(item[0]) for item in family_perm] == keys
 
@@ -256,7 +259,7 @@ def test_fit_families_skips_second_schedule_without_usage_tie():
     gl, observed, model, h0 = _usage_tie_fixture()
     gl_untied = np.concatenate([gl, gl[:1]], axis=0)
     obs_untied = np.ones((4, 2), dtype=bool)
-    workspace = prepare_workspace(gl_untied, obs_untied, model, bin_reset=B.BIN_RESET)
+    workspace = prepare_workspace(gl_untied, obs_untied, model, bin_reset=B.BIN_RESET, unknown_copy_mass=MASS)
 
     (family,) = fit_families(workspace, [h0], max_iterations=10)
     assert len(family) == 1

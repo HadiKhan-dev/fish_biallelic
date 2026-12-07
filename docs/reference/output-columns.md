@@ -421,10 +421,10 @@ Source: [`DIAGNOSTICS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/p
 | 31 | `local_parent_role_probability` | local parent role probability (1). |
 | 32 | `selected_parent_role_probability` | selected parent role probability (1). |
 | 33 | `raw_ancestry_junction_count` | raw ancestry junction count (1). |
-| 34 | `callable_ancestry_haplotype_bin_count` | callable ancestry haplotype bin count (1). |
-| 35 | `painted_junctions_per_morgan` | minimum painted founder switches per homologue per Morgan of callable painting on the |
+| 34 | `callable_ancestry_haplotype_bin_count` | callable bin count of the repaint's evidence-level release, not published (1). |
+| 35 | `painted_junctions_per_morgan` | painted founder switches per homologue per Morgan, evidence-level release (1/Morgan). |
 | 36 | `adjusted_ancestry_junction_burden` | adjusted ancestry junction burden (1). |
-| 37 | `ancestry_painting_callability_fraction` | ancestry painting callability fraction (1). |
+| 37 | `ancestry_painting_callability_fraction` | callable fraction of the repaint's evidence-level release, not published (1). |
 | 38 | `informative_unit_count` | material units (1-Morgan units of the working map) on which the child's own evidence picks a |
 | 39 | `informative_morgans` | working Morgans of those units; reported only (Morgans). |
 | 40 | `local_state_bootstrap_fraction` | local state bootstrap fraction (1). |
@@ -591,7 +591,7 @@ Source: [`EVIDENCE_SUMMARY_COLUMNS`](../../haplotype_reconstruction/outputs/repo
 |---|---|---|
 | 1 | `contig` | contig identifier (text). |
 | 2 | `informative_markers` | informative markers (1). |
-| 3 | `mean_minimum_ancestry_junctions` | mean minimum ancestry junctions (painting bins). |
+| 3 | `mean_minimum_ancestry_junctions` | mean minimum ancestry junctions, repaint's evidence-level release (painting bins). |
 | 4 | `mean_callable_haplotype_bins` | mean callable haplotype bins (1). |
 
 ## pedigree/chromosome_summary.csv

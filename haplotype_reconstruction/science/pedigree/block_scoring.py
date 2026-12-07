@@ -26,25 +26,34 @@ def _DECLARED_GRID_INDEX(parameters) -> int:
 
 
 def _pair_counts(schedule, dyads, description, claim_threads):
-    """(incompatible, chance exposure, bins) float64 [pieces, D] of one component: per piece and dyad the bins where
-    both released pairs are known and share no local class (x), the sum of 1 - q over the bins where both are known
-    (q the cohort chance of a shared class at the bin, relationship.pair_chance), and those bins' number: the counts
-    of the relationship model's pair allowance (science.pedigree.allowances). Sequences come from the relationship
-    model's own parallel kernel, in bounded chunks of dyads."""
+    """(incompatible, chance exposure, bins) float64 [pieces, D] of one component: per piece and dyad, over the bins
+    where both released pairs are known, each bin weighted by w = max(0, 1 - u_a - u_b) (u the schedule's posterior
+    probability that a sample's painted pair is wrong, junctions.ComponentSchedule.pair_error): the weighted bins
+    whose pairs share no local class (x), the weighted sum of 1 - q (q the cohort chance of a shared class at the
+    bin, relationship.pair_chance), and the weighted bins: the counts of the relationship model's pair allowance
+    (science.pedigree.allowances). The pair unit's isolated error is max(floor, u_a + u_b): the floor prices the
+    incompatibility the label posterior does not explain, so each bin counts with the posterior's probability that
+    its labels are right (w; 1 at a confident bin; 4.36). Sequences come from the relationship model's own parallel
+    kernel, in bounded chunks of dyads."""
     show = 1.0 - relationship.pair_chance(schedule.classes, schedule.known)
+    pair_error = (np.zeros(schedule.known.shape) if schedule.pair_error is None
+                  else np.asarray(schedule.pair_error, dtype=np.float64))
     out = np.zeros((3, len(description), len(dyads)))
     step = int(PEDIGREE_WORKSPACE.relationship_sequence_chunk)
     for first in range(0, len(dyads), step):
         claim_threads()
         last = min(first + step, len(dyads))
-        sequence = relationship.pair_sequence(schedule.classes, schedule.known, dyads[first:last])
+        chunk = dyads[first:last]
+        sequence = relationship.pair_sequence(schedule.classes, schedule.known, chunk)
+        weight = np.maximum(0.0, 1.0 - pair_error[chunk[:, 0]] - pair_error[chunk[:, 1]])
+        weight[sequence < 0] = 0.0
         for row, piece in enumerate(description):
             part = sequence[:, piece.first_bin:piece.stop_bin]
-            seen = part >= 0
-            out[0, row, first:last] = np.count_nonzero(part == 1, axis=1)
-            out[1, row, first:last] = seen @ show[piece.first_bin:piece.stop_bin]
-            out[2, row, first:last] = np.count_nonzero(seen, axis=1)
-        del sequence
+            w = weight[:, piece.first_bin:piece.stop_bin]
+            out[0, row, first:last] = np.where(part == 1, w, 0.0).sum(axis=1)
+            out[1, row, first:last] = w @ show[piece.first_bin:piece.stop_bin]
+            out[2, row, first:last] = w.sum(axis=1)
+        del sequence, weight
     return out[0], out[1], out[2]
 
 

@@ -592,11 +592,34 @@ Cost and scope: O(N B J²); O(J²). These terms describe the unit’s work/stora
 ## ps19 Minimum-switch schedules and joint transmission likelihood
 
 Order selected-marker trajectories in the contig's canonical REF/ALT coding and pool locally identical classes.
-Trace each sample's minimum-switch unordered trajectory pair per bin, taking the first minimum path in pair order
-or the last under the explicit reversal convention. Alternative equally parsimonious whole paths are not integrated. Build the
-schedule, its local homologue classes, the mask of bins with both painted labels known and the number T of distinct
+Trace each sample's minimum-switch unordered trajectory pair per bin through its released painted classes, taking the
+first minimum path in pair order or the last under the explicit reversal convention. Alternative equally parsimonious
+whole paths are not integrated. Build the schedule, its local homologue classes, the mask of bins with both released
+labels known (the bins that emit, with the label posterior's errors below) and the number T of distinct
 whole-component trajectories together. Count summaries for graph ordering come from that same trace.
 [PD28](#pd28) rebuilds these schedules for relationship evidence.
+
+<a id="label-posterior"></a>
+**The label posterior.** The painting stores, per sample and bin, the release chain's PAIR_MASS_TOP largest
+posterior masses of unordered label pairs with both tracks copying faithfully. A bin's true label pair is one of them
+with its mass or, with the remainder 1 − (sum of the masses), any other pair or a panel-error copy; a BACKGROUND or
+unanchored label carries no founder class. The released labels are evaluated under this mixture by bin-local class
+at the selected markers, as the schedules compare them: with c_0, c_1 their local classes,
+u = 1 − (mass of the pairs whose classes are the multiset {c_0, c_1}) is the probability that the released pair is
+wrong; for c_0 ≠ c_1, v_t = 1 − (mass of the pairs carrying c_t) that label t is wrong; for c_0 = c_1 = c,
+v_0 = v_1 = 1 − (1/2) Σ mass × (copies of c), the expected share of the two copies that is wrong. The
+remainder counts as error mass: a wrong class goes wherever the consumer's error law sends it (PD06's mismatch, PD28's
+isolated error, PD29's error patterns). On the repaints of nine known-truth designs (adq, bc8, d3p2, sr003, tc, ti2,
+ti10, famhsc, famhsd) u of the decoded pair rises with its true local-pair error on every design; at released bins it
+misses fewer wrong pairs at u < 1e-4 than the painting's untempered label-error statistic h (1-77 % against 48-86 %)
+but is 3-8 times overconfident between 1e-3 and 0.1, so each consumer keeps its floor: the allowance is the larger of
+the run's estimated rate and the posterior's error. Bins without both released labels do not emit. Reading them
+through the posterior was tried on pedigree replays of five designs: decoded labels in the minimum-switch trace
+raised the contaminated design adq's painted junctions per Morgan from 2.4 to 3.9 (median); the trace's classes
+evaluated under the mixture at every bin set aside all 190 of adq's guard witnesses (65 before), withheld a true edge
+at a pair score of −17 nats and raised its genotype errors by 1 %. The posterior there is not calibrated enough to
+emit.
+Cost O(N B P) per component, no K dependence beyond the schedules'.
 
 The direction evidence is the joint likelihood of the two samples' scheduled homologues, defined in
 [PD06](#finite-continuous-direction). Reset its four-state phase law independently at each component.
@@ -768,9 +791,9 @@ At a bin boundary, the selector stays with probability 1 − theta and switches 
 prepared meiotic selector probabilities (numerically bounded by `transmission_switch_floor` and 1/2).
 
 At an informative bin the emission is 1 − m if the copied child's and selected parent's local painted classes
-agree, and m otherwise, with the bin's allowance m = min(1/2, max(m_run, v_c + v_p)): v the painting's per-bin
-label-error statistic of each sample's matched homologue (the reference painting's posterior allocation of expected
-lost copies; 4.21 h, A9, read from the painting's untempered chain). The floor m_run is the run's own label mismatch
+agree, and m otherwise, with the bin's allowance m = min(1/2, max(m_run, v_c + v_p)): v the label posterior's
+probability that each sample's matched homologue's painted label is wrong ([the label posterior](#label-posterior),
+4.36; A9). The floor m_run is the run's own label mismatch
 ([label allowances](#label-allowances), 4.35); `DirectionParameters.mismatch_probability` (0.01, 4.20's constant) is
 read only by a run that links no pair. These
 allowances are data-dependent working scores: penalties stay finite and one bin's contrast is bounded, but no union
@@ -815,10 +838,12 @@ independent of both allowances).
   validation designs it is 1.4e-5 (clean short reads) to 1.7e-2 (contaminated reads), where truly copied homologues
   carry different classes in 1e-5 to 8e-4 of the bins.
 - *The relationship model's isolated error of a pair unit ([PD28](#pd28)).* (x + 1/2) / (sum(1 − q) + 1 / (2 d))
-  over the linked pairs' bins with both released pairs known: x the bins where the two pairs share no local class,
-  q the cohort chance of a shared class at the bin (1 − q is the chance that a wrong label shows), d the declared
-  `isolated_error`. On the validation designs it is within a factor of two of the rate measured on the true pairs
-  on 22 of 25 (3e-6 to 1.3e-3 per bin).
+  over the linked pairs' bins with both released pairs known, each weighted by w = max(0, 1 − u_a − u_b) (4.36):
+  x the weighted bins where the two pairs share no local class, q the cohort chance of a shared class at the bin
+  (1 − q is the chance that a wrong label shows), d the declared `isolated_error`. The unit's isolated error is
+  max(floor, u_a + u_b), so the floor prices the incompatibility the label posterior does not already explain: a bin
+  counts with the posterior's probability that both its pairs are right (1 at a confident bin). On the validation
+  designs it is within a factor of two of the rate measured on the true pairs on 22 of 25 (3e-6 to 1.3e-3 per bin).
 
 *The prior.* Each estimate is the posterior mode of its rate under the prior m^(1/2) exp(−m / (2 d)), d the declared
 value of that rate: the half count of the Jeffreys (continuity) term of a rate estimated from a count, with the prior
@@ -1454,17 +1479,18 @@ g = p00 when both labels equal their true classes, p10 when only label 0 differs
 p11 when both differ. The statistic keeps no class-specific mass for a wrong label, so a wrong label's whole mass goes
 to whichever class a hypothesis needs: the vote is never more decisive about a wrong label than this law, whatever the
 number of local classes (spreading the mass over the K_b - 1 other classes would make each wrong label cost
-ln(K_b - 1) more and erode true-parent votes at large K_b). The joint law comes from the painting's label-error
-statistic of the member (h, from the untempered chain, on its scheduled homologues): v_t the probability that label t
-is wrong and u that the pair is wrong. Since the pair is right exactly when both released classes are carried,
-u = P(label 0 wrong or label 1 wrong) and p11 = v_0 + v_1 - u, p10 = v_0 - p11, p01 = v_1 - p11, p00 = 1 - u. The floor
-stays because the posterior is overconfident: each marginal lies in [delta, 1/2], delta the run's own label mismatch
-([label allowances](#label-allowances), 4.35; `DirectionParameters.mismatch_probability`, 0.01, for a run that links
-no pair: PD06's convention), p11 is clipped to what the marginals allow, and every error pattern is at least its
-independence value at the floor (p10, p01 >= delta (1 - delta), p11 >= delta^2), p00 being the remainder. No pattern is
-zero, so every emission is positive: a hypothesis needing a wrong label is penalised, never excluded. Without label
-errors the law is (1 - delta)^2, delta (1 - delta), delta (1 - delta), delta^2. The per-bin posterior marginals enter every bin as
-emissions; their dependence along the chain is not modelled. Bins without both labels emit 1. A witness may instead be a half child of latent 0 or of latent
+ln(K_b - 1) more and erode true-parent votes at large K_b). The joint law comes from the label posterior of the
+member ([the label posterior](#label-posterior), 4.36, on its scheduled homologues): v_t the probability that
+label t is wrong and u that the pair is wrong. Since the pair is right exactly when both released classes are
+carried, u = P(label 0 wrong or label 1 wrong) and p11 = v_0 + v_1 - u, p10 = v_0 - p11, p01 = v_1 - p11,
+p00 = 1 - u. The floor stays because the posterior is overconfident: each marginal lies in [delta, 1/2], delta the
+run's own label mismatch ([label allowances](#label-allowances), 4.35; `DirectionParameters.mismatch_probability`,
+0.01, for a run that links no pair: PD06's convention), p11 is clipped to what the marginals allow, and every error
+pattern is at least its independence value at the floor (p10, p01 >= delta (1 - delta), p11 >= delta^2), p00 being the
+remainder. No pattern is zero, so every emission is positive: a hypothesis needing a wrong label is penalised, never
+excluded. Without label errors the law is (1 - delta)^2, delta (1 - delta), delta (1 - delta), delta^2. The per-bin
+posterior marginals enter every bin as emissions; their dependence along the chain is not modelled. Bins without both
+labels emit 1. A witness may instead be a half child of latent 0 or of latent
 1 (one homologue through a meiotic selector over that diploid's homologues, the other a free founder mosaic under
 the same law, summed), a direct observation of a latent diploid (a sequenced parent of the family; under PAR only
 latent 1) or an outsider explained by its own mosaic, each at log prior ln(rho_u), a child at ln(1 - 5 rho_u); c is

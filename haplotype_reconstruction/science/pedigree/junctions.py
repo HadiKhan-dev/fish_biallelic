@@ -53,6 +53,14 @@ def _local_classes(named_alleles, bin_start, bin_stop):
     return mapping
 
 
+def local_classes(named_alleles: np.ndarray, bin_start: np.ndarray, bin_stop: np.ndarray) -> np.ndarray:
+    """int16 [B, C]: each trajectory class's bin-local class (first occurrence among the classes with the same
+    selected-marker alleles in the bin), the classes the schedules compare (``named_alleles`` int8 [C, M], bins as
+    marker index ranges)."""
+    return _local_classes(np.require(named_alleles, np.int8, ("C", "W")), np.require(bin_start, np.int64, ("C", "W")),
+                          np.require(bin_stop, np.int64, ("C", "W")))
+
+
 @kernel(overloads=OVERLOADS["junctions._pooled_labels"], cache=True, parallel=True, nogil=True)
 def _pooled_labels(labels, mapping):
     n_samples, n_bins, _ = labels.shape
@@ -287,9 +295,9 @@ class ComponentSchedule:
     callable_bins: np.ndarray
     # int64 [T, B] bin-local class of each whole-component trajectory (PD29 family transmission); None when empty.
     trajectory_classes: np.ndarray | None = None
-    # float64 [N, B, 2] probability that each SCHEDULED homologue's painted label is wrong (the painting's v of the
-    # track whose pooled class it carries; the larger of the two when it carries neither), and float64 [N, B] that
-    # the released pair is wrong (u); zero where a label is unknown or the painting supplied none (ADVICE2 11.1).
+    # float64 [N, B, 2] probability that each SCHEDULED homologue's painted label is wrong (the label posterior's v of
+    # the track whose pooled class it carries; the larger of the two when it carries neither), and float64 [N, B] that
+    # the painted pair is wrong (u); zero where a label is unknown or none was supplied (prepare.posterior_labels).
     homologue_error: np.ndarray | None = None
     pair_error: np.ndarray | None = None
 

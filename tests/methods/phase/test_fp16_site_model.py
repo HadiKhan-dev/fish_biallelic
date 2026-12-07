@@ -1,16 +1,15 @@
 """FP16: the site model. Ordered allele posteriors per site: each known label pair weighs its ordered allele prior
 (per-copy panel-allele flip uncertainty) by the misread-projected likelihood in the retained branch, the site-deviation
 branch uses the raw likelihood and the ordered cohort genotype prior; unknown pairs and nonpositive normalisers are
-skipped; posterior settings are validated against the attainable certainty ceiling."""
+skipped; the phase-set statistic's model (no departure) gives a fully determined heterozygote certainty 1, while a
+departure caps it."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
-from haplotype_reconstruction.core.errors import SettingsError
 from haplotype_reconstruction.science.phase import release_kernels as rk
-from haplotype_reconstruction.science.phase.parameters import PhaseParameters
 
 pytestmark = pytest.mark.method_unit("fp16")
 
@@ -152,39 +151,46 @@ def test_a_certain_pair_without_flips_or_deviation_gives_its_panel_alleles():
     np.testing.assert_allclose(out[:, 1], [0, 1, 0, 0], atol=ATOL)  # (0, 1): ordered state 01
 
 
-@pytest.mark.parametrize("deviation", [1e-4, 0.001, 0.01, 0.1])
-@pytest.mark.parametrize("misread", [0.0, 0.001, 0.01])
-def test_set_posterior_is_validated_against_the_attainable_orientation_ceiling(deviation, misread):
-    """A fully determined heterozygous site has orientation certainty R / (R + (e/2)^2), R = a^2 t + (a + e/2)^2 - a^2,
-    e = 1 - sqrt(1 - d), a = 1 - e, t = (1 - m)^2 + m^2 (each homologue departs separately; the wrong order needs two
-    departures): set_posterior must lie strictly below it."""
-    e = 1 - np.sqrt(1 - deviation)
-    a = 1 - e
-    t = (1 - misread) ** 2 + misread**2
-    right = a * a * t + (a + e / 2) ** 2 - a * a
-    ceiling = right / (right + (e / 2) ** 2)
-    if misread == 0.0:
-        np.testing.assert_allclose(ceiling, (1 - e / 2) ** 2 / ((1 - e / 2) ** 2 + (e / 2) ** 2), rtol=1e-9)
-    below = 0.5 + 0.98 * (ceiling - 0.5)
-    PhaseParameters(set_site_deviation=deviation, phase_posterior=0.51, set_posterior=below).validate_set_posterior(
-        misread
-    )
-    above = ceiling + 0.25 * (1 - ceiling)
-    with pytest.raises(SettingsError):
-        PhaseParameters(set_site_deviation=deviation, phase_posterior=0.51, set_posterior=above).validate_set_posterior(
-            misread
-        )
-    # the ceiling is attained: a certain heterozygous pair under the set model has exactly this certainty
+def _determined_heterozygote_certainty(epsilon, misread, alt_frequency):
+    """max(P01, P10) / (P01 + P10) of a certain (0, 1) label pair without flips at reads (0, 1, 0) under the site model
+    (kernel) at departure ``epsilon``, the site's cohort law in Hardy-Weinberg proportions at ALT frequency
+    ``alt_frequency``."""
     P = np.zeros((1, 2, 2))
     P[0, 0, 1] = 1.0
+    p = alt_frequency
+    cohort = np.array([[(1 - p) ** 2, 2 * p * (1 - p), p * p]])
     out = rk.site_posteriors(
         P, np.zeros(1, np.int64), np.array([[0], [1]], np.int8), np.array([[0.0, 1.0, 0.0]], np.float32),
-        np.full((1, 3), 1 / 3), deviation, np.zeros((2, 1)), np.full((2, 1), -1, np.int64), np.zeros((2, 1)), misread,
+        cohort, epsilon, np.zeros((2, 1)), np.full((2, 1), -1, np.int64), np.zeros((2, 1)), misread,
     )
-    np.testing.assert_allclose(max(out[1, 0], out[2, 0]) / (out[1, 0] + out[2, 0]), ceiling, rtol=1e-9)
+    return max(out[1, 0], out[2, 0]) / (out[1, 0] + out[2, 0])
 
 
-def test_default_settings_satisfy_the_ceiling():
-    PhaseParameters().validate_set_posterior(0.0)
-    e = 1 - np.sqrt(1 - PhaseParameters().set_site_deviation)
-    assert PhaseParameters().set_posterior < (1 - e / 2) ** 2 / ((1 - e / 2) ** 2 + (e / 2) ** 2)
+@pytest.mark.parametrize("misread", [0.0, 0.001, 0.01, 0.1])
+@pytest.mark.parametrize("alt_frequency", [0.05, 0.5, 0.95])
+def test_with_no_departure_a_determined_heterozygote_has_certain_orientation(misread, alt_frequency):
+    """The phase-set statistic's site model (no departure): the wrong order of a heterozygote whose label pair is
+    certain and carries no flip has probability 0 for every misread rate and genotype law, so such a witness never
+    ends a set and set_posterior needs no check against a ceiling."""
+    got = _determined_heterozygote_certainty(0.0, misread, alt_frequency)
+    np.testing.assert_allclose(got, 1.0, rtol=1e-9)  # exact by construction (P10 = 0); tolerance per policy
+
+
+@pytest.mark.parametrize("epsilon", [3e-5, 0.001, 0.0087, 0.05])
+@pytest.mark.parametrize("misread", [0.0, 0.01])
+@pytest.mark.parametrize("alt_frequency", [0.05, 0.5])
+def test_a_departure_caps_a_determined_heterozygote_below_certainty(epsilon, misread, alt_frequency):
+    """Each homologue departs separately (e = 1 - sqrt(1 - eps)) to an allele drawn at the cohort ALT frequency pi1, so
+    the wrong order needs two departures: certainty R / (R + e^2 pi0 pi1), R = a^2 t + (a + e pi0)(a + e pi1) - a^2,
+    a = 1 - e, t = (1 - m)^2 + m^2. The per-site phase calls carry this cap; the set statistic does not (a departure
+    says nothing about the frame)."""
+    e = 1 - np.sqrt(1 - epsilon)
+    a = 1 - e
+    t = (1 - misread) ** 2 + misread**2
+    pi1 = alt_frequency
+    pi0 = 1 - pi1
+    right = a * a * t + (a + e * pi0) * (a + e * pi1) - a * a
+    expected = right / (right + e * e * pi0 * pi1)
+    got = _determined_heterozygote_certainty(epsilon, misread, alt_frequency)
+    np.testing.assert_allclose(got, expected, rtol=1e-9)  # a few float products: rtol far above rounding
+    assert got < 1.0 - 1e-12

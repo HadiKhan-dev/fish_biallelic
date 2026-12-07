@@ -81,7 +81,8 @@ def compute_release(inputs: ReleaseInputs, *, cores: int = 1) -> FounderRelease:
             ):
                 raise InvariantError("founder panel sites are missing from the evidence record")
             original.append((positions, calls))
-            seen.append(component.carrier_observed(positions, columns, observed, len(calls)))
+            # a carrier observes an allele where its published call (at the shared release posterior) names the row
+            seen.append(component.published_view().carrier_observed(positions, columns, observed, len(calls)))
     masked, _counts, masks = withhold_unobserved(original, seen)
     alternatives = inputs.assembly.release_alternatives
     need_alleles = any(

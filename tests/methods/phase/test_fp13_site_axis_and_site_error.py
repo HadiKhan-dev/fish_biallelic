@@ -231,10 +231,11 @@ def test_site_error_score_and_fit_match_reference_and_bic_gate():
     label_error[0, 0, 0] = np.nan  # NaN pair error falls back to 0
 
     painting = _minimal_painting_for_site_error(sample_ids, positions, panel, labels, eps=0.005, label_error=label_error)
-    dosage, redraw = _project(painting, positions)
-    assert np.all(dosage[:8] == 0)
-    assert np.all(dosage[8] == 1)
-    assert np.all(dosage[9:] == 2)
+    weights, redraw = _project(painting, positions)
+    # Exact: the released labels are point masses on the painted dosage (0/1 by construction).
+    assert np.all(weights[:8] == [1.0, 0.0, 0.0])
+    assert np.all(weights[8] == [0.0, 1.0, 0.0])
+    assert np.all(weights[9:] == [0.0, 0.0, 1.0])
     # Tolerance: float32 label_error cast to float64 matches 1 - (1 - eps)(1 - u) to float32 precision.
     np.testing.assert_allclose(redraw[0], 0.005, rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(redraw[1], 1.0 - (1.0 - 0.005) * (1.0 - float(np.float32(0.02))), rtol=1e-9, atol=1e-10)
@@ -301,7 +302,8 @@ def test_site_error_score_and_adjust_likelihoods_match_closed_form():
     rates = np.array([2.0**-6, 2.0**-4])
     d_mis = 0.005
 
-    got = _score(ref, alt, error, balance, inverse, painted, redraw, cohort, eligible, rates, allele_misread=d_mis)
+    weights = np.stack([painted == value for value in range(3)], axis=2).astype(np.float64)
+    got = _score(ref, alt, error, balance, inverse, weights, redraw, cohort, eligible, rates, allele_misread=d_mis)
 
     # Independent reference
     raw = count_log_likelihoods(ref, alt, error, balance, inverse)
@@ -366,8 +368,9 @@ def test_site_error_hypotheses_are_scored_under_the_consumers_loss_law():
     eligible = np.ones(samples, bool)
     rates = np.array([0.02, 0.1])
     miss = np.array([0.0, 0.8, 0.4])
-    clean = _score(ref, alt, error, balance, 0.0, painted, redraw, cohort, eligible, rates, 0.002)
-    lossy = _score(ref, alt, error, balance, 0.0, painted, redraw, cohort, eligible, rates, 0.002, miss, 0.0)
+    weights = np.stack([painted == value for value in range(3)], axis=2).astype(np.float64)
+    clean = _score(ref, alt, error, balance, 0.0, weights, redraw, cohort, eligible, rates, 0.002)
+    lossy = _score(ref, alt, error, balance, 0.0, weights, redraw, cohort, eligible, rates, 0.002, miss, 0.0)
     np.testing.assert_array_equal(lossy[0], clean[0])        # exact: the unrated site takes the clean path
     raw = count_log_likelihoods(ref, alt, error, balance, 0.0)
     prior = redraw[:, :, None] * cohort + (1 - redraw[:, :, None]) * ((painted[:, :, None] == np.arange(3))
@@ -388,3 +391,74 @@ def test_site_error_hypotheses_are_scored_under_the_consumers_loss_law():
                 expected = (np.log((channel(rewritten, miss[j]) * prior[:, j]).sum(1)) - base).sum()
                 np.testing.assert_allclose(lossy[j, side, step], expected, rtol=1e-9, atol=1e-10)
     assert not np.allclose(lossy[1], clean[1], rtol=1e-6, atol=1e-6)  # the law matters at a rated site
+
+
+def test_site_error_is_the_marginal_likelihood_ratio_over_the_label_posterior():
+    """With the painting's label posterior a cell's painted dosage masses come from its stored top pairs (a pair with
+    an unknown allele and the remainder have an unknown dosage), and its likelihood ratio is the marginal ratio
+    (w_0 L1_0 + w_2 L1_2 + w_1 L0_1 + w_u L0_u) / (w_0 L0_0 + w_2 L0_2 + w_1 L0_1 + w_u L0_u): an independent
+    enumeration in probability space. A cell whose reads a painted heterozygote explains far better than its painted
+    homozygote gives the site error almost no support, unlike the mass-weighted ratio w_0 LR_0 + (1 - w_0)."""
+    N, L = 2, 3
+    positions = (np.arange(L, dtype=np.int64) + 1) * 100
+    panel = np.array([[0, 0, 0], [1, 1, 1], [0, -1, 1]], dtype=np.int8)  # rows 0, 1, 2 (row 2 unknown at site 1)
+    labels = np.zeros((N, 2, 1), dtype=np.int32)
+    painting = _minimal_painting_for_site_error(tuple("ab"), positions, panel, labels, eps=0.004)
+    comp = painting.components[0]
+    states = np.zeros((N, 1, 3, 2), dtype=np.uint8)
+    states[0, 0] = [(0, 0), (0, 1), (1, 2)]   # sample a: hom-REF 0.6, het 0.3, (1, 2) 0.05
+    states[1, 0] = [(1, 1), (2, 2), (0, 2)]   # sample b: hom-ALT 0.5, (2, 2) 0.4, (0, 2) 0.05
+    masses = np.array([[[0.6, 0.3, 0.05]], [[0.5, 0.4, 0.05]]], dtype=np.float32)
+    painting = dataclasses.replace(
+        painting, components=(dataclasses.replace(comp, pair_states=states, pair_masses=masses),))
+    weights, redraw = _project(painting, positions)
+    m = masses.astype(np.float64)
+    # (1, 2) is dosage 1 at site 0 (row 2 REF), unknown at site 1, dosage 2 at site 2; (2, 2) is dosage 0, unknown, 2;
+    # (0, 2) is dosage 0, unknown, 1.
+    expected = np.array([
+        [[m[0, 0, 0], m[0, 0, 1] + m[0, 0, 2], 0.0], [m[0, 0, 0], m[0, 0, 1], 0.0], [m[0, 0, 0], m[0, 0, 1], m[0, 0, 2]]],
+        [[m[1, 0, 1] + m[1, 0, 2], 0.0, m[1, 0, 0]], [0.0, 0.0, m[1, 0, 0]], [0.0, m[1, 0, 2], m[1, 0, 0] + m[1, 0, 1]]],
+    ])
+    # Tolerance: sums of float32 masses read as float64.
+    np.testing.assert_allclose(weights, expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(redraw, 0.004, rtol=1e-12, atol=1e-12)
+
+    error = np.array([0.01, 0.01])
+    ref = np.array([[8, 18, 1], [2, 0, 1]])
+    alt = np.array([[5, 0, 20], [19, 0, 25]])
+    cohort = np.tile([0.3, 0.4, 0.3], (N, L, 1))
+    rates = np.array([2.0**-6, 2.0**-3])
+    got = _score(ref, alt, error, np.array([0.5, 0.5]), 0.0, weights, redraw, cohort, np.ones(N, bool), rates)
+    raw = count_log_likelihoods(ref, alt, error, np.array([0.5, 0.5]), 0.0)
+    want = np.zeros((L, 2, 2))
+    for i in range(N):
+        for j in range(L):
+            w = weights[i, j]
+            if w[0] + w[2] == 0 or ref[i, j] + alt[i, j] == 0:
+                continue
+            lik = np.exp(raw[i, j])
+            priors = [0.004 * cohort[i, j] + 0.996 * (np.arange(3) == d) for d in range(3)]
+            rest = w[1] * priors[1] @ lik + (1 - w.sum()) * cohort[i, j] @ lik
+            null = w[0] * priors[0] @ lik + w[2] * priors[2] @ lik + rest
+            for side in (0, 1):
+                minor, major = (alt[i, j], ref[i, j]) if side == 0 else (ref[i, j], alt[i, j])
+                for step, h in enumerate(rates):
+                    changed = lik.copy()
+                    changed[2 * side] = np.exp(float(hom_log_likelihood(minor, major, 0.01 + 0.98 * h)))
+                    alternative = w[0] * priors[0] @ changed + w[2] * priors[2] @ changed + rest
+                    want[j, side, step] += np.log(alternative / null)
+    # Tolerance: log-space evaluation against a direct probability-space enumeration, well above rounding.
+    np.testing.assert_allclose(got, want, rtol=1e-9, atol=1e-10)
+
+    # Sample a at site 0 reads 8 REF / 5 ALT: painted hom-REF 0.6, heterozygous 0.35. The heterozygote explains the
+    # reads, so the hom-REF site error at rate 1/8 gains little (log ratio ~0.16); the mass-weighted ratio would give
+    # it strong support (~3.7). Bounds with a wide margin.
+    lik = np.exp(raw[0, 0])
+    prior = 0.004 * cohort[0, 0] + 0.996 * (np.arange(3) == 0)
+    changed = lik.copy()
+    changed[0] = np.exp(float(hom_log_likelihood(alt[0, 0], ref[0, 0], 0.01 + 0.98 * rates[1])))
+    weighted = np.log(0.6 * (prior @ changed) / (prior @ lik) + 0.4)
+    single = got - _score(ref * np.array([[0], [1]]), alt * np.array([[0], [1]]), error, np.array([0.5, 0.5]), 0.0,
+                          weights, redraw, cohort, np.ones(N, bool), rates)
+    assert weighted > 3.0
+    assert 0.0 < single[0, 0, 1] < 0.5

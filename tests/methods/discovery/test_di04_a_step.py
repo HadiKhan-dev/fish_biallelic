@@ -10,6 +10,7 @@ import _discovery_builders as B
 from haplotype_reconstruction.science.discovery.fixed_k.assign import assign, tie_mask
 from haplotype_reconstruction.science.discovery.fixed_k.fit import prepare_workspace
 from haplotype_reconstruction.science.discovery.parameters import FixedKModelParameters
+from haplotype_reconstruction.science.shared.misfit import start_copy_mass
 
 pytestmark = pytest.mark.method_unit("di04")
 
@@ -17,6 +18,10 @@ pytestmark = pytest.mark.method_unit("di04")
 COST = dict(rtol=1e-12, atol=1e-10)
 CONFIDENT = np.array([1.0, 1e-6, 1e-6])  # a near-certain homozygous REF cell
 HET = np.array([1e-6, 1.0, 1e-6])  # a near-certain heterozygous cell
+# The unexplained copy's mass of the one-sample band fixtures (a fixture value). They fit more rows than the sample's
+# two homologues, where discovery's start 1 / (2N) = 1/2 would make the unknown copy the likelier label and its
+# unclipped odds a credit; they test the band and the meet among row pairs, so unknown copies stay costly.
+BAND_MASS = 0.01
 
 
 def normalised(*cells):
@@ -25,8 +30,11 @@ def normalised(*cells):
     return gl / gl.sum(axis=-1, keepdims=True)
 
 
-def run(likelihoods, observed, rows, model=None, reverse=False, bin_reset=B.BIN_RESET):
-    workspace = prepare_workspace(likelihoods, observed, model or FixedKModelParameters(), reverse=reverse, bin_reset=bin_reset)
+def run(likelihoods, observed, rows, model=None, reverse=False, bin_reset=B.BIN_RESET, mass=None):
+    workspace = prepare_workspace(
+        likelihoods, observed, model or FixedKModelParameters(), reverse=reverse, bin_reset=bin_reset,
+        unknown_copy_mass=mass,
+    )
     return assign(workspace, np.asarray(rows, dtype=np.int64), with_ties=True), workspace
 
 
@@ -69,7 +77,7 @@ def test_rows_differing_only_where_the_sample_is_unobserved_tie_exactly():
     likelihoods = normalised([CONFIDENT, CONFIDENT, [1 / 3] * 3])
     observed = np.array([[True, True, False]])
     rows = [[0, 0, 0], [0, 0, 1]]
-    (assignments, _, slots, mask), _ = run(likelihoods, observed, rows)
+    (assignments, _, slots, mask), _ = run(likelihoods, observed, rows, mass=BAND_MASS)
     assert tied_states(mask[0], 2) == {(0, 0), (0, 1), (1, 1)}
     assert tuple(assignments[0]) == (2, 2) and slots[0] == 0
 
@@ -78,7 +86,7 @@ def test_two_explanations_sharing_one_founder_give_that_founder_and_an_unknown_c
     likelihoods = normalised([HET, HET, HET, [1 / 3] * 3])
     observed = np.array([[True, True, True, False]])
     rows = [[1, 1, 0, 0], [0, 0, 1, 0], [0, 0, 1, 1]]  # r0 + r1 and r0 + r2 differ only at the unobserved site
-    (assignments, _, slots, mask), _ = run(likelihoods, observed, rows)
+    (assignments, _, slots, mask), _ = run(likelihoods, observed, rows, mass=BAND_MASS)
     assert tied_states(mask[0], 3) == {(0, 1), (0, 2)}
     assert tuple(assignments[0]) == (0, 3) and slots[0] == 0
 
@@ -87,7 +95,7 @@ def test_disjoint_explanations_leave_both_copies_unknown():
     likelihoods = normalised([HET, HET, HET, HET])
     observed = np.ones((1, 4), dtype=bool)
     rows = [[1, 1, 0, 0], [0, 0, 1, 1], [1, 0, 1, 0], [0, 1, 0, 1]]  # r0 + r1 = r2 + r3 = all heterozygous
-    (assignments, _, slots, mask), _ = run(likelihoods, observed, rows)
+    (assignments, _, slots, mask), _ = run(likelihoods, observed, rows, mass=BAND_MASS)
     assert tied_states(mask[0], 4) == {(0, 1), (2, 3)}
     assert tuple(assignments[0]) == (4, 4) and slots[0] == 0
 
@@ -97,7 +105,7 @@ def test_states_inside_the_sample_band_are_tied(epsilon, tied):
     """(0, 0) and (0, 1) differ by log(1 + epsilon) nats: a quarter of the 2^-13 band (tied) or eight times it."""
     likelihoods = normalised([CONFIDENT, [1.0, 1.0 + epsilon, 1e-6]])
     observed = np.ones((1, 2), dtype=bool)
-    (assignments, _, slots, mask), workspace = run(likelihoods, observed, [[0, 0], [0, 1]])
+    (assignments, _, slots, mask), workspace = run(likelihoods, observed, [[0, 0], [0, 1]], mass=BAND_MASS)
     assert workspace.quanta.sample == 2.0**-13
     assert slots[0] == 0
     if tied:
@@ -112,11 +120,49 @@ def test_fewer_unknown_copies_win_inside_the_band_under_either_convention(delta,
     """K = 1, one site: (0, U) costs delta nats less than (0, 0). Inside the band the row pair still wins; the
     preference is a model rule, so reversed conventions keep it. (0, U) costs -log((GL0 + GL1) / 2) plus the unknown
     copy's entry cost, so GL1 / GL0 = 2 exp(entry + delta) - 1 puts it delta below (0, 0)."""
-    entry = B.unknown_entry(FixedKModelParameters(), 1)
+    entry = B.unknown_entry(start_copy_mass(1), 1)  # the workspace's start for one sample
     likelihoods = normalised([[1.0, 2.0 * np.exp(entry + delta) - 1.0, 1e-9]])
     (assignments, _, slots, _), _ = run(likelihoods, np.ones((1, 1), dtype=bool), [[0]], reverse=reverse)
     assert slots[0] == category
     assert tuple(assignments[0]) == ((0, 0) if category == 0 else (0, 1))
+
+
+@pytest.mark.parametrize("mass,flat_slot", [(0.02, 0), (1.0 / 31.0, 0), (0.05, 2), (0.2, 2)])
+def test_unknown_copy_odds_hold_either_sign_at_k30(mass, flat_slot):
+    """K = 30, the design's founder ceiling: each unknown copy pays its prior odds against one row, path divisor x
+    log((1 - w) / (30 w)), unclipped on either side of w = 1/31, past which the unknown copy is the likelier label and
+    the odds a credit (local selection's bank refits read the contig's estimate of w, which can pass 1/31 there).
+    Costs, assignments, slots and ties are the reference's, whose switches charge e max(0, u[to] - u[from]). Sample
+    0's observed cells are flat, so every state explains them alike and the entries alone decide: the row pairs win
+    (slot 0) while the odds are no credit beyond the band, (U, U) wins (slot 2) once they are."""
+    import math
+
+    from haplotype_reconstruction.science.shared.parameters import PATH_DIVISOR
+
+    # 1e-9 relative, 1e-10 absolute: per-sample Viterbi sums over 24 sites, far above rounding and far below the
+    # 2^-13-nat sample band.
+    tol = dict(rtol=1e-9, atol=1e-10)
+    k = 30
+    rng = np.random.default_rng(30)
+    likelihoods, observed = B.random_likelihoods(rng, 8, 24, missing=0.2)
+    likelihoods[0] = 1.0 / 3.0
+    observed[0] = True
+    rows = rng.integers(0, 2, (k, 24)).astype(np.int64)
+    model = replace(FixedKModelParameters(), snps_per_bin=4)
+    workspace = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET, unknown_copy_mass=mass)
+    entry = workspace.unknown_entry(k)
+    # one logarithm: 1e-9 relative; at w = 1/31 the odds are 0 up to rounding (1e-12 absolute)
+    np.testing.assert_allclose(entry, PATH_DIVISOR * math.log((1.0 - mass) / (k * mass)), rtol=1e-9, atol=1e-12)
+    assert entry > 0.0 if mass < 0.03 else (abs(entry) < 1e-12 if mass < 0.04 else entry < -1.0)
+    assignments, cost, slots, mask = assign(workspace, rows, with_ties=True)
+    expected = B.ref_assign(
+        likelihoods, observed, rows, None, model.snps_per_bin, workspace.switch_cost(k), workspace.quanta.sample, entry
+    )
+    np.testing.assert_allclose(cost, expected[1], **tol)
+    np.testing.assert_array_equal(assignments, expected[0])
+    np.testing.assert_array_equal(slots, expected[2])
+    np.testing.assert_array_equal(mask, expected[3])
+    assert slots[0] == flat_slot and tuple(assignments[0]) == (k, k)
 
 
 def test_membership_follows_founders_under_row_relabelling(rng):
@@ -149,10 +195,10 @@ def test_switching_viterbi_limits(seed):
     emissions = B.site_log_emissions(likelihoods, observed, rows)
     per_bin = B.binned(emissions, 5)
     model = replace(FixedKModelParameters(), snps_per_bin=5)
-    entry = B.unknown_entry(model, 3) * B.unknown_copies(3)
+    entry = B.unknown_entry(start_copy_mass(9), 3) * B.unknown_copies(3)  # the workspace's start for 9 samples
     (_, free, _, _), workspace = run(likelihoods, observed, rows, model, bin_reset=1.0)
     assert workspace.switch_cost(3) == 0.0  # by construction: 4 x (log(1 - (1 - 1/4)) - log(1/4))
-    assert workspace.unknown_entry(3) == B.unknown_entry(model, 3) > 0.0  # the same closed form of stored constants
+    assert workspace.unknown_entry(3) == B.unknown_entry(start_copy_mass(9), 3) > 0.0  # the same closed form of one value
     np.testing.assert_allclose(free, B.switching_viterbi_cost(per_bin, 0.0, entry), **tol)
     known = entry == 0.0
     # among known pairs a free switch takes each bin's best state; unknown copies can only lower the cost

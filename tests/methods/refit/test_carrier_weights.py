@@ -1,9 +1,9 @@
-"""FR08: held-out carrier weights (4.34 D3).
+"""FR08: held-out carrier weights (4.34 D3) and the posterior carriers (4.36).
 
 Oracles independent of the production division: explicit decodes with the focal site's factor removed (same chain,
-model and test-computed design effects), a hand-computed remainder example, a test-local reference of the mixed
-likelihoods, informative counts and division, and the refit's production input mixture read back from
-science.refit.run."""
+model and test-computed design effects), a hand-computed remainder example (pair and row masses), a test-local
+reference of the mixed likelihoods, informative counts and division, and the refit's production input mixture read
+back from science.refit.run over the decoded pair path (no release gate)."""
 
 from types import SimpleNamespace
 
@@ -17,7 +17,9 @@ from haplotype_reconstruction.science.painting import fidelity
 from haplotype_reconstruction.science.painting.emissions import binned_emissions
 from haplotype_reconstruction.science.painting.parameters import INFORMATIVE_SPREAD
 from haplotype_reconstruction.science.refit import weights as W
-from haplotype_reconstruction.science.refit.weights import design_effects, held_out_pair_masses
+from haplotype_reconstruction.science.refit.weights import (
+    carrier_labels, carrier_pairs, design_effects, held_out_masses, held_out_pair_masses,
+)
 from tests.methods.painting import _builders as B
 
 pytestmark = pytest.mark.method_unit("fr08")
@@ -143,6 +145,40 @@ def test_hand_computed_remainder_and_unstored_pairs():
     held = held_out_pair_masses(component, pair_states, pair_masses, mixed, seen, np.array([[[1, 1]]]),
                                 emission_log_floor=LOG_FLOOR, bins_per_reference_window=1, divisor=np.ones((1, 1)))
     assert held[0, 0] == 0.0                                 # exact by rule: the pair is not stored
+    # Row masses (4.36): a row's held-out mass sums the stored pairs that contain its class. Carrier pair (1, 0) in
+    # track order: track 0 names class 1 (only in (0, 1)), track 1 class 0 (in (0, 1) and (0, 0)).
+    masses = held_out_masses(component, pair_states, pair_masses, mixed, seen, np.array([[[1, 0]]], dtype=np.int64),
+                             emission_log_floor=LOG_FLOOR, bins_per_reference_window=1, divisor=np.ones((1, 1)))
+    np.testing.assert_allclose(masses[0, 0], [(m01 / 0.5) / total, (m01 / 0.5) / total,
+                                              (m01 / 0.5 + m00 / 0.2) / total], rtol=1e-9, atol=1e-10)
+    # (1, 1) is not stored: no pair mass, but class 1 keeps the mass of the stored pair naming it
+    masses = held_out_masses(component, pair_states, pair_masses, mixed, seen, np.array([[[1, 1]]], dtype=np.int64),
+                             emission_log_floor=LOG_FLOOR, bins_per_reference_window=1, divisor=np.ones((1, 1)))
+    np.testing.assert_allclose(masses[0, 0], [0.0, (m01 / 0.5) / total, (m01 / 0.5) / total], rtol=1e-9, atol=1e-10)
+    unseen = held_out_masses(component, pair_states, pair_masses, mixed, ~seen, np.array([[[1, 0]]], dtype=np.int64),
+                             emission_log_floor=LOG_FLOOR, bins_per_reference_window=1, divisor=np.ones((1, 1)))
+    np.testing.assert_allclose(unseen[0, 0], [m01, m01, m01 + m00], rtol=1e-9, atol=1e-10)   # nothing to hold out
+
+
+def test_carriers_are_the_decoded_pair_path_without_a_release_gate():
+    """carrier_pairs / carrier_labels: every eligible sample's decoded pair wherever both tracks are singleton
+    anchored classes, whatever the release; BACKGROUND, an unanchored class, a pooled class and an ineligible sample
+    name no carrier pair."""
+    named = np.array([[0, 1], [1, 0], [-1, -1], [1, 1]], dtype=np.int8)       # class 2 unanchored; class 3 pooled
+    states = PaintingStates(np.array([0, 1]), np.array([100, 200]), named, ((0,), (1,), (2,), (3, 4)),
+                            np.array([0.5, 0.5]))
+    bins = PaintingBins(np.array([0, 1]), np.array([1, 2]), np.array([100.0, 200.0]), np.array([100, 150, 201]))
+    paths = np.array([[[0, 1], [1, 4]],          # sample 0: bin 0 (0, 1); bin 1 (1, BACKGROUND)
+                      [[2, 0], [0, 0]],          # sample 1: bin 0 (unanchored, 0); bin 1 (0, 0)
+                      [[3, 0], [1, 1]]],         # sample 2 (ineligible)
+                     dtype=np.int8)
+    component = SimpleNamespace(states=states, bins=bins, paths=paths, eligible=np.array([True, True, False]))
+    pairs = carrier_pairs(component)
+    assert pairs.tolist() == [[[0, 1], [-1, -1]], [[-1, -1], [0, 0]], [[-1, -1], [-1, -1]]]
+    labels = carrier_labels(component, np.array([90, 100, 160, 200, 300]))
+    assert labels[0].tolist() == [[-1, 0, -1, -1, -1], [-1, 1, -1, -1, -1]]
+    assert labels[1].tolist() == [[-1, -1, 0, 0, -1], [-1, -1, 0, 0, -1]]
+    assert np.all(labels[2] == -1)
 
 
 def test_fused_painting_mixture_matches_a_test_reference():
@@ -202,15 +238,16 @@ def _record_component(seed, read_classes):
 
 
 def _division_reference(record, mixed, observed, divisor):
-    """Test-local held-out masses of each sample's released pair at every site (plain Python from the definitions)."""
+    """Test-local held-out masses of each sample's carrier pair (the decoded pair path) at every site (plain Python
+    from the definitions)."""
     alt = np.vstack((record.states.alt_probability(), record.states.background_frequency[None, :]))
     out = np.ones((3, 12))
     for n in range(3):
         for site in range(12):
             b = site // 3
-            if record.labels[n, 0, b] < 0 or record.labels[n, 1, b] < 0:
+            if record.paths[n, 0, b] >= 3 or record.paths[n, 1, b] >= 3:     # BACKGROUND: no carrier pair
                 continue
-            first, second = sorted((int(record.classes[n, 0, b]), int(record.classes[n, 1, b])))
+            first, second = sorted((int(record.paths[n, 0, b]), int(record.paths[n, 1, b])))
 
             def factor(s0, s1, n=n, site=site, b=b):
                 q0, q1 = alt[s0, site], alt[s1, site]
@@ -240,21 +277,24 @@ def _evidence(record, gl, observed, laws):
 
 @pytest.mark.parametrize("read_classes", [1, 5])
 def test_production_refit_input_mixes_each_carrier_cell_by_its_weight(read_classes):
-    """science.refit.run's input reader (the production path, frozen record inputs): each carrier cell is
+    """science.refit.run's input reader (the production path, frozen record inputs): the carriers are the decoded
+    pair path, released or not (sample 1, bin 2 is not released); each carrier cell is
     w P' + (1 - w) B, w the division on the genotype-likelihood route (against a test-local reference) and the
     full-data stored mass on the read-state route; non-carrier cells are P' bit for bit (x 1 + 0)."""
     from haplotype_reconstruction.science.refit.run import _components
     from haplotype_reconstruction.science.shared.observation import background_likelihoods, mix_likelihoods
 
     painting, record, gl, observed, laws = _record_component(2, read_classes)
-    units, inputs = _components(painting, _evidence(record, gl, observed, laws), None)
+    units, inputs = _components(painting, _evidence(record, gl, observed, laws), None, emission_cohort=laws)
     component, panel, sites = units[0]
-    labels, likelihoods, _ = inputs(component, panel, sites, weights=laws)
+    labels, likelihoods, _, masses = inputs(component, panel, sites)
     background = background_likelihoods(np.asarray(gl), laws)
     plain = mix_likelihoods(np.asarray(gl), background, 0.01, 0.0)       # the refit's (and the painting's) mixture
     carrier = (labels[:, 0] >= 0) & (labels[:, 1] >= 0)
+    decoded = np.repeat(np.all(np.asarray(record.paths) < 3, axis=1), 3, axis=1)
+    assert np.array_equal(carrier, decoded)                              # exact: the decoded path, no gate
     if read_classes > 1:
-        full = np.array([[_mass(record.pair_states, record.pair_masses, n, b, record.classes[n, :, b])
+        full = np.array([[_mass(record.pair_states, record.pair_masses, n, b, record.paths[n, :, b])
                           for b in range(4)] for n in range(3)])
         w = np.repeat(full, 3, axis=1)
     else:
@@ -262,6 +302,8 @@ def test_production_refit_input_mixes_each_carrier_cell_by_its_weight(read_class
                                 _divisors_reference(plain, observed, record.bins.starts, 0.3, 2))
     expected = w[:, :, None] * plain + ((1.0 - w) * background)[:, :, None]
     np.testing.assert_allclose(likelihoods[carrier], expected[carrier], rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(masses[:, :, 0][carrier], w[carrier], rtol=1e-9, atol=1e-10)
+    assert np.all(masses[:, :, 1:][carrier] >= masses[:, :, :1][carrier] - 1e-12)   # a row's mass covers its pair's
     assert np.array_equal(likelihoods[~carrier], plain[~carrier])    # exact by construction (x 1.0 + 0.0)
     if read_classes == 1:
         assert np.any(np.abs(w[carrier] - 1.0) > 1e-3)                # the held-out weights act
@@ -273,10 +315,10 @@ def test_frozen_records_reach_only_declared_kernel_layouts():
     from haplotype_reconstruction.science.refit.run import _components
 
     painting, record, gl, observed, laws = _record_component(3, 1)
-    units, inputs = _components(painting, _evidence(record, gl, observed, laws), None)
+    units, inputs = _components(painting, _evidence(record, gl, observed, laws), None, emission_cohort=laws)
     component, panel, sites = units[0]
-    inputs(component, panel, sites, weights=laws)
-    for kernel in (W._painting_mixed, W._held_out_kernel, W._released_masses):
+    inputs(component, panel, sites)
+    for kernel in (W._painting_mixed, W._held_out_kernel, W._carrier_bin_masses):
         declared = set(kernel.kernel_declaration.overloads)
         compiled = {tuple(signature) for signature in kernel.signatures}
         assert compiled and compiled <= declared, (kernel.kernel_declaration.function, compiled - declared)

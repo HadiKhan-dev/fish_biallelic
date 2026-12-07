@@ -13,7 +13,6 @@ from dataclasses import dataclass, field
 
 from ...core.ties import NOISE_SCALE
 from ..shared.copying import COPYING_RATE
-from ..shared.parameters import UNEXPLAINED_COPY_MASS
 
 __all__ = [
     "CHAIN_LOW",
@@ -65,8 +64,10 @@ __all__ = [
 class PathModelParameters:
     """The copying model of a block.
 
-    unknown_mass: fixed prior mass of the unknown state (also the background-state mass of the context refit's
-    bin-level HMM).
+    The prior mass of the unknown state (also the background-state mass of the context refit's bin-level HMM) is no
+    setting: it is the contig's estimate of the unexplained copy's mass from discovery's fits
+    (contracts.discovery.UnexplainedCopyEstimate; science.shared.parameters, "The unexplained stretch"), which the
+    stage reads with discovery's blocks and passes with the round's settings.
 
     redraw_rate_per_morgan: founder-copy redraw intensity per Morgan for both the block
         path HMM and the context-refit HMM. The redraw probability is
@@ -75,13 +76,6 @@ class PathModelParameters:
         or a sample's generation label. Independent of assembly's gap horizon.
     """
 
-    unknown_mass: float = field(
-        default=UNEXPLAINED_COPY_MASS,
-        metadata={
-            "units": "probability",
-            "provenance": "Fixed unknown-state prior mass 0.01 permits unexplained founder copies.",
-        },
-    )
     redraw_rate_per_morgan: float = field(
         default=COPYING_RATE,
         metadata={

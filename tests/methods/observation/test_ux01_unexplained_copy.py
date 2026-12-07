@@ -13,13 +13,17 @@ from haplotype_reconstruction.science.discovery.marginal import ScoreWorkspace
 from haplotype_reconstruction.science.discovery.fixed_k.fit import prepare_workspace
 from haplotype_reconstruction.science.discovery.parameters import FixedKModelParameters
 from haplotype_reconstruction.science.shared.copying_model import PreparedBlock
-from haplotype_reconstruction.science.shared.misfit import alt_frequency, cohort_law, row_code, set_code, site_frequency
+from haplotype_reconstruction.contracts.discovery import UnexplainedCopyEstimate
+from haplotype_reconstruction.contracts.payload import from_payload, to_payload
+from haplotype_reconstruction.core.errors import InvariantError
+from haplotype_reconstruction.science.shared.misfit import (
+    alt_frequency, cohort_law, copy_mass_estimate, row_code, set_code, site_frequency, start_copy_mass,
+)
 from haplotype_reconstruction.science.shared.parameters import (
     FAILURE_LENGTH,
     FAILURE_RATE,
     TRACT_LENGTH_BP,
     TRACT_SHARE,
-    UNEXPLAINED_COPY_MASS,
 )
 
 pytestmark = pytest.mark.method_unit("ux01")
@@ -105,7 +109,7 @@ def test_panel_score_and_selection_read_the_same_three_cell_likelihoods():
 def test_the_copying_prior_gives_each_copy_the_shared_mass_independently():
     """The state prior pi = ((1 - w) f, w) of each homologue: a sample's two copies are unexplained independently,
     one with probability 2 w (1 - w), both with w^2."""
-    w = UNEXPLAINED_COPY_MASS
+    w = 0.01  # a fixture mass
     likelihoods, observed, cohort = _block(seed=3)
     prepared = PreparedBlock(likelihoods, observed, np.full(likelihoods.shape[1] - 1, 1e-4), 2.0, w, cohort=cohort)
     for k in (1, 4, 9):
@@ -168,10 +172,41 @@ def test_every_stage_reads_the_shared_mass_tract_and_failure_process():
     from haplotype_reconstruction.science.pedigree.relationship_parameters import RelationshipParameters
     from haplotype_reconstruction.science.selection.parameters import PathModelParameters
 
-    assert PathModelParameters().unknown_mass == UNEXPLAINED_COPY_MASS  # exact: the same stored constant
+    # the unexplained copy's mass is no setting of any stage: estimated per contig (contracts.discovery
+    # UnexplainedCopyEstimate) and read with discovery's records
+    assert not hasattr(PathModelParameters(), "unknown_mass")
     linker = LinkerParameters()
     assert linker.error_fraction == TRACT_SHARE and linker.error_tract_bp == TRACT_LENGTH_BP
     relationship = RelationshipParameters()
     assert relationship.failure_region_rate == FAILURE_RATE and relationship.failure_region_length == FAILURE_LENGTH
-    assert 0.0 < UNEXPLAINED_COPY_MASS < 0.5 and 0.0 < TRACT_SHARE < 0.5 and TRACT_LENGTH_BP > 0.0
+    assert 0.0 < TRACT_SHARE < 0.5 and TRACT_LENGTH_BP > 0.0
     assert FAILURE_RATE > 0.0 and FAILURE_LENGTH > 0.0
+
+
+def test_the_start_is_one_copy_among_the_cohorts_homologues():
+    """Discovery and the observation pilot start from w = 1 / (2N) (no declared value): the workspace's default."""
+    for samples in (1, 7, 320):
+        assert start_copy_mass(samples) == 1.0 / (2.0 * samples)  # exact: one division
+    likelihoods, observed, cohort = _block()
+    workspace = prepare_workspace(likelihoods, observed, FixedKModelParameters(), bin_reset=0.002, cohort=cohort)
+    assert workspace.unknown_copy_mass == start_copy_mass(likelihoods.shape[0])  # exact: the same expression
+    explicit = prepare_workspace(likelihoods, observed, FixedKModelParameters(), bin_reset=0.002, unknown_copy_mass=0.03)
+    assert explicit.unknown_copy_mass == 0.03  # exact: stored as given
+    with pytest.raises(ValueError):
+        prepare_workspace(likelihoods, observed, FixedKModelParameters(), bin_reset=0.002, unknown_copy_mass=0.0)
+
+
+def test_the_contig_estimate_is_the_jeffreys_share_of_unknown_copies_and_round_trips():
+    """(x + 1/2) / (n + 1) over the blocks' unknown copies x of their copies with depth n; uninformative blocks (None)
+    count nothing; the record round-trips through its payload."""
+    from types import SimpleNamespace
+
+    blocks = [SimpleNamespace(unknown_copies=3, copies=100), None, SimpleNamespace(unknown_copies=1, copies=60)]
+    estimate = UnexplainedCopyEstimate.of(blocks)
+    assert (estimate.unknown_copies, estimate.copies) == (4, 160)  # exact: integer sums
+    assert_allclose(estimate.mass, 4.5 / 161.0, rtol=RTOL, atol=ATOL)
+    assert_allclose(copy_mass_estimate(4, 160), estimate.mass, rtol=RTOL, atol=ATOL)
+    assert UnexplainedCopyEstimate(0, 0).mass == 0.5  # exact: no copies, the prior's centre
+    assert from_payload(UnexplainedCopyEstimate, to_payload(estimate)) == estimate
+    with pytest.raises(InvariantError):
+        UnexplainedCopyEstimate(5, 4)

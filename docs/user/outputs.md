@@ -70,6 +70,15 @@ Rows identified by `r5_withheld_rows` stay missing.
 Sites removed by r1–r4, unrepresented sites and positions outside a segment's span
 stay `.`. A panel site absent from the kept axis is an error.
 
+The r5 fill is an unreleased prior fill, not a call under the release error budget
+(0.001): it is one cohort-wide allele with no founder-specific evidence, and its
+records keep FILTER `r5`. Its error depends on what the r5 sites are. On known-truth
+simulations, 0.04–0.25 % of filled cells were wrong where r5 sites are mostly
+monomorphic among the founders (benchmark designs adq, d3p, f3c, famhsc), and 8–14 %
+where they mostly carry founder-private alleles (TroMau-like designs and k16b: about
+one wrong cell per site). When an error bound matters, use `PASS` records only, or
+treat r5 cells as missing ([ou02](../methods/export.md#ou02)).
+
 Header order is:
 
 1. File format, htslib's PASS definition, source, contig, haploid GT definition.
@@ -216,6 +225,12 @@ alleles; without calls they are empty. These tables read the painted panel, whil
 export withholding can use the refit panel. They are diagnostics of correlated
 samples, not independent lineage evidence. Support windows use
 `outputs.reports.painting.WINDOW_SITES` panel sites.
+
+The painting tables, the pair sharing and the founder export's carrier rule read the published calls: the
+painting's release rule at the shared release posterior 1 - `RELEASE_ERROR`
+([release](../methods/release.md#rel01)). The contamination screen, the pedigree and the family phase read the
+same rule at the painting's evidence level `minimum_release_posterior` (0.9), which is not a user-facing call; the
+founder refit reads the decoded pairs with their posterior masses.
 
 Painting segment status is one of `INELIGIBLE_NO_EVIDENCE`,
 `LOW_POSTERIOR_ABSTENTION`, `SINGLETON_NAMED`, `POOLED_EQUIVALENCE`, `BACKGROUND`,
@@ -878,6 +893,10 @@ Absent optional products return the documented optional result; incompatible
 schema or derivation is an error. `stage_panels` supplies original component/row
 axes for evaluation, including founder refit; the export release is a distinct
 view with carrier/ambiguity withholding and segment-local row names.
+`painting(contig)` returns the published painting calls (the release at the shared
+release posterior, the calls of `painting/sample_segments.csv`); `painting(contig,
+evidence=True)` returns the evidence release that the founder refit, the pedigree and
+the family phase read.
 `haplotype_reconstruction.results.pair_sharing.pair_sharing(results, genetic_maps)` computes the
 pair-sharing product (PR20) from the published paintings for one contig or the included contigs; the
 caller supplies the run's configured maps, whose identities must equal the bound ones, and lengths are measured on

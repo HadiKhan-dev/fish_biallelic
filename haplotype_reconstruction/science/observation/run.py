@@ -22,7 +22,7 @@ from ..discovery.api import BlockEvidence, discover_block
 from ..discovery.parameters import DiscoveryParameters
 from .estimate import rate_grid
 from .parameters import ObservationParameters
-from ..shared.misfit import cohort_law
+from ..shared.misfit import cohort_law, start_copy_mass
 from ..shared.copying import switch_cost
 from ..shared.observation import background_likelihoods
 from .pilot import decode_units
@@ -83,6 +83,7 @@ def pilot_fit(
     kept = evidence.kept
     observed = dense_observed(evidence.observed)[:, kept]
     likelihoods = gather_likelihoods(evidence.likelihoods, slice(None))[:, kept]
+    mass = start_copy_mass(likelihoods.shape[0])  # the mass the fit started from (discovery's start, 1 / (2N))
     units, cells = decode_units(
         likelihoods,
         background_likelihoods(likelihoods, evidence.cohort[:, kept]),
@@ -92,8 +93,10 @@ def pilot_fit(
         # the unexplained copy's law: the cells' leave-one-out cohort genotype shares (science.shared.misfit)
         cohort=cohort_law(np.asarray(evidence.cohort[:, kept], dtype=np.float64), likelihoods.shape[:2]),
         # the unknown copy's prior odds against one of the fitted rows (no path divisor: the decode charges the
-        # copying process's own costs), paid at the first bin for each unknown copy and at a change for each new one
-        unknown_entry=max(0.0, math.log((1.0 - discovery.model.unknown_copy_mass) / (rows * discovery.model.unknown_copy_mass))),
+        # copying process's own costs), paid at the first bin for each unknown copy and at a change for each new one;
+        # at the mass the fit started from, 1 / (2N) (the pilot runs before any contig's estimate exists); not clipped,
+        # as FixedKWorkspace.unknown_entry (a credit only with 2N or more fitted rows)
+        unknown_entry=math.log((1.0 - mass) / (rows * mass)),
         # The decode estimates a rate, it does not choose between panels: it charges the copying process's cost of a
         # change itself (a copy choosing among the fitted rows and the unknown copy), without the path divisor of
         # discovery's fit. At the fit's cost the decode absorbs fewer discordant cells in a change of state and the

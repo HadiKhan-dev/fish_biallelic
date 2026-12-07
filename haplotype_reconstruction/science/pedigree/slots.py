@@ -25,8 +25,6 @@ from ...core.errors import InputError
 
 __all__ = ["ParentOrientation", "canonical_ranks", "orient_edges"]
 
-BASES = ("unordered", "single", "none")
-
 
 @dataclass(frozen=True)
 class ParentOrientation:

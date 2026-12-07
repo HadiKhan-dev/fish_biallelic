@@ -884,12 +884,17 @@ DIAGNOSTICS_COLUMNS = (
     LocalParentRoleProbability: local parent role probability (1).
     SelectedParentRoleProbability: selected parent role probability (1).
     RawAncestryJunctionCount: raw ancestry junction count (1).
-    CallableAncestryHaplotypeBinCount: callable ancestry haplotype bin count (1).
-    PaintedJunctionsPerMorgan: minimum painted founder switches per homologue per Morgan of callable painting on the
-        configured working map; missing for zero callable map length; reported only, never used in a decision
-        (1/Morgan).
+    CallableAncestryHaplotypeBinCount: callable bin count of the repaint's evidence-level release, not published (1).
+        Callable bins: the repaint's evidence-level release (minimum_release_posterior), not the published
+        painting's.
+    PaintedJunctionsPerMorgan: painted founder switches per homologue per Morgan, evidence-level release (1/Morgan).
+        Minimum painted founder switches per homologue per Morgan of callable painting on the configured working map
+        (callable: the repaint's evidence-level release); missing for zero callable map length; reported only, never
+        used in a decision.
     AdjustedAncestryJunctionBurden: adjusted ancestry junction burden (1).
-    AncestryPaintingCallabilityFraction: ancestry painting callability fraction (1).
+    AncestryPaintingCallabilityFraction: callable fraction of the repaint's evidence-level release, not published (1).
+        Callable bins: the repaint's evidence-level release (minimum_release_posterior), not the published
+        painting's.
     InformativeUnitCount: material units (1-Morgan units of the working map) on which the child's own evidence picks a
         unique parent count (1).
     InformativeMorgans: working Morgans of those units; reported only (Morgans).
@@ -1115,7 +1120,7 @@ EVIDENCE_SUMMARY_COLUMNS = ("Contig", "InformativeMarkers", "MeanMinimumAncestry
 
     Contig: contig identifier (text).
     InformativeMarkers: informative markers (1).
-    MeanMinimumAncestryJunctions: mean minimum ancestry junctions (painting bins).
+    MeanMinimumAncestryJunctions: mean minimum ancestry junctions, repaint's evidence-level release (painting bins).
     MeanCallableHaplotypeBins: mean callable haplotype bins (1).
 """
 

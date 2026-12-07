@@ -504,10 +504,13 @@ class FixedKWorkspace:
     def unknown_entry(self, k: int) -> float:
         """Nats a state pays for each unknown copy it holds at the first bin, and at a change for each unknown copy
         it holds beyond its source's (fixed_k.assign): the unknown copy's prior odds against one of the k rows, log((1 - w) / (k w)) at the copy's mass w
-        (FixedKModelParameters.unknown_copy_mass), times the path divisor like the cost of a change. The copying
-        process resets to a row with probability (1 - w) / k each and to no row with w; 0 once a row is the rarer."""
+        (``unknown_copy_mass``; science.shared.parameters, "The unexplained stretch"), times the path divisor like the cost of a change. The copying
+        process resets to a row with probability (1 - w) / k each and to no row with w. Not clipped: once the unknown
+        copy is the likelier label, w > 1 / (k + 1), the odds are a credit (negative), the same prior read the other
+        way. Local selection's bank refits read the contig's estimate of w, which can pass 1 / (k + 1) at large k
+        (1/31 at k = 30); the kernels charge it per unknown copy beyond the source's, valid for either sign."""
         w = self.unknown_copy_mass
-        return PATH_DIVISOR * max(0.0, math.log((1.0 - w) / (int(k) * w)))
+        return PATH_DIVISOR * math.log((1.0 - w) / (int(k) * w))
 
     def switch_cost(self, k: int) -> float:
         """Nats a sample pays to change its diploid state between adjacent bins under a k-row panel
@@ -525,9 +528,12 @@ class FixedKWorkspace:
         cohort: np.ndarray | None = None,
         reverse: bool = False,
         threads: ThreadSource = 1,
+        unknown_copy_mass: float,
     ):
         """``threads``: a fixed count or caller-owned live source, read at every kernel choice so a
         block grows into CPUs its finished siblings leave.
+        ``unknown_copy_mass``: the unexplained copy's mass w (discovery's start 1 / (2N), science.shared.misfit
+        start_copy_mass, or local selection's contig estimate).
         ``bin_reset``: the copying process's reset probability between adjacent bins of this block
         (science.shared.copying; run.block_bin_reset derives it from the block's sites and the working map).
         ``quanta``: the block's BlockQuanta (core.ties); None derives them from the block's null NLL. The A step
@@ -538,7 +544,9 @@ class FixedKWorkspace:
         # The unexplained copy's law (science.shared.misfit): the cells' leave-one-out cohort homozygote shares in the
         # block's allele frame; None = no cohort law supplied, the uniform allele law (1/4, 1/2, 1/4).
         self.cohort = cohort_law(cohort, likelihoods.shape[:2])
-        self.unknown_copy_mass = float(model.unknown_copy_mass)
+        self.unknown_copy_mass = float(unknown_copy_mass)
+        if not 0.0 < self.unknown_copy_mass < 1.0:
+            raise ValueError(f"the unexplained copy's mass must lie in (0, 1); got {self.unknown_copy_mass}")
         self.quanta = (
             quanta
             if quanta is not None

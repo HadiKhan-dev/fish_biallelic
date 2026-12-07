@@ -181,8 +181,12 @@ def decode_component(
     label_errors: bool = False,
     fit_emissions: dict | None = None,
     held_out: bool = False,
+    copy_mass: float,
 ) -> ComponentDecoding:
     """Decode every sample of one component (all samples of ``likelihoods``).
+
+    ``copy_mass``: the contig's estimate of the unexplained copy's mass (contracts.discovery.UnexplainedCopyEstimate),
+    the destination law of a component without bins; a fitted ``model`` carries the same mass.
 
     ``fit_emissions`` holds this panel's retained batches by fitted strength and sample start.
 
@@ -220,7 +224,7 @@ def decode_component(
             transitions=PaintingTransitions(
                 n_states,
                 no_edges,
-                destination_law(n_states),
+                destination_law(n_states, copy_mass),
                 site_correlation=float(site_correlation),
             ),
             local_keys=np.zeros((0, n_states), dtype=np.int32),
@@ -516,8 +520,12 @@ def paint_chromosome(
     confidence_correlation: float | None = None,
     label_errors: bool = False,
     held_out: bool = False,
+    copy_mass: float,
 ) -> Painting:
     """Label continuity, then the painting of every component of one chromosome.
+
+    ``copy_mass``: the contig's estimate of the unexplained copy's mass (contracts.discovery.UnexplainedCopyEstimate,
+    read from discovery by the stage), BACKGROUND's destination mass in every component's copying model.
 
     ``panels``: the final assembly's ComponentPanels in genomic order;
     ``evidence``: the contig's evidence (all samples); ``genetic_map``: the
@@ -593,6 +601,7 @@ def paint_chromosome(
                     if hold_fit is None else hold_fit
                 ),
                 emission_builder=builder, fit_workspace_bytes=fit_workspace, emission_sink=keep if reuse else None,
+                copy_mass=copy_mass,
             )
 
         # Progress records (resume after an interruption): the copying model, the label-continuity outcome and each
@@ -688,6 +697,7 @@ def paint_chromosome(
             label_errors=label_errors,
             fit_emissions=fit_emissions,
             held_out=held_out,
+            copy_mass=copy_mass,
         )
         if decoding.packed_emissions is not None:
             cache_remaining -= decoding.packed_emissions.nbytes

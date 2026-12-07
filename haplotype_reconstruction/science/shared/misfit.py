@@ -13,10 +13,26 @@ import math
 
 import numpy as np
 
-__all__ = ["cohort_law", "alt_frequency", "site_frequency", "row_code", "set_code"]
+__all__ = ["cohort_law", "alt_frequency", "site_frequency", "row_code", "set_code", "start_copy_mass", "copy_mass_estimate"]
 
 UNIFORM_HOMOZYGOTE = 0.25
 """Homozygote share of the uniform allele law (ALT frequency 1/2), used where no cohort law is supplied."""
+
+
+def start_copy_mass(samples: int) -> float:
+    """The unexplained copy's mass w where no estimate exists yet (discovery's fits and the observation pilot, which
+    run before the contig's estimate): 1 / (2N) for a cohort of N samples, one copy among its 2N homologues. Derived,
+    not declared (science.shared.parameters, "The unexplained stretch")."""
+    return 1.0 / (2.0 * max(int(samples), 1))
+
+
+def copy_mass_estimate(unknown_copies: int, copies: int) -> float:
+    """The contig's estimate of the unexplained copy's mass w: (x + 1/2) / (n + 1) over the x unknown copies among the
+    n copies with depth of its discovered blocks (the Jeffreys estimate of a binomial share; 1/2 without copies). It
+    depends on neither K nor the allele coding: a copy is unknown when no panel row explains it."""
+    from ...contracts.discovery import UnexplainedCopyEstimate
+
+    return UnexplainedCopyEstimate(int(unknown_copies), int(copies)).mass
 
 
 def cohort_law(cohort: np.ndarray | None, shape: tuple[int, int]) -> np.ndarray:

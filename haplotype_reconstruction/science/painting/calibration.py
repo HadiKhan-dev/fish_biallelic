@@ -193,9 +193,10 @@ def _fold_view(states, bins, sites, evidence, fold, folds, batch_samples, emissi
 
 
 def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor,
-                  *, law=None):
+                  *, copy_mass, law=None):
     """(predictive log density, path score, observed cells) of one fold view's hidden sites at one divisor: the
     model fit, the label-continuity search, one forward-backward and decode per sample batch, and the scores.
+    ``copy_mass``: the contig's estimate of the unexplained copy's mass, BACKGROUND's mass in the model fit.
 
     ``law`` float32[N, H, 2]: filled with every sample's predicted genotype law at the hidden sites instead of
     scoring."""
@@ -213,6 +214,7 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
         batch_samples=batch_samples,
         cache_emissions=False,
         emission_builder=shared,
+        copy_mass=copy_mass,
     )
     painted, continuity = relabel_component(
         panel,
@@ -277,7 +279,7 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
 
 
 def reference_fold(panels, evidence, config, genetic_map, epsilon, *, fold, folds, batch_samples, reverse,
-                   emission_builder, divisor):
+                   emission_builder, divisor, copy_mass):
     """Predict every sample's genotype law at the columns of one held-out fold: (contig columns int64[H], laws
     float32[N, H, 2])."""
     reference = replace(config, snps_per_bin=config.reference_snps_per_bin)
@@ -297,7 +299,8 @@ def reference_fold(panels, evidence, config, genetic_map, epsilon, *, fold, fold
             continue
         law = np.empty((n_samples, len(held_columns), 2), dtype=np.float32)
         _divisor_unit(
-            panel, evidence, columns, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor, law=law,
+            panel, evidence, columns, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor,
+            copy_mass=copy_mass, law=law,
         )
         sites.append(held_columns)
         laws.append(law)
@@ -307,7 +310,8 @@ def reference_fold(panels, evidence, config, genetic_map, epsilon, *, fold, fold
 
 
 def divisor_unit(
-    panels, evidence, config, genetic_map, epsilon, fold, divisor, *, batch_samples, reverse, emission_builder, allele_misread=0.0
+    panels, evidence, config, genetic_map, epsilon, fold, divisor, *, batch_samples, reverse, emission_builder, copy_mass,
+    allele_misread=0.0
 ):
     """(predictive log density, observed cells, path score) of one fold at one divisor, summed over components.
 
@@ -326,7 +330,8 @@ def divisor_unit(
             states, bins, sites, evidence, fold, config.calibration_folds, batch_samples, emission_builder, allele_misread
         )
         score, path, count = _divisor_unit(
-            panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor
+            panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor,
+            copy_mass=copy_mass,
         )
         scores.append(score)
         paths.append(path)
@@ -335,7 +340,7 @@ def divisor_unit(
 
 
 def divisor_scores(panels, evidence, config, genetic_map, epsilon, *, batch_samples, reverse, emission_builder,
-                   grid=None, folds=None, allele_misread=0.0):
+                   copy_mass, grid=None, folds=None, allele_misread=0.0):
     """(divisor, fold, predictive log density, observed cells, path score), summed over components: every unit of
     divisor_unit, in sequence in one process.
 
@@ -363,7 +368,8 @@ def divisor_scores(panels, evidence, config, genetic_map, epsilon, *, batch_samp
             )
             for divisor in grid:
                 score, path, count = _divisor_unit(
-                    panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor
+                    panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor,
+                    copy_mass=copy_mass,
                 )
                 entry = totals[(divisor, fold)]
                 entry[0].append(score)

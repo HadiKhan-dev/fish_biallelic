@@ -49,7 +49,7 @@ def _relabel(panel, evidence, params, model, *, builder=None, batch=2, cache=0, 
 def _paint(panel, source, params, **kwargs):
     return paint_chromosome(
         (panel,), source, params, pb.genetic_map(), reverse=False, robustness_epsilon=0.001, site_correlation=0.0,
-        **kwargs,
+        copy_mass=pb.COPY_MASS, **kwargs,
     )
 
 

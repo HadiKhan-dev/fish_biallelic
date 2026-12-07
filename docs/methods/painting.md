@@ -51,7 +51,7 @@ Cost and scope: O(N L_s S(S + 1)/2). These terms describe the unit’s work/stor
 <a id="pr05"></a>
 ## pr05 Label-level copying process (painting/transitions.py)
 
-Each track copies one of S labels (the C founder classes and BACKGROUND, the unexplained copy). Across an edge of d Morgans a track resets with probability ρ = 1 − exp(−r d) (r the component's reset rate per Morgan, estimated in [pr08](#pr08) from `initial_switch_rate`) and then copies a label drawn from the destination law π: π(BACKGROUND) = w, the unexplained copy's mass `UNEXPLAINED_COPY_MASS` ([the unexplained copy](observation.md#ux01)), and π(class) = (1 − w) / C. Per track, P(L → L) = 1 − ρ(1 − π_L) and P(L → M) = ρ π_M (M ≠ L); π is the process's stationary law and the first bin's label prior. With w = 1/S it is the uniform chain over the S labels (change probability ρ(S − 1)/S). BACKGROUND emits from the cohort ALT frequency, the unexplained copy's law at the copy level: one vector per site, the mean over samples of the evidence's leave-one-out cohort ALT frequency, from which a sample's two BACKGROUND tracks draw independently. The painting does not use the two-copy cohort genotype law of a wholly unexplained sample; the cell redraw of the final paintings keeps its own cohort (the held-out reference prediction). Fitting, decoding, label continuity, the pedigree's source chains and the family phase read the same record (reset probability per edge, destination law); every contraction is a rank-one update per track, O(S) per track state. A zero-length interval keeps every label.
+Each track copies one of S labels (the C founder classes and BACKGROUND, the unexplained copy). Across an edge of d Morgans a track resets with probability ρ = 1 − exp(−r d) (r the component's reset rate per Morgan, estimated in [pr08](#pr08) from `initial_switch_rate`) and then copies a label drawn from the destination law π: π(BACKGROUND) = w, the unexplained copy's mass ([the unexplained copy](observation.md#ux01): the contig's estimate from discovery's fits, which the stage reads from discovery's block records and every component's copying model carries; the calibration's fits and the refit repaint read the same estimate), and π(class) = (1 − w) / C. Per track, P(L → L) = 1 − ρ(1 − π_L) and P(L → M) = ρ π_M (M ≠ L); π is the process's stationary law and the first bin's label prior. With w = 1/S it is the uniform chain over the S labels (change probability ρ(S − 1)/S). BACKGROUND emits from the cohort ALT frequency, the unexplained copy's law at the copy level: one vector per site, the mean over samples of the evidence's leave-one-out cohort ALT frequency, from which a sample's two BACKGROUND tracks draw independently. The painting does not use the two-copy cohort genotype law of a wholly unexplained sample; the cell redraw of the final paintings keeps its own cohort (the held-out reference prediction). Fitting, decoding, label continuity, the pedigree's source chains and the family phase read the same record (reset probability per edge, destination law); every contraction is a rank-one update per track, O(S) per track state. A zero-length interval keeps every label.
 
 Implementation: [science/painting/transitions.py](../../haplotype_reconstruction/science/painting/transitions.py).
 
@@ -156,8 +156,9 @@ every sample's leave-one-site-out carriers at its selected sites (4.34, `science
 named pair whose faithful posterior mass at the site's bin, without the site's evidence, reaches $\tau$, from the
 class-resolved forward and backward messages of this pass with the copying model, design effects and tempering
 corrections held at their full-data values. The product stores only the cells where that carrier differs from the
-release (`ComponentPainting.held_out_cells`, `held_out_rows`; `held_out_routes` counts the cells by route); the site
-allele-loss estimator reads them ([fr09](refit.md#fr09)). The release itself does not change.
+release (`ComponentPainting.held_out_cells`, `held_out_rows`; `held_out_routes` counts the cells by route). No stage
+reads them since 4.36: the site allele-loss estimator reads the refit's posterior carriers ([fr09](refit.md#fr09)).
+The release itself does not change.
 
 Implementation: [science/painting/fidelity.py](../../haplotype_reconstruction/science/painting/fidelity.py).
 
@@ -169,6 +170,8 @@ Cost and scope: O(n B S'^2); O(n B S^2 S); the pair summary O(n B S^2 PAIR_MASS_
 ## pr13 Release rule: staged gate, statuses, member sets, direct support, released switch counts
 
 Apply the faithful unordered-pair gate first, then the locally allele-equivalent direct-support gate. Assign local, interval, low-posterior and ineligible statuses in the declared precedence. Use inclusive continuous posterior thresholds without a tie band. An interval cannot release a bin that failed the staged rule.
+
+The rule runs at two levels (4.36). The published calls (`ComponentPainting.published_status`, `published_member_ids`; read through `published_view` and `Painting.published`) apply it at the shared release posterior 1 - `RELEASE_ERROR` ([release](release.md#rel01)): the painting tables, the pair sharing ([pr20](#pr20)) and the founder release's carrier rule read them. The evidence release (`labels`, `classes`, `status`, `member_ids`) applies it at `minimum_release_posterior` (0.9): the pedigree's schedules and map-scale frames and the family phase's tie boundaries read it. The contamination screen ([Contamination](#contamination)), the founder refit ([fr08](refit.md#fr08)), the pedigree's label errors ([label posterior](pedigree.md#label-posterior)) and the family phase's site errors and local-phase withholding ([fp13](phase.md#fp13), [fp20](phase.md#fp20)) read the label-pair posterior stored beside it (`pair_states`, `pair_masses`), and all of them absorb label errors in their own models. Every published call is an evidence call with the same decoded state (a setting check keeps the evidence level at most the published one), so a published stage-1 track keeps its evidence label and class, and a track below the budget whose local allele-equivalence posterior reaches it is published as its local key. The published member sets are appended to the evidence member sets, whose ids are unchanged. On 30 simulated 4.35 runs, label pairs between 0.9 and 0.99 were 4.75 % wrong and those between 0.99 and 0.999 2.14 %; above 0.999 0.11 %. Reading the budget in every stage lost true parent edges (adq: 33 to 28, all through one clean parent that the contamination screen flagged only at the budget; sr003: 122 to 120, through the founder refit) and fragmented phase sets (+8 to +45 % on five designs; not with the refit alone at the budget), so the later stages keep the evidence level until they read label posteriors.
 
 Implementation: [science/painting/release.py](../../haplotype_reconstruction/science/painting/release.py), [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py), [science/painting/run.py](../../haplotype_reconstruction/science/painting/run.py).
 
@@ -244,7 +247,7 @@ Cost and scope: O(N B S'^2). These terms describe the unit’s work/storage dime
 <a id="pr19"></a>
 ## pr19 Painting stage order, product, records and views
 
-The stage orchestrates model fitting, label continuity, decoding and release, in that order. It owns checkpoint progress and cache budgets; science computes models and batch results. Publish typed painting and model diagnostics with declared source identities. When the fine and reference targets differ, publish a second painting at reference_snps_per_bin under painting/reference, bound to the fine painting’s derivation. Apply exactly the fine painting’s label-continuity row maps, then fit the reference resolution’s own copying chain at the same estimated genotype-outlier mass and decode it. Pedigree preparation, map-scale estimation and projections read this reference painting; its per-bin rules retain their reference units. When the targets coincide, both readers use the fine product with no extra decode or publication. Founder refit, family phase, recombination, exports and evaluation use the fine painting; refit does not feed back into pedigree scoring. Besides the released tracks, every component keeps its decoded pair path (`ComponentPainting.paths`: each track's Viterbi state in the run's convention and canonical track order, -1 for ineligible samples; family phase reads it inside guarded abstention gaps, [fp11](phase.md#fp11)) and the release chain's top faithful pair masses ([pr12](#pr12)); full posteriors are not stored. Product schema 3 (4.34).
+The stage orchestrates model fitting, label continuity, decoding and release, in that order. It owns checkpoint progress and cache budgets; science computes models and batch results. Publish typed painting and model diagnostics with declared source identities. When the fine and reference targets differ, publish a second painting at reference_snps_per_bin under painting/reference, bound to the fine painting’s derivation. Apply exactly the fine painting’s label-continuity row maps, then fit the reference resolution’s own copying chain at the same estimated genotype-outlier mass and decode it. Pedigree preparation, map-scale estimation and projections read this reference painting; its per-bin rules retain their reference units. When the targets coincide, both readers use the fine product with no extra decode or publication. Founder refit, family phase, recombination, exports and evaluation use the fine painting; refit does not feed back into pedigree scoring. Besides the released tracks, every component keeps its decoded pair path (`ComponentPainting.paths`: each track's Viterbi state in the run's convention and canonical track order, -1 for ineligible samples; family phase reads it inside guarded abstention gaps, [fp11](phase.md#fp11)) and the release chain's top faithful pair masses ([pr12](#pr12)); full posteriors are not stored. It also keeps the published calls beside the evidence release ([pr13](#pr13)). Product schema 5 (4.36).
 
 Implementation: [contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py), [science/painting/diagnostics.py](../../haplotype_reconstruction/science/painting/diagnostics.py), [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py), [science/painting/run.py](../../haplotype_reconstruction/science/painting/run.py), [stages/painting/records.py](../../haplotype_reconstruction/stages/painting/records.py).
 
@@ -675,10 +678,30 @@ foreign laws give q:
 - population: the other libraries' mean ALT read fraction at the site (a plug-in for an unknown source);
 - donor: phi(g_D) = (e_D, 1/2, 1 - e_D) at the painted genotype of one sequenced library D.
 
+**Painted genotype law** (4.36). The painted genotype is read from the label pair posterior, not from the released
+classes: at each site, law(g) is the mass of the painting's top faithful pairs (`pair_states` / `pair_masses`) whose
+two states are classes called at the site with ALT dosage g. Pairs naming BACKGROUND or a class uncalled at the site,
+and the remainder 1 - sum(top masses) (other pairs and every panel-error state), name no genotype: the site enters with
+weight W = sum_g law(g) <= 1 (it abstains in proportion to the unnamed mass, never renormalised into a call). The
+pair masses are stored in float32, so the law is resolved only to that precision: an entry that leaves W unchanged
+(W + entry rounds to W) names nothing (on known-truth runs nearly every site carried such entries, near 1e-10). A site's
+population-law likelihood is the marginal over its painted genotype, W log sum_g (law(g) / W) Bin(k; d, p_g); a
+plug-in (each site's reads split over its law's cells) would read a heterozygote's reads in a homozygous cell as
+foreign and inflate alpha wherever the law is split. The 4.35 screen read the 0.9 evidence release (a site painted
+only where both released classes were called), which flagged a clean founder library on a known-truth run with 1 %
+foreign reads in every library, and three more at the release budget (0.999).
+
 **Estimation.** Sufficient statistics per contig: each library's read sums over (painted genotype, binned q) cells
-and every ordered pair's sums over (painted genotype, donor painted genotype) cells; the run sums them over the
-analysed contigs. Construct each contig's read sums, painted genotypes and fitted heterozygote means in its canonical
-search coding before pooling. Alpha and e are profiled on fixed grids with a golden-section refinement of alpha.
+from the sites whose law sits on one dosage (each weighted by W), the other sites one by one (q bin, reads, law), and
+every ordered pair's expected sums over (painted genotype, donor painted genotype) cells (each site weighted by the
+product of the two laws); the run sums them over the analysed contigs. Construct each contig's read sums, genotype
+laws and fitted heterozygote means in its canonical search coding before pooling. Alpha and e are profiled on fixed
+grids with a golden-section refinement of alpha; the population law maximises the marginal likelihood by EM over the
+split sites' genotypes (E-step: each site's reads split by its genotype posterior at the current fit; M-step: the
+cells profile on the cells plus those expected reads), from the one-dosage cells' own fit, stopping at the first step
+that does not raise the marginal likelihood. A split site's binomial terms depend on it only through its (q bin, ALT
+reads, depth) cell, so each evaluation computes them once per distinct cell. The zero-alpha reference below is fitted
+the same way.
 
 **Flag.** A library is corrected when alpha exceeds the cohort's median alpha (its clean level) by at least
 `CONTAMINATION_ALPHA_FLOOR` (0.008) and the robust z of alpha over the cohort >= `CONTAMINATION_Z_FLOOR` (4). Both are
@@ -709,9 +732,9 @@ donor law lost pedigree edges, so without a named donor the population law corre
 reads: the read model's heterozygote overdispersion is not carried for corrected libraries); unflagged libraries keep
 their rows exactly. Compute corrections in canonical search coding and return the likelihoods in input coding.
 
-An assigned donor supplies its painted genotype where both alleles are called. If a track abstains, an allele is
-uncalled, or the site falls outside the painting, average the donor's genotype-specific ALT-read probabilities under
-its genotype posterior. The posterior combines the Hardy–Weinberg prior at the leave-one-out allele frequency with
+An assigned donor supplies its ALT-read probability averaged over its painted genotype law. For the unnamed mass
+1 - W (BACKGROUND, an uncalled class, the remainder, or a site outside the painting), average the donor's
+genotype-specific ALT-read probabilities under its genotype posterior. The posterior combines the Hardy–Weinberg prior at the leave-one-out allele frequency with
 $(1-\epsilon)(K_d L_D)(g) + \epsilon(q \cdot L_D)$, using the checked painting's $d$ and $\epsilon$ and the evidence's
 stored cohort genotype frequencies $q$ in the same coding. At $d=0$ the cohort redraw still contributes to this
 fallback. The recipient's corrected GLs remain raw for downstream observation scoring.
@@ -735,3 +758,9 @@ likelihoods (the flags are run-wide); otherwise their evidence path is unchanged
 - The empirical null assumes most libraries are clean: with 45 % of a synthetic cohort contaminated 23 of 135 were
   missed, with 60 % all were.
 - The known-truth checks ran at about 10x; a clean control at 1-5x (older simulator) flagged no library.
+- The donor law reads expected cells (each site weighted by the product of the two painted genotype laws), a plug-in
+  rather than the population law's marginal: exact where both laws sit on one dosage, biased towards a larger share in
+  proportion to the split mass. On the 4.36 checks few sites stay split once unresolved entries are dropped; a design whose
+  painting is uncertain over long stretches may overstate the donor share of a corrected library.
+- The genotype law conditions on the painting's posterior, which has seen the library's own reads in the bin: a small
+  double use of the reads, stated rather than corrected.

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from haplotype_reconstruction.science.shared.copying import switch_cost
+from haplotype_reconstruction.science.shared.misfit import start_copy_mass
 from haplotype_reconstruction.science.shared.parameters import PATH_DIVISOR
 
 
@@ -175,12 +176,15 @@ def unknown_copies(k):
 def switching_viterbi_cost(binned_emissions, switch_penalty, entry=None):
     """float64[N]: minus the best path log likelihood over bins, a state switch costing switch_penalty. ``entry``
     float64[S]: what a state pays besides, where it begins (the first bin or a switch into it): the prior odds of its
-    unknown copies against rows; None = nothing. At a switch a state pays only the part of its entry its source
-    does not hold (an unknown copy that continues through a change of the other copy pays nothing again):
-    max(0, entry[to] - entry[from]), by a plain maximum over every source state."""
+    unknown copies against rows (e u for u unknown copies at odds e per copy); None = nothing. At a switch a state
+    pays only the entry of the unknown copies it holds beyond its source's (an unknown copy that continues through a
+    change of the other copy pays nothing again): e max(0, u[to] - u[from]), by a plain maximum over every source
+    state; a credit when e < 0 (w > 1 / (k + 1))."""
     entry = np.zeros(binned_emissions.shape[1]) if entry is None else np.asarray(entry, dtype=float)
     alpha = binned_emissions[:, :, 0] - entry[None, :]
-    extra = np.maximum(entry[None, :] - entry[:, None], 0.0)  # [from, to]
+    step = entry[None, :] - entry[:, None]  # [from, to]: e (u[to] - u[from])
+    # e max(0, u[to] - u[from]): the positive part of the step at e >= 0, its negative part at e < 0
+    extra = np.maximum(step, 0.0) if entry.min() >= 0.0 else np.minimum(step, 0.0)
     for b in range(1, binned_emissions.shape[2]):
         enter = (alpha[:, :, None] - extra[None, :, :]).max(axis=1) - switch_penalty
         alpha = np.maximum(alpha, enter) + binned_emissions[:, :, b]
@@ -285,17 +289,19 @@ def ref_update(likelihoods, observed, haplotypes, mask, cohort, tie, schedule_re
     return rows, changes
 
 
-def ref_fit(likelihoods, observed, start, model, quanta, limit, schedule_reverse=False):
+def ref_fit(likelihoods, observed, start, model, quanta, limit, schedule_reverse=False, mass=None):
     """The fixed-K trajectory H0 -> H(A(H0)) -> ... : stop at a fixed point, at a repeated state (returning the
     cycle's lowest-NLL state, earlier visits winning NLL ties within the nll quantum) or after ``limit`` H steps.
+    ``mass``: the unexplained copy's mass (None: discovery's start 1 / (2N), as prepare_workspace).
     Returns (rows, assignments, per-sample cost, unknown slots, nll, status in {"fixed_point", "cycle", "limit"})."""
     rows = np.array(start, dtype=np.int64)
+    mass = start_copy_mass(len(likelihoods)) if mass is None else float(mass)
     visited, history = {}, []
     completed = 0
     while True:
         assignments, cost, slots, mask, _ = ref_assign(
             likelihoods, observed, rows, None, model.snps_per_bin,
-            PATH_DIVISOR * switch_cost(BIN_RESET, len(rows) + 1), quanta.sample, unknown_entry(model, len(rows)),
+            PATH_DIVISOR * switch_cost(BIN_RESET, len(rows) + 1), quanta.sample, unknown_entry(mass, len(rows)),
         )
         nll = math.fsum(cost.tolist())
         key = rows.tobytes()
@@ -319,11 +325,12 @@ def ref_fit(likelihoods, observed, start, model, quanta, limit, schedule_reverse
         rows = following
 
 
-def unknown_entry(model, k):
+def unknown_entry(mass, k):
     """Nats a state pays per unknown copy where it begins: the path divisor times the copy's prior odds against one of
-    the k rows, log((1 - w) / (k w)) at the copy's mass w (never negative)."""
-    w = model.unknown_copy_mass
-    return PATH_DIVISOR * max(0.0, math.log((1.0 - w) / (k * w)))
+    the k rows, log((1 - w) / (k w)) at the copy's mass w (negative, a credit, once w > 1 / (k + 1)). ``mass``: w, or
+    a workspace carrying it."""
+    w = float(getattr(mass, "unknown_copy_mass", mass))
+    return PATH_DIVISOR * math.log((1.0 - w) / (k * w))
 
 
 def ref_block_scale(likelihoods, observed, cohort=None):

@@ -102,10 +102,9 @@ class PanelParameters:
     # screen (DESIGN_417 S8, 14 Nov 2026). A screen's exclusion guarantee covers only the fits it screens, and both
     # screens measured (full data alone; full data plus leave-one-chromosome-out fits) dropped pairs that bootstrap
     # and leave-one-unit-out fits select, changing released calls at low material. At most this many pairs of a
-    # child enter (an owner decision): above it, the pairs with the largest full-data bound on their joint M2
-    # likelihood (pedigree.pair_bound: both parents' transmission chains against the child's genotypes, bin by bin,
-    # summed over the genome). Pairs tied with the last kept one (an equal bound) all enter, and a pair whose bound is
-    # not a number is always kept. A child with more pairs is flagged (CandidatePanel.capped_children, the search
+    # child enter (an owner decision): above it, the pairs with the largest full-data joint M2 log likelihood
+    # (pair_bound_screen.chromosome_ranking: summed over the genome, rounded up to float32 once per chromosome). Pairs
+    # tied with the last kept one (an equal key) all enter, and a pair whose key is not a number is always kept. A child with more pairs is flagged (CandidatePanel.capped_children, the search
     # diagnostics' m2_panel_capped): its M2 evidence then covers fewer pairs, a lower bound, so its calls rest on an
     # incomplete panel. The cap binds when a child retains more than 23 parents (24 give 276 pairs): at low depth and
     # in large sib-rich cohorts. It bounds the panel at cap x N rows, so M2 scoring stays linear in N per child.
@@ -114,19 +113,8 @@ class PanelParameters:
         metadata={
             "provenance": (
                 "PS07; nominal cap of 256 M2 pairs per child, every retained eligible pair below it (no relevance "
-                "screen, DESIGN_417 S8, owner 14 Nov 2026), the largest full-data bounds above it; boundary ties "
-                "and unknown bounds remain, and binding is flagged."
-            ),
-        },
-    )
-    # States with at least this transmitted-state mass keep their own group in the pair bound (a parent's other named
-    # states are aggregated). Any value keeps the bound valid; it only sets its tightness and cost.
-    pair_bound_high_mass: float = field(
-        default=0.01,
-        metadata={
-            "provenance": (
-                "PS07; probability-mass cutoff 0.01 for separate named-state groups; controls bound tightness "
-                "and cost."
+                "screen, DESIGN_417 S8, owner 14 Nov 2026), the largest full-data M2 keys above it; boundary ties "
+                "and unknown keys remain, and binding is flagged."
             ),
         },
     )

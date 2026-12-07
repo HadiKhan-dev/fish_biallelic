@@ -19,6 +19,8 @@ from haplotype_reconstruction.science.discovery.search import BlockSearch, Searc
 from haplotype_reconstruction.stages.discovery import records, tasks
 from haplotype_reconstruction.store.container import CheckpointFile, CheckpointMismatch
 from haplotype_reconstruction.store.protocol import NumericalPolicy, resume
+from haplotype_reconstruction.contracts.discovery import DiscoveryBlockResult, UnexplainedCopyEstimate
+from haplotype_reconstruction.contracts.payload import from_payload, to_payload
 
 
 def _panel(rows, *, cost, assignments=None):
@@ -200,3 +202,64 @@ def test_convention_reversal_and_census_keep_a_clear_founder_call():
     assert_allclose(reverse.alt_probability, default.alt_probability, atol=1e-10, rtol=0)  # reordered carrier sums
     snapshot = collector.snapshot()
     assert any(row.kind == "discovery.release.cell_band" and row.decisions == 32 for row in snapshot.tie_events.entries)
+
+
+def _unexplained_block(seed, injected, *, n=40, length=30, k=3, depth=6.0):
+    """A block of n samples copying k founders, ``injected`` of whose 2n copies are replaced by private random
+    haplotypes (copies no founder explains): (likelihoods, observed, the true unknown copies of samples with depth)."""
+    rng = np.random.default_rng(seed)
+    founders = builders.distinct_rows(rng, k, length)
+    pairs = rng.integers(0, k, (n, 2))
+    copies = founders[pairs]  # [n, 2, L]
+    chosen = rng.choice(2 * n, size=injected, replace=False)
+    for index in chosen:
+        copies[index // 2, index % 2] = rng.integers(0, 2, length)
+    likelihoods, observed = builders.read_likelihoods(rng, copies.sum(axis=1), depth)
+    has_depth = observed.any(axis=1)
+    truth = int(sum(has_depth[index // 2] for index in chosen))
+    return likelihoods, observed, truth
+
+
+@pytest.mark.method_unit("di27")
+def test_the_block_counts_recover_a_known_unexplained_share_under_either_allele_coding():
+    """The contig's estimate reads each block's MAP unknown copies of its selected panel: on a block with a known
+    number of copies that no founder explains it recovers that number (within one copy), and exchanging REF and ALT
+    leaves the counts unchanged."""
+    likelihoods, observed, truth = _unexplained_block(436, 4)
+    config = DiscoveryParameters()
+    result = discover_block(builders.block_evidence(likelihoods, observed), config, outlier_rate=0.0,
+                            bin_reset=builders.BIN_RESET)
+    assert result is not None and result.founders == 3
+    assert result.copies == 2 * int(observed.any(axis=1).sum())
+    assert abs(result.unknown_copies - truth) <= 1
+    assert_allclose(result.unknown_mass, result.unknown_copies / result.copies, rtol=1e-9, atol=1e-10)
+    swapped = discover_block(builders.block_evidence(likelihoods[..., ::-1], observed), config, outlier_rate=0.0,
+                             bin_reset=builders.BIN_RESET)
+    assert (swapped.unknown_copies, swapped.copies) == (result.unknown_copies, result.copies)
+    estimate = UnexplainedCopyEstimate.of([result, None])
+    assert_allclose(estimate.mass, (truth + 0.5) / (result.copies + 1.0), atol=1.0 / result.copies)
+
+
+@pytest.mark.method_unit("di28")
+def test_the_published_blocks_give_the_estimate_selection_and_painting_read(tmp_path):
+    """The cross-stage input: each block's counts are stored beside its panel (DiscoveryBlockResult) and the reader
+    sums them without decoding the panels; the sum equals the decoded blocks' (the selection stage's route)."""
+    config = DiscoveryParameters()
+    inputs = dict(contig="c1", blocks=2, evidence_identity="evidence-v1", observation_identity="obs-v1",
+                  map_identity="map-v1", numerical_policy=NumericalPolicy.current(), ties=tasks._DEFAULT_TIES)
+    ids = records.identities(config, **inputs)
+    file = CheckpointFile(tmp_path / "c1.ckpt", name="c1", kind="contig")
+    tasks.publish_plan(file, ids[records.PLAN], 2)
+    blocks = []
+    for index, (seed, injected) in enumerate(((11, 3), (12, 5))):
+        likelihoods, observed, _ = _unexplained_block(seed, injected)
+        evidence = builders.block_evidence(likelihoods, observed, block=index)
+        blocks.append(tasks.execute_block(file, ids[records.block_key(index)], evidence, config, outlier_rate=0.0,
+                                          bin_reset=builders.BIN_RESET))
+    stored = from_payload(DiscoveryBlockResult, to_payload(DiscoveryBlockResult(block=0, kind="discovered",
+                                                                                result=blocks[0])))
+    assert (stored.unknown_copies, stored.copies) == (blocks[0].unknown_copies, blocks[0].copies)
+    assert from_payload(DiscoveryBlockResult, to_payload(DiscoveryBlockResult(0, "uninformative", None))).copies == 0
+    read = records.Reader(file, ids, "copy_mass", 2).copy_mass()
+    assert read == UnexplainedCopyEstimate.of(blocks)
+    assert read.copies == sum(block.copies for block in blocks) > 0

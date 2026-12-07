@@ -51,7 +51,7 @@ def test_every_panel_nll_is_at_most_the_null_with_its_entry_costs(seed, config):
         cost = assign(workspace, rng.integers(0, 2, (k, 23)).astype(np.int64))[1]
         # Staying in (U, U) is always a path: its cells cost the block scale and each of the 2 N unknown copies pays
         # its entry once, where the path begins. 1e-9 nats covers reassociated sums.
-        null = workspace.quanta.scale + 2 * len(likelihoods) * B.unknown_entry(config.model, k)
+        null = workspace.quanta.scale + 2 * len(likelihoods) * B.unknown_entry(workspace, k)
         assert math.fsum(cost.tolist()) <= null + 1e-9
 
 

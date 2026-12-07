@@ -116,16 +116,16 @@ def member_allowances(schedule, members: np.ndarray, lo: int, hi: int, delta: fl
     A wrong label's whole mass goes to whichever class a hypothesis needs (the statistic keeps no class-specific mass),
     so the vote is never more decisive than this law about a wrong label, whatever the number of local classes.
 
-    From the painting's untempered label-error statistic moved onto the scheduled homologues (junctions._label_errors):
-    v_t, the probability that label t is wrong, and u, that the released pair is wrong. For two true labels "the pair
-    is right" is "both released classes are carried", so u = P(label 0 wrong or label 1 wrong) and the posterior joint
-    law is exact: both wrong v_0 + v_1 - u, one wrong v_t - (both), none 1 - u. The posterior is overconfident (4.22
-    R5), so the 4.20 floor delta bounds the law: each label's marginal lies in [delta, 1/2]; both-wrong is clipped to
-    what the marginals allow; and every error pattern is at least its independence value at the floor (one label wrong
-    delta (1 - delta), both delta^2), the remainder being both right. No pattern is then zero: every member emission
-    is positive, so a hypothesis that needs a wrong label is penalised, never excluded, and no member's selector states
-    can all emit 0. Without label errors this is the floor's independence law of 4.21: (1 - delta)^2,
-    delta (1 - delta), delta (1 - delta), delta^2."""
+    From the label posterior of the released labels (prepare.posterior_labels, 4.36) moved onto the scheduled
+    homologues (junctions._label_errors): v_t, the probability that label t is wrong, and u, that the released pair is
+    wrong. For two true labels "the pair is right" is "both released classes are carried", so u = P(label 0 wrong or
+    label 1 wrong) and the posterior joint law is exact: both wrong v_0 + v_1 - u, one wrong v_t - (both), none
+    1 - u. The posterior is overconfident (4.22 R5), so the 4.20 floor delta bounds the law: each label's marginal lies
+    in [delta, 1/2]; both-wrong is clipped to what the marginals allow; and every error pattern is at least its
+    independence value at the floor (one label wrong delta (1 - delta), both delta^2), the remainder being both right.
+    No pattern is then zero: every member emission is positive, so a hypothesis that needs a wrong label is penalised,
+    never excluded, and no member's selector states can all emit 0. Without label errors this is the floor's
+    independence law of 4.21: (1 - delta)^2, delta (1 - delta), delta (1 - delta), delta^2."""
     n = hi - lo
     errors = getattr(schedule, "homologue_error", None)
     pairs = getattr(schedule, "pair_error", None)
@@ -174,20 +174,6 @@ def segment_unit(schedule, plan, theta: np.ndarray, members: tuple[int, ...], u:
         parameters.family_transmission, parameters.resampling.bootstrap_seed, width=width, mapper=mapper,
         log_roles=role_log_weights(float(lengths[u]), parameters), map_searches=map_searches, map_fits=map_fits,
     )
-
-
-def score_component(schedule, theta: np.ndarray, members: tuple[int, ...], parameters, delta: float,
-                    floor: float) -> tuple[np.ndarray, np.ndarray]:
-    """(float64 [n, 3] PAR, REL, UNR profile log likelihoods, float64 [n] Morgans) of one component's segments for
-    members (C, S, witnesses...): segment_unit of every segment, in sequence."""
-    plan = component_plan(schedule, theta, parameters)
-    if plan is None:
-        return np.zeros((0, 3)), np.zeros(0)
-    lengths = plan[2]
-    out = np.zeros((len(lengths), 3))
-    for u in range(len(lengths)):
-        out[u] = segment_unit(schedule, plan, theta, members, u, parameters, delta, floor)
-    return out, lengths
 
 
 def _trajectory_classes(schedule) -> np.ndarray:

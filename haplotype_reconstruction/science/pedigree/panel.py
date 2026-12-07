@@ -3,7 +3,7 @@
 Every eligible pair of a child's genome-retained M1 parents enters the panel: there is no relevance screen, so for a
 child within ``PanelParameters.max_pairs_per_child`` the M2 evidence covers every retained pair in every fit (the
 full data, each bootstrap draw and each leave-one-unit-out fit). A child with more pairs keeps those with the largest
-full-data M2 likelihood key (``pair_bound``, summed over contigs; no chromosome or unit structure enters the ranking), every
+full-data M2 likelihood key (``pair_bound_screen.chromosome_ranking``, summed over contigs; no chromosome or unit structure enters the ranking), every
 pair tied with the last kept one and every pair whose key is indeterminate; it is flagged, because the cap can drop
 a competitive pair. Pairs outside the panel contribute nothing to M2 evidence, which is then a lower bound. The
 robust M1 utility keeps all eligible identities, floor multiplicities and contamination; it is reported for
@@ -96,7 +96,7 @@ def bounded_panel(
     """The capped retained-parent pairs, and counts for the log.
 
     ``compact`` the certified M1 profile (the retained parents of each child), ``bounds`` [C, P] each chromosome's
-    M2 keys in the canonical retained-pair order (``pair_bound_screen.retained_batches``). Every eligible pair of a
+    M2 keys in the canonical retained-pair order (``pair_bound_screen.retained_pair_offsets``). Every eligible pair of a
     child's retained parents enters. When a child has more than the nominal per-child cap, it keeps the pairs with
     the largest sum of chromosome M2 keys, including every pair tied with
     the last kept one and every pair whose sum is not a number (a numerical failure is never evidence for exclusion).

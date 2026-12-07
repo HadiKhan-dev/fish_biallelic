@@ -111,7 +111,6 @@ class ExportConfig:
 
 
 PRODUCTS = ("founders", "samples", "tracks")
-FORMATS = ("vcf", "bcf")
 SCHEMA = 4
 FOUNDER_IDENTITY_FILE = "founder_identity.csv"
 

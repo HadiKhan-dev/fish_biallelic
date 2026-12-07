@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 __all__ = [
-    "COPYING_RATE", "PATH_DIVISOR", "RESET_PROBABILITY_FLOOR", "UNEXPLAINED_COPY_MASS", "TRACT_SHARE", "TRACT_LENGTH_BP",
+    "COPYING_RATE", "PATH_DIVISOR", "RESET_PROBABILITY_FLOOR", "TRACT_SHARE", "TRACT_LENGTH_BP",
     "FAILURE_RATE", "FAILURE_LENGTH", "RELEASE_ERROR", "RELEASE_POSTERIOR", "RELEASE_LOG_ODDS",
-    "HOMOZYGOTE_MISS_FACTOR",
+    "HOMOZYGOTE_MISS_FACTOR", "CALIBRATION_EVIDENCE_EDGES", "CALIBRATION_TERM_EDGES", "CALIBRATION_LOGIT_GRID",
 ]
 
 # Resets per Morgan per homologue in the copying process (science/shared/copying.py): at a reset a homologue copies
@@ -37,9 +39,15 @@ PATH_DIVISOR = 4.0
 RESET_PROBABILITY_FLOOR = 1e-15
 
 # --- The unexplained stretch (model audit section D, release 4.30; science/shared/misfit.py) ---------------------
-# Stationary probability that a sample copy is unexplained by the panel as a LABEL of the copying process (an absent
-# haplotype): read by discovery's cavity score and by local selection; a sample's two copies are independent.
-UNEXPLAINED_COPY_MASS = 0.01
+# The UNEXPLAINED COPY: the stationary probability w that a sample copy is unexplained by the panel as a LABEL of the
+# copying process (an absent haplotype); a sample's two copies are independent. Not declared (release 4.36): it is
+# estimated per contig from discovery's own fits (science.shared.misfit.copy_mass_estimate,
+# contracts.discovery.UnexplainedCopyEstimate): w = (x + 1/2) / (n + 1) over the x unknown copies among the n copies with
+# depth of the contig's discovered blocks (Jeffreys). Local selection and the painting read that estimate. Discovery
+# and the observation pilot, which run before it exists, start from 1 / (2N) (science.shared.misfit.start_copy_mass):
+# one copy among the cohort's 2N homologues, the least mass at which a single unexplained copy is expected. The MAP
+# share discovery returns moves by at most 40 % over w = 0.001 to 0.02 (lab436 d_proc), so the start does not decide it.
+
 # A TRACT: a stretch over which a row is locally wrong for a copy while its label continues. Stationary share of a
 # copy's length inside tracts and their mean length (bp): read by the assembly linker, and the starting values of the
 # painting's estimate of the same process.
@@ -72,3 +80,17 @@ RELEASE_LOG_ODDS = math.log((1.0 - RELEASE_ERROR) / RELEASE_ERROR)
 # separate mechanism, and the data support none (lab434m M3: f = 0.02 against 0 moved the refit's hard-site ALT error
 # by 0.2-1 point, within its sampling noise; Sol review rev434d item 1). Kept as a declared parameter at 0.
 HOMOZYGOTE_MISS_FACTOR = 0.0
+
+# --- Calibration of the search posterior (release 4.36; science/shared/calibration.py) ----------------------------
+# Computational resolution of the held-out carrier estimator, not model constants: the histogram bins of |E_-n| (the
+# rest of a cell's evidence, nats; 0.25 below 10, 1 to 40, one bin above), the bins of a carrier's aligned
+# log-likelihood ratio (0.1 nats over [-15, 15], one open bin at each end) and the grid of logit h searched per bin
+# (0.05 steps to 2, then 0.05 to 30). The release budget's log odds (6.9 nats) sit inside the finest region. These
+# are the grids of the lab estimator that was tested against known truth (lab436 s_calib); the fit is a pure function
+# of the binned counts, so the grids are part of its definition.
+CALIBRATION_EVIDENCE_EDGES = np.concatenate([np.arange(0.0, 10.0, 0.25), np.arange(10.0, 40.0, 1.0), [40.0, np.inf]])
+CALIBRATION_TERM_EDGES = np.concatenate([[-np.inf], np.arange(-15.0, 15.0001, 0.1), [np.inf]])
+CALIBRATION_LOGIT_GRID = np.concatenate([np.linspace(0.0, 2.0, 41)[1:], np.linspace(2.0, 30.0, 561)[1:]])
+for _grid in (CALIBRATION_EVIDENCE_EDGES, CALIBRATION_TERM_EDGES, CALIBRATION_LOGIT_GRID):
+    _grid.setflags(write=False)
+del _grid

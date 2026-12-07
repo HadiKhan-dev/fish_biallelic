@@ -860,13 +860,6 @@ def _split_site_contamination(counts, contamination, model, rng):
     return own, donor
 
 
-def _site_contamination(counts, contamination, model, rng):
-    """Independent sites: each read of a contaminated library is replaced by a donor read with probability its share
-    (binomial replacement, the kept own reads hypergeometric, donor reads at the donor's genotype law)."""
-    own, donor = _split_site_contamination(counts, contamination, model, rng)
-    return own + donor
-
-
 def _batch_size(bases_per_read, sites, span):
     """Reads per batch of one sample (module docstring, Batches): at most READ_BATCH_READS, and READ_BATCH_INCIDENCES
     read-site incidences at the expected sites per read (covered bases per read x the contig's site density). Fixed by

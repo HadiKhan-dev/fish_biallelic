@@ -703,7 +703,7 @@ def _relabel_linked(
     wide_bytes = 8 * n_bins * (3 * n_states**2 + (2 * n_states - 1) ** 2 + 2)
     decode_width = min(n_samples, size + samples.spare_bytes // max(1, wide_bytes))
     # The label-level copying process of the component's model (the screen) and the full chain (every decision).
-    transitions = copying_transitions(edge_morgans(bins.centers, genetic_map), n_states, model.rate)
+    transitions = copying_transitions(edge_morgans(bins.centers, genetic_map), n_states, model.rate, mass=model.mass)
     capable = np.concatenate((np.asarray(states.anchored, dtype=np.int64), np.zeros(1, dtype=np.int64)))
     # u: the log-probability cost of one track change against staying, median over bin edges.
     unit = transitions.switch_unit()

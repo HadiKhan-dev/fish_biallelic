@@ -54,16 +54,16 @@ def test_bins_are_consecutive_and_one_site_each_for_short_blocks(sites, snps_per
 @pytest.mark.parametrize("sites,snps_per_bin", [(7, 10), (10, 10), (11, 10), (25, 4), (13, 1)])
 @pytest.mark.parametrize("k", [1, 2, 4])
 def test_per_sample_cost_matches_the_documented_emissions(law, mass, sites, snps_per_bin, k, rng):
-    model = replace(FixedKModelParameters(), unknown_copy_mass=mass, snps_per_bin=snps_per_bin)
+    model = replace(FixedKModelParameters(), snps_per_bin=snps_per_bin)
     likelihoods, observed = B.random_likelihoods(rng, 7, sites, missing=0.2)
     rows = rng.integers(0, 2, (k, sites)).astype(np.int64)
     # the unexplained copy's law: a fair allele, or the cells' cohort homozygote shares (q0, q2)
     cohort = None if law == "fair" else np.ascontiguousarray(rng.dirichlet((2.0, 2.0, 2.0), (7, sites))[..., [0, 2]])
-    workspace = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET, cohort=cohort)
+    workspace = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET, cohort=cohort, unknown_copy_mass=mass)
     assignments, cost, slots = assign(workspace, rows)
     expected = B.ref_assign(
         likelihoods, observed, rows, cohort, snps_per_bin, workspace.switch_cost(k), workspace.quanta.sample,
-        B.unknown_entry(model, k),
+        B.unknown_entry(mass, k),
     )
     np.testing.assert_allclose(cost, expected[1], **COST)
     np.testing.assert_array_equal(assignments, expected[0])

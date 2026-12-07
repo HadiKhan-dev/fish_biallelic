@@ -18,7 +18,10 @@ from haplotype_reconstruction.science.discovery.panel import canonical_solution,
 from haplotype_reconstruction.science.discovery.parameters import DiscoveryParameters
 from haplotype_reconstruction.science.discovery.run import discover_block
 from haplotype_reconstruction.science.shared.copying_model import PreparedBlock, log_likelihood
-from haplotype_reconstruction.science.shared.parameters import COPYING_RATE, UNEXPLAINED_COPY_MASS
+from haplotype_reconstruction.science.shared.parameters import COPYING_RATE
+
+# The unexplained copy's mass of these fixtures (a fixture value; the pipeline estimates it per contig).
+COPY_MASS = 0.01
 
 pytestmark = pytest.mark.method_unit("di10")
 
@@ -48,7 +51,7 @@ def build_solution(rows, pairs):
 def workspace(likelihoods, observed, cohort=None, intervals=None):
     length = likelihoods.shape[1]
     intervals = np.full(length - 1, 1e-4) if intervals is None else intervals
-    return ScoreWorkspace(likelihoods, observed, intervals, UNEXPLAINED_COPY_MASS, cohort=cohort)
+    return ScoreWorkspace(likelihoods, observed, intervals, COPY_MASS, cohort=cohort)
 
 
 def test_score_is_the_forward_likelihood_plus_the_k_prior_minus_the_code():
@@ -62,7 +65,7 @@ def test_score_is_the_forward_likelihood_plus_the_k_prior_minus_the_code():
     solution = build_solution(rows, pairs)
     space = workspace(sim.likelihoods, sim.observed)
     result = score_solutions(space, [solution], np.ones(20, dtype=bool))[0]
-    prepared = PreparedBlock(sim.likelihoods, sim.observed, np.full(23, 1e-4), COPYING_RATE, UNEXPLAINED_COPY_MASS)
+    prepared = PreparedBlock(sim.likelihoods, sim.observed, np.full(23, 1e-4), COPYING_RATE, COPY_MASS)
     expected = log_likelihood(rows, copy_frequencies(pairs, 3), prepared)
     np.testing.assert_allclose(result.log_likelihood, expected, **SCORE)
     np.testing.assert_allclose(result.log_k_prior, -math.log(3) - math.log(4), rtol=0, atol=1e-12)
@@ -167,7 +170,7 @@ def test_the_score_does_not_depend_on_the_candidate_map():
              build_solution(rows, np.sort(np.array([[0, 0]] * 8 + [[1, 1]] * 8), axis=1))]
     serial = score_solutions(workspace(sim.likelihoods, sim.observed), pairs, np.ones(16, dtype=bool))
     with ThreadPoolExecutor(2) as pool:
-        space = ScoreWorkspace(sim.likelihoods, sim.observed, np.full(19, 1e-4), UNEXPLAINED_COPY_MASS, threads=2,
+        space = ScoreWorkspace(sim.likelihoods, sim.observed, np.full(19, 1e-4), COPY_MASS, threads=2,
                                map_work=pool.map)
         parallel = score_solutions(space, pairs, np.ones(16, dtype=bool))
     # Each candidate is one sequential forward pass: equal by construction.

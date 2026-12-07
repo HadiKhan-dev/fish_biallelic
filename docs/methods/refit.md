@@ -1,13 +1,13 @@
 # Founder allele refit
 
-Refit uses released painting labels to reconsider individual founder alleles with untempered site evidence. Labels are held fixed: this is not another ancestry search. N is scoring samples, L sites and K founder rows. Tied incompatible updates release unknown alleles. Pedigree consumes the frozen pre-refit painting and does not receive this output as feedback.
+Refit uses the painting's decoded labels and their posterior masses to reconsider individual founder alleles with untempered site evidence. Labels are held fixed: this is not another ancestry search. N is scoring samples, L sites and K founder rows. Tied incompatible updates release unknown alleles. Pedigree consumes the frozen pre-refit painting and does not receive this output as feedback.
 
 The sections below identify semantic units, not separately configurable pipeline steps. [Outputs](../user/outputs.md), [record contracts](../reference/records.md) and [costs](../developer/costs.md) describe their public boundaries.
 
 <a id="fr01"></a>
-## fr01 Refit scoring set and founder-pair table (released labels expanded to sites, founder view, untempered robust logs)
+## fr01 Refit scoring set and founder-pair table (posterior carriers expanded to sites, founder view, untempered robust logs)
 
-Expand released painting labels onto sites and form untempered genotype evidence from the founder view under the [shared observation model](observation.md), using the painting's outlier and allele-misread rates. Score only samples admitted by the refit rule, each carrier cell at its held-out label weight ([fr08](#fr08)). Sites with no scoring sample retain their alleles; painting’s tempered bin objective is not reused as the site objective.
+Expand the painting's decoded labels onto sites and form untempered genotype evidence from the founder view under the [shared observation model](observation.md), using the painting's outlier and allele-misread rates. Score the posterior carriers ([fr08](#fr08)), each carrier cell at its held-out pair mass. Sites with no scoring sample retain their alleles; painting’s tempered bin objective is not reused as the site objective.
 
 Implementation: [science/refit/refit.py](../../haplotype_reconstruction/science/refit/refit.py), [science/painting/release.py](../../haplotype_reconstruction/science/painting/release.py).
 
@@ -18,7 +18,7 @@ Cost and scope: O(N). These terms describe the unit’s work/storage dimensions;
 <a id="fr02"></a>
 ## fr02 Refit coordinate ascent: flip and two-row phases, rounds, interaction, sweeps, class penalties
 
-Within each site, run the named sweep schedule with flip rounds before two-row rounds. Rank qualified moves, withhold conflicting tied alternatives, otherwise apply independent moves and rescore affected candidates. Limit each row’s changes as declared. For finite tables, score a two-row move by the identity `joint_gain = flip_gain(a) + flip_gain(b) + Delta_ab`, where `Delta_ab` is the pair curvature. Cached single-row gains make each pair score O(1). A table containing an infinite entry (a zero likelihood at robustness epsilon 0) uses direct gains and conflict checks, because the identity can evaluate infinity minus infinity even for a finite swap gain. A move is eligible when its gain, net of signed class penalties, exceeds the tie quantum: a departure from the painted allele pays the penalty of its carrier class, a return regains it, and a two-row move sums its cells. After the sweeps and fills, every cell the refit decides (a called cell with a class prior, or a fill) is released only when its allele's posterior log odds against the other (the class prior for the painted call, flat for a fill, plus the carriers' reads) reach the [release log odds](release.md); all such decisions are taken on the same final allele column, then the failing cells are released unknown together; a failing called cell is counted with the ambiguous alleles, and a failing fill stays unknown. A called cell with one scoring carrier, or none, keeps its upstream call (the refit cannot identify it). Moves are ordered by their penalised gain. Every departure needs at least `min_supporters` own-row carriers favouring it (in a joint flip a carrier shared by both rows counts for both cells; in a swap for neither); a fill of an unknown allele uses a flat prior and the same support count. A per-site certificate counts the eligible moves left, those refused for support and those eligible after the fills.
+Within each site, run the named sweep schedule with flip rounds before two-row rounds. Rank qualified moves, withhold conflicting tied alternatives, otherwise apply independent moves and rescore affected candidates. Limit each row’s changes as declared. For finite tables, score a two-row move by the identity `joint_gain = flip_gain(a) + flip_gain(b) + Delta_ab`, where `Delta_ab` is the pair curvature. Cached single-row gains make each pair score O(1). A table containing an infinite entry (a zero likelihood at robustness epsilon 0) uses direct gains and conflict checks, because the identity can evaluate infinity minus infinity even for a finite swap gain. A move is eligible when its gain, net of signed class penalties, exceeds the tie quantum: a departure from the painted allele pays the penalty of its carrier class, a return regains it, and a two-row move sums its cells. After the sweeps and fills, every cell the refit decides (a called cell with a class prior, or a fill) is released only when its allele's posterior log odds against the other (the class prior for the painted call, flat for a fill, plus the carriers' reads) reach the [release log odds](release.md); all such decisions are taken on the same final allele column, then the failing cells are released unknown together; a failing called cell is counted with the ambiguous alleles, and a failing fill stays unknown. A called cell with one scoring carrier is scored but not identified (with one carrier a wrong allele and a sample that does not carry the row are the same observation): its call is local selection's, released at that stage's search level (0.85 with two supporters), not at the budget, so the refit publishes it unknown and keeps it in the inference panel, the point estimate the repaint and the family phase read. A called cell with no scoring carrier keeps its upstream call; the export withholds it unless a painted carrier observes it. Every count here (the carrier class, the favouring supporters, the fill supporters) is the expected count of carriers, each counted by its posterior mass of the row ([fr08](#fr08)), rounded to the nearest integer: one sure carrier and one of mass 0.3 are one carrier, two of mass 0.75 are two, and carriers of mass 1 give the integer counts. Moves are ordered by their penalised gain. Every departure needs at least `min_supporters` own-row carriers favouring it (in a joint flip a carrier shared by both rows counts for both cells; in a swap for neither); a fill of an unknown allele uses a flat prior and the same support count. A per-site certificate counts the eligible moves left, those refused for support and those eligible after the fills.
 
 
 Implementation: [science/refit/refit.py](../../haplotype_reconstruction/science/refit/refit.py).
@@ -72,7 +72,8 @@ Cost and scope: O(K^2). These terms describe the unit’s work/storage dimension
 ## fr07 The run's class penalties (start-state gain histograms, pooled coefficients)
 
 Before any move, each contig records the histogram of its start-state single-flip gains by carrier class (one carrier,
-2, 3-4, 5-8, 9-16, 17-32, 33 or more; one carrier never departs). The run's histograms are summed (integer counts, any
+2, 3-4, 5-8, 9-16, 17-32, 33 or more, of the expected carrier counts of [fr02](#fr02); one carrier never departs), each
+gain the refit's own: the posterior carriers' cells mixed by their pair masses ([fr08](#fr08)). The run's histograms are summed (integer counts, any
 order), classes pool with the next class of more carriers until a pool holds 4,096 cells (the top class pools
 downward), and each pool's discordance coefficient c maximises sum log(1 - c + c exp(G)) over its cells on
 [0.5 / max(cells, 4,096), 1/2]; the class penalty is log((1 - c) / c). c is a working coefficient, not the probability
@@ -91,12 +92,17 @@ rationale are in the [generated parameter reference](../reference/parameters.md)
 Cost and scope: O(cells) per contig for the histogram; O(classes x bins) for the pooled fit.
 
 <a id="fr08"></a>
-## fr08 Held-out carrier weights (the label's probability with the focal site removed)
+## fr08 Posterior carriers and their held-out masses (the label's probability with the focal site removed)
 
-The carrier set is unchanged: a sample enters the table at a site when both its tracks are released singleton labels
-there (the release cascade of the painting, its 0.9 gate included). Each carrier cell is weighted by w, the painting's
-posterior mass of the carrier's released class pair at the site's bin (with that site's own evidence removed on the
-genotype-likelihood route; the full-data mass on the read-state route, below), and
+The carriers are posterior, not gated (4.36): a sample enters the table at a site when both tracks of the painting's
+decoded pair path at the site's bin are singleton anchored classes (founder rows), whatever the pair's posterior; no
+release gate. Each carrier cell carries three masses, from the painting's stored top pair masses
+(`ComponentPainting.pair_masses`): w, the posterior mass of the decoded class pair, and for each track its row mass, the
+summed mass of the stored pairs that contain the track's class. The remainder `1 - sum` of the stored masses carries no
+row (it holds the other pairs and the panel-error states, which emit as BACKGROUND), so it enters every mass as 'not a
+carrier'; a decoded pair outside the stored pairs has w = 0. All three are held out at the site on the
+genotype-likelihood route and full-data masses on the read-state route (below). The row masses enter only the counts
+([fr02](#fr02): the expected carriers, rounded); w enters the cell likelihood, which is
 scored as `(1 - delta) P' + delta B` with `delta = 1 - w`, P' the refit's mixed likelihoods and B the cohort
 likelihood ([shared observation model](observation.md)): a wrong label explains the cell by a cohort draw, so the
 cell's outlier weight is `1 - (1 - eps)(1 - delta)`. Using the full-data posterior instead would let a cell that
@@ -130,14 +136,21 @@ label-continuity outcome (4.33 runs b_famhsd chr1, 92,866 carrier cells per mask
 Against the cavity mass the full-data mass shifted by a mean absolute 5.4e-6 to 6.8e-5 with design effects fixed (the
 same with them recomputed), the largest single shift 0.064. The genotype-likelihood division had 3 to 6.5 times that
 mean error there, of the cavity's sign in only 14 to 28 % of the cells that moved by more than 1e-4. On either route a
-carrier site the painting does not read (outside the selected sites) or an unobserved one keeps the stored mass of its
-bin's released pair; a released pair outside the stored pairs has w = 0. Memory: the read-state route adds a peak of
+carrier site the painting does not read (outside the selected sites) or an unobserved one keeps the stored masses of
+its bin; a decoded pair outside the stored pairs has w = 0. Memory: the read-state route adds a peak of
 about 154 MB on TroMau chr7; the genotype-likelihood route at most the grid plus one `WEIGHT_BLOCK_BYTES` block (1.21 GB
 on chr7).
 
-The run's class priors ([fr07](#fr07)) still score the unweighted start-state cells: the weights change the moves'
-gains, not the histogram the penalties come from (the priors are those of the unweighted refit; weighting the
-histogram too would move the thresholds and was not tested). Replays of 4.33 runs (b_famhsd chr1 and chr2, b_adq chr1,
+Why posterior carriers and expected counts (4.36). The 0.9 release gate both dropped informative carriers below it
+and counted every carrier above it as certain, though released pairs in [0.9, 0.99) are wrong 4.75 % of the time
+(lab436 f_paint). Taking the decoded pair everywhere with integer counts released 1,873 more unknowns over 30 replayed
+designs: a soft carrier lifted a lone carrier's cell to class 1 or supplied the second supporter, and the cell then
+failed the release odds. Counting each carrier by its row mass removes that: replays of the 30 saved 4.35 runs with
+truth (lab436 p_refit; refit with expected counts and class priors refitted on the same carriers, against the 4.35
+refit) gave founder allele errors 98,158 → 98,180 and missing 146,054 → 146,087, released unknowns 16,426 → 16,532,
+changes right / wrong 7,839 / 1,991 → 7,828 / 1,999 and fills 9,850 / 476 → 9,925 / 474. The class priors ([fr07](#fr07))
+score the same weighted cells and expected-count classes as the moves. Earlier (4.33-4.35) the carriers were the
+released singleton pairs and the priors scored unweighted cells; replays of 4.33 runs (b_famhsd chr1 and chr2, b_adq chr1,
 b_sr003 c1 and c2; gate and priors fixed; all read-state): flips right / wrong 83 / 80 → 81 / 60, fills right / wrong
 134 / 13 → 134 / 10, right calls withheld 718 → 733, wrong calls withheld 218 → 219. The gain is the weighting itself
 (the class A carriers of b_famhsd chr1: wrong flips 18 → 0).
@@ -154,7 +167,7 @@ factors (P stored pairs), the painting's mixed likelihoods at the selected sites
 `WEIGHT_BLOCK_BYTES`.
 
 <a id="fr09"></a>
-## fr09 Site allele-loss rates after the painting (held-out carriers, deployed read law, site mixture over both allele directions)
+## fr09 Site allele-loss rates after the painting (posterior carriers, deployed read law, site mixture over both allele directions)
 
 The [observation law's allele-loss channel](observation.md#ob02) needs each site's signed rate $m_j$ (ALT loss or REF
 loss); it is estimated once the painting has found the copying structure, and read by the refit and every later stage.
@@ -164,8 +177,16 @@ directions exchanged (a unit test checks the estimator, the channel and the refi
 marker columns are rated (the sites it reads, where it predicts the latent dosages the redraw law needs); every other
 panel column keeps $m_j = 0$, and nothing beyond the painting's edges is rated.
 
-**Carriers, held out.** A site's carriers are its leave-one-site-out carriers, computed inside the fine painting's
-own release pass (`science/painting/held_out.py`): a sample carries the founder pair $\{a, b\}$ at selected site $j$
+**Carriers, posterior (4.36).** A site's carriers are the refit's posterior carriers ([fr08](#fr08)) at the painting's
+selected sites: every sample whose decoded pair at the site's bin names two founder rows, each cell weighted by w, the
+pair's mass held out at the site (on the genotype-likelihood route; the full-data mass on the read-state route, where
+fr08 measured it within a mean 6.8e-5 of the single-site cavity mass). Every class's cell law is
+`w lambda + (1 - w) B`, B the cohort draw under the same class law (below): what a doubtful carrier says about the
+site's founder alleles is discounted by its mass (otherwise its reads count as a cohort draw, which still carries the
+class's allele loss), and a carrier of mass 1 is scored by its own law alone; cells with w = 0 are not scored. There is no gate at the release level, which counted every carrier above it fully.
+
+**The painting's leave-one-site-out carriers (the estimator's carriers until 4.35; no consumer reads them since 4.36).**
+They are computed inside the fine painting's own release pass (`science/painting/held_out.py`): a sample carries the founder pair $\{a, b\}$ at selected site $j$
 when the faithful-copy posterior mass of the unordered pair of singleton named classes $\{a, b\}$ at $j$'s bin, without
 $j$'s evidence, reaches the painting's release gate $\tau$ (`minimum_release_posterior`; with $\tau \ge 1/2$ the pair is
 unique). This is the estimator's own rule, a posterior statement ("the founder pair here is known without the site's
@@ -301,7 +322,7 @@ leave-one-site-out designs do not call, and bounding each decode to the observat
 many decodes as the folds on every realistic contig.
 
 Implementation: [science/refit/miss.py](../../haplotype_reconstruction/science/refit/miss.py),
-[science/painting/held_out.py](../../haplotype_reconstruction/science/painting/held_out.py),
+[science/refit/weights.py](../../haplotype_reconstruction/science/refit/weights.py),
 [stages/refit/tasks.py](../../haplotype_reconstruction/stages/refit/tasks.py),
 [stages/refit/records.py](../../haplotype_reconstruction/stages/refit/records.py).
 
@@ -310,10 +331,9 @@ Parameters by name: `MISS_RATE_GRID`, `MISS_CONVERSION_GRID`, `MISS_MISFIT_GRID`
 `MISS_SHARE_CHUNK`, `MISS_LOG_FLOOR`, `MISS_SITE_TILE`, `HOMOZYGOTE_MISS_FACTOR`, `RELEASE_POSTERIOR`. Values, units and
 current rationale are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: the carriers inside the fine painting's release pass, per candidate cell the bound
-O(rows x classes) and per exact cell the within-bin walks O(sites in the bin x classes^2) per track pair processed
-(0.07 to 0.82 % of the cells exact on simulated designs, 3.62 % on TroMau, adding 0.02 to 0.73 % of the run's CPU on
-the 10 replayed designs, 0.43 % on TroMau); then O((1 + G) x sweeps x scored cells) per site over the ordinary law and
+Cost and scope: the carrier masses as in [fr08](#fr08) (the painting's leave-one-site-out pass, still run, costs per
+candidate cell the bound O(rows x classes) and per exact cell the within-bin walks O(sites in the bin x classes^2) per
+track pair processed, 0.02 to 0.73 % of the run's CPU on 10 replayed designs, 0.43 % on TroMau); then O((1 + G) x sweeps x scored cells) per site over the ordinary law and
 the 33 class-direction rates, parallel over sites; the share fit O(sites x G^2) per Newton step over the 16 share
 groups, about 135 to 155 steps at the chosen $m_1$ (all five $m_1$ at 32 threads: b_bc8 2.36 M sites 20.7 s, b_famhsd
 2.36 M sites 20.0 s, TroMau 2.00 M sites 15.7 s, smaller designs 3.2 to 9.4 s).
@@ -321,7 +341,7 @@ groups, about 135 to 155 steps at the chosen $m_1$ (all five $m_1$ at 32 threads
 <a id="fr06"></a>
 ## fr06 Refit stage, product, records and downstream reach
 
-Publish refit component panels and diagnostics under evidence/painting/parameter identities. Resume only compatible records. Evaluation reads the original refit axes; export consumes the separate release/withholding view. Pedigree continues to use its pre-refit founders.
+Publish refit component panels and diagnostics under evidence/painting/parameter identities. Each component keeps two panels: the published calls (evaluation, export and reports read them) and the inference panel, which also holds the one-carrier calls the refit cannot identify ([fr02](#fr02)); the repaint and the family phase read the inference panel. Resume only compatible records. Evaluation reads the original refit axes; export consumes the separate release/withholding view. Pedigree continues to use its pre-refit founders.
 
 Implementation: [stages/refit/tasks.py](../../haplotype_reconstruction/stages/refit/tasks.py), [science/refit/run.py](../../haplotype_reconstruction/science/refit/run.py), [stages/refit/records.py](../../haplotype_reconstruction/stages/refit/records.py), [contracts/refit.py](../../haplotype_reconstruction/contracts/refit.py).
 

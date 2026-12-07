@@ -35,18 +35,10 @@ class PedigreeWorkspace:
         },
     )
 
-    bound_workspace_bytes: int = field(
-        default=512 << 20,
-        metadata={
-            "provenance": (
-                "PS15; workspace target 536870912 bytes sizes pair-bound batches without limiting concurrency."
-            ),
-        },
-    )
     bound_batch_rows: int = field(
         default=4_000_000,
         metadata={
-            "provenance": "PS15; at most 4000000 pair-bound workspace rows per batch.",
+            "provenance": "PS15; at most 4000000 rows per batch of the M2 ranking of capped children.",
         },
     )
 
@@ -79,7 +71,6 @@ class PedigreeWorkspace:
 PEDIGREE_WORKSPACE = PedigreeWorkspace()
 COMMON_EMISSION_CACHE_BYTES = PEDIGREE_WORKSPACE.common_emission_cache_bytes
 CLASS_TRANSFER_CACHE_BYTES = PEDIGREE_WORKSPACE.class_transfer_cache_bytes
-BOUND_WORKSPACE_BYTES = PEDIGREE_WORKSPACE.bound_workspace_bytes
 BOUND_BATCH_ROWS = PEDIGREE_WORKSPACE.bound_batch_rows
 EMISSION_SAMPLE_BLOCK = PEDIGREE_WORKSPACE.emission_sample_block
 SELECTIVE_BOUND_GROUP_BINS = PEDIGREE_WORKSPACE.selective_bound_group_bins

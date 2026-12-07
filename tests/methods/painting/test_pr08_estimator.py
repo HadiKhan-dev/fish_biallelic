@@ -27,7 +27,8 @@ CONFIG = B.config(snps_per_bin=10, reference_snps_per_bin=20)
 def _fit(case, **options):
     return component_model(
         case.panel, case.likelihoods, case.observed, case.evidence_sites, CONFIG, B.genetic_map(),
-        robustness_epsilon=0.01, site_correlation=0.1, emission_builder=B.builder(case.cohort), **options,
+        robustness_epsilon=0.01, site_correlation=0.1, emission_builder=B.builder(case.cohort), copy_mass=B.COPY_MASS,
+        **options,
     )
 
 
@@ -74,7 +75,7 @@ def test_rate_update_maximises_the_rate_objective(rng):
     morgans[[2, 9]] = 0.0
     changes = rng.uniform(0.0, 1.5, size=30)
     background_stays = rng.uniform(0.0, 0.5, size=30)
-    tracks, law = 12.0, destination_law(5)
+    tracks, law = 12.0, destination_law(5, B.COPY_MASS)
     found = fidelity.rate_update(changes, background_stays, tracks, morgans, law)
     grid = np.exp(np.linspace(math.log(RATE_BOUNDS[0]), math.log(RATE_BOUNDS[1]), 4001))
     best = max(fidelity.rate_objective(rate, changes, background_stays, tracks, morgans, law) for rate in grid)
@@ -87,7 +88,7 @@ def test_rate_update_keeps_a_better_previous_value_and_handles_no_information():
     morgans = np.array([0.01, 0.02, 0.03])
     changes = np.array([0.5, 0.2, 0.9])
     stays = np.array([0.1, 0.1, 0.2])
-    law = destination_law(4)
+    law = destination_law(4, B.COPY_MASS)
     found = fidelity.rate_update(changes, stays, 10.0, morgans, law)
     worse = found * 5.0
     assert fidelity.rate_update(changes, stays, 10.0, morgans, law, previous=worse) == pytest.approx(found, rel=1e-6)
@@ -98,7 +99,7 @@ def test_rate_update_keeps_a_better_previous_value_and_handles_no_information():
     assert (fidelity.rate_objective(RATE_BOUNDS[0], np.zeros(3), stays, 10.0, morgans, law)
             > fidelity.rate_objective(50.0, np.zeros(3), stays, 10.0, morgans, law))
     assert fidelity.rate_update(changes, stays, 10.0, np.zeros(3), law, previous=2.5) == 2.5
-    assert fidelity.rate_update(changes, stays, 10.0, morgans, destination_law(1), previous=3.0) == 3.0
+    assert fidelity.rate_update(changes, stays, 10.0, morgans, destination_law(1, B.COPY_MASS), previous=3.0) == 3.0
 
 
 def _complete_counts(rng, share, rate, edge_bp, tracks=4000):
@@ -189,7 +190,8 @@ def test_component_without_anchored_class_reports_no_error_runs():
     no_call = B.make_panel(np.full((2, n_sites), -1, dtype=np.int8), positions=np.arange(1, n_sites + 1) * 10_000)
     # A panel with no call at all has no selected site and no bins: no model.
     assert component_model(no_call, gl, observed, np.arange(n_sites), CONFIG, B.genetic_map(),
-                           robustness_epsilon=0.0, site_correlation=0.0, emission_builder=B.builder(cohort)) is None
+                           robustness_epsilon=0.0, site_correlation=0.0, emission_builder=B.builder(cohort),
+                           copy_mass=B.COPY_MASS) is None
     # Labels without an error state (an unanchored class and BACKGROUND): the chain is unused and reported at the
     # no-run ends of its ranges (share at its lower bound, rate at its upper bound), up to the log-grid rounding.
     raw = rng.normal(size=(n_samples, 4, 6))
@@ -197,6 +199,7 @@ def test_component_without_anchored_class_reports_no_error_runs():
     model = fidelity.estimate_chain(
         lambda: iter([(raw, np.ones(n_samples, bool))]),
         np.zeros(2, dtype=np.int64), np.full(5, 0.01), CONFIG, site_correlation=0.0, edge_bp=np.full(5, 5000.0),
+        mass=B.COPY_MASS,
     )
     half_step = CONFIG.estimate_grid / 2 + 1e-12
     assert abs(math.log(model.share) - math.log(SHARE_BOUNDS[0])) <= half_step

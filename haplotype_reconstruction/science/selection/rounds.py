@@ -219,7 +219,7 @@ def select_block(
     task: BlockTask,
     likelihoods: np.ndarray,
     observed: np.ndarray,
-    settings: tuple[SelectionParameters, DiscoveryParameters, float],
+    settings: tuple[SelectionParameters, DiscoveryParameters, float, float],
     *,
     reverse: bool,
     cohort: np.ndarray | None = None,
@@ -235,13 +235,15 @@ def select_block(
     counter, the likelihood memo with its hit counts and the completed searches' outcomes); search_panel adds
     its own round state. A resumed block continues from the saved frames and publishes the records the
     uninterrupted block would have published."""
-    config, discovery_config, redraw_rate = settings
+    # (selection parameters, discovery parameters, the copying rate per Morgan, the contig's estimate of the unexplained
+    # copy's mass: contracts.discovery.UnexplainedCopyEstimate)
+    config, discovery_config, redraw_rate, unknown_mass = settings
     prepared = PreparedBlock(
         likelihoods,
         observed,
         task.intervals,
         redraw_rate,
-        config.model.unknown_mass,
+        unknown_mass,
         threads=threads,
         block_id=task.label or str(task.block),
         cohort=cohort,
@@ -273,6 +275,7 @@ def select_block(
             bin_reset=bin_reset(np.concatenate(([0.0], np.cumsum(task.intervals))), discovery_config),
             intervals=np.asarray(task.intervals, dtype=np.float64),
             census_sink=census_sink,
+            unknown_mass=unknown_mass,
             # The live source, not a count read now: the bank's fixed-K kernels re-read the task's share (and so
             # its kernel team) at their own boundaries as sibling blocks finish.
             threads=threads,
@@ -462,7 +465,7 @@ def select_task(
     block: BlockTask,
     likelihoods: np.ndarray | CodedLikelihoods,
     observed: np.ndarray | PairArray,
-    settings: tuple[SelectionParameters, DiscoveryParameters, float],
+    settings: tuple[SelectionParameters, DiscoveryParameters, float, float],
     *,
     cohort: np.ndarray | None,
     outlier_rate: float,

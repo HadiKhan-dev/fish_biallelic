@@ -39,7 +39,7 @@ HISTOGRAM = "founder_refit/histogram"  # per contig: the start-state gain histog
 PRIORS = "founder_refit/priors"  # run: the class priors pooled over every analysed contig (N0run, ADVICE2 16.2)
 MISS_PROFILE = "founder_refit/miss_profile"  # per contig: the sites' profile log likelihoods of the allele-loss rate
 MISS_FIT = "founder_refit/miss_fit"  # run: the site-class mixture and every contig's site allele-loss rates (4.34)
-SCHEMA = 5  # 4.34: the site allele-loss rates (science.refit.miss) bind the histogram and the refit
+SCHEMA = 6  # 4.36: posterior carriers (decoded pair path, carrier masses) in the histogram, refit and profiles
 _PRODUCT_KEYS = {
     "refit": FOUNDER_REFIT,
     "summary": SUMMARY,

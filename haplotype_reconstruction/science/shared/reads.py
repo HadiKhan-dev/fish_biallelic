@@ -619,18 +619,6 @@ def build_tables(gaps: np.ndarray, survival: ReadSurvival, covering: np.ndarray,
                       (np.array(order, dtype=np.int64), big_depth, big_classes))
 
 
-def sample_tables(tables: ReadTables, sample: int) -> ReadTables:
-    """The tables of one sample of the batch (its own depth value only, depth_bin 0): views, no copy."""
-    d = int(tables.depth_bin[sample])
-    stacked = None
-    if tables.stacked is not None:
-        keys, big_depth, big_classes = tables.stacked
-        stacked = (keys, big_depth[d:d + 1], big_classes[d:d + 1])
-    return replace(tables, depth_bin=np.zeros(1, dtype=np.int64),
-                   depth={b: t[d:d + 1] for b, t in tables.depth.items()},
-                   classes={b: t[d:d + 1] for b, t in tables.classes.items()}, stacked=stacked)
-
-
 def _offset_inputs(depth: np.ndarray, covering: np.ndarray, loss: float, tables: ReadTables):
     """(covering depths int64[S, L, O] clamped to the tables, called-depth weights [S, L, O] rescaled per site, start
     law [S, O]) of the offset chain. Log space, rescaled per site by its largest offset weight: a called depth far

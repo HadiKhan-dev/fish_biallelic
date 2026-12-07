@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -203,12 +203,6 @@ def _generated_reads(
         check_reads(CheckpointStore(root).contig(contig), identity)
         return contig
     return _contig_reads(root, task, identity, cores)
-
-
-def _child_batches(function: Callable[..., Any], batches: Sequence[Any], *, session: TaskSession) -> list[Any]:
-    tasks = [Task(TaskKey("simulation.meiosis", str(i)), function, args=(batch,)) for i, batch in enumerate(batches)]
-    results = session.run(tasks)
-    return [results[task.key] for task in tasks]
 
 
 def _generation_bytes(config: SimulationConfig, contig: str, samples: int, sources: int) -> int:

@@ -178,13 +178,16 @@ class Results(ProductInputs):
 
         return self._read(records, "founders", contig)
 
-    def painting(self, contig: str) -> Painting | None:
-        """Read typed chromosome painting with its canonical sample and component axes."""
+    def painting(self, contig: str, *, evidence: bool = False) -> Painting | None:
+        """Read typed chromosome painting with its canonical sample and component axes: its published calls (the
+        release at the shared release posterior, as the painting tables report them; Painting.published), or with
+        ``evidence=True`` the evidence release at ``minimum_release_posterior`` that later stages read."""
         if not self._has(contig, "painting"):
             return None
         from ..stages.painting import records
 
-        return self._read(records, "painting", contig)
+        painting = self._read(records, "painting", contig)
+        return painting if evidence or painting is None else painting.published()
 
     def painting_calibration(self) -> dict | None:
         """Read the run-level painting calibration (estimated outlier rate, the two evidence divisors and their

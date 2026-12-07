@@ -219,23 +219,20 @@ _OVERLOADS = {
             types.boolean,
         ),
     ),
-    "_carriers": (
+    "_carriers": tuple(
         (
-            types.Array(types.int64, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+            alleles,
+            types.int64,
+        )
+        for alleles in (
             types.Array(types.int8, 1, "A", readonly=False, aligned=True),
-            types.int64,
-        ),
-        (
-            types.Array(types.int64, 2, "C", readonly=False, aligned=True),
             types.Array(types.int8, 1, "A", readonly=True, aligned=True),
-            types.int64,
-        ),
-        (
-            types.Array(types.int64, 2, "C", readonly=False, aligned=True),
             types.Array(types.int8, 1, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
+        )
     ),
+    "_count": ((types.float64,),),
     "_touch": (
         (
             types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
@@ -358,6 +355,9 @@ _OVERLOADS = {
             types.Array(types.int8, 2, "C", readonly=False, aligned=True),
             types.Array(types.int16, 2, "C", readonly=False, aligned=True),
             types.Array(types.int16, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 3, "C", readonly=True, aligned=True),
             types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
@@ -374,6 +374,9 @@ _OVERLOADS = {
             types.Array(types.int8, 2, "C", readonly=True, aligned=True),
             types.Array(types.int16, 2, "C", readonly=False, aligned=True),
             types.Array(types.int16, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 3, "C", readonly=True, aligned=True),
             types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
@@ -390,6 +393,9 @@ _OVERLOADS = {
             types.Array(types.int8, 2, "C", readonly=True, aligned=True),
             types.Array(types.int16, 2, "C", readonly=False, aligned=True),
             types.Array(types.int16, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
@@ -407,7 +413,8 @@ _OVERLOADS = {
     "_passes": ((types.float64, types.float64, types.boolean),),
     "_support": tuple(
         (
-            types.Array(types.int32, 3, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
             alleles,
             types.int64,
@@ -425,6 +432,8 @@ _OVERLOADS = {
             types.Array(types.int8, 2, "C", readonly=calls_readonly, aligned=True),
             types.Array(types.int16, 2, "C", readonly=False, aligned=True),
             types.Array(types.int16, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 3, "C", readonly=evidence_readonly, aligned=True),
             types.Array(types.boolean, 2, "C", readonly=evidence_readonly, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
@@ -741,15 +750,26 @@ def _swap_conflicts(
 
 
 @kernel(overloads=_OVERLOADS["_carriers"], cache=True, nogil=True)
-def _carriers(pair_count, alleles, row):
-    """Scoring carriers a flip of ``row`` sums: its own pair's samples and those of partners with a called
-    allele."""
-    total = pair_count[row, row]
+def _carriers(count_low, count_high, alleles, row):
+    """Expected scoring carriers a flip of ``row`` sums: its own pair's samples and those of partners with a called
+    allele, each counted by its posterior mass of the row (``count_low[a, b]`` sums the masses of the lower row a of
+    pair a <= b, ``count_high[a, b]`` those of the upper row b; a = b counts once in ``count_low``)."""
+    total = count_low[row, row]
     for partner in range(len(alleles)):
         if partner == row or alleles[partner] < 0:
             continue
-        total += pair_count[min(row, partner), max(row, partner)]
+        if row < partner:
+            total += count_low[row, partner]
+        else:
+            total += count_high[partner, row]
     return total
+
+
+@kernel(overloads=_OVERLOADS["_count"], cache=True, inline="always", nogil=True)
+def _count(expected):
+    """An expected count of carriers or supporters rounded to the nearest integer (an integer count is itself), the
+    count the carrier classes and the supporter minimum read."""
+    return np.int64(math.floor(expected + 0.5))
 
 
 @kernel(overloads=_OVERLOADS["_touch"], cache=True, nogil=True)
@@ -1003,10 +1023,12 @@ def _carrier_class(carriers):
 
 
 @kernel(overloads=_OVERLOADS["_support"], cache=True, nogil=True)
-def _support(favour, together, alleles, row, exclude, up):
-    """Carriers whose own reads favour raising (``up``) or lowering row ``row``'s allele, its partners held at
-    ``alleles``: its own-pair (homozygous) carriers and those of called partners other than ``exclude`` (-1: none)."""
-    total = 0
+def _support(favour, favour_high, together, alleles, row, exclude, up):
+    """Expected carriers whose own reads favour raising (``up``) or lowering row ``row``'s allele, its partners held at
+    ``alleles``: its own-pair (homozygous) carriers and those of called partners other than ``exclude`` (-1: none),
+    each counted by its posterior mass of the row (``favour`` for the lower row of a pair, ``favour_high`` for the
+    upper)."""
+    total = 0.0
     if together[row, row]:
         total += favour[row, row, 0 if up else 1]
     for partner in range(len(alleles)):
@@ -1015,12 +1037,16 @@ def _support(favour, together, alleles, row, exclude, up):
             continue
         lo, hi = min(row, partner), max(row, partner)
         if together[lo, hi]:
-            total += favour[lo, hi, 2 * other + (0 if up else 1)]
+            if row == lo:
+                total += favour[lo, hi, 2 * other + (0 if up else 1)]
+            else:
+                total += favour_high[lo, hi, 2 * other + (0 if up else 1)]
     return total
 
 
 @kernel(overloads=_OVERLOADS["_start_gains"], cache=True, parallel=True, nogil=True)
-def _start_gains(calls, first, second, likelihoods, observed, evidence_sites, low, width, bins):
+def _start_gains(calls, first, second, mass_first, mass_second, likelihoods, observed, evidence_sites, low, width,
+                 bins):
     """int64 [tiles, classes, bins]: per site tile, the histogram of the single-flip gains of the painted panel's
     called cells by carrier class (_carrier_class), the gains at the painted state (the refit's start), in bins of
     ``width`` nats from ``low`` (gains outside fall in the end bins). Integer counts summed by tile, so the prior
@@ -1031,29 +1057,35 @@ def _start_gains(calls, first, second, likelihoods, observed, evidence_sites, lo
     histogram = np.zeros((tiles, len(CARRIER_CLASS_EDGES) + 1, bins), dtype=np.int64)
     for tile in prange(tiles):
         table = np.zeros((founders, founders, 3), dtype=np.float64)
-        pair_count = np.zeros((founders, founders), dtype=np.int64)
+        count_low = np.zeros((founders, founders), dtype=np.float64)
+        count_high = np.zeros((founders, founders), dtype=np.float64)
         for site in range(tile * SITE_TILE, min(sites, (tile + 1) * SITE_TILE)):
             table[:] = 0.0
-            pair_count[:] = 0
+            count_low[:] = 0.0
+            count_high[:] = 0.0
             column = evidence_sites[site]
             carried = False
             for sample in range(samples):
                 a, b = first[sample, site], second[sample, site]
                 if a < 0 or b < 0 or not observed[sample, column]:
                     continue
+                mass_a, mass_b = mass_first[sample, site], mass_second[sample, site]
                 if a > b:
                     a, b = b, a
+                    mass_a, mass_b = mass_b, mass_a
                 table[a, b, 0] += math.log(likelihoods[sample, column, 0])
                 table[a, b, 1] += math.log(likelihoods[sample, column, 1])
                 table[a, b, 2] += math.log(likelihoods[sample, column, 2])
-                pair_count[a, b] += 1
+                count_low[a, b] += mass_a
+                if a != b:
+                    count_high[a, b] += mass_b
                 carried = True
             if not carried:
                 continue
             for row in range(founders):
                 if calls[row, site] < 0:
                     continue
-                index = _carrier_class(_carriers(pair_count, calls[:, site], row))
+                index = _carrier_class(_count(_carriers(count_low, count_high, calls[:, site], row)))
                 if index < 0:
                     continue
                 value = _flip_gain(table, calls[:, site], row)
@@ -1069,6 +1101,9 @@ def _refit_kernel(
     calls,
     first,
     second,
+    mass_first,
+    mass_second,
+    pair_mass,
     likelihoods,
     observed,
     evidence_sites,
@@ -1146,51 +1181,68 @@ def _refit_kernel(
         cand_class = np.empty(founders * founders, dtype=np.int64)
         cand_kind = np.empty(founders * founders, dtype=np.int64)
         cand_n = np.empty(founders * founders, dtype=np.int64)
-        row_carriers = np.zeros(founders, dtype=np.int64)
-        favour = np.zeros((founders, founders, 6), dtype=np.int32)
-        pair_count = np.zeros((founders, founders), dtype=np.int64)
+        row_carriers = np.zeros(founders, dtype=np.float64)
+        favour = np.zeros((founders, founders, 6), dtype=np.float64)
+        favour_high = np.zeros((founders, founders, 4), dtype=np.float64)
+        pair_count = np.zeros((founders, founders), dtype=np.float64)
+        count_high = np.zeros((founders, founders), dtype=np.float64)
         flip_gain = np.zeros(founders, dtype=np.float64)
         row_uses = np.zeros(founders, dtype=np.int64)
         for site in range(tile * SITE_TILE, min(sites, (tile + 1) * SITE_TILE)):
             table[:] = 0.0
             together[:] = False
-            favour[:] = 0
-            pair_count[:] = 0
+            favour[:] = 0.0
+            favour_high[:] = 0.0
+            pair_count[:] = 0.0
+            count_high[:] = 0.0
             column = evidence_sites[site]
             carried = False
             for sample in range(samples):
                 a, b = first[sample, site], second[sample, site]
                 if a < 0 or b < 0 or not observed[sample, column]:
                     continue
+                # Posterior masses (science.refit.weights.carrier_masses): of each track's row and of the pair.
+                mass_a, mass_b, mass_ab = mass_first[sample, site], mass_second[sample, site], pair_mass[sample, site]
+                if mass_ab <= 0.0 and mass_a <= 0.0 and mass_b <= 0.0:
+                    continue
                 if a > b:
                     a, b = b, a
+                    mass_a, mass_b = mass_b, mass_a
                 l0 = math.log(likelihoods[sample, column, 0])
                 l1 = math.log(likelihoods[sample, column, 1])
                 l2 = math.log(likelihoods[sample, column, 2])
                 table[a, b, 0] += l0
                 table[a, b, 1] += l1
                 table[a, b, 2] += l2
+                # Each favouring carrier counts its mass of the row whose cell it supports (a single-row change) or
+                # of the pair (the two-step change of a pair flip, which needs both rows).
                 if a == b:
                     if l2 - l0 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 0] += 1
+                        favour[a, b, 0] += mass_a
                     elif l0 - l2 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 1] += 1
+                        favour[a, b, 1] += mass_a
                 else:
                     if l1 - l0 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 0] += 1
+                        favour[a, b, 0] += mass_a
+                        favour_high[a, b, 0] += mass_b
                     elif l0 - l1 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 1] += 1
+                        favour[a, b, 1] += mass_a
+                        favour_high[a, b, 1] += mass_b
                     if l2 - l1 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 2] += 1
+                        favour[a, b, 2] += mass_a
+                        favour_high[a, b, 2] += mass_b
                     elif l1 - l2 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 3] += 1
+                        favour[a, b, 3] += mass_a
+                        favour_high[a, b, 3] += mass_b
                     # Two-step changes (a pair flip of two rows painted together): 2 over 0, 0 over 2.
                     if l2 - l0 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 4] += 1
+                        favour[a, b, 4] += mass_ab
                     elif l0 - l2 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 5] += 1
+                        favour[a, b, 5] += mass_ab
                 together[a, b] = True
-                pair_count[a, b] += 1
+                pair_count[a, b] += mass_a
+                if a != b:
+                    count_high[a, b] += mass_b
                 carried = True
             if not carried:
                 continue
@@ -1206,7 +1258,7 @@ def _refit_kernel(
             for row in range(founders):
                 threshold[row] = np.inf
                 if refit[row, site] >= 0:
-                    index = _carrier_class(_carriers(pair_count, refit[:, site], row))
+                    index = _carrier_class(_count(_carriers(pair_count, count_high, refit[:, site], row)))
                     cell_class[row, site] = index
                     if index >= 0:
                         threshold[row] = thresholds[index]
@@ -1226,14 +1278,15 @@ def _refit_kernel(
                         required = threshold[row] if (departs or not signed) else -threshold[row]
                         if _passes(delta, required, signed) and (
                             (signed and not departs)
-                            or _support(favour, together, refit[:, site], row, -1, refit[row, site] == 0)
+                            or _count(_support(favour, favour_high, together, refit[:, site], row, -1,
+                                               refit[row, site] == 0))
                             >= move_supporters
                         ):
                             cand_a[n] = row
                             cand_gain[n] = delta
                             cand_thr[n] = required
                             cand_post[n] = delta - required
-                            cand_n[n] = _carriers(pair_count, refit[:, site], row)
+                            cand_n[n] = _count(_carriers(pair_count, count_high, refit[:, site], row))
                             n += 1
                     if n == 0:
                         break
@@ -1271,7 +1324,7 @@ def _refit_kernel(
                     n = 0
                     for row in range(founders):
                         if refit[row, site] >= 0:
-                            row_carriers[row] = _carriers(pair_count, refit[:, site], row)
+                            row_carriers[row] = _carriers(pair_count, count_high, refit[:, site], row)
                             flip_gain[row] = _flip_gain(table, refit[:, site], row)
                     for a in range(founders):
                         if swapped[a]:
@@ -1299,14 +1352,16 @@ def _refit_kernel(
                             # rows counts for both cells in a joint flip (its dosage changes 0 <-> 2) and for neither
                             # in a swap (its dosage does not change). A return needs no support.
                             if xa != xb:
-                                support_a = _support(favour, together, refit[:, site], a, b, xb == 1)
-                                support_b = _support(favour, together, refit[:, site], b, a, xa == 1)
+                                support_a = _support(favour, favour_high, together, refit[:, site], a, b, xb == 1)
+                                support_b = _support(favour, favour_high, together, refit[:, site], b, a, xa == 1)
                             else:
                                 shared = favour[a, b, 4 if xa == 0 else 5]
-                                support_a = _support(favour, together, refit[:, site], a, b, xa == 0) + shared
-                                support_b = _support(favour, together, refit[:, site], b, a, xa == 0) + shared
-                            if ((signed and not depart_a) or support_a >= move_supporters) and (
-                                (signed and not depart_b) or support_b >= move_supporters
+                                support_a = shared + _support(favour, favour_high, together, refit[:, site], a, b,
+                                                              xa == 0)
+                                support_b = shared + _support(favour, favour_high, together, refit[:, site], b, a,
+                                                              xa == 0)
+                            if ((signed and not depart_a) or _count(support_a) >= move_supporters) and (
+                                (signed and not depart_b) or _count(support_b) >= move_supporters
                             ):
                                 cand_thr[n] = required
                                 cand_post[n] = delta - required
@@ -1314,7 +1369,7 @@ def _refit_kernel(
                                 cand_b[n] = b
                                 cand_kind[n] = 0 if xa != xb else 1
                                 cand_gain[n] = delta
-                                cand_n[n] = row_carriers[a] + row_carriers[b]
+                                cand_n[n] = _count(row_carriers[a]) + _count(row_carriers[b])
                                 n += 1
                     if n == 0:
                         break
@@ -1360,9 +1415,9 @@ def _refit_kernel(
                     departs = refit[row, site] == calls[row, site]
                     required = threshold[row] if departs else -threshold[row]
                     if _passes(_flip_gain(table, refit[:, site], row), required, signed):
-                        if (not departs) or _support(
-                            favour, together, refit[:, site], row, -1, refit[row, site] == 0
-                        ) >= move_supporters:
+                        if (not departs) or _count(_support(
+                            favour, favour_high, together, refit[:, site], row, -1, refit[row, site] == 0
+                        )) >= move_supporters:
                             certificate[0, site] += 1
                         else:
                             certificate[1, site] += 1
@@ -1374,9 +1429,9 @@ def _refit_kernel(
                     continue
                 ll0 = 0.0
                 ll1 = 0.0
-                up = 0
-                down = 0
-                carriers = 0
+                up = 0.0
+                down = 0.0
+                carriers = 0.0
                 if together[row, row]:
                     ll0 += table[row, row, 0]
                     ll1 += table[row, row, 2]
@@ -1392,22 +1447,27 @@ def _refit_kernel(
                         continue
                     ll0 += table[lo, hi, other]
                     ll1 += table[lo, hi, other + 1]
-                    up += favour[lo, hi, 2 * other]
-                    down += favour[lo, hi, 2 * other + 1]
-                    carriers += pair_count[lo, hi]
-                index = _carrier_class(carriers)
+                    if row == lo:
+                        up += favour[lo, hi, 2 * other]
+                        down += favour[lo, hi, 2 * other + 1]
+                        carriers += pair_count[lo, hi]
+                    else:
+                        up += favour_high[lo, hi, 2 * other]
+                        down += favour_high[lo, hi, 2 * other + 1]
+                        carriers += count_high[lo, hi]
+                index = _carrier_class(_count(carriers))
                 if index < 0:
                     continue
                 # Posterior log odds of allele 1 with the cohort's allele frequency as the prior (ADVICE2 12.2).
                 rho = min(max(cohort_alt[column], 1e-12), 1.0 - 1e-12)
                 posterior = ll1 - ll0 + math.log(rho / (1.0 - rho))
-                if posterior >= thresholds[index] and up >= fill_supporters:
+                if posterior >= thresholds[index] and _count(up) >= fill_supporters:
                     cand_a[n] = row
                     cand_b[n] = 1
                     cand_gain[n] = ll1 - ll0
                     cand_n[n] = index
                     n += 1
-                elif -posterior >= thresholds[index] and down >= fill_supporters:
+                elif -posterior >= thresholds[index] and _count(down) >= fill_supporters:
                     cand_a[n] = row
                     cand_b[n] = 0
                     cand_gain[n] = ll0 - ll1
@@ -1425,7 +1485,8 @@ def _refit_kernel(
                     required = threshold[row] if departs else -threshold[row]
                     if _passes(_flip_gain(table, refit[:, site], row), required, signed) and (
                         (not departs)
-                        or _support(favour, together, refit[:, site], row, -1, refit[row, site] == 0)
+                        or _count(_support(favour, favour_high, together, refit[:, site], row, -1,
+                                           refit[row, site] == 0))
                         >= move_supporters
                     ):
                         certificate[2, site] += 1
@@ -1435,7 +1496,8 @@ def _refit_kernel(
             # the carriers' reads add minus the flip gain. Every decision is taken against the same final allele
             # column, then the failing cells are released unknown together (masking one cell first would drop the
             # reads of carriers whose partner it is from the next row's gain). A called cell without a class prior
-            # (one carrier, or no carrier) is not the refit's to decide and keeps its upstream call.
+            # (one carrier, or no carrier) is not the refit's to decide and keeps its upstream call here; the caller
+            # publishes a scored one (one carrier) unknown and keeps it in the inference panel (withhold_unidentified).
             column = refit[:, site].copy()
             for row in range(founders):
                 allele = column[row]
@@ -1457,6 +1519,34 @@ def _refit_kernel(
     return refit, gain, guard, cell_class, certificate
 
 
+def withhold_unidentified(calls: np.ndarray, cell_class: np.ndarray, thresholds: np.ndarray) -> np.ndarray:
+    """int8 [K, L]: ``calls`` (the refit's matrix) with every called cell the refit scores but cannot identify released
+    unknown.
+
+    A cell is scored when it has scoring carriers (``cell_class`` >= 0) and identified when its carrier class has a
+    finite prior (``thresholds[cell_class]`` finite); the kernel releases an identified cell by its budget test. A
+    scored cell without a finite prior (one scoring carrier: a wrong allele and a sample that does not carry the row
+    are the same observation, fr02) keeps local selection's call in the kernel, released at that stage's search level
+    (0.85 with two supporters), not at the budget: it is published unknown. A cell without a scoring carrier is not
+    scored and keeps its upstream call: the export withholds it unless a painted carrier (pooled member sets
+    included) observes it. The caller keeps every call in the inference panel, the point estimate that the repaint
+    and the family phase read. Elementwise in K and L; independent of which allele is called.
+    """
+    calls = np.asarray(calls, dtype=np.int8)
+    cell_class = np.asarray(cell_class, dtype=np.int64)
+    finite = np.isfinite(np.asarray(thresholds, dtype=np.float64))
+    unidentified = (cell_class >= 0) & ~finite[np.maximum(cell_class, 0)]
+    return np.where(unidentified, -1, calls).astype(np.int8)
+
+
+def _masses(first: np.ndarray, masses: np.ndarray | None) -> np.ndarray:
+    """float64 [N, L] posterior masses of the carriers (a writable C-contiguous copy, the declared layout); None: every
+    carrier certain (mass 1, the integer counts)."""
+    if masses is None:
+        return np.ones(first.shape, dtype=np.float64)
+    return np.array(masses, dtype=np.float64, order="C")
+
+
 def start_gain_histogram(
     calls: np.ndarray,
     first: np.ndarray,
@@ -1464,14 +1554,21 @@ def start_gain_histogram(
     likelihoods: np.ndarray,
     observed: np.ndarray,
     evidence_sites: np.ndarray,
+    mass_first: np.ndarray | None = None,
+    mass_second: np.ndarray | None = None,
 ) -> np.ndarray:
     """int64 [classes, bins]: the painted panel's start-state single-flip gains by carrier class (_start_gains),
-    bins of GAIN_BIN_WIDTH nats over [-GAIN_LIMIT, GAIN_LIMIT]; arguments as refit_alleles."""
+    bins of GAIN_BIN_WIDTH nats over [-GAIN_LIMIT, GAIN_LIMIT], the classes of the expected carrier counts;
+    arguments as refit_alleles."""
+    first = np.ascontiguousarray(first, dtype=np.int16)
     bins = int(round(2.0 * GAIN_LIMIT / GAIN_BIN_WIDTH))
+    mass_first, mass_second = _masses(first, mass_first), _masses(first, mass_second)
     histogram = _start_gains(
         np.ascontiguousarray(calls, dtype=np.int8),
         np.ascontiguousarray(first, dtype=np.int16),
         np.ascontiguousarray(second, dtype=np.int16),
+        mass_first,
+        mass_second,
         likelihoods,
         np.ascontiguousarray(observed, dtype=np.bool_),
         np.ascontiguousarray(evidence_sites, dtype=np.int64),
@@ -1598,6 +1695,9 @@ def refit_alleles(
     release_log_odds: float = float("-inf"),
     reverse: bool = False,
     signed: bool = True,
+    mass_first: np.ndarray | None = None,
+    mass_second: np.ndarray | None = None,
+    pair_mass: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Refit a K-by-L allele matrix (-1 unknown; filled only by the fill rule) given painted rows.
 
@@ -1609,14 +1709,23 @@ def refit_alleles(
     against the other reach it (the error budget of a released call; -inf releases every cell); ``cohort_alt`` float64 [L_e] the cohort alternative-allele frequency (the fills' prior);
     ``min_supporters`` favouring carriers for every change, fills included unless ``fill_supporters`` is given;
     ``signed`` False gives every change the same cost (4.20's form; the legacy arm of gate G7 and the reference tests).
+    ``mass_first``/``mass_second`` float64[N, L]: each track's posterior mass of its row (the painting's held-out mass
+    of the stored pairs containing the row; science.refit.weights), ``pair_mass`` float64[N, L] the mass of the
+    painted pair; every carrier count (carrier class, favouring and fill supporters) is the expected count of the
+    masses rounded to the nearest integer (_count), so None (mass 1 everywhere) gives the integer counts. The masses
+    enter only the counts: the cell likelihoods already carry the pair mass (science.refit.run).
     Returns the refit matrix, the accepted gain per cell (zero where unchanged; a cell flipped twice keeps its
     last gain), the sweep-guard sites, the carrier class of every cell and the residual certificate int32 [3, L]
     (_refit_kernel).
     """
+    first = np.ascontiguousarray(first, dtype=np.int16)
     return _refit_kernel(
         np.ascontiguousarray(calls, dtype=np.int8),
-        np.ascontiguousarray(first, dtype=np.int16),
+        first,
         np.ascontiguousarray(second, dtype=np.int16),
+        _masses(first, mass_first),
+        _masses(first, mass_second),
+        _masses(first, pair_mass),
         likelihoods,
         np.ascontiguousarray(observed, dtype=np.bool_),
         np.ascontiguousarray(evidence_sites, dtype=np.int64),

@@ -260,6 +260,7 @@ def _bank_search(
     cohort=None,
     census_sink=None,
     threads: ThreadSource = 1,
+    unknown_mass: float,
 ):
     """(best-scored tie set (solutions), released starts (calls, latent rows) of the best-scored tie set of
     each source's endpoints, summary). The score of a panel is its marginal likelihood (science.discovery.marginal:
@@ -276,7 +277,8 @@ def _bank_search(
     if ties is not None:
         ties.note("ls.bank.completion.overflow", inside_tie=overflow > 0)
     workspace = prepare_workspace(
-        likelihood, observed, model, bin_reset=bin_reset, cohort=cohort, reverse=reverse, threads=threads
+        likelihood, observed, model, bin_reset=bin_reset, cohort=cohort, reverse=reverse, threads=threads,
+        unknown_copy_mass=unknown_mass,
     )
     quanta = workspace.quanta
     motion = NOISE_MOTION["nll"]
@@ -286,7 +288,7 @@ def _bank_search(
         likelihood if every else likelihood[active],
         observed if every else observed[active],
         uniform_intervals(likelihood.shape[1], bin_reset, model.snps_per_bin) if intervals is None else intervals,
-        model.unknown_copy_mass,
+        unknown_mass,
         cohort=None if cohort is None else (np.asarray(cohort) if every else np.asarray(cohort)[active]),
         site_frequency=site_frequency(cohort_law(cohort, likelihood.shape[:2])),
     )
@@ -503,8 +505,12 @@ def candidate_bank(
     cohort=None,
     census_sink=None,
     threads: ThreadSource = 1,
+    unknown_mass: float,
 ):
     """(start panels, bank rows, summary or None) of a block's path search.
+
+    ``unknown_mass``: the contig's estimate of the unexplained copy's mass (contracts.discovery.UnexplainedCopyEstimate),
+    the fixed-K refits' and the panel score's unknown-copy mass.
 
     ``cohort``: float[N, L, 2] the cells' cohort homozygote shares, the unexplained copy's law of the fixed-K refits
     (science.shared.misfit); None = the uniform allele law.
@@ -542,6 +548,7 @@ def candidate_bank(
             cohort=cohort,
             census_sink=census_sink,
             threads=threads,
+            unknown_mass=unknown_mass,
         )
         distinct: dict[bytes, np.ndarray] = {}
         for calls, latent in released_starts:

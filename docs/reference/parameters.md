@@ -272,7 +272,6 @@ Source: [haplotype_reconstruction/science/discovery/parameters.py](../../haploty
 
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
-| `unknown_copy_mass` | `UNEXPLAINED_COPY_MASS` | probability per copy | The run's mass of an unexplained copy (science.shared.parameters.UNEXPLAINED_COPY_MASS): a state pays the copy's prior odds against a row where it begins (fixed_k.workspace.unknown_entry). |
 | `snps_per_bin` | `10` | sites per bin | Target sites per switching-cost bin (sites); uses one bin per site for short blocks. |
 | `max_iterations` | `50` | A+H iterations per fit | Maximum assignment-plus-founder coordinate iterations per fit (iterations); bounds a fixed-K fit. |
 ## science.discovery.parameters — ResidualBirthParameters
@@ -649,7 +648,7 @@ Source: [haplotype_reconstruction/science/painting/parameters.py](../../haplotyp
 | `snps_per_bin` | `25` | sites | Target selected sites per emission bin (sites); sets near-equal consecutive bins for the copying chain. |
 | `reference_snps_per_bin` | `100` | sites | Selected-site reference window for evidence tempering and pedigree observation bins. |
 | `emission_log_floor` | `-50.0` | nats | Lower bound of a site log emission (nats); limits a discordant observation before bin aggregation. |
-| `minimum_release_posterior` | `0.9` | probability | Minimum faithful-copy pair posterior (probability). The refit, pedigree and family phase read the released labels as evidence and absorb label errors in their own models, so this is not the error budget of a user-facing call (docs/methods/release.md): at the budget parent edges were lost. |
+| `minimum_release_posterior` | `0.9` | probability | Evidence level (probability) of the release read by the pedigree's schedules and map-scale frames and the family phase's tie boundaries, which absorb label errors in their own models (the contamination screen, the founder refit and the pedigree's label errors read the label-pair posterior, 4.36); not user-facing: the published calls use RELEASE_POSTERIOR (docs/methods/release.md). Moving the 4.35 readers to the budget instead made the contamination screen flag a clean parent on one design (correct parent edges 33 to 28) and raised phase sets 8-45 % on known truth (4.36). |
 | `label_continuity_minimum_switch_gain` | `2.0` | count | Minimum reduction in painted switches for a suffix relabelling (switches); also sets the score-screen admission level in switch units. |
 | `label_continuity_maximum_loser_ratio` | `0.1` | share | Maximum switch-loser to switch-winner sample ratio (dimensionless); protects shared recombinant lineages during row relabelling. |
 | `label_continuity_check_budget` | `64` | count | Maximum charged candidate checks per search iteration, including tie peers (candidates). An unresolved class withholds its repair and ends the search with check_budget_reached; capability rejections need no decode or charge. Bounds trial work at large founder counts. |
@@ -815,7 +814,6 @@ Source: [haplotype_reconstruction/science/pedigree/numerical_parameters.py](../.
 | `selective_bound_ulps` | `128` | See model | PS22; 128 scaled machine-epsilon units guard selective-bound coefficients outward. |
 | `selective_sum_ulps` | `8` | See model | PS22; 8 machine-epsilon units per ordered accumulation term guard the selective chromosome sum. |
 | `selective_frontier_ulps` | `32` | See model | PS22; 32 scaled machine-epsilon units guard best and floor frontiers in selective search. |
-| `pair_null_relative_guard` | `1e-12` | See model | PS15; dimensionless relative padding 1e-12 inflates null-row maxima for conservative pair bounds. |
 | `exclusion_tiny` | `1e-300` | See model | PS20; positive probability floor 1e-300 protects exclusion ratio denominators and bet logarithms. |
 ## science.pedigree.numerical_parameters
 
@@ -850,7 +848,6 @@ Source: [haplotype_reconstruction/science/pedigree/numerical_parameters.py](../.
 | `SELECTIVE_BOUND_ULPS` | `SCORING_NUMERICS.selective_bound_ulps` | See model | Fixed numerical tolerances for pedigree inference. |
 | `SELECTIVE_SUM_ULPS` | `SCORING_NUMERICS.selective_sum_ulps` | See model | Fixed numerical tolerances for pedigree inference. |
 | `SELECTIVE_FRONTIER_ULPS` | `SCORING_NUMERICS.selective_frontier_ulps` | See model | Fixed numerical tolerances for pedigree inference. |
-| `PAIR_NULL_RELATIVE_GUARD` | `SCORING_NUMERICS.pair_null_relative_guard` | See model | Fixed numerical tolerances for pedigree inference. |
 | `EXCLUSION_TINY` | `SCORING_NUMERICS.exclusion_tiny` | See model | Fixed numerical tolerances for pedigree inference. |
 ## science.pedigree.order_parameters — OrderParameters
 
@@ -920,8 +917,7 @@ Source: [haplotype_reconstruction/science/pedigree/scoring_parameters.py](../../
 
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
-| `max_pairs_per_child` | `256` | See model | PS07; nominal cap of 256 M2 pairs per child, every retained eligible pair below it (no relevance screen, DESIGN_417 S8, owner 14 Nov 2026), the largest full-data bounds above it; boundary ties and unknown bounds remain, and binding is flagged. |
-| `pair_bound_high_mass` | `0.01` | See model | PS07; probability-mass cutoff 0.01 for separate named-state groups; controls bound tightness and cost. |
+| `max_pairs_per_child` | `256` | See model | PS07; nominal cap of 256 M2 pairs per child, every retained eligible pair below it (no relevance screen, DESIGN_417 S8, owner 14 Nov 2026), the largest full-data M2 keys above it; boundary ties and unknown keys remain, and binding is flagged. |
 | `maximum_contig_weight_ratio` | `4.0` | See model | PS07; dimensionless ratio 4 clips sqrt(marker count) relative to its median before normalizing weights. |
 | `rank_weight` | `0.35` | See model | PS07; probability weight 0.35 for tied-rank evidence in diagnostic utility; the remainder uses contaminated softmax. |
 | `chromosome_contamination` | `0.02` | See model | PS07; probability weight 0.02 of the uniform eligible-parent distribution in chromosome diagnostic utility. |
@@ -934,8 +930,7 @@ Source: [haplotype_reconstruction/science/pedigree/workspace_parameters.py](../.
 | `relationship_sequence_chunk` | `32768` | count | PD28; bound binary sequence workspaces per contig task; execution grain only. |
 | `common_emission_cache_bytes` | `256 << 20` | See model | PS09; 268435456 bytes is the cutoff for retaining common child-emission caches. |
 | `class_transfer_cache_bytes` | `1 << 30` | See model | LR phase 2 Tier 2; 1073741824 bytes bound one child batch's class-transfer cache of the read state (read_transfer.class_transfers: bins x S^2 x C^2 float64 per child); a child whose cache exceeds it is scored per site (the same values). |
-| `bound_workspace_bytes` | `512 << 20` | See model | PS15; workspace target 536870912 bytes sizes pair-bound batches without limiting concurrency. |
-| `bound_batch_rows` | `4000000` | See model | PS15; at most 4000000 pair-bound workspace rows per batch. |
+| `bound_batch_rows` | `4000000` | See model | PS15; at most 4000000 rows per batch of the M2 ranking of capped children. |
 | `emission_sample_block` | `16` | See model | PS01; batches of 16 samples bound live recomputed-emission and genotype-likelihood storage. |
 | `selective_bound_group_bins` | `8` | See model | PS22; group 8 consecutive bins when constructing selective-bound geometry. |
 | `exclusion_dyad_batch` | `4096` | See model | PS20; batches of 4096 dyads bound exclusion scanner outputs (each dyad's window workspace is its own). 4.22 A11: the observation-model scan has no likelihood-pattern cache and certificates stop dyads at very different sites, so a batch must give every thread many dyads; kernel core use 0.52 -> 0.76 (f3 roots) and 0.78 -> 0.86-0.91 (famhs) against 256 with the round-robin dealing of exclusion_bound.score_contig (lab422/r4a); execution grain only, results do not depend on it. |
@@ -948,7 +943,6 @@ Source: [haplotype_reconstruction/science/pedigree/workspace_parameters.py](../.
 | `PEDIGREE_WORKSPACE` | `PedigreeWorkspace()` | See model | Workspace limits for pedigree scoring, screening and family inference. |
 | `COMMON_EMISSION_CACHE_BYTES` | `PEDIGREE_WORKSPACE.common_emission_cache_bytes` | See model | Workspace limits for pedigree scoring, screening and family inference. |
 | `CLASS_TRANSFER_CACHE_BYTES` | `PEDIGREE_WORKSPACE.class_transfer_cache_bytes` | See model | Workspace limits for pedigree scoring, screening and family inference. |
-| `BOUND_WORKSPACE_BYTES` | `PEDIGREE_WORKSPACE.bound_workspace_bytes` | See model | Workspace limits for pedigree scoring, screening and family inference. |
 | `BOUND_BATCH_ROWS` | `PEDIGREE_WORKSPACE.bound_batch_rows` | See model | Workspace limits for pedigree scoring, screening and family inference. |
 | `EMISSION_SAMPLE_BLOCK` | `PEDIGREE_WORKSPACE.emission_sample_block` | See model | Workspace limits for pedigree scoring, screening and family inference. |
 | `SELECTIVE_BOUND_GROUP_BINS` | `PEDIGREE_WORKSPACE.selective_bound_group_bins` | See model | Workspace limits for pedigree scoring, screening and family inference. |
@@ -979,7 +973,6 @@ Source: [haplotype_reconstruction/science/phase/parameters.py](../../haplotype_r
 | `genotype_posterior` | `RELEASE_POSTERIOR` | probability | FP17-FP19; release a genotype (and count a confidently heterozygous witness) at the shared release posterior 1 - RELEASE_ERROR (science.shared.parameters). |
 | `phase_posterior` | `RELEASE_POSTERIOR` | probability | FP17-FP21; release an ordered heterozygote and a meiosis chain at the shared release posterior 1 - RELEASE_ERROR, also requiring equivalently strong propagated noncopy support in both solves for a local phase mask. |
 | `set_posterior` | `RELEASE_POSTERIOR` | probability | FP08/FP18-FP19; continue a phase set at the shared release posterior 1 - RELEASE_ERROR; its log odds also gate parental pairing moves. |
-| `set_site_deviation` | `0.001` | probability | 4.20's working site departure against a uniform genotype, kept for the phase-set statistic only (4.21 D3: the run's outlier rate capped every common heterozygote below set_posterior). |
 | `site_error_rates` | `(2.0 ** (-10), 2.0 ** (-9), 2.0 ** (-8), 2.0 ** (-7), 2.0 ** (-6), 2.0 ** (-5), 2.0 ** (-4), 2.0 ** (-3))` | probability | D1 round 2; dyadic slab spans sparse to substantial recurrent wrong-allele reads in either homozygote, with equal weight per direction and rate. |
 | `site_error_bic_penalty` | `0.5` | nats per log site count | D1 round 2; marginal gain must exceed the BIC charge for one fitted contig prevalence. |
 | `site_error_direction_posterior` | `0.5` | probability | D1 round 2; use a strict posterior majority for one homozygote after marginalising the rate and including the no-excess state. |
@@ -1148,7 +1141,6 @@ Source: [haplotype_reconstruction/science/selection/parameters.py](../../haploty
 
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
-| `unknown_mass` | `UNEXPLAINED_COPY_MASS` | probability | Fixed unknown-state prior mass 0.01 permits unexplained founder copies. |
 | `redraw_rate_per_morgan` | `COPYING_RATE` | 1/Morgan | The run's copying rate (science.shared.copying): redraw probability 1 - exp(-rate x interval Morgans). |
 ## science.selection.parameters — PathSearchParameters
 
@@ -1258,7 +1250,6 @@ Source: [haplotype_reconstruction/science/shared/parameters.py](../../haplotype_
 | `COPYING_RATE` | `2.0` | See model | Resets per Morgan per homologue in the copying process (science/shared/copying.py): at a reset a homologue copies a founder drawn uniformly, so it changes founder at r (1 - 1/K) per Morgan. One declared number for the run. 2 is the scale of an F2, whose homologues have passed through two meioses since the founders; a reset is a modelling device (a crossover can stay within a founder), other crosses have other histories, and cohorts mix generations. The painting, which estimates its own rate of changes per component, reports what the data say (1.7 to 2.0 changes per Morgan on the simulated F2 designs, r of 2.0 to 2.4 at six founders). Stages before the painting read the declared value: the cost of a change depends on it through its logarithm (across a short gap a factor of two moves it by 0.7 nats, 2.8 in the binned objectives). Whole-pipeline runs on known truth: at 2 everywhere founder allele errors move by +0.14 % against release 4.28's mixed rates, at 1 by +1.6 % (lab429, release 4.29). |
 | `PATH_DIVISOR` | `4.0` | See model | The multiplier of the cost of a change in discovery's fixed-K cost (an objective that maximises over paths of evidence summed inside bins), and the divisor of the painting's path strength. Until release 4.34 the join and the refinement proposal surrogate read it too; they now read science/assembly/parameters.py ASSEMBLY_PATH_DIVISOR, because assembly's scoring view carries the read-sharing correction. Motivation: summed per-site evidence overstates what a stretch of sites says about a path, because reads span sites. The value is empirical, from whole-pipeline runs on known-truth designs of six to eight founder haplotypes: in the join the cost alone failed (one catastrophic relink) and 2, 4 and 8 times the cost could not be ranked (single chromosome-scale junctions decide the totals); discovery and the surrogate were compared at 1 and 4 times the cost; the painting's divisor was fixed in release 4.25. One shared value (lab429, release 4.29). |
 | `RESET_PROBABILITY_FLOOR` | `1e-15` | See model | Lower bound of a reset probability, so that a zero map distance has a finite cost. |
-| `UNEXPLAINED_COPY_MASS` | `0.01` | See model | --- The unexplained stretch (model audit section D, release 4.30; science/shared/misfit.py) --------------------- Stationary probability that a sample copy is unexplained by the panel as a LABEL of the copying process (an absent haplotype): read by discovery's cavity score and by local selection; a sample's two copies are independent. |
 | `TRACT_SHARE` | `0.001` | See model | A TRACT: a stretch over which a row is locally wrong for a copy while its label continues. Stationary share of a copy's length inside tracts and their mean length (bp): read by the assembly linker, and the starting values of the painting's estimate of the same process. |
 | `TRACT_LENGTH_BP` | `20000.0` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
 | `FAILURE_RATE` | `0.2` | See model | A painting FAILURE: a stretch over which a painted homologue is not its relative's. Entry rate per Morgan of the working map and mean length (Morgans): read by the pedigree's relationship model and by the family phase. |
@@ -1267,6 +1258,9 @@ Source: [haplotype_reconstruction/science/shared/parameters.py](../../haplotype_
 | `RELEASE_POSTERIOR` | `1.0 - RELEASE_ERROR` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
 | `RELEASE_LOG_ODDS` | `math.log((1.0 - RELEASE_ERROR) / RELEASE_ERROR)` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
 | `HOMOZYGOTE_MISS_FACTOR` | `0.0` | See model | --- The allele-loss (miss) channel of the observation law (release 4.34; science/shared/observation.py) --------- At a site with an allele-loss rate m (estimated per site after the painting, science/refit/miss.py) one allele's evidence is lost: ALT loss (rate m > 0) -- a heterozygote's ALT evidence is lost with probability m and its retained reads are REF-like, L_m(1) = (1 - m) L(1) + m L(0) -- or, the same law with REF and ALT exchanged, REF loss (rate recorded as -m), L_m(1) = (1 - m) L(1) + m L(2) (the pipeline is equivariant under swapping the allele labels). The homozygote of the lost allele would be lost at the rate m f: L_m(2) = (1 - m f) L(2) + m f L(0) under ALT loss, L_m(0) = (1 - m f) L(0) + m f L(2) under REF loss. f = 0: a homozygote whose molecules of the one allele are all lost leaves none of the other allele to report, so a read set of the other allele at that homozygote needs a separate mechanism, and the data support none (lab434m M3: f = 0.02 against 0 moved the refit's hard-site ALT error by 0.2-1 point, within its sampling noise; Sol review rev434d item 1). Kept as a declared parameter at 0. |
+| `CALIBRATION_EVIDENCE_EDGES` | `np.concatenate([np.arange(0.0, 10.0, 0.25), np.arange(10.0, 40.0, 1.0), [40.0, np.inf]])` | See model | --- Calibration of the search posterior (release 4.36; science/shared/calibration.py) ---------------------------- Computational resolution of the held-out carrier estimator, not model constants: the histogram bins of &#124;E_-n&#124; (the rest of a cell's evidence, nats; 0.25 below 10, 1 to 40, one bin above), the bins of a carrier's aligned log-likelihood ratio (0.1 nats over [-15, 15], one open bin at each end) and the grid of logit h searched per bin (0.05 steps to 2, then 0.05 to 30). The release budget's log odds (6.9 nats) sit inside the finest region. These are the grids of the lab estimator that was tested against known truth (lab436 s_calib); the fit is a pure function of the binned counts, so the grids are part of its definition. |
+| `CALIBRATION_TERM_EDGES` | `np.concatenate([[-np.inf], np.arange(-15.0, 15.0001, 0.1), [np.inf]])` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
+| `CALIBRATION_LOGIT_GRID` | `np.concatenate([np.linspace(0.0, 2.0, 41)[1:], np.linspace(2.0, 30.0, 561)[1:]])` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
 ## simulation.parameters
 
 Source: [haplotype_reconstruction/simulation/parameters.py](../../haplotype_reconstruction/simulation/parameters.py).

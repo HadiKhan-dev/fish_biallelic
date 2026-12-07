@@ -1,7 +1,8 @@
-"""Site allele-loss rates after the painting (fr09): the fine painting's leave-one-site-out carriers, count
-profiles under the deployed read law, the run's site mixture over both allele directions and its share fit (a
-log-barrier Newton path to the maximum of the concave share likelihood), its equivariance under swapping REF and
-ALT, and the refit cell's composition with the carrier weights (fr08).
+"""Site allele-loss rates after the painting (fr09): the refit's posterior carriers with their held-out masses (4.36),
+count profiles under the deployed read law (a carrier of mass w scored as w lambda + (1 - w) B), the run's site mixture
+over both allele directions and its share fit (a log-barrier Newton path to the maximum of the concave share
+likelihood), its equivariance under swapping REF and ALT, and the refit cell's composition with the carrier weights
+(fr08).
 Continuous values compare at rtol 1e-9 / atol 1e-10 (AGENTS 2.6), discrete calls exactly."""
 
 from types import SimpleNamespace
@@ -38,12 +39,12 @@ GRIDS = [np.asarray(g, dtype=np.float64) for g in (MISS_RATE_GRID, MISS_CONVERSI
 
 
 @pytest.mark.method_unit("fr09")
-def test_carriers_are_the_paintings_held_out_labels_at_the_selected_sites():
-    """held_out_carriers reads each component's leave-one-site-out labels (ComponentPainting.held_out_labels, the
-    released labels with the held-out cells replaced) at its selected sites' evidence columns; a cell with one track
-    unnamed has no carrier."""
-    from haplotype_reconstruction.contracts.painting import ComponentPainting
-    from haplotype_reconstruction.science.refit.miss import held_out_carriers
+def test_carriers_are_the_refits_posterior_carriers_at_the_selected_sites(monkeypatch):
+    """posterior_carriers reads the refit's carriers (science.refit.weights: the decoded pair path, no release gate)
+    at each component's selected sites' evidence columns, each cell with its pair's held-out mass; a cell with one
+    track unnamed has no carrier and weight 0."""
+    import haplotype_reconstruction.science.refit.weights as weights
+    from haplotype_reconstruction.science.refit.miss import posterior_carriers
 
     positions = np.array([10, 20, 30, 40, 50])
     states = SimpleNamespace(site_indices=np.array([0, 2, 3, 4, 6]), positions=positions)
@@ -51,14 +52,56 @@ def test_carriers_are_the_paintings_held_out_labels_at_the_selected_sites():
     labels = np.zeros((2, 2, 5), dtype=np.int16)
     labels[0, 0] = [0, 1, 2, 3, 4]
     labels[1, 1] = -1                                     # sample 1: one track unnamed everywhere
-    component = SimpleNamespace(panel=panel, states=states,
-                                held_out_labels=lambda: labels)
-    (columns, first, second), = held_out_carriers(SimpleNamespace(components=[component]))
+    masses = np.random.default_rng(3).uniform(0.2, 1.0, size=(2, 7, 3))
+    seen = {}
+
+    def carrier_masses(painting, component, panel_, gl, observed, sites, cohort):
+        seen["sites"] = np.array(sites)
+        return masses
+
+    monkeypatch.setattr(weights, "carrier_labels", lambda component, where: labels)
+    monkeypatch.setattr(weights, "carrier_masses", carrier_masses)
+    component = SimpleNamespace(panel=panel, states=states, labels=np.zeros((2, 2, 1)))
+    evidence = SimpleNamespace(likelihoods=np.full((2, 107, 3), 1.0 / 3.0), observed=np.ones((2, 107), bool))
+    evidence.founder_view = lambda: evidence
+    (columns, first, second, weight), = posterior_carriers(SimpleNamespace(components=[component]), evidence, None)
     assert_array_equal(columns, [100, 102, 103, 104, 106])
+    assert_array_equal(seen["sites"], np.arange(100, 107))
     assert_array_equal(first[0], [0, 1, 2, 3, 4])
     assert np.all(first[1] == -1) and np.all(second[1] == -1)
+    assert_array_equal(weight[0], masses[0, [0, 2, 3, 4, 6], 0])     # exact: the pair masses, copied
+    assert np.all(weight[1] == 0.0)
 
-    # held_out_labels: the released labels of each site's bin with the held-out cells' rows
+
+@pytest.mark.method_unit("fr09")
+def test_a_carrier_of_mass_w_scores_its_law_with_w_and_a_cohort_draw_with_one_minus_w():
+    """_count_profiles: every class's cell law is w lambda + (1 - w) B, B = sum_g q(g) lambda(g) the cohort draw of the
+    same class law. Weight 1 is the carrier's law bit for bit; weight 0 is the cohort draw alone, so the profile no
+    longer depends on which rows the carriers copy (what a doubtful carrier says about the founder alleles is
+    discounted by its mass), while with weight 1 it does."""
+    data = _synthetic(4, hard_sites=20)
+    full = _profile(data)
+    same = _profile(data, weight=np.ones(data["scored"].shape))
+    for name in PROFILE_TABLES:
+        assert_array_equal(getattr(same, name), getattr(full, name))    # exact: x 1.0 + 0.0
+    moved = dict(data, first=np.ascontiguousarray((data["first"] + 1) % 4),
+                 second=np.ascontiguousarray((data["second"] + 2) % 4))
+    zero = np.zeros(data["scored"].shape)
+    for name in PROFILE_TABLES:
+        # exact: with w = 0 the cell is 0 x (carrier law) + B, B independent of the rows, and the founder search
+        # stays at its start (no flip strictly raises a profile that does not depend on the alleles)
+        assert_array_equal(getattr(_profile(moved, weight=zero), name), getattr(_profile(data, weight=zero), name))
+    assert not np.allclose(_profile(moved).ordinary, full.ordinary, rtol=1e-9, atol=1e-10)
+
+
+@pytest.mark.method_unit("fr09")
+def test_the_paintings_held_out_labels_replace_the_released_labels_at_held_out_cells():
+    """held_out_labels: the released labels of each site's bin with the held-out cells' rows (the fine painting's
+    leave-one-site-out carriers)."""
+    from haplotype_reconstruction.contracts.painting import ComponentPainting
+
+    positions = np.array([10, 20, 30, 40, 50])
+    states = SimpleNamespace(site_indices=np.array([0, 2, 3, 4, 6]), positions=positions)
     bins = SimpleNamespace(n_bins=2, edges=np.array([0, 25, 60]))
     released = np.full((2, 2, 2), 7, dtype=np.int32)
     painting = SimpleNamespace(states=states, bins=bins, eligible=np.ones(2, bool), labels=released,
@@ -122,7 +165,7 @@ def _tables(counts, het, inverse):
     return tables
 
 
-def _profile(data, epsilon=0.01, misread=0.001, sweeps=MISS_ALLELE_SWEEPS):
+def _profile(data, epsilon=0.01, misread=0.001, sweeps=MISS_ALLELE_SWEEPS, weight=None):
     counts = data["counts"]
     sites = counts.shape[1]
     het = data["heterozygote"]
@@ -131,7 +174,8 @@ def _profile(data, epsilon=0.01, misread=0.001, sweeps=MISS_ALLELE_SWEEPS):
               len(GRIDS[3])]
     out = [np.empty(sites) if i == 0 else np.empty((sites, w)) for i, w in enumerate(widths)]
     start = np.ascontiguousarray(data["start"], dtype=np.int8)
-    _count_profiles(counts, data["laws"], data["scored"], data["first"], data["second"], start, start,
+    weight = np.ones(data["scored"].shape) if weight is None else np.ascontiguousarray(weight, dtype=np.float64)
+    _count_profiles(counts, data["laws"], data["scored"], weight, data["first"], data["second"], start, start,
                     np.zeros(sites, dtype=np.bool_), data["error"], het, tables, float(data["inverse"]), epsilon,
                     misread, 0.0, *GRIDS, sweeps, *out)
     return SiteProfiles(np.arange(sites, dtype=np.int64), data["scored"].sum(0).astype(np.int64), *out, *GRIDS)
@@ -384,19 +428,20 @@ def test_the_refit_cell_composes_the_channel_with_the_carrier_weights(monkeypatc
 
     def weights(painting, component, panel, gl, observed, columns, cohort):
         seen["gl"] = np.array(gl)
-        return np.linspace(0.1, 1.0, samples * sites).reshape(samples, sites)
+        return np.linspace(0.1, 1.0, samples * sites).reshape(samples, sites)[:, :, None].repeat(3, axis=2)
 
-    monkeypatch.setattr(refit_run, "carrier_weights", weights)
+    monkeypatch.setattr(refit_run, "carrier_masses", weights)
+    monkeypatch.setattr(refit_run, "carrier_labels", lambda component, positions: np.zeros((samples, 2, sites),
+                                                                                            np.int16))
     panel = SimpleNamespace(site_indices=lambda: np.arange(sites), positions=np.arange(sites) * 10 + 1)
-    component = SimpleNamespace(panel=panel, genotype_laws=None,
-                                site_labels=lambda positions: np.zeros((samples, 2, sites), np.int16))
+    component = SimpleNamespace(panel=panel, genotype_laws=None)
     painting = SimpleNamespace(components=[component], robustness_epsilon=0.02, allele_misread=0.003)
     evidence = SimpleNamespace(likelihoods=raw, observed=np.ones((samples, sites), bool), loo_frequencies=laws,
                                positions=panel.positions, n_sites=sites)
     evidence.founder_view = lambda: evidence
     site_miss = SiteMiss(np.flatnonzero(rates).astype(np.int64), rates[rates != 0])
-    units, inputs = refit_run._components(painting, evidence, RefitParameters(), site_miss)
-    _, cell, _ = inputs(component, panel, np.arange(sites), weights=laws)
+    units, inputs = refit_run._components(painting, evidence, RefitParameters(), site_miss, emission_cohort=laws)
+    _, cell, _, _ = inputs(component, panel, np.arange(sites))
     assert_array_equal(seen["gl"], raw)                     # exact: the weights read the raw rows
     lm = miss_likelihoods(raw, rates)
     background = background_likelihoods(lm, laws)
@@ -445,10 +490,11 @@ def test_the_refit_cell_is_equivariant_under_swapping_ref_and_alt(monkeypatch):
     laws = rng.dirichlet(np.ones(3), size=(samples, sites))[..., [0, 2]].astype(np.float32)
     rates = np.array([0.0, 0.9, 0.0, -0.4, 0.0, 0.6, -0.97])
     w = np.linspace(0.1, 1.0, samples * sites).reshape(samples, sites)
-    monkeypatch.setattr(refit_run, "carrier_weights", lambda *args: w)
+    monkeypatch.setattr(refit_run, "carrier_masses", lambda *args: w[:, :, None].repeat(3, axis=2))
+    monkeypatch.setattr(refit_run, "carrier_labels", lambda component, positions: np.zeros((samples, 2, sites),
+                                                                                            np.int16))
     panel = SimpleNamespace(site_indices=lambda: np.arange(sites), positions=np.arange(sites) * 10 + 1)
-    component = SimpleNamespace(panel=panel, genotype_laws=None,
-                                site_labels=lambda positions: np.zeros((samples, 2, sites), np.int16))
+    component = SimpleNamespace(panel=panel, genotype_laws=None)
     painting = SimpleNamespace(components=[component], robustness_epsilon=0.02, allele_misread=0.003)
     cells = []
     for gl, law, signed in ((raw, laws, rates), (raw[..., ::-1].copy(), laws[..., ::-1].copy(), -rates)):
@@ -456,8 +502,8 @@ def test_the_refit_cell_is_equivariant_under_swapping_ref_and_alt(monkeypatch):
                                    positions=panel.positions, n_sites=sites)
         evidence.founder_view = lambda evidence=evidence: evidence
         site_miss = SiteMiss(np.flatnonzero(signed).astype(np.int64), signed[signed != 0])
-        _, inputs = refit_run._components(painting, evidence, RefitParameters(), site_miss)
-        cells.append(inputs(component, panel, np.arange(sites), weights=law)[1])
+        _, inputs = refit_run._components(painting, evidence, RefitParameters(), site_miss, emission_cohort=law)
+        cells.append(inputs(component, panel, np.arange(sites))[1])
     # the same operations on mirrored values: rounding-level agreement
     assert_allclose(cells[1], cells[0][..., ::-1], rtol=1e-9, atol=1e-10)
 
@@ -513,8 +559,8 @@ def test_profiles_are_equivariant_at_an_exactly_balanced_cohort():
                                           np.full(n, bal[0]), np.full(n, 1 - bal[0])]), .02, tables)
         out = [np.empty(s)] + [np.empty((s, w)) for w in (2, 2, 1, 1, 1, 1, 1)]
         start, alternate, balanced = _start_alleles(released_, laws_)
-        _count_profiles(counts_, laws_, scored, first, second, start, alternate, balanced, e, het, tables, .02, .025,
-                        .01, 0., rate, conv, mis, bal, 2, *out)
+        _count_profiles(counts_, laws_, scored, np.ones((n, s)), first, second, start, alternate, balanced, e, het,
+                        tables, .02, .025, .01, 0., rate, conv, mis, bal, 2, *out)
         return out
 
     a = run(counts, released, laws, f)

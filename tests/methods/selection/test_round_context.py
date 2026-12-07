@@ -59,7 +59,7 @@ def _context_tasks():
 @pytest.mark.method_unit("ls26")
 def test_context_checks_coverage_and_deduplicates_inference_with_template_consensus():
     inputs = _context_tasks()
-    (task,), skipped = context_refit.refit_tasks(*inputs)
+    (task,), skipped = context_refit.refit_tasks(*inputs, unknown_mass=0.01)  # a fixture mass
     assert skipped == 1 and task.members == (0, 1) and task.block_ids == (3, 4)
     assert_array_equal(task.columns, [0, 1, 2, 3])
     assert_array_equal(task.h, [[0, 1, 0, 0], [0, 1, 1, 0]])
@@ -67,7 +67,7 @@ def test_context_checks_coverage_and_deduplicates_inference_with_template_consen
     assert_array_equal(task.carriers, [2, 1])  # duplicate inference rows each contribute an integer count
     # The two centres are 15 and 150 bp, and the explicit fallback map is 2 cM/Mb.
     assert_allclose(task.intervals_morgans, [135 * 2e-8], rtol=1e-9, atol=0)
-    (reflected,), _ = context_refit.refit_tasks(*inputs, search_alleles_reversed=True)
+    (reflected,), _ = context_refit.refit_tasks(*inputs, unknown_mass=0.01, search_alleles_reversed=True)
     assert reflected.search_alleles_reversed
     assert_array_equal(reflected.h, 1 - task.h[::-1])
 
@@ -126,7 +126,7 @@ def test_site_refit_calls_supported_sites_and_retains_a_template_at_unobserved_s
 
 @pytest.mark.method_unit("ls28", "ls29")
 def test_finished_context_uses_fallback_and_combines_support_posterior_and_multiplicity():
-    (task,), _ = context_refit.refit_tasks(*_context_tasks())
+    (task,), _ = context_refit.refit_tasks(*_context_tasks(), unknown_mass=0.01)
     result = np.array([[0, -1, 0, 0], [0, 1, 1, 0]], dtype=np.int8)
     q = np.array([[0.1, 0.7, 0.2, 0.1], [0.3, 0.9, 0.95, 0.1]])
     support = np.array([[1.0, 0, 1.0, 2.0], [3.0, 0, 2.0, 1.0]])

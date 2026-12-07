@@ -13,6 +13,9 @@ from haplotype_reconstruction.science.discovery.fixed_k.fit import (
 from haplotype_reconstruction.science.discovery.panel import panel_key
 from haplotype_reconstruction.science.discovery.parameters import FixedKModelParameters
 
+# The unexplained copy's mass of the tie fixtures: small, so that unknown copies stay costly (a fixture value).
+MASS = 1e-6
+
 pytestmark = pytest.mark.method_unit("di07")
 
 # Exact equality holds for discrete outputs; continuous costs from batched vs scalar kernels agree far above
@@ -27,7 +30,7 @@ def _usage_tie_data():
     strong2 = [0.001, 0.001, 0.998]
     gl = np.array([[weak1, strong0], [weak1, strong2], [strong1, strong1]], dtype=np.float64)
     obs = np.ones((3, 2), dtype=bool)
-    model = FixedKModelParameters(unknown_copy_mass=1e-6, snps_per_bin=10)
+    model = FixedKModelParameters(snps_per_bin=10)
     h0 = np.array([[0, 0], [0, 1]], dtype=np.int64)
     return gl, obs, model, h0
 
@@ -94,7 +97,7 @@ def test_evicted_transitions_and_fits_recompute_identically(rng):
 
 def test_memo_keys_include_row_order_and_schedule_when_non_commuting():
     gl, observed, model, h0 = _usage_tie_data()
-    ws = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
+    ws = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET, unknown_copy_mass=MASS)
 
     (r_false,) = fit_starts(ws, [h0], max_iterations=10, schedule_reverse=False)
     key = ws.state_key(h0)
@@ -113,24 +116,24 @@ def test_commuting_tied_transition_shares_both_schedules():
     strong2 = [0.001, 0.001, 0.998]
     gl = np.array([[strong2, strong0], [strong0, strong2]], dtype=np.float64)
     obs = np.ones((2, 2), dtype=bool)
-    model = FixedKModelParameters(unknown_copy_mass=1e-6)
+    model = FixedKModelParameters()
     h0 = np.array([[0, 0], [0, 1]], dtype=np.int64)  # sample 0 -> (0,0), sample 1 -> (1,1)
 
-    ws = prepare_workspace(gl, obs, model, bin_reset=B.BIN_RESET)
+    ws = prepare_workspace(gl, obs, model, bin_reset=B.BIN_RESET, unknown_copy_mass=MASS)
     (r_false,) = fit_starts(ws, [h0], max_iterations=10, schedule_reverse=False)
     key = ws.state_key(h0)
     assert ws.fit_schedule_counts["commuting_tied_h_sweeps"] >= 1
     assert ws.cached_transition(key, schedule_reverse=False) is not None
     assert ws.cached_transition(key, schedule_reverse=True) is not None
 
-    ws_fresh = prepare_workspace(gl, obs, model, bin_reset=B.BIN_RESET)
+    ws_fresh = prepare_workspace(gl, obs, model, bin_reset=B.BIN_RESET, unknown_copy_mass=MASS)
     (r_true,) = fit_starts(ws_fresh, [h0], max_iterations=10, schedule_reverse=True)
     np.testing.assert_array_equal(r_false[0], r_true[0])
 
 
 def test_fixed_point_certificate_requires_both_schedules_when_endpoint_is_tied():
     gl, observed, model, h0 = _usage_tie_data()
-    ws = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
+    ws = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET, unknown_copy_mass=MASS)
 
     (r_false,) = fit_starts(ws, [h0], max_iterations=10, schedule_reverse=False)
     endpoint = r_false[0]  # [[1, 0], [0, 1]], still has equal usage 3 == 3

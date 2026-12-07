@@ -7,7 +7,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ...contracts.discovery import BLOCK_SCHEMA, DiscoveryBlockResult, DiscoveryPlan, DiscoverySearchStatus
+from ...contracts.discovery import (
+    BLOCK_SCHEMA, DiscoveryBlockResult, DiscoveryPlan, DiscoverySearchStatus, UnexplainedCopyEstimate,
+)
 from ...contracts.payload import from_payload, to_payload
 from ...contracts.roles import require_schema
 from ...core.errors import InputError, InvariantError
@@ -178,6 +180,22 @@ class Reader:
                     counters.append(from_payload(TieCounts, saved.payload["tie_events"]))
         return (TieSource("discovery/blocks", tuple(counters), tuple(p.search for p in products if p is not None)),)
 
+    def copy_mass(self) -> UnexplainedCopyEstimate:
+        """The contig's estimate of the unexplained copy's mass: every block's stored counts
+        (DiscoveryBlockResult.unknown_copies, .copies), read without decoding the panels."""
+        unknown = copies = 0
+        with self.file.batch() as reader:  # one index snapshot and handle for every block record
+            for index in range(self.blocks):
+                key = block_key(index)
+                saved = read_items(self.file, key, self.identities[key], ("schema", "unknown_copies", "copies"),
+                                   reader=reader)
+                if saved is None:
+                    raise InvariantError("discovery block domain is incomplete")
+                require_schema(saved.payload, BlockAdapter.schema)
+                unknown += int(saved.payload["unknown_copies"])
+                copies += int(saved.payload["copies"])
+        return UnexplainedCopyEstimate(unknown, copies)
+
 
 # Discovery derivations whose every block this process has checked: (container path, its inode, plan identity).
 # Published records never change (containers are append-only; identities fix their content), so later readers of the
@@ -206,7 +224,7 @@ def expected(
 
     if contig is None or contig not in manifest["contigs"]:
         raise InputError("discovery reader requires a bound contig")
-    if product not in ("discovery", "discovered", "stage_panels", "tie_sources"):
+    if product not in ("discovery", "discovered", "stage_panels", "tie_sources", "copy_mass"):
         raise InputError(f"unsupported discovery reader product {product!r}")
     if stage not in (None, "discovery"):
         raise InputError(f"unsupported discovery stage {stage!r}")
@@ -272,6 +290,15 @@ def result_reader(
             raise InvariantError("discovery block completion has invalid metadata")
     _CHECKED.add(checked)
     return Reader(file, expected_identities, product, count)
+
+
+def copy_mass(store: CheckpointStore, manifest: Mapping[str, Any], contig: str) -> UnexplainedCopyEstimate:
+    """The contig's estimate of the unexplained copy's mass from its checked discovery publication: the input local
+    selection and the painting read (science.shared.parameters, "The unexplained stretch")."""
+    request = result_reader(store, manifest, product="copy_mass", contig=contig)
+    if request is None:
+        raise InvariantError(f"{contig}: the unexplained copy's estimate requires the contig's published discovery")
+    return request.copy_mass()
 
 
 def progress(file: CheckpointFile) -> dict[str, Any]:

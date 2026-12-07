@@ -1,4 +1,4 @@
-"""Contig spike-and-slab fit of wrong-read excess from painted homozygotes."""
+"""Contig spike-and-slab fit of wrong-read excess from painted homozygotes under the painting's label posterior."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from scipy.special import expit, logsumexp
 
 from ..shared.cohort import dosage_frequencies, gather_laws
 from ..shared.observation import count_log_likelihoods, hom_log_likelihood, misread_matrix
+from .inputs import _state_alleles
 from .parameters import SITE_ERROR_BATCH, SITE_ERROR_BISECTIONS, SITE_ERROR_PREVALENCE_BOUNDARY
 
 
@@ -22,9 +23,20 @@ class SiteErrorFit:
 
 
 def _project(painting, positions):
-    """Project the two named tracks through the original panel at the physical bin."""
+    """(weights float64 [N, L, 3], redraw float64 [N, L]): each cell's painted dosage masses (dosage 0, 1, 2) and the
+    redraw weight of a painted genotype (4.36).
+
+    The painting's label posterior, not its release: at the site's bin each stored top faithful pair {x, y}
+    (pair_states / pair_masses) whose two states have known alleles on the original panel (the common allele of each
+    state's rows; BACKGROUND unknown) is painted dosage a(x) + a(y), and ``weights`` sums the masses painted 0, 1 and
+    2. The rest of the bin's posterior, 1 - weights.sum(-1) (pairs with an unknown allele, and the remainder 1 - the
+    stored top masses: other pairs and every panel-error state), has an unknown painted dosage (_score). A painted
+    genotype departs to the cohort law with the painting's outlier rate (redraw = eps). Products without pair masses
+    read the released labels as a point mass, with redraw 1 - (1 - eps)(1 - u) and u the released pair's label error
+    where recorded (else 0).
+    """
     shape = (len(painting.sample_ids), len(positions))
-    dosage = np.full(shape, -1, dtype=np.int8)
+    weights = np.zeros((*shape, 3))
     pair_error = np.zeros(shape)
     for component in painting.components:
         if not component.bins.n_bins:
@@ -40,45 +52,104 @@ def _project(painting, positions):
         bins = np.searchsorted(component.bins.edges, positions[sites], side="right") - 1
         inside = (bins >= 0) & (bins < component.bins.n_bins)
         bins, sites, columns = bins[inside], sites[inside], columns[inside] + left
-        labels = component.labels[:, :, bins]
-        alleles = panel.released[np.maximum(labels, 0), columns]
-        valid = ((labels >= 0) & (alleles >= 0)).all(axis=1)
-        dosage[:, sites] = np.where(valid, alleles.sum(axis=1), -1)
-        if component.label_error is not None:
-            error = component.label_error[:, bins, 0].astype(np.float64)
-            pair_error[:, sites] = np.where(np.isfinite(error), error, 0)
-    return dosage, 1 - (1 - painting.robustness_epsilon) * (1 - pair_error)
+        if component.pair_masses is None:
+            labels = component.labels[:, :, bins]
+            alleles = panel.released[np.maximum(labels, 0), columns]
+            valid = ((labels >= 0) & (alleles >= 0)).all(axis=1)
+            dosage = np.where(valid, alleles.sum(axis=1), -1)
+            for value in range(3):
+                weights[:, sites, value] = dosage == value
+            if component.label_error is not None:
+                error = component.label_error[:, bins, 0].astype(np.float64)
+                pair_error[:, sites] = np.where(np.isfinite(error), error, 0)
+            continue
+        state_alleles = _state_alleles(component.states, panel.released[:, columns], component.states.n_states)
+        pairs = np.asarray(component.pair_states[:, bins], dtype=np.int64)
+        masses = np.where(np.asarray(component.eligible, dtype=bool)[:, None, None],
+                          np.asarray(component.pair_masses[:, bins], dtype=np.float64), 0.0)
+        site = np.arange(len(sites))[None, :, None]
+        first, second = state_alleles[pairs[..., 0], site], state_alleles[pairs[..., 1], site]
+        dosage = np.where((first >= 0) & (second >= 0), first + second, -1)
+        for value in range(3):
+            weights[:, sites, value] = np.where(dosage == value, masses, 0.0).sum(axis=2)
+    return weights, 1 - (1 - painting.robustness_epsilon) * (1 - pair_error)
 
 
-def _score(ref, alt, error, balance, inverse, painted, redraw, cohort, eligible, rates, allele_misread=0.0, miss=None,
+def _score(ref, alt, error, balance, inverse, weights, redraw, cohort, eligible, rates, allele_misread=0.0, miss=None,
            homozygote_factor=0.0):
-    """Sum each direction/rate's marginal log likelihood ratio in sample order. ``miss`` [L]: the sites' allele-loss
-    rates (refit fr09; None or 0: the clean law), applied to both hypotheses (_missed_scores)."""
+    """Sum each direction/rate's marginal log likelihood ratio in sample order. ``weights`` [N, L, 3] / ``redraw``
+    [N, L] (_project): a cell painted dosage d with mass w_d (d = 0, 1, 2) and an unknown dosage with mass w_u = 1 -
+    sum_d w_d has the likelihood ratio (w_0 L1_0 + w_2 L1_2 + C) / (w_0 L0_0 + w_2 L0_2 + C), C = w_1 L0_1 + w_u L0_u.
+    L0_d is the marginal likelihood of the cell's reads under the genotype prior of a cell painted d (redraw x cohort
+    law + (1 - redraw) x the painted genotype through the misread channel), L0_u under the cohort law, and L1_d the
+    same under a site error. As for a released heterozygote, the painted-heterozygote and unknown parts carry no site
+    evidence (the same likelihood under both hypotheses), but every part is weighted by how well it explains the
+    reads. A cell painted homozygote d with mass 1 has the ratio L1_d / L0_d exactly; a cell without painted
+    homozygote mass is skipped. ``miss`` [L]: the sites' allele-loss rates (refit fr09; None or 0: the clean law),
+    applied to both hypotheses (_missed_ratios)."""
     raw = count_log_likelihoods(ref, alt, error, balance, inverse)
-    clean = painted[:, :, None] == np.arange(3)
-    if allele_misread != 0.0:
-        clean = clean @ misread_matrix(allele_misread)
-    prior = redraw[:, :, None] * cohort + (1 - redraw[:, :, None]) * clean
-    used = ((painted == 0) | (painted == 2)) & eligible[:, None] & ((ref > 0) | (alt > 0))
-    prior[~used] = 1 / 3
-    with np.errstate(divide="ignore"):
-        log_prior = np.log(prior)
+    used = ((weights[:, :, 0] + weights[:, :, 2]) > 0) & eligible[:, None] & ((ref > 0) | (alt > 0))
+    rated = np.flatnonzero(miss != 0.0) if miss is not None else np.zeros(0, dtype=np.int64)
+
+    def log_prior_of(prior):
+        prior = np.array(prior, dtype=np.float64)
+        prior[~used] = 1 / 3
+        with np.errstate(divide="ignore"):
+            return np.log(prior)
+
+    def marginal(log_prior):
+        value = logsumexp(raw + log_prior, axis=2)
+        if len(rated):
+            value[:, rated] = logsumexp(
+                _channel_logs(raw[:, rated], miss[rated], homozygote_factor) + log_prior[:, rated], axis=2)
+        return value
+
+    def lift(value):
+        return value[:, :, None, None]
+
+    ratios, nulls = [], []
+    for painted in range(3):
+        clean = np.zeros(3)
+        clean[painted] = 1.0
+        if allele_misread != 0.0:
+            clean = clean @ misread_matrix(allele_misread)
+        log_prior = log_prior_of(redraw[:, :, None] * cohort + (1 - redraw[:, :, None]) * clean)
+        nulls.append(marginal(log_prior))
+        if painted == 1:
+            continue
+        ratio = _cell_ratios(raw, log_prior, ref, alt, error, rates)
+        if len(rated):
+            ratio[:, rated] = _missed_ratios(raw[:, rated], log_prior[:, rated], ref[:, rated], alt[:, rated], error,
+                                             rates, miss[rated], homozygote_factor)
+        ratios.append(ratio)
+    unknown = marginal(log_prior_of(np.broadcast_to(cohort, raw.shape)))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log_w0, log_w1, log_w2 = (np.log(weights[:, :, index]) for index in range(3))
+        log_wu = np.log(np.maximum(1 - weights.sum(axis=2), 0.0))
+        rest = np.logaddexp(log_w1 + nulls[1], log_wu + unknown)
+        null = np.logaddexp(np.logaddexp(log_w0 + nulls[0], log_w2 + nulls[2]), rest)
+        alternative = np.logaddexp(
+            np.logaddexp(lift(log_w0 + nulls[0]) + ratios[0], lift(log_w2 + nulls[2]) + ratios[1]), lift(rest))
+        mixed = alternative - lift(null)
+    w0, w2 = lift(weights[:, :, 0]), lift(weights[:, :, 2])
+    cell = np.where(w0 == 1, ratios[0], np.where(w2 == 1, ratios[1], mixed))
+    return np.where(used[:, :, None, None], cell, 0.0).sum(axis=0)
+
+
+def _cell_ratios(raw, log_prior, ref, alt, error, rates):
+    """[N, L, 2, R]: each cell's log likelihood ratio of a homozygote error (side 0 hom-REF, 1 hom-ALT) at each rate
+    against the clean law, under the cell's genotype prior ``log_prior`` [N, L, 3]."""
     joint = raw + log_prior
     baseline = logsumexp(joint, axis=2)
-    scores = np.empty((ref.shape[1], 2, len(rates)))
+    ratios = np.empty((*ref.shape, 2, len(rates)))
     for side, (minor, major) in enumerate(((alt, ref), (ref, alt))):
         genotype = 2 * side
         other = np.logaddexp(joint[:, :, 1], joint[:, :, 2 - genotype])
         for step, rate in enumerate(rates):
             excess = (error + (1 - 2 * error) * rate)[:, None]
             adjusted = hom_log_likelihood(minor, major, excess)
-            ratio = np.logaddexp(other, log_prior[:, :, genotype] + adjusted) - baseline
-            scores[:, side, step] = np.where(used, ratio, 0.0).sum(axis=0)
-    if miss is not None and np.any(miss != 0.0):
-        rated = np.flatnonzero(miss != 0.0)
-        scores[rated] = _missed_scores(raw[:, rated], log_prior[:, rated], used[:, rated], ref[:, rated],
-                                       alt[:, rated], error, rates, miss[rated], homozygote_factor)
-    return scores
+            ratios[:, :, side, step] = np.logaddexp(other, log_prior[:, :, genotype] + adjusted) - baseline
+    return ratios
 
 
 def _channel_logs(logs, miss, homozygote_factor):
@@ -100,22 +171,22 @@ def _channel_logs(logs, miss, homozygote_factor):
     return out
 
 
-def _missed_scores(raw, log_prior, used, ref, alt, error, rates, miss, homozygote_factor):
-    """_score's direction/rate log likelihood ratios at sites with an allele-loss rate (either direction): both
-    hypotheses (the clean reads and a site error's rewritten homozygote) through the same loss law as the consumer,
-    which applies the channel to the rewritten likelihoods (stages.phase.tasks): a rewritten homozygote also changes a
-    lost heterozygote."""
+def _missed_ratios(raw, log_prior, ref, alt, error, rates, miss, homozygote_factor):
+    """_cell_ratios at sites with an allele-loss rate (either direction): both hypotheses (the clean reads and a site
+    error's rewritten homozygote) through the same loss law as the consumer, which applies the channel to the
+    rewritten likelihoods (stages.phase.tasks): a rewritten homozygote also changes a lost heterozygote."""
     baseline = logsumexp(_channel_logs(raw, miss, homozygote_factor) + log_prior, axis=2)
-    scores = np.empty((raw.shape[1], 2, len(rates)))
+    ratios = np.empty((*ref.shape, 2, len(rates)))
     for side, (minor, major) in enumerate(((alt, ref), (ref, alt))):
         genotype = 2 * side
         for step, rate in enumerate(rates):
             excess = (error + (1 - 2 * error) * rate)[:, None]
             rewritten = raw.copy()
             rewritten[..., genotype] = hom_log_likelihood(minor, major, excess)
-            ratio = logsumexp(_channel_logs(rewritten, miss, homozygote_factor) + log_prior, axis=2) - baseline
-            scores[:, side, step] = np.where(used, ratio, 0.0).sum(axis=0)
-    return scores
+            ratios[:, :, side, step] = (
+                logsumexp(_channel_logs(rewritten, miss, homozygote_factor) + log_prior, axis=2) - baseline
+            )
+    return ratios
 
 
 def _prevalence(log_bayes):
@@ -156,11 +227,11 @@ def fit_site_error(painting, positions, counts, cohort, eligible, read_model, pa
     blocks = tuple(slice(left, min(left + SITE_ERROR_BATCH, n_sites)) for left in range(0, n_sites, SITE_ERROR_BATCH))
 
     def score(block):
-        painted, redraw = _project(painting, positions[block])
+        weights, redraw = _project(painting, positions[block])
         ref, alt = counts[:, block].transpose(2, 0, 1)
         columns = np.arange(block.start, block.stop, dtype=np.int64)
         law = dosage_frequencies(gather_laws(cohort, columns))
-        scores = _score(ref, alt, error, balance, inverse, painted, redraw, law, eligible, rates, painting.allele_misread,
+        scores = _score(ref, alt, error, balance, inverse, weights, redraw, law, eligible, rates, painting.allele_misread,
                         None if miss is None else np.asarray(miss)[block], homozygote_factor)
         norm = logsumexp(scores, axis=(1, 2))
         log_bayes[block] = norm - np.log(2 * len(rates))

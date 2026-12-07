@@ -297,8 +297,10 @@ def _reference_decode_units(
     return unit_ll, unit_cells
 
 
+# unknown_entry -0.7: the odds as a credit (an unknown copy likelier than one row; run.py does not clip them)
+@pytest.mark.parametrize("unknown_entry", [1.3, -0.7])
 @pytest.mark.parametrize("allele_misread", [0.0, 0.04])
-def test_ob01_decode_units_agrees_with_reference_and_sample_order_invariance(rng, allele_misread):
+def test_ob01_decode_units_agrees_with_reference_and_sample_order_invariance(rng, allele_misread, unknown_entry):
     n_samples, n_sites, k_founders = 8, 30, 3
     latent = rng.choice(np.array([-1, 0, 1], dtype=np.int8), size=(k_founders, n_sites), p=[0.15, 0.425, 0.425])
     # Generate clear-margin likelihoods from true founder pairs (plus one sample that strongly prefers unknown state).
@@ -324,7 +326,7 @@ def test_ob01_decode_units_agrees_with_reference_and_sample_order_invariance(rng
     kwargs = dict(
         snps_per_bin=5,
         cohort=np.ascontiguousarray(np.stack((q[..., 0], q[..., 2]), axis=-1)),  # the cells' cohort homozygote shares
-        unknown_entry=1.3,
+        unknown_entry=unknown_entry,
         switch_penalty=4.0,
         decode_rate=1e-6,
         allele_misread=allele_misread,

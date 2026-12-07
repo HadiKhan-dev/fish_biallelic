@@ -586,6 +586,7 @@ def refit_tasks(
     genetic_map: ChromosomeGeneticMap,
     parameters: SelectionParameters,
     *,
+    unknown_mass: float,
     census_key: str | None = None,
     search_alleles_reversed: bool = False,
 ) -> tuple[tuple[ContextRefitTask, ...], int]:
@@ -595,10 +596,11 @@ def refit_tasks(
     mutated. Coverage compares concatenated complete block positions exactly;
     partial components increment skipped. Centres remain mean bp coordinates and
     Their interval Morgans are formed once. Returns immutable task records and skips.
+    ``unknown_mass``: the contig's estimate of the unexplained copy's mass (contracts.discovery.UnexplainedCopyEstimate),
+    the background state's mass of the refit's bin-level HMM.
     """
     evidence_positions = positions
     refit_config = parameters.context_refit
-    unknown_mass = parameters.model.unknown_mass
     redraw_rate = parameters.model.redraw_rate_per_morgan
     first_positions = np.array([panel.positions[0] for panel in panels])
     last_positions = np.array([panel.positions[-1] for panel in panels])
