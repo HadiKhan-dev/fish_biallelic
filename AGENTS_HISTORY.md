@@ -201,3 +201,11 @@ need not load this file every session. Rules live only in `AGENTS.md`; nothing h
   same loop was then started a second time. The owner: "Why is this test taking so long to run? ... should it not just
   take a few seconds? Why has the command been running for over 3 mins?" and "This kind of crap has happened many times
   before as well, fix agents.md to ensure it never happens again".
+
+## December
+
+- **6 Dec** (§7.3, the project's fast du). Sizing data to copy off CSD3 before the shutdown, the coordinator measured
+  lab trees with serial `du -sh` and an `rsync --dry-run` walk; the walk of one lab tree ran past ten minutes
+  unfinished. `tools/recursive_du.py` (the owner's threaded du with a native batch-stat helper, restored 27 Nov) was
+  not mentioned in AGENTS.md. The owner: "We have a special fast du in our project, we should be using that if we
+  aren't. In fact, add a reminder about this to agents.md if it isn't already there."

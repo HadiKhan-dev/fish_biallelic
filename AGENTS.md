@@ -804,6 +804,13 @@ identifiers, logs or bulk output to external model context. Never commit dataset
 summaries); check `.gitignore` and `git status` before staging. Never delete checkpoint or result directories without
 explicit approval.
 
+Measure the size of a large tree with the project's fast du, `tools/recursive_du.py` (threaded traversal with the native
+batch-stat helper `tools/_recursive_du_native.so`; usage in `tools/README.md`), on a compute node, never with a serial
+`du -sh`, `find` or `rsync --dry-run` walk [6 Dec]. Split a tree of more than about 100k files into one unit per
+subdirectory and fan the units out as node-queue tasks; `lfs quota -u "$USER" /rds-d6` gives the user's exact total
+without any scan. While a campaign runs, keep a scan to about 6 workers x 32 threads (a larger scan's metadata load
+coincided with an I/O error burst in a live campaign on 27 Nov).
+
 ### 7.4 Sandbox on CSD3
 
 - `bwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)` is a
