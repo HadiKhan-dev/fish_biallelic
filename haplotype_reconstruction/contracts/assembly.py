@@ -220,7 +220,6 @@ class JoinSettings:
     linker: LinkerParameters = record_field("state", dtype="LinkerParameters")
     join: JoinParameters = record_field("state", dtype="JoinParameters")
     count_rule: CountRuleParameters = record_field("state", dtype="CountRuleParameters")
-    cost_scale: float = record_field("state", dtype="float64")
     recombination_tolerance: float = record_field("state", dtype="float64")
     level_one: bool = record_field("state", dtype="bool")
     genetic_map: ChromosomeGeneticMap = record_field("state", dtype="ChromosomeGeneticMap")
@@ -794,18 +793,16 @@ class CountDecisionRecord:
     optimistic_score: float | None = record_field("state", dtype="float64", units="nats", default=None)
     per_sample_gain_bound: float | None = record_field("state", dtype="float64", units="nats", default=None)
     per_sample_gain_bound_sample: int | None = record_field("state", dtype="int", units="1", default=None)
-    band_bound: float | None = record_field("state", dtype="float64", units="founder_cost", default=None)
-    margin: float | None = record_field("state", dtype="float64", units="founder_cost", default=None)
+    band_bound: float | None = record_field("state", dtype="float64", units="nats", default=None)
+    margin: float | None = record_field("state", dtype="float64", units="nats", default=None)
     band: tuple[float, float] | None = record_field(
-        "state", dtype="tuple[float, float] | None", units="founder_cost", default=None
+        "state", dtype="tuple[float, float] | None", units="nats", default=None
     )
     refitted: tuple[int, ...] = record_field("state", dtype="tuple[int, ...]", units="1", default=())
     candidate_F: tuple | None = record_field("state", dtype="tuple | None", units="1", default=None)
     selected: int | None = record_field("state", dtype="int", units="1", default=None)
     selected_F: float | None = record_field("state", dtype="float64", units="nats", default=None)
-    runner_up_margin_over_cost: float | None = record_field(
-        "state", dtype="float64", units="founder_cost", default=None
-    )
+    runner_up_margin: float | None = record_field("state", dtype="float64", units="nats", default=None)
     criterion: dict[str, Any] | None = record_field("state", dtype="dict[str, Any] | None", units="1", default=None)
     without_sequence: tuple[int, ...] = record_field("state", dtype="tuple[int, ...]", units="1", default=())
     shadow_cells: int = record_field("state", dtype="int", units="1", default=0)
@@ -826,7 +823,7 @@ class CountDecisionRecord:
     prior: str | None = record_field("call", dtype="str", units="1", default=None)
     continuation_key: str | None = record_field("state", dtype="str", units="1", default=None)
     continuation_replayed: bool = record_field("state", dtype="bool", units="1", default=False)
-    schema: int = schema_field(2)
+    schema: int = schema_field(3)
 
 
 @dataclass(frozen=True)
@@ -891,7 +888,7 @@ class ComponentRefinement:
     changed_local_rows: int | None = record_field("state", dtype="int", units="1", default=None)
     bin_size: int | None = record_field("state", dtype="int", units="1", default=None)
     coarse_units: int | None = record_field("state", dtype="int", units="1", default=None)
-    cost: float | None = record_field("state", dtype="float64", units="1", default=None)
+    path_code: float | None = record_field("state", dtype="float64", units="nats", default=None)
     decisions: tuple[CountDecisionRecord, ...] = record_field(
         "state", dtype="CountDecisionRecord", units="1", default=()
     )

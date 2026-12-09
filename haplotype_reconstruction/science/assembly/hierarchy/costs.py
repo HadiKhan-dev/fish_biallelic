@@ -72,6 +72,7 @@ def batch_memory_bytes(task: JoinTask) -> int:
     """
     if task.branches:
         return max(batch_memory_bytes(replace(task, components=branch, branches=())) for branch in task.branches)
+    from ..count_rule.founder_gate import working_bytes as founder_gate_bytes
     from ..join import emissions as join_emissions
     from ..join import moves as join_moves
     from ..parameters import POOL_QUOTA_DOUBLINGS
@@ -109,5 +110,8 @@ def batch_memory_bytes(task: JoinTask) -> int:
         + 8 * samples * join_moves.MOVES_PER_CHUNK
         + POOL_BYTES_PER_PATH_PAIR * len(task.components) * quota * rows * rows
         + fits
+        # The count rule's founder gate: one max-path traceback over the span per batch thread for a panel of up to
+        # K + 1 rows (count_rule.founder_gate.working_bytes).
+        + founder_gate_bytes(span, rows + 1, batch_threads(task))
     )
     return int(total)

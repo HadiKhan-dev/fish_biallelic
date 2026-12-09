@@ -151,7 +151,9 @@ Create join work only for multi-component batches with a usable cohort. Bind com
 
 Implementation: [science/assembly/hierarchy/batch.py](../../haplotype_reconstruction/science/assembly/hierarchy/batch.py), [science/assembly/hierarchy/level.py](../../haplotype_reconstruction/science/assembly/hierarchy/level.py).
 
-Parameters by name: `paths_per_endpoint`, `full_scores_per_kind`, `max_bins`, `tensor_budget_mb`, `recombination_tolerance`, `cost_scale`, `join`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+The batch's founder path code (aj30) is read from its prepared blocks' row counts.
+
+Parameters by name: `paths_per_endpoint`, `full_scores_per_kind`, `max_bins`, `tensor_budget_mb`, `recombination_tolerance`, `join`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N K^3); O(n q K^2 G^2); O(N m^2 K^3). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -160,7 +162,7 @@ Cost and scope: O(N K^3); O(n q K^2 G^2); O(N m^2 K^3). These terms describe the
 
 Match incoming alternative families to exact component spans and nominal panels before consuming them. Compute common usable sites and cohort across all admitted choices, then enumerate joint branches within the complete-family budget. Preserve unresolved correspondence/budget states and compare parent-join outcomes; never choose a convenient subset of a tied family.
 
-Branches of one batch share their prepared panels, cohort, evidence and settings, so a branch's join search is a function of its join view alone: per input component, in local founder order, the positions, the kept mask and inference calls after the common usable-site masks, the atomic spans and which founders copy the same prepared row. Branches with equal views run one search; each maps the local outcome (row paths and the panels of its families) through its own input rows. This is exact: every branch's record equals the record of searching it alone. It merges no branches and compares no alternatives, so members that are equal only up to a relabelling of founders are still searched apart. The common case is tied input members that differ only in which of two inference-identical prepared rows a founder copies. The batch's work counters count each search once, and its `parent_shadow_join` diagnostic records the number of searches and the search each branch maps. With a tie census attached, every branch is searched, so each branch records its decisions under its own label.
+Branches of one batch share their prepared panels, cohort, evidence and settings, so a branch's join search is a function of its join view alone: per input component, in local founder order, the positions, the kept mask and inference calls after the common usable-site masks, the atomic spans, which founders copy the same prepared row, and the inference calls of the rows they copy at every site, the common usable-site masks aside (the count rule's founder gate reads them at every kept site, [aj37](#aj37)). Branches with equal views run one search; each maps the local outcome (row paths and the panels of its families) through its own input rows. This is exact: every branch's record equals the record of searching it alone. It merges no branches and compares no alternatives, so members that are equal only up to a relabelling of founders are still searched apart. The common case is tied input members that differ only in which of two inference-identical prepared rows a founder copies. The batch's work counters count each search once, and its `parent_shadow_join` diagnostic records the number of searches and the search each branch maps. With a tie census attached, every branch is searched, so each branch records its decisions under its own label.
 
 Implementation: [science/assembly/hierarchy/level.py](../../haplotype_reconstruction/science/assembly/hierarchy/level.py), [science/assembly/alternatives.py](../../haplotype_reconstruction/science/assembly/alternatives.py), [science/assembly/hierarchy/batch.py](../../haplotype_reconstruction/science/assembly/hierarchy/batch.py).
 
@@ -369,11 +371,11 @@ Cost and scope: Data-dependent sweeps, count changes and rungs; local backstops 
 <a id="aj14"></a>
 ## aj14 Same-count admissibility and improvement threshold
 
-Test same-count admissibility on the slot-level edit witness before deduplicating target panels. Seed refits use their explicit exemption. Require a gain strictly above the named improvement tolerance; equality is not improvement. A canonical target alone cannot prove that its generating edit was admissible.
+Test same-count admissibility on the slot-level edit witness before deduplicating target panels: every changed path keeps a private cell and the panel's paths stay distinct. A path close to another (a few differing sites) stays admissible; the count rule decides it on the sequence those sites carry (aj30). Seed refits use their explicit exemption. Require a gain strictly above the named improvement tolerance; equality is not improvement. A canonical target alone cannot prove that its generating edit was admissible.
 
 Implementation: [science/assembly/join/diagnostics.py](../../haplotype_reconstruction/science/assembly/join/diagnostics.py), [science/assembly/join/moves.py](../../haplotype_reconstruction/science/assembly/join/moves.py), [science/assembly/join/search.py](../../haplotype_reconstruction/science/assembly/join/search.py).
 
-Parameters by name: `near_identity`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: none. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(K^2 B); O(K B). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -446,18 +448,18 @@ Cost and scope: O(N m K (|C| + K^2)); O(N m^2 K^3). These terms describe the uni
 <a id="aj21"></a>
 ## aj21 Count step: deaths (pure-path cleanup, best death candidate, death test)
 
-Compute all removal scores, prefer paths lacking their own sequence when present, and select the least-cost death using likelihood, negative linkage and content ties. Pure cleanup uses its explicit point rule; otherwise evaluate the sequence-shadow family. Record count ambiguity and update cycle state on deletion.
+Compute all removal scores, prefer paths lacking their own sequence (no private cell) when present, and select the least-cost death using likelihood, negative linkage and content ties. Pure cleanup uses its explicit point rule (q = 0); otherwise evaluate the sequence-shadow family under the path-code rule (aj30) at K = the panel's size. Births are screened by their per-sample upper bounds u (u >= d >= q) through the rule's necessary condition sum u - S t_K > C_K (K = the larger panel's size), then scored exactly. Record count ambiguity and update cycle state on deletion.
 
 Implementation: [science/assembly/join/count_step.py](../../haplotype_reconstruction/science/assembly/join/count_step.py), [science/assembly/join/diagnostics.py](../../haplotype_reconstruction/science/assembly/join/diagnostics.py).
 
-Parameters by name: `near_identity`, `cost_scale`, `shadow_combinations`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `shadow_combinations`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(shadow_combinations S m K²). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="aj22"></a>
 ## aj22 Count step: births (novelty, bound screen, best-first exact, winner, trap indicators, birth memo)
 
-Enumerate distinct novel pool paths, bound per-sample birth gains and require both total and leave-one-out support. Retain pure-mosaic trap indicators separately. Score passing novel paths best-first, select a winner under the count/likelihood rules and lazily resolve its reported bootstrap band.
+Enumerate distinct novel pool paths, bound per-sample birth gains and keep a path only if its bounded total gain, less the start terms, can pay the founder code of the larger count ([aj30](#aj30)). Retain pure-mosaic trap indicators separately. Score passing novel paths best-first, select a winner under the count/likelihood rules and lazily resolve its reported bootstrap band.
 
 Implementation: [science/assembly/join/count_step.py](../../haplotype_reconstruction/science/assembly/join/count_step.py).
 
@@ -548,13 +550,21 @@ Parameters by name: `MAX_BRANCHES`, `join`. Values and provenance are in the [ge
 Cost and scope: A bounded number of complete join searches under the continuation-leaf budget; each retains its own search cost.
 
 <a id="aj30"></a>
-## aj30 Effective-carrier criterion and founder cost (shared count rule)
+## aj30 Founder path code (shared count rule)
 
-Compare larger and smaller panels using effective-carrier support, leave-one-out support and the shared founder-cost criterion. Apply strict inequalities and the declared first-maximum sample rule. The total improvement and sequence-specific improvement are separate requirements; one large carrier cannot replace independent support.
+A count decision compares a larger panel X+ (K founders) with X- (K - 1) through per-sample scores (the join's V_s, refinement's F_s) over the S informative samples, d_s = F_s(X+) - F_s(X-). The rule is the two-part code (the MAP-path form of the marginal likelihood) that discovery and local selection use for their founder counts:
+
+score(X) = sum_s [F_s(X) + log P_start(K)] + log P(X | K) + log P(K).
+
+- A founder is a path through the span's prepared rows, one row per block chosen uniformly among the block's R_b rows (their alleles are coded where they were discovered). Its path code is sum_b log R_b, paid once per span: the components of a level tile the contig, so a founder that survives every level pays its contig's code once. The panel is an unordered set: log P(X | K) = log K! - K sum_b log R_b.
+- P(K) = 1 / (K (K + 1)), discovery's K prior.
+- P_start(K) = 2 / (K (K + 1)): the copying model's start state is uniform over the unordered founder pairs. Join scores start every sample free, so the start prior enters there (`t_K = log((K + 1) / (K - 1))`); founder refinement's per-sample objective `F_s` already includes the start prior through `map_normalisers`, so refinement uses `t_K = 0` (`include_start=False`). Switches keep the objectives' own switch cost.
+
+So X+ wins iff sum_s (d_s - t_K) > C_K, with t_K = log((K + 1) / (K - 1)) in joins (0 in refinement) and C_K = sum_b log R_b - log(K (K - 1) / (K + 1)) (nats). The sequence part q_s = F_s(X+) - F_s(X+^sigma) must pay C_K by itself (X+^sigma has K founders, so no start term): a founder owns sequence, and switch savings alone never justify one. Strict inequalities. No sample-count requirement is imposed: in a cross a founder segment transmitted to few offspring is real, and the code reads row counts only, so a founder with few carriers is kept when their evidence exceeds its code, whatever the span's site count. A decision resting on one or two samples is flagged by the bootstrap band (aj31); the leave-one-sample-out margins (first maximum removed, with its start term) are reported. The terms shrink with K (finite to K = 30, O(S) per test). Margins and bands are in nats. A larger panel is kept or added only when it passes the founder gate ([aj37](#aj37)): its carriers' non-dropout evidence beyond a shared copying-model mosaic of the other rows must pay the same code, so a recombinant or hemizygous-deletion shadow of the other rows is not added or kept.
 
 Implementation: [science/assembly/count_rule/__init__.py](../../haplotype_reconstruction/science/assembly/count_rule/__init__.py), [science/assembly/count_rule/criterion.py](../../haplotype_reconstruction/science/assembly/count_rule/criterion.py), [science/assembly/count_rule/parameters.py](../../haplotype_reconstruction/science/assembly/count_rule/parameters.py).
 
-Parameters by name: `cost_scale`, `TOP_SAMPLES`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `TOP_SAMPLES` (diagnostic). The rule has no tuned constant. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(S); O(S log S). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -570,13 +580,13 @@ Parameters by name: `bootstrap_resamples`, `bootstrap_level`. Values and provena
 Cost and scope: O(R S). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="aj32"></a>
-## aj32 Row geometry (private cells, nearest rows, near identity, novelty)
+## aj32 Row geometry (private cells, nearest rows, novelty)
 
-Compute integer row distances, private cells, nearest-row choices, near-identity classes and novelty with declared content ties. Cache only exact geometry keyed by its complete dependencies. Geometry constrains proposals and shadows; it does not itself release an allele.
+Compute integer row distances, private cells, nearest-row choices and novelty (a path owns a private cell) with declared content ties. A path near-identical to another is novel: its few differing sites carry its sequence part q, which must pay its code (aj30). Cache only exact geometry keyed by its complete dependencies. Geometry constrains proposals and shadows; it does not itself release an allele.
 
 Implementation: [science/assembly/count_rule/geometry.py](../../haplotype_reconstruction/science/assembly/count_rule/geometry.py), [science/assembly/join/count_step.py](../../haplotype_reconstruction/science/assembly/join/count_step.py).
 
-Parameters by name: `near_identity`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: none. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(L_b); O(B); O(K^2 B). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -594,7 +604,7 @@ Cost and scope: O(shadow_combinations S m K²). These terms describe the unit’
 <a id="aj34"></a>
 ## aj34 Count-rule bound tests used by founder refinement
 
-Apply the shared strict total and sequence count bounds to refinement candidates before expensive refits. A bound can certify acceptance/rejection only under its stated operands; unresolved intervals continue to the exact criterion. Use the same effective-carrier definitions as the join count rule.
+Apply the shared strict total and sequence count bounds to refinement candidates before expensive refits. A bound can certify acceptance/rejection only under its stated operands; unresolved intervals continue to the exact criterion. Use the same path-code terms (`C_K` with `t_K = 0` at the round's `K`, since `F_s` carries the start normaliser) as the refinement count rule.
 
 Implementation: [science/assembly/count_rule/criterion.py](../../haplotype_reconstruction/science/assembly/count_rule/criterion.py).
 
@@ -612,6 +622,32 @@ Implementation: [stages/assembly/records.py](../../haplotype_reconstruction/stag
 Parameters: supplied typed inputs and the stage’s [parameter record](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md). This unit has no additional independent setting.
 
 Cost and scope: O(sites x K). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+
+<a id="aj37"></a>
+## aj37 Founder gate (count rule)
+
+A count decision compares a larger panel X+ (K1 = K + 1 rows) with a smaller one. The path-code test ([aj30](#aj30)) sums per-sample gains d_s that mix three things: genuine sequence novelty of a distinct biological founder, copying-chain switches saved by a pedigree recombinant (one-switch or multi-switch mosaic of the other rows), and hemizygous-deletion or reference-bias allelic-dropout shadows (where losing reads from an existing founder a in carrier (a, p) makes the carrier appear homozygous (p, p)). Summed over carriers, both recombinants and allelic-dropout shadows can pay any fixed code without being biological founders. Before the path-code test may keep or add X+, X+ must pass the founder gate; the gate is asked only when the path-code test would keep X+, and a larger panel it refuses is withheld (the smaller panel stands without ambiguity).
+
+The gate is asked of every count decision at every level, level one to the whole contig: join births (the extra row r is the added path; a birth's gated decision is the one its panel's birth memo keeps), join deaths of the shadow family and of the final census (r is the death tested; a pure mosaic without a private cell is deleted by the path-code test and never reaches the gate), and refinement deletion probes (r is the reported death-class member). Each decision supplies the rows of X+ (K rows), r, the alternative rows A and the decision's path-code threshold C_K = sum_b log R_b - log(K (K - 1) / (K + 1)), the description length of r as a path through the span's prepared rows ([aj30](#aj30)). A is the decision's smaller panel: X+ without r in a join, or the refit panel Y whose scores the probe compared in refinement. Because a refinement refit can re-link rows to absorb r's material while fragmenting a dropped founder across several rows of X+, refinement matches each row of Y to at most one identical row of X+ and evaluates every remaining absent row of X+ against Y (or r alone if no row is absent). X+ passes refinement's gate when the sum of positive residual evidence across absent rows exceeds C_K (`sum_r max(0, G_free(r | Y)) > C_K`). When Y re-links rows (at least two absent rows) and every row of X+ passes the self-gate against its own siblings (`min_r G_free(r | X+ without r) > C_K`, ruling out any single-row recombinant or allelic-dropout shadow in X+): on intermediate level-one components feeding level two, X+ passes so short-span IBD-chimera compression in refit Y does not drop a founder before wider spans see it; on wider spans (level two and above, or a terminal level-one contig), X+ passes when restoring each absent row's 1-D mosaic switch cost exceeds C_K (`sum_r max(0, G_free(r | Y) + sw1(r | Y)) > C_K`), separating high-frequency chimeric compression from low-switch untangling of a tangled split. The refinement's optimistic deletion bound, which proves a round's keep over every row at once, may skip a round only if every row of the panel passes against the remaining rows under the bound's own threshold.
+
+Founder-novelty statistic (data only; no tuned constant). Over the span's objective sites (kept sites with a called prepared row, as founder refinement's objective F reads them, [RC01](refinement.md#rc01)) and for the decision's scored samples (the batch's informative samples `task.samples` in joins; the scoring view in refinement):
+
+1. pi+_s is s's maximum-path diplotype under X+ by F's own recurrence over the unordered row pairs: robust pair-code emissions e (the centred log evidence of the pair's code, floored at `CENTRED_FLOOR`) at s's informative sites, and the map's switch cost `log(1 - rho (1 - 1/K)) - log(rho / K)` per changed homologue, `rho = 1 - exp(-H)` over the reset hazards H since s's previous informative site (`reset_rate`, default `DEFAULT_RESET_RATE`, floored at `MAP_PROBABILITY_FLOOR`). Traceback uses checkpoints every `CHECKPOINT_STEP` informative sites so worker memory stays bounded up to K = 30 and long contigs.
+2. Hemizygous-deletion / allelic-dropout null emission `e_null(s, f, x)` for each carrier s of r with partner p at site f and each candidate row x of A:
+   - When `p != r` and `r_f`, `x_f`, `p_f` are all called with `r_f != x_f` and `r_f == p_f` (so x predicts a heterozygote while r predicts homozygosity for partner p's allele, the signature of a hemizygous deletion or allelic dropout on x), `e_null(s, f, x) = max(e_s(x, p), e_s(r, p))`, so allelic dropout earns at most zero novelty credit while sites where x beats r still penalise r.
+   - Otherwise (heterozygosity-explaining sites `r_f != p_f` where `x_f == p_f`, homozygous `(r, r)` sites comparing opposite homozygotes, agreed sites and uncalled sites), `e_null(s, f, x) = e_s(x, x if p == r else p)`.
+3. Shared copying-model mosaic `z = (z_1, ..., z_L)` in `A^L`: at every covered site f (`N_f > 0` carriers of r in pi+), accumulate `E_r[f] = sum_s e_s(r, p)` and `E_null[x, f] = sum_s e_null(s, f, x)` in deterministic ascending sample order. Fit one shared row-level mosaic z across all carriers of r by 1-D Viterbi on the per-carrier mean emissions `E_null[x, f] / N_f` with the map's per-homologue switch cost `c(rho_f, K_a) = log(1 - rho_f (1 - 1/K_a)) - log(rho_f / K_a)` (`K_a = |A|`). A single shared mosaic tracks one-switch and multi-switch recombinants of A freely across all carriers without overfitting scattered sites.
+4. Residual non-dropout sequence evidence `G_free = sum_{f: N_f > 0} [E_r[f] - E_null[z_f, f]]`, and the mosaic's own genetic-map switch cost `sw1 = sum_{switches j of z} c(rho_j, K_a)` (counted once for the shared mosaic, independent of carrier count `N_f`). Any exact recombinant of A whose segments exceed the map switch cost gives `G_free = 0`, any allelic-dropout shadow of a row of A gives `G_free <= 0` and `sw1 = 0`, and a genuine biological founder yields heterozygote-over-homozygote and opposite-homozygote evidence across its carriers that grows with depth.
+
+Rule. Against an unrefitted subset `A = X+ without r` (joins and the refinement self-gate), r is a founder iff `G_free > C_K` (strictly). Against a refit smaller panel Y in refinement, X+ passes iff `sum_r max(0, G_free(r | Y)) > C_K`, or `len(absent) >= 2`, `min_r G_free(r | X+ without r) > C_K`, and either the span is an intermediate level-one component feeding level two or `sum_r max(0, G_free(r | Y) + sw1(r | Y)) > C_K`. A row with no informative carrier has `G_free = sw1 = 0` and is never kept.
+
+REF/ALT: swapping the alleles maps p0 to p2 and every called allele a to 1 - a, so every pair code reads the swapped evidence of its mirror code, `r_f == p_f` and `r_f != x_f` are invariant, and every `e_r`, `e_null`, `z`, `G_free` and `sw1` is unchanged. Depth enters only through the evidence, so the rule scales naturally with coverage. No tuned constant: `CENTRED_FLOOR`, `DEFAULT_RESET_RATE`, `MAP_PROBABILITY_FLOOR` and the path code are the run's own. A span without a genetic map or evidence (unit fixtures of other machinery) runs the path-code test alone.
+
+Implementation: [science/assembly/count_rule/founder_gate.py](../../haplotype_reconstruction/science/assembly/count_rule/founder_gate.py), [science/assembly/join/count_step.py](../../haplotype_reconstruction/science/assembly/join/count_step.py), [science/assembly/join/search.py](../../haplotype_reconstruction/science/assembly/join/search.py), [science/assembly/hierarchy/batch.py](../../haplotype_reconstruction/science/assembly/hierarchy/batch.py), [science/assembly/refinement/count.py](../../haplotype_reconstruction/science/assembly/refinement/count.py), [science/assembly/refinement/run.py](../../haplotype_reconstruction/science/assembly/refinement/run.py), [stages/assembly/refinement.py](../../haplotype_reconstruction/stages/assembly/refinement.py), [stages/assembly/final.py](../../haplotype_reconstruction/stages/assembly/final.py).
+
+Parameters by name: none (`CENTRED_FLOOR`, `DEFAULT_RESET_RATE`, `MAP_PROBABILITY_FLOOR`). Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+
+Cost and scope: pi+ is O(S n K^2 / 2) per pass over S samples and n informative sites, the order of one evaluation of F on X+; join births and stripped join deaths evaluate only the focal row in one pass, while panel-wide calls (unstripped join deaths, deletion-bound self-gate and refinement absent-row chunks) run in `ceil(T / strip_size)` passes (one pass whenever `T <= strip_size`, at most O(S n K^3) when stripped at large K and L). Accumulation is O(S n K_a) and the shared mosaic Viterbi is O(L K_a) per tested row. Only decisions the path-code test accepts run the gate, concurrent callers share an internal lock and cache, and results are cached per span, panel and alternative. Memory: checkpointed per-worker traceback (`CHECKPOINT_STEP` stride) plus capped sample-batch (`_BATCH_BUF_BUDGET`) and accumulation-strip (`_ACCUM_BUDGET_BYTES`) buffers keep `working_bytes` bounded (monotonic in K and under 1 GiB even at K = 30, L = 10^6 sites and 76 threads); join batch and refinement component memory estimates include it for their threads. Linear in sites, at most cubic in K (K = 30 included).
 
 <!-- named mechanism anchors -->
 

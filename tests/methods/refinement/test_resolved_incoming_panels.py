@@ -23,7 +23,7 @@ def test_equal_join_starts_reconverge_to_the_observed_founder_rows(crossed_middl
         panels=(true_rows, crossed), unresolved_search=False,
     ),)
     fixture.component = replace(fixture.component, rows=crossed)
-    chosen, result = builders.refine(fixture, branches=10, cost_scale=0.02, incoming=incoming)
+    chosen, result = builders.refine(fixture, branches=10, incoming=incoming)
     assert_array_equal(chosen.rows, true_rows)
     assert result.founders_before == result.founders == 3
     assert result.branch_evaluations + result.branch_replays >= 2

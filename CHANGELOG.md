@@ -1,6 +1,44 @@
 # Changelog
 
-## 4.36.0 (unreleased)
+## 4.37.0 (9 December 2026)
+
+4.37 replaces assembly's effective-carrier founder count rule with discovery's two-part path code (`AJ30`) paired with a copying-model founder gate (`AJ37`), removing the declared count constants (`min_effective_carriers`, `min_carrier_gap`):
+- **Assembly founder count from the path code and copying-model founder gate (E-count: AJ30 + AJ37).**
+  - Assembly's joins and refinement count steps previously required an extra founder row to add a declared number of effective carriers (`min_effective_carriers`, `min_carrier_gap`). They now use discovery's two-part path code (`AJ30`, `science/assembly/count_rule/criterion.py`) paired with a copying-model founder gate (`AJ37`, `science/assembly/count_rule/founder_gate.py`), with zero declared count thresholds and exact scaling through `K = 30`.
+  - **Founder gate (`AJ37`).** Tests whether an extra row's carriers provide real haplotype evidence beyond the best shared copying-model mosaic through the remaining `K − 1` rows under a non-LOH allelic-dropout null (`H0_dropout`), rejecting both multi-crossover recombinants and hemizygous deletion shadows (`40/Mb` deletions + ref-bias) that defeated the earlier single-crossover draft. The `@kernel` `mosaic_evidence_components` computes `(G_free, sw1)` with bitwise REF/ALT symmetry, checkpointed traceback (`CHECKPOINT_STEP = 256`), and monotonic bounded working memory (`< 1 GiB` through `K = 31`, `L = 1M`, `w = 76`).
+  - **Refinement and join integration (`science/assembly/refinement/count.py`, `science/assembly/join/count_step.py`, `science/assembly/join/search.py`).** Single-row `join_birth` and stripped `join_death` test the candidate row via a single `pi+` self-evidence pass; re-linked multi-row refinement comparisons (`len(absent) >= 2` passing `bound_skips(X+, C_K)`) sum positive `G_free` across absent rows and include the shared mosaic's own genetic-map switch cost `sw1` once (`sum_pos(G_free + sw1) > C_K`) on `L2+`/terminal `L1`, while preserving the larger panel across intermediate `L1` spans (`preserve_self_gate`, passed identically in `stages/assembly/refinement.py` and `stages/assembly/final.py` so checkpoint derivations match on resume). `FounderGate` serializes concurrent cache/kernel access with an internal `RLock`; `JoinFounderGate` calls `claim()` before kernel entry; the birth bound screen carries sample-count float slack.
+  - **Records & docs.** `CountCriterionParameters` drops `min_effective_carriers` and `min_carrier_gap`; assembly count records carry the path-code margin and gate decision; [Assembly](docs/methods/assembly.md#aj37), [Refinement](docs/methods/refinement.md#rc10), and generated kernel/parameter/record references updated.
+- **Release benchmark against 4.36 (5 standing simulated arms + 3 stress arms + real TroMau; tables below).**
+  - **Founder count accuracy:** **48/48 simulated contigs exact `K`** across all standing and stress arms, including exact `30/30` distinct truth founders on both 8 Mb contigs of `K = 30` (165 samples, `40/Mb` deletions + full artefacts + inversions).
+  - **Standing 5-arm totals** (`tc3`, `d3p_f0`, `adq`, `bc8`, `famhsd`): founder allele errors `116,168 → 99,401` (**−14.4 %** vs 4.36, **−15.1 %** vs 4.35); correct parent edges `468 → 471` (**+3** net; extra edges `1 → 1`); sample genotype errors `119,905 → 119,997` (`+0.08 %`, `−0.79 %` vs 4.35); phase switch errors `195 (22 long) → 229 (22 long)` (`251 (22 long)` in 4.35).
+  - Fixes 4.36's `tc3` `c2` chimeric blowup (`20,065 → 4,183` errors, restoring all 6 lost parent edges `118 → 124` and cutting switches `56 → 32`) and avoids draft E-count's `adq chr20` founder exchange (`chr20` `732` errors; `adq` edges `34 → 35`).
+- **TroMau real data (no truth).**
+  - All 22/22 autosomes assembled as single components; founder counts `{7: 3 (chr8, chr11, chr15), 8: 17, 9: 2 (chr10, chr14)}` (total 175) — restores all four 4.36 count drifts (`chr1`, `chr3`, `chr5`, `chr7`) to 8, moves `chr13` `9 → 8` and `chr8` `8 → 7`.
+  - Tier B pedigree resolves **116/116 samples (`0` unresolved)**, releasing **70 parent edges** (`+5 / −0` vs 4.36, `+4 / −0` vs 4.34/4.35: `68` zero-, `26` one-, `22` two-observed-parent calls; `0/59` withheld by sibling guard; `0` DAG conflicts).
+  - Heterozygotes phased `96.40 %` (`95,413,252 / 98,981,296`, up from `96.29 %` in 4.36 and `96.15 %` in 4.35); crossovers `883` over `70` meioses/chr (`1,516.6 cM`; `11` flagged structural junctions); `11,899` painted switches; `7,691` refit allele changes (down from `8,332` in 4.36).
+- **Known limits.**
+  - On `famhsd` (`chr2:12–13 Mb`), truth founders `T2` (4 carriers) and `T5` differ at 175 of 8,124 sites (2.1 %); an ambiguous `L1` drop (`6 → 5`) in one 250 kb tile led `L2` to place a 0.95 Mb copy of `T3` in row 2, withholding parent `G0_B` on `F1_1` and `F1_9` (`98 → 94` Tier B edges, `0` false edges; switches `115 → 173`) while `famhsd` total founder errors still fell `6,260 → 5,781` (`−7.7 %`).
+- **Validation.** Full unified test suite `tests/run_suite.py`: **3,566 passed, 0 failed** across all 10 shared pipeline builds (including full REF/ALT `swap`, `equiv_resume`, `equiv_scatter`, `equiv_cores2`, `equiv_serial`). Documentation check: 54 pages, 0 errors, 0 warnings. Two-round adversarial code review: 0 BLOCKER, 0 MAJOR (fixed concurrent `FounderGate._lock` + `JoinFounderGate.claim()`, single-row `join_birth`/stripped `join_death`, monotonic `working_bytes`, sum slack, bitwise REF/ALT symmetry, and `preserve_self_gate` checkpoint derivation parity).
+
+### Standing designs against 4.36
+
+| Design | Founder allele errors | Sample genotype errors | Genotypes released (%) | Phased share (%) | Phase switch errors (long) | Correct parent edges (missing) |
+|---|---|---|---|---|---|---|
+| Clean long-read half-sib control (`famhsd`) | 6,260 → 5,781 | 10,947 → 11,016 | 99.46 → 99.46 | 99.76 → 99.75 | 115 (4) → 173 (4) | 98 (0) → 94 (4) |
+| Realistic long reads, structure, artefacts; no foreign (`d3p_f0`) | 74,035 → 74,098 | 4,151 → 4,172 | 98.86 → 98.86 | 99.61 → 99.61 | 10 (6) → 10 (6) | 98 (0) → 98 (0) |
+| Long reads with 1 % foreign reads, QC on (`adq`) | 10,113 → 9,472 | 92,930 → 92,807 | 95.68 → 95.58 | 97.62 → 97.13 | 12 (12) → 12 (12) | 34 (64) → 35 (63) |
+| Clean short-read backcross control (`bc8`) | 567 → 601 | 4,036 → 4,062 | 99.44 → 99.45 | 98.86 → 98.86 | 2 (0) → 2 (0) | 120 (0) → 120 (0) |
+| Realistic short-read TroMau-like cross, seed 3 (`tc3`) | 25,193 → 9,449 | 7,841 → 7,940 | 98.12 → 98.13 | 99.93 → 99.94 | 56 (0) → 32 (0) | 118 (6) → 124 (0) |
+
+### Stress designs against 4.36
+
+| Design | Contigs exact `K` | Founder allele errors | Sample genotype errors | Genotypes released (%) | Phased share (%) | Phase switch errors (long) |
+|---|---:|---|---|---|---|---|
+| Realistic short-read low-material F3, seed 2 (`f3c2`) | 3/3 (6/6) | 123,744 → 133,990 | 7,972 → 7,751 | 98.31 → 98.29 | 99.92 → 99.90 | 68 (1) → 11 (1) |
+| Realistic short-read low-material F3, seed 4 (`f3c4`) | 3/3 (6/6) | 43,579 → 86,927 | 5,817 → 5,825 | 98.42 → 98.43 | 99.93 → 99.93 | 25 (20) → 57 (19) |
+| Short reads, 30 founder haplotypes, 165 samples, 2×8 Mb (`k30`) | 2/2 (30/30) | 8,102 | 4,328 | 85.60 | 99.49 | 14 (0) |
+
+## 4.36.0 (7 December 2026)
 
 4.36 publishes the painting's calls at the one error budget beside the evidence release that later stages read (F-paint), lets the contamination screen, the founder refit, the pedigree's label errors and the family phase's site errors and local-phase withholding read the painting's label posterior (posterior readers), publishes the founder refit's calls it cannot identify as unknown (F-inter), drops the declared departure from the phase-set statistic (F-set), phases a parentless sample relative to its children's frame (F-misc), estimates the unexplained copy's mass per contig from discovery's own fits (D-proc), and calibrates local selection's posterior where assembly reads it (search calibration):
 - **Painting calls published at the one error budget (F-paint).**

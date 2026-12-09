@@ -92,7 +92,6 @@ Source: [haplotype_reconstruction/science/assembly/count_rule/parameters.py](../
 |---|---|---|---|
 | `bootstrap_resamples` | `2000` | replicates | Use 2000 sample bootstrap replicates for count-decision ambiguity intervals. |
 | `bootstrap_level` | `0.95` | probability | Central bootstrap interval probability 0.95 for the count margin. |
-| `near_identity` | `0.01` | mismatch fraction | The join treats paths with called-site mismatch rate at most 0.01 as the same sequence. |
 | `shadow_combinations` | `2048` | configurations | For a passing total test, evaluate complete nearest-row shadow families through 2048 configurations; larger families retain the conventional incumbent and are flagged. |
 ## science.assembly.count_rule.parameters
 
@@ -102,8 +101,7 @@ Source: [haplotype_reconstruction/science/assembly/count_rule/parameters.py](../
 |---|---|---|---|
 | `COUNT_BACKSTOP_BASE` | `50` | See model | Report the count-change backstop at base + per-row times the largest input founder count. |
 | `COUNT_BACKSTOP_PER_ROW` | `10` | See model | Settings of the pipeline's one founder-count rule (the assembly join and founder refinement). |
-| `TOP_SAMPLES` | `5` | See model | Diagnostic sample ranks and the site-count normaliser in the founder cost. |
-| `REFERENCE_SITES` | `200.0` | See model | Settings of the pipeline's one founder-count rule (the assembly join and founder refinement). |
+| `TOP_SAMPLES` | `5` | See model | Diagnostic sample ranks of a count test. |
 | `BIRTH_SETS` | `4` | See model | AJ23: cost-only number of distinct path-set birth-bound caches. |
 ## science.assembly.parameters — LinkerParameters
 
@@ -141,11 +139,10 @@ Source: [haplotype_reconstruction/science/assembly/parameters.py](../../haplotyp
 | `minimum_levels` | `4` | levels | Run at least 4 reducing levels before the all-phase-breaks stopping condition applies. |
 | `min_boundary_informative_samples` | `4` | samples | A boundary with fewer than 4 informative samples on both sides is a phase break. |
 | `recombination_tolerance` | `0.5` | expected ancestry changes per homologue | Transitions at levels >= 2 skip components holding at most half an expected ancestry change (copying rate x Morgans). A search limit; with the copying rate at 2 in place of the former fixed scale of 3, founder allele errors of four known-truth designs moved by +0.18 % in single paired runs (lab429, release 4.29). |
-| `cost_scale` | `0.5` | dimensionless | Multiplier 0.5 in founder cost: scale times mean sites/200 times informative samples times blocks. |
 | `read_classes` | `3` | classes | Three classes (reads of homologue 1 only, of both, of homologue 2 only) commit the chimeric-join repairs of the long-read truth designs; more classes cost as their square; 1 switches the move off. On by default since release 4.29: with the copying process's own switch costs the site-independent objective accepts some joins that most of the cohort contradicts (a junction carried by 11 homologues against 24), and this move, which carries a sample's reads across sites, undoes them on the known-truth designs. Its acceptance rule is an empirical hurdle, and from the true panel of one simulated chromosome it committed a wrong exchange across a high-recombination chromosome end (release 4.28). |
 | `linker` | `LinkerParameters()` | parameter record | Default transition-model and EM settings for the linking proxies. |
 | `join` | `JoinParameters()` | parameter record | Default endpoint-beam and certified panel-search settings. |
-| `count_rule` | `CountRuleParameters()` | parameter record | Default effective-carrier and sequence-shadow founder-count settings. |
+| `count_rule` | `CountRuleParameters()` | parameter record | Default path-code and sequence-shadow founder-count settings. |
 | `refinement` | `RefinementParameters()` | parameter record | Default founder-refinement settings used between hierarchy levels. |
 ## science.assembly.parameters
 

@@ -1,8 +1,8 @@
-"""AJ32: row geometry (private cells, nearest rows, near identity, novelty).
+"""AJ32: row geometry (private cells, nearest rows, novelty).
 
 Integer Hamming distances over sites called in both rows (-1 = no call); a cell is private when no other path uses
 that row at that block; nearest rows are all equally nearest covered rows (the lowest normally, the highest under
-reversal); near identity is inclusive; a novel path has a private cell and no other path within near_identity.
+reversal); a novel path has a private cell.
 References below are plain Python over tiny random panels.
 """
 
@@ -68,50 +68,16 @@ def test_uncalled_sites_never_separate_rows_and_cache_is_keyed_by_cover():
     assert g.nearest_options(0, 0, (2, 3)) == (2,)
 
 
-@pytest.mark.parametrize("seed", range(4))
-def test_span_mismatch_is_the_called_site_rate_and_near_identity_is_inclusive(seed):
-    rng = np.random.default_rng(30 + seed)
-    calls = random_calls(rng)
-    g = geometry.RowGeometry(calls)
-    p, q = tuple(rng.integers(0, 5, 3).tolist()), tuple(rng.integers(0, 5, 3).tolist())
-    mismatch = called = 0
-    for b in range(3):
-        m, n = distance(calls[b][p[b]], calls[b][q[b]])
-        mismatch, called = mismatch + m, called + n
-    rate = mismatch / called if called else 0.0
-    assert g.span_mismatch(p, q) == rate  # a ratio of the same two integers: equal by construction
-    assert g.near_identical(p, [q], rate + 0.005)
-    if rate > 0:
-        assert not g.near_identical(p, [q], rate / 2)
-
-
-def test_near_identity_includes_an_exact_binary_fraction():
-    calls = [np.array([[0, 0, 0, 0], [0, 0, 0, 1]], np.int8)]
-    geometry_by_row = geometry.RowGeometry(calls)
-    assert geometry_by_row.near_identical((0,), [(1,)], 0.25)
-
-
-def test_span_mismatch_without_shared_calls_is_zero():
-    calls = [np.array([[0, -1], [-1, 1]], np.int8)]
-    assert geometry.RowGeometry(calls).span_mismatch((0,), (1,)) == 0.0
-
-
-def test_novel_paths_need_a_private_cell_and_distance_beyond_near_identity():
-    calls = [
-        np.array([[0] * 10, [1] * 10, [0] * 9 + [1]], np.int8),  # rows 0 and 2 differ at 1 of 10 sites
-        np.array([[0] * 10, [1] * 10], np.int8),
-    ]
-    g = geometry.RowGeometry(calls)
+def test_novel_paths_need_a_private_cell_and_nothing_else():
     panel = [(0, 0), (1, 1), (0, 1)]  # path 2 = row 0 then row 1: a pure mosaic of paths 0 and 1
-    assert geometry.novel_paths(panel, g, 0.01).tolist() == [True, True, False]
-    # Path (2, 0) differs from (0, 0) at 1 of 20 called sites (rate 0.05): novel at 0.01, near-identical at 0.05.
+    assert geometry.novel_paths(panel).tolist() == [True, True, False]
+    # Path (2, 0) owns one cell (row 2 at block 0), however close row 2 is to row 0: it is novel, and the count rule
+    # decides it on the sequence its few differing sites carry.
     near = [(0, 0), (1, 1), (2, 0)]
-    assert geometry.novel_paths(near, g, 0.01).tolist() == [True, True, True]
-    assert geometry.novel_paths(near, g, 0.05).tolist() == [False, True, False]
+    assert geometry.novel_paths(near).tolist() == [True, True, True]
     cover = geometry.covered_rows(np.asarray([(0, 0), (1, 1)]))
-    assert not geometry.has_novelty((0, 1), [(0, 0), (1, 1)], cover, g, 0.01)  # every cell covered
-    assert geometry.has_novelty((2, 0), [(0, 0), (1, 1)], cover, g, 0.01)
-    assert not geometry.has_novelty((2, 0), [(0, 0), (1, 1)], cover, g, 0.05)
+    assert not geometry.has_novelty((0, 1), cover)  # every cell covered
+    assert geometry.has_novelty((2, 0), cover)
 
 
 @pytest.mark.parametrize("seed", range(4))

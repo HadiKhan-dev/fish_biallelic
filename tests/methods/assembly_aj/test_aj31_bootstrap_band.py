@@ -20,9 +20,12 @@ from haplotype_reconstruction.science.assembly.join.count_step import PendingDec
 pytestmark = pytest.mark.method_unit("aj31")
 
 CONFIG = CountRuleParameters(bootstrap_resamples=400, bootstrap_level=0.9)
-# Percentiles of float64 margins built from the same draws: 1e-10 absolute (margins are O(1-100) in units of c)
-# is far above summation-order drift and far below any band edge a test depends on.
+# Percentiles of float64 margins built from the same draws: 1e-10 absolute (margins are O(1-100) nats) is far above
+# summation-order drift and far below any band edge a test depends on.
 ATOL = 1e-10
+# Code terms of a decision (C, t in nats); CountCost is the criterion's own record, built directly here.
+COST = criterion.CountCost(3, 1.5, 0.05)
+OTHER = criterion.CountCost(4, 1.0, 0.02)
 
 
 def reference_seed(key):
@@ -34,13 +37,9 @@ def reference_band(larger, smaller, shadow, cost, key, resamples, level):
     samples = len(larger)
     index = np.random.default_rng(reference_seed(key)).integers(0, samples, size=(resamples, samples))
     values = []
-    for differences in (larger - smaller, larger - shadow):
+    for differences, start in ((larger - smaller, cost.start), (larger - shadow, 0.0)):
         draws = differences[index]
-        positive = np.maximum(draws, 0.0)
-        mass = positive.sum(axis=1)
-        square = (positive**2).sum(axis=1)
-        neff = np.where(square > 0, mass**2 / np.where(square > 0, square, 1.0), 0.0)
-        values.append(draws.sum(axis=1) / cost - neff / (2.0 * samples))
+        values.append(draws.sum(axis=1) - samples * start - cost.threshold)
     combined = np.minimum(*values)
     tail = (1.0 - level) / 2.0
     return tuple(np.quantile(combined, [tail, 1.0 - tail]))
@@ -58,17 +57,17 @@ def scores(seed, samples=40, gain=0.15, sequence=0.1):
 def test_band_follows_the_keyed_stream_and_percentiles(seed):
     larger, smaller, shadow = scores(seed)
     key = ["join_count", "addition", [[0, 1], [1, 2]], seed]
-    decision = criterion.decide(larger, smaller, shadow, 1.5, kind="addition", config=CONFIG, seed_key=key)
+    decision = criterion.decide(larger, smaller, shadow, COST, kind="addition", config=CONFIG, seed_key=key)
     assert decision.seed == reference_seed(key)
-    assert_allclose(decision.band, reference_band(larger, smaller, shadow, 1.5, key, 400, 0.9), atol=ATOL, rtol=0)
+    assert_allclose(decision.band, reference_band(larger, smaller, shadow, COST, key, 400, 0.9), atol=ATOL, rtol=0)
     assert decision.ambiguous == (decision.band[0] < 0.0 < decision.band[1])
 
 
 def test_same_key_gives_the_same_band_and_another_key_another_stream():
     larger, smaller, shadow = scores(11)
-    first = criterion.decide(larger, smaller, shadow, 1.0, kind="deletion", config=CONFIG, seed_key=("a", 1))
-    again = criterion.decide(larger, smaller, shadow, 1.0, kind="deletion", config=CONFIG, seed_key=("a", 1))
-    other = criterion.decide(larger, smaller, shadow, 1.0, kind="deletion", config=CONFIG, seed_key=("a", 2))
+    first = criterion.decide(larger, smaller, shadow, OTHER, kind="deletion", config=CONFIG, seed_key=("a", 1))
+    again = criterion.decide(larger, smaller, shadow, OTHER, kind="deletion", config=CONFIG, seed_key=("a", 1))
+    other = criterion.decide(larger, smaller, shadow, OTHER, kind="deletion", config=CONFIG, seed_key=("a", 2))
     # Identical inputs and stream: the same float operations, equal by construction.
     assert first.band == again.band and first.seed == again.seed
     assert other.seed != first.seed and other.band != first.band
@@ -80,13 +79,13 @@ def test_ambiguity_is_strict_interior():
     # A clearly supported addition: every resample keeps a positive margin, so the band excludes zero.
     samples = 30
     larger = np.full(samples, 5.0)
-    decision = criterion.decide(larger, np.zeros(samples), np.zeros(samples), 1.0, kind="addition", config=CONFIG,
+    decision = criterion.decide(larger, np.zeros(samples), np.zeros(samples), OTHER, kind="addition", config=CONFIG,
                                 seed_key=0)
     assert decision.band[0] > 0.0 and not decision.ambiguous
-    # A balanced null gain (+1 in half the samples, -1 in the rest): resampled sums spread over about +-6 around
-    # zero, i.e. +-12 margin units at c = 0.5, against a centre of -1/4, so the band straddles zero.
+    # A balanced null gain (+1 in half the samples, -1 in the rest): resampled sums spread over about +-6 nats around
+    # zero against a centre of -(C + S t) = -1.8, so the band straddles zero.
     d = np.where(np.arange(40) % 2 == 0, 1.0, -1.0)
-    near = criterion.decide(d, np.zeros(40), np.zeros(40), 0.5, kind="addition", config=CONFIG, seed_key=0)
+    near = criterion.decide(d, np.zeros(40), np.zeros(40), OTHER, kind="addition", config=CONFIG, seed_key=0)
     assert near.band[0] < 0.0 < near.band[1] and near.ambiguous
 
 
@@ -96,10 +95,10 @@ def test_shadow_family_shares_draws_and_reuses_identical_vectors(seed):
     rng = np.random.default_rng(seed)
     shadows = [larger - rng.normal(0.1, 0.5, len(larger)) for _ in range(3)]
     key = ("join_count", "deletion", seed)
-    family = criterion.ShadowDecisionFamily(larger, smaller, 1.2, kind="deletion", config=CONFIG, seed_key=key)
+    family = criterion.ShadowDecisionFamily(larger, smaller, COST, kind="deletion", config=CONFIG, seed_key=key)
     for shadow in shadows:
         shared = family.decide(shadow)
-        alone = criterion.decide(larger, smaller, shadow, 1.2, kind="deletion", config=CONFIG, seed_key=key)
+        alone = criterion.decide(larger, smaller, shadow, COST, kind="deletion", config=CONFIG, seed_key=key)
         assert shared.accept_larger == alone.accept_larger and shared.seed == alone.seed
         assert_allclose(shared.band, alone.band, atol=ATOL, rtol=0)
         assert_allclose(shared.margin, alone.margin, rtol=1e-9)
@@ -110,21 +109,22 @@ def test_shadow_family_shares_draws_and_reuses_identical_vectors(seed):
 def test_pending_decision_resolves_to_the_reference_decision_lazily():
     larger, smaller, shadow = scores(5)
     seed_panel = [(1, 0), (0, 2)]
-    total = criterion._test(larger - smaller, 1.0, len(larger))
-    sequence = criterion._test(larger - shadow, 1.0, len(larger))
+    total = criterion._test(larger - smaller, OTHER, True)
+    sequence = criterion._test(larger - shadow, OTHER, False)
     pending = PendingDecision(
         "addition",
         bool(total.passes and sequence.passes),
         min(total.margin, sequence.margin),
         total,
         sequence,
+        OTHER,
         (larger, smaller, shadow, tuple(seed_panel), None),
     )
-    reference = criterion.decide(larger, smaller, shadow, 1.0, kind="addition", config=CONFIG,
+    reference = criterion.decide(larger, smaller, shadow, OTHER, kind="addition", config=CONFIG,
                                  seed_key=("join_count", "addition", sorted(seed_panel)))
-    resolved = pending.resolve(1.0, CONFIG)
+    resolved = pending.resolve(CONFIG)
     assert resolved == reference  # same inputs and the same keyed stream: equal by construction
-    assert pending.resolve(1.0, CONFIG) is resolved  # resolved once; later reads see the same record
+    assert pending.resolve(CONFIG) is resolved  # resolved once; later reads see the same record
     withheld = pending.withheld()
     assert not withheld.accept_larger
-    assert withheld.resolve(1.0, CONFIG).band == resolved.band  # withholding never changes the band
+    assert withheld.resolve(CONFIG).band == resolved.band  # withholding never changes the band

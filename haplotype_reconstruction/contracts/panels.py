@@ -118,7 +118,7 @@ class CountStepDecision:
     founders: panel size K when the round ran (the incumbent's founder count).
     accept_larger: True keeps the larger panel (deletion rejected / addition accepted).
     skipped_by_bound: the round was decided by an optimistic bound without refits.
-    margin: min(m_d, m_q) of the effective-carrier test in units of the per-founder cost
+    margin: min(m_d, m_q) of the path-code test in nats (assembly count_rule.criterion)
         (None when skipped by a bound).
     band: bootstrap percentile interval of that margin (None when skipped by a bound).
     ambiguous: the band contains zero in its interior.
@@ -128,8 +128,8 @@ class CountStepDecision:
     founders: int = record_field("call", axes=(), units="1", dtype="int")
     accept_larger: bool = record_field("call", axes=(), units="1", dtype="bool")
     skipped_by_bound: bool = record_field("call", axes=(), units="1", dtype="bool")
-    margin: float | None = record_field("call", axes=(), units="1", dtype="float | None")
-    band: tuple[float, float] | None = record_field("call", axes=(), units="1", dtype="tuple[float, float] | None")
+    margin: float | None = record_field("call", axes=(), units="nats", dtype="float | None")
+    band: tuple[float, float] | None = record_field("call", axes=(), units="nats", dtype="tuple[float, float] | None")
     ambiguous: bool = record_field("call", axes=(), units="1", dtype="bool")
 
 

@@ -160,7 +160,9 @@ def view(task, index):
     [
         (((0, 1), (2, 1)), True),  # alias rows
         (((0, 1), (3, 1)), False),  # one kept usable inference cell
-        (((0, 1), (4, 1)), True),  # a cell outside the common usable sites
+        # A cell outside the common usable sites is a call the count rule's founder gate reads at a kept site (aj37):
+        # the branches search apart.
+        (((0, 1), (4, 1)), False),
         (((0, 1), (5, 1)), True),  # a released fill only
         (((0, 2), (0, 0)), False),  # which founders share a prepared row (a shared unknown allele)
     ],

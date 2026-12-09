@@ -12,12 +12,14 @@ of the others: its sequence part q is exactly zero.
 Distances are measured on the pre-fill inference calls, the calls every likelihood of the join and
 of founder refinement reads (-1 at a completion fill and at every not-kept site). A completion fill
 is a published call that no likelihood sees, so it never makes two rows differ or agree here: the
-nearest rows, shadows and near-identity tests see exactly the alleles the scores they feed see.
+nearest rows and shadows see exactly the alleles the scores they feed see. A path close to another owns the
+sequence of its private cells; the count rule's sequence test prices it (a near-duplicate's few differing sites
+must pay a founder's whole path code), so no near-identity rate is declared.
 
 Owns: row distances, nearest shadows and completeness accounting.
 Must not: read files, environment, live memory or clocks, or emit logs/warnings.
 Method: docs/methods/assembly.md#aj32.
-Invariant: Near identity is inclusive; evaluated completeness is distinct from fitting the enumeration budget.
+Invariant: evaluated completeness is distinct from fitting the enumeration budget.
 """
 
 from __future__ import annotations
@@ -32,15 +34,13 @@ class RowGeometry:
 
     ``calls``: per block, int8[K_b, L_b] alleles of its rows (-1 = no call).
     nearest(b, r, covered): sigma_b(r), the covered row nearest to r (Hamming over sites called in
-    both; ties to the lowest row, or highest under reversal). span_mismatch(p, g): the called-site
-    mismatch rate of two paths over the batch's span.
+    both; ties to the lowest row, or highest under reversal).
     """
 
     def __init__(self, calls: Sequence[np.ndarray], *, reverse: bool = False):
         self.reverse = reverse
         self.calls = [np.asarray(value, dtype=np.int8) for value in calls]
         self._nearest_options: dict[tuple[int, int, tuple[int, ...]], tuple[int, ...]] = {}
-        self._pairs: dict[tuple[int, int, int], tuple[int, int]] = {}
 
     @classmethod
     def from_panels(cls, panels, *, reverse: bool = False) -> RowGeometry:
@@ -64,29 +64,6 @@ class RowGeometry:
             found = tuple(int(covered[i]) for i in np.flatnonzero(distance == distance.min()))
             self._nearest_options[key] = found
         return found
-
-    def _pair(self, block, first, second):
-        key = (block, first, second) if first <= second else (block, second, first)
-        found = self._pairs.get(key)
-        if found is None:
-            a, c = self.calls[block][first], self.calls[block][second]
-            both = (a >= 0) & (c >= 0)
-            found = (int(((a != c) & both).sum()), int(both.sum()))
-            self._pairs[key] = found
-        return found
-
-    def span_mismatch(self, path, other) -> float:
-        """Called-site mismatch rate of two paths over the span (0 when no site is called in both)."""
-        mismatch = called = 0
-        for block, (first, second) in enumerate(zip(path, other, strict=False)):
-            m, n = self._pair(block, int(first), int(second))
-            mismatch += m
-            called += n
-        return mismatch / called if called else 0.0
-
-    def near_identical(self, path, others, threshold: float) -> bool:
-        """True iff some other path is within ``threshold`` mismatch rate over the span."""
-        return any(self.span_mismatch(path, other) <= threshold for other in others)
 
 
 def covered_rows(rows) -> list[tuple[int, ...]]:
@@ -118,26 +95,15 @@ def shadow_path(path, smaller_cover, geometry: RowGeometry):
     return tuple(result), lost
 
 
-def novel_paths(panel, geometry: RowGeometry, near_identity: float) -> np.ndarray:
-    """novel[i]: path i owns sequence the other paths lack: a private cell, and no other path within
-    ``near_identity`` of it over the span. A path without it has q = 0 (a pure mosaic or a
-    near-duplicate): never added, deleted first, never the result of a same-count move (the join's
-    rule; founder refinement uses private cells only)."""
-    rows = np.asarray(panel, dtype=np.int64)
-    private = private_mask(rows).any(axis=1)
-    novel = private.copy()
-    for i in np.flatnonzero(private).tolist():
-        others = [path for j, path in enumerate(panel) if j != i]
-        if geometry.near_identical(panel[i], others, near_identity):
-            novel[i] = False
-    return novel
+def novel_paths(panel) -> np.ndarray:
+    """novel[i]: path i owns sequence the other paths lack (a private cell). A path without one is a pure
+    mosaic of the others (q = 0): never added, deleted first, never the result of a same-count move."""
+    return private_mask(np.asarray(panel, dtype=np.int64)).any(axis=1)
 
 
-def has_novelty(path, others, cover, geometry: RowGeometry, near_identity: float) -> bool:
-    """A candidate path owns sequence a panel (``cover`` = its covered rows) lacks."""
-    if not any(row not in cover[b] for b, row in enumerate(path)):
-        return False
-    return not geometry.near_identical(path, others, near_identity)
+def has_novelty(path, cover) -> bool:
+    """A candidate path owns a cell the panel (``cover`` = its covered rows per block) lacks."""
+    return any(row not in cover[b] for b, row in enumerate(path))
 
 
 def shadow_choices(path, smaller_cover, geometry: RowGeometry):

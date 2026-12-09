@@ -99,7 +99,6 @@ def join_settings(
         parameters.linker,
         parameters.join,
         parameters.count_rule,
-        parameters.cost_scale,
         parameters.recombination_tolerance,
         level == 1,
         genetic_map,

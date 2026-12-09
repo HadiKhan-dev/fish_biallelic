@@ -5,12 +5,11 @@ Tier 1 is the bounded sweep: conditional fixed-painting gains and the other prop
 (:mod:`.proposals`) rank same-count edits, and the best improving panel among the top
 ``full_scores_per_kind`` proposals of each kind is accepted after an exact score (a proposal
 replacing one path is scored only on the samples its two-region bound leaves open; elsewhere its
-value is V(P minus f) exactly). At every tier-1 stall the count step (:mod:`.count_step`, the
-pipeline's effective-carrier rule on the total gain and its sequence part) decides one death
-(after deleting every path without sequence of its own) or else one birth. Once the count step is
-quiescent, tier 2 bounds every same-count move of an explicit K-scaled neighbourhood
-(:mod:`.certify`, :mod:`.moves`) and scores the survivors exactly (one-path moves only on the
-samples their bound leaves open); an improving move returns the search to tier 1. A same-count
+value is V(P minus f) exactly). At every tier-1 stall the count step (:mod:`.count_step`, the pipeline's founder
+path-code and founder-gate rule on the total gain and its sequence part) decides one death (after deleting every path
+without sequence of its own) or else one birth. Once the count step is quiescent, tier 2 bounds every same-count move
+of an explicit K-scaled neighbourhood (:mod:`.certify`, :mod:`.moves`) and scores the survivors exactly (one-path
+moves only on the samples their bound leaves open); an improving move returns the search to tier 1. A same-count
 move must leave every changed path a private cell. At a panel certified for both, the
 duplicate-seed births run (a copy of every selected founder when chimera-trap indicators
 are present, refitted concurrently) and then a pool-saturation step re-runs the endpoint beam with doubled quotas
@@ -78,6 +77,7 @@ from .beam import CartesianBeamFamily
 from .certify import PanelForwards
 from .count_step import (
     CountStep,
+    JoinFounderGate,
     apply_same_count,
     count_step,
     final_census,
@@ -112,6 +112,7 @@ from .state import DEFAULT_TIE_SETTINGS, Panel, PanelKey, Path, search_tie_polic
 if TYPE_CHECKING:
     from haplotype_reconstruction.contracts.assembly import JoinInputs, ReleaseFamily
 
+    from ..count_rule.founder_gate import FounderGate
     from ..count_rule.parameters import CountRuleParameters
     from ..parameters import JoinParameters
     from .emissions import EmissionLayout
@@ -186,14 +187,15 @@ def _materialize(description, selected, candidates):
     return [tuple(path) for path in result]
 
 
-def _admissible(old, new, geometry, near_identity, exempt=frozenset()):
+def _admissible(old, new, exempt=frozenset()):
     """A same-count move keeps k distinct paths, and every changed path owns sequence.
 
-    A changed path must keep a private cell and stay farther than the near-identity tolerance
-    from every other path; otherwise it would be a pure mosaic or a near-duplicate (q = 0), which
+    A changed path must keep a private cell; otherwise it would be a pure mosaic (q = 0), which
     the count rule deletes, so the move would turn a justified path into a deletion the count
-    rule never decided. ``exempt`` slots (a seed and its copy during their refit) may duplicate
-    each other or lack novelty; their panel is settled by the count rule afterwards.
+    rule never decided. A path near-identical to another stays admissible: its few differing
+    sites must pay its code at the next count decision. ``exempt`` slots (a seed and its copy
+    during their refit) may duplicate each other or lack novelty; their panel is settled by the
+    count rule afterwards.
     """
     if len(new) != len(old):
         return False
@@ -206,8 +208,7 @@ def _admissible(old, new, geometry, near_identity, exempt=frozenset()):
     for i in checked:
         if not private[i].any():
             return False
-        others = [path for j, path in enumerate(new) if j != i]
-        if new[i] in others or geometry.near_identical(new[i], others, near_identity):
+        if new[i] in new[:i] + new[i + 1 :]:
             return False
     return True
 
@@ -299,13 +300,12 @@ _UNSAVED = frozenset(
         "initial_family",
         "penalty",
         "sites_per_bin",
-        "cost",
+        "code",
         "layout",
         "total_bins",
         "block_offsets",
         "block_sizes",
         "geometry",
-        "near_identity",
         "counter",
         "_evaluations_lock",
         "original_pool",
@@ -334,16 +334,15 @@ _COUNT_STEP_UNSAVED = frozenset(
         "total_bins",
         "offsets",
         "penalty",
-        "cost",
+        "code",
         "samples",
-        "threshold",
         "geometry",
         "config",
-        "near_identity",
         "score",
         "_counts",
         "tie_counter",
         "label",
+        "admits",
     }
 )
 
@@ -398,7 +397,8 @@ class PanelSearch:
         *,
         config: JoinParameters,
         count_rule_config: CountRuleParameters,
-        cost_scale: float,
+        founder_code: count_criterion.FounderCode,
+        founder_gate: FounderGate | None = None,
         claim_threads: Callable[[], int] | None = None,
         map_tasks: Callable[[Callable, list, int], list] | None = None,
         label: str | None = None,
@@ -456,7 +456,8 @@ class PanelSearch:
         # the batch-length factor (emissions.switch_penalty).
         self.base_penalty = emissions.base_switch_penalty(inputs.blocks, self.sites_per_bin, genetic_map, corrected)
         self.penalty = self.base_penalty * emissions.length_factor(site_counts)
-        self.cost = count_criterion.founder_cost(site_counts, self.samples, cost_scale)
+        # The founder path code of this batch's span (count_criterion.founder_code over its prepared rows).
+        self.code = founder_code
         self.layout = (
             emissions.binned_emissions(inputs, self.sites_per_bin, self.claim)
             if shared_layout is None
@@ -466,7 +467,6 @@ class PanelSearch:
         self.block_offsets = np.ascontiguousarray(self.layout.offsets[:-1], dtype=np.int64)
         self.block_sizes = [int(k) for k in self.layout.founders]
         self.geometry = count_geometry.RowGeometry.from_panels(inputs.blocks, reverse=self.tie_settings.reverse)
-        self.near_identity = float(count_rule_config.near_identity)
         self.release_families: list[dict[str, Any]] = []
         # Observed flat neighbours of the current panel: canonical panel -> (log likelihood, certify key).
         self._plateau_candidates: dict[PanelKey, tuple[float, str | None]] = {}
@@ -477,7 +477,7 @@ class PanelSearch:
         self.counter = CountStep(
             layout=self.layout,
             penalty=self.penalty,
-            cost=self.cost,
+            code=self.code,
             samples=self.samples,
             geometry=self.geometry,
             config=count_rule_config,
@@ -488,6 +488,7 @@ class PanelSearch:
             choose_panel=self.prefer_panels,
             record_count_family=lambda family: record_count_family(self, family),
             tie_settings=self.tie_settings,
+            admits=None if founder_gate is None else JoinFounderGate(founder_gate, inputs.blocks, claim=self.claim),
         )
         self.evaluations = 0
         self._evaluations_lock = threading.Lock()
@@ -1059,7 +1060,7 @@ class PanelSearch:
             exact_move,
             -2.0 * panel_ll,
             signature=lambda trial: tuple(sorted(trial)),
-            admissible=lambda trial: _admissible(panel, trial, self.geometry, self.near_identity, exempt),
+            admissible=lambda trial: _admissible(panel, trial, exempt),
             reach=2.0 * ties.WIDE_CLASS_QUANTA * q_ll,
             choose=choose,
             observe=observe if slots is None else None,
@@ -1067,7 +1068,7 @@ class PanelSearch:
         if best_move is not None and len(best_move[4]) == 3 and best_move[4][2] == "splice":
             # Prefix/suffix scores rank all exchanges cheaply. Count support needs a
             # consistent forward-scored baseline: tiny cancellation noise at zero
-            # otherwise changes bootstrap effective-carrier ratios. Score only this
+            # otherwise perturbs bootstrap count-rule margins. Score only this
             # selected panel before any continuation, including duplicate-seed fits.
             # The local payload tag survives a duplicate move replacing its witness.
             score, payload = self._exact(tie_rules.sort_panel(best_move[3]))
@@ -1353,7 +1354,7 @@ class PanelSearch:
                 signature = tuple(sorted(trial))
                 if signature == current_signature:
                     continue
-                if not _admissible(panel, trial, self.geometry, self.near_identity):
+                if not _admissible(panel, trial):
                     inadmissible += 1
                     continue
                 # Admissibility belongs to the edit witness. One inadmissible representation
@@ -1693,7 +1694,8 @@ def search_panel(
     *,
     config: JoinParameters,
     count_rule: CountRuleParameters,
-    cost_scale: float,
+    founder_code: count_criterion.FounderCode,
+    founder_gate: FounderGate | None = None,
     claim_threads: Callable[[], int] | None = None,
     map_tasks: Callable[[Callable, list, int], list] | None = None,
     label: str | None = None,
@@ -1716,8 +1718,10 @@ def search_panel(
         ({(block, row): quota}), same format (pool extension and saturation rungs).
     genetic_map: the contig's working map (ChromosomeGeneticMap): the switch penalty is the copying process's cost
         across this batch's bins at the path strength, times the batch-length factor (emissions.switch_penalty).
-    config: JoinParameters; count_rule: CountRuleParameters; cost_scale: the per-founder cost scale
-        (count_criterion.founder_cost). claim_threads binds the current team at kernel boundaries;
+    config: JoinParameters; count_rule: CountRuleParameters; founder_code: the founder path code of the batch's
+        span over its prepared rows (count_criterion.founder_code); founder_gate: the count rule's founder gate of
+        the batch's prepared panels (count_rule.founder_gate; None: the path-code test alone or not applied).
+        claim_threads binds the current team at kernel boundaries;
         map_tasks binds independent seed teams and returns results in input order. label: the census label (None:
         no census); counter: the batch's core.ties.TieCounter (shared with its beam; recorded as the
         summary's tie_events). max_branches: complete original-input executions, at
@@ -1754,7 +1758,8 @@ def search_panel(
             beam_runner,
             config=config,
             count_rule_config=count_rule,
-            cost_scale=cost_scale,
+            founder_code=founder_code,
+            founder_gate=founder_gate,
             claim_threads=claim_threads,
             map_tasks=map_tasks,
             label=label,

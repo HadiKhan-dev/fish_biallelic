@@ -1,43 +1,57 @@
 """Founder-count decisions between two panels that differ by one founder row.
 
-The criterion compares a larger panel X+ with a smaller panel X- (one row fewer) through
-per-sample scores (founder refinement: each sample's robust max-path score F_s, refinement/objective.py; the
-assembly join: its per-sample panel likelihood) and the per-founder cost c of
-:func:`founder_cost`, c = scale x (mean sites per block / 200) x S x B. S counts the informative
-samples only, the samples whose score can depend on the panel (the join's batch samples; in
-founder refinement the samples with evidence at one of the component's objective sites): a sample whose
-score is identically zero carries no evidence for any count decision, so it neither scales the
-cost nor enters the bootstrap population. Every per-sample vector passed here has length S. Let
-d_s = F_s(X+) - F_s(X-) and L = sum_s d_s / c (in units of c).
+The criterion compares a larger panel X+ (K founders) with a smaller panel X- (K - 1) through per-sample
+scores (founder refinement: each sample's robust max-path score F_s, refinement/objective.py; the assembly join:
+its per-sample panel likelihood V_s) and the code of a founder (:class:`FounderCode`). S counts the informative
+samples only, the samples whose score can depend on the panel (the join's batch samples; in founder refinement the
+samples with evidence at one of the component's objective sites): a sample whose score is identically zero carries
+no evidence for any count decision, so it neither enters the sum nor the bootstrap population. Every per-sample
+vector passed here has length S. Let d_s = F_s(X+) - F_s(X-).
 
-The effective-carrier criterion charges the per-sample cost c/S only to the founder's effective
-carriers (a BIC-style rule would charge every founder c/2 for every sample, although a
-founder's evidence accrues only on the samples that carry it): n_eff = (sum_s d_s+)^2 /
-sum_s (d_s+)^2 with d_s+ = max(d_s, 0) (the participation ratio of the positive part). A
-vector of per-sample differences passes iff m = L - n_eff / (2S) > 0 and the same margin with
-the sample of largest d_s removed (S unchanged), m', is > 0. With n_eff = S the margin equals
-BIC's L - 1/2.
+The rule is the two-part code (the MAP-path form of the marginal likelihood) that discovery and local selection
+use for their founder counts (science/discovery/marginal.py, science/selection/path_model.py):
 
-:func:`decide` is the pipeline's one count rule: the larger panel is kept (deletion rejected) or
-accepted (addition) iff the test passes on the total per-sample gain d AND on its sequence part
-q_s = F_s(X+) - F_s(X+^sigma), where the shadow X+^sigma replaces the decided founder's private
-sequence by the nearest rows of the panel it is compared with (:mod:`.geometry`), so switch
-savings alone never justify a founder. The rule is the same for deletions and additions.
+  score(X) = sum_s [F_s(X) + log P_start(K)] + log P(X | K) + log P(K).
 
-Ambiguity: individuals are resampled with replacement (a deterministic stream derived from
-``seed_key``) and min(m_d, m_q) is recomputed; a call whose percentile interval contains zero
-in its interior is ambiguous. The point decision stands.
+* A founder is a path through the span's prepared rows (R_b rows at block b; their alleles are coded where the
+  rows were discovered, so a founder pays only for choosing them): one row per block, uniformly, so a founder's
+  path code is sum_b log R_b (:func:`founder_code`), paid once per span: the components of a level tile the contig,
+  so a founder that survives every level pays its contig's path code once. The panel is an unordered set of K
+  paths: log P(X | K) = log K! - K sum_b log R_b.
+* K prior P(K) = 1 / (K (K + 1)), discovery's.
+* P_start(K) = 1 / (K (K + 1) / 2): the copying model's start state, uniform over the unordered founder pairs.
+  Join scores start every sample free (no start cost), so ``t_K = log((K + 1) / (K - 1))`` enters here
+  (``FounderCode.at(K, include_start=True)``); founder refinement's ``map_normalisers`` already includes the
+  per-sample ``-2 log K`` start prior in ``F_s``, so refinement passes ``include_start=False`` (``t_K = 0``).
+  Switches are priced by the objectives' own switch cost.
 
-Count cycles (:func:`pre_cycle_count`): when a search deletes a row that one of its own
-additions created, the deletion stands (births then stop). A cycle whose closing deletion is
-ambiguous and that began with a decided deletion is undecided: the data could not tell the two
-counts apart, and the call is flagged.
+So X+ beats X- iff sum_s (d_s - t_K) > C_K with t_K = log((K + 1) / (K - 1)) (the start-prior ratio) and
+C_K = sum_b log R_b - log(K (K - 1) / (K + 1)) (the path code, the set's log K and the K prior's ratio)
+(:class:`CountCost`, margins in nats).
+
+:func:`decide` is the pipeline's one count rule: the larger panel is kept (deletion rejected) or accepted
+(addition) iff the test passes on the total per-sample gain d AND its sequence part q_s = F_s(X+) - F_s(X+^sigma)
+must pay C_K by itself (sum_s q_s > C_K; X+^sigma has K founders, so no start term), where the shadow X+^sigma
+replaces the decided founder's private sequence by the nearest rows of the panel it is compared with
+(:mod:`.geometry`): a founder owns sequence, and switch savings alone (which a recombinant of the other founders
+would give) never justify one. The rule is the same for deletions and additions. A founder carried by few samples is
+kept when their evidence pays its code: in a cross, a founder segment transmitted to few offspring is real, so no
+sample-count requirement is imposed. The leave-one-sample-out margins (the sample of largest difference removed, with
+its start term) are reported as diagnostics.
+
+Ambiguity: individuals are resampled with replacement (a deterministic stream derived from ``seed_key``) and
+min(m_d, m_q) is recomputed; a call whose percentile interval contains zero in its interior is ambiguous (a decision
+that rests on one or two samples is). The point decision stands.
+
+Count cycles (:func:`pre_cycle_count`): when a search deletes a row that one of its own additions created, the
+deletion stands (births then stop). A cycle whose closing deletion is ambiguous and that began with a decided
+deletion is undecided: the data could not tell the two counts apart, and the call is flagged.
 
 The bound test (:func:`deletion_bound_excludes`) lets founder refinement skip a round whose decision AND
-non-ambiguity optimistic scores already prove for every candidate, so a skipped round's
-``ambiguous = False`` is a proven statement, not a default.
+non-ambiguity optimistic scores already prove for every candidate, so a skipped round's ``ambiguous = False`` is a
+proven statement, not a default.
 
-Owns: effective-carrier tests, bootstrap bands, cycle origin and safe count bounds.
+Owns: the founder code, the count tests, bootstrap bands, cycle origin and safe count bounds.
 Must not: read files, environment, live memory or clocks, or emit logs/warnings.
 Method: docs/methods/assembly.md#aj30.
 Invariant: strict zero tests use input sample order; one keyed PCG64 draw matrix is shared within a decision.
@@ -45,6 +59,7 @@ Invariant: strict zero tests use input sample order; one keyed PCG64 draw matrix
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass
 
 import numpy as np
@@ -52,26 +67,63 @@ import numpy as np
 from haplotype_reconstruction.contracts.roles import record_field
 from haplotype_reconstruction.core.random import bootstrap_seed, resampled_individuals
 
-from .parameters import REFERENCE_SITES, TOP_SAMPLES, CountRuleParameters
+from .parameters import TOP_SAMPLES, CountRuleParameters
 
-CRITERION = "effective_carrier+sequence"
+CRITERION = "path_code+sequence"
+
+
+@dataclass(frozen=True)
+class CountCost:
+    """The code terms of one count decision between K and K - 1 founders (nats).
+
+    founders: K; threshold: C_K = path code - log(K (K - 1) / (K + 1)); start: t_K = log((K + 1) / (K - 1)),
+    charged once per informative sample on the total gain (the start-prior ratio).
+    """
+
+    founders: int
+    threshold: float
+    start: float
+
+
+@dataclass(frozen=True)
+class FounderCode:
+    """A span's founder path code: path = sum_b log R_b over its prepared blocks (nats)."""
+
+    path: float
+
+    def at(self, founders: int, *, include_start: bool = True) -> CountCost:
+        """The code terms of a decision between ``founders`` (K >= 2) and K - 1 founders.
+
+        ``include_start``: include t_K = log((K + 1) / (K - 1)) for an objective whose samples start free (the join).
+        Founder refinement's per-sample scores F_s already include map_normalisers' -2 log K start prior, so
+        refinement passes include_start=False (t_K = 0.0) to avoid double-charging the start prior."""
+        k = int(founders)
+        if k < 2:
+            raise ValueError("a count decision compares K >= 2 founders with K - 1")
+        start = math.log((k + 1.0) / (k - 1.0)) if include_start else 0.0
+        return CountCost(k, float(self.path) - math.log(k * (k - 1) / (k + 1.0)), start)
+
+
+def founder_code(row_counts) -> FounderCode:
+    """The path code of a span whose prepared blocks hold ``row_counts`` rows: sum_b log R_b (a block with at most
+    one row offers no choice and codes nothing)."""
+    counts = np.maximum(np.asarray(row_counts, dtype=np.float64), 1.0)
+    return FounderCode(float(np.log(counts).sum()))
 
 
 @dataclass(frozen=True)
 class MarginTest:
-    """The effective-carrier test on one per-sample difference vector (d or q).
+    """One part of the count test on a per-sample difference vector (d, with the start terms, or q).
 
-    sum: sum of the differences (nats); n_eff: effective carriers; margin: m (units of c);
-    loso_margin: m' (the largest sample removed, S unchanged); loso_sample: that sample;
-    passes: m > 0 and m' > 0; positive_samples: samples with a positive difference;
-    top_samples / top_differences / top_shares: the TOP_SAMPLES largest differences, their
-    samples and their shares of the positive mass (diagnostic).
+    sum: sum of the differences (nats); margin: sum - S t - C (nats; t = 0 for q); loso_margin: the same with the
+    largest difference removed ((S - 1) t; diagnostic); loso_sample: that sample; passes: margin > 0;
+    positive_samples: samples with a positive difference; top_samples / top_differences / top_shares: the
+    TOP_SAMPLES largest differences, their samples and their shares of the positive mass (diagnostic).
     """
 
     sum: float = record_field("state", axes=(), units="nats", dtype="float64")
-    n_eff: float = record_field("state", axes=(), units="1", dtype="float64")
-    margin: float = record_field("state", axes=(), units="1", dtype="float64")
-    loso_margin: float = record_field("state", axes=(), units="1", dtype="float64")
+    margin: float = record_field("state", axes=(), units="nats", dtype="float64")
+    loso_margin: float = record_field("state", axes=(), units="nats", dtype="float64")
     loso_sample: int = record_field("state", axes=(), units="1", dtype="int64")
     passes: bool = record_field("state", axes=(), units="1", dtype="bool")
     positive_samples: int = record_field("state", axes=(), units="1", dtype="int64")
@@ -84,23 +136,23 @@ class MarginTest:
 class CountDecision:
     """Outcome of :func:`decide`.
 
-    accept_larger: keep the larger panel (deletion rejected / addition accepted); this is the
-        point decision (both tests pass).
-    margin: min(m_d, m_q) in units of c (> 0 favours the larger panel).
+    accept_larger: keep the larger panel (deletion rejected / addition accepted); this is the point decision
+        (both tests pass).
+    margin: min(m_d, m_q) in nats (> 0 favours the larger panel).
     band: bootstrap percentile interval of that margin; ambiguous: band[0] < 0 < band[1].
     total, sequence: the tests on d and on q.
-    samples, cost, seed: S, c and the bootstrap seed.
+    samples, cost, seed: S, the decision's code terms and the bootstrap seed.
     """
 
     kind: str = record_field("state", axes=(), units="1", dtype="str")
     accept_larger: bool = record_field("state", axes=(), units="1", dtype="bool")
-    margin: float = record_field("state", axes=(), units="1", dtype="float64")
-    band: tuple[float, float] = record_field("state", axes=("2",), units="1", dtype="float64")
+    margin: float = record_field("state", axes=(), units="nats", dtype="float64")
+    band: tuple[float, float] = record_field("state", axes=("2",), units="nats", dtype="float64")
     ambiguous: bool = record_field("state", axes=(), units="1", dtype="bool")
     total: MarginTest = record_field("state", axes=(), units="1", dtype="MarginTest")
     sequence: MarginTest = record_field("state", axes=(), units="1", dtype="MarginTest")
     samples: int = record_field("state", axes=(), units="1", dtype="int64")
-    cost: float = record_field("state", axes=(), units="nats", dtype="float64")
+    cost: CountCost = record_field("state", axes=(), units="nats", dtype="CountCost")
     seed: int = record_field("state", axes=(), units="1", dtype="int64")
 
     def record(self) -> dict:
@@ -109,8 +161,9 @@ class CountDecision:
             criterion=CRITERION,
             kind=self.kind,
             samples=self.samples,
-            cost=self.cost,
-            threshold_per_carrier=self.cost / (2.0 * self.samples),
+            founders=self.cost.founders,
+            threshold=self.cost.threshold,
+            start=self.cost.start,
             margin=self.margin,
             accept_larger=self.accept_larger,
             band=list(self.band),
@@ -121,71 +174,51 @@ class CountDecision:
         )
 
 
-def founder_cost(site_counts, samples: int, scale: float) -> float:
-    """Per-founder cost c = scale x (mean sites per block / 200) x S x B (nats).
-
-    ``site_counts``: sites of each block the panel spans (B blocks); ``samples``: S, the
-    informative samples (module docstring), the length of the per-sample vectors the decision
-    reads. The per-carrier charge c / (2S) does not depend on S.
-    """
-    mean_sites = float(np.mean(np.asarray(site_counts, dtype=np.float64)))
-    return scale * (mean_sites / REFERENCE_SITES) * samples * len(site_counts)
-
-
-def effective_carriers(differences) -> float:
-    """Participation ratio of the positive per-sample differences (0 if none is positive)."""
-    positive = np.maximum(np.asarray(differences, np.float64), 0.0)
-    square = float(np.sum(positive * positive))
-    return float(np.sum(positive)) ** 2 / square if square > 0.0 else 0.0
-
-
-def margin(differences, cost: float, samples: int) -> float:
-    """The effective-carrier margin m = sum d / c - n_eff / (2S) of one difference vector."""
-    return float(np.sum(differences)) / cost - effective_carriers(differences) / (2.0 * samples)
-
-
-def passes(differences, cost: float, samples: int) -> bool:
-    """m > 0 and m' > 0 (the largest difference removed, S unchanged)."""
+def margin(differences, cost: CountCost, start: bool) -> float:
+    """sum_s d_s - S t_K - C_K (``start``: the total gain) or sum_s q_s - C_K (the sequence part), nats."""
     differences = np.asarray(differences, np.float64)
-    top = int(np.argmax(differences))
-    return margin(differences, cost, samples) > 0.0 and margin(np.delete(differences, top), cost, samples) > 0.0
+    charge = cost.start * len(differences) if start else 0.0
+    return float(np.sum(differences)) - charge - cost.threshold
+
+
+def passes(differences, cost: CountCost, start: bool) -> bool:
+    """margin > 0 (strict: equality is not support)."""
+    return margin(differences, cost, start) > 0.0
 
 
 _resampled_individuals = resampled_individuals
 
 
-def _joint_bootstrap(total, sequence, cost, samples, resamples, level, seed):
+def _replicate_margins(differences, index, cost: CountCost, start: bool):
+    """m of every bootstrap replicate (rows of ``index``: S resampled individuals each)."""
+    draws = differences[index]
+    charge = cost.start * index.shape[1] if start else 0.0
+    return draws.sum(axis=1) - charge - cost.threshold
+
+
+def _joint_bootstrap(total, sequence, cost, resamples, level, seed):
     """Percentile interval of min(m_total, m_sequence) over the same resampled individuals."""
     index = _resampled_individuals(seed, resamples, len(total))
-    values = None
-    for differences in (total, sequence):
-        draws = differences[index]
-        net = draws.sum(axis=1) / cost
-        positive = np.maximum(draws, 0.0)
-        square = (positive * positive).sum(axis=1)
-        mass = positive.sum(axis=1)
-        carriers = np.divide(mass * mass, square, out=np.zeros_like(mass), where=square > 0.0)
-        test = net - carriers / (2.0 * samples)
-        values = test if values is None else np.minimum(values, test)
+    values = np.minimum(_replicate_margins(total, index, cost, True), _replicate_margins(sequence, index, cost, False))
     tail = (1.0 - level) / 2.0
     low, high = np.quantile(values, [tail, 1.0 - tail])
     return float(low), float(high)
 
 
-def _test(differences, cost, samples) -> MarginTest:
+def _test(differences, cost: CountCost, start: bool) -> MarginTest:
+    differences = np.asarray(differences, np.float64)
     top = int(np.argmax(differences))
     positive = np.maximum(differences, 0.0)
     positive_total = float(positive.sum())
     order = np.argsort(-differences, kind="stable")[:TOP_SAMPLES]
-    value = margin(differences, cost, samples)
-    loso = margin(np.delete(differences, top), cost, samples)
+    value = margin(differences, cost, start)
+    loso = margin(np.delete(differences, top), cost, start)
     return MarginTest(
         sum=float(differences.sum()),
-        n_eff=effective_carriers(differences),
         margin=value,
         loso_margin=loso,
         loso_sample=top,
-        passes=bool(value > 0.0 and loso > 0.0),
+        passes=bool(value > 0.0),
         positive_samples=int(np.count_nonzero(differences > 0.0)),
         top_samples=tuple(int(i) for i in order),
         top_differences=tuple(float(differences[i]) for i in order),
@@ -197,38 +230,30 @@ def decide(
     per_sample_larger,
     per_sample_smaller,
     per_sample_shadow,
-    cost: float,
+    cost: CountCost,
     *,
     kind: str,
     config: CountRuleParameters,
     seed_key,
 ) -> CountDecision:
-    """The pipeline's count decision: the effective-carrier test on the total gain AND on its
+    """The pipeline's count decision: the code test on the total gain (with the start terms) AND on its
     sequence part.
 
-    ``per_sample_shadow`` scores the larger panel with the decided path's cells that the smaller
-    panel lacks replaced by the smaller panel's nearest rows; q = larger - shadow is the sequence
-    part of the per-sample gain (zero for a path whose every cell another path uses). The larger
-    panel is kept iff both tests pass (m > 0 and m' > 0 for d and for q); the band is that of
-    min(m_d, m_q). ``kind`` is "deletion" (larger = incumbent) or "addition" (smaller =
-    incumbent). Scores are float64 vectors of equal length S over the informative samples (the
-    S of ``cost``); ``cost`` is c > 0.
+    ``per_sample_shadow`` scores the larger panel with the decided path's cells that the smaller panel lacks
+    replaced by the smaller panel's nearest rows; q = larger - shadow is the sequence part of the per-sample gain
+    (zero for a path whose every cell another path uses). The larger panel is kept iff both tests pass (margin > 0
+    for d and for q); the band is that of min(m_d, m_q). ``kind`` is
+    "deletion" (larger = incumbent) or "addition" (smaller = incumbent). Scores are float64 vectors of equal length
+    S over the informative samples; ``cost`` is the decision's :class:`CountCost` (K = the larger panel's size).
     """
     larger = np.asarray(per_sample_larger, np.float64)
     smaller = np.asarray(per_sample_smaller, np.float64)
     shadow = np.asarray(per_sample_shadow, np.float64)
-    samples = len(larger)
-    total = _test(larger - smaller, cost, samples)
-    sequence = _test(larger - shadow, cost, samples)
+    total = _test(larger - smaller, cost, True)
+    sequence = _test(larger - shadow, cost, False)
     seed = bootstrap_seed(seed_key)
     band = _joint_bootstrap(
-        larger - smaller,
-        larger - shadow,
-        cost,
-        samples,
-        int(config.bootstrap_resamples),
-        float(config.bootstrap_level),
-        seed,
+        larger - smaller, larger - shadow, cost, int(config.bootstrap_resamples), float(config.bootstrap_level), seed
     )
     return CountDecision(
         kind=kind,
@@ -238,8 +263,8 @@ def decide(
         ambiguous=bool(band[0] < 0.0 < band[1]),
         total=total,
         sequence=sequence,
-        samples=samples,
-        cost=float(cost),
+        samples=len(larger),
+        cost=cost,
         seed=seed,
     )
 
@@ -256,29 +281,26 @@ class ShadowDecisionFamily:
     """
 
     def __init__(
-        self, per_sample_larger, per_sample_smaller, cost: float, *, kind: str, config: CountRuleParameters, seed_key
+        self,
+        per_sample_larger,
+        per_sample_smaller,
+        cost: CountCost,
+        *,
+        kind: str,
+        config: CountRuleParameters,
+        seed_key,
     ):
         self.larger = np.asarray(per_sample_larger, np.float64)
         differences = self.larger - np.asarray(per_sample_smaller, np.float64)
         self.samples = len(self.larger)
-        self.cost = float(cost)
+        self.cost = cost
         self.kind = kind
         self.seed = bootstrap_seed(seed_key)
         self.level = float(config.bootstrap_level)
-        self.total = _test(differences, cost, self.samples)
+        self.total = _test(differences, cost, True)
         self.index = _resampled_individuals(self.seed, int(config.bootstrap_resamples), self.samples)
-        self.total_replicates = self._replicates(differences)
+        self.total_replicates = _replicate_margins(differences, self.index, cost, True)
         self._decisions: dict[bytes, CountDecision] = {}
-
-    def _replicates(self, differences):
-        # Keep the exact array shapes and arithmetic order of _joint_bootstrap.
-        draws = differences[self.index]
-        net = draws.sum(axis=1) / self.cost
-        positive = np.maximum(draws, 0.0)
-        square = (positive * positive).sum(axis=1)
-        mass = positive.sum(axis=1)
-        carriers = np.divide(mass * mass, square, out=np.zeros_like(mass), where=square > 0.0)
-        return net - carriers / (2.0 * self.samples)
 
     def decide(self, per_sample_shadow) -> CountDecision:
         shadow = np.asarray(per_sample_shadow, np.float64)
@@ -287,8 +309,8 @@ class ShadowDecisionFamily:
         if found is not None:
             return found
         differences = self.larger - shadow
-        sequence = _test(differences, self.cost, self.samples)
-        values = np.minimum(self.total_replicates, self._replicates(differences))
+        sequence = _test(differences, self.cost, False)
+        values = np.minimum(self.total_replicates, _replicate_margins(differences, self.index, self.cost, False))
         tail = (1.0 - self.level) / 2.0
         low, high = np.quantile(values, [tail, 1.0 - tail])
         band = float(low), float(high)
@@ -363,7 +385,7 @@ def _summed_optimum(option_scores, option_starts, weights):
 
 
 def deletion_bound_excludes(
-    per_sample_score, option_scores, option_starts, normalisers, cost,
+    per_sample_score, option_scores, option_starts, normalisers, cost: CountCost,
     *, tolerance, config: CountRuleParameters, seed_key
 ):
     """Whether optimistic K-1 scores prove that every deletion keeps the larger panel and that the
@@ -380,28 +402,23 @@ def deletion_bound_excludes(
 
         sum_s w_s F_s(Y) <= U(w) = sum_b max_o sum_s w_s sigma_s(b, o) + sum_s w_s n_s   for every Y.
 
-    U(w) never exceeds sum_s w_s U_s, where U_s is the per-sample bound (each sample at its own best
-    option). Every margin below needs only a weighted sum of d_s = F_s(X_K) - F_s(Y).
+    Every margin below needs only a weighted sum of d_s = F_s(X_K) - F_s(Y).
 
-    Point decision. The test keeps a founder only if m > 0 and the leave-one-sample-out margin
-    m' > 0. With n_eff <= S, m >= (sum_s F_s(X_K) - U(1)) / c - 1/2. In m' the removed sample t
-    is the largest d_s, so it depends on Y; for every t,
-    sum_{s != t} d_s >= sum_{s != t} F_s(X_K) - U(1 - e_t) and n_eff' <= S - 1, hence
-    m' >= min_t [sum_{s != t} F_s(X_K) - U(1 - e_t)] / c - (S - 1) / (2S).
+    Point decision. The test keeps a founder only if m = sum_s d_s - S t - C > 0 (``cost``: t = cost.start,
+    C = cost.threshold), and m >= sum_s F_s(X_K) - U(1) - S t - C.
 
     The same proof covers the sequence part in founder refinement, whose q is an exact shadow
     difference. The shadow of a deletion of f uses at every block only rows that X_K minus f uses,
-    so it is in P_{K-1}, with duplicated founders adding no emission. So the bounds on d also bound
-    q for every candidate. A founder without a private cell has q = 0 = F_s(X_K) - F_s(X_K), and
-    X_K is then itself in P_{K-1}, so the margins cannot pass and no round is skipped. (The join's
-    near-identity shortcut is not a score, and no score bound sees it; refinement does not use it.)
+    so it is in P_{K-1}, with duplicated founders adding no emission. So the bounds on sum d also bound
+    sum q for every candidate, and the sequence margins (no start terms) are at least the total ones.
+    A founder without a private cell has q = 0 = F_s(X_K) - F_s(X_K), and
+    X_K is then itself in P_{K-1}, so the margins cannot pass and no round is skipped.
 
     Band. Replicate r of the decision's bootstrap (``seed_key``: the key :func:`decide` would use,
     so the same individuals) draws sample s w_rs times (sum_s w_rs = S). For d and for q alike its
-    margin is >= (sum_s w_rs F_s(X_K) - U(w_r)) / c - 1/2 = B_r, because its n_eff is at most its
-    S entries. So min(m_d, m_q) >= B_r replicate by replicate, and the band's lower percentile is
-    at least the same percentile of B (order statistics and their interpolation are monotone).
-    band_bound is that percentile. The round is skipped only when it also exceeds the tolerance,
+    margin is >= sum_s w_rs F_s(X_K) - U(w_r) - S t - C = B_r. So min(m_d, m_q) >= B_r replicate by replicate,
+    and the band's lower percentile is at least the same percentile of B (order statistics and their interpolation
+    are monotone). band_bound is that percentile. The round is skipped only when it also exceeds the tolerance,
     so band[0] > 0: the call is proven not ambiguous for every candidate. Otherwise the round runs.
 
     ``per_sample_score`` holds F_s(X_K) (length S); ``tolerance`` (nats) covers the rounding of
@@ -414,37 +431,33 @@ def deletion_bound_excludes(
     starts = np.asarray(option_starts, np.int64)
     norm = np.asarray(normalisers, np.float64)
     samples = len(score)
-    relative = tolerance / cost
     ones = np.ones((1, samples))
     whole = float(score.sum()) - float(_summed_optimum(sigma, starts, ones)[0] + norm.sum())
-    if not whole / cost - 0.5 > relative:
-        return False, None
-    # U(1 - e_t) = sum_b max_o (A_b(o) - sigma_t(b, o)) + sum_{s != t} n_s, with A_b(o) the option's total.
-    rest = np.zeros(samples)
-    by_option = sigma.sum(axis=1)
-    for b0, b1, o0, o1 in _block_chunks(starts, len(sigma), samples):
-        reduced = by_option[o0:o1, None] - sigma[o0:o1]
-        rest += np.maximum.reduceat(reduced, starts[b0:b1] - o0, axis=0).sum(axis=0)
-    rest += norm.sum() - norm
-    loso = float(((score.sum() - score) - rest).min())
-    if not loso / cost - (samples - 1) / (2.0 * samples) > relative:
+    if not whole - samples * cost.start - cost.threshold > tolerance:
         return False, None
     index = _resampled_individuals(bootstrap_seed(seed_key), int(config.bootstrap_resamples), samples)
     replicates = len(index)
     offsets = np.repeat(np.arange(replicates) * samples, index.shape[1])
     weights = np.bincount(offsets + index.ravel(), minlength=replicates * samples).reshape(replicates, samples)
     weights = weights.astype(np.float64)
-    replicate_bounds = (weights @ score - _summed_optimum(sigma, starts, weights) - weights @ norm) / cost - 0.5
+    replicate_bounds = (
+        weights @ score
+        - _summed_optimum(sigma, starts, weights)
+        - weights @ norm
+        - samples * cost.start
+        - cost.threshold
+    )
     band_bound = float(np.quantile(replicate_bounds, (1.0 - float(config.bootstrap_level)) / 2.0))
-    return bool(band_bound > relative), band_bound
+    return bool(band_bound > tolerance), band_bound
 
 
 __all__ = [
     "CRITERION",
+    "CountCost",
+    "FounderCode",
+    "founder_code",
     "MarginTest",
     "CountDecision",
-    "founder_cost",
-    "effective_carriers",
     "margin",
     "passes",
     "decide",

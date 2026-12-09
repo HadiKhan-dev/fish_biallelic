@@ -120,15 +120,30 @@ def count_history(summary):
     return history
 
 
-# Joins whose searches close count cycles (a born path deleted again), some ambiguously. Each of these seeds closes
-# a cycle at assembly path strengths 1, 2 and 4 alike (("big", 2) did so only at 2 and 4), so the fixtures do not
-# depend on parameters.ASSEMBLY_PATH_DIVISOR.
-CYCLING = [("recomb", 5), ("recomb", 6), ("big", 0), ("big", 3)]
-DESIGNS = dict(recomb=dict(recomb=0.3, alias=True), big=dict(blocks=6, founders=6, samples=80, recomb=0.3))
+# Joins whose searches close count cycles (a born path deleted again). Under the path-code rule (aj30) a spurious
+# birth that a later death undoes is rare: of 200 seeds of this merged six-founder design only these two close a
+# cycle (neither undecided), and none of 30-100 seeds of each unmerged or smaller design scanned does. The founder
+# gate (aj37) withholds seed 24's spurious birth, so the cycle bookkeeping is checked on the path-code rule alone
+# (the gate removed), and the gate's effect on seed 24 separately.
+CYCLING = [("bigmerge", 24), ("bigmerge", 49)]
+DESIGNS = dict(bigmerge=dict(blocks=6, founders=6, samples=80, recomb=0.3, merge=True))
+
+
+def without_founder_gate(monkeypatch):
+    from haplotype_reconstruction.science.assembly.hierarchy import batch
+
+    monkeypatch.setattr(batch, "founder_gate", lambda *args, **kwargs: None)
+
+
+def test_founder_gate_withholds_the_spurious_birth_of_a_cycle():
+    task, evidence, _ = design(24, **DESIGNS["bigmerge"])
+    count = run_join(task, evidence).summary.count
+    assert count.births == 0 and count.cycles == 0
 
 
 @pytest.mark.parametrize("name, seed", CYCLING)
-def test_cycle_records_follow_the_rule(name, seed):
+def test_cycle_records_follow_the_rule(name, seed, monkeypatch):
+    without_founder_gate(monkeypatch)
     task, evidence, _ = design(seed, **DESIGNS[name])
     summary = run_join(task, evidence).summary
     count = summary.count

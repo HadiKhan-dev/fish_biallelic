@@ -184,8 +184,6 @@ class AssemblyParameters:
         the expected number of ancestry changes of a homologue across them (the copying rate x their mean span in
         Morgans) stays within this value: max(1, 1 + floor(recombination_tolerance / (COPYING_RATE x mean
         component span in Morgans))). Level 1 uses every gap. A proposal limit.
-    cost_scale: scale of the per-founder cost c = cost_scale x (mean sites per block / 200) x S x B
-        (count_rule.criterion.founder_cost) of the join and founder refinement.
     read_classes: read-state classes per sample of the final assembly's tail exchange (science.assembly.
         tail_exchange; 3, the default, 5, 7, 9 = 2 minor + 3 as in the painting; 1 = assembly reads no read state).
         The move prices every exchange of two founder rows' tails by the cohort's read-state likelihood at the
@@ -229,15 +227,6 @@ class AssemblyParameters:
             ),
         },
     )
-    cost_scale: float = field(
-        default=0.5,
-        metadata={
-            "units": "dimensionless",
-            ("provenance"): (
-                "Multiplier 0.5 in founder cost: scale times mean sites/200 times informative samples times blocks."
-            ),
-        },
-    )
     read_classes: int = field(
         default=3,
         metadata={
@@ -272,7 +261,7 @@ class AssemblyParameters:
         default_factory=CountRuleParameters,
         metadata={
             "units": "parameter record",
-            "provenance": "Default effective-carrier and sequence-shadow founder-count settings.",
+            "provenance": "Default path-code and sequence-shadow founder-count settings.",
         },
     )
     refinement: RefinementParameters = field(

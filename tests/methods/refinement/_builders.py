@@ -296,7 +296,7 @@ def workspace(synthetic, *, resident=True, capacity=None, message_step=None, min
     )
 
 
-def settings(synthetic, *, polish=False, reverse=False, level=3, sweep_limit=100, work=None, branches=16, cost_scale=1.0):
+def settings(synthetic, *, polish=False, reverse=False, level=3, sweep_limit=100, work=None, branches=16):
     """RefinementSettings of a final-level component (level 3: the minimum bin applies)."""
     from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
     from haplotype_reconstruction.science.assembly.refinement.parameters import RefinementParameters
@@ -309,7 +309,6 @@ def settings(synthetic, *, polish=False, reverse=False, level=3, sweep_limit=100
     return RefinementSettings(
         config,
         1,
-        float(cost_scale),
         CountRuleParameters(bootstrap_resamples=200),
         level,
         synthetic.genetic_map,

@@ -5,8 +5,18 @@ The deletion closure keeps its per-pass state and bootstrap labels visibly order
 Method: docs/methods/founder_refinement.md#count-pass (RC09–RC17).
 
 Count rule (assembly/count_rule, shared with the join): a decision between a larger panel X+ and a
-smaller X- keeps X+ iff the effective-carrier test passes on the total per-sample gain
-d_s = F_s(X+) - F_s(X-) AND on its sequence part q_s = F_s(X+) - F_s(X+^sigma). The shadow X+^sigma
+smaller X- keeps X+ iff the founder gate (count_rule.founder_gate) admits X+ (sum_{r in absent(X+, X-)} max(0,
+G_free(r | X-)) exceeds the decision's path-code threshold C_K, aggregating a dropped founder's residual evidence even
+when refit X- fragments it across several absent rows; when X- re-links rows (at least two absent rows) and every row
+of X+ passes the self-gate against its siblings (X+ without r), also open on intermediate L1 components feeding L2 to
+prevent short-span IBD-chimera compression in refit X-, and on wider spans when restoring the 1-D mosaic's switch cost
+sum_{r in absent(X+, X-)} max(0, G_free(r | X-) + sw1(r | X-)) exceeds C_K; asked only when the path-code test would
+keep X+; a round the optimistic bound would skip runs unless every row passes the gate at C_K) and the path-code test
+passes on
+the total per-sample gain d_s = F_s(X+) - F_s(X-) (sum_s d_s > C_K; t_K = 0 here because refinement's map_normalisers
+already include each informative sample's -2 log K start prior) AND on its sequence part q_s = F_s(X+) - F_s(X+^sigma)
+(sum_s q_s > C_K); C_K: count_rule.criterion (the founder path code of the component's prepared rows).
+The shadow X+^sigma
 replaces every cell (block, row) of X+ that a reference panel does not use by the reference's row
 nearest to it at that block. Under the symmetric null (_symmetric_decision), the reference is X+
 minus each member of its own canonical death tie class (its best unrefitted one-founder deletions,
@@ -20,9 +30,9 @@ replacements form a complete factored family. Families within the separate shado
 are evaluated completely only when the total test passes; otherwise one conventional
 incumbent is evaluated. Only opposing evaluated verdicts invoke the smaller-K prior.
 Overflow with a passing total preserves the incumbent verdict and records count_unverified without
-creating biological alternatives or withholding calls. Unlike the join,
-refinement takes no near-identity shortcut, because its last level is final and no later level can
-re-split a merged pair. Switch savings alone never justify a founder.
+creating biological alternatives or withholding calls. As in the join, there is no near-identity
+shortcut: a near-identical founder that owns a private cell pays C_K from its differing sites.
+Switch savings alone never justify a founder.
 
 Pass: X_K = C(start); deletion rounds refit every eligible candidate (founders without a
 private cell when present, otherwise every founder). The best-F refit is decided; a rejection
@@ -41,7 +51,7 @@ factors, not a whole-pass cubic guarantee. See docs/developer/costs.md for obser
 An optimistic block-option bound (option_scores) may skip a round
 only when it proves the decision and its non-ambiguity for every candidate (a deletion round's
 bootstrap band through count_criterion.deletion_bound_excludes' replicate-wise bound). The count rule
-reads the informative samples only (workspace.count_samples, count_criterion.founder_cost's S): every
+reads the informative samples only (workspace.count_samples, the count tests' S): every
 other sample's F_s is exactly 0 for every panel. The decisions choose K; the panel kept at that
 K is the best-F converged fit computed at K during the pass (with the restored panel's adjacent-K
 deletion comparison reported, and the call flagged ambiguous when it fails its own deletion test).
@@ -83,9 +93,12 @@ from haplotype_reconstruction.core.kernels import kernel
 from .. import orders as tie_rules
 from ..count_rule import criterion as count_criterion
 from ..count_rule import geometry as count_geometry
+from ..count_rule.founder_gate import FounderGate
 from ..count_rule.geometry import shadow_choices
 from ..count_rule.parameters import CountRuleParameters
 from ..count_rule.shadow_family import SHADOW_PRIOR, shadow_family_decision
+
+_FOUNDER_GATE_ADMITS = FounderGate.admits
 from .acceptance import TOL
 from .capabilities import RefinementExecution
 
@@ -368,11 +381,11 @@ class _CountSamples:
 
 
 def _point_margins(larger, smaller, cost):
-    """The effective-carrier point margins of larger - smaller: m and the leave-one-sample-out m'."""
+    """The sequence part's point margins of larger - smaller (nats, no start terms; ``cost``: the decision's
+    count_criterion.CountCost): m and the leave-one-sample-out m' (diagnostic)."""
     differences = np.asarray(larger, np.float64) - np.asarray(smaller, np.float64)
-    samples = len(differences)
     rest = np.delete(differences, int(np.argmax(differences)))
-    return (count_criterion.margin(differences, cost, samples), count_criterion.margin(rest, cost, samples))
+    return (count_criterion.margin(differences, cost, False), count_criterion.margin(rest, cost, False))
 
 
 def _shadow_options(geometry, larger, reference):
@@ -422,7 +435,7 @@ def _shadow_decision(
     smaller_scores,
     reference,
     budget,
-    cost,
+    code,
     rule,
     seed_key,
     kind,
@@ -432,11 +445,13 @@ def _shadow_decision(
 ):
     """Complete the nearest-shadow family, or preserve the incumbent's own verdict.
 
-    The separate computational budget never supplies count evidence: overflow
+    ``code``: the component's founder path code (count_criterion.FounderCode); the decision reads its terms at
+    K = the larger panel's size. The separate computational budget never supplies count evidence: overflow
     evaluates no other shadow and leaves the evaluated decision unchanged. Only
     actual opposed verdicts invoke smaller K. All scores use one mask/seed stream;
     existing no-private-cell q=0 and optimistic round bounds remain exact shortcuts.
     """
+    cost = code.at(len(larger), include_start=False)
     without = tuple(int(f) for f in np.flatnonzero(~_own_sequence(larger)))
     if without:
         decision = count_criterion.decide(
@@ -598,11 +613,18 @@ def _symmetric_decision(
     view,
     *,
     decision_options=None,
+    gate=None,
+    smaller_rows=None,
+    preserve_self_gate: bool = False,
 ):
     """Symmetric count null: the sequence reference is the larger panel minus its own
     canonical death candidate in either direction, so the same two endpoints get the same decision
     whichever was the incumbent. Every member of the death tie class is evaluated; disagreement takes
-    smaller K with ambiguity (the existing nearest-shadow convention)."""
+    smaller K with ambiguity (the existing nearest-shadow convention). ``gate``: the component's founder
+    gate (count_rule.founder_gate.FounderGate; None: the path-code test alone): a larger panel it does not
+    admit (every row of the larger panel that ``smaller_rows``, the refit panel whose scores are
+    ``smaller_scores``, does not repeat, or ``founder`` alone when ``smaller_rows`` is None/empty; _gate_admits)
+    is not kept, and the call is not ambiguous."""
     members = _death_class(engine, larger, budget)
 
     def member(child, founder):
@@ -674,7 +696,92 @@ def _symmetric_decision(
     if decision_options is not None:
         for x in outcomes:
             decision_options.extend(x[5] or [x[1]])
+    if decision.accept_larger and gate is not None:
+        with budget.scope(sample_threads(engine.workspace.samples, budget)):
+            admitted, tested = _gate_admits(
+                gate,
+                larger,
+                int(founder),
+                decision.cost.threshold,
+                smaller_rows,
+                preserve_self_gate=preserve_self_gate,
+            )
+        detail["gate_rows"] = tested
+        if not admitted:
+            # A row the larger panel holds and the smaller lacks is no founder against it (the gate): the smaller
+            # panel stands.
+            decision = replace(decision, accept_larger=False, ambiguous=False)
     return decision, without, cells, detail
+
+
+def _absent_rows(larger, smaller) -> tuple[int, ...]:
+    """Rows of ``larger`` (int K1 x B) whose path no row of ``smaller`` (int K x B) repeats over the span, each row
+    of ``smaller`` standing for at most one row of ``larger``; ascending."""
+    unused = {}
+    for path in np.ascontiguousarray(np.asarray(smaller, np.int64)):
+        unused[path.tobytes()] = unused.get(path.tobytes(), 0) + 1
+    absent = []
+    for index, path in enumerate(np.ascontiguousarray(np.asarray(larger, np.int64))):
+        if unused.get(path.tobytes(), 0):
+            unused[path.tobytes()] -= 1
+        else:
+            absent.append(index)
+    return tuple(absent)
+
+
+def _gate_admits(gate, larger, founder, threshold, smaller_rows, *, preserve_self_gate: bool = False):
+    """(admitted, tested rows) of the refinement's founder gate on a count decision that keeps ``larger``.
+
+    Against a refit smaller panel ``smaller_rows``, every row of ``larger`` that ``smaller_rows`` does not repeat
+    (``_absent_rows``) is evaluated under the shared copying-model mosaic null and their positive residuals are summed
+    (``sum(max(0, G_free(r | smaller_rows))) > threshold``): refitting a K-slot panel against K + 1 true founders can
+    fragment the dropped founder's blocks across many absent rows ("musical chairs"), while re-linked recombinant rows
+    of a spurious panel carry near-zero residual. When ``smaller_rows`` re-links rows (``len(absent) >= 2``) and
+    every row of ``larger`` passes the self-gate against its own siblings (``gate.bound_skips(larger, threshold)``,
+    proving ``larger`` contains no single-row recombinant or allelic-dropout shadow):
+    - on intermediate L1 spans feeding L2 (``preserve_self_gate=True``), ``larger`` is admitted so short-span
+      IBD-chimera compression in refit ``smaller_rows`` cannot irreversibly drop a true founder before L2;
+    - on wider spans (L2+ or terminal L1), ``larger`` is admitted if restoring the 1-D mosaic's own genetic-map switch
+      cost exceeds the threshold (``sum(max(0, G_free(r | smaller_rows) + sw1(r | smaller_rows))) > threshold``),
+      rejecting low-switch tangled-split untanglings while preserving true founders that a chimeric refit could only
+      mimic via high-frequency multi-founder mosaic switching.
+    When ``smaller_rows`` is None or empty (or repeats every row of ``larger``), ``founder`` is tested alone."""
+    absent = () if smaller_rows is None or len(smaller_rows) == 0 else _absent_rows(larger, smaller_rows)
+    if not absent:
+        return gate.admits(larger, founder, "refinement", threshold, smaller_rows), (founder,)
+    if threshold is None:
+        return True, absent
+    # Respect custom gate stubs or tests that monkeypatch FounderGate.admits on the instance or class.
+    if (
+        not hasattr(gate, "carrier_evidence")
+        or "admits" in vars(gate)
+        or (isinstance(gate, FounderGate) and type(gate).admits is not _FOUNDER_GATE_ADMITS)
+    ):
+        return any(gate.admits(larger, row, "refinement", threshold, smaller_rows) for row in absent), absent
+    thr = float(threshold)
+    positives: list[float] = []
+    exact_positives: list[float] = []
+    step = gate.strip_size(larger, smaller_rows) if hasattr(gate, "strip_size") else len(absent)
+    has_switches = hasattr(gate, "carrier_evidence_with_switches")
+    for start in range(0, len(absent), step):
+        chunk = absent[start : start + step]
+        if len(chunk) > 1 and hasattr(gate, "prefetch"):
+            gate.prefetch(larger, chunk, smaller_rows)
+        for row in chunk:
+            val = float(gate.carrier_evidence(larger, row, smaller_rows))
+            if val > 0.0:
+                positives.append(val)
+                if math.fsum(positives) > thr:
+                    return True, absent
+            if has_switches:
+                exact_val = float(gate.carrier_evidence_with_switches(larger, row, smaller_rows))
+                if exact_val > 0.0:
+                    exact_positives.append(exact_val)
+    if len(absent) >= 2 and hasattr(gate, "bound_skips"):
+        if preserve_self_gate or math.fsum(exact_positives) > thr:
+            if gate.bound_skips(larger, threshold):
+                return True, absent
+    return False, absent
 
 
 def _score_bytes(engine, founders: int) -> int:
@@ -1026,7 +1133,6 @@ def _decision(
     chosen,
     fits,
     pick,
-    cost,
     view,
     *,
     larger_fit,
@@ -1052,7 +1158,7 @@ def _decision(
         candidate_F=tuple(candidate_F),
         selected=int(chosen[pick]),
         selected_F=float(values[pick]),
-        runner_up_margin_over_cost=None if not others else float((values[pick] - others[0]) / cost),
+        runner_up_margin=None if not others else float(values[pick] - others[0]),
         criterion=view.record(decision),
         larger_fit=larger_fit,
         smaller_fit=smaller_fit,
@@ -1075,7 +1181,21 @@ def _decision(
 
 
 def _restored_comparisons(
-    engine, geometry, budget, rows, scores, best_at, decisions, panels, cost, rule, seed_key, view
+    engine,
+    geometry,
+    budget,
+    rows,
+    scores,
+    best_at,
+    decisions,
+    panels,
+    cost,
+    rule,
+    seed_key,
+    view,
+    gate=None,
+    *,
+    preserve_self_gate: bool = False,
 ):
     """Adjacent-K comparisons of a best-F restored panel from fits already computed (diagnostics,
     except the ambiguity flag): the recorded decisions with the restored panel on one side, and the
@@ -1113,9 +1233,9 @@ def _restored_comparisons(
         if held is None:
             return None
         if kind == "deletion":
-            larger, larger_scores, smaller = rows, scores, held[3]
+            larger, larger_scores, smaller, smaller_rows = rows, scores, held[3], held[1]
         else:
-            larger, larger_scores, smaller = held[1], held[3], scores
+            larger, larger_scores, smaller, smaller_rows = held[1], held[3], scores, rows
         decision, _, _, shadow_details = _symmetric_decision(
             engine,
             geometry,
@@ -1128,6 +1248,9 @@ def _restored_comparisons(
             [*seed_key, "best_f", kind],
             kind,
             view,
+            gate=gate,
+            smaller_rows=smaller_rows,
+            preserve_self_gate=preserve_self_gate,
         )
         return dict(
             fit=held[2],
@@ -1531,19 +1654,34 @@ def keep_margin(F):
 
 
 def _count_pass_point(
-    engine, geometry, start, cost, rule, budget, seed_key, counter=None, census_prefix=None, path=None
+    engine,
+    geometry,
+    start,
+    cost,
+    rule,
+    budget,
+    seed_key,
+    counter=None,
+    census_prefix=None,
+    path=None,
+    gate=None,
+    *,
+    preserve_self_gate: bool = False,
 ):
     """Converged fixed-K fit and converged count decisions for one component (module docstring).
 
     engine: the component's fit.SweepEngine; geometry: count_geometry.RowGeometry of its prepared
-    panels; start: int64 K x B starting rows; cost: the per-founder cost c; rule: CountRuleParameters;
+    panels; start: int64 K x B starting rows; cost: the component's founder path code
+    (count_criterion.FounderCode; each decision reads its terms at its K); rule: CountRuleParameters;
     seed_key: the component's bootstrap key;
     counter: the component's tie-class counter (tie_rules.SharedCounter) or None; census_prefix: its
-    valley-census key prefix or None; path: a _DeletionPath that receives the adopted panels, or None.
+    valley-census key prefix or None; path: a _DeletionPath that receives the adopted panels, or None; gate: the
+    component's founder gate (count_rule.founder_gate.FounderGate) or None; preserve_self_gate: True on intermediate
+    L1 components feeding L2 so re-linked refits cannot drop a panel whose every row clears the self-gate.
     Returns a CountPass."""
     engine.ledger.start_count_pass()
     ws = engine.workspace
-    # Per-sample vectors enter the count rule restricted to the informative samples (cost's S);
+    # Per-sample vectors enter the count rule restricted to the informative samples (its S);
     # totals F stay sums over every evidence row (the other rows add exact zeros).
     view = _CountSamples(ws.count_samples)
     incoming = len(start)
@@ -1658,34 +1796,45 @@ def _count_pass_point(
         # Founders without a private cell (q = 0) are decided first, as in the join.
         without = tuple(int(f) for f in np.flatnonzero(~_own_sequence(X)))
         optimistic = band_bound = None
+        # The bound proves the larger panel's keep; a panel the founder gate does not admit is never kept, so its
+        # round runs (and its decision is the gate's). Concurrent count histories take turns here (_decision_gate):
+        # both the founder gate and the option table are decision scratch budgeted for one call at a time.
         if use_bound and not without:
-            # Every founder has a private cell: the optimistic block options of any K - 1 panel also
-            # bound every shadow panel, so a bound that proves the total-gain test for every deletion
-            # proves the sequence test too. The bound is summed over samples at one option per block
-            # (a panel's options are common to its samples); the round is skipped only when the
-            # replicate-wise form also proves the band (the decision's own bootstrap stream).
-            # Concurrent count histories take turns here (_decision_gate): the option table is decision scratch.
+            excluded = False
             with _decision_gate(engine):
-                with budget.scope(sample_threads(ws.samples, budget)):
-                    sigma, option_offsets = option_scores(ws.leaves, ws.offsets, ws.windows.view(K - 1), K - 1)
-                normalisers = engine.normalisers(K - 1, budget)
-                starts = option_offsets[:-1]
-                # Each option's samples are summed in order before taking the best block total.
-                optimistic = float(
-                    panel_objective(np.maximum.reduceat(sigma.cumsum(axis=1)[:, -1], starts))
-                    + panel_objective(normalisers)
-                )
-                tolerance = COUNT_BOUND_RELATIVE * max(1.0, abs(F), abs(optimistic), abs(K * cost - 2.0 * F))
-                excluded, band_bound = count_criterion.deletion_bound_excludes(
-                    view(scores),
-                    sigma if view.rows is None else sigma[:, view.rows],
-                    starts,
-                    view(normalisers),
-                    cost,
-                    tolerance=tolerance,
-                    config=rule,
-                    seed_key=[*seed_key, label, "deletion"],
-                )
+                terms = cost.at(K, include_start=False)
+                if gate is None:
+                    gate_open = True
+                else:
+                    with budget.scope(sample_threads(ws.samples, budget)):
+                        gate_open = gate.bound_skips(X, terms.threshold)
+                if gate_open:
+                    # Every founder has a private cell: the optimistic block options of any K - 1 panel also
+                    # bound every shadow panel, so a bound that proves the total-gain test for every deletion
+                    # proves the sequence test too. The bound is summed over samples at one option per block
+                    # (a panel's options are common to its samples); the round is skipped only when the
+                    # replicate-wise form also proves the band (the decision's own bootstrap stream).
+                    with budget.scope(sample_threads(ws.samples, budget)):
+                        sigma, option_offsets = option_scores(ws.leaves, ws.offsets, ws.windows.view(K - 1), K - 1)
+                    normalisers = engine.normalisers(K - 1, budget)
+                    starts = option_offsets[:-1]
+                    # Each option's samples are summed in order before taking the best block total.
+                    optimistic = float(
+                        panel_objective(np.maximum.reduceat(sigma.cumsum(axis=1)[:, -1], starts))
+                        + panel_objective(normalisers)
+                    )
+                    charge = terms.threshold + len(view(scores)) * terms.start
+                    tolerance = COUNT_BOUND_RELATIVE * max(1.0, abs(F), abs(optimistic), abs(charge))
+                    excluded, band_bound = count_criterion.deletion_bound_excludes(
+                        view(scores),
+                        sigma if view.rows is None else sigma[:, view.rows],
+                        starts,
+                        view(normalisers),
+                        terms,
+                        tolerance=tolerance,
+                        config=rule,
+                        seed_key=[*seed_key, label, "deletion"],
+                    )
             if excluded:
                 skipped_rounds[K] = (X, scores, larger_fit, label)
                 return (
@@ -1745,6 +1894,9 @@ def _count_pass_point(
             "deletion",
             view,
             decision_options=observed,
+            gate=gate,
+            smaller_rows=smaller.rows,
+            preserve_self_gate=preserve_self_gate,
         )
         shadow_details = {pick: detail}
         shadow_options = {pick: observed}
@@ -1779,6 +1931,9 @@ def _count_pass_point(
                 "deletion",
                 view,
                 decision_options=member_observed,
+                gate=gate,
+                smaller_rows=member.rows,
+                preserve_self_gate=preserve_self_gate,
             )
             shadow_details[position] = detail
             shadow_options[position] = member_observed
@@ -1808,7 +1963,6 @@ def _count_pass_point(
             chosen,
             refits,
             pick,
-            cost,
             view,
             larger_fit=larger_fit,
             smaller_fit=smaller.summary.label,
@@ -1852,15 +2006,15 @@ def _count_pass_point(
 
     def hidden_failures(X, scores, decided):
         """Diagnostics only: founders other than the decided one whose sequence part fails the
-        effective-carrier test (m <= 0 or m' <= 0 on q) at a kept deletion round."""
+        code test (m <= 0 on q; the leave-one-sample-out m' is reported) at a kept deletion round."""
         failing = []
         with _decision_gate(engine):
             for f in range(len(X)):
                 if f == decided:
                     continue
                 shadow_scores, _, _ = _sequence_scores(engine, geometry, X, scores, np.delete(X, f, axis=0), budget)
-                value, loso = _point_margins(view(scores), view(shadow_scores), cost)
-                if not (value > 0.0 and loso > 0.0):
+                value, loso = _point_margins(view(scores), view(shadow_scores), cost.at(len(X), include_start=False))
+                if not value > 0.0:
                     failing.append((int(f), float(value), float(loso)))
         return tuple(failing)
 
@@ -1889,7 +2043,20 @@ def _count_pass_point(
         adopt(final)
         deferred_refits(len(X))
         comparisons = _restored_comparisons(
-            engine, geometry, budget, X, scores, best_at, decisions, panels, cost, rule, seed_key, view
+            engine,
+            geometry,
+            budget,
+            X,
+            scores,
+            best_at,
+            decisions,
+            panels,
+            cost,
+            rule,
+            seed_key,
+            view,
+            gate,
+            preserve_self_gate=preserve_self_gate,
         )
         replaced = BestFReplacement(from_fit=from_fit, to_fit=final.summary.label, gain=gain, **comparisons)
     # A count-margin gap is data resolution. Only the selected search ancestry,
@@ -1904,7 +2071,20 @@ def _count_pass_point(
         adopt(final)
         deferred_refits(len(X))
         comparisons = _restored_comparisons(
-            engine, geometry, budget, X, scores, best_at, decisions, panels, cost, rule, seed_key, view
+            engine,
+            geometry,
+            budget,
+            X,
+            scores,
+            best_at,
+            decisions,
+            panels,
+            cost,
+            rule,
+            seed_key,
+            view,
+            gate,
+            preserve_self_gate=preserve_self_gate,
         )
         replaced = BestFReplacement(
             from_fit=from_fit, to_fit=final.summary.label, gain=panel_objective(scores) - old_F, **comparisons
@@ -2006,7 +2186,7 @@ def count_pass(
     engine: SweepEngine,
     geometry: count_geometry.RowGeometry,
     start: NDArray[np.int64],
-    cost: float,
+    cost: count_criterion.FounderCode,
     rule: CountRuleParameters,
     budget: RefinementExecution,
     seed_key: Sequence[int | str],
@@ -2014,6 +2194,8 @@ def count_pass(
     alternative_starts: Sequence[Sequence[Sequence[int]]] = (),
     *,
     concurrent: bool = True,
+    gate=None,
+    preserve_self_gate: bool = False,
 ) -> CountPass:
     """Joint input/fit-direction/count-choice continuations within the configured leaf budget.
 
@@ -2046,6 +2228,8 @@ def count_pass(
             counter=counter,
             census_prefix=worker.census_prefix,
             path=path,
+            gate=gate,
+            preserve_self_gate=preserve_self_gate,
         )
 
     def branch_worker(fit_choices, count_choices, input_key):

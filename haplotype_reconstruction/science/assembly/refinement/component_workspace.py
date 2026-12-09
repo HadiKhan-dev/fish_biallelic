@@ -158,7 +158,7 @@ class ComponentWorkspace:
         uncalled (the only sites where pair codes 3-6 occur). windows: stages.assembly.storage.Windows over them, the
         robust log evidence of the seven pair codes and the switch costs (resident or streamed).
     count_samples: int64 evidence rows of the informative samples (informative_samples), the
-        samples the count rule reads (count_rule.criterion.founder_cost's S); None when every sample is
+        samples the count rule reads (its S); None when every sample is
         informative (or, degenerate, none is: every score is then 0 and every row is kept).
     bin_size: surrogate bin (sites) = max(min_sites_per_bin, ceil(L_c / max_bins)).
     emissions: per block float64 (S, R_b(R_b + 1)/2, bins_b) binned surrogate emissions.

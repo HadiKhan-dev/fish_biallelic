@@ -85,7 +85,6 @@ class SearchState(Protocol):
     tie_settings: TieSettings
     tie_lock: Lock
     geometry: RowGeometry
-    near_identity: float
     counter: CountStep
     # The batch linker's path score (None: content alone decides inside tie classes).
     linkage: Callable[[Path], float] | None

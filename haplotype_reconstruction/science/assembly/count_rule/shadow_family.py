@@ -21,6 +21,8 @@ def shadow_family_decision(
 ):
     """Evaluate an admitted family or its conventional incumbent; reduce one rule.
 
+    ``cost``: the decision's criterion.CountCost (the total test's code terms).
+
     ``evaluate(paths, multiple)`` returns decisions in Cartesian order. Withhold
     preserves a decision's bootstrap ambiguity, including the join's lazy band.
     Score in canonical Cartesian order to align prefix-shared member vectors.
@@ -29,7 +31,7 @@ def shadow_family_decision(
     Family membership and the ordering of diagnostic arrays stay unchanged.
     """
     combinations = math.prod(map(len, choices))
-    total_passes = passes(larger - smaller, cost, len(larger))
+    total_passes = passes(larger - smaller, cost, True)
     admitted = combinations <= int(config.shadow_combinations)
     enumerate_family = admitted and total_passes
     incumbent = tuple(options[-1] if reverse else options[0] for options in choices)

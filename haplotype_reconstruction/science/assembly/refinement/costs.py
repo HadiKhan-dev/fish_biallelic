@@ -263,10 +263,16 @@ def component_task_bytes(panels, samples, founders, config, *, min_sites_per_bin
         + 16 * samples * (maximum_k + 2)
         + (8 * samples * sites if resident else 0)
     )
+    # The count rule's founder gate holds one max-path traceback per thread of the component's share while a
+    # decision it is asked of runs (decisions take turns; count_rule.founder_gate.working_bytes).
+    from ..count_rule.founder_gate import working_bytes as gate_bytes
+
+    gate = gate_bytes(sites, maximum_k, cores)
     return (
         component_bytes(panels, samples, min_sites_per_bin=min_sites_per_bin, max_bins=config.proposal_max_bins)
         + max(1, cores) * child
         + families
+        + gate
         # Optional score residence includes Python keys/metadata, not just N
         # floats. One shared ledger serves every concurrent fit and branch.
         + SCORE_LEDGER_BYTES

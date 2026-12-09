@@ -13,12 +13,15 @@ from dataclasses import dataclass
 import numpy as np
 import pytest
 
+from haplotype_reconstruction.science.assembly.count_rule.criterion import CountCost
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.count_rule.shadow_family import SHADOW_PRIOR, shadow_family_decision
 
 pytestmark = pytest.mark.method_unit("aj33")
 
-PASSING = (np.full(20, 2.0), np.zeros(20))  # larger, smaller: the total test passes (m = 40/c - 1/2)
+# Code terms of the decision (C = 1, t = 0.5 nats), the criterion's own record built directly.
+COST = CountCost(3, 1.0, 0.5)
+PASSING = (np.full(20, 2.0), np.zeros(20))  # larger, smaller: the total test passes (m = 40 - 20 t - C = 29)
 FAILING = (np.zeros(20), np.zeros(20))  # no total gain: the total test fails
 
 
@@ -60,7 +63,7 @@ def decide(choices, larger_smaller, table, *, budget=2048, reverse=False):
     larger, smaller = larger_smaller
     options = []
     decision, details = shadow_family_decision(
-        choices, larger, smaller, 1.0, CountRuleParameters(shadow_combinations=budget), evaluate,
+        choices, larger, smaller, COST, CountRuleParameters(shadow_combinations=budget), evaluate,
         reverse=reverse, withhold=withhold, decision_options=options,
     )
     return decision, details, evaluate.calls, withheld, options

@@ -50,8 +50,7 @@ def join_settings(*, level_one=False, reverse=False, census=None, paths_per_endp
     return JoinSettings(
         LinkerParameters() if linker is None else linker,
         JoinParameters(paths_per_endpoint=paths_per_endpoint),
-        CountRuleParameters(2000, 0.95, 0.01, 2048),
-        0.5,
+        CountRuleParameters(2000, 0.95, 2048),
         recombination_tolerance,
         level_one,
         ChromosomeGeneticMap("synthetic") if genetic_map is None else genetic_map,

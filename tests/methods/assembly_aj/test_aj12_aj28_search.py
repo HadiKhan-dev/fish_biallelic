@@ -8,7 +8,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 
 from haplotype_reconstruction.contracts.assembly import JoinInputs
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
-from haplotype_reconstruction.science.assembly.count_rule.geometry import RowGeometry
+from haplotype_reconstruction.science.assembly.count_rule import criterion
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.join.alternatives import observed_plateau_family
 from haplotype_reconstruction.science.assembly.join.count_step import count_step, deaths, final_census
@@ -55,7 +55,7 @@ def make_search(dosages=((0, 0),) * 6 + ((2, 2),) * 6, *, paths=PATHS, runner=No
         (lambda quota, overrides: beam) if runner is None else runner,
         config=JoinParameters(paths_per_endpoint=quota, full_scores_per_kind=4),
         count_rule_config=CountRuleParameters(),
-        cost_scale=0.2,
+        founder_code=criterion.founder_code([len(block.inference) for block in inputs.blocks]),
         linkage=linkage,
         genetic_map=ChromosomeGeneticMap("contig"),
     )
@@ -102,15 +102,13 @@ def test_search_restarts_tier_one_after_gain_and_certifies_after_count_stall():
 
 @pytest.mark.method_unit("aj14")
 def test_admissibility_keeps_slot_witnesses_and_seed_exemptions():
-    calls = np.array([[0, 0, 0, 0], [1, 1, 1, 1]], dtype=np.int8)
-    geometry = RowGeometry([calls, calls])
     old = [(0, 1), (0, 0), (1, 1)]
     shuffled = [(0, 0), (0, 1), (1, 1)]
-    assert _admissible(old, old, geometry, 0.01)
-    assert not _admissible(old, shuffled, geometry, 0.01)
-    assert _admissible(old, shuffled, geometry, 0.01, exempt={1})
-    assert not _admissible(FOUNDERS, [(0, 0), (0, 0)], geometry, 0.01)
-    assert _admissible(FOUNDERS, [(0, 0), (0, 0)], geometry, 0.01, exempt={1})
+    assert _admissible(old, old)
+    assert not _admissible(old, shuffled)  # (0, 1) would lose every private cell
+    assert _admissible(old, shuffled, exempt={1})
+    assert not _admissible(FOUNDERS, [(0, 0), (0, 0)])
+    assert _admissible(FOUNDERS, [(0, 0), (0, 0)], exempt={1})
     assert improves(-999.99, -1000.0)
     assert not improves(-999.99999999, -1000.0)
     assert not improves(-1000.0, -1000.0)
@@ -186,17 +184,24 @@ def test_pure_path_death_cleans_up_before_testing_a_supported_path():
 
 @pytest.mark.method_unit("aj22")
 @pytest.mark.parametrize("alternate_carriers", [1, 6])
-def test_birth_requires_leave_one_out_support_and_reuses_the_exact_evidence(alternate_carriers):
+def test_birth_pays_the_path_code_and_reuses_the_exact_evidence(alternate_carriers):
     search = make_search(dosages=((0, 0),) * 6 + ((2, 2),) * alternate_carriers)
     install_panel(search, [(0, 0)])
     panel, base = search.selected, search.baseline_scores
     forwards = search.panel_forwards(panel)
     found, larger, scores, traps = search.counter.birth(panel, [*PATHS, PATHS[-1]], forwards, base)
     assert found["novel"] == 3 and traps == 0
+    # The birth's margin is its total gain less the start terms and the founder code of K = 2 (aj30).
+    cost = search.code.at(2)
+    assert_allclose(found["margin"], found["total_gain"] - len(base) * cost.start - cost.threshold, rtol=1e-9)
     if alternate_carriers == 1:
-        assert larger is scores is None and found["survivors"] == found["exact"] == 0
+        # One carrier pays the code (about 21 nats of gain against 9.5 charged: no sample-count requirement), and
+        # resampling drops it in about a third of the replicates: the birth is made and flagged ambiguous.
+        assert larger == FOUNDERS and found["accepted"] == [1, 1] and found["margin"] > 5
+        assert found["ambiguous"] and found["band"][0] < 0.0 < found["band"][1]
     else:
         assert larger == FOUNDERS and found["accepted"] == [1, 1] and found["total_gain"] > 35
+        assert not found["ambiguous"]
         # The bound-selected sparse evaluation agrees with the whole-panel recurrence.
         assert_allclose(scores, viterbi(search.layout, FOUNDERS, search.penalty), atol=1e-10, rtol=0.0)
         prior = search.counter.exact_sample_scores

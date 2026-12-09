@@ -181,6 +181,7 @@ Each carried core or accretion unit has one section. The [accretion register](..
 - [AJ33](assembly.md#aj33) — Core
 - [AJ34](assembly.md#aj34) — Core
 - [AJ36](assembly.md#aj36) — Core
+- [AJ37](assembly.md#aj37) — Core
 
 ## [Founder refinement](refinement.md)
 

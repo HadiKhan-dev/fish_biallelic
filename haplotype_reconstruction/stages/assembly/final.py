@@ -281,7 +281,6 @@ def run_exchange(
     settings = RefinementSettings(
         config,
         bin_floor(level, prepared, config),
-        float(parameters.cost_scale),
         parameters.count_rule,
         level,
         session.inputs.genetic_map,
@@ -379,13 +378,13 @@ def publish_refinement_index(session: AssemblySession, state: HierarchyState, jo
     settings = RefinementSettings(
         config,
         bin_floor(state.level, state.prepared, config),
-        session.parameters.cost_scale,
         session.parameters.count_rule,
         state.level,
         session.inputs.genetic_map,
         session.ties.reverse,
         search_alleles_reversed=session.inputs.search_alleles_reversed,
         corrected=session.inputs.evidence.corrected,
+        preserve_self_gate=bool(state.level == 1 and joined_level.record.stop_reason is None),
     )
     scope = records.scoped(refined_key(state.level))
     entries = []

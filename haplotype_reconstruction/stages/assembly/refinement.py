@@ -131,7 +131,6 @@ def refine(
     settings = RefinementSettings(
         config,
         bin_floor(state.level, state.prepared, config),
-        float(parameters.cost_scale),
         parameters.count_rule,
         state.level,
         session.inputs.genetic_map,
@@ -139,6 +138,7 @@ def refine(
         session.ties.census,
         search_alleles_reversed=session.inputs.search_alleles_reversed,
         corrected=session.inputs.evidence.corrected,
+        preserve_self_gate=bool(state.level == 1 and joined.record.stop_reason is None),
     )
     records = None if session.records is None else session.records.scoped(refined_key(state.level))
     tasks = []

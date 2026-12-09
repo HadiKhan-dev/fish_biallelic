@@ -413,4 +413,4 @@ def test_the_path_strength_follows_the_view(rng):
         assert path_strength(settings.corrected) == (ASSEMBLY_PATH_DIVISOR if view is shared else PATH_DIVISOR)
     # a caller that does not say reads uncorrected evidence: the shared divisor
     assert join_settings(AssemblyParameters(), genetic_map, 2, ties).corrected is False
-    assert RefinementSettings(None, 1, 1.0, None).corrected is False
+    assert RefinementSettings(None, 1, None).corrected is False

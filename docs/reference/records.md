@@ -163,7 +163,6 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `linker` | `LinkerParameters` | state | () | 1 | LinkerParameters | True | `required` |
 | `join` | `JoinParameters` | state | () | 1 | JoinParameters | True | `required` |
 | `count_rule` | `CountRuleParameters` | state | () | 1 | CountRuleParameters | True | `required` |
-| `cost_scale` | `float` | state | () | 1 | float64 | True | `required` |
 | `recombination_tolerance` | `float` | state | () | 1 | float64 | True | `required` |
 | `level_one` | `bool` | state | () | 1 | bool | True | `required` |
 | `genetic_map` | `ChromosomeGeneticMap` | state | () | 1 | ChromosomeGeneticMap | True | `required` |
@@ -553,14 +552,14 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `optimistic_score` | `float &#124; None` | state | () | nats | float64 | True | `None` |
 | `per_sample_gain_bound` | `float &#124; None` | state | () | nats | float64 | True | `None` |
 | `per_sample_gain_bound_sample` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `band_bound` | `float &#124; None` | state | () | founder_cost | float64 | True | `None` |
-| `margin` | `float &#124; None` | state | () | founder_cost | float64 | True | `None` |
-| `band` | `tuple[float, float] &#124; None` | state | () | founder_cost | tuple[float, float] &#124; None | True | `None` |
+| `band_bound` | `float &#124; None` | state | () | nats | float64 | True | `None` |
+| `margin` | `float &#124; None` | state | () | nats | float64 | True | `None` |
+| `band` | `tuple[float, float] &#124; None` | state | () | nats | tuple[float, float] &#124; None | True | `None` |
 | `refitted` | `tuple[int, ...]` | state | () | 1 | tuple[int, ...] | True | `()` |
 | `candidate_F` | `tuple &#124; None` | state | () | 1 | tuple &#124; None | True | `None` |
 | `selected` | `int &#124; None` | state | () | 1 | int | True | `None` |
 | `selected_F` | `float &#124; None` | state | () | nats | float64 | True | `None` |
-| `runner_up_margin_over_cost` | `float &#124; None` | state | () | founder_cost | float64 | True | `None` |
+| `runner_up_margin` | `float &#124; None` | state | () | nats | float64 | True | `None` |
 | `criterion` | `dict[str, Any] &#124; None` | state | () | 1 | dict[str, Any] &#124; None | True | `None` |
 | `without_sequence` | `tuple[int, ...]` | state | () | 1 | tuple[int, ...] | True | `()` |
 | `shadow_cells` | `int` | state | () | 1 | int | True | `0` |
@@ -581,7 +580,7 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `prior` | `str &#124; None` | call | () | 1 | str | True | `None` |
 | `continuation_key` | `str &#124; None` | state | () | 1 | str | True | `None` |
 | `continuation_replayed` | `bool` | state | () | 1 | bool | True | `False` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `2` |
+| `schema` | `int` | diagnostic | () | 1 | int | True | `3` |
 
 ## assembly.BestFReplacement
 
@@ -646,7 +645,7 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `changed_local_rows` | `int &#124; None` | state | () | 1 | int | True | `None` |
 | `bin_size` | `int &#124; None` | state | () | 1 | int | True | `None` |
 | `coarse_units` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `cost` | `float &#124; None` | state | () | 1 | float64 | True | `None` |
+| `path_code` | `float &#124; None` | state | () | nats | float64 | True | `None` |
 | `decisions` | `tuple[CountDecisionRecord, ...]` | state | () | 1 | CountDecisionRecord | True | `()` |
 | `fits` | `tuple[FitSummary, ...]` | state | () | 1 | FitSummary | True | `()` |
 | `ambiguous` | `bool` | call | () | 1 | bool | True | `False` |
@@ -1603,8 +1602,8 @@ Source: [haplotype_reconstruction/contracts/panels.py](../../haplotype_reconstru
 | `founders` | `int` | call | () | 1 | int | True | `required` |
 | `accept_larger` | `bool` | call | () | 1 | bool | True | `required` |
 | `skipped_by_bound` | `bool` | call | () | 1 | bool | True | `required` |
-| `margin` | `float &#124; None` | call | () | 1 | float &#124; None | True | `required` |
-| `band` | `tuple[float, float] &#124; None` | call | () | 1 | tuple[float, float] &#124; None | True | `required` |
+| `margin` | `float &#124; None` | call | () | nats | float &#124; None | True | `required` |
+| `band` | `tuple[float, float] &#124; None` | call | () | nats | tuple[float, float] &#124; None | True | `required` |
 | `ambiguous` | `bool` | call | () | 1 | bool | True | `required` |
 
 ## panels.CountCall

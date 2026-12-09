@@ -23,6 +23,7 @@ from haplotype_reconstruction.contracts.assembly import JoinSettings, JoinTask
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel
 from haplotype_reconstruction.core.ties import SharedCounter, TieSettings
+from haplotype_reconstruction.science.assembly.count_rule.criterion import founder_code
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.join.emissions import EmissionLayout
 from haplotype_reconstruction.science.assembly.parameters import JoinParameters, LinkerParameters
@@ -69,7 +70,6 @@ def settings(*, reverse=False, paths_per_endpoint=16, count_rule=None, census=No
         LinkerParameters(),
         JoinParameters(paths_per_endpoint=paths_per_endpoint),
         CountRuleParameters() if count_rule is None else count_rule,
-        0.5,
         0.5,
         False,
         ChromosomeGeneticMap("synthetic"),
@@ -194,7 +194,7 @@ def search_for(task, evidence, *, linkage=True, beam=None, beam_runner=None, **k
         real_runner if beam_runner is None else beam_runner,
         config=task.settings.join,
         count_rule_config=task.settings.count_rule,
-        cost_scale=task.settings.cost_scale,
+        founder_code=founder_code([panel.inference.shape[0] for panel in task.prepared]),
         counter=counter,
         linkage=path_linkage if linkage else None,
         tie_settings=TieSettings(reverse=task.settings.reverse),

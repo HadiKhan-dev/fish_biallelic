@@ -4,7 +4,7 @@ from numpy.testing import assert_array_equal
 
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.refinement.count import count_pass
-from tests.methods.refinement.test_count_replays import count_fixture, count_inputs
+from tests.methods.refinement.test_count_replays import code, count_fixture, count_inputs
 
 
 def test_equal_support_roots_with_a_redundant_founder_return_the_same_two_founders():
@@ -14,7 +14,7 @@ def test_equal_support_roots_with_a_redundant_founder_return_the_same_two_founde
     # The three-founder start recombines the two true founder rows without adding data support.
     # Its count comparison must reach the supported two-founder result.
     result = count_pass(
-        engine, geometry, nominal, 0.2, CountRuleParameters(bootstrap_resamples=40), team,
+        engine, geometry, nominal, code(fixture), CountRuleParameters(bootstrap_resamples=40), team,
         ("incoming-counts", 71), alternative_starts=(larger,),
     )
     assert_array_equal(result.rows, [[0, 0], [1, 1]])

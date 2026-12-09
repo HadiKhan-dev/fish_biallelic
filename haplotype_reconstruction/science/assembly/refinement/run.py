@@ -23,6 +23,7 @@ from haplotype_reconstruction.core.ties import TieCensus
 from .. import orders as tie_rules
 from ..count_rule import criterion as count_criterion
 from ..count_rule import geometry as count_geometry
+from ..count_rule.founder_gate import founder_gate
 from ..count_rule.parameters import CountRuleParameters
 from .capabilities import ComponentWorkspaceView, RefinementExecution, RefinementRecords
 from .costs import component_store_bytes
@@ -42,7 +43,6 @@ MacroContext = tuple[list[tuple[int, int]], list[NDArray[np.int64]]]
 class RefinementSettings:
     config: RefinementParameters
     min_sites_per_bin: int
-    cost_scale: float
     count_rule: CountRuleParameters
     level: int = 0
     genetic_map: ChromosomeGeneticMap | None = None
@@ -54,6 +54,10 @@ class RefinementSettings:
     # The component's evidence carries the read-sharing correction (AssemblyEvidence.corrected): the path strength of
     # the proposal surrogate's penalty (science.assembly.parameters.path_strength).
     corrected: bool = False
+    # True on intermediate L1 components that feed L2: preserves a panel whose every row clears the self-gate against
+    # its own siblings (X+ \ {r}), preventing short-span IBD-chimera compression in refit Y from irreversibly dropping
+    # a true founder before L2 sees the wider span.
+    preserve_self_gate: bool = False
 
 
 def _tie_record(counter):
@@ -207,7 +211,7 @@ def _polish(engine, result, budget):
 def _attempt(engine, geometry, start_rows, cost, settings, budget, seed_key, counter, alternative_starts, **options):
     """One attempt at the component: its count pass, then its polish. Returns dict(stopped, count_stop: the
     count pass's window-work stop record or None, result, polish record, polish_stop: the polish's stop record
-    or None). options: count_pass's (concurrent)."""
+    or None). options: count_pass's (concurrent, gate, preserve_self_gate)."""
     try:
         result = count_pass(
             engine,
@@ -359,14 +363,21 @@ def refine_component(
             reverse=settings.reverse,
         )
     geometry = count_geometry.RowGeometry.from_panels(panels, reverse=settings.reverse)
-    # S = the component's informative samples: founder-excluded (uniform) samples and samples
-    # without evidence at a complete site score exactly 0 for every panel.
-    cost = float(
-        count_criterion.founder_cost(
-            [panel.sites for panel in panels],
-            cast(ComponentWorkspaceView, workspace).count_sample_count,
-            settings.cost_scale,
-        )
+    # The founder path code of the component's span over its prepared rows (count_criterion.founder_code); each
+    # count decision reads its K terms (FounderCode.at). S (the count tests' sample count) is the component's
+    # informative samples: founder-excluded (uniform) samples and samples without evidence at a complete site score
+    # exactly 0 for every panel.
+    cost = count_criterion.founder_code([panel.inference.shape[0] for panel in panels])
+    # The count rule's founder gate of the component's prepared panels on its evidence (count_rule.founder_gate; None
+    # without a map: the path-code test alone).
+    view = cast(ComponentWorkspaceView, workspace)
+    gate = founder_gate(
+        panels,
+        settings.genetic_map,
+        view.evidence,
+        np.arange(int(view.offsets[-1]), dtype=np.int64),
+        reset_rate=settings.config.reset_rate,
+        map_probability_floor=settings.config.map_probability_floor,
     )
     # Deterministic bootstrap streams per component and decision (positions, size).
     seed_key = [int(panels[0].positions[0]), int(panels[-1].positions[-1]), int(blocks), int(founders)]
@@ -385,7 +396,19 @@ def refine_component(
         engine.records = engine._base_records = records
         engine.census = None if sink is None else events.append
         engine.speculative = False
-        attempt = _attempt(engine, geometry, start_rows, cost, settings, budget, seed_key, counter, alternative_starts)
+        attempt = _attempt(
+            engine,
+            geometry,
+            start_rows,
+            cost,
+            settings,
+            budget,
+            seed_key,
+            counter,
+            alternative_starts,
+            gate=gate,
+            preserve_self_gate=settings.preserve_self_gate,
+        )
         if attempt["stopped"] and engine.speculative:
             counter = tie_rules.SharedCounter()
             engine.restart(counter, None if records is None else records.hiding())
@@ -401,6 +424,8 @@ def refine_component(
                 counter,
                 alternative_starts,
                 concurrent=False,
+                gate=gate,
+                preserve_self_gate=settings.preserve_self_gate,
             )
         elif sink is not None:
             for event in events:
@@ -437,7 +462,7 @@ def refine_component(
             founders=int(founders),
             bin_size=int(cast(ComponentWorkspaceView, workspace).bin_size),
             coarse_units=engine.windows.coarse_units,
-            cost=cost,
+            path_code=cost.path,
             branch_evaluations=0,
             branch_status="window_work_bound",
             input_alternatives=tuple(incoming),
@@ -461,7 +486,7 @@ def refine_component(
         changed_local_rows=int(np.count_nonzero(rows != start_rows)) if same_shape else None,
         bin_size=int(cast(ComponentWorkspaceView, workspace).bin_size),
         coarse_units=engine.windows.coarse_units,
-        cost=cost,
+        path_code=cost.path,
         decisions=result.decisions,
         fits=result.fits,
         ambiguous=result.ambiguous,

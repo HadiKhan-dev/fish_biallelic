@@ -8,6 +8,7 @@ import pytest
 from numpy.testing import assert_array_equal
 
 from haplotype_reconstruction.contracts.assembly import CountDecisionRecord
+from haplotype_reconstruction.science.assembly.count_rule.criterion import founder_code
 from haplotype_reconstruction.science.assembly.count_rule.geometry import RowGeometry
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.refinement import count
@@ -27,6 +28,11 @@ def count_fixture(*, redundant=False, both_founders=False, copies=None):
     )
 
 
+def code(fixture):
+    """The fixture component's founder path code over its prepared rows."""
+    return founder_code([len(panel.inference) for panel in fixture.panels])
+
+
 def count_inputs(fixture):
     engine = B.engine(B.workspace(fixture))
     geometry = RowGeometry.from_panels(fixture.panels)
@@ -38,7 +44,7 @@ def count_inputs(fixture):
 @pytest.mark.method_unit("rc11")
 def test_count_refits_the_only_founder_without_private_cells_then_stops_at_two():
     fixture = count_fixture(redundant=True)
-    component, result = B.refine(fixture, cost_scale=0.2)
+    component, result = B.refine(fixture)
     assert_array_equal(component.rows, [[0, 0], [1, 1]])
     assert result.founders_before == 3 and result.founders == 2
     assert [(item.kind, item.founders) for item in result.decisions] == [("deletion", 3)]
@@ -51,7 +57,10 @@ def test_count_refits_the_only_founder_without_private_cells_then_stops_at_two()
 
 @pytest.mark.method_unit("rc10")
 def test_common_block_options_bound_every_deletion_and_certify_the_skip():
-    fixture = count_fixture(copies=10)
+    # 20 carriers per founder: the replicate-wise bound then proves the band by about 37 nats against the start
+    # terms of 60 samples (at 10 per founder the exact call is still clear, band [11.6, 128.8], but the bound is
+    # 0.1 nats short of proving it and the round runs).
+    fixture = count_fixture(copies=20)
     engine, _, rows, budget = count_inputs(fixture)
     work = engine.workspace
     sigma, offsets = count.option_scores(work.leaves, work.offsets, work.windows.view(2), 2)
@@ -62,14 +71,15 @@ def test_common_block_options_bound_every_deletion_and_certify_the_skip():
     for omitted in itertools.product(range(3), repeat=2):
         panel = np.asarray([[row for row in range(3) if row != missing] for missing in omitted]).T
         exact.append(B.reference_scores(fixture.panels, fixture.evidence, fixture.genetic_map, panel).sum())
-    assert max(exact) <= total_bound + 2e-5  # float32 emissions in the independent and compiled recurrences
+    # float32 emissions in the independent and compiled recurrences: rounding near 1e-7 of the summed scores.
+    assert max(exact) <= total_bound + 2e-5 + 1e-7 * abs(total_bound)
     per_sample = np.maximum.reduceat(sigma, offsets[:-1], axis=0).sum() + normalisers.sum()
     assert per_sample - total_bound > 5
-    component, result = B.refine(fixture, cost_scale=0.015)
+    component, result = B.refine(fixture)
     assert_array_equal(component.rows, rows)
     (round_,) = result.decisions
     assert round_.accept_larger and not round_.ambiguous and round_.skipped_by_bound
-    assert not round_.refitted and round_.band_bound > 0.05
+    assert not round_.refitted and round_.band_bound > 5
 
 
 @pytest.mark.method_unit("rc12")
@@ -82,7 +92,7 @@ def test_symmetric_null_scores_the_complete_nearest_family_when_the_total_clears
     view = count._CountSamples(engine.workspace.count_samples)
     rule = CountRuleParameters(bootstrap_resamples=40, shadow_combinations=64)
     decision, without, cells, details = count._symmetric_decision(
-        engine, geometry, rows, larger, smaller, budget, 0.05, rule, ["symmetric", 7], "deletion", view
+        engine, geometry, rows, larger, smaller, budget, code(fixture), rule, ["symmetric", 7], "deletion", view
     )
     assert decision.accept_larger
     assert not without and cells == 2
@@ -135,7 +145,7 @@ def test_restored_comparisons_attach_the_recorded_failed_deletion_and_computed_a
         larger_scores,
         smaller_scores,
         budget,
-        0.2,
+        code(fixture),
         rule,
         ["restore", 5],
         "deletion",
@@ -162,7 +172,7 @@ def test_restored_comparisons_attach_the_recorded_failed_deletion_and_computed_a
         best,
         [entry],
         [(rows, smaller)],
-        0.2,
+        code(fixture),
         rule,
         ["restore", 5],
         view,

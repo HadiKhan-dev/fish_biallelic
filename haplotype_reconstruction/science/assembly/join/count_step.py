@@ -2,9 +2,10 @@
 
 The join objective is :mod:`.objective`'s (per sample, the maximum over sequences of unordered
 panel-path pairs of binned emissions minus a uniform penalty per state change). Same-count moves
-are judged by it alone. A count move compares a larger panel X+ with X- = X+ minus one path f (a
-death of f or a birth of f) and keeps X+ iff the effective-carrier test of
-:func:`assembly.count_rule.criterion.decide` passes on
+are judged by it alone. A count move compares a larger panel X+ (K paths) with X- = X+ minus one path
+f (a death of f or a birth of f) and keeps X+ iff the code test of
+:func:`assembly.count_rule.criterion.decide` (C_K: the batch span's founder path code over its prepared
+rows, the set and K-prior terms; t_K: the start-prior ratio) passes on
 
 * the total per-sample gain d_s = V_s(X+) - V_s(X-), and
 * its sequence part q_s = V_s(X+) - V_s(X+^sigma): X+^sigma replaces every cell (block, row) of
@@ -13,13 +14,18 @@ death of f or a birth of f) and keeps X+ iff the effective-carrier test of
   family fits the shadow budget and the total test passes; otherwise the conventional
   incumbent is evaluated, with count_unverified only for a passing total and budget overflow).
 
-Every distance of this step (nearest rows, near identity) is measured on the blocks' pre-fill
-inference calls, the calls the join's likelihood reads (:mod:`assembly.count_rule.geometry`).
+Every distance of this step (nearest rows) is measured on the blocks' pre-fill inference calls,
+the calls the join's likelihood reads (:mod:`assembly.count_rule.geometry`).
 
-A path whose every cell another path uses (a pure mosaic, e.g. any recombinant of panel paths),
-or which lies within the near-identity rate (CountRuleParameters.near_identity, 1% of called sites) of
-another panel path over the span, has q = 0: it is never added and always deleted. Switch savings
-never justify a path; a near-identical row's q comes only from its few differing sites;
+Before the test, the count rule's founder gate (:mod:`assembly.count_rule.founder_gate`): X+ may be kept or added
+only if the gate admits its focal path (the death tested, the birth added) against the panel's other paths over the
+batch's span, given the decision's kind and its path-code threshold C_K (JoinFounderGate maps the paths to the
+prepared rows they copy). A larger panel the gate does not admit is withheld; the gate is asked only when the test
+would keep X+.
+
+A path whose every cell another path uses (a pure mosaic, e.g. any recombinant of panel paths) has
+q = 0: it is never added and always deleted. Switch savings never justify a path; a near-identical
+row's q comes only from its few differing sites, and its code C_K must be paid by them;
 q_s <= d_s for every sample (X+^sigma contains X-).
 
 Count moves are single deaths of panel paths and single births of pool paths. A merge or rehoming
@@ -33,7 +39,7 @@ decided; (3) otherwise the birth with the largest total gain among the pool birt
 accepts is added. "Largest" is decided by tie classes of the join log likelihood
 (ties.quantum("join_ll", |V(P)|)): within a class the path's content decides. Births are excluded by per-sample
 upper bounds (two-region bounds of
-:mod:`.certify`; u_s >= d_s >= q_s) through the necessary conditions of the effective-carrier test,
+:mod:`.certify`; u_s >= d_s >= q_s) through the necessary conditions of the code test,
 and scored exactly best-first until the bound excludes every remaining birth. Work per step:
 O(D k |pool|) bounds plus exact scores restricted to the samples a bound cannot rule out.
 
@@ -49,6 +55,7 @@ import copy
 import re
 import threading
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -103,8 +110,8 @@ def _test_record(test) -> dict:
 class PendingDecision:
     """A count decision whose bootstrap band is computed only when a caller records it.
 
-    The point part (both effective-carrier tests, the verdict and min(m_d, m_q)) equals
-    count_criterion.decide's: the same differences and the same test. The band of min(m_d, m_q)
+    The point part (both code tests, the verdict and min(m_d, m_q)) equals
+    count_criterion.decide's: the same differences, code terms and test. The band of min(m_d, m_q)
     (count_criterion.decide or the shadow family's shared draws) depends only on the decision's own
     scores, cost, configuration and seed key, and only the decision a record reports reads it:
     the shadow and birth choices compare verdicts, margins and gains. :meth:`resolve` returns the
@@ -113,24 +120,40 @@ class PendingDecision:
     unchanged; the other candidates' bands are never drawn (computed only for the winner).
     """
 
-    __slots__ = ("kind", "accept_larger", "margin", "total", "sequence", "_inputs", "_resolved")
+    __slots__ = (
+        "kind",
+        "accept_larger",
+        "margin",
+        "total",
+        "sequence",
+        "cost",
+        "_inputs",
+        "_resolved",
+        "_clear_ambiguous",
+    )
 
-    def __init__(self, kind, accept_larger, margin, total, sequence, inputs):
+    def __init__(self, kind, accept_larger, margin, total, sequence, cost, inputs):
         self.kind = kind
+        self.cost = cost
         self.accept_larger = accept_larger
         self.margin = margin
         self.total = total
         self.sequence = sequence
         self._inputs = inputs
         self._resolved = None
+        self._clear_ambiguous = False
 
-    def withheld(self) -> PendingDecision:
-        """The same decision with the larger panel withheld (opposed shadow verdicts)."""
-        withheld = PendingDecision(self.kind, False, self.margin, self.total, self.sequence, self._inputs)
+    def withheld(self, *, clear_ambiguous: bool = False) -> PendingDecision:
+        """The same decision with the larger panel withheld (opposed shadow verdicts, or the founder gate)."""
+        withheld = PendingDecision(self.kind, False, self.margin, self.total, self.sequence, self.cost, self._inputs)
+        withheld._clear_ambiguous = bool(clear_ambiguous or self._clear_ambiguous)
         if self._resolved is not None:
-            withheld._resolved = (
-                replace(self._resolved, accept_larger=False) if self._resolved.accept_larger else self._resolved
-            )
+            if withheld._clear_ambiguous:
+                withheld._resolved = replace(self._resolved, accept_larger=False, ambiguous=False)
+            elif self._resolved.accept_larger:
+                withheld._resolved = replace(self._resolved, accept_larger=False)
+            else:
+                withheld._resolved = self._resolved
         return withheld
 
     def retained_bytes(self) -> int:
@@ -149,7 +172,7 @@ class PendingDecision:
             charge += 2 * _OBJECT_BYTES + _MARGIN_TEST_BYTES
         return charge + _DECISION_BYTES  # room for the decision a later resolve records
 
-    def resolve(self, cost, config) -> count_criterion.CountDecision:
+    def resolve(self, config) -> count_criterion.CountDecision:
         if self._resolved is not None:
             return self._resolved
         larger, smaller, shadow, seed_panel, family = self._inputs
@@ -158,14 +181,16 @@ class PendingDecision:
                 larger,
                 smaller,
                 shadow,
-                cost,
+                self.cost,
                 kind=self.kind,
                 config=config,
                 seed_key=("join_count", self.kind, sorted(seed_panel)),
             )
         else:
             decision = family.family().decide(shadow)
-        if decision.accept_larger and not self.accept_larger:
+        if self._clear_ambiguous:
+            decision = replace(decision, accept_larger=False, ambiguous=False)
+        elif decision.accept_larger and not self.accept_larger:
             decision = replace(decision, accept_larger=False)
         self._resolved = decision
         # The recorded decision is all a later caller reads: release the scores, the shadow and a shadow
@@ -181,7 +206,7 @@ class _ShadowFamily:
     __slots__ = ("total", "_arguments", "_family")
 
     def __init__(self, larger, smaller, cost, kind, config, seed_panel):
-        self.total = margin_test(larger - smaller, cost, len(larger))
+        self.total = margin_test(larger - smaller, cost, True)
         self._arguments = (larger, smaller, cost, kind, config, seed_panel)
         self._family = None
 
@@ -218,14 +243,43 @@ def _details_bytes(details) -> int:
     return charge
 
 
+class JoinFounderGate:
+    """The count rule's founder gate (count_rule.founder_gate) on join panels.
+
+    A join panel is a list of paths of local rows, one per input component; ``blocks`` are the batch's materialised
+    input components, whose ``rows`` (K_c x B_c prepared rows) map a path to the prepared rows it copies over the
+    batch's span. ``gate(panel, founder, kind, threshold)`` asks FounderGate.admits of those rows (``founder``: the
+    decided path's index in the panel; ``kind``: "addition" (a join birth) or "deletion" (a join death);
+    ``threshold``: the decision's path-code threshold C_K); the alternative is the panel's other paths, the
+    decision's smaller panel."""
+
+    def __init__(self, gate, blocks, *, claim: Callable[[], int] | None = None):
+        self.gate = gate
+        self.sources = [np.asarray(block.rows, dtype=np.int64) for block in blocks]
+        self.claim = claim
+
+    def __call__(self, panel, founder, kind, threshold) -> bool:
+        rows = np.concatenate(
+            [source[[int(path[c]) for path in panel]] for c, source in enumerate(self.sources)], axis=1
+        )
+        decision = "join_birth" if kind == "addition" else "join_death"
+        with getattr(self.gate, "_lock", nullcontext()):
+            if self.claim is not None:
+                self.claim()
+            return self.gate.admits(rows, founder, decision, threshold)
+
+
 class CountStep:
     """One count decision at a panel certified for same-count moves (deaths first, then births).
 
-    layout: the join's EmissionLayout; penalty: the join's switch penalty; cost: the per-founder
-    cost c (count_criterion.founder_cost); samples: S; geometry: count_geometry.RowGeometry of the batch's
+    layout: the join's EmissionLayout; penalty: the join's switch penalty; code: the batch span's
+    founder path code (count_criterion.founder_code over its prepared rows; a decision between K and K - 1
+    paths reads code.at(K)); samples: S; geometry: count_geometry.RowGeometry of the batch's
     blocks; config: CountRuleParameters; score(panel) -> exact per-sample scores of a panel (the
     search's full scorer, which counts its evaluations). Panels are lists of path tuples (local
     rows per block). exact_scores / exact_sample_scores count the exact scores this step made.
+    admits(panel, focal, kind, threshold): the count rule's founder gate (JoinFounderGate; None: the path-code
+    test alone): a larger panel it does not admit is never kept or added, whatever its test.
     """
 
     def __init__(
@@ -233,7 +287,7 @@ class CountStep:
         *,
         layout: EmissionLayout,
         penalty: float,
-        cost: float,
+        code: count_criterion.FounderCode,
         samples: int,
         geometry: RowGeometry,
         config: CountRuleParameters,
@@ -244,8 +298,10 @@ class CountStep:
         choose_panel=None,
         record_count_family=None,
         tie_settings: ties.TieSettings = DEFAULT_TIE_SETTINGS,
+        admits: Callable[..., bool] | None = None,
     ) -> None:
         self.tie_settings = tie_settings
+        self.admits = admits
         self.layout = layout
         # The batch linker's path score : the data criterion inside tie classes (None: content).
         self.linkage = linkage
@@ -254,12 +310,10 @@ class CountStep:
         self.total_bins = layout.total_bins
         self.offsets = np.ascontiguousarray(layout.offsets[:-1], dtype=np.int64)
         self.penalty = float(penalty)
-        self.cost = float(cost)
+        self.code = code
         self.samples = int(samples)
-        self.threshold = self.cost / (2.0 * self.samples)
         self.geometry = geometry
         self.config = config
-        self.near_identity = float(config.near_identity)
         self.score = score
         self.exact_scores = 0
         self.exact_sample_scores = 0
@@ -321,19 +375,20 @@ class CountStep:
         larger = np.asarray(larger, np.float64)
         smaller = np.asarray(smaller, np.float64)
         shadow = np.asarray(shadow, np.float64)
-        samples = len(larger)
-        total = margin_test(larger - smaller, self.cost, samples) if family is None else family.total
-        sequence = margin_test(larger - shadow, self.cost, samples)
+        cost = self.code.at(len(seed_panel))
+        total = margin_test(larger - smaller, cost, True) if family is None else family.total
+        sequence = margin_test(larger - shadow, cost, False)
         decision = PendingDecision(
             kind,
             bool(total.passes and sequence.passes),
             float(min(total.margin, sequence.margin)),
             total,
             sequence,
+            cost,
             (larger, smaller, shadow, tuple(map(tuple, seed_panel)), family),
         )
         if key is not None and self.label is not None and ties.census_enabled(sink=self.tie_settings.census):
-            # Valley census of the count rule's continuous thresholds (margins at 0, units of c).
+            # Valley census of the count rule's continuous thresholds (margins at 0, nats).
             with self._counts:
                 ties.census(
                     "assembly.count_margin",
@@ -361,13 +416,14 @@ class CountStep:
         if cover is None:
             cover = count_geometry.covered_rows(np.asarray(smaller_panel, np.int64))
         choices, lost = shadow_choices(larger_panel[focal], cover, self.geometry)
+        cost = self.code.at(len(larger_panel))
 
         def evaluate(paths, multiple):
             family = (
                 _ShadowFamily(
                     np.asarray(larger, np.float64),
                     np.asarray(smaller, np.float64),
-                    self.cost,
+                    cost,
                     kind,
                     self.config,
                     tuple(map(tuple, larger_panel)),
@@ -390,9 +446,9 @@ class CountStep:
 
         decision, details = shadow_family_decision(
             choices,
-            larger,
-            smaller,
-            self.cost,
+            np.asarray(larger, np.float64),
+            np.asarray(smaller, np.float64),
+            cost,
             self.config,
             evaluate,
             reverse=self.geometry.reverse,
@@ -402,6 +458,10 @@ class CountStep:
             cause="nearest_shadow_budget" if details["count_unverified"] else None,
             budget=int(self.config.shadow_combinations),
         )
+        if decision.accept_larger and self.admits is not None:
+            if not self.admits(larger_panel, focal, kind, decision.cost.threshold):
+                # The focal path is no founder against the other paths (the gate): the smaller panel stands.
+                decision = decision.withheld(clear_ambiguous=True)
         return decision, lost, details
 
     def _record_shadow_family(self, larger_panel, smaller_panel, details, key):
@@ -462,7 +522,7 @@ class CountStep:
             return None
         removal = forwards.removal_scores()
         totals = column_sums(np.ascontiguousarray(removal))
-        pure = np.flatnonzero(~count_geometry.novel_paths(panel, self.geometry, self.near_identity))
+        pure = np.flatnonzero(~count_geometry.novel_paths(panel))
         pool = pure if len(pure) else np.arange(k)
         founder = int(
             self._choose(
@@ -490,7 +550,7 @@ class CountStep:
                 panel, rest, founder, base, smaller, "deletion", None if key is None else f"{key}/margin"
             )
             self._record_shadow_family(panel, rest, shadow_details, key)
-        decision = decision.resolve(self.cost, self.config)
+        decision = decision.resolve(self.config)
         record = dict(
             kind="death",
             founder=founder,
@@ -596,8 +656,8 @@ class CountStep:
         """The pool birth of largest total gain among those the rule accepts.
 
         Births without a private cell are pure mosaics (never accepted) and are not scored.
-        Upper bounds u_s >= d_s >= q_s exclude a birth unless two samples exceed c/(2S) and
-        sum u - max u > c/(2S) (necessary for m > 0 and m' > 0 on d and on q). The rest are
+        Upper bounds u_s >= d_s >= q_s (u clipped at 0) exclude a birth unless sum u - S t > C (K = the
+        larger panel's size; necessary for m > 0 on d, which implies it on q). The rest are
         scored exactly in decreasing sum u until no remaining bound can beat the best
         accepted total gain; exact scores are restricted to samples whose bound exceeds V_s(P).
 
@@ -616,7 +676,7 @@ class CountStep:
         for path in outside:
             found = novelty.get(path)
             if found is None:
-                found = count_geometry.has_novelty(path, panel, cover, self.geometry, self.near_identity)
+                found = count_geometry.has_novelty(path, cover)
                 # A novelty entry: one table slot and the path tuple it keeps alive (the flag is a shared bool).
                 charge = _SLOT_BYTES + _OBJECT_BYTES + _ITEM_BYTES * len(path)
                 if memo is not None and self._memo_bytes + charge <= BIRTH_MEMO_BYTES:
@@ -639,13 +699,10 @@ class CountStep:
         bounds_all = forwards.birth_values(self.rows(outside), self.offsets)
         gain_all = np.maximum(bounds_all - base[:, None], 0.0)
         totals_all = column_sums(gain_all)
-        # Float margin: a bound may undershoot the exact value by the summation-order error.
-        margin = self.threshold - SPARSE_RELATIVE * (1.0 + float(np.abs(base).max()))
-        if self.samples >= 2:
-            top = np.partition(gain_all, self.samples - 2, axis=0)[self.samples - 2 :]
-            passing = (top.min(axis=0) > margin) & (totals_all - top.max(axis=0) > margin)
-        else:
-            passing = np.zeros(len(outside), dtype=bool)
+        # Float slack: a bound may undershoot the exact sum over S samples by the summation-order error.
+        slack = SPARSE_RELATIVE * (gain_all.shape[0] + float(np.abs(base).sum()))
+        cost = self.code.at(k + 1)
+        passing = totals_all - gain_all.shape[0] * cost.start - cost.threshold > -slack
         # Pure-mosaic pool births that could pass on their total gain: a panel path covers
         # their cells (the chimera-trap indicator); their presence triggers all selected seeds.
         trap = np.flatnonzero(passing & ~is_novel)
@@ -708,7 +765,7 @@ class CountStep:
             link=lambda item: self.linkage(novel[item[1]]),
             panel=lambda item: list(panel) + [novel[item[1]]],
         )
-        decision = decision.resolve(self.cost, self.config)
+        decision = decision.resolve(self.config)
         record.update(
             accepted=list(novel[index]),
             lost_cells=int(lost),
@@ -727,7 +784,7 @@ class CountStep:
         removed = 0
         panel = list(panel)
         while len(panel) > 1:
-            pure = np.flatnonzero(~count_geometry.novel_paths(panel, self.geometry, self.near_identity))
+            pure = np.flatnonzero(~count_geometry.novel_paths(panel))
             if not len(pure):
                 break
             forwards = PanelForwards(self.layout, self.rows(panel), self.penalty, self.total_bins)
@@ -1066,7 +1123,7 @@ def final_census(search: SearchState, forwards) -> int:
     for founder in range(k):
         rest = [path for i, path in enumerate(selected) if i != founder]
         cover = count_geometry.covered_rows(np.asarray(rest, dtype=np.int64))
-        if not count_geometry.has_novelty(selected[founder], rest, cover, search.geometry, search.near_identity):
+        if not count_geometry.has_novelty(selected[founder], cover):
             failing += 1
             continue
         decision, _, _ = search.counter.shadow_decision(
@@ -1079,6 +1136,7 @@ def final_census(search: SearchState, forwards) -> int:
 __all__ = [
     "BIRTH_MEMO_BYTES",
     "PendingDecision",
+    "JoinFounderGate",
     "CountStep",
     "record_count_family",
     "apply_same_count",
