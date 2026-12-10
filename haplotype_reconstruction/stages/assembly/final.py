@@ -70,6 +70,8 @@ class AssemblySession:
     # The final role's tail exchange (stages.assembly.tail_exchange.TailExchangeSource), or None (context roles,
     # read_classes = 1).
     tail: Any = None
+    # The final role's post-exchange cavity-zipper gap refit (stages.assembly.gap_refit.GapRefitSource), or None.
+    gap_refit: Any = None
 
 
 @dataclass(frozen=True)
@@ -269,54 +271,71 @@ def run_exchange(
 
     from .completion import attached_scoring
     from .exchange import empty_exchange, exchange_components, has_candidates
+    from .gap_refit import gap_refit_components
     from .team import RefinementTeam
 
     exchanging = any(
         has_candidates(component, prepared[component.start : component.stop]) for component in components
     )
-    if not exchanging and session.tail is None:
+    gap_refit = getattr(session, "gap_refit", None)
+    if not exchanging and session.tail is None and gap_refit is None:
         return tuple(components), empty_exchange(components), tuple(alternatives)  # no evidence is attached
-    parameters = session.parameters
-    config = parameters.refinement
-    settings = RefinementSettings(
-        config,
-        bin_floor(level, prepared, config),
-        parameters.count_rule,
-        level,
-        session.inputs.genetic_map,
-        session.ties.reverse,
-        session.ties.census,
-        search_alleles_reversed=session.inputs.search_alleles_reversed,
-        corrected=session.inputs.evidence.corrected,
-    )
-    contexts = [macro_context(component, l1_context) for component in components]
     team = RefinementTeam(cores, current_budget())
-    scoring = session.inputs.evidence.scoring if session.storage is None else session.storage.scoring_ref
-    with attached_scoring(scoring) as view:
-        result = (
-            exchange_components(components, prepared, view, contexts, settings, alternatives, team)
-            if exchanging
-            else (tuple(components), empty_exchange(components), tuple(alternatives))
+    if exchanging or session.tail is not None:
+        parameters = session.parameters
+        config = parameters.refinement
+        settings = RefinementSettings(
+            config,
+            bin_floor(level, prepared, config),
+            parameters.count_rule,
+            level,
+            session.inputs.genetic_map,
+            session.ties.reverse,
+            session.ties.census,
+            search_alleles_reversed=session.inputs.search_alleles_reversed,
+            corrected=session.inputs.evidence.corrected,
         )
-        if session.tail is None:
-            return result
-        # The tail exchange is the last move on the final panel: no fit under F follows it (F prefers the joins it
-        # undoes).
-        from .exchange import apply_exchange, latent_identities
-        from .tail_exchange import offers_candidates, open_read_terms, tail_exchange_components
+        contexts = [macro_context(component, l1_context) for component in components]
+        scoring = session.inputs.evidence.scoring if session.storage is None else session.storage.scoring_ref
+        with attached_scoring(scoring) as view:
+            result = (
+                exchange_components(components, prepared, view, contexts, settings, alternatives, team)
+                if exchanging
+                else (tuple(components), empty_exchange(components), tuple(alternatives))
+            )
+            if session.tail is not None:
+                # The tail exchange runs before gap refit: no fit under F follows it (F prefers the joins it
+                # undoes).
+                from .exchange import apply_exchange, latent_identities
+                from .tail_exchange import offers_candidates, open_read_terms, tail_exchange_components
 
-        read = open_read_terms(session.tail) if offers_candidates(result[0]) else None
-        if read is None:
-            return result
+                read = open_read_terms(session.tail) if offers_candidates(result[0]) else None
+                if read is not None:
+                    components, exchange, alternatives = result
+                    components, report, alternatives, origins = tail_exchange_components(
+                        components, apply_exchange(prepared, exchange), latent_identities(prepared, exchange), view,
+                        settings, alternatives, read, session.tail.weight, team,
+                    )
+                    exchange = dict(exchange)
+                    exchange["report"] = dict(exchange.get("report") or {}, tail_exchange=report)
+                    exchange["tail_origin"] = origins
+                    result = (tuple(components), exchange, tuple(alternatives))
+    else:
+        result = (tuple(components), empty_exchange(components), tuple(alternatives))
+
+    if gap_refit is not None:
         components, exchange, alternatives = result
-        components, report, alternatives, origins = tail_exchange_components(
-            components, apply_exchange(prepared, exchange), latent_identities(prepared, exchange), view, settings,
-            alternatives, read, session.tail.weight, team,
+        result = gap_refit_components(
+            components,
+            prepared,
+            exchange,
+            alternatives,
+            session.inputs.genetic_map,
+            gap_refit,
+            reverse=session.ties.reverse,
+            team=team,
         )
-        exchange = dict(exchange)
-        exchange["report"] = dict(exchange.get("report") or {}, tail_exchange=report)
-        exchange["tail_origin"] = origins
-        return tuple(components), exchange, tuple(alternatives)
+    return result
 
 
 def publish_exchanged(session: AssemblySession, prepared: tuple, records: tuple, result: tuple) -> AssemblyProduct:

@@ -23,6 +23,11 @@ class ComponentRefit:
     changed_rows holds int64 row indices.
     panel is a derived view reconstructed from the painted panel plus these
     released/inference arrays; it is never stored.
+    yield_sites holds strictly ascending int64 component-panel column indices [A]
+    passing the per-founder Quasi-Poisson read-yield F-test (FR10), and yield_rho
+    holds the corresponding loss-clamped relative founder read yields float64[K, A]
+    in [YIELD_RHO_FLOOR, 1.0]. Both are None when no yield-active sites exist or
+    when read counts / read model were unavailable.
     """
 
     released: NDArray[np.int8] = record_field("call", axes=("K", "L"), units="1", dtype="int8")
@@ -31,6 +36,12 @@ class ComponentRefit:
     changed_sites: NDArray[np.int64] = record_field("report", axes=("Q",), units="site", dtype="int64")
     gain_nats: NDArray[np.float64] = record_field("report", axes=("Q",), units="nats", dtype="float64")
     filled: NDArray[np.bool_] = record_field("report", axes=("Q",), units="1", dtype="bool")
+    yield_sites: NDArray[np.int64] | None = record_field(
+        "state", axes=("A",), units="site", dtype="int64", default=None, kw_only=True
+    )
+    yield_rho: NDArray[np.float64] | None = record_field(
+        "state", axes=("K", "A"), units="1", dtype="float64", default=None, kw_only=True
+    )
 
     panel: ComponentPanel | None = record_field("state", dtype="ComponentPanel | None", stored=False, default=None)
 
@@ -40,13 +51,35 @@ class ComponentRefit:
 
 @dataclass(frozen=True)
 class SiteMiss:
-    """A contig's site allele-loss rates (science.refit.miss): the evidence site indices int64[M] with a nonzero rate,
-    their signed rates float64[M] (m > 0 ALT loss, m < 0 REF loss at |m|: the direction travels with the rate) and the
-    homozygote factor f of the observation law (science.shared.observation). Every unlisted site has m = 0."""
+    """A contig's site allele-loss rates and gated conversion/misfit class overrides (science.refit.miss): the evidence
+    site indices int64[M] with a nonzero allele-loss rate, their signed rates float64[M] (m > 0 ALT loss, m < 0 REF
+    loss at |m|: the direction travels with the rate) and the homozygote factor f of the observation law
+    (science.shared.observation); plus optional sparse gated conversion/misfit sites int64[C], their normalized
+    component weights float64[C, 1 + 2*Gc + Gm] (ordinary, ref_to_alt, alt_to_ref, misfit), the corresponding grids,
+    and optional materialized override likelihoods float64[N, C, 3] for those sites. Every unlisted site keeps its raw
+    law (m = 0, no override)."""
 
     sites: NDArray[np.int64] = record_field("state", axes=("M",), units="site", dtype="int64")
     rates: NDArray[np.float64] = record_field("state", axes=("M",), units="probability", dtype="float64")
     homozygote_factor: float = record_field("state", axes=(), units="1", dtype="float64", default=0.0)
+    class_sites: NDArray[np.int64] | None = record_field(
+        "state", axes=("C",), units="site", dtype="int64", default=None, kw_only=True
+    )
+    class_weights: NDArray[np.float64] | None = record_field(
+        "state", axes=("C", "W"), units="probability", dtype="float64", default=None, kw_only=True
+    )
+    conversion_grid: NDArray[np.float64] | None = record_field(
+        "state", axes=("Gc",), units="probability", dtype="float64", default=None, kw_only=True
+    )
+    misfit_grid: NDArray[np.float64] | None = record_field(
+        "state", axes=("Gm",), units="probability", dtype="float64", default=None, kw_only=True
+    )
+    override_sites: NDArray[np.int64] | None = record_field(
+        "state", axes=("C",), units="site", dtype="int64", stored=False, default=None, kw_only=True
+    )
+    override_gl: NDArray[np.float64] | None = record_field(
+        "evidence", axes=("N", "C", "3"), units="probability", dtype="float64", stored=False, default=None, kw_only=True
+    )
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -58,6 +91,16 @@ class SiteMiss:
         out = np.zeros(int(n_sites), dtype=np.float64)
         out[np.asarray(self.sites, dtype=np.int64)] = self.rates
         return out
+
+    @property
+    def has_classes(self) -> bool:
+        """Whether this contig has any gated non-loss (conversion or misfit) site classes."""
+        return self.class_sites is not None and len(self.class_sites) > 0
+
+    @property
+    def has_overrides(self) -> bool:
+        """Whether materialized sparse site-class likelihood overrides are attached."""
+        return self.override_sites is not None and self.override_gl is not None and len(self.override_sites) > 0
 
 
 @dataclass(frozen=True)

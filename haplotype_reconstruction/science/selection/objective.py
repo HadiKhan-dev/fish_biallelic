@@ -100,9 +100,12 @@ def _free_dictionary(rows: int, ceiling: float) -> NDArray[np.float64]:
 class ContextFounders:
     """The assembled context's founders in one block, for the dictionary code.
 
-    ``founders`` holds one local row per assembled founder of the covering component (this round's
-    context proposals repeated by their multiplicities; -1 = no call): founders whose local rows are
-    equal are separate claimers. Founders without a called site claim no row.
+    ``founders`` holds local rows of the covering component's assembled founders (-1 = no call).
+    Founders without a called site claim no row, and founders with identical called alleles and
+    called masks deduplicate to a single claimer (first occurrence retained in ``source``, every
+    matching input index retained in ``members``, and uncalled entries normalised to -1 in
+    ``founders``), so locally identical assembled founders cannot claim multiple distinct panel
+    rows at edit-ball cost while preserving full witness union across all merged input rows.
 
     Any founder may claim any panel row; a claimed row is coded by reference to its founder plus its
     edits, log V(n_f, d) with V(n, d) = sum_{j<=d} C(n, j) for d differing sites among the founder's
@@ -110,8 +113,8 @@ class ContextFounders:
     are coded as new rows (the dictionary term). The panel's code is its shortest description: the
     number of claimed rows m and the matching minimise the summed edit codes plus the free rows'
     dictionary term (``_best_assignment``), so the code is a function of the row set, and for fixed
-    claimers and called masks one changed call moves it by at most one edit increment, never by a
-    whole free row. The code covers only called sites: a claimed row's alleles at its founder's
+    distinct claimers and called masks one changed call moves it by at most one edit increment, never
+    by a whole free row. The code covers only called sites: a claimed row's alleles at its founder's
     uncalled sites carry no code (a context-reuse penalty, not a complete code). Distances are cached
     per distinct row.
 
@@ -128,10 +131,22 @@ class ContextFounders:
         self.ceiling = _row_ceiling(self.site_frequency)
         called = founders >= 0
         informative = called.any(axis=1)
-        self.founders = np.ascontiguousarray(founders[informative])
-        self.called = np.ascontiguousarray(called[informative])
-        # Index of each kept founder in the ``founders`` argument (uninformative founders are dropped).
-        self.source = np.flatnonzero(informative)
+        # Deduplicate identical (called alleles, called mask) rows so equal local context rows are one claimer,
+        # keeping all member input indices so witness masks union symmetrically across merged rows.
+        groups: dict[tuple[bytes, bytes], list[int]] = {}
+        for index in np.flatnonzero(informative):
+            masked = np.where(called[index], founders[index], -1)
+            key = (masked.tobytes(), called[index].tobytes())
+            groups.setdefault(key, []).append(int(index))
+        members = tuple(np.asarray(indices, dtype=np.int64) for indices in groups.values())
+        for member in members:
+            member.flags.writeable = False
+        source = np.asarray([int(member[0]) for member in members], dtype=np.int64)
+        self.called = np.ascontiguousarray(called[source])
+        self.founders = np.ascontiguousarray(np.where(self.called, founders[source], -1), dtype=np.int64)
+        # First-occurrence index and full input-index group per unique claimer (uninformative rows dropped).
+        self.source = source
+        self.members = members
         self.n_called = self.called.sum(axis=1)
         for array in (self.founders, self.called, self.source, self.n_called):
             array.flags.writeable = False
@@ -173,7 +188,7 @@ class ContextFounders:
     def matched(self, panel: NDArray[np.int64]) -> list[tuple[int, int]]:
         """(founder, row) pairs of one shortest description of the panel, chosen in canonical order (founders by
         content and called mask, rows by content) and mapped back, so that equal-cost choices do not depend on the
-        order of the founders or of the rows (founders with equal rows and masks are interchangeable)."""
+        order of the founders or of the rows."""
         panel = np.asarray(panel, dtype=np.int64)
         k, length = panel.shape
         if not len(self.founders):
@@ -192,12 +207,10 @@ class ContextFounders:
 
     def _description(self, distance, k, length, row_codes, n_called=None):
         """(claimed mask, free-row count, edit code) of the panel's shortest description:
-        any founder may claim any row at the monotone edit-ball code of their distance, and the number
-        of claimed rows m is chosen to minimise the summed edit codes plus the free rows' dictionary
-        term. Minimum edit costs of every matching size come from one successive-shortest-augmenting-path pass
-        (O(min(F, K) (F + K)^2)). For a fixed set of claimers and called masks, one changed call moves the code by
-        at most its edit-ball increment, never by a whole free row; founders with equal local rows stay separate
-        claimers, so a call making two founders' rows equal keeps that bound."""
+        any unique founder claimer may claim any row at the monotone edit-ball code of their distance, and
+        the number of claimed rows m is chosen to minimise the summed edit codes plus the free rows'
+        dictionary term. Minimum edit costs of every matching size come from one successive-shortest-augmenting-path
+        pass (O(min(F, K) (F + K)^2))."""
         f_count = len(self.founders)
         n_called = self.n_called if n_called is None else n_called
         row_codes = np.asarray(row_codes, dtype=np.float64)

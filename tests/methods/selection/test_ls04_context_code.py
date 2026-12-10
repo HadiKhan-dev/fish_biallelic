@@ -5,9 +5,9 @@ over its n_f called sites (d differing called sites); a free row costs its own c
 cohort (its alleles under the block's cohort ALT frequencies), n free rows minus log n!; the description of a panel is
 the cheapest assignment of rows to claims or freedom for every number of claims; the number is the largest within the
 description tie tolerance (DESCRIPTION_TIE relative, scaled by max(1, |code|)) of the shortest total; matched pairs
-are canonical in content; founders with equal rows are separate claimers; exact descriptions are cached by panel
-content, the bounded memo clearing and recomputing exact values when full; one residual-network matching pass on the
-incumbent gives exact one-row drop and add descriptions.
+are canonical in content; founders with equal rows and called masks deduplicate to a single claimer; exact descriptions
+are cached by panel content, the bounded memo clearing and recomputing exact values when full; one residual-network
+matching pass on the incumbent gives exact one-row drop and add descriptions.
 """
 
 import itertools
@@ -71,10 +71,19 @@ def test_matching_costs_are_minimum_for_every_size(seed):
 
 def _brute_description(founders, panel, site_frequency=None):
     """(free rows, description in nats) of the documented shortest description, by enumeration of every partial
-    matching of founders to rows: the matched pairs' edit codes plus the free rows' own codes minus log(free!)."""
+    matching of unique context founders to rows: the matched pairs' edit codes plus the free rows' own codes minus
+    log(free!)."""
     called = founders >= 0
-    keep = called.any(axis=1)
-    founders, called = founders[keep], called[keep]
+    keep_mask = called.any(axis=1)
+    seen: set[tuple[bytes, bytes]] = set()
+    kept = []
+    for idx in np.flatnonzero(keep_mask):
+        masked = np.where(called[idx], founders[idx], -1)
+        key = (masked.tobytes(), called[idx].tobytes())
+        if key not in seen:
+            seen.add(key)
+            kept.append(int(idx))
+    founders, called = founders[kept], called[kept]
     k, length = panel.shape
     own = B.row_codes(panel, site_frequency)
     n_called = called.sum(axis=1)
@@ -151,19 +160,64 @@ def test_description_tie_prefers_the_larger_matching():
     assert code == 8 * math.log(2.0)
 
 
-def test_equal_founders_are_separate_claimers():
+def test_equal_founders_deduplicate_to_one_claimer():
     rng = np.random.default_rng(4)
     row = rng.integers(0, 2, size=10)
     near = row.copy()
     near[3] ^= 1
     panel = np.vstack([row, near])
-    one = ContextFounders(row[None, :]).claims(panel)
-    two = ContextFounders(np.vstack([row, row])).claims(panel)
-    assert one[1] == 1 and two[1] == 0  # the duplicate claims the second row (one edit), not a free row
-    np.testing.assert_allclose(two[2], edit_ball_code(10, 1), rtol=1e-9)
+    one_ctx = ContextFounders(row[None, :])
+    two_ctx = ContextFounders(np.vstack([row, row]))
+    assert len(two_ctx) == 1 and two_ctx.source.tolist() == [0]
+    assert [m.tolist() for m in two_ctx.members] == [[0, 1]]
+    one = one_ctx.claims(panel)
+    two = two_ctx.claims(panel)
+    assert one[1] == 1 and two[1] == 1  # equal local founders collapse to 1 claimer; near stays free
+    assert one[0].tolist() == two[0].tolist()
+    np.testing.assert_allclose(two[2], one[2], rtol=1e-9, atol=1e-10)
+    # Different called masks remain separate claimers even when agreeing on shared called sites.
+    partial = row.copy()
+    partial[0] = -1
+    partial_alt_sentinel = row.copy()
+    partial_alt_sentinel[0] = -2
+    mixed = ContextFounders(np.vstack([row, partial, row, partial_alt_sentinel]))
+    assert len(mixed) == 2 and mixed.source.tolist() == [0, 1]
+    assert [m.tolist() for m in mixed.members] == [[0, 2], [1, 3]]
+    assert int(mixed.founders[1, 0]) == -1  # negative uncalled sentinels normalize to -1
+    # Any negative sentinel as the first occurrence also normalizes to -1 in founders.
+    sentinel_first = ContextFounders(partial_alt_sentinel[None, :])
+    assert int(sentinel_first.founders[0, 0]) == -1
     # Founders without any called site are dropped and claim nothing.
-    blank = ContextFounders(np.vstack([np.full(10, -1), row]))
+    blank = ContextFounders(np.vstack([np.full(10, -1), row, row]))
     assert len(blank) == 1 and blank.source.tolist() == [1]
+    assert [m.tolist() for m in blank.members] == [[1, 2]]
+
+
+def test_equal_claimer_dedup_is_swap_equivariant():
+    """Exchanging REF and ALT (0 <-> 1, keeping -1 uncalled, and f -> 1 - f) preserves claimer count,
+    source indices, claimed mask, free-row count and description length."""
+    rng = np.random.default_rng(77)
+    length = 12
+    site_frequency = rng.uniform(0.1, 0.9, size=length)
+    panel = B.distinct_rows(rng, 4, length)
+    row_a = panel[0].copy()
+    row_b = panel[1].copy()
+    row_b[2] = -1
+    founders = np.vstack([np.full(length, -1), row_a, row_b, row_a, row_b])
+
+    swapped_founders = np.where(founders >= 0, 1 - founders, -1)
+    swapped_panel = 1 - panel
+    swapped_freq = 1.0 - site_frequency
+
+    ctx = ContextFounders(founders, site_frequency=site_frequency)
+    ctx_sw = ContextFounders(swapped_founders, site_frequency=swapped_freq)
+    assert len(ctx) == len(ctx_sw) == 2
+    assert ctx.source.tolist() == ctx_sw.source.tolist() == [1, 2]
+    claimed, free, desc = ctx.claims(panel)
+    claimed_sw, free_sw, desc_sw = ctx_sw.claims(swapped_panel)
+    assert free == free_sw
+    assert claimed.tolist() == claimed_sw.tolist()
+    np.testing.assert_allclose(desc, desc_sw, rtol=1e-9, atol=1e-10)
 
 
 @pytest.mark.parametrize("seed", range(4))
@@ -178,7 +232,8 @@ def test_matched_pairs_are_canonical_in_content(seed):
     founders[1, 1:] = panel[2, 1:]
 
     def content(f, p):
-        return sorted((f[a].tobytes(), p[r].tobytes()) for a, r in ContextFounders(f).matched(p))
+        ctx = ContextFounders(f)
+        return sorted((ctx.founders[a].tobytes(), p[r].tobytes()) for a, r in ctx.matched(p))
 
     reference = content(founders, panel)
     for fo in itertools.permutations(range(3)):

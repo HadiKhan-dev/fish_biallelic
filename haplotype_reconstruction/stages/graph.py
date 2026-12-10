@@ -166,7 +166,7 @@ def build_graph(
                 Node(_key("miss_profile", c), (painting, ev)),
                 # 4.21 A7 (N0run): the contig's gain histogram, then its moves under the run's class priors
                 Node(_key("refit_histogram", c), (painting, ev, _key("miss_fit"))),
-                Node(refit, (painting, ev, _key("refit_priors"), _key("miss_fit"))),
+                Node(refit, (painting, ev, _key("refit_priors"), _key("miss_fit"), _key("contamination"))),
                 # 4.22 QC A: the contig's contamination statistics; the repaint reads the run's decision
                 Node(_key("contamination_cells", c), (painting, ev)),
                 # 4.21 P (B1): the reference decode on the refit founders, read by the pedigree

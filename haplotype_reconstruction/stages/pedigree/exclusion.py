@@ -241,17 +241,17 @@ def run_stored(
 
         root, manifest = correction
         store = CheckpointStore(root)
-        evidence = contamination_stage.corrected_evidence(
+        evidence, corrected_rows = contamination_stage.corrected_evidence_with_rows(
             store, manifest, contig, evidence, evidence_identity=evidence_identity
         )
         request = repaint.result_reader(store, manifest, product="refit_reference", contig=contig, emissions=False)
         if request is not None:
             painting = painting_records.load(source, request.identity, emissions=False, key=request.key)
             cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
-        # 4.34: the observation law from the refit on (the site allele-loss channel)
+        # 4.34 / 4.38: the observation law from the refit on (gated conversion/misfit overrides + allele-loss channel)
         from ..refit import records as refit_records
 
-        evidence = refit_records.missed_evidence(store, manifest, contig, evidence)
+        evidence = refit_records.missed_evidence(store, manifest, contig, evidence, corrected_rows=corrected_rows)
     return run(contig, evidence, dyads, parameters, log_weight, sample_count, threads=threads, file=file,
                identity=identity, sample_rates=sample_rates, sample_rate_profile=sample_rate_profile,
                allele_misread=allele_misread, rate_at_top=rate_at_top, sharing=sharing, cohort=cohort)

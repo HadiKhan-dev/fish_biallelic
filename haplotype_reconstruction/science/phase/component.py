@@ -45,10 +45,24 @@ from .inputs import _state_alleles, edge_rates
 from .junctions import JunctionInputs, junction_candidates, withheld_joins
 from .model import LabelModel
 from .painting_inputs import component_bin_edges, paint_parity, tie_boundaries, tie_break_bins
-from .parameters import SITE_WINDOW, PhaseParameters
-from .release import ReleaseInputs, release_sample, shared_windows
+from .parameters import CAL_REF_RATE_FLOOR, SITE_WINDOW, PhaseParameters
+from .release import (
+    ReleaseInputs,
+    compute_parent_state_only,
+    release_sample_with_refine,
+    shared_windows,
+)
+from .switch_refine import (
+    CalibrationReference,
+    ParentHomologues,
+    SwitchRefineContext,
+    component_site_morgans,
+    interior_bin_mask,
+    interior_release_epsilon,
+    topological_waves,
+)
 
-__all__ = ["PhaseWorkspace", "phase_component", "component_emissions"]
+__all__ = ["PhaseWorkspace", "phase_component", "component_emissions", "component_bin_design_effect"]
 
 
 _MemoValue = TypeVar("_MemoValue")
@@ -107,10 +121,66 @@ class PhaseWorkspace:
     corrected_rows: tuple[int, ...] = record_field(
         "diagnostic", units="sample indices", dtype="tuple[int, ...]", stored=False, default=()
     )
+    read_carry_bp: np.ndarray | None = record_field(
+        "diagnostic", units="bp", dtype="float64 | None", stored=False, default=None
+    )
+    calibration_reference: Any = record_field(
+        "diagnostic", units="1", dtype="CalibrationReference | Callable | None", stored=False, default=None
+    )
+    prepare_yield: Callable[..., Any] | None = record_field(
+        "diagnostic", units="1", dtype="Callable[..., PhaseYieldContext | None] | None", stored=False, default=None
+    )
 
 
 from ..shared.cohort import CohortColumns, dosage_frequencies, gather_laws
 from ..shared.observation import background_likelihoods
+
+
+def component_bin_design_effect(
+    inputs: PhaseComponentInputs, *, windowed: bool = False, map_work=None
+) -> np.ndarray:
+    """Return float64[N, B] per-sample, per-bin painting design effect.
+
+    Always runs per sample over complete reference windows (bounded memory, bit-identical regardless of ``windowed``)
+    and short-circuits to exact ones when ``site_correlation == 0.0``.
+    """
+    del windowed
+    painted = inputs.painting
+    samples = len(inputs.observations.sample_ids)
+    starts, stops = painted.bins.starts, painted.bins.stops
+    bins = len(starts)
+    corr = float(painted.transitions.site_correlation)
+    if samples == 0 or bins == 0 or corr == 0.0:
+        return np.ones((samples, bins), dtype=np.float64)
+    selected = np.searchsorted(inputs.observations.positions, painted.states.positions)
+    if len(selected) == 0:
+        return np.ones((samples, bins), dtype=np.float64)
+    group = painted.bins_per_reference_window
+    out = np.empty((samples, bins), dtype=np.float64)
+
+    def fill(n: int) -> None:
+        first = 0
+        while first < bins:
+            last = min(first + group, bins)
+            while last < bins:
+                candidate = min(last + group, bins)
+                if stops[candidate - 1] - starts[first] > SITE_WINDOW:
+                    break
+                last = candidate
+            left, right = int(starts[first]), int(stops[last - 1])
+            gl, observed = gather_sites(
+                inputs.observations.likelihoods, inputs.observations.observed, selected[left:right], slice(n, n + 1)
+            )
+            redraw = background_likelihoods(
+                gl, gather_laws(inputs.observations.loo_frequencies, selected[left:right], slice(n, n + 1))
+            )
+            gl = mix_window(gl, redraw, painted.robustness_epsilon, painted.allele_misread)
+            out[n : n + 1, first:last] = design_effect(gl, observed, starts[first:last] - left, corr, group)
+            first = last
+
+    for _ in (map_work or map)(fill, range(samples)):
+        pass
+    return out
 
 
 def component_emissions(
@@ -282,7 +352,7 @@ def _release_sites(inputs, bin_edges, bins):
     return indices, site_bins[indices], alleles[:, panel_columns], panel_columns
 
 
-def _uncertainty(model, inputs, site_bins, site_alleles, site_gl, site_cohort, map_work=None):
+def _uncertainty(model, inputs, site_bins, site_alleles, site_gl, site_cohort, map_work=None, yield_ctx=None):
     """Allele uncertainty with fixed chunk and carrier addition order (FP14).
 
     ``map_work`` runs the fixed chunks concurrently.
@@ -290,75 +360,198 @@ def _uncertainty(model, inputs, site_bins, site_alleles, site_gl, site_cohort, m
     epsilon = inputs.painting.robustness_epsilon
     excluded = inputs.observations.excluded
     evidence = allele_evidence(
-        model.X, site_bins, site_alleles, site_gl, excluded, epsilon, site_cohort, map_work=map_work, allele_misread=inputs.painting.allele_misread
+        model.X, site_bins, site_alleles, site_gl, excluded, epsilon, site_cohort,
+        map_work=map_work, allele_misread=inputs.painting.allele_misread, yield_ctx=yield_ctx,
     )
     prior = allele_prior(inputs.refit.prior_ones, inputs.refit.prior_called)
     return AlleleUncertainty(evidence, flip_probabilities(evidence, site_alleles, prior), prior)
 
 
-def _release_one(arguments, map_work=None):
-    return release_sample(*arguments, map_work=map_work)
+def _resolve_calibration_reference(source: Any) -> CalibrationReference | None:
+    if source is None:
+        return None
+    value = source() if callable(source) else source
+    if value is None:
+        return None
+    if isinstance(value, CalibrationReference):
+        return value
+    if isinstance(value, tuple) and len(value) == 3:
+        return CalibrationReference(value[0], value[1], value[2])
+    return CalibrationReference(value["coefficients"], value["offsets"], value["markers"])
 
 
-def _sample_releases(solves, inputs, sites, breaks, uncertainties, parameters, workspace):
-    """Release independent samples from the fixed solves (default, then mirror), each solve's samples in run order
-    (FP15-FP19); one release tuple per solve. The releases of both solves are independent and form one map, so the
-    mirror's releases do not wait for the default solve's slowest sample. Each
-    release may map its hard-cut intervals over its live share."""
+def _release_wave_item(item, map_work=None):
+    """Run one sample in its topological wave: full release or resume-only parent state."""
+    solve_idx, sample, arguments, refine_ctx, is_pending, completed = item
+    model, n, context = arguments
+    if is_pending:
+        release, parent_state = release_sample_with_refine(model, n, context, refine=refine_ctx, map_work=map_work)
+        if completed is not None:
+            completed(solve_idx, sample, release)
+        return solve_idx, sample, release, parent_state, True
+    parent_state = compute_parent_state_only(model, n, context, refine_ctx)
+    return solve_idx, sample, None, parent_state, False
+
+
+def _sample_releases(
+    solves, inputs, sites, breaks, uncertainties, parameters, workspace, *, bin_edges, site_indices, yield_ctx=None
+):
+    """Release samples in topological generation waves W_0, W_1, ... across both solves (FP15-FP19, AB_cap).
+
+    Within each wave, samples from both solves are independent and run concurrently through one shared map.
+    Each sample frees its transient [B, S, S] and sparse switch-zone posteriors on return; only parents with
+    pending descendants retain compact O(B * S) bin marginals plus ~1% switch-zone site marginals until their
+    children's waves finish. Memo resume recomputes only compact parent states for already-saved ancestors.
+    """
+    n_solves = len(solves)
+    samples = solves[0].N
+    releases: list[list[Any]] = [[None] * samples for _ in range(n_solves)]
+    if samples == 0:
+        return tuple(() for _ in range(n_solves))
+
+    completed = None
+    if workspace.memo is None:
+        pending_samples: set[int] = set(range(samples))
+    else:
+        batch = workspace.release_batch
+        if type(batch) is not int or batch <= 0:
+            from ...core.errors import InvariantError
+
+            raise InvariantError("phase memo requires a positive release batch size")
+        from threading import Lock
+
+        remaining: dict[int, int] = {}
+        pending_samples = set()
+        for number, first in enumerate(range(0, samples, batch)):
+            end = min(first + batch, samples)
+            saved = workspace.memo.lookup((inputs.component, "release", number))
+            if saved is None:
+                remaining[number] = n_solves * (end - first)
+                pending_samples.update(range(first, end))
+            else:
+                for output, values in zip(releases, saved, strict=True):
+                    output[first:end] = values
+        if not pending_samples:
+            return tuple(tuple(values) for values in releases)
+        guard = Lock()
+
+        def completed(solve, sample, value):
+            number = sample // batch
+            ready = None
+            with guard:
+                releases[solve][sample] = value
+                remaining[number] -= 1
+                if remaining[number] == 0:
+                    first = number * batch
+                    ready = tuple(tuple(values[first : first + batch]) for values in releases)
+            if ready is not None:
+                workspace.memo.save((inputs.component, "release", number), ready)
+
+    # Interior departure rate from painting's saved cal_ref[sw >= 2] (no-op fallback to saved eps if absent)
+    saved_eps = float(inputs.painting.robustness_epsilon)
+    eps_release = saved_eps
+    if workspace.calibration_reference is not None and saved_eps > CAL_REF_RATE_FLOOR and len(inputs.observations.positions) > 0:
+        cal_ref = _resolve_calibration_reference(workspace.calibration_reference)
+        if cal_ref is not None:
+            interior = interior_bin_mask(solves[0].X, solves[1].X)
+            obs_bins = np.searchsorted(bin_edges, inputs.observations.positions, side="right") - 1
+            obs_bins = np.where((obs_bins >= 0) & (obs_bins < solves[0].B), obs_bins, -1).astype(np.int64)
+            abs_idx = np.asarray(inputs.observations.absolute_site_indices, dtype=np.int64)
+            abs_lo = int(abs_idx.min())
+            abs_hi = int(abs_idx.max())
+            span = abs_hi - abs_lo + 1
+            if span == len(abs_idx) and (len(abs_idx) <= 1 or bool(np.all(np.diff(abs_idx) == 1))):
+                bins_by_abs = obs_bins
+            else:
+                bins_by_abs = np.full(span, -1, dtype=np.int64)
+                bins_by_abs[abs_idx - abs_lo] = obs_bins
+            eps_release = interior_release_epsilon(
+                cal_ref, abs_lo, bins_by_abs, interior, inputs.painting.allele_misread, saved_eps
+            )
+            del cal_ref
+
+    site_bins = sites[0]
+    B = solves[0].B
+    bin_de = component_bin_design_effect(inputs, windowed=workspace.windowed, map_work=workspace.map_work)
+    site_pos = np.ascontiguousarray(inputs.observations.positions[site_indices], dtype=np.int64)
+    site_cum_morgans = component_site_morgans(site_pos, inputs.painting.bins.centers, inputs.genetic_map.distance_morgans)
+    bin_first = np.searchsorted(site_bins, np.arange(B), side="left").astype(np.int64)
+    bin_last = np.searchsorted(site_bins, np.arange(B), side="right").astype(np.int64)
+
     jobs = [
-        _release_arguments(solved, inputs, sites, breaks, uncertainty, parameters, workspace)
+        _release_arguments(
+            solved, inputs, sites, breaks, uncertainty, parameters, workspace,
+            eps_release=eps_release, yield_ctx=yield_ctx,
+        )
         for solved, uncertainty in zip(solves, uncertainties, strict=True)
     ]
-    if workspace.memo is None:
-        return _release_work(jobs, workspace)
-    batch = workspace.release_batch
-    if type(batch) is not int or batch <= 0:
-        from ...core.errors import InvariantError
 
-        raise InvariantError("phase memo requires a positive release batch size")
-    from threading import Lock
+    par = solves[0].par
+    waves = topological_waves(par)
+    wave_of = [0] * samples
+    for wave_idx, wave in enumerate(waves):
+        for n in wave:
+            wave_of[n] = wave_idx
+    max_child_wave = [-1] * samples
+    for c in range(samples):
+        wc = wave_of[c]
+        for k in range(2):
+            p = int(par[c, k])
+            if p >= 0 and wc > max_child_wave[p]:
+                max_child_wave[p] = wc
 
-    samples = len(jobs[0])
-    releases: list[list[Any]] = [[None] * samples for _ in jobs]
-    remaining = {}
-    for number, first in enumerate(range(0, samples, batch)):
-        end = min(first + batch, samples)
-        saved = workspace.memo.lookup((inputs.component, "release", number))
-        if saved is None:
-            remaining[number] = len(jobs) * (end - first)
-        else:
-            for output, values in zip(releases, saved, strict=True):
-                output[first:end] = values
-    guard = Lock()
+    # Ancestor closure of pending_samples: only these parents need their compact ParentHomologues retained.
+    needed_parents: set[int] = set()
+    stack = list(pending_samples)
+    while stack:
+        cur = stack.pop()
+        for k in range(2):
+            p = int(par[cur, k])
+            if p >= 0 and p not in needed_parents:
+                needed_parents.add(p)
+                stack.append(p)
 
-    def completed(solve, sample, value):
-        number = sample // batch
-        ready = None
-        with guard:
-            releases[solve][sample] = value
-            remaining[number] -= 1
-            if remaining[number] == 0:
-                first = number * batch
-                ready = tuple(tuple(values[first : first + batch]) for values in releases)
-        if ready is not None:
-            workspace.memo.save((inputs.component, "release", number), ready)
+    carry_bp = workspace.read_carry_bp
+    parent_states: list[dict[int, ParentHomologues]] = [{} for _ in range(n_solves)]
 
-    work = [
-        (solve, sample, arguments, completed)
-        for solve, job in enumerate(jobs)
-        for sample, arguments in enumerate(job)
-        if sample // batch in remaining
-    ]
-    if work:
-        _map_releases(_release_pending, work, workspace)
+    for wave_idx, wave in enumerate(waves):
+        wave_work = []
+        for solve_idx in range(n_solves):
+            p_map = parent_states[solve_idx]
+            for n in wave:
+                is_pending = n in pending_samples
+                is_needed_parent = n in needed_parents
+                if not is_pending and not is_needed_parent:
+                    continue
+                p0, p1 = int(par[n, 0]), int(par[n, 1])
+                p_states = (p_map[p0] if p0 >= 0 else None, p_map[p1] if p1 >= 0 else None)
+                refine_ctx = SwitchRefineContext(
+                    site_pos,
+                    site_cum_morgans,
+                    inputs.genetic_map.distance_morgans,
+                    inputs.genetic_map.protected,
+                    bin_first,
+                    bin_last,
+                    bin_de[n],
+                    None if carry_bp is None else float(carry_bp[n]),
+                    p_states,
+                    return_parent_state=is_needed_parent,
+                    bin_centers=inputs.painting.bins.centers,
+                )
+                wave_work.append((solve_idx, n, jobs[solve_idx][n], refine_ctx, is_pending, completed))
+        if wave_work:
+            wave_out = _map_releases(_release_wave_item, wave_work, workspace)
+            for solve_idx, n, rel, pstate, is_pending in wave_out:
+                if pstate is not None:
+                    parent_states[solve_idx][n] = pstate
+                if is_pending and completed is None:
+                    releases[solve_idx][n] = rel
+        for p in list(parent_states[0].keys()):
+            if max_child_wave[p] <= wave_idx:
+                for solve_idx in range(n_solves):
+                    parent_states[solve_idx].pop(p, None)
+
     return tuple(tuple(values) for values in releases)
-
-
-def _release_pending(job, map_work=None):
-    """Compute one pending sample on its existing share; publish its batch when complete."""
-    solve, sample, arguments, completed = job
-    value = _release_one(arguments, map_work=map_work)
-    completed(solve, sample, value)
 
 
 def _map_releases(function, work, workspace):
@@ -370,19 +563,11 @@ def _map_releases(function, work, workspace):
     return [function(arguments) for arguments in work]
 
 
-def _release_work(jobs, workspace):
-    """Map independent releases in solve order, retaining each sample's arithmetic order."""
-    work = [arguments for job in jobs for arguments in job]
-    released = _map_releases(_release_one, work, workspace)
-    ends = np.cumsum([len(job) for job in jobs])
-    return tuple(released[end - len(job) : end] for job, end in zip(jobs, ends.tolist(), strict=True))
-
-
 def _release_law(cohort, sample, left, right):
     return dosage_frequencies(gather_laws(cohort, slice(left, right), slice(sample, sample + 1))[0])
 
 
-def _release_arguments(model, inputs, sites, breaks, uncertainty, parameters, workspace):
+def _release_arguments(model, inputs, sites, breaks, uncertainty, parameters, workspace, *, eps_release, yield_ctx=None):
     """Every sample's release inputs from one fixed solve, in run order."""
     site_bins, alleles, site_gl, site_cohort = sites
     break_bins, tie_cuts = breaks
@@ -406,7 +591,10 @@ def _release_arguments(model, inputs, sites, breaks, uncertainty, parameters, wo
             workspace.windowed,
             workspace.scores,
             True,
-            shared_windows=shared, allele_misread=inputs.painting.allele_misread,
+            shared_windows=shared,
+            allele_misread=inputs.painting.allele_misread,
+            release_epsilon=eps_release,
+            yield_ctx=yield_ctx,
         )
         values.append((model, sample, context))
     return values
@@ -463,10 +651,15 @@ def _phase_component(inputs, parameters, workspace):
     )
     # The released sites' cohort genotype frequencies: the outlier law of the release's site model (A12).
     site_cohort = CohortColumns(inputs.observations.loo_frequencies, site_indices)
+    yield_ctx = (
+        None
+        if workspace.prepare_yield is None
+        else workspace.prepare_yield(inputs.component, inputs.observations, site_indices, panel_columns)
+    )
     # Each solve's fixed evidence chunks run concurrently; chunk boundaries, not the worker count, fix the sums.
     chunks = workspace.map_work
     uncertainty = tuple(
-        _uncertainty(solved, inputs, site_bins, site_alleles, site_gl, site_cohort, map_work=chunks)
+        _uncertainty(solved, inputs, site_bins, site_alleles, site_gl, site_cohort, map_work=chunks, yield_ctx=yield_ctx)
         for solved in models
     )
     releases = _sample_releases(
@@ -477,6 +670,9 @@ def _phase_component(inputs, parameters, workspace):
         uncertainty,
         parameters,
         workspace,
+        bin_edges=bin_edges,
+        site_indices=site_indices,
+        yield_ctx=yield_ctx,
     )
     high = high_noncopy(models, releases, parameters.phase_posterior, map_work=map_work)
     # Each painting state's allele on the original painting panel: the painting's order of a phased heterozygote
@@ -642,6 +838,9 @@ def phase_contig(
             tie_breaks += sample_ties
             withheld_joins += sample_joins
         chain_parts.append((index, state.result.chains))
+    clear_cal_ref = getattr(workspace.calibration_reference, "clear", None)
+    if callable(clear_cal_ref):
+        clear_cal_ref()
     sizes = np.asarray([len(e) - 1 for e in all_edges], dtype=np.int64)
     offsets = np.r_[0, np.cumsum(sizes)].astype(np.int64)
     chain_source = allocate((len(edges.parents), int(offsets[-1])), -1, dtype=np.int8)

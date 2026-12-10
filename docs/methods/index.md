@@ -305,6 +305,7 @@ Each carried core or accretion unit has one section. The [accretion register](..
 - [FR07](refit.md#fr07) — Core
 - [FR08](refit.md#fr08) — Core
 - [FR09](refit.md#fr09) — Core
+- [FR10](refit.md#fr10) — Core
 
 ## [Family phase](phase.md)
 

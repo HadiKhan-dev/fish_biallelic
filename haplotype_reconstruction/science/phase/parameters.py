@@ -272,6 +272,27 @@ RELEASE_WINDOW = 1 << 16
 # release threads do not queue for the interpreter, and small enough that a phase set that ends early wastes little.
 RELEASE_ADVANCE_TERMS = 1 << 22
 EMPTY_COMPONENT_BIN_SITES = 100
+# Post-solve topological parent-uncertainty propagation and site-level switch-zone refinement (docs/methods/family_phase.md).
+# Total-variation threshold between adjacent bin posteriors that triggers a site-level switch zone (probability).
+SWITCH_ZONE_TV_THRESHOLD = 0.05
+# Bins padded on each side of a detected switch edge to bound the site-level HMM window (bins).
+SWITCH_ZONE_PAD_BINS = 1
+# Minimum bin posterior mass across the padded window to retain a state pair in the site-level HMM (probability).
+SWITCH_ZONE_ACTIVE_MASS = 1e-4
+# Maximum active state pairs retained per site-level switch zone, bounding O(W M^2) work at large K (state pairs).
+SWITCH_ZONE_MAX_STATES = 16
+# Truncation radius of the exponential read-sharing kernel exp(-d / carry_bp); exp(-14) < 1e-6 (carry lengths).
+SWITCH_ZONE_READ_CUTOFF_MULTIPLIER = 14.0
+# Minimum bin distance from any unordered MAP switch edge in either solve for interior calibration cells (bins).
+INTERIOR_SWITCH_DISTANCE = 2
+# Deterministic striding cap for per-contig interior departure calibration on painting's reference cells (cells).
+CAL_REF_MAX_CELLS = 1_000_000
+# Minimum interior calibration cells required before replacing painting's saved outlier rate (cells).
+CAL_REF_MIN_CELLS = 64
+# Lower bound of the 1-D concave interior departure solver, matching painting's observation_fit domain (probability).
+CAL_REF_RATE_FLOOR = 1e-12
+# Upper bound of the 1-D concave interior departure solver, matching painting's observation_fit domain (probability).
+CAL_REF_RATE_LIMIT = 0.5
 
 
 __all__ = ["PhaseParameters"]

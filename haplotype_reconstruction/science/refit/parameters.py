@@ -71,6 +71,42 @@ MISS_LOG_FLOOR = 1e-300
 # Sites per gathered tile of the profiles (bounds the gathered counts and laws; no value depends on it).
 MISS_SITE_TILE = 4096
 
+# 4.38 per-founder read-yield channel (science/refit/yield_loss.py, science/shared/yield_loss.py): simultaneous
+# full-K Quasi-Poisson EM over physical windows of total read depth (REF + ALT) and painted founder labels, strictly
+# invariant under swapping REF and ALT.
+
+# Physical half-widths (bp) of the multi-scale depth windows around each marker site: 150 bp captures short-read
+# haplotype-local mapping bias and small indels; 1,000 bp pools depth across wider deletions at low coverage.
+YIELD_WINDOWS_BP = (150, 1000)
+# Family-wise omnibus Quasi-Poisson F-test significance level across YIELD_WINDOWS_BP (probability): Bonferroni-adjusted
+# per window to YIELD_F_ALPHA / len(YIELD_WINDOWS_BP) (= 5e-4 for two windows), matching the 0.1% release error budget
+# scale on clean Poisson and overdispersed nulls.
+YIELD_F_ALPHA = 1e-3
+# Relative founder read-yield threshold below which a founder at an F-test-active site is re-evaluated by the
+# loss-only refit (dimensionless ratio to the upper-quartile intact founder scale; intact founders at or above this
+# threshold retain their primary refit alleles).
+YIELD_LOSS_THRESHOLD = 0.70
+# Fixed EM iteration count for the simultaneous K-founder Poisson MLE and Gamma-regularized updates (iterations;
+# strictly linear O(N * YIELD_EM_ITERS + K) per site).
+YIELD_EM_ITERS = 14
+# Symmetric Gamma(alpha, alpha) pseudo-count prior (reads) shrinking each founder's regularized yield toward the site
+# null rate at low haploid exposure.
+YIELD_PRIOR_ALPHA = 1.0
+# Lower clamp on normalized relative founder read yield rho_eff (dimensionless ratio, preventing 0/0 in ordered
+# heterozygote yield fractions for completely deleted founders).
+YIELD_RHO_FLOOR = 0.02
+# Upper clamp on normalized relative founder read yield rho_eff before loss clamping (dimensionless ratio).
+YIELD_RHO_CEILING = 4.0
+# Quantile across well-carried founders at an active site that normalizes intact founders to unit scale (~1.0),
+# strictly invariant to founder row permutation.
+YIELD_REF_QUANTILE = 0.75
+# Minimum expected haploid read exposure (reads) for a founder to enter the active-site reference scale quantile.
+YIELD_MIN_EXPOSURE = 1.0
+# Minimum sample mean depth floor (reads per site) preventing division by zero in expected-depth normalization.
+YIELD_DEPTH_FLOOR = 1e-6
+# Synchronous Jacobi sweeps over depressed-yield founders in the loss-only founder refit (sweeps).
+YIELD_REFIT_SWEEPS = 2
+
 
 @dataclass(frozen=True)
 class RefitParameters:
@@ -144,4 +180,15 @@ __all__ = [
     "MISS_SHARE_CHUNK",
     "MISS_LOG_FLOOR",
     "MISS_SITE_TILE",
+    "YIELD_WINDOWS_BP",
+    "YIELD_F_ALPHA",
+    "YIELD_LOSS_THRESHOLD",
+    "YIELD_EM_ITERS",
+    "YIELD_PRIOR_ALPHA",
+    "YIELD_RHO_FLOOR",
+    "YIELD_RHO_CEILING",
+    "YIELD_REF_QUANTILE",
+    "YIELD_MIN_EXPOSURE",
+    "YIELD_DEPTH_FLOOR",
+    "YIELD_REFIT_SWEEPS",
 ]

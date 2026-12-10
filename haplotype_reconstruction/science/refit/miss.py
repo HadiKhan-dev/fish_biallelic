@@ -56,9 +56,12 @@ class lacks). The shares are at their maximum likelihood (the concave share like
 path over the share groups, deterministic, until a plain EM update moves no share by more than MISS_SHARE_TOLERANCE:
 _shares) for every m1, and the m1 of the largest total log likelihood is kept. A site is hard in a direction when its
 normalized weight of that direction's loss component is at least RELEASE_POSTERIOR (against every component); its rate
-is its best rate of that direction on the evaluated grid, signed by the direction. Every other site keeps m = 0. The
-other classes only keep their sites out of the loss classes: they are not site-QC signals and change nothing else. A
-further class is one more block of the component table (_component_table).
+is its best rate of that direction on the evaluated grid, signed by the direction. Every other site keeps m = 0.
+In 4.38, conversion and misfit sites whose summed class weight reaches RELEASE_POSTERIOR also export sparse normalized
+component weights over ordinary plus the gated class (gated_site_classes), materialized on demand into
+posterior-marginalized likelihoods (site_class_likelihoods) for the refit and every later stage; the balance class only
+keeps balance-shifted sites out of the exported classes. A further class is one more block of the component table
+(_component_table).
 
 Method: docs/methods/refit.md#fr09
 """
@@ -71,8 +74,9 @@ from dataclasses import dataclass
 import numpy as np
 from numba import prange, types
 
+from ...contracts.likelihoods import readonly
 from ...core.errors import InvariantError
-from ...core.kernels import kernel
+from ...core.kernels import bounded_team, kernel
 from ..shared.cohort import gather_laws, painting_cohort
 from ..shared.observation import misread_unordered, miss_unordered
 from ..shared.parameters import HOMOZYGOTE_MISS_FACTOR, RELEASE_POSTERIOR
@@ -92,7 +96,8 @@ from .parameters import (
 )
 
 __all__ = ["CLASSES", "CountLaw", "posterior_carriers", "site_profiles", "SiteProfiles",
-           "SiteClasses", "fit_site_classes", "site_rates", "class_weights"]
+           "SiteClasses", "fit_site_classes", "site_rates", "gated_site_classes", "site_class_likelihoods",
+           "class_weights"]
 
 CLASSES = ("ordinary", "loss", "conversion", "misfit", "balance")
 """The site classes (each graded class in both allele directions), in the component table's block order
@@ -778,3 +783,303 @@ def site_rates(profiles: SiteProfiles, weight: np.ndarray) -> tuple[np.ndarray, 
     grid = profiles.loss_grid
     rates = np.where(alt, grid[np.argmax(profiles.alt_loss, axis=1)], -grid[np.argmax(profiles.ref_loss, axis=1)])
     return profiles.sites[hard].astype(np.int64), rates[hard].astype(np.float64)
+
+
+def gated_site_classes(profile: SiteProfiles, fit: SiteClasses) -> tuple[np.ndarray, np.ndarray]:
+    """(class_sites int64[M], class_weights float64[M, 1 + 2*Gc + Gm]) of one contig: the scored sites whose
+    profile-mixture weight of the conversion class or the misfit class reaches RELEASE_POSTERIOR, and their
+    renormalized component weights over [ordinary, ref_to_alt..., alt_to_ref..., misfit...] (keeping only ordinary
+    plus whichever of conversion/misfit reached RELEASE_POSTERIOR at each site; allele loss is carried by site_rates
+    and balance is excluded). Strictly equivariant under swapping REF and ALT."""
+    g_conv = len(profile.conversion_grid)
+    g_mis = len(profile.misfit_grid)
+    width = 1 + 2 * g_conv + g_mis
+    if not len(profile.sites) or not fit.component_shares:
+        return np.zeros(0, dtype=np.int64), np.zeros((0, width), dtype=np.float64)
+    eligible = profile.cells >= 1
+    if not np.any(eligible):
+        return np.zeros(0, dtype=np.int64), np.zeros((0, width), dtype=np.float64)
+    loss_grid = np.asarray(profile.loss_grid, dtype=np.float64)
+    if not len(loss_grid):
+        raise InvariantError(f"fit hard_rate {fit.hard_rate} is not in profile loss_grid")
+    column = int(np.argmin(np.abs(loss_grid - float(fit.hard_rate))))
+    if abs(float(loss_grid[column]) - float(fit.hard_rate)) > 1e-12:
+        raise InvariantError(f"fit hard_rate {fit.hard_rate} is not in profile loss_grid")
+    share = np.asarray(fit.component_shares, dtype=np.float64)
+    W = np.zeros((len(profile.sites), len(share)), dtype=np.float64)
+    W[:, 0] = 1.0
+    W[eligible] = class_weights(_component_table(profile, eligible, column), share)
+    idx_r2a = 3
+    idx_a2r = 3 + g_conv
+    idx_mis = 3 + 2 * g_conv
+    w_conv = (W[:, idx_r2a:idx_a2r] + W[:, idx_a2r:idx_mis]).sum(axis=1) if g_conv else np.zeros(len(profile.sites))
+    w_mis = W[:, idx_mis : idx_mis + g_mis].sum(axis=1) if g_mis else np.zeros(len(profile.sites))
+    use_conv = (w_conv >= RELEASE_POSTERIOR) & eligible
+    use_mis = (w_mis >= RELEASE_POSTERIOR) & eligible
+    active = use_conv | use_mis
+    if not np.any(active):
+        return np.zeros(0, dtype=np.int64), np.zeros((0, width), dtype=np.float64)
+    idx = np.flatnonzero(active)
+    out = np.zeros((len(idx), width), dtype=np.float64)
+    out[:, 0] = W[idx, 0]
+    if g_conv:
+        conv_rows = use_conv[idx]
+        out[conv_rows, 1 : 1 + 2 * g_conv] = W[idx[conv_rows], idx_r2a:idx_mis]
+    if g_mis:
+        mis_rows = use_mis[idx]
+        out[mis_rows, 1 + 2 * g_conv :] = W[idx[mis_rows], idx_mis : idx_mis + g_mis]
+    conv_sum = (out[:, 1 : 1 + g_conv] + out[:, 1 + g_conv : 1 + 2 * g_conv]).sum(axis=1) if g_conv else 0.0
+    mis_sum = out[:, 1 + 2 * g_conv :].sum(axis=1) if g_mis else 0.0
+    row_sum = out[:, 0] + conv_sum + mis_sum
+    out /= row_sum[:, None]
+    return profile.sites[idx].astype(np.int64), np.ascontiguousarray(out, dtype=np.float64)
+
+
+_SITE_CLASS_SIGNATURES = ((
+    types.Array(types.int32, 3, "C", readonly=True),
+    types.Array(_F, 3, "C", readonly=True),
+    types.Array(_F, 2, "C", readonly=True),
+    types.Array(types.boolean, 1, "C", readonly=True),
+    types.Array(_F, 1, "C", readonly=True),
+    types.Array(_F, 1, "C", readonly=True),
+    _F4,
+    _F,
+    types.Array(_F, 1, "C", readonly=True),
+    types.Array(_F, 1, "C", readonly=True),
+    types.Array(_F, 3, "C"),
+),)
+
+
+@kernel(overloads=_SITE_CLASS_SIGNATURES, cache=True, parallel=True, nogil=True)
+def _site_class_likelihoods(counts, laws, weights, excluded, error, het, tables, inverse, conv_grid, mis_grid, out):
+    """Exact posterior-marginalized likelihoods float64[N, M, 3] for sparse gated conversion/misfit sites on one
+    shared log-weighted per-cell log scale over active (nonzero-weight) components only, preventing high-depth
+    underflow. Strictly 0/1 (REF/ALT) swap equivariant.
+    weights columns: [ordinary, ref_to_alt[0..Gc-1], alt_to_ref[0..Gc-1], misfit[0..Gm-1]].
+    Excluded rows (e.g. QC-A corrected libraries) receive NaN so consumers keep their source likelihoods;
+    zero-depth cells receive flat (1/3, 1/3, 1/3)."""
+    n_samples, n_sites, _ = counts.shape
+    g_conv = len(conv_grid)
+    g_mis = len(mis_grid)
+    idx_r2a = 1
+    idx_a2r = 1 + g_conv
+    idx_mis = 1 + 2 * g_conv
+
+    for s in prange(n_sites):
+        w_self = weights[s, 0]
+        w_draw = 0.0
+        for i in range(g_mis):
+            wm = weights[s, idx_mis + i]
+            if wm > 0.0:
+                rate = mis_grid[i]
+                w_self += wm * (1.0 - rate)
+                w_draw += wm * rate
+        has_base = w_self > 0.0 or w_draw > 0.0
+        log_ws = math.log(w_self) if w_self > 0.0 else -math.inf
+        log_wd = math.log(w_draw) if w_draw > 0.0 else -math.inf
+
+        has_conv = False
+        log_wc = np.empty(2 * g_conv, dtype=np.float64)
+        for i in range(2 * g_conv):
+            wc = weights[s, idx_r2a + i]
+            if wc > 0.0:
+                has_conv = True
+                log_wc[i] = math.log(wc)
+            else:
+                log_wc[i] = -math.inf
+
+        lc = np.empty((2 * g_conv, 3), dtype=np.float64)
+        for n in range(n_samples):
+            if excluded[n]:
+                out[n, s, 0] = math.nan
+                out[n, s, 1] = math.nan
+                out[n, s, 2] = math.nan
+                continue
+            ref = np.int64(counts[n, s, 0])
+            alt = np.int64(counts[n, s, 1])
+            if ref + alt == 0:
+                out[n, s, 0] = 1.0 / 3.0
+                out[n, s, 1] = 1.0 / 3.0
+                out[n, s, 2] = 1.0 / 3.0
+                continue
+            e = error[n]
+            h = het[n]
+            top = -math.inf
+
+            l0 = 0.0
+            l1 = 0.0
+            l2 = 0.0
+            q0 = 0.0
+            q1 = 0.0
+            q2 = 0.0
+            if has_base:
+                log_e = math.log(e)
+                log_1me = math.log1p(-e)
+                l0 = alt * log_e + ref * log_1me
+                l1 = _het_log(tables, 0, n, h, inverse, alt, ref)
+                l2 = ref * log_e + alt * log_1me
+                if w_draw > 0.0:
+                    q0 = laws[n, s, 0]
+                    q2 = laws[n, s, 1]
+                    q1 = max(0.0, 1.0 - (q0 + q2))
+                    wb0 = w_self + w_draw * q0
+                    wb1 = w_self + w_draw * q1
+                    wb2 = w_self + w_draw * q2
+                else:
+                    wb0 = w_self
+                    wb1 = w_self
+                    wb2 = w_self
+                tb0 = math.log(wb0) + l0 if wb0 > 0.0 else -math.inf
+                tb1 = math.log(wb1) + l1 if wb1 > 0.0 else -math.inf
+                tb2 = math.log(wb2) + l2 if wb2 > 0.0 else -math.inf
+                top = max(top, max(max(tb0, tb2), tb1))
+
+            if has_conv:
+                for i in range(g_conv):
+                    w1 = weights[s, idx_r2a + i]
+                    w2 = weights[s, idx_a2r + i]
+                    if w1 > 0.0 or w2 > 0.0:
+                        rate = conv_grid[i]
+                        up = e + (1.0 - e) * rate
+                        down = e * (1.0 - rate)
+                        log_up = math.log(up)
+                        log_1mup = math.log1p(-up)
+                        log_down = math.log(down)
+                        log_1mdown = math.log1p(-down)
+                        t1 = -math.inf
+                        t2 = -math.inf
+                        if w1 > 0.0:
+                            lc[i, 0] = alt * log_up + ref * log_1mup
+                            lc[i, 1] = _het_log(tables, 1 + i, n, h + (1.0 - h) * rate, inverse, alt, ref)
+                            lc[i, 2] = ref * log_down + alt * log_1mdown
+                            t1 = log_wc[i] + max(max(lc[i, 0], lc[i, 2]), lc[i, 1])
+                        if w2 > 0.0:
+                            lc[g_conv + i, 0] = alt * log_down + ref * log_1mdown
+                            lc[g_conv + i, 1] = _het_log(tables, 1 + g_conv + i, n, h * (1.0 - rate), inverse, alt, ref)
+                            lc[g_conv + i, 2] = ref * log_up + alt * log_1mup
+                            t2 = log_wc[g_conv + i] + max(max(lc[g_conv + i, 0], lc[g_conv + i, 2]), lc[g_conv + i, 1])
+                        top = max(top, max(t1, t2))
+
+            if math.isinf(top):
+                out[n, s, 0] = 1.0 / 3.0
+                out[n, s, 1] = 1.0 / 3.0
+                out[n, s, 2] = 1.0 / 3.0
+                continue
+
+            f0 = 0.0
+            f1 = 0.0
+            f2 = 0.0
+            if w_self > 0.0:
+                f0 = math.exp(log_ws + l0 - top)
+                f1 = math.exp(log_ws + l1 - top)
+                f2 = math.exp(log_ws + l2 - top)
+
+            if w_draw > 0.0:
+                d0 = math.exp(log_wd + math.log(q0) + l0 - top) if q0 > 0.0 else 0.0
+                d1 = math.exp(log_wd + math.log(q1) + l1 - top) if q1 > 0.0 else 0.0
+                d2 = math.exp(log_wd + math.log(q2) + l2 - top) if q2 > 0.0 else 0.0
+                mix_d = (d0 + d2) + d1
+                f0 += mix_d
+                f1 += mix_d
+                f2 += mix_d
+
+            if has_conv:
+                for i in range(g_conv):
+                    w1 = weights[s, idx_r2a + i]
+                    w2 = weights[s, idx_a2r + i]
+                    if w1 > 0.0 or w2 > 0.0:
+                        lw1 = log_wc[i]
+                        lw2 = log_wc[g_conv + i]
+                        c0 = (math.exp(lw1 + lc[i, 0] - top) if w1 > 0.0 else 0.0) + (
+                            math.exp(lw2 + lc[g_conv + i, 0] - top) if w2 > 0.0 else 0.0
+                        )
+                        c1 = (math.exp(lw1 + lc[i, 1] - top) if w1 > 0.0 else 0.0) + (
+                            math.exp(lw2 + lc[g_conv + i, 1] - top) if w2 > 0.0 else 0.0
+                        )
+                        c2 = (math.exp(lw1 + lc[i, 2] - top) if w1 > 0.0 else 0.0) + (
+                            math.exp(lw2 + lc[g_conv + i, 2] - top) if w2 > 0.0 else 0.0
+                        )
+                        f0 += c0
+                        f1 += c1
+                        f2 += c2
+
+            sf = (f0 + f2) + f1
+            if sf > 0.0:
+                out[n, s, 0] = f0 / sf
+                out[n, s, 1] = f1 / sf
+                out[n, s, 2] = f2 / sf
+            else:
+                out[n, s, 0] = 1.0 / 3.0
+                out[n, s, 1] = 1.0 / 3.0
+                out[n, s, 2] = 1.0 / 3.0
+
+
+def site_class_likelihoods(
+    counts: np.ndarray,
+    laws: np.ndarray,
+    weights: np.ndarray,
+    error: np.ndarray,
+    heterozygote: np.ndarray,
+    inverse: float,
+    conversion_grid: np.ndarray,
+    misfit_grid: np.ndarray,
+    excluded_rows=(),
+) -> np.ndarray:
+    """Exact posterior-marginalized likelihoods float64[N, M, 3] for the ``M`` sparse gated conversion/misfit sites.
+
+    ``counts`` int32[N, M, 2] (REF, ALT); ``laws`` float64[N, M, 2] (latent cohort P(0), P(2));
+    ``weights`` float64[M, 1 + 2*Gc + Gm] normalized component weights from ``gated_site_classes``
+    ([ordinary, ref_to_alt..., alt_to_ref..., misfit...]); ``error`` and ``heterozygote`` float64[N] and ``inverse``
+    from the deployed library read model; ``excluded_rows`` sample indices (or bool[N] mask) whose cells are skipped
+    and filled with NaN (e.g. QC-A contamination-corrected rows). Zero-depth cells receive flat (1/3, 1/3, 1/3)."""
+    counts = np.ascontiguousarray(counts, dtype=np.int32)
+    if counts.ndim != 3 or counts.shape[2] != 2:
+        raise ValueError(f"counts must have shape (N, M, 2), got {counts.shape}")
+    n_samples, n_sites, _ = counts.shape
+    conv = np.ascontiguousarray(conversion_grid, dtype=np.float64)
+    mis = np.ascontiguousarray(misfit_grid, dtype=np.float64)
+    expected_width = 1 + 2 * len(conv) + len(mis)
+    weights = np.ascontiguousarray(weights, dtype=np.float64)
+    if weights.shape != (n_sites, expected_width):
+        raise ValueError(f"weights {weights.shape} do not match ({n_sites}, {expected_width})")
+    laws = np.ascontiguousarray(laws, dtype=np.float64)
+    if laws.shape != (n_samples, n_sites, 2):
+        raise ValueError(f"laws {laws.shape} do not match ({n_samples}, {n_sites}, 2)")
+    err = np.ascontiguousarray(error, dtype=np.float64)
+    het = np.ascontiguousarray(heterozygote, dtype=np.float64)
+    if err.shape != (n_samples,) or het.shape != (n_samples,):
+        raise ValueError(f"read-model vectors {err.shape}, {het.shape} do not match {n_samples} samples")
+    if isinstance(excluded_rows, np.ndarray) and excluded_rows.dtype == np.bool_:
+        excluded = np.ascontiguousarray(excluded_rows, dtype=np.bool_)
+        if excluded.shape != (n_samples,):
+            raise ValueError(f"excluded_rows mask {excluded.shape} does not match ({n_samples},)")
+    else:
+        excluded = np.zeros(n_samples, dtype=np.bool_)
+        if len(excluded_rows):
+            excluded[np.asarray(excluded_rows, dtype=np.int64)] = True
+    if n_samples == 0 or n_sites == 0:
+        return np.empty((n_samples, n_sites, 3), dtype=np.float64)
+    means = np.vstack(
+        [het[None, :]]
+        + [(het + (1.0 - het) * c)[None, :] for c in conv]
+        + [(het * (1.0 - c))[None, :] for c in conv]
+    )
+    depth = int(min(MISS_COUNT_TABLE_DEPTH, int(counts.sum(axis=2).max(initial=0))))
+    tables = np.empty((means.shape[0], means.shape[1], 3, depth + 1), dtype=np.float64)
+    _het_tables(np.ascontiguousarray(means), float(inverse), tables)
+    out = np.empty((n_samples, n_sites, 3), dtype=np.float64)
+    with bounded_team(n_sites):
+        _site_class_likelihoods(
+            readonly(counts, np.int32),
+            readonly(laws, np.float64),
+            readonly(weights, np.float64),
+            readonly(excluded, np.bool_),
+            readonly(err, np.float64),
+            readonly(het, np.float64),
+            tables,
+            float(inverse),
+            readonly(conv, np.float64),
+            readonly(mis, np.float64),
+            out,
+        )
+    return out

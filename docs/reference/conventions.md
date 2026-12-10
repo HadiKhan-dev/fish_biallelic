@@ -52,10 +52,11 @@ The name identifies a decision. The kind selects its scale rule; a fixed width i
 | `'discovery.panel.dedup'` | `fixed_policy('discovery.panel.dedup', q, reverse=reverse)` | [panel.py:474](../../haplotype_reconstruction/science/discovery/panel.py) |
 | `'discovery.panel.order'` | `fixed_policy('discovery.panel.order', q, reverse=reverse)` | [panel.py:457](../../haplotype_reconstruction/science/discovery/panel.py) |
 | `'discovery.release.cell'` | `fixed_policy('discovery.release.cell', (quanta if quanta is not None else BlockQuanta.floors()).cell, reverse=_CELL_BAND_REVERSE)` | [release.py:62](../../haplotype_reconstruction/science/discovery/release.py) |
-| `'discovery.selection'` | `fixed_policy('discovery.selection', quantum, reverse=reverse)` | [search.py:203](../../haplotype_reconstruction/science/discovery/search.py) |
-| `'discovery.archive'` | `fixed_policy('discovery.archive', self.quantum, reverse=self.reverse)` | [search.py:294](../../haplotype_reconstruction/science/discovery/search.py) |
-| `'discovery.archive'` | `fixed_policy('discovery.archive', self.quantum, reverse=self.reverse)` | [search.py:314](../../haplotype_reconstruction/science/discovery/search.py) |
-| `'discovery.archive'` | `fixed_policy('discovery.archive', self.quanta.nll, reverse=self.reverse)` | [search.py:611](../../haplotype_reconstruction/science/discovery/search.py) |
+| `'discovery.selection'` | `fixed_policy('discovery.selection', quantum, reverse=reverse)` | [search.py:204](../../haplotype_reconstruction/science/discovery/search.py) |
+| `'discovery.archive'` | `fixed_policy('discovery.archive', self.quantum, reverse=self.reverse)` | [search.py:295](../../haplotype_reconstruction/science/discovery/search.py) |
+| `'discovery.archive'` | `fixed_policy('discovery.archive', self.quantum, reverse=self.reverse)` | [search.py:315](../../haplotype_reconstruction/science/discovery/search.py) |
+| `'discovery.archive'` | `fixed_policy('discovery.archive', self.quanta.nll, reverse=self.reverse)` | [search.py:612](../../haplotype_reconstruction/science/discovery/search.py) |
+| `'discovery.selection'` | `fixed_policy('discovery.selection', quantum, reverse=reverse)` | [shadows.py:187](../../haplotype_reconstruction/science/discovery/shadows.py) |
 | `'painting.relabel_rank'` | `ties.policy('painting.relabel_rank', kind='nll', reverse=convention_reverse)` | [label_continuity.py:874](../../haplotype_reconstruction/science/painting/label_continuity.py) |
 | `'pedigree.junction.trace'` | `policy('pedigree.junction.trace', kind='probability', reverse=reverse)` | [junctions.py:354](../../haplotype_reconstruction/science/pedigree/junctions.py) |
 | `'pedigree.screen.rank'` | `tie_rules.policy('pedigree.screen.rank', kind='probability', reverse=reverse)` | [panel.py:153](../../haplotype_reconstruction/science/pedigree/panel.py) |

@@ -23,6 +23,14 @@ Uses science.assembly.api: site_release_marginals
 Uses science.assembly.api: guard_withholds
 Uses science.assembly.api: summarize_sites
 Uses science.assembly.api: SitePosteriorParameters
+Uses science.assembly.api: GapRefitParameters
+Uses science.assembly.api: cavity_emission_grid
+Uses science.assembly.api: cavity_carrier_weights
+Uses science.assembly.api: cavity_carrier_weights_lanes
+Uses science.assembly.api: cavity_workspace_bytes
+Uses science.assembly.api: cavity_zipper_unmask
+Uses science.assembly.api: local_row_multiplicity
+Uses science.assembly.api: single_carrier_block_calls
 """
 
 __all__ = []

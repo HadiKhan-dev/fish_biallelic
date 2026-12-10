@@ -286,11 +286,21 @@ barrier now ends at $(9 \times 10^{-7}, 1)$). The line-search constants and the 
 normalized profile-mixture weight of that direction's loss component at $m_1$, against every component, reaches
 `RELEASE_POSTERIOR` (the profiles maximise over the founder alleles with the same reads, so these are empirical
 weights on profile scores, not calibrated posterior probabilities); its deployed $m_j$ is its own best rate of that
-direction on the evaluated grid, signed by the direction (the gate is not recomputed at that rate). The conversion, misfit and balance classes only keep their sites out of the loss
-classes: they are not site-QC signals and change no other stage. The run's record (`founder_refit/miss_fit`) holds
+direction on the evaluated grid, signed by the direction (the gate is not recomputed at that rate). The
+conversion and misfit classes also export sparse gated site overrides at the same `RELEASE_POSTERIOR` gate
+(`gated_site_classes`): at each scored site whose summed conversion weight or summed misfit weight reaches
+`RELEASE_POSTERIOR`, the site's normalized weights over `ordinary` plus whichever of conversion or misfit reached the
+gate are stored in `founder_refit/miss_fit` (`class_sites`, `class_weights`), while allele loss stays on the signed
+loss channel, balance stays out (leaving balance-shifted sites untouched), and family phase's `site_error` stays active.
+Consumers from the founder refit on (refit histogram and moves, repaint, pedigree preparation/map-scale/exclusion, and
+family phase) materialize sparse posterior-marginalized likelihoods for those gated sites alone (`site_class_likelihoods`,
+on one shared per-cell log scale, strictly equivariant under swapping REF and ALT, skipping QC-A `corrected_rows` so
+contamination-corrected libraries keep their corrected likelihoods) through `MissedLikelihoods` / `SiteMiss` (zero extra
+reads or cost on clean contigs with no gated sites). The run's record (`founder_refit/miss_fit`) holds
 $m_1$, the class and component shares, per-class and per-direction site counts and every contig's hard sites with their
-signed rates and loss weights; the refit's histogram and moves, and every later stage, read it (their identities bind
-it), and the report writes `founder_refit/site_miss.csv` (with the lost allele) and `site_miss_fit.csv`.
+signed rates, loss weights and sparse gated class sites/weights; the refit's histogram and moves, and every later stage,
+read it (their identities bind it), and the report writes `founder_refit/site_miss.csv` (with the lost allele) and
+`site_miss_fit.csv`.
 
 With the carrier weights ([fr08](#fr08)) the refit's carrier cell is `w P'_m + (1 - w) B_m`: the mixed likelihoods and
 the redraw on L_m at the site's rate, as every refit cell; the weight w is the painting's label posterior with the
@@ -337,6 +347,21 @@ track pair processed, 0.02 to 0.73 % of the run's CPU on 10 replayed designs, 0.
 the 33 class-direction rates, parallel over sites; the share fit O(sites x G^2) per Newton step over the 16 share
 groups, about 135 to 155 steps at the chosen $m_1$ (all five $m_1$ at 32 threads: b_bc8 2.36 M sites 20.7 s, b_famhsd
 2.36 M sites 20.0 s, TroMau 2.00 M sites 15.7 s, smaller designs 3.2 to 9.4 s).
+
+<a id="fr10"></a>
+## fr10 Per-founder read-yield channel and loss-only refit (simultaneous full-K Quasi-Poisson EM, multi-scale depth windows, ordered yield likelihoods)
+
+Haplotype-local deletions and sequence divergence depress read alignment on a single founder haplotype without affecting other founders carrying the same allele. A heterozygous carrier of a depressed founder $x$ and an intact founder $y$ therefore yields biased allele counts rather than a balanced heterozygote, causing discovery and unordered refits to mis-call the depressed founder's allele. The read-yield channel estimates each founder's relative read yield $\rho_{f,s} \in [0, 1]$ from total read depth alone ($\text{DP}_{n,s} = \text{REF}_{n,s} + \text{ALT}_{n,s}$) and the painting's released singleton founder labels, so its detection and yield estimates are bit-identical under swapping REF and ALT.
+
+**Simultaneous full-K Quasi-Poisson EM and omnibus F-test.** Excluding founder-QC-excluded libraries and QC-A contamination-flagged libraries, each sample's expected depth at site $s$ scales as $\mu_n r_s$ ($\mu_n$ the sample's contig mean depth floored at `YIELD_DEPTH_FLOOR`, $r_s$ the non-excluded total depth at $s$ divided by $\sum_{n \in \text{keep}} \mu_n$). For each physical window half-width in `YIELD_WINDOWS_BP`, exact integer prefix sums aggregate sample depth $O_{n,s}$ and expected exposure $E_{n,s}$ across markers within the window in $O(N L)$ time. At each site, simultaneous $K$-founder Poisson EM (`YIELD_EM_ITERS` iterations) fits both the unpenalized MLE rates and Gamma-regularized rates (pseudo-count `YIELD_PRIOR_ALPHA` around the null rate), strictly linear $O(N \cdot \text{iters} + K)$ per site with no small-$K$ caps. Exact across-sample residual Pearson dispersion $\phi_{\text{resid}} = \max(1, \chi^2 / \text{df}_2)$ with $\text{df}_2 = N_{\text{valid}} - K_{\text{active}}$ self-calibrates for read-length and paired-end correlation across markers in the window, and the omnibus Quasi-Poisson statistic $F = (D / \text{df}_1) / \phi_{\text{resid}}$ is tested at the Bonferroni-adjusted per-window level `YIELD_F_ALPHA` divided by the number of windows. When multiple windows pass, the window with the smallest $p$-value (earliest window on exact ties) supplies the site's yield vector. Active-site yields are normalized by the permutation-invariant `YIELD_REF_QUANTILE` quantile of founders with haploid exposure above `YIELD_MIN_EXPOSURE`, clipped to [`YIELD_RHO_FLOOR`, `YIELD_RHO_CEILING`], and loss-clamped to $\rho^{\text{loss}}_{f,s} = \min(\rho^{\text{eff}}_{f,s}, 1)$ (while uncarried or low-exposure founders with haploid exposure $\le$ `YIELD_MIN_EXPOSURE` keep $\rho^{\text{loss}}_{f,s} = 1$) so only well-exposed depressed founders tilt heterozygote read balance. Active component-panel column indices (`yield_sites`) and loss-clamped yields (`yield_rho`) excluding [fr09](#fr09) gated `site_miss` sites are persisted sparsely on `ComponentRefit` for downstream consumers.
+
+**Ordered read-yield likelihoods and loss-only refit.** For an ordered carrier pair $(x, y)$ with unequal yields ($|\rho_x - \rho_y| >$ `YIELD_DIFF_TOLERANCE`), inverting the deployed library read model's pre-error allele balance $(b_{\text{ALT}}, b_{\text{REF}})$ gives ordered heterozygote read fractions $w_{10} = \rho_x b_{\text{ALT}} / (\rho_x b_{\text{ALT}} + \rho_y b_{\text{REF}})$ and $w_{01} = \rho_y b_{\text{ALT}} / (\rho_y b_{\text{ALT}} + \rho_x b_{\text{REF}})$, matching the deployed heterozygote mean identically when $\rho_x = \rho_y$. The normalized four-state likelihoods $(g_{00}, g_{01}, g_{10}, g_{11})$ omit the cancelling binomial coefficient, hoist per-sample and per-site depth terms, and pass through the ordered allele-misread and cohort-redraw observation law (floored at `YIELD_LOG_FLOOR` before taking logarithms). On F-test-active sites that are not already gated by [fr09](#fr09) (`site_miss` loss, conversion, or misfit), the loss-only refit runs `YIELD_REFIT_SWEEPS` synchronous Jacobi sweeps re-evaluating only depressed founders ($\rho <$ `YIELD_LOSS_THRESHOLD`) against `RELEASE_LOG_ODDS` and rounded posterior-mass expected supporter counts ($\ge$ `min_supporters`, counting carriers whose per-sample evidence exceeds `REFIT_TIE_QUANTUM`, consistent with [fr02](#fr02) and [fr08](#fr08)), keeping every intact founder fixed at its primary refit alleles in both the released and inference panels.
+
+Implementation: [science/shared/yield_loss.py](../../haplotype_reconstruction/science/shared/yield_loss.py), [science/refit/yield_loss.py](../../haplotype_reconstruction/science/refit/yield_loss.py), [science/refit/run.py](../../haplotype_reconstruction/science/refit/run.py), [contracts/refit.py](../../haplotype_reconstruction/contracts/refit.py), [stages/refit/tasks.py](../../haplotype_reconstruction/stages/refit/tasks.py), [stages/refit/records.py](../../haplotype_reconstruction/stages/refit/records.py).
+
+Parameters by name: `YIELD_WINDOWS_BP`, `YIELD_F_ALPHA`, `YIELD_LOSS_THRESHOLD`, `YIELD_EM_ITERS`, `YIELD_PRIOR_ALPHA`, `YIELD_RHO_FLOOR`, `YIELD_RHO_CEILING`, `YIELD_REF_QUANTILE`, `YIELD_MIN_EXPOSURE`, `YIELD_DEPTH_FLOOR`, `YIELD_REFIT_SWEEPS`, `YIELD_DIFF_TOLERANCE`, `YIELD_LOG_FLOOR`, `REFIT_TIE_QUANTUM`, `RELEASE_LOG_ODDS`, `min_supporters`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+
+Cost and scope: $O(|W| N L)$ for prefix-sum windows and $O(|W| L (N \cdot \text{YIELD\_EM\_ITERS} + K))$ for simultaneous full-$K$ EM; loss-only refit runs only on the sparse active sites $A \ll L$ with a depressed founder ($O(A N)$) and persists $O(K A)$ sparse yields per component.
 
 <a id="fr06"></a>
 ## fr06 Refit stage, product, records and downstream reach

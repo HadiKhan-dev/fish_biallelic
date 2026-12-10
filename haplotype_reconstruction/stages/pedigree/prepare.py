@@ -225,10 +225,10 @@ def prepare_stored(
     evidence, corrected_rows = contamination_stage.corrected_evidence_with_rows(
         store, manifest, contig, evidence, evidence_identity=observed.identity
     )
-    # 4.34: the observation law from the refit on (the site allele-loss channel; bound through the repaint's refit)
+    # 4.34 / 4.38: the observation law from the refit on (gated conversion/misfit overrides + allele-loss channel)
     from ..refit import records as refit_records
 
-    evidence = refit_records.missed_evidence(store, manifest, contig, evidence)
+    evidence = refit_records.missed_evidence(store, manifest, contig, evidence, corrected_rows=corrected_rows)
     product = run(
         painting,
         evidence,

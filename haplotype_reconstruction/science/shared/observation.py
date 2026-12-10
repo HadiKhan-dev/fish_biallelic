@@ -62,7 +62,8 @@ from .parameters import HOMOZYGOTE_MISS_FACTOR
 
 __all__ = ["observation_log_likelihood", "centred_log_likelihood", "cohort_background",
            "background_likelihoods", "mix_likelihoods", "refined_maximum", "miss_unordered", "miss_class_ratios",
-           "miss_likelihoods", "MissedLikelihoods", "missed_view", "miss_rates", "coded_source"]
+           "miss_likelihoods", "apply_site_overrides", "MissedLikelihoods", "missed_view", "miss_rates",
+           "coded_source"]
 
 _F = types.float64
 
@@ -165,30 +166,130 @@ def miss_likelihoods(likelihoods: np.ndarray, rates, homozygote_factor: float = 
     return out
 
 
+def _column_indices(columns, length: int) -> np.ndarray:
+    if isinstance(columns, slice):
+        return np.arange(*columns.indices(length), dtype=np.int64)
+    columns = np.asarray(columns)
+    if columns.dtype == np.bool_:
+        return np.flatnonzero(columns)
+    indices = np.asarray(columns, dtype=np.int64)
+    return np.where(indices < 0, indices + length, indices)
+
+
+def apply_site_overrides(
+    values: np.ndarray,
+    columns,
+    length: int,
+    override_sites: np.ndarray | None,
+    override_gl: np.ndarray | None,
+    *,
+    samples=slice(None),
+    has_nan: bool | None = None,
+) -> np.ndarray:
+    """Replace gathered likelihoods ``values`` [n, m, 3] at any column present in ascending ``override_sites``
+    int64[M] from ``override_gl`` float64[N, M, 3] (cells whose override is NaN keep ``values``). Returns ``values``
+    itself when no column matches."""
+    if override_sites is None or override_gl is None or not len(override_sites) or not values.shape[1]:
+        return values
+    if isinstance(columns, slice):
+        start, stop, step = columns.indices(length)
+        if step == 1:
+            if start >= stop:
+                return values
+            lo = int(np.searchsorted(override_sites, start, side="left"))
+            hi = int(np.searchsorted(override_sites, stop, side="left"))
+            if lo >= hi:
+                return values
+            out = np.array(values, dtype=np.float64, copy=True)
+            hits = override_sites[lo:hi] - start
+            patch = override_gl[samples, lo:hi]
+            use_mask = bool(np.isnan(patch).any()) if has_nan is None else has_nan
+            if use_mask:
+                out[:, hits] = np.where(np.isfinite(patch).all(axis=-1, keepdims=True), patch, out[:, hits])
+            else:
+                out[:, hits] = patch
+            return out
+    cols = _column_indices(columns, length)
+    if not len(cols):
+        return values
+    pos = np.searchsorted(override_sites, cols)
+    matched = pos < len(override_sites)
+    matched[matched] = override_sites[pos[matched]] == cols[matched]
+    if not np.any(matched):
+        return values
+    out = np.array(values, dtype=np.float64, copy=True)
+    hits = np.flatnonzero(matched)
+    patch = override_gl[samples][:, pos[hits]]
+    use_mask = bool(np.isnan(patch).any()) if has_nan is None else has_nan
+    if use_mask:
+        out[:, hits] = np.where(np.isfinite(patch).all(axis=-1, keepdims=True), patch, out[:, hits])
+    else:
+        out[:, hits] = patch
+    return out
+
+
 class MissedLikelihoods(LikelihoodView):
-    """A contig's genotype likelihoods seen through the allele-loss channel: every gather returns L_m (module
-    docstring) at the contig's per-site signed rates ``rates`` float64[L] (the evidence site axis). Borrows ``source``
-    (a dense array or a coded/window source) and keeps its resident-copy and sample-tile capabilities."""
+    """A contig's genotype likelihoods seen through the allele-loss channel and optional sparse site-class overrides:
+    every gather replaces any matching gated conversion/misfit columns from ``override_gl`` (preserving ``source`` on
+    NaN rows such as QC-A contamination-corrected libraries) and then applies L_m (module docstring) at the contig's
+    per-site signed rates ``rates`` float64[L] (the evidence site axis). Borrows ``source`` (a dense array or a
+    coded/window source) and keeps its resident-copy and sample-tile capabilities."""
 
     dtype = np.dtype(np.float64)
 
-    def __init__(self, source, rates: np.ndarray, homozygote_factor: float = HOMOZYGOTE_MISS_FACTOR) -> None:
+    def __init__(
+        self,
+        source,
+        rates: np.ndarray | None,
+        homozygote_factor: float = HOMOZYGOTE_MISS_FACTOR,
+        *,
+        override_sites: np.ndarray | None = None,
+        override_gl: np.ndarray | None = None,
+    ) -> None:
         self.source = source
-        self.rates = np.ascontiguousarray(rates, dtype=np.float64)
-        self.homozygote_factor = float(homozygote_factor)
         self.shape = tuple(source.shape)
+        self.rates = (
+            np.zeros(self.shape[1], dtype=np.float64)
+            if rates is None
+            else np.ascontiguousarray(rates, dtype=np.float64)
+        )
+        self.homozygote_factor = float(homozygote_factor)
         if self.rates.shape != (self.shape[1],):
             raise ValueError(f"miss rates {self.rates.shape} do not match the likelihoods' sites {self.shape}")
+        if override_sites is not None and len(override_sites):
+            if override_gl is None:
+                raise ValueError("override_sites requires override_gl")
+            sites = np.ascontiguousarray(override_sites, dtype=np.int64)
+            gl = np.ascontiguousarray(override_gl, dtype=np.float64)
+            if sites.ndim != 1:
+                raise ValueError(f"override_sites must be 1-D, got {sites.shape}")
+            if len(sites) > 1 and np.any(sites[1:] <= sites[:-1]):
+                raise ValueError("override_sites must be strictly ascending")
+            if sites[0] < 0 or sites[-1] >= self.shape[1]:
+                raise ValueError(f"override_sites out of range for {self.shape[1]} sites")
+            if gl.shape != (self.shape[0], len(sites), 3):
+                raise ValueError(f"override_gl {gl.shape} does not match ({self.shape[0]}, {len(sites)}, 3)")
+            self.override_sites: np.ndarray | None = sites
+            self.override_gl: np.ndarray | None = gl
+            self._has_nan_override = bool(np.isnan(gl).any())
+        else:
+            self.override_sites = None
+            self.override_gl = None
+            self._has_nan_override = False
 
     def __len__(self) -> int:
         return self.shape[0]
 
     @property
     def nbytes(self) -> int:
-        return int(getattr(self.source, "nbytes", 0))
+        return int(getattr(self.source, "nbytes", 0)) + (0 if self.override_gl is None else int(self.override_gl.nbytes))
 
     def gather(self, samples: slice, columns) -> np.ndarray:
         values = gather_likelihoods(self.source, columns, samples)
+        values = apply_site_overrides(
+            values, columns, self.shape[1], self.override_sites, self.override_gl,
+            samples=samples, has_nan=self._has_nan_override,
+        )
         return miss_likelihoods(values, self.rates[columns], self.homozygote_factor)
 
     def sample_tiles(self, samples, maximum):
@@ -196,7 +297,15 @@ class MissedLikelihoods(LikelihoodView):
 
     @property
     def resident_bytes(self):
-        return self.source.resident_bytes  # AttributeError when the source has no resident copies
+        source_bytes = self.source.resident_bytes  # AttributeError when the source has no resident copies
+        if self.override_sites is None:
+            return source_bytes
+
+        def estimate(n_columns: int, samples: slice = slice(None)) -> int:
+            n_rows = len(range(*samples.indices(self.shape[0])))
+            return int(source_bytes(n_columns, samples)) + n_rows * min(int(n_columns), len(self.override_sites)) * 24
+
+        return estimate
 
     @property
     def resident_columns(self):
@@ -204,17 +313,49 @@ class MissedLikelihoods(LikelihoodView):
 
         def resident(columns, samples=slice(None)):
             columns = np.asarray(columns, dtype=np.int64)
-            return MissedLikelihoods(copy(columns, samples), self.rates[columns], self.homozygote_factor)
+            columns = np.where(columns < 0, columns + self.shape[1], columns)
+            sub_sites = None
+            sub_gl = None
+            if self.override_sites is not None and len(columns):
+                pos = np.searchsorted(self.override_sites, columns)
+                matched = pos < len(self.override_sites)
+                matched[matched] = self.override_sites[pos[matched]] == columns[matched]
+                if np.any(matched):
+                    sub_sites = np.flatnonzero(matched).astype(np.int64)
+                    sub_gl = np.ascontiguousarray(self.override_gl[samples][:, pos[sub_sites]], dtype=np.float64)
+            return MissedLikelihoods(
+                copy(columns, samples),
+                self.rates[columns],
+                self.homozygote_factor,
+                override_sites=sub_sites,
+                override_gl=sub_gl,
+            )
 
         return resident
 
 
-def missed_view(likelihoods, rates: np.ndarray | None, homozygote_factor: float = HOMOZYGOTE_MISS_FACTOR):
-    """``likelihoods`` seen through the allele-loss channel at per-site signed ``rates`` (None or every rate 0: the
-    source itself, so m = 0 leaves every consumer's input the same object)."""
-    if rates is None or not np.any(np.asarray(rates) != 0.0):
+def missed_view(
+    likelihoods,
+    rates: np.ndarray | None,
+    homozygote_factor: float = HOMOZYGOTE_MISS_FACTOR,
+    *,
+    override_sites: np.ndarray | None = None,
+    override_gl: np.ndarray | None = None,
+):
+    """``likelihoods`` seen through the allele-loss channel at per-site signed ``rates`` and optional sparse site-class
+    overrides (None and every rate 0 and no override sites: the source itself, so clean contigs leave every consumer's
+    input the same object)."""
+    has_rates = rates is not None and bool(np.any(np.asarray(rates) != 0.0))
+    has_overrides = override_sites is not None and len(override_sites) > 0
+    if not has_rates and not has_overrides:
         return likelihoods
-    return MissedLikelihoods(likelihoods, rates, homozygote_factor)
+    return MissedLikelihoods(
+        likelihoods,
+        rates if has_rates else None,
+        homozygote_factor,
+        override_sites=override_sites if has_overrides else None,
+        override_gl=override_gl if has_overrides else None,
+    )
 
 
 def miss_rates(likelihoods, columns) -> tuple[np.ndarray, float]:

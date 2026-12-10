@@ -13,7 +13,8 @@ import numpy as np
 __all__ = [
     "COPYING_RATE", "PATH_DIVISOR", "RESET_PROBABILITY_FLOOR", "TRACT_SHARE", "TRACT_LENGTH_BP",
     "FAILURE_RATE", "FAILURE_LENGTH", "RELEASE_ERROR", "RELEASE_POSTERIOR", "RELEASE_LOG_ODDS",
-    "HOMOZYGOTE_MISS_FACTOR", "CALIBRATION_EVIDENCE_EDGES", "CALIBRATION_TERM_EDGES", "CALIBRATION_LOGIT_GRID",
+    "HOMOZYGOTE_MISS_FACTOR", "CALIBRATION_EVIDENCE_EDGES", "CALIBRATION_TERM_EDGES", "CALIBRATION_LOGIT_MAX",
+    "YIELD_DIFF_TOLERANCE", "YIELD_LOG_FLOOR",
 ]
 
 # Resets per Morgan per homologue in the copying process (science/shared/copying.py): at a reset a homologue copies
@@ -81,16 +82,26 @@ RELEASE_LOG_ODDS = math.log((1.0 - RELEASE_ERROR) / RELEASE_ERROR)
 # by 0.2-1 point, within its sampling noise; Sol review rev434d item 1). Kept as a declared parameter at 0.
 HOMOZYGOTE_MISS_FACTOR = 0.0
 
-# --- Calibration of the search posterior (release 4.36; science/shared/calibration.py) ----------------------------
+# --- Calibration of the search posterior (release 4.36, 4.38; science/shared/calibration.py) ---------------------
 # Computational resolution of the held-out carrier estimator, not model constants: the histogram bins of |E_-n| (the
 # rest of a cell's evidence, nats; 0.25 below 10, 1 to 40, one bin above), the bins of a carrier's aligned
-# log-likelihood ratio (0.1 nats over [-15, 15], one open bin at each end) and the grid of logit h searched per bin
-# (0.05 steps to 2, then 0.05 to 30). The release budget's log odds (6.9 nats) sit inside the finest region. These
-# are the grids of the lab estimator that was tested against known truth (lab436 s_calib); the fit is a pure function
-# of the binned counts, so the grids are part of its definition.
+# log-likelihood ratio (0.1 nats over [-15, 15], one open bin at each end) and the upper bound of the continuous
+# isotonic logit h search [0, CALIBRATION_LOGIT_MAX] (30 nats, ~1e-13 error floor, well past the 6.9-nat release
+# budget). The release budget's log odds (6.9 nats) sit inside the finest region of |E_-n|. The fit is a pure function
+# of the binned counts, so these definitions belong with the shared parameters.
 CALIBRATION_EVIDENCE_EDGES = np.concatenate([np.arange(0.0, 10.0, 0.25), np.arange(10.0, 40.0, 1.0), [40.0, np.inf]])
 CALIBRATION_TERM_EDGES = np.concatenate([[-np.inf], np.arange(-15.0, 15.0001, 0.1), [np.inf]])
-CALIBRATION_LOGIT_GRID = np.concatenate([np.linspace(0.0, 2.0, 41)[1:], np.linspace(2.0, 30.0, 561)[1:]])
-for _grid in (CALIBRATION_EVIDENCE_EDGES, CALIBRATION_TERM_EDGES, CALIBRATION_LOGIT_GRID):
+# Upper bound (nats) of the continuous isotonic logit h maximisation [0, CALIBRATION_LOGIT_MAX] (~1e-13 error floor).
+CALIBRATION_LOGIT_MAX = 30.0
+for _grid in (CALIBRATION_EVIDENCE_EDGES, CALIBRATION_TERM_EDGES):
     _grid.setflags(write=False)
 del _grid
+
+# --- Ordered per-founder read-yield observation channel (release 4.38; science/shared/yield_loss.py) -------------
+# Minimum absolute difference |rho_x - rho_y| (dimensionless ratio) between two painted founders' local relative
+# read yields required to engage the ordered read-yield likelihood kernel instead of the standard unordered
+# likelihoods. At equal yields the ordered channel reduces identically to the deployed unordered model.
+YIELD_DIFF_TOLERANCE = 1e-6
+# Lower probability floor (dimensionless probability) applied before taking logarithms of mixed ordered read-yield
+# observation probabilities (never binding at a positive outlier rate; matches science.refit.parameters.MISS_LOG_FLOOR).
+YIELD_LOG_FLOOR = 1e-300

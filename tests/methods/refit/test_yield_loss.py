@@ -1,0 +1,1383 @@
+"""Per-founder read-yield channel and loss-only refit tests (fr10, 4.38).
+
+Covers:
+- Ordered read-yield likelihoods (binomial and beta-binomial), continuity at equal yields with the
+  deployed evidence read model, exact 0/1 REF/ALT swap equivariance (including extreme depths, boundary
+  error/het, and near-zero/large inverse concentration inv = exp(-16), 100.0).
+- Shared sparse state-yield table (including exclude_cols / exclude_mask model-mixing guards) and phase
+  hooks (patch_allele_evidence_yield with dense, PairArray, and CohortColumns; windowed
+  sample_yield_carrier_terms on non-zero-offset windows [left, right); patch_site_posteriors_yield) with
+  independent brute-force Python numerical parity, release_kernels.site_posteriors uniform-rho parity,
+  inactive-site bit preservation, and swap equivariance.
+- Simultaneous full-K Quasi-Poisson EM across multi-scale windows: bit-identical 0/1 swap invariance,
+  synthetic deletion & haplotype-local bias recovery, uncarried/low-exposure founder preservation,
+  out-of-bin flanking site skipping, clean Poisson / overdispersed NB / multi-library null FPR control,
+  K = 30 linear scaling, thread-count invariance, and edge cases (N=0, K=0, K=1, m=0, N<=K, all-zero counts).
+- Loss-only founder refit: synchronous Jacobi sweeps (founder-row permutation & 0/1 swap invariance with >= 2
+  simultaneously depressed founders), one-sided -1 partner bounds guard, posterior-mass expected supporter
+  counts with REFIT_TIE_QUANTUM gating, intact-founder preservation in released & inference, strict Front-1A
+  gated site_miss skipping & filtering from persisted ComponentRefit.yield_sites/yield_rho, PairArray counts
+  in refit_chromosome, and QC-A corrected_rows exclusion.
+- Checkpoint round-trip (with and without yields, plus legacy 4.37 payload compatibility), transitive
+  code_dependency_identity & kernel catalog coverage, and declared-overload compliance under
+  install_signature_guard().
+
+Continuous values compare at rtol=1e-9 / atol=1e-10 (AGENTS 2.6); discrete calls, bit-identical depth
+statistics, and untouched copies compare exact (annotated with their construction rationale).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import itertools
+import math
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose, assert_array_equal
+
+from haplotype_reconstruction.contracts.likelihoods import CodedLikelihoods
+from haplotype_reconstruction.contracts.observations import PairArray
+from haplotype_reconstruction.contracts.refit import ComponentRefit, FounderRefit, SiteMiss
+from haplotype_reconstruction.core.errors import InvariantError
+from haplotype_reconstruction.core.kernels import bounded_team, install_signature_guard
+from haplotype_reconstruction.engine.graph import TaskKey
+from haplotype_reconstruction.science.evidence.likelihoods import likelihoods_by_sample
+from haplotype_reconstruction.science.phase.release_kernels import site_posteriors as ref_site_posteriors
+from haplotype_reconstruction.science.refit import yield_loss as refit_yl
+from haplotype_reconstruction.science.refit.parameters import (
+    REFIT_TIE_QUANTUM,
+    RefitParameters,
+    YIELD_DEPTH_FLOOR,
+    YIELD_EM_ITERS,
+    YIELD_F_ALPHA,
+    YIELD_LOSS_THRESHOLD,
+    YIELD_PRIOR_ALPHA,
+    YIELD_RHO_FLOOR,
+    YIELD_WINDOWS_BP,
+)
+from haplotype_reconstruction.science.refit.run import refit_chromosome, summary
+from haplotype_reconstruction.science.refit.yield_loss import (
+    contig_depth_profile,
+    estimate_component_yields,
+    refit_yield_loss,
+)
+from haplotype_reconstruction.science.shared import yield_loss as shared_yl
+from haplotype_reconstruction.science.shared.cohort import CohortColumns
+from haplotype_reconstruction.science.shared.observation import misread_ordered, misread_unordered
+from haplotype_reconstruction.science.shared.parameters import YIELD_DIFF_TOLERANCE, YIELD_LOG_FLOOR
+from haplotype_reconstruction.science.shared.yield_loss import (
+    build_state_yield_table,
+    ordered_yield_gl,
+    patch_allele_evidence_yield,
+    patch_site_posteriors_yield,
+    sample_yield_carrier_terms,
+)
+from haplotype_reconstruction.stages.graph import stage_kernel_modules
+from haplotype_reconstruction.stages.refit import records as refit_records
+from haplotype_reconstruction.store.container import CheckpointFile
+from haplotype_reconstruction.store.identity import code_dependency_identity
+
+pytestmark = pytest.mark.method_unit("fr10")
+
+# AGENTS 2.6: well above last-bit rounding drift and well below any meaningful scientific scale.
+RTOL, ATOL = 1e-9, 1e-10
+
+
+def _synthetic_cross(
+    seed: int,
+    *,
+    n_samples: int = 80,
+    n_founders: int = 6,
+    n_sites: int = 240,
+    mean_depth: float = 10.0,
+    spacing_bp: int = 50,
+    n_bins: int = 6,
+    yield_map: np.ndarray | None = None,
+    overdispersion: float = 0.0,
+    block_corr: int = 1,
+    sample_scales: np.ndarray | None = None,
+    error_rate: float = 0.005,
+    balance_bias: float = 0.48,
+):
+    """Build a synthetic diploid cross with known founder haplotypes, labels, and per-founder read yields."""
+    rng = np.random.default_rng(seed)
+    positions = np.arange(1, n_sites + 1, dtype=np.int64) * int(spacing_bp)
+    bin_edges = np.linspace(positions[0], positions[-1] + 1, n_bins + 1, dtype=np.int64)
+    bin_edges[-1] = positions[-1] + 1
+    site_bin = np.clip(np.searchsorted(bin_edges, positions, side="right") - 1, 0, n_bins - 1)
+
+    alleles = rng.integers(0, 2, size=(n_founders, n_sites), dtype=np.int8)
+    # Ensure polymorphic sites so refit has informative het carriers
+    mono = (alleles.sum(axis=0) == 0) | (alleles.sum(axis=0) == n_founders)
+    alleles[0, mono] = 1 - alleles[0, mono]
+
+    # Balanced founder carrier assignment across bins (every founder well carried)
+    x0 = np.empty((n_samples, n_bins), dtype=np.int64)
+    x1 = np.empty((n_samples, n_bins), dtype=np.int64)
+    for b in range(n_bins):
+        for n in range(n_samples):
+            x0[n, b] = n % n_founders if n < 2 * n_founders else int(rng.integers(0, n_founders))
+            x1[n, b] = (
+                (n + 1 + (n // n_founders)) % n_founders
+                if n < 2 * n_founders
+                else int(rng.integers(0, n_founders))
+            )
+
+    if yield_map is None:
+        yield_map = np.ones((n_founders, n_sites), dtype=np.float64)
+    if sample_scales is None:
+        sample_scales = rng.uniform(0.7, 1.3, size=n_samples)
+
+    a0 = alleles[x0[:, site_bin], np.arange(n_sites)[None, :]]
+    a1 = alleles[x1[:, site_bin], np.arange(n_sites)[None, :]]
+    r0 = yield_map[x0[:, site_bin], np.arange(n_sites)[None, :]]
+    r1 = yield_map[x1[:, site_bin], np.arange(n_sites)[None, :]]
+
+    lam_site = mean_depth * sample_scales[:, None] * 0.5 * (r0 + r1)
+    if overdispersion > 0.0:
+        n_blocks = (n_sites + block_corr - 1) // block_corr
+        shape = 1.0 / overdispersion
+        gamma_blk = rng.gamma(shape, overdispersion, size=(n_samples, n_blocks))
+        gamma_site = np.repeat(gamma_blk, block_corr, axis=1)[:, :n_sites]
+        dp = rng.poisson(np.maximum(0.0, lam_site * gamma_site)).astype(np.int32)
+    else:
+        dp = rng.poisson(np.maximum(0.0, lam_site)).astype(np.int32)
+
+    error = np.full(n_samples, float(error_rate), dtype=np.float64)
+    het = error + (1.0 - 2.0 * error) * float(balance_bias)
+
+    w_alt = np.where(
+        a0 == a1,
+        a0.astype(np.float64),
+        np.where(
+            a0 == 1,
+            (r0 * balance_bias) / np.maximum(1e-30, r0 * balance_bias + r1 * (1.0 - balance_bias)),
+            (r1 * balance_bias) / np.maximum(1e-30, r1 * balance_bias + r0 * (1.0 - balance_bias)),
+        ),
+    )
+    p_alt = w_alt * (1.0 - 2.0 * error[:, None]) + error[:, None]
+    alt = rng.binomial(dp, np.clip(p_alt, 0.0, 1.0)).astype(np.int32)
+    ref = (dp - alt).astype(np.int32)
+    counts = np.ascontiguousarray(np.stack([ref, alt], axis=-1), dtype=np.int32)
+
+    dosage = a0 + a1
+    freq = np.clip(dosage.mean(axis=0) / 2.0, 0.01, 0.99)
+    laws = np.ascontiguousarray(
+        np.stack([(1.0 - freq) ** 2, freq**2], axis=-1)[None].repeat(n_samples, axis=0),
+        dtype=np.float64,
+    )
+    return dict(
+        positions=positions,
+        bin_edges=bin_edges,
+        site_bin=site_bin,
+        alleles=alleles,
+        x0=x0,
+        x1=x1,
+        counts=counts,
+        laws=laws,
+        error=error,
+        het=het,
+    )
+
+
+def _py_ordered_yield_gl(ref: int, alt: int, err: float, het: float, inv: float, rx: float, ry: float, m0: float, m2: float):
+    """Independent pure-Python reference for normalized ordered read-yield GLs (g00, g01, g10, g11)."""
+    dp = ref + alt
+    if dp <= 0:
+        return (1.0 / 3.0,) * 4
+    e = min(max(err, 1e-12), 1.0 - 1e-12)
+    span = 1.0 - 2.0 * e
+    if span <= 1e-12:
+        b_alt, b_ref = 0.5, 0.5
+    else:
+        b_alt = (het - e) / span
+        b_ref = ((1.0 - het) - e) / span
+        if b_alt <= 0.0:
+            b_alt, b_ref = 0.0, 1.0
+        elif b_ref <= 0.0:
+            b_alt, b_ref = 1.0, 0.0
+
+    def _log_pmf(p, q):
+        if p < 1e-12:
+            p, q = 1e-12, 1.0 - 1e-12
+        elif q < 1e-12:
+            q, p = 1e-12, 1.0 - 1e-12
+        if inv <= 1e-12:
+            return alt * math.log(p) + ref * math.log(q)
+        conc = 1.0 / inv
+        a, b = p * conc, q * conc
+        return (
+            (math.lgamma(alt + a) - math.lgamma(a))
+            + (math.lgamma(ref + b) - math.lgamma(b))
+            + (math.lgamma(conc) - math.lgamma(dp + conc))
+        )
+
+    l00 = alt * math.log(e) + ref * math.log1p(-e)
+    l11 = ref * math.log(e) + alt * math.log1p(-e)
+    den10 = rx * b_alt + ry * b_ref
+    w10, v10 = (rx * b_alt / den10, ry * b_ref / den10) if den10 > 1e-30 else (b_alt, b_ref)
+    den01 = ry * b_alt + rx * b_ref
+    w01, v01 = (ry * b_alt / den01, rx * b_ref / den01) if den01 > 1e-30 else (b_alt, b_ref)
+    l10 = _log_pmf(w10 * (1.0 - e) + v10 * e, v10 * (1.0 - e) + w10 * e)
+    l01 = _log_pmf(w01 * (1.0 - e) + v01 * e, v01 * (1.0 - e) + w01 * e)
+    top = max(l00, l01, l10, l11)
+    g00, g01, g10, g11 = (math.exp(v - top) for v in (l00, l01, l10, l11))
+    norm = (g00 + g11) + 0.5 * (g01 + g10)
+    g00, g01, g10, g11 = g00 / norm, g01 / norm, g10 / norm, g11 / norm
+    if m0 > 0.0 or m2 > 0.0:
+        keep_m = 1.0 - (m0 + m2)
+        loss_term = m0 * g00 + m2 * g11
+        g10 = keep_m * g10 + loss_term
+        g01 = keep_m * g01 + loss_term
+    return g00, g01, g10, g11
+
+
+def _make_pair_array(counts: np.ndarray, *, forbidden_materialise: bool = False) -> PairArray:
+    """Wrap a dense int32[N, L, 2] array in a real PairArray backed by CodedLikelihoods (fallback dense rows)."""
+    n_samples, n_sites, _ = counts.shape
+    coded = CodedLikelihoods(
+        sites=n_sites,
+        widths=np.zeros(n_samples, dtype=np.uint8),
+        rows=np.arange(n_samples, dtype=np.int64),
+        offsets=np.zeros(n_samples + 1, dtype=np.int64),
+        pairs=np.zeros((0, 2), dtype=np.int32),
+        values=np.zeros((0, 3), dtype=np.float64),
+        codes8=np.zeros((0, n_sites), dtype=np.uint8),
+        codes16=np.zeros((0, n_sites), dtype=np.uint16),
+        codes32=np.zeros((0, n_sites), dtype=np.uint32),
+        dense=np.zeros((n_samples, n_sites, 3), dtype=np.float64),
+    )
+    if forbidden_materialise:
+        class _NoMaterialisePairArray(PairArray):
+            def materialise(self):
+                raise AssertionError("PairArray.materialise() must not be called by sparse phase hooks")
+
+        return _NoMaterialisePairArray(source=coded, dense=np.ascontiguousarray(counts, dtype=np.int32), kind="counts")
+    return PairArray(source=coded, dense=np.ascontiguousarray(counts, dtype=np.int32), kind="counts")
+
+
+def test_ordered_yield_gl_continuity_swap_and_extremes():
+    """At equal yields (rx == ry), ordered_yield_gl matches evidence likelihoods; under 0/1 swap it swaps
+    (g00 <-> g11, g01 <-> g10) across Binomial, Beta-Binomial, extreme depths, and boundary error/het/inv."""
+    rng = np.random.default_rng(101)
+    for inv in (0.0, 0.05, 0.25):
+        n = 40
+        ref = rng.integers(0, 25, size=n, dtype=np.int64)
+        alt = rng.integers(0, 25, size=n, dtype=np.int64)
+        err = rng.uniform(0.002, 0.04, size=n)
+        bal = rng.uniform(0.35, 0.65, size=n)
+        het = err + (1.0 - 2.0 * err) * bal
+
+        counts_pair = np.ascontiguousarray(np.stack([ref, alt], axis=-1)[:, None, :], dtype=np.int32)
+        ev_gl = likelihoods_by_sample(counts_pair, err, het, inv, 64)[:, 0, :]
+        for i in range(n):
+            g00, g01, g10, g11 = ordered_yield_gl(
+                int(ref[i]), int(alt[i]), float(err[i]), float(het[i]), inv, 1.0, 1.0, 0.0, 0.0
+            )
+            assert_allclose(g01, g10, rtol=RTOL, atol=ATOL)
+            assert_allclose([g00, g01, g11], ev_gl[i], rtol=RTOL, atol=ATOL)
+
+        rx = rng.uniform(0.02, 1.0, size=n)
+        ry = rng.uniform(0.02, 1.0, size=n)
+        m0 = np.where(rng.random(n) < 0.3, rng.uniform(0.0, 0.4, size=n), 0.0)
+        m2 = np.where(m0 == 0.0, np.where(rng.random(n) < 0.3, rng.uniform(0.0, 0.4, size=n), 0.0), 0.0)
+        for i in range(n):
+            g00, g01, g10, g11 = ordered_yield_gl(
+                int(ref[i]), int(alt[i]), float(err[i]), float(het[i]), inv,
+                float(rx[i]), float(ry[i]), float(m0[i]), float(m2[i]),
+            )
+            s00, s01, s10, s11 = ordered_yield_gl(
+                int(alt[i]), int(ref[i]), float(err[i]), float(1.0 - het[i]), inv,
+                float(rx[i]), float(ry[i]), float(m2[i]), float(m0[i]),
+            )
+            assert_allclose([g00, g01, g10, g11], [s11, s10, s01, s00], rtol=RTOL, atol=ATOL)
+            r00, r01, r10, r11 = ordered_yield_gl(
+                int(ref[i]), int(alt[i]), float(err[i]), float(het[i]), inv,
+                float(ry[i]), float(rx[i]), float(m0[i]), float(m2[i]),
+            )
+            assert_allclose([g00, g01, g10, g11], [r00, r10, r01, r11], rtol=RTOL, atol=ATOL)
+
+    # Zero-depth cell returns exact uniform (1/3, 1/3, 1/3, 1/3) by construction (explicit dp <= 0 branch).
+    assert ordered_yield_gl(0, 0, 0.01, 0.5, 0.1, 0.05, 1.0, 0.0, 0.0) == (1.0 / 3.0,) * 4
+
+    # Extreme numerical corners: deep cells, boundary error/het, near-zero inv=exp(-16) and large inv=100.0.
+    extreme_cases = [
+        (1200, 0, 0.01, 0.48, 0.0, 0.1, 1.0),
+        (600, 600, 0.01, 0.48, 0.05, 0.15, 0.9),
+        (1200, 0, 0.01, 0.48, math.exp(-16.0), 0.1, 1.0),
+        (600, 600, 0.01, 0.48, math.exp(-16.0), 0.15, 0.9),
+        (15, 12, 0.01, 0.45, math.exp(-16.0), 0.05, 0.85),
+        (1200, 0, 0.01, 0.48, 100.0, 0.1, 1.0),
+        (600, 600, 0.01, 0.48, 100.0, 0.15, 0.9),
+        (10, 8, 0.0, 0.5, 0.05, 0.2, 1.0),
+        (10, 8, 0.5, 0.5, 0.05, 0.2, 1.0),
+        (10, 8, 0.01, 0.0, 0.05, 0.2, 1.0),
+        (10, 8, 0.01, 1.0, 0.05, 0.2, 1.0),
+    ]
+    for r_c, a_c, e_c, h_c, iv, rx_c, ry_c in extreme_cases:
+        g = ordered_yield_gl(r_c, a_c, e_c, h_c, iv, rx_c, ry_c, 0.0, 0.0)
+        s = ordered_yield_gl(a_c, r_c, e_c, 1.0 - h_c, iv, rx_c, ry_c, 0.0, 0.0)
+        assert all(math.isfinite(v) and v >= 0.0 for v in g)
+        assert_allclose((g[0] + g[3]) + 0.5 * (g[1] + g[2]), 1.0, rtol=RTOL, atol=ATOL)
+        assert_allclose(g, (s[3], s[2], s[1], s[0]), rtol=RTOL, atol=ATOL)
+
+
+def test_em_and_refit_exact_swap_equivariance_and_deletion_recovery():
+    """EM yields/p-values/phi are bit-identical under 0/1 swap; deletion and local bias are recovered;
+    loss-only refit fixes/withholds depressed founders, preserves intact founders in released & inference,
+    skips Front-1A gated site_miss sites, excludes corrected_rows, and is 0/1-swap equivariant (0 call diffs)."""
+    n_samples, K, n_sites = 80, 6, 260
+    yield_map = np.ones((K, n_sites), dtype=np.float64)
+    yield_map[0, 40:100] = 0.0
+    yield_map[1, 150:200] = 0.35
+
+    syn = _synthetic_cross(202, n_samples=n_samples, n_founders=K, n_sites=n_sites, mean_depth=10.0, yield_map=yield_map)
+    counts = syn["counts"]
+    counts_swap = counts[..., ::-1].copy()
+    excluded = np.zeros(n_samples, dtype=np.bool_)
+    excluded[0] = True
+    corrected_rows = (1, 2)
+    yield_excl = excluded.copy()
+    yield_excl[list(corrected_rows)] = True
+
+    site_indices = np.arange(n_sites, dtype=np.int64)
+    mu, site_dp, denom = contig_depth_profile(counts, yield_excl)
+    mu_s, site_dp_s, denom_s = contig_depth_profile(counts_swap, yield_excl)
+    # Exact bit identity by construction: ref + alt == alt + ref in int64.
+    assert_array_equal(mu, mu_s)
+    assert_array_equal(site_dp, site_dp_s)
+    assert denom == denom_s
+
+    est = estimate_component_yields(
+        counts, site_indices, syn["positions"], syn["x0"], syn["x1"], syn["bin_edges"], yield_excl, K, mu, site_dp, denom
+    )
+    est_s = estimate_component_yields(
+        counts_swap, site_indices, syn["positions"], syn["x0"], syn["x1"], syn["bin_edges"], yield_excl, K, mu_s, site_dp_s, denom_s
+    )
+    # Exact bit identity by construction: EM reads only int64 total depth and painting labels.
+    assert_array_equal(est.active_sites, est_s.active_sites)
+    assert_array_equal(est.rho_loss, est_s.rho_loss)
+    assert_array_equal(est.pval, est_s.pval)
+    assert_array_equal(est.phi, est_s.phi)
+    assert_array_equal(est.f_stat, est_s.f_stat)
+
+    del_hits = (est.active_sites >= 55) & (est.active_sites < 85)
+    assert np.count_nonzero(del_hits) >= 25
+    assert np.median(est.rho_loss[0, del_hits]) < 0.25
+    assert np.median(est.rho_loss[2:, del_hits]) > 0.85
+
+    bias_hits = (est.active_sites >= 160) & (est.active_sites < 190)
+    assert np.count_nonzero(bias_hits) >= 15
+    assert np.median(est.rho_loss[1, bias_hits]) < 0.65
+    assert np.median(est.rho_loss[2:, bias_hits]) > 0.85
+
+    truth = syn["alleles"]
+    released_base = truth.copy()
+    inference_base = truth.copy()
+    panel_inference = truth.copy()
+    released_base[0, 55:85] = 1 - truth[0, 55:85]
+    inference_base[0, 55:85] = 1 - truth[0, 55:85]
+    released_base[2, 60] = -1
+    inference_base[2, 60] = truth[2, 60]
+    skip_sites = np.array([65], dtype=np.int64)
+
+    labels = np.stack([syn["x0"][:, syn["site_bin"]], syn["x1"][:, syn["site_bin"]]], axis=1).astype(np.int16)
+    pair_mass = np.ones((n_samples, n_sites), dtype=np.float64)
+    observed = (counts.sum(axis=2) > 0) & (~excluded[:, None])
+    cohort = syn["laws"]
+
+    new_rel, new_inf = refit_yield_loss(
+        released_base, inference_base, panel_inference, labels, pair_mass, observed,
+        counts, site_indices, cohort, est.active_sites, est.rho_loss,
+        syn["error"], syn["het"], 0.02, 0.005, 0.001, 2,
+        excluded_rows=corrected_rows, skip_ev_sites=skip_sites,
+    )
+
+    unskipped_del = np.array([s for s in range(55, 85) if s != 65 and s in set(est.active_sites.tolist())])
+    assert len(unskipped_del) >= 25
+    assert np.count_nonzero(new_rel[0, unskipped_del] == -1) >= int(0.5 * len(unskipped_del))
+    wrong_after = int(np.count_nonzero((new_rel[0, unskipped_del] >= 0) & (new_rel[0, unskipped_del] != truth[0, unskipped_del])))
+    assert wrong_after < len(unskipped_del) // 3
+    assert_array_equal(new_rel[:, 65], released_base[:, 65])
+    assert_array_equal(new_inf[:, 65], inference_base[:, 65])
+    assert_array_equal(new_rel[2:, :], released_base[2:, :])
+    assert_array_equal(new_inf[2:, :], inference_base[2:, :])
+    assert new_rel[2, 60] == -1 and new_inf[2, 60] == truth[2, 60]
+
+    def _flip(arr):
+        return np.where(arr >= 0, 1 - arr, -1).astype(np.int8)
+
+    new_rel_s, new_inf_s = refit_yield_loss(
+        _flip(released_base), _flip(inference_base), _flip(panel_inference), labels, pair_mass, observed,
+        counts_swap, site_indices, cohort[..., ::-1].copy(), est_s.active_sites, est_s.rho_loss,
+        syn["error"], 1.0 - syn["het"], 0.02, 0.005, 0.001, 2,
+        excluded_rows=corrected_rows, skip_ev_sites=skip_sites,
+    )
+    assert_array_equal(new_rel, _flip(new_rel_s))
+    assert_array_equal(new_inf, _flip(new_inf_s))
+
+    # QC-A corrected_rows exclusion: extreme counts on corrected_rows must not alter EM or refit
+    counts_corrupt = counts.copy()
+    counts_corrupt[list(corrected_rows), :, 0] = 500
+    counts_corrupt[list(corrected_rows), :, 1] = 0
+    mu_c, dp_c, den_c = contig_depth_profile(counts_corrupt, yield_excl)
+    # Exact bit identity by construction: excluded rows never enter site_dp or denom.
+    assert_array_equal(dp_c, site_dp)
+    assert den_c == denom
+    est_c = estimate_component_yields(
+        counts_corrupt, site_indices, syn["positions"], syn["x0"], syn["x1"], syn["bin_edges"], yield_excl, K, mu_c, dp_c, den_c
+    )
+    assert_array_equal(est_c.active_sites, est.active_sites)
+    assert_array_equal(est_c.rho_loss, est.rho_loss)
+    rel_c, inf_c = refit_yield_loss(
+        released_base, inference_base, panel_inference, labels, pair_mass, observed,
+        counts_corrupt, site_indices, cohort, est_c.active_sites, est_c.rho_loss,
+        syn["error"], syn["het"], 0.02, 0.005, 0.001, 2,
+        excluded_rows=corrected_rows, skip_ev_sites=skip_sites,
+    )
+    assert_array_equal(rel_c, new_rel)
+    assert_array_equal(inf_c, new_inf)
+
+
+def test_uncarried_founder_keeps_unit_yield_and_untouched_alleles():
+    """BLOCKER-1 regression: with K=3, high-frequency deleted founder 0 (rho~0), intact founder 1 (r_act~2,
+    so ref_scale > 1 / 0.70), and uncarried founder 2 (H=0), founder 2 keeps rho == 1.0 and is NOT wiped."""
+    rng = np.random.default_rng(209)
+    n_samples, K, n_sites = 60, 3, 100
+    positions = np.arange(1, n_sites + 1, dtype=np.int64) * 50
+    bin_edges = np.array([positions[0], positions[-1] + 1], dtype=np.int64)
+    # Only founders 0 and 1 are carried (founder 2 has H == 0 everywhere!)
+    x0 = np.zeros((n_samples, 1), dtype=np.int64)
+    x1 = np.ones((n_samples, 1), dtype=np.int64)
+    x0[:15, 0] = 0
+    x1[:15, 0] = 0
+    x0[15:30, 0] = 1
+    x1[15:30, 0] = 1
+    # Remaining 30 samples are (0, 1) hets -> 50% founder 0, 50% founder 1, 0% founder 2
+
+    yield_map = np.ones((K, n_sites), dtype=np.float64)
+    yield_map[0, 20:80] = 0.0  # founder 0 deleted -> intact founder 1 has raw relative rate ~ 2.0
+    lam = 12.0 * 0.5 * (yield_map[x0[:, 0]] + yield_map[x1[:, 0]])
+    dp = rng.poisson(lam).astype(np.int32)
+    counts = np.ascontiguousarray(np.stack([dp, np.zeros_like(dp)], axis=-1), dtype=np.int32)
+    excluded = np.zeros(n_samples, dtype=np.bool_)
+    site_indices = np.arange(n_sites, dtype=np.int64)
+
+    mu, site_dp, denom = contig_depth_profile(counts, excluded)
+    est = estimate_component_yields(
+        counts, site_indices, positions, x0, x1, bin_edges, excluded, K, mu, site_dp, denom
+    )
+    interior = (est.active_sites >= 30) & (est.active_sites < 70)
+    assert np.count_nonzero(interior) >= 35
+    assert np.median(est.rho_loss[0, interior]) < 0.20
+    # Exact 1.0 by construction: uncarried founder (H <= min_exposure) is pinned to 1.0 after normalization.
+    assert_array_equal(est.rho_loss[2, :], np.ones(len(est.active_sites), dtype=np.float64))
+
+    # Loss-only refit must NOT wipe uncarried founder 2's pre-existing alleles
+    base = np.ones((K, n_sites), dtype=np.int8)
+    base[2, :] = np.arange(n_sites, dtype=np.int8) % 2
+    labels = np.stack([np.repeat(x0, n_sites, axis=1), np.repeat(x1, n_sites, axis=1)], axis=1).astype(np.int16)
+    pair_mass = np.ones((n_samples, n_sites), dtype=np.float64)
+    observed = counts.sum(axis=2) > 0
+    laws = np.full((n_samples, n_sites, 2), 0.25, dtype=np.float64)
+    new_rel, new_inf = refit_yield_loss(
+        base, base, base, labels, pair_mass, observed, counts, site_indices, laws,
+        est.active_sites, est.rho_loss, np.full(n_samples, 0.005), np.full(n_samples, 0.5),
+        0.0, 0.01, 0.0, 2,
+    )
+    assert_array_equal(new_rel[2, :], base[2, :])
+    assert_array_equal(new_inf[2, :], base[2, :])
+
+
+def test_refit_jacobi_permutation_invariance_partner_bounds_and_supporter_masses():
+    """BLOCKER-2 regression: >=2 simultaneously depressed founders are strictly invariant to founder-row
+    permutations and 0/1 swap (synchronous Jacobi sweeps), one-sided -1 partner cells are safely skipped,
+    and supporters use REFIT_TIE_QUANTUM + rounded posterior-mass expected counts."""
+    K = 4
+    n_sites = 1
+    # Founders 0 and 1 are BOTH depressed (0.35 and 0.45); founders 2 and 3 are intact (1.0).
+    # Samples pair (0, 1) together AND each with intact founders 2, 3, PLUS one-sided -1 and OOB cells!
+    pairs = [
+        (0, 1), (0, 1), (0, 1),  # co-painted depressed pair: order-sensitive under Gauss-Seidel!
+        (0, 2), (0, 2), (0, 3),  # depressed 0 with intact partners
+        (1, 2), (1, 3), (1, 3),  # depressed 1 with intact partners
+        (0, -1), (-1, 1), (0, K),  # one-sided -1 and out-of-range partner cells (must be skipped!)
+    ]
+    N = len(pairs)
+    labels = np.array([[a, b] for a, b in pairs], dtype=np.int16)[:, :, None]
+    counts = np.array([
+        [2, 8], [1, 7], [2, 6],
+        [10, 0], [8, 0], [3, 6],
+        [9, 1], [1, 8], [2, 7],
+        [0, 50], [0, 50], [0, 50],  # huge bogus counts on one-sided -1 / OOB rows that must be ignored
+    ], dtype=np.int32)[:, None, :]
+    base = np.array([[0], [1], [0], [1]], dtype=np.int8)
+    rho = np.array([[0.35], [0.45], [1.0], [1.0]], dtype=np.float64)
+    pm = np.ones((N, 1), dtype=np.float64)
+    mf = np.full((N, 1), 0.9, dtype=np.float64)
+    ms = np.full((N, 1), 0.85, dtype=np.float64)
+    obs = np.ones((N, 1), dtype=np.bool_)
+    laws = np.full((N, 1, 2), 0.25, dtype=np.float64)
+    err = np.full(N, 0.005, dtype=np.float64)
+    het = np.full(N, 0.48, dtype=np.float64)
+    sidx = np.array([0], dtype=np.int64)
+    ys = np.array([0], dtype=np.int64)
+
+    rel_ref, inf_ref = refit_yield_loss(
+        base, base, base, labels, pm, obs, counts, sidx, laws, ys, rho,
+        err, het, 0.02, 0.01, 0.001, 2, mass_first=mf, mass_second=ms, sweeps=3,
+    )
+
+    # 1. Exact permutation invariance across all 24 permutations of the 4 founder rows!
+    for perm in itertools.permutations(range(K)):
+        p = np.array(perm, dtype=np.int64)
+        inv_p = np.empty(K, dtype=np.int64)
+        inv_p[p] = np.arange(K)
+        lab_p = labels.copy()
+        for idx_n in range(N):
+            for t in range(2):
+                v = int(lab_p[idx_n, t, 0])
+                if 0 <= v < K:
+                    lab_p[idx_n, t, 0] = int(inv_p[v])
+        rel_p, inf_p = refit_yield_loss(
+            base[p], base[p], base[p], lab_p, pm, obs, counts, sidx, laws, ys, rho[p],
+            err, het, 0.02, 0.01, 0.001, 2, mass_first=mf, mass_second=ms, sweeps=3,
+        )
+        assert_array_equal(rel_p[inv_p], rel_ref)
+        assert_array_equal(inf_p[inv_p], inf_ref)
+
+    # 2. Exact 0/1 swap equivariance with >= 2 depressed founders
+    flip_base = np.where(base >= 0, 1 - base, -1).astype(np.int8)
+    rel_s, inf_s = refit_yield_loss(
+        flip_base, flip_base, flip_base, labels, pm, obs, counts[..., ::-1].copy(), sidx,
+        laws[..., ::-1].copy(), ys, rho, err, 1.0 - het, 0.02, 0.01, 0.001, 2,
+        mass_first=mf, mass_second=ms, sweeps=3,
+    )
+    assert_array_equal(np.where(rel_s >= 0, 1 - rel_s, -1), rel_ref)
+    assert_array_equal(np.where(inf_s >= 0, 1 - inf_s, -1), inf_ref)
+
+    # 3. One-sided -1 partner cell MUST NOT read cur[-1] == cur[K-1]
+    base_alt_last = base.copy()
+    base_alt_last[K - 1, 0] = -1  # if (0, -1) had indexed cur[-1], changing cur[K-1] would change founder 0!
+    labels_only_onesided = np.array([[[0], [-1]], [[0], [-1]], [[0], [-1]]], dtype=np.int16)
+    counts_huge = np.array([[[0, 40]], [[0, 40]], [[0, 40]]], dtype=np.int32)
+    rel_os, _ = refit_yield_loss(
+        base, base, base, labels_only_onesided, np.ones((3, 1)), np.ones((3, 1), dtype=np.bool_),
+        counts_huge, sidx, np.full((3, 1, 2), 0.25), ys, rho,
+        np.full(3, 0.005), np.full(3, 0.5), 0.0, 0.01, 0.0, 2,
+    )
+    assert rel_os[0, 0] == -1  # all carriers had -1 partner -> zero valid evidence -> withheld
+
+    # 4. Posterior-mass expected supporter counts + REFIT_TIE_QUANTUM gating
+    # Two strong homozygous carriers of depressed founder 0 (each gives ev1 >> RELEASE_LOG_ODDS)
+    lab_2 = np.array([[[0], [0]], [[0], [0]], [[0], [0]]], dtype=np.int16)
+    cnt_2 = np.array([[[0, 15]], [[0, 15]], [[0, 0]]], dtype=np.int32)  # 3rd sample has 0 depth -> diff=0 <= tie_quantum
+    pm_2 = np.ones((3, 1), dtype=np.float64)
+    obs_2 = np.ones((3, 1), dtype=np.bool_)
+    laws_2 = np.full((3, 1, 2), 0.25)
+    base_2 = np.array([[0], [0]], dtype=np.int8)
+    rho_2 = np.array([[0.3], [1.0]], dtype=np.float64)
+    # Row masses [1.0, 0.3, 1.0]: 3rd sample has diff=0 (not counted!), active mass = 1.3 -> floor(1.8)=1 < 2 -> -1
+    mf_low = np.array([[1.0], [0.3], [1.0]], dtype=np.float64)
+    rel_low, _ = refit_yield_loss(
+        base_2, base_2, base_2, lab_2, pm_2, obs_2, cnt_2, sidx, laws_2, ys, rho_2,
+        np.full(3, 0.005), np.full(3, 0.5), 0.0, 0.01, 0.0, 2, mass_first=mf_low, mass_second=mf_low,
+    )
+    assert rel_low[0, 0] == -1
+    # Row masses [1.0, 0.7, 1.0]: active mass = 1.7 -> floor(2.2)=2 >= 2 -> called 1!
+    mf_hi = np.array([[1.0], [0.7], [1.0]], dtype=np.float64)
+    rel_hi, _ = refit_yield_loss(
+        base_2, base_2, base_2, lab_2, pm_2, obs_2, cnt_2, sidx, laws_2, ys, rho_2,
+        np.full(3, 0.005), np.full(3, 0.5), 0.0, 0.01, 0.0, 2, mass_first=mf_hi, mass_second=mf_hi,
+    )
+    assert rel_hi[0, 0] == 1
+    # Sub-quantum carrier check: a carrier with pair_mass=1e-10 gives |diff| < REFIT_TIE_QUANTUM and cannot support
+    pm_tiny = np.array([[1.0], [1e-10], [0.0]], dtype=np.float64)
+    rel_q, _ = refit_yield_loss(
+        base_2, base_2, base_2, lab_2, pm_tiny, obs_2, cnt_2, sidx, laws_2, ys, rho_2,
+        np.full(3, 0.005), np.full(3, 0.5), 0.0, 0.01, 0.0, 2, mass_first=np.ones((3, 1)), mass_second=np.ones((3, 1)),
+    )
+    assert rel_q[0, 0] == -1
+
+
+def test_null_controls_poisson_overdispersed_nb_and_split_libraries():
+    """Clean Poisson, block-correlated overdispersed NB, and split-depth multi-library nulls keep FPR < 0.5%,
+    with phi_resid automatically calibrating > 1.5 under overdispersion."""
+    n_samples, K, n_sites = 80, 6, 2000
+    excluded = np.zeros(n_samples, dtype=np.bool_)
+    site_indices = np.arange(n_sites, dtype=np.int64)
+
+    syn_pois = _synthetic_cross(301, n_samples=n_samples, n_founders=K, n_sites=n_sites, mean_depth=8.0)
+    mu, sdp, den = contig_depth_profile(syn_pois["counts"], excluded)
+    est_p = estimate_component_yields(
+        syn_pois["counts"], site_indices, syn_pois["positions"], syn_pois["x0"], syn_pois["x1"],
+        syn_pois["bin_edges"], excluded, K, mu, sdp, den,
+    )
+    assert len(est_p.active_sites) / n_sites < 0.005
+
+    syn_nb = _synthetic_cross(
+        302, n_samples=n_samples, n_founders=K, n_sites=n_sites, mean_depth=10.0, overdispersion=0.35, block_corr=6
+    )
+    mu_nb, sdp_nb, den_nb = contig_depth_profile(syn_nb["counts"], excluded)
+    est_nb = estimate_component_yields(
+        syn_nb["counts"], site_indices, syn_nb["positions"], syn_nb["x0"], syn_nb["x1"],
+        syn_nb["bin_edges"], excluded, K, mu_nb, sdp_nb, den_nb,
+    )
+    assert float(np.median(est_nb.phi)) > 1.5
+    assert len(est_nb.active_sites) / n_sites < 0.005
+
+    scales = np.concatenate([np.full(75, 1.2), np.full(5, 0.2)])
+    syn_ml = _synthetic_cross(
+        303, n_samples=n_samples, n_founders=K, n_sites=n_sites, mean_depth=10.0, sample_scales=scales
+    )
+    mu_ml, sdp_ml, den_ml = contig_depth_profile(syn_ml["counts"], excluded)
+    est_ml = estimate_component_yields(
+        syn_ml["counts"], site_indices, syn_ml["positions"], syn_ml["x0"], syn_ml["x1"],
+        syn_ml["bin_edges"], excluded, K, mu_ml, sdp_ml, den_ml,
+    )
+    assert len(est_ml.active_sites) / n_sites < 0.005
+
+
+def test_k30_linear_scaling_and_detection():
+    """AGENTS 2.5: full-K Quasi-Poisson EM works cleanly at K = 30 with no small-K caps and detects a deleted
+    founder in O(N * em_iters + K) per site."""
+    K, n_samples, n_sites = 30, 120, 1500
+    yield_map = np.ones((K, n_sites), dtype=np.float64)
+    yield_map[29, 500:560] = 0.0
+    syn = _synthetic_cross(404, n_samples=n_samples, n_founders=K, n_sites=n_sites, mean_depth=10.0, yield_map=yield_map)
+    excluded = np.zeros(n_samples, dtype=np.bool_)
+    site_indices = np.arange(n_sites, dtype=np.int64)
+    mu, sdp, den = contig_depth_profile(syn["counts"], excluded)
+    est = estimate_component_yields(
+        syn["counts"], site_indices, syn["positions"], syn["x0"], syn["x1"],
+        syn["bin_edges"], excluded, K, mu, sdp, den,
+    )
+    hits = (est.active_sites >= 505) & (est.active_sites < 555)
+    assert np.count_nonzero(hits) >= 40
+    assert float(np.median(est.rho_loss[29, hits])) < 0.30
+    assert float(np.median(est.rho_loss[:29, hits])) > 0.85
+
+
+def test_phase_hooks_brute_force_parity_windowed_lazy_and_swap():
+    """MAJOR-1/2/3: Shared phase hooks match independent brute-force Python ordered GLs (rtol=1e-9, atol=1e-10),
+    match release_kernels.site_posteriors at uniform rho, support lazy PairArray + CohortColumns without
+    materialization, support exclude_cols/exclude_mask, work on non-zero-offset windows [left, right), preserve
+    inactive sites bit-identically, and satisfy exact 0/1 REF/ALT swap equivariance."""
+    rng = np.random.default_rng(505)
+    N, S, B, m = 10, 5, 2, 12
+    state_classes = ((0,), (1,), (2,), (0, 1))
+    panel_cols = np.arange(10, 10 + m, dtype=np.int64)
+    yield_sites = np.array([12, 16, 19], dtype=np.int64)
+    yield_rho = np.array([
+        [0.10, 0.25, 0.05],
+        [1.00, 0.60, 1.00],
+        [1.00, 1.00, 0.50],
+    ], dtype=np.float64)
+    table = build_state_yield_table(yield_sites, yield_rho, panel_cols, state_classes, S)
+    assert table is not None
+    assert_array_equal(table.active_cols, [2, 6, 9])
+    assert_array_equal(table.site_slot, [-1, -1, 0, -1, -1, -1, 1, -1, -1, 2, -1, -1])
+    assert_allclose(table.state_rho[3], [0.55, 0.425, 0.525], rtol=RTOL, atol=ATOL)
+    # Exact 1.0 by construction: BACKGROUND state is initialized to 1.0 and never overwritten.
+    assert_array_equal(table.state_rho[4], [1.0, 1.0, 1.0])
+
+    # MAJOR-2: exclude_cols & exclude_mask drop site_error-adjusted sites cleanly
+    t_ex_cols = build_state_yield_table(
+        yield_sites, yield_rho, panel_cols, state_classes, S, exclude_cols=np.array([6], dtype=np.int64)
+    )
+    assert t_ex_cols is not None
+    assert_array_equal(t_ex_cols.active_cols, [2, 9])
+    assert t_ex_cols.site_slot[6] == -1
+    ex_mask = np.zeros(m, dtype=np.bool_)
+    ex_mask[[2, 9]] = True
+    t_ex_mask = build_state_yield_table(yield_sites, yield_rho, panel_cols, state_classes, S, exclude_mask=ex_mask)
+    assert t_ex_mask is not None
+    assert_array_equal(t_ex_mask.active_cols, [6])
+    assert build_state_yield_table(
+        yield_sites, yield_rho, panel_cols, state_classes, S, exclude_cols=np.array([2, 6, 9])
+    ) is None
+    with pytest.raises(ValueError, match="exclude_mask shape"):
+        build_state_yield_table(yield_sites, yield_rho, panel_cols, state_classes, S, exclude_mask=np.zeros(3, dtype=bool))
+    assert build_state_yield_table(None, None, panel_cols, state_classes, S) is None
+    assert build_state_yield_table(np.array([99], dtype=np.int64), yield_rho[:, :1], panel_cols, state_classes, S) is None
+
+    X = rng.integers(0, S, size=(N, 2, B), dtype=np.int64)
+    # Ensure test sample n_test=3 carries unequal-yield pair (0, 1) in both bins so active sites exercise ordered GLs
+    n_test = 3
+    X[n_test, 0, :] = 0
+    X[n_test, 1, :] = 1
+    site_bin = np.array([0] * 6 + [1] * 6, dtype=np.int64)
+    alleles = rng.integers(0, 2, size=(S, m), dtype=np.int8)
+    alleles[4, :] = -1
+    counts = rng.integers(0, 15, size=(N, m, 2), dtype=np.int32)
+    counts[n_test, [2, 6, 9], :] = [[4, 9], [7, 3], [5, 5]]
+    err = rng.uniform(0.005, 0.02, size=N)
+    het = err + (1.0 - 2.0 * err) * rng.uniform(0.42, 0.56, size=N)
+    inv = 0.04
+    eps = 0.01
+    d_mis = 0.002
+    gl = likelihoods_by_sample(counts, err, het, inv, 64).astype(np.float32)
+    laws3 = rng.dirichlet(np.ones(3), size=(N, m))
+    laws2 = np.ascontiguousarray(laws3[..., [0, 2]])
+    excluded = np.zeros(N, dtype=np.bool_)
+    excluded[0] = True
+    corrected = np.zeros(N, dtype=np.bool_)
+    corrected[1] = True
+    site_miss = np.zeros(m, dtype=np.float64)
+    site_miss[6] = 0.2
+
+    # --- 1. Brute-force Python parity for patch_allele_evidence_yield ---
+    E_base = rng.normal(size=(S, m))
+    E_got = E_base.copy()
+    patch_allele_evidence_yield(
+        E_got, X, site_bin, alleles, gl, counts, laws2, excluded, corrected,
+        table, err, het, inv, eps, allele_misread=d_mis, site_miss=site_miss,
+    )
+    inactive = table.site_slot < 0
+    # Exact bit identity by construction: inactive columns are never written by the kernel.
+    assert_array_equal(E_got[:, inactive], E_base[:, inactive])
+
+    E_bf = E_base.copy()
+    for idx, s in enumerate(table.active_cols):
+        E_bf[:, s] = 0.0
+        b = int(site_bin[s])
+        m0s, m2s = max(site_miss[s], 0.0), max(-site_miss[s], 0.0)
+        for n in range(N):
+            if excluded[n]:
+                continue
+            l0, l1 = int(X[n, 0, b]), int(X[n, 1, b])
+            a0, a1 = int(alleles[l0, s]), int(alleles[l1, s])
+            same = l0 == l1
+            v0 = (a0 >= 0) and (same or a1 >= 0)
+            v1 = (a1 >= 0) and (a0 >= 0) and (not same)
+            if not v0 and not v1:
+                continue
+            q0, q2 = float(laws2[n, s, 0]), float(laws2[n, s, 1])
+            q1 = max(0.0, 1.0 - (q0 + q2))
+            rx, ry = float(table.state_rho[l0, idx]), float(table.state_rho[l1, idx])
+            if (not corrected[n]) and abs(rx - ry) > YIELD_DIFF_TOLERANCE:
+                g00, g01, g10, g11 = _py_ordered_yield_gl(
+                    int(counts[n, s, 0]), int(counts[n, s, 1]), float(err[n]), float(het[n]), inv, rx, ry, m0s, m2s
+                )
+                bg = (q0 * g00 + q2 * g11) + q1 * 0.5 * (g01 + g10)
+                c00, c01, c10, c11 = misread_ordered(g00, g01, g10, g11, d_mis)
+                lg = [math.log(max((1.0 - eps) * c + eps * bg, YIELD_LOG_FLOOR)) for c in (c00, c01, c10, c11)]
+                e0_v = (lg[3] - lg[0]) if same else ((lg[3] - lg[1]) if a1 >= 1 else (lg[2] - lg[0]))
+                e1_v = (lg[3] - lg[2]) if a0 >= 1 else (lg[1] - lg[0])
+            else:
+                g0, g1, g2 = (float(gl[n, s, k]) for k in range(3))
+                bg = (q0 * g0 + q2 * g2) + q1 * g1
+                t0, t1, t2 = misread_unordered(g0, g1, g2, d_mis)
+                lg = [math.log(max((1.0 - eps) * t + eps * bg, YIELD_LOG_FLOOR)) for t in (t0, t1, t2)]
+                e0_v = (lg[2] - lg[0]) if same else ((lg[2] - lg[1]) if a1 >= 1 else (lg[1] - lg[0]))
+                e1_v = (lg[2] - lg[1]) if a0 >= 1 else (lg[1] - lg[0])
+            if v0:
+                E_bf[l0, s] += e0_v
+            if v1:
+                E_bf[l1, s] += e1_v
+    assert_allclose(E_got, E_bf, rtol=RTOL, atol=ATOL)
+
+    # MAJOR-1(a): lazy PairArray counts + CohortColumns laws (with contig offset mapping) match dense bit-for-bit
+    pad = 7
+    counts_contig = np.zeros((N, pad + m, 2), dtype=np.int32)
+    counts_contig[:, pad:] = counts
+    laws_contig = np.zeros((N, pad + m, 2), dtype=np.float64)
+    laws_contig[:, pad:] = laws2
+    abs_cols = np.arange(pad, pad + m, dtype=np.int64)
+    pair_counts = _make_pair_array(counts_contig, forbidden_materialise=True)
+    cohort_cols = CohortColumns(source=laws_contig, columns=abs_cols)
+    E_lazy = E_base.copy()
+    patch_allele_evidence_yield(
+        E_lazy, X, site_bin, alleles, gl, pair_counts, cohort_cols, excluded, corrected,
+        table, err, het, inv, eps, allele_misread=d_mis, site_miss=site_miss,
+        count_columns=abs_cols,
+    )
+    assert_allclose(E_lazy, E_got, rtol=RTOL, atol=ATOL)
+
+    # Swap equivariance for patch_allele_evidence_yield
+    alleles_s = np.where(alleles >= 0, 1 - alleles, -1).astype(np.int8)
+    E_swap = (-E_base).copy()
+    patch_allele_evidence_yield(
+        E_swap, X, site_bin, alleles_s, gl[..., ::-1].copy(), counts[..., ::-1].copy(),
+        laws2[..., ::-1].copy(), excluded, corrected,
+        table, err, 1.0 - het, inv, eps, allele_misread=d_mis, site_miss=-site_miss,
+    )
+    assert_allclose(E_got[:, table.active_cols], -E_swap[:, table.active_cols], rtol=RTOL, atol=ATOL)
+
+    # --- 2. sample_yield_carrier_terms: exact delta parity against patch_allele_evidence_yield + non-zero windows ---
+    excl_without_test = excluded.copy()
+    excl_without_test[n_test] = True
+    E_without = E_base.copy()
+    patch_allele_evidence_yield(
+        E_without, X, site_bin, alleles, gl, counts, laws2, excl_without_test, corrected,
+        table, err, het, inv, eps, allele_misread=d_mis, site_miss=site_miss,
+    )
+    delta_E = E_got - E_without
+
+    labels_n = np.stack([X[n_test, 0, site_bin], X[n_test, 1, site_bin]], axis=0)
+    counts_n_act = np.ascontiguousarray(counts[n_test, table.active_cols], dtype=np.int32)
+    e0_full = np.full(m, -99.0, dtype=np.float64)
+    e1_full = np.full(m, -99.0, dtype=np.float64)
+    sample_yield_carrier_terms(
+        e0_full, e1_full, labels_n, alleles, counts_n_act, laws3[n_test],
+        table.site_slot, table.state_rho, float(err[n_test]), float(het[n_test]), inv, eps,
+        allele_misread=d_mis, site_miss=site_miss,
+    )
+    # Inactive sites stay untouched (-99.0 by construction); active sites match sample n_test's exact delta in E!
+    assert_array_equal(e0_full[inactive], np.full(int(inactive.sum()), -99.0))
+    assert_array_equal(e1_full[inactive], np.full(int(inactive.sum()), -99.0))
+    for s in table.active_cols:
+        l0, l1 = int(labels_n[0, s]), int(labels_n[1, s])
+        assert_allclose(e0_full[s], delta_E[l0, s], rtol=RTOL, atol=ATOL)
+        assert_allclose(e1_full[s], delta_E[l1, s], rtol=RTOL, atol=ATOL)
+
+    # MAJOR-1(b) + Part-2 MAJOR-1 regression: non-zero-offset windows INCLUDING w == n_active (= 3) with
+    # slot != offset! Window (4, 7) has width 3 == n_active, site_slot = [-1, -1, 1], site_miss[6] = 0.2 ->
+    # must map window offset 2 to slot 1 (never mis-indexing by shape sniffing!), and match site_miss_active!
+    e0_win = np.full(m, -99.0, dtype=np.float64)
+    e1_win = np.full(m, -99.0, dtype=np.float64)
+    for left, right in ((0, 4), (4, 7), (7, 12)):
+        sample_yield_carrier_terms(
+            e0_win[left:right], e1_win[left:right], labels_n[:, left:right], alleles[:, left:right],
+            counts_n_act, laws3[n_test, left:right],
+            table.site_slot[left:right], table.state_rho, float(err[n_test]), float(het[n_test]), inv, eps,
+            allele_misread=d_mis, site_miss=site_miss[left:right],
+        )
+    assert_allclose(e0_win, e0_full, rtol=RTOL, atol=ATOL)
+    assert_allclose(e1_win, e1_full, rtol=RTOL, atol=ATOL)
+
+    # Explicit site_miss_active [A_m] matches window-length site_miss on window (4, 7), and invalid combinations raise!
+    e0_act, e1_act = np.full(3, -99.0), np.full(3, -99.0)
+    sample_yield_carrier_terms(
+        e0_act, e1_act, labels_n[:, 4:7], alleles[:, 4:7], counts_n_act, laws3[n_test, 4:7],
+        table.site_slot[4:7], table.state_rho, float(err[n_test]), float(het[n_test]), inv, eps,
+        allele_misread=d_mis, site_miss_active=site_miss[table.active_cols],
+    )
+    assert_allclose(e0_act, e0_full[4:7], rtol=RTOL, atol=ATOL)
+    assert_allclose(e1_act, e1_full[4:7], rtol=RTOL, atol=ATOL)
+    with pytest.raises(ValueError, match="at most one"):
+        sample_yield_carrier_terms(
+            e0_act.copy(), e1_act.copy(), labels_n[:, 4:7], alleles[:, 4:7], counts_n_act, laws3[n_test, 4:7],
+            table.site_slot[4:7], table.state_rho, float(err[n_test]), float(het[n_test]), inv, eps,
+            site_miss=site_miss[4:7], site_miss_active=site_miss[table.active_cols],
+        )
+    with pytest.raises(ValueError, match="site_miss shape"):
+        sample_yield_carrier_terms(
+            e0_act.copy(), e1_act.copy(), labels_n[:, 4:7], alleles[:, 4:7], counts_n_act, laws3[n_test, 4:7],
+            table.site_slot[4:7], table.state_rho, float(err[n_test]), float(het[n_test]), inv, eps,
+            site_miss=np.zeros(2, dtype=np.float64),
+        )
+    with pytest.raises(ValueError, match="site_miss_active shape"):
+        sample_yield_carrier_terms(
+            e0_act.copy(), e1_act.copy(), labels_n[:, 4:7], alleles[:, 4:7], counts_n_act, laws3[n_test, 4:7],
+            table.site_slot[4:7], table.state_rho, float(err[n_test]), float(het[n_test]), inv, eps,
+            site_miss_active=np.zeros(2, dtype=np.float64),
+        )
+
+    # Swap equivariance for sample_yield_carrier_terms
+    e0_s = np.zeros(m, dtype=np.float64)
+    e1_s = np.zeros(m, dtype=np.float64)
+    sample_yield_carrier_terms(
+        e0_s, e1_s, labels_n, alleles_s, counts_n_act[:, ::-1].copy(), laws3[n_test, :, ::-1].copy(),
+        table.site_slot, table.state_rho, float(err[n_test]), float(1.0 - het[n_test]), inv, eps,
+        allele_misread=d_mis, site_miss=-site_miss,
+    )
+    assert_allclose(e0_full[table.active_cols], -e0_s[table.active_cols], rtol=RTOL, atol=ATOL)
+    assert_allclose(e1_full[table.active_cols], -e1_s[table.active_cols], rtol=RTOL, atol=ATOL)
+
+    # --- 3. patch_site_posteriors_yield: brute-force Python parity + uniform-rho parity with release_kernels ---
+    post = rng.dirichlet(np.ones(S * S), size=B).reshape(B, S, S)
+    flips = rng.uniform(0.0, 0.15, size=(S, m))
+    own_state = np.full((2, m), -1, dtype=np.int64)
+    own_state[0] = X[n_test, 0, site_bin]
+    own_flip = rng.uniform(0.0, 0.15, size=(2, m))
+    out_base = rng.uniform(0.1, 0.4, size=(4, m))
+    out_got = out_base.copy()
+    patch_site_posteriors_yield(
+        out_got, post, site_bin, alleles, gl[n_test], laws3[n_test], eps,
+        (flips, own_state, own_flip), d_mis, table.site_slot, table.state_rho,
+        counts_n_act, float(err[n_test]), float(het[n_test]), inv, site_miss=site_miss,
+    )
+    # Exact bit identity by construction: inactive sites are skipped before modifying out.
+    assert_array_equal(out_got[:, inactive], out_base[:, inactive])
+
+    # Independent brute-force Python reference for patch_site_posteriors_yield
+    e_hom = 1.0 - math.sqrt(1.0 - eps)
+    a_stay = 1.0 - e_hom
+    out_bf = out_base.copy()
+    for i in range(m):
+        slot = int(table.site_slot[i])
+        if slot < 0:
+            continue
+        out_bf[:, i] = 0.0
+        b = int(site_bin[i])
+        q0, q1, q2 = (float(laws3[n_test, i, k]) for k in range(3))
+        pi1 = q2 + 0.5 * q1
+        pi0 = 1.0 - pi1
+        fl_i = flips[:, i].copy()
+        for t in range(2):
+            st = int(own_state[t, i])
+            if st >= 0:
+                fl_i[st] = own_flip[t, i]
+        g0_u, g1_u, g2_u = (float(gl[n_test, i, k]) for k in range(3))
+        t0_u, t1_u, t2_u = misread_unordered(g0_u, g1_u, g2_u, d_mis)
+        m0s, m2s = max(site_miss[i], 0.0), max(-site_miss[i], 0.0)
+        for x in range(S):
+            ax = int(alleles[x, i])
+            if ax < 0:
+                continue
+            f1x = fl_i[x] if ax == 0 else (1.0 - fl_i[x])
+            f0x = 1.0 - f1x
+            h00, h01 = a_stay * f0x + e_hom * pi0, a_stay * f1x + e_hom * pi1
+            rx = float(table.state_rho[x, slot])
+            for y in range(S):
+                ay = int(alleles[y, i])
+                if ay < 0:
+                    continue
+                p_xy = float(post[b, x, y])
+                if p_xy <= 0.0:
+                    continue
+                f1y = fl_i[y] if ay == 0 else (1.0 - fl_i[y])
+                f0y = 1.0 - f1y
+                h10, h11 = a_stay * f0y + e_hom * pi0, a_stay * f1y + e_hom * pi1
+                ry = float(table.state_rho[y, slot])
+                if abs(rx - ry) > YIELD_DIFF_TOLERANCE:
+                    g00, g01, g10, g11 = _py_ordered_yield_gl(
+                        int(counts[n_test, i, 0]), int(counts[n_test, i, 1]),
+                        float(err[n_test]), float(het[n_test]), inv, rx, ry, m0s, m2s,
+                    )
+                    c00, c01, c10, c11 = misread_ordered(g00, g01, g10, g11, d_mis)
+                    lp = [a_stay * a_stay * f0x * f0y, a_stay * a_stay * f0x * f1y, a_stay * a_stay * f1x * f0y, a_stay * a_stay * f1x * f1y]
+                    hs = [h00 * h10, h00 * h11, h01 * h10, h01 * h11]
+                    gs = [g00, g01, g10, g11]
+                    cs = [c00, c01, c10, c11]
+                    ws = [lp[k] * cs[k] + (hs[k] - lp[k]) * gs[k] for k in range(4)]
+                else:
+                    lp = [a_stay * a_stay * f0x * f0y, a_stay * a_stay * f0x * f1y, a_stay * a_stay * f1x * f0y, a_stay * a_stay * f1x * f1y]
+                    hs = [h00 * h10, h00 * h11, h01 * h10, h01 * h11]
+                    gs = [g0_u, g1_u, g1_u, g2_u]
+                    ts = [t0_u, t1_u, t1_u, t2_u]
+                    ws = [lp[k] * ts[k] + (hs[k] - lp[k]) * gs[k] for k in range(4)]
+                z = sum(ws)
+                if z > 0.0:
+                    for k in range(4):
+                        out_bf[k, i] += p_xy * ws[k] / z
+    assert_allclose(out_got, out_bf, rtol=RTOL, atol=ATOL)
+
+    # Part-2 MAJOR-1 regression on patch_site_posteriors_yield: window (4, 7) has width 3 == n_active with
+    # site_slot = [-1, -1, 1] and site_miss[6] = 0.2 -> matches full-array out_got[:, 4:7] for both window-length
+    # site_miss and active-length site_miss_active!
+    out_w = out_base[:, 4:7].copy()
+    patch_site_posteriors_yield(
+        out_w, post, site_bin[4:7], alleles[:, 4:7], gl[n_test, 4:7], laws3[n_test, 4:7], eps,
+        (flips[:, 4:7], own_state[:, 4:7], own_flip[:, 4:7]), d_mis, table.site_slot[4:7], table.state_rho,
+        counts_n_act, float(err[n_test]), float(het[n_test]), inv, site_miss=site_miss[4:7],
+    )
+    assert_allclose(out_w, out_got[:, 4:7], rtol=RTOL, atol=ATOL)
+    out_wa = out_base[:, 4:7].copy()
+    patch_site_posteriors_yield(
+        out_wa, post, site_bin[4:7], alleles[:, 4:7], gl[n_test, 4:7], laws3[n_test, 4:7], eps,
+        (flips[:, 4:7], own_state[:, 4:7], own_flip[:, 4:7]), d_mis, table.site_slot[4:7], table.state_rho,
+        counts_n_act, float(err[n_test]), float(het[n_test]), inv, site_miss_active=site_miss[table.active_cols],
+    )
+    assert_allclose(out_wa, out_got[:, 4:7], rtol=RTOL, atol=ATOL)
+
+    # Parity with release_kernels.site_posteriors when yields are equal across states (including site_miss=0)
+    # Test both exact uniform (n_uniq==1 fast path) AND near-equal within YIELD_DIFF_TOLERANCE (forcing full loop!)
+    ref_out = ref_site_posteriors(post, site_bin, alleles, gl[n_test], laws3[n_test], eps, flips, own_state, own_flip, d_mis)
+    near_eq_rho = np.ones_like(table.state_rho)
+    near_eq_rho[0, :] = 1.0 - 0.1 * YIELD_DIFF_TOLERANCE  # distinct float so n_uniq == 2, but |rx - ry| <= tol
+    out_unif = ref_out.copy()
+    patch_site_posteriors_yield(
+        out_unif, post, site_bin, alleles, gl[n_test], laws3[n_test], eps,
+        (flips, own_state, own_flip), d_mis, table.site_slot, near_eq_rho,
+        counts_n_act, float(err[n_test]), float(het[n_test]), inv,
+    )
+    assert_allclose(out_unif, ref_out, rtol=RTOL, atol=ATOL)
+
+    # Swap equivariance for patch_site_posteriors_yield (also exercises float64 GL overload)
+    out_swap = out_base[::-1].copy()
+    patch_site_posteriors_yield(
+        out_swap, post, site_bin, alleles_s, gl[n_test, :, ::-1].astype(np.float64),
+        laws3[n_test, :, ::-1].copy(), eps, (flips, own_state, own_flip), d_mis,
+        table.site_slot, table.state_rho, counts_n_act[:, ::-1].copy(),
+        float(err[n_test]), float(1.0 - het[n_test]), inv, site_miss=-site_miss,
+    )
+    assert_allclose(out_got[:, table.active_cols], out_swap[::-1, table.active_cols], rtol=RTOL, atol=ATOL)
+
+
+def test_refit_chromosome_pair_array_and_site_miss_persistence_filter():
+    """MAJOR-2 & MINOR-1: refit_chromosome handles PairArray counts without error and filters Front-1A
+    gated site_miss (sites + class_sites) OUT of persisted ComponentRefit.yield_sites / yield_rho."""
+    n_samples, K, n_sites = 48, 4, 80
+    ym = np.ones((K, n_sites), dtype=np.float64)
+    ym[0, 15:65] = 0.0
+    syn = _synthetic_cross(555, n_samples=n_samples, n_founders=K, n_sites=n_sites, mean_depth=12.0, yield_map=ym)
+    counts = syn["counts"]
+    pair_counts = _make_pair_array(counts)
+    err = syn["error"]
+    het = syn["het"]
+    gl = likelihoods_by_sample(counts, err, het, 0.0, 64).astype(np.float32)
+    observed = counts.sum(axis=2) > 0
+    excluded = np.zeros(n_samples, dtype=np.bool_)
+    positions = syn["positions"]
+    bin_edges = syn["bin_edges"]
+    n_bins = len(bin_edges) - 1
+
+    # Build minimal Painting + Component + Panel objects matching refit_chromosome's contract
+    paths = np.stack([syn["x0"], syn["x1"]], axis=1).astype(np.int64)
+    pair_states = np.zeros((n_samples, n_bins, 1, 2), dtype=np.uint8)
+    pair_states[:, :, 0, 0] = np.minimum(syn["x0"], syn["x1"]).astype(np.uint8)
+    pair_states[:, :, 0, 1] = np.maximum(syn["x0"], syn["x1"]).astype(np.uint8)
+    pair_masses = np.ones((n_samples, n_bins, 1), dtype=np.float32)
+    states = SimpleNamespace(
+        n_states=K + 1,
+        classes=tuple((r,) for r in range(K)),
+        anchored=np.ones(K, dtype=np.bool_),
+        positions=positions,
+        site_indices=np.arange(n_sites, dtype=np.int64),
+    )
+    bins = SimpleNamespace(n_bins=n_bins, edges=bin_edges, starts=np.arange(n_bins, dtype=np.int64))
+    @dataclass(frozen=True)
+    class _Panel:
+        released: np.ndarray
+        inference: np.ndarray
+        positions: np.ndarray
+
+        def site_indices(self) -> np.ndarray:
+            return np.arange(n_sites, dtype=np.int64)
+
+    panel = _Panel(released=syn["alleles"].copy(), inference=syn["alleles"].copy(), positions=positions)
+    comp = SimpleNamespace(
+        panel=panel,
+        labels=paths,
+        paths=paths,
+        states=states,
+        bins=bins,
+        eligible=np.ones(n_samples, dtype=np.bool_),
+        pair_states=pair_states,
+        pair_masses=pair_masses,
+        genotype_laws=None,
+        transitions=SimpleNamespace(site_correlation=0.0),
+    )
+    sample_ids = tuple(f"s{i}" for i in range(n_samples))
+    painting = SimpleNamespace(
+        contig="c1",
+        sample_ids=sample_ids,
+        components=(comp,),
+        robustness_epsilon=0.01,
+        allele_misread=0.0,
+        parameters=SimpleNamespace(read_classes=2, snps_per_bin=10, reference_snps_per_bin=10, emission_log_floor=1e-12),
+    )
+    ev = SimpleNamespace(
+        contig="c1",
+        sample_ids=sample_ids,
+        positions=positions,
+        likelihoods=gl,
+        observed=observed,
+        loo_frequencies=syn["laws"],
+        founder_excluded=excluded,
+        counts=pair_counts,
+        n_sites=n_sites,
+        founder_view=lambda: ev,
+    )
+    read_model = SimpleNamespace(
+        error_and_heterozygote=lambda: (err, het),
+        heterozygote_inverse_concentration=0.0,
+    )
+
+    # First run without site_miss to find naturally active interior sites
+    rf_clean = refit_chromosome(painting, ev, RefitParameters(), read_model=read_model)
+    c_clean = rf_clean.components[0]
+    assert c_clean.yield_sites is not None and len(c_clean.yield_sites) >= 20
+    loss_site = int(c_clean.yield_sites[5])
+    class_site = int(c_clean.yield_sites[10])
+
+    # Now supply a SiteMiss gating loss_site (in .sites) and class_site (in .class_sites + .override_sites)
+    override_gl = np.full((n_samples, 1, 3), 1.0 / 3.0, dtype=np.float64)
+    sm = SiteMiss(
+        sites=np.array([loss_site], dtype=np.int64),
+        rates=np.array([0.7], dtype=np.float64),
+        class_sites=np.array([class_site], dtype=np.int64),
+        class_weights=np.array([[0.0, 1.0, 0.0]], dtype=np.float64),
+        override_sites=np.array([class_site], dtype=np.int64),
+        override_gl=override_gl,
+    )
+    rf_gated = refit_chromosome(painting, ev, RefitParameters(), site_miss=sm, read_model=read_model)
+    c_gated = rf_gated.components[0]
+    assert c_gated.yield_sites is not None
+    persisted = set(c_gated.yield_sites.tolist())
+    assert loss_site not in persisted
+    assert class_site not in persisted
+    assert c_gated.yield_rho is not None and c_gated.yield_rho.shape == (K, len(c_gated.yield_sites))
+
+
+def test_edge_cases_out_of_bin_and_core_count_determinism():
+    """Handles N=0, K=0, K=1, m=0, N_used<=K_used, all-zero counts, out-of-bin flanking sites,
+    counts=None/read_model=None, and is bit-identical across 1 vs 4 Numba threads."""
+    # N = 0 (exact 0.0 by construction)
+    mu0, dp0, den0 = contig_depth_profile(np.zeros((0, 5, 2), dtype=np.int32), np.zeros(0, dtype=np.bool_))
+    assert mu0.shape == (0,) and dp0.shape == (5,) and den0 == 0.0
+    # m = 0 (exact 0.0 by construction)
+    mu_m0, dp_m0, den_m0 = contig_depth_profile(np.zeros((4, 0, 2), dtype=np.int32), np.zeros(4, dtype=np.bool_))
+    assert mu_m0.shape == (4,) and dp_m0.shape == (0,) and den_m0 == 0.0
+    # K = 0
+    syn1 = _synthetic_cross(601, n_samples=20, n_founders=1, n_sites=30)
+    excl1 = np.zeros(20, dtype=np.bool_)
+    mu1, dp1, den1 = contig_depth_profile(syn1["counts"], excl1)
+    est0 = estimate_component_yields(
+        syn1["counts"], np.arange(30, dtype=np.int64), syn1["positions"], syn1["x0"], syn1["x1"],
+        syn1["bin_edges"], excl1, 0, mu1, dp1, den1,
+    )
+    assert len(est0.active_sites) == 0 and est0.rho_loss.shape == (0, 0)
+    # K = 1
+    est1 = estimate_component_yields(
+        syn1["counts"], np.arange(30, dtype=np.int64), syn1["positions"], syn1["x0"], syn1["x1"],
+        syn1["bin_edges"], excl1, 1, mu1, dp1, den1,
+    )
+    assert len(est1.active_sites) == 0 and est1.rho_loss.shape == (1, 0)
+    # All excluded
+    est_all_ex = estimate_component_yields(
+        syn1["counts"], np.arange(30, dtype=np.int64), syn1["positions"], syn1["x0"], syn1["x1"],
+        syn1["bin_edges"], np.ones(20, dtype=np.bool_), 2, mu1, dp1, 0.0,
+    )
+    assert len(est_all_ex.active_sites) == 0
+    # All counts == 0
+    zero_cnt = np.zeros((10, 20, 2), dtype=np.int32)
+    mu_z, dp_z, den_z = contig_depth_profile(zero_cnt, np.zeros(10, dtype=np.bool_))
+    # Exact YIELD_DEPTH_FLOOR by construction (floored mean depth for all-zero samples).
+    assert_array_equal(mu_z, np.full(10, YIELD_DEPTH_FLOOR))
+    assert_array_equal(dp_z, np.zeros(20, dtype=np.int64))
+    est_z = estimate_component_yields(
+        zero_cnt, np.arange(20, dtype=np.int64), np.arange(1, 21, dtype=np.int64) * 50,
+        np.zeros((10, 1), dtype=np.int64), np.ones((10, 1), dtype=np.int64),
+        np.array([50, 1050], dtype=np.int64), np.zeros(10, dtype=np.bool_), 2, mu_z, dp_z, den_z,
+    )
+    assert len(est_z.active_sites) == 0
+    # N_used <= K_used (e.g. N=4, K=6 -> df2 <= 0 -> safely untested)
+    syn_small = _synthetic_cross(603, n_samples=4, n_founders=6, n_sites=30)
+    excl_sm = np.zeros(4, dtype=np.bool_)
+    mu_sm, dp_sm, den_sm = contig_depth_profile(syn_small["counts"], excl_sm)
+    est_sm = estimate_component_yields(
+        syn_small["counts"], np.arange(30, dtype=np.int64), syn_small["positions"],
+        syn_small["x0"], syn_small["x1"], syn_small["bin_edges"], excl_sm, 6, mu_sm, dp_sm, den_sm,
+    )
+    assert len(est_sm.active_sites) == 0
+    assert_array_equal(est_sm.pval, np.ones(30, dtype=np.float64))
+
+    # MINOR-2: Out-of-bin flanking sites (pos < bin_edges[0] or pos >= bin_edges[-1]) are skipped cleanly!
+    # Put a strong deletion across sites 5..54 (with intact sites 55..119 anchoring sample mean depth mu),
+    # and restrict bin_edges to sites 10..49 so deleted flanking sites 5..9 & 50..54 sit outside the painted bin!
+    ym_oob = np.ones((4, 120), dtype=np.float64)
+    ym_oob[0, 5:55] = 0.0
+    syn_oob = _synthetic_cross(604, n_samples=40, n_founders=4, n_sites=120, n_bins=1, mean_depth=12.0, yield_map=ym_oob)
+    mu_o, dp_o, den_o = contig_depth_profile(syn_oob["counts"], np.zeros(40, dtype=np.bool_))
+    pos_o = syn_oob["positions"]
+    narrow_edges = np.array([pos_o[10], pos_o[50]], dtype=np.int64)
+    est_o = estimate_component_yields(
+        syn_oob["counts"], np.arange(120, dtype=np.int64), pos_o,
+        syn_oob["x0"][:, :1], syn_oob["x1"][:, :1], narrow_edges, np.zeros(40, dtype=np.bool_), 4, mu_o, dp_o, den_o,
+    )
+    # Out-of-bin sites keep untouched defaults (f_stat == 0.0, pval == 1.0 by construction) and never activate!
+    oob_idx = np.concatenate([np.arange(0, 10), np.arange(50, 120)])
+    assert_array_equal(est_o.f_stat[oob_idx], np.zeros(len(oob_idx), dtype=np.float64))
+    assert_array_equal(est_o.pval[oob_idx], np.ones(len(oob_idx), dtype=np.float64))
+    assert np.all((est_o.active_sites >= 10) & (est_o.active_sites < 50))
+    assert len(est_o.active_sites) >= 30
+
+    # Core-count determinism: 1 thread vs 4 threads -> bit-identical EM (fixed 0..N-1 summation order)
+    ym = np.ones((6, 120), dtype=np.float64)
+    ym[0, 30:60] = 0.0
+    syn = _synthetic_cross(602, n_samples=50, n_founders=6, n_sites=120, yield_map=ym)
+    excl = np.zeros(50, dtype=np.bool_)
+    sidx = np.arange(120, dtype=np.int64)
+    with bounded_team(1):
+        mu_a, dp_a, den_a = contig_depth_profile(syn["counts"], excl)
+        est_a = estimate_component_yields(
+            syn["counts"], sidx, syn["positions"], syn["x0"], syn["x1"], syn["bin_edges"], excl, 6, mu_a, dp_a, den_a
+        )
+    with bounded_team(4):
+        mu_b, dp_b, den_b = contig_depth_profile(syn["counts"], excl)
+        est_b = estimate_component_yields(
+            syn["counts"], sidx, syn["positions"], syn["x0"], syn["x1"], syn["bin_edges"], excl, 6, mu_b, dp_b, den_b
+        )
+    # Exact bit identity by construction: prange partitions independent sites/samples with fixed reduction order.
+    assert_array_equal(mu_a, mu_b)
+    assert_array_equal(dp_a, dp_b)
+    assert_array_equal(est_a.active_sites, est_b.active_sites)
+    assert_array_equal(est_a.rho_loss, est_b.rho_loss)
+    assert_array_equal(est_a.f_stat, est_b.f_stat)
+
+    # Graceful skip when counts is None or read_model is None in refit_chromosome
+    ev_empty = SimpleNamespace(
+        contig="c1",
+        sample_ids=("a", "b"),
+        positions=np.zeros(0, dtype=np.int64),
+        likelihoods=np.zeros((2, 0, 3), dtype=np.float64),
+        observed=np.zeros((2, 0), dtype=np.bool_),
+        loo_frequencies=np.zeros((2, 0, 2), dtype=np.float64),
+        founder_excluded=np.zeros(2, dtype=np.bool_),
+        counts=None,
+        n_sites=0,
+        founder_view=lambda: ev_empty,
+    )
+    painting_empty = SimpleNamespace(
+        contig="c1",
+        sample_ids=("a", "b"),
+        components=(),
+        robustness_epsilon=0.01,
+        allele_misread=0.0,
+    )
+    rf_none = refit_chromosome(painting_empty, ev_empty, RefitParameters(), read_model=None)
+    assert rf_none.components == ()
+
+
+def test_checkpoint_round_trip_legacy_decode_and_code_identity(tmp_path):
+    """ComponentRefit round-trips with and without yield_sites/yield_rho, decodes legacy 4.37 payloads
+    missing yield keys as None, rejects malformed yield shapes, binds contamination_identity, and covers
+    science.refit.yield_loss + science.shared.yield_loss in code_dependency_identity & stage_kernel_modules."""
+    names = ("s0", "s1")
+    params = RefitParameters()
+    base_up = dict(
+        contig="c1", sample_ids=names, painting_identity="p", evidence_identity="e",
+        payload_identity="pl", priors_identity="pr", miss_identity="m", contamination_identity="cA",
+    )
+    id_a = refit_records.derivation(params, **base_up)
+    id_b = refit_records.derivation(params, **(base_up | {"contamination_identity": "cB"}))
+    assert id_a != id_b
+
+    y_sites = np.array([1, 4], dtype=np.int64)
+    y_rho = np.array([[0.15, 0.40], [1.0, 1.0]], dtype=np.float64)
+    comp_with = ComponentRefit(
+        released=np.zeros((2, 6), dtype=np.int8),
+        inference=np.zeros((2, 6), dtype=np.int8),
+        changed_rows=np.zeros(0, dtype=np.int64),
+        changed_sites=np.zeros(0, dtype=np.int64),
+        gain_nats=np.zeros(0, dtype=np.float64),
+        filled=np.zeros(0, dtype=np.bool_),
+        yield_sites=y_sites,
+        yield_rho=y_rho,
+    )
+    comp_none = ComponentRefit(
+        released=np.ones((2, 3), dtype=np.int8),
+        inference=np.ones((2, 3), dtype=np.int8),
+        changed_rows=np.zeros(0, dtype=np.int64),
+        changed_sites=np.zeros(0, dtype=np.int64),
+        gain_nats=np.zeros(0, dtype=np.float64),
+        filled=np.zeros(0, dtype=np.bool_),
+    )
+    rf = FounderRefit(contig="c1", sample_ids=names, components=(comp_with, comp_none), excluded_samples=())
+    ck = CheckpointFile(tmp_path / "c1.ckpt", kind="contig", name="c1")
+    refit_records.write(ck, id_a, rf, summary(rf))
+    loaded = refit_records.load(ck, id_a)
+    assert loaded is not None and len(loaded.components) == 2
+    # Exact bit identity by construction: arrays stored to checkpoint and read back without arithmetic.
+    assert_array_equal(loaded.components[0].yield_sites, y_sites)
+    assert_array_equal(loaded.components[0].yield_rho, y_rho)
+    assert loaded.components[1].yield_sites is None and loaded.components[1].yield_rho is None
+
+    adapter = refit_records.Adapter()
+    enc = adapter.encode(rf)
+    legacy_comps = [
+        {k: v for k, v in c.items() if k not in ("yield_sites", "yield_rho")}
+        for c in enc["refit"]["components"]
+    ]
+    legacy_payload = {"schema": enc["schema"], "refit": {**enc["refit"], "components": legacy_comps}}
+    decoded_legacy = adapter.decode(legacy_payload)
+    assert all(c.yield_sites is None and c.yield_rho is None for c in decoded_legacy.components)
+
+    bad_comp = {**enc["refit"]["components"][0], "yield_rho": np.ones((3, 2), dtype=np.float64)}
+    with pytest.raises(InvariantError, match="yield_sites and yield_rho"):
+        adapter.decode({"schema": enc["schema"], "refit": {**enc["refit"], "components": [bad_comp]}})
+
+    cid = code_dependency_identity(("science.refit", "stages.refit.tasks", "stages.refit.records"))
+    assert "haplotype_reconstruction.science.refit.yield_loss" in cid.modules
+    assert "haplotype_reconstruction.science.shared.yield_loss" in cid.modules
+    kmods = stage_kernel_modules(SimpleNamespace(key=TaskKey("refit", "contig", "c1")))
+    assert "haplotype_reconstruction.science.refit.yield_loss" in kmods
+    assert "haplotype_reconstruction.science.shared.yield_loss" in kmods
+
+
+def test_yield_kernels_compile_only_declared_overloads():
+    """Under install_signature_guard(), every @kernel in science.shared.yield_loss and
+    science.refit.yield_loss compiles strictly a subset of its declared overloads on writable & frozen inputs."""
+    install_signature_guard()
+    ym = np.repeat(np.where(np.arange(4)[:, None] == 0, 0.1, 1.0), 40, axis=1)
+    syn = _synthetic_cross(707, n_samples=16, n_founders=4, n_sites=40, yield_map=ym)
+    counts = syn["counts"]
+    excl = np.zeros(16, dtype=np.bool_)
+    sidx = np.arange(40, dtype=np.int64)
+    mu, sdp, den = contig_depth_profile(counts, excl)
+    est = estimate_component_yields(counts, sidx, syn["positions"], syn["x0"], syn["x1"], syn["bin_edges"], excl, 4, mu, sdp, den)
+    counts_ro = counts.copy()
+    counts_ro.flags.writeable = False
+    excl_ro = excl.copy()
+    excl_ro.flags.writeable = False
+    mu2, sdp2, den2 = contig_depth_profile(counts_ro, excl_ro)
+    est2 = estimate_component_yields(counts_ro, sidx, syn["positions"], syn["x0"], syn["x1"], syn["bin_edges"], excl_ro, 4, mu2, sdp2, den2)
+    assert_array_equal(est.active_sites, est2.active_sites)
+
+    labels = np.stack([syn["x0"][:, syn["site_bin"]], syn["x1"][:, syn["site_bin"]]], axis=1).astype(np.int16)
+    obs = counts.sum(axis=2) > 0
+    explicit_sites = np.array([2, 5, 10], dtype=np.int64)
+    explicit_rho = np.array([[0.1, 0.2, 0.05], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]], dtype=np.float64)
+    refit_yield_loss(
+        syn["alleles"], syn["alleles"], syn["alleles"], labels, np.ones((16, 40)), obs,
+        counts_ro, sidx, syn["laws"], explicit_sites, explicit_rho,
+        syn["error"], syn["het"], 0.0, 0.01, 0.001, 2,
+    )
+
+    S = 5
+    table = build_state_yield_table(
+        np.array([2, 5], dtype=np.int64), np.array([[0.1, 0.2], [1.0, 1.0], [1.0, 1.0], [1.0, 1.0]]),
+        np.arange(10, dtype=np.int64), ((0,), (1,), (2,), (3,)), S,
+    )
+    assert table is not None
+    X = np.zeros((16, 2, 2), dtype=np.int64)
+    X[:, 1, :] = 1
+    sbin = np.zeros(10, dtype=np.int64)
+    alleles = np.zeros((S, 10), dtype=np.int8)
+    alleles[1, :] = 1
+    laws3 = np.full((16, 10, 3), 1.0 / 3.0)
+    laws2 = np.ascontiguousarray(laws3[..., [0, 2]])
+    gl32 = np.full((16, 10, 3), 1.0 / 3.0, dtype=np.float32)
+    gl64 = gl32.astype(np.float64)
+    counts_act_0 = np.ascontiguousarray(counts[0, table.active_cols], dtype=np.int32)
+    for gl_arr in (gl32, gl64):
+        E = np.zeros((S, 10))
+        patch_allele_evidence_yield(E, X, sbin, alleles, gl_arr, counts[:, :10], laws2, excl, excl, table, syn["error"], syn["het"], 0.05, 0.01)
+        out = np.zeros((4, 10))
+        post = np.full((2, S, S), 1.0 / (S * S))
+        fl = (np.zeros((S, 10)), np.full((2, 10), -1, dtype=np.int64), np.zeros((2, 10)))
+        patch_site_posteriors_yield(out, post, sbin, alleles, gl_arr[0], laws3[0], 0.01, fl, 0.001, table.site_slot, table.state_rho, counts_act_0, 0.01, 0.5, 0.05)
+    e0, e1 = np.zeros(10), np.zeros(10)
+    sample_yield_carrier_terms(
+        e0, e1, np.vstack([np.zeros(10, dtype=np.int64), np.ones(10, dtype=np.int64)]),
+        alleles, counts_act_0, laws3[0], table.site_slot, table.state_rho, 0.01, 0.5, 0.05, 0.01,
+    )
+    shared_yl.library_allele_balance(0.01, 0.5)
+    shared_yl.betabinom_log_pq(3, 5, 0.4, 0.6, 0.05, 20.0, -1.0)
+    shared_yl.ordered_yield_gl_hoisted(5, 3, 0.01, 0.5, 0.5, 0.05, 20.0, -10.0, -12.0, -1.0, 0.2, 1.0, 0.0, 0.0)
+    ordered_yield_gl(5, 3, 0.01, 0.5, 0.05, 0.2, 1.0, 0.0, 0.0)
+    shared_yl.ordered_yield_mixed_logs(5, 3, 0.01, 0.5, 0.5, 0.05, 20.0, -10.0, -12.0, -1.0, 0.2, 1.0, 0.0, 0.0, 0.25, 0.25, 0.01, 0.001, 1.0)
+
+    for kern in (
+        refit_yl._sample_site_depths,
+        refit_yl._windowed_dp_from_counts,
+        refit_yl._founder_yield_em,
+        refit_yl._refit_yield_loss_kernel,
+        shared_yl.library_allele_balance,
+        shared_yl.betabinom_log_pq,
+        shared_yl.ordered_yield_gl_hoisted,
+        shared_yl.ordered_yield_gl,
+        shared_yl.ordered_yield_mixed_logs,
+        shared_yl._patch_allele_evidence_yield,
+        shared_yl._sample_yield_carrier_terms,
+        shared_yl._patch_site_posteriors_yield,
+    ):
+        declared = set(kern.kernel_declaration.overloads)
+        compiled = {tuple(sig) for sig in kern.signatures}
+        assert compiled, f"{kern.kernel_declaration.function} was not exercised"
+        assert compiled <= declared, (kern.kernel_declaration.function, compiled - declared)

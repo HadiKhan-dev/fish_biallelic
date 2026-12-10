@@ -3569,6 +3569,8 @@ Source: [haplotype_reconstruction/contracts/refit.py](../../haplotype_reconstruc
 | `changed_sites` | `NDArray[np.int64]` | report | ('Q',) | site | int64 | True | `required` |
 | `gain_nats` | `NDArray[np.float64]` | report | ('Q',) | nats | float64 | True | `required` |
 | `filled` | `NDArray[np.bool_]` | report | ('Q',) | 1 | bool | True | `required` |
+| `yield_sites` | `NDArray[np.int64] &#124; None` | state | ('A',) | site | int64 | True | `None` |
+| `yield_rho` | `NDArray[np.float64] &#124; None` | state | ('K', 'A') | 1 | float64 | True | `None` |
 | `panel` | `ComponentPanel &#124; None` | state | () | 1 | ComponentPanel &#124; None | False | `None` |
 
 ## refit.SiteMiss
@@ -3580,6 +3582,12 @@ Source: [haplotype_reconstruction/contracts/refit.py](../../haplotype_reconstruc
 | `sites` | `NDArray[np.int64]` | state | ('M',) | site | int64 | True | `required` |
 | `rates` | `NDArray[np.float64]` | state | ('M',) | probability | float64 | True | `required` |
 | `homozygote_factor` | `float` | state | () | 1 | float64 | True | `0.0` |
+| `class_sites` | `NDArray[np.int64] &#124; None` | state | ('C',) | site | int64 | True | `None` |
+| `class_weights` | `NDArray[np.float64] &#124; None` | state | ('C', 'W') | probability | float64 | True | `None` |
+| `conversion_grid` | `NDArray[np.float64] &#124; None` | state | ('Gc',) | probability | float64 | True | `None` |
+| `misfit_grid` | `NDArray[np.float64] &#124; None` | state | ('Gm',) | probability | float64 | True | `None` |
+| `override_sites` | `NDArray[np.int64] &#124; None` | state | ('C',) | site | int64 | False | `None` |
+| `override_gl` | `NDArray[np.float64] &#124; None` | evidence | ('N', 'C', '3') | probability | float64 | False | `None` |
 
 ## refit.FounderRefit
 

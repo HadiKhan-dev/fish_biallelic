@@ -49,7 +49,7 @@ Cost and scope: O(K L) without context (the rows' codes). These terms describe t
 
 Compute edit-ball costs for context founders against panel rows. A row is either claimed by a founder (its edit-ball code) or free (its own code under the cohort law, n free rows minus log n!). The shortest description for every number of claims is a minimum-cost matching with row-specific free costs: it runs on the transformed claim costs, edit code minus the row's own code plus the block's largest possible row code (never negative), with the dictionary term -log n! - (rows - n) x that ceiling. Choose the largest number of claims within the description tie tolerance. Canonicalise content for released matching pairs. Matching order and the selection of size are separate rules.
 
-Cache exact descriptions by panel content within each context, independently of frequencies; the bounded memo clears and recomputes exact values when full. One residual-network matching pass on the incumbent supplies exact one-row drop and add sensitivities for screening. This preserves the shortest-description rule, including duplicate context claimers and the description tie band.
+Cache exact descriptions by panel content within each context, independently of frequencies; the bounded memo clears and recomputes exact values when full. Context founders with identical called alleles and called masks deduplicate to a single claimer (first occurrence retained), so locally identical assembled founders cannot claim multiple distinct panel rows at edit-ball cost. One residual-network matching pass on the incumbent supplies exact one-row drop and add sensitivities for screening. This preserves the shortest-description rule and the description tie band.
 
 Implementation: [science/selection/objective.py](../../haplotype_reconstruction/science/selection/objective.py).
 
@@ -336,7 +336,7 @@ Cost and scope: O(N L_c S^2); O(N L_c); O(N B S^2). These terms describe the uni
 <a id="ls28"></a>
 ## ls28 Context-refit site release, fallback and proposal construction (multiplicity, witness)
 
-Compute site-release marginals; reject multimodal or guard-withheld cells before applying named support and probability gates. Prefer released refit calls, then retained calls, then eligible template fallback. Deduplicate local rows, combine witness masks and carry multiplicity into context proposals.
+Compute site-release marginals; reject multimodal or guard-withheld cells before applying named support and probability gates. Prefer released refit calls, then retained calls, then eligible template fallback. Deduplicate local rows, combine witness masks and carry multiplicity into context proposals; the context dictionary code ([ls04](#ls04)) collapses identical local rows and called masks into a single claimer.
 
 Implementation: [science/selection/context_refit.py](../../haplotype_reconstruction/science/selection/context_refit.py).
 

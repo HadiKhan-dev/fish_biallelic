@@ -7,6 +7,17 @@ SitePosteriorParameters.vector(reverse); info is int64[INFO_FIELDS] in INFO_* or
 Method: docs/methods/assembly.md#u09 and #u10.
 """
 
+from .alleles.cavity import (
+    _carrier_weights as cavity_carrier_weights,
+    _carrier_weights_lanes as cavity_carrier_weights_lanes,
+    _emission_grid as cavity_emission_grid,
+    cavity_workspace_bytes,
+)
+from .alleles.gap_refit import (
+    cavity_zipper_unmask,
+    local_row_multiplicity,
+    single_carrier_block_calls,
+)
 from .alleles.parameters import SitePosteriorParameters
 from .alleles.site_posterior import (
     INFO_ASCENT_BACKSTOP,
@@ -32,6 +43,7 @@ from .alleles.site_posterior import (
     summarize_sites,
 )
 from .evidence import AssemblyEvidence, SelectionEvidence
+from .parameters import GapRefitParameters
 from .run import AssemblyInputs, AssemblyResult, Role
 
 __all__ = [
@@ -40,7 +52,15 @@ __all__ = [
     "AssemblyResult",
     "AssemblyEvidence",
     "SelectionEvidence",
+    "GapRefitParameters",
     "SitePosteriorParameters",
+    "cavity_emission_grid",
+    "cavity_carrier_weights",
+    "cavity_carrier_weights_lanes",
+    "cavity_workspace_bytes",
+    "cavity_zipper_unmask",
+    "local_row_multiplicity",
+    "single_carrier_block_calls",
     "site_release_marginals",
     "guard_withholds",
     "summarize_sites",

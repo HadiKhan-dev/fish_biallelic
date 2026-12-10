@@ -105,6 +105,18 @@ def run(
         release_resident_namespace(_CHAIN_INPUTS)  # the final assembly is the chain inputs' last consumer
     child_key = TaskKey("assembly", "compute", contig, round_name)
     tail = None
+    gap_refit = None
+    if context is None:
+        from ..assembly.gap_refit import GapRefitSource
+        from ..discovery import records as discovery_records
+
+        gap_refit = GapRefitSource(
+            root,
+            contig,
+            unknown_mass=discovery_records.copy_mass(store, reader.manifest, contig).mass,
+            redraw_rate=float(resolved.parameters.local_selection.model.redraw_rate_per_morgan),
+            search_alleles_reversed=evidence.search_alleles_reversed,
+        )
     if context is None and int(resolved.parameters.assembly.read_classes) > 1:
         from dataclasses import replace
 
@@ -128,7 +140,7 @@ def run(
         Role.FINAL if context is None else Role.CONTEXT,
         None if context is None else int(context[1:]),
         capability,
-        ties, child_key, task_cpu_ceiling(cores), tail=tail,
+        ties, child_key, task_cpu_ceiling(cores), tail=tail, gap_refit=gap_refit,
     )
     child = assembly_task(session)
     gather = Task(

@@ -36,6 +36,7 @@ from ...contracts.refit import FounderRefit
 from ...science.phase.component import PhaseMemo, PhaseWorkspace
 from ...science.phase.parameters import PhaseParameters
 from ...science.phase.read_emissions import apply_read_matrices
+from ...science.phase.switch_refine import CalibrationReference, extract_carry_bp
 from ...science.selection.parameters import LANE_WIDTH
 from ...store.container import CheckpointFile
 from ...store.protocol import Derivation
@@ -134,6 +135,48 @@ def _calibrated_read_setup(store, manifest, contig):
     return saved.payload.get("read_setup")
 
 
+def _calibrated_reference(store, manifest, contig) -> CalibrationReference | None:
+    """Read the painting calibration's saved per-contig reference cell tape (gracefully None if absent)."""
+    from ...contracts.roles import require_schema
+    from ...store.protocol import read_items
+    from ..painting import calibration_records
+
+    file = store.contig(contig)
+    if not file.has(calibration_records.KEYS["reference"]):
+        return None
+    request = calibration_records.expected(store, manifest, product="reference", contig=contig)
+    saved = read_items(file, request.key, request.identity, ("schema", "coefficients", "offsets", "markers"))
+    if saved is None:
+        return None
+    require_schema(saved.payload, request.schema)
+    payload = saved.payload
+    return CalibrationReference(payload["coefficients"], payload["offsets"], payload["markers"])
+
+
+class _CalibrationReferenceLoader:
+    """Lazy, bounded-lifetime loader for painting/calibration/reference (never pinned past its last component)."""
+
+    def __init__(self, load: Callable[[], CalibrationReference | None], max_uses: int) -> None:
+        self._load = load
+        self._max_uses = max(1, int(max_uses))
+        self._uses = 0
+        self._cached: tuple[CalibrationReference | None] | None = None
+
+    def __call__(self) -> CalibrationReference | None:
+        if self._max_uses <= 1:
+            return self._load()
+        if self._cached is None:
+            self._cached = (self._load(),)
+        value = self._cached[0]
+        self._uses += 1
+        if self._uses >= self._max_uses:
+            self._cached = None
+        return value
+
+    def clear(self) -> None:
+        self._cached = None
+
+
 def _build_read_matrices(
     builder: ReadEmissionBuilder,
     evidence: ContigEvidence,
@@ -169,6 +212,8 @@ def execute_contig(
     read_builder: Callable[[], ReadEmissionBuilder] | None = None,
     corrected_rows: tuple[int, ...] = (),
     read_model: ReadModelFit | None = None,
+    read_carry_bp: np.ndarray | None = None,
+    calibration_reference: CalibrationReference | Callable[[], CalibrationReference | None] | None = None,
 ) -> PhasedSamples:
     """Check canonical boundaries, then compute every component and assemble a complete contig."""
     import numpy as np
@@ -177,7 +222,8 @@ def execute_contig(
     from ...engine.cpu import claim_threads, current_budget
     from ...science.phase.component import phase_contig
     from ...science.phase.site_error import adjust_likelihoods, fit_site_error
-    from ...science.shared.observation import miss_likelihoods, miss_rates
+    from ...science.shared.observation import MissedLikelihoods, miss_likelihoods, miss_rates
+    from ...science.shared.yield_loss import PhaseYieldContext, build_state_yield_table
     from ...science.phase.window import site_windows
     from ...science.shared.cohort import painting_cohort
     from ...store.mapped import discard_pages, mapped_array
@@ -213,6 +259,7 @@ def execute_contig(
         return budget.thread_map(function, items, label="family-phase independent work")
 
     site_error = None
+    site_miss = None
     if read_model is not None and evidence.counts is not None:
         eligible = ~evidence.founder_excluded
         eligible[list(corrected_rows)] = False
@@ -225,6 +272,69 @@ def execute_contig(
         error, balance = read_model.error_and_heterozygote()
         inverse = read_model.heterozygote_inverse_concentration
     corrected = frozenset(corrected_rows)
+    has_any_yield = (
+        read_model is not None
+        and evidence.counts is not None
+        and any(c.yield_sites is not None and len(c.yield_sites) > 0 for c in refit.components)
+    )
+    if has_any_yield:
+        corrected_mask = np.zeros(len(evidence.sample_ids), dtype=np.bool_)
+        if corrected_rows:
+            corrected_mask[np.asarray(corrected_rows, dtype=np.int64)] = True
+        override_sites = (
+            evidence.likelihoods.override_sites
+            if isinstance(evidence.likelihoods, MissedLikelihoods)
+            else None
+        )
+
+    def prepare_yield(
+        component: int,
+        observations: PhaseObservations,
+        indices: np.ndarray,
+        panel_columns: np.ndarray,
+    ) -> PhaseYieldContext | None:
+        comp_refit = refit.components[component]
+        if (
+            comp_refit.yield_sites is None
+            or comp_refit.yield_rho is None
+            or len(comp_refit.yield_sites) == 0
+            or len(indices) == 0
+        ):
+            return None
+        abs_cols = observations.absolute_site_indices[indices]
+        exclude_mask = np.zeros(len(indices), dtype=np.bool_)
+        if site_error is not None and site_error.prevalence:
+            exclude_mask |= site_error.direction[abs_cols] >= 0
+        if site_miss is not None and np.any(site_miss[abs_cols] != 0.0):
+            exclude_mask |= site_miss[abs_cols] != 0.0
+        if override_sites is not None and len(override_sites):
+            exclude_mask |= np.isin(abs_cols, override_sites)
+        states = painting.components[component].states
+        table = build_state_yield_table(
+            comp_refit.yield_sites,
+            comp_refit.yield_rho,
+            panel_columns,
+            states.classes,
+            states.n_states,
+            exclude_mask=exclude_mask,
+        )
+        if table is None:
+            return None
+        abs_active = abs_cols[table.active_cols]
+        counts_src = evidence.counts
+        assert counts_src is not None
+        if hasattr(counts_src, "gather"):
+            counts_active = np.asarray(counts_src.gather(slice(None), abs_active), dtype=np.int32)
+        else:
+            counts_active = np.asarray(counts_src[:, abs_active], dtype=np.int32)
+        return PhaseYieldContext(
+            table=table,
+            counts_active=counts_active,
+            error=np.asarray(error, dtype=np.float64),
+            het=np.asarray(balance, dtype=np.float64),
+            inverse=float(inverse),
+            corrected=corrected_mask,
+        )
 
     def prepare_likelihoods(observations: PhaseObservations, indices: np.ndarray, site_bins: np.ndarray) -> np.ndarray:
         shape = (len(observations.sample_ids), len(indices), 3)
@@ -328,6 +438,9 @@ def execute_contig(
             corrected_rows=corrected_rows,
             concurrent=concurrent,
             concurrent_releases=concurrent if use_elastic_releases(evidence.observed.shape[0]) else None,
+            read_carry_bp=read_carry_bp,
+            calibration_reference=calibration_reference,
+            prepare_yield=prepare_yield if has_any_yield else None,
         ),
         allocate=allocate if windowed else None,
     )
@@ -347,6 +460,8 @@ def publish_contig(
     read_builder: Callable[[], ReadEmissionBuilder] | None = None,
     corrected_rows: tuple[int, ...] = (),
     read_model: ReadModelFit | None = None,
+    read_carry_bp: np.ndarray | None = None,
+    calibration_reference: CalibrationReference | Callable[[], CalibrationReference | None] | None = None,
     storage: str = "auto",
     root: str | Path | None = None,
 ) -> PhasedSamples:
@@ -379,6 +494,7 @@ def publish_contig(
     product = execute_contig(
         evidence, painting, refit, edges, genetic_map, parameters, identities, storage=storage, root=root, memo=memo,
         read_builder=read_builder, corrected_rows=corrected_rows, read_model=read_model,
+        read_carry_bp=read_carry_bp, calibration_reference=calibration_reference,
     )
     records.write(file, expected, product)
     mark_complete(file, records.KEY, {records.KEY: expected.identity})
@@ -453,28 +569,50 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
     evidence, corrected_rows = contamination_stage.corrected_evidence_with_rows(
         store, reader.manifest, contig, evidence, evidence_identity=identities.evidence,
     )
-    # 4.34: the observation law from the refit on (the site allele-loss channel; the phase identity binds the refit)
-    evidence = refit_records.missed_evidence(store, reader.manifest, contig, evidence)
-    publish_contig(
-        file,
-        evidence,
-        painting,
-        refit,
-        pedigree.edges,
-        working_maps(store, reader.manifest, maps).for_contig(contig),
-        resolved.parameters.family_phase,
-        identities,
-        expected,
-        read_builder=read_state_builder(
-            painting, evidence, file, identities.evidence,
-            read_setup=partial(_calibrated_read_setup, store, reader.manifest, contig), corrected_rows=corrected_rows,
-        ),
-        corrected_rows=corrected_rows,
-        read_model=read_model,
-        root=default_scratch(Path(root)) / "phase" / json_digest(contig)[:16]
-        if scratch is None
-        else Path(scratch) / "phase" / json_digest(contig)[:16],
+    # 4.34 / 4.38: the observation law from the refit on (gated conversion/misfit overrides + allele-loss channel)
+    evidence = refit_records.missed_evidence(
+        store, reader.manifest, contig, evidence,
+        corrected_rows=corrected_rows, painting=painting, read_model=read_model,
     )
+    setup_loader = (
+        cache(partial(_calibrated_read_setup, store, reader.manifest, contig))
+        if painting.parameters.read_classes > 1
+        else None
+    )
+    read_carry_bp = (
+        extract_carry_bp(setup_loader(), len(evidence.sample_ids))
+        if setup_loader is not None
+        else None
+    )
+    n_active_components = sum(1 for c in painting.components if len(c.bins.edges) > 1)
+    cal_ref_loader = _CalibrationReferenceLoader(
+        partial(_calibrated_reference, store, reader.manifest, contig), n_active_components
+    )
+    try:
+        publish_contig(
+            file,
+            evidence,
+            painting,
+            refit,
+            pedigree.edges,
+            working_maps(store, reader.manifest, maps).for_contig(contig),
+            resolved.parameters.family_phase,
+            identities,
+            expected,
+            read_builder=read_state_builder(
+                painting, evidence, file, identities.evidence,
+                read_setup=setup_loader, corrected_rows=corrected_rows,
+            ),
+            corrected_rows=corrected_rows,
+            read_model=read_model,
+            read_carry_bp=read_carry_bp,
+            calibration_reference=cal_ref_loader,
+            root=default_scratch(Path(root)) / "phase" / json_digest(contig)[:16]
+            if scratch is None
+            else Path(scratch) / "phase" / json_digest(contig)[:16],
+        )
+    finally:
+        cal_ref_loader.clear()
     return expected.identity
 
 

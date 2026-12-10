@@ -208,11 +208,11 @@ class ContextProposal:
 
     @property
     def founders(self) -> NDArray[np.int8] | None:
-        """The context founders of the path objective's code: one local row per assembled founder.
+        """The assembled founders of the covering component expanded by multiplicity.
 
-        Founders whose local rows are equal stay separate
-        claimers, so a one-call change that makes two founders' rows equal moves the code by an edit,
-        not by a whole free row; the proposal panel itself keeps the distinct rows."""
+        ``ContextFounders`` deduplicates identical local rows and called masks into a single
+        claimer (while unioning witness masks across all merged rows); the proposal panel itself
+        keeps the distinct full-block rows."""
         if not self.covered:
             return None
         if self.multiplicity is None:

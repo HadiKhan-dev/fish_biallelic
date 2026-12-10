@@ -63,6 +63,7 @@ from .panel import FixedKSolution, deduplicate, known_content_key, solution_tie_
 from ..shared.misfit import cohort_law, site_frequency, start_copy_mass
 from .parameters import DiscoveryParameters, SearchParameters
 from .residual_births import ResidualInputs
+from .shadows import merge_dropout_shadows
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -868,6 +869,43 @@ def _search(
         _, margin, tied = forward.margin_and_ties()
         winners = forward.winning_scores(values, classes)
         forward.counter.add("discovery.selection", classes)
+        merged_winners, added_exact, added_hits, shadow_merged = merge_dropout_shadows(
+            winners,
+            likelihood=forward.likelihood,
+            observed=forward.observed,
+            active=forward.active,
+            workspace=forward.workspace,
+            score_workspace=forward.score_workspace,
+            score_cache=forward.score_cache,
+            max_iterations=config.model.max_iterations,
+            quantum=forward.quanta.nll,
+            content=forward.content,
+            reverse=forward.reverse,
+            counter=forward.counter,
+        )
+        forward.exact_scores += added_exact
+        forward.cache_hits += added_hits
+        if shadow_merged:
+            winners = merged_winners
+            best = winners[0]
+            merged_k = best.k
+            existing = forward.class_scores.get(merged_k, ())
+            existing_keys = {score.solution.key for score in existing}
+            forward.class_scores[merged_k] = existing + tuple(
+                score for score in winners if score.solution.key not in existing_keys
+            )
+            best_merged_score = max(score.log_score for score in winners)
+            if merged_k not in forward.scores or best_merged_score > forward.scores[merged_k].log_score:
+                forward.scores[merged_k] = max(winners, key=lambda score: score.log_score)
+                forward.representatives[merged_k] = best.solution
+            others = [
+                score.log_score
+                for k_val, group in forward.class_scores.items()
+                if k_val != merged_k
+                for score in group
+            ]
+            margin = best_merged_score - max(others) if others else math.inf
+            tied = len(winners) - 1
         certified = all(forward.certified(score.solution.key, score.k, unique_limits) for score in winners)
     k_values = np.array(sorted(forward.scores), dtype=np.int16)
     stop_reason = forward.stop_reason

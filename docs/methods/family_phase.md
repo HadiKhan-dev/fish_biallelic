@@ -82,3 +82,43 @@ See [FP01](./phase.md#fp01) and the [painting read-state model](./painting.md#pr
 The forward predictor applies the same formula at every share, on the painting's compiled bin matrices. With
 \(L\) sites per bin, at most \(K+1\) labels and a fixed class width, the work is \(O(LK^2)\) including the bin
 products.
+
+## Post-solve switch-zone refinement and pedigree uncertainty propagation
+
+After both convention solves converge, the release refines bin-level posteriors purely downstream without feeding back
+into the block solver:
+
+1. **Per-component interior departure calibration.** Painting's saved contig reference calibration tape is filtered to
+   this component's interior bins at least `INTERIOR_SWITCH_DISTANCE` bins from every unordered MAP pair switch edge
+   in either solve, deterministically strided per sample with sample-staggered phase to at most `CAL_REF_MAX_CELLS`
+   cells. Maximising the 1-D concave common-rate
+   likelihood at painting's saved allele-misread rate yields an interior departure rate \(\varepsilon_{\mathrm{int}}\),
+   and the site release uses \(\varepsilon_{\mathrm{rel}} = \min(\varepsilon_{\mathrm{saved}}, \varepsilon_{\mathrm{int}})\).
+   This removes within-window crossover inflation from \(\varepsilon_{\mathrm{saved}}\) on sparse panels while
+   retaining genuine interior artefact rates on realistic sequencing data.
+2. **Topological parent-uncertainty propagation.** Release executes in generation waves \(W_0, W_1, \dots\) ordered by
+   pedigree depth, with all samples inside each wave independent and run in parallel. Each linked child contracts its
+   exact bin-level meiosis posterior against its parents' gauge-aligned homologue label marginals in exact \(O(BS^2)\)
+   per sample rather than conditioning on fixed parental MAP labels. Transient per-sample posteriors are freed on
+   return; only samples with pending descendants retain compact \(O(BS)\) bin marginals and sparse switch-zone site
+   marginals.
+3. **Sparse site-level switch-zone HMM.** Around every MAP switch edge or adjacent-bin posterior total-variation jump
+   exceeding `SWITCH_ZONE_TV_THRESHOLD` (padded by `SWITCH_ZONE_PAD_BINS` bins on each side), a sparse site-level
+   forward-backward pass over the top `SWITCH_ZONE_MAX_STATES` active state pairs (keeping mirror pairs paired for
+   unlinked samples, with per-slot transition destination counts) localises within-bin breakpoints and emits strictly
+   leave-one-site-out posteriors (avoiding double-counting site genotype likelihoods at release). For parents with
+   children (`G = 2`), left and right boundary messages couple through the exact \(2 \times 2\) log-space gauge
+   transition product across the zone and mix sectors by their leave-one-site-out partition weights. Site emissions
+   temper by the capped local design effect \(\min(\mathrm{DE}_{\mathrm{bin}}, \mathrm{DE}_{\mathrm{read}})\)
+   computed from the fitted exponential read-sharing carry length, falling back to \(\mathrm{DE}_{\mathrm{bin}}\) when
+   read sharing is unmeasured. Linked children inherit parental site-level marginals across parental switch zones and
+   compose them with their own meiosis switch zones; gauge and children-framed samples project site-level posteriors
+   bin-locally onto each bin's anchored orientation (falling back only for pairs absent from that bin to immediate
+   within-segment neighbours without crossing phase-set breaks, unbridged tie cuts, or unanchored partitions).
+   Every reduction is strictly equivariant under REF/ALT allele exchange and invariant to worker thread count.
+
+## Per-founder read-yield channel (FR10)
+
+When `FounderRefit` carries sparse per-founder relative read yields (`yield_sites`, `yield_rho`; [refit fr10](refit.md#fr10)) and both raw counts and the deployed read model are available, family phase builds a compact per-component `PhaseYieldContext` in strictly $O(N A_m)$ memory (gathering counts only on the sparse active release sites $A_m \ll m$ without materialising full-contig counts). Active sites adjusted by `site_error` or already carrying `site_miss` allele-loss rates or site-class overrides are excluded so site-level observation models are never mixed, and QC-A `corrected_rows` retain their contamination-corrected likelihoods. On the remaining active sites, `allele_evidence` recomputes carrier evidence under the ordered read-yield law (`science/shared/yield_loss.py`), `own_terms` removes each sample's exact ordered-yield own contribution across release windows, and `release` patches site posteriors on both main windows and post-solve switch-zone slices while leaving inactive sites and the phase-set witness statistic (`_piece_orientation`) untouched.
+
+

@@ -33,6 +33,7 @@ import numpy as np
 
 from ..shared.cohort import gather_laws
 from ..shared.observation import background_likelihoods, misread_matrix
+from ..shared.yield_loss import PhaseYieldContext, patch_allele_evidence_yield, sample_yield_carrier_terms
 from .parameters import EVIDENCE_CHUNK, FLIP_CEILING, FLIP_NEGLIGIBLE, LOGIT_LIMIT, PRIOR_BOUNDS
 
 
@@ -82,6 +83,7 @@ def allele_evidence(
     *,
     map_work=None,
     allele_misread: float = 0.0,
+    yield_ctx: PhaseYieldContext | None = None,
 ) -> np.ndarray:
     """float64 [S, m]: E(x, j), the summed carrier evidence for allele 1 of every state at the component's released
     sites. X int64 [N, 2, B] (the solve's MAP labels), site_bin int64 [m], alleles int8 [S, m], site_gl float32
@@ -90,7 +92,8 @@ def allele_evidence(
 
     Each EVIDENCE_CHUNK of sites sums carrier terms in kernels.evidence_terms, in homologue-then-sample order.
     The kernel releases the GIL; ``map_work(function, items)`` (ordered, optional) runs disjoint fixed chunks
-    concurrently."""
+    concurrently. When ``yield_ctx`` is supplied, yield-active columns are recomputed in place under the sparse
+    ordered read-yield channel (FR10), leaving inactive columns bit-identical."""
     from .kernels import evidence_terms
 
     S, m = alleles.shape
@@ -122,6 +125,24 @@ def allele_evidence(
             chunk(lo)
     else:
         map_work(chunk, starts)
+    if yield_ctx is not None and yield_ctx.table.n_active > 0:
+        patch_allele_evidence_yield(
+            out,
+            X,
+            site_bin,
+            alleles,
+            site_gl,
+            yield_ctx.counts_active,
+            cohort,
+            excluded,
+            yield_ctx.corrected,
+            yield_ctx.table,
+            yield_ctx.error,
+            yield_ctx.het,
+            yield_ctx.inverse,
+            eps,
+            allele_misread=allele_misread,
+        )
     return out
 
 
@@ -146,13 +167,18 @@ def own_terms(
     logit_prior: float,
     cohort: np.ndarray,
     allele_misread: float = 0.0,
+    *,
+    yield_ctx: PhaseYieldContext | None = None,
+    sample: int = -1,
+    site_slot: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """One sample's own pair at the released sites: (own_state int64 [2, m] (-1: none), own_flip float64 [2, m]),
     the labels of its MAP pair (labels int64 [2, m]) whose evidence holds its reads, and their flip probabilities with
     its direct term removed, conditional on the fitted carriers and panel. A founder-excluded sample has none. ``gl``
     [m, 3] is its site likelihood,
     ``eps`` the run's outlier rate, ``evidence`` [S, m] the solve's E, ``cohort`` [m, 3] the sites' cohort genotype
-    frequencies."""
+    frequencies. When ``yield_ctx`` and window ``site_slot`` are supplied for a non-corrected sample, yield-active
+    sites compute the sample's ordered-yield own terms so subtraction cancels ``patch_allele_evidence_yield`` exactly."""
     m = labels.shape[1]
     state = np.full((2, m), -1, dtype=np.int64)
     flip = np.zeros((2, m))
@@ -162,6 +188,28 @@ def own_terms(
     a0 = alleles[labels[0], cols]
     a1 = alleles[labels[1], cols]
     e0, v0, e1, v1 = _terms(labels[0], labels[1], a0, a1, _robust_log(gl, cohort[..., ::2], eps, allele_misread))
+    if (
+        yield_ctx is not None
+        and sample >= 0
+        and site_slot is not None
+        and not bool(yield_ctx.corrected[sample])
+    ):
+        sample_yield_carrier_terms(
+            e0,
+            e1,
+            labels,
+            alleles,
+            yield_ctx.counts_active[sample],
+            cohort,
+            site_slot,
+            yield_ctx.table.state_rho,
+            float(yield_ctx.error[sample]),
+            float(yield_ctx.het[sample]),
+            yield_ctx.inverse,
+            eps,
+            allele_misread=allele_misread,
+            corrected=False,
+        )
     for t, (lab, a, e, valid) in enumerate(((labels[0], a0, e0, v0), (labels[1], a1, e1, v1))):
         if not valid.any():
             continue

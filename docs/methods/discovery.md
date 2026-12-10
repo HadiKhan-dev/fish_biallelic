@@ -268,11 +268,13 @@ Cost and scope: O(K); O(N L K^2); O(N L K^3). These terms describe the unit’s 
 
 Form chained score classes across represented founder counts, select the preferred count, and carry the winning panels of that count. A panel from another count can bridge a score class but is never emitted as a winning alternative. Record score margin and ambiguity before known-content deduplication.
 
-Implementation: [contracts/discovery.py](../../haplotype_reconstruction/contracts/discovery.py), [science/discovery/search.py](../../haplotype_reconstruction/science/discovery/search.py).
+When a selected panel has at least two founders, a symmetric dropout-null screen checks every row with at least one active known-partner carrier against each of its nearest other rows in Hamming distance. Only known-partner carriers enter the statistic (unknown-partner states lack a fixed partner allele to separate homozygous-over-heterozygous from heterozygous-over-homozygous cells without introducing cohort-frequency bias). Across those carrier cells observed at differing sites, opposite-homozygous and heterozygous-over-homozygous cells contribute their log-likelihood difference ``ll_r - ll_x``, while homozygous-over-heterozygous cells contribute ``min(0, ll_r - ll_x)`` (the cell-wise profile log-likelihood ratio against symmetric allele loss on heterozygous genotypes). This statistic is strictly invariant under REF/ALT allele exchange. A row with non-positive score against a nearest partner whose reverse score is strictly positive is an asymmetric dropout shadow and proposes deleting that row; a mutual non-positive pair (or a partner without known-partner carriers) proposes deleting either row. Candidate reduced starts are refitted at fixed founder count with both usage schedules, scored by the panel score (outside the search's `exact_score_backstop` budget) and selected by the same score tie-class rule, repeating greedily while a shadow remains.
+
+Implementation: [contracts/discovery.py](../../haplotype_reconstruction/contracts/discovery.py), [science/discovery/search.py](../../haplotype_reconstruction/science/discovery/search.py), [science/discovery/shadows.py](../../haplotype_reconstruction/science/discovery/shadows.py).
 
 Parameters by name: `WIDE_CLASS_QUANTA`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: O(n log n). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Cost and scope: O(n log n) for score-class selection; up to K - 1 greedy dropout-null merge steps, each taking O(K^2 L + N K L) to screen and refitting up to K candidate (K - 1) deletion starts when shadows trigger (outside `exact_score_backstop`). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="di24"></a>
 ## di24 Expansion loop (phases, improvement, replacements, bridge, expansion backstop, stop)
@@ -360,25 +362,30 @@ The calibration has two terms, fitted once per contig and round on the round's p
 - Held-out carriers (the confidence map). Each sample takes its best diploid state given the panel's MAP rows: a row
   pair, a row and an unexplained copy (the cohort law, [ux01](observation.md#ux01)), or two unexplained copies, an
   unexplained copy paying the entry cost `PATH_DIVISOR` x log((1 - w) / (K w)) (unclipped, as discovery's fit) for
-  the contig's estimated mass w. A carrier's ratio d = log L(ALT) - log L(REF) holds its partner's allele fixed (an unexplained partner draws
-  from the cell's cohort frequency; a homozygous state compares the two homozygotes); only ratios beyond the release
-  kernel's cell tie count. Each informative carrier is held out: with E_-n the rest of the cell's evidence and
-  a = d sign(E_-n), the probability h that the rest favours the right allele maximises
-  sum [log(1 - h) + log(1 + e^(logit h + a))] over the carriers of each bin of |E_-n| (the two-point mixture whose
-  likelihood ratio between a right and a wrong rest is e^a). The map is the isotonic maximum-likelihood fit,
-  non-decreasing in |E_-n|: adjacent bins that violate the order are pooled and re-maximised on their summed
-  log-likelihood profiles. Each profile is concave in h, so this is the exact constrained maximum, and a bin whose
-  profile is flat (few or uninformative carriers) cannot move its informative neighbours. A cell of stored
-  |logit P| in a bin reads that bin's h for its MAP allele.
+  the contig's estimated mass w; state-score near-ties within `BlockQuanta.floors().sample` resolve by state order.
+  Cells whose stored posterior is exactly 1/2 remain undetermined (`-1`) in the MAP rows and score as cohort draws in
+  both state assignment and partner conditioning. A carrier's ratio d = log L(ALT) - log L(REF) holds its partner's
+  allele fixed (an unexplained or undetermined partner draws from the cell's cohort frequency; a homozygous state
+  compares the two homozygotes); only carriers with both |d| and rest |E_-n| beyond the release kernel's cell tie count.
+  Each informative carrier is held out: with E_-n the rest of the cell's evidence and a = d sign(E_-n), the continuous
+  logit u = logit h in [0, `science.shared.parameters.CALIBRATION_LOGIT_MAX`] that maximises
+  sum [-logaddexp(0, u) + logaddexp(0, u + a)] over the carriers of each bin of |E_-n| (the two-point mixture whose
+  likelihood ratio between a right and a wrong rest is e^a) is found by bisection on its cancellation-free derivative.
+  The map is the exact continuous isotonic maximum-likelihood fit, non-decreasing in |E_-n|: adjacent bins that violate
+  the order are pooled and re-maximised on their summed log-likelihood profiles. Each profile is strictly concave in h,
+  so this is the exact constrained maximum, and a bin whose profile is flat (few or uninformative carriers) cannot move
+  its informative neighbours. A cell reads its bin from the symmetric tail magnitude |logit P| = log(1 - q) - log(q)
+  with q = min(P, 1 - P), taking that bin's h for its MAP allele.
 - Failed sites (the site term). At each kept site llr = log P(observed samples | cohort law) - log P(observed
   samples | assigned states); the share s of sites outside the panel's model is the maximum-likelihood weight of a
   two-class mixture over sites (EM), and phi = s e^llr / (s e^llr + 1 - s) is the site's failure posterior. At a
-  failed site a founder allele is a cohort draw, ALT with the site's cohort frequency f.
+  failed site a founder allele is drawn toward the site's cohort ALT frequency f, clipped to preserve allele polarity
+  and never increase confidence above P_map.
 
-P_calibrated(ALT) = (1 - phi) P_map(ALT) + phi f. Exchanging REF and ALT maps P to 1 - P and f to 1 - f and leaves
-the ratios and llr unchanged, so the calibration is equivariant. A stored posterior of exactly 1/2 stays 1/2 before
-the site term; such a cell takes the cohort's more frequent allele in the MAP rows, and a row with no determined
-allele takes no copy.
+With `mixed = (1 - phi) P_map(ALT) + phi f`, `P_calibrated(ALT)` is `clip(mixed, 1/2, P_map)` when `P_map > 1/2`,
+`clip(mixed, P_map, 1/2)` when `P_map < 1/2`, and `1/2` when `P_map = 1/2`. Exchanging REF and ALT maps P to 1 - P and
+f to 1 - f, leaves undetermined `-1` cells, llr and aligned ratios invariant through swap-symmetric arithmetic, and
+preserves allele polarity without inventing calls at failed sites. A row with no determined allele takes no copy.
 
 Identifiability. One bin identifies only the probability q that a held-out carrier's effective allele agrees with
 the rest; a carrier error rate r and a cell error rate 1 - h give q = h (1 - r) + (1 - h) r. The map reads all
@@ -406,9 +413,9 @@ Implementation: [science/shared/calibration.py](../../haplotype_reconstruction/s
 [stages/inputs/calibration.py](../../haplotype_reconstruction/stages/inputs/calibration.py),
 [stages/assembly/tasks.py](../../haplotype_reconstruction/stages/assembly/tasks.py).
 
-Parameters: none independent. The bins of |E_-n| and of the aligned ratio and the grid of logit h
+Parameters: none independent. The bins of |E_-n| and of the aligned ratio and the upper logit bound
 (`science.shared.parameters.CALIBRATION_EVIDENCE_EDGES`, `science.shared.parameters.CALIBRATION_TERM_EDGES`,
-`science.shared.parameters.CALIBRATION_LOGIT_GRID`) are computational resolution: grids twice as fine below 40 nats
+`science.shared.parameters.CALIBRATION_LOGIT_MAX`) are computational resolution: grids twice as fine below 40 nats
 move a released wrong share by at most 0.003 percentage points, less than the spread between replicate designs. The
 fit is recorded in each assembly role's completion summary (`calibration`: the map, s, the carriers and sites fitted).
 

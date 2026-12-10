@@ -31,7 +31,7 @@ from ...store.protocol import NumericalPolicy, bound_payload_identity, publish, 
 from ...store.store import CheckpointStore
 
 __all__ = ["FOUNDER_REFIT", "SUMMARY", "IDENTITY", "HISTOGRAM", "PRIORS", "MISS_PROFILE", "MISS_FIT", "SCHEMA",
-           "Adapter", "write", "load", "site_miss", "missed_evidence"]
+           "Adapter", "write", "load", "site_miss", "site_class_overrides", "missed_evidence"]
 FOUNDER_REFIT = "founder_refit"
 SUMMARY = "founder_refit/summary"
 IDENTITY = "identity/founder_refit"
@@ -68,13 +68,17 @@ def derivation(
     numerical_policy: NumericalPolicy | None = None,
     priors_identity: str = "",
     miss_identity: str = "",
+    contamination_identity: str = "",
     product: str = "refit",
 ) -> str:
-    """A contig's refit (bound to the run's priors and site allele-loss rates), with ``product`` = histogram its gain
-    histogram (bound to the rates), or with ``product`` = miss_profile its sites' allele-loss profile."""
+    """A contig's refit (bound to the run's priors, site allele-loss rates, and contamination decision), with
+    ``product`` = histogram its gain histogram (bound to the rates), or with ``product`` = miss_profile its sites'
+    allele-loss profile."""
     upstream = dict(painting=painting_identity, evidence=evidence_identity, payload=payload_identity)
     if product == "refit":
         upstream["priors"] = priors_identity
+        if contamination_identity:
+            upstream["contamination"] = contamination_identity
     if product in ("refit", "histogram"):
         upstream["miss"] = miss_identity
     return Derivation(
@@ -140,7 +144,27 @@ class Adapter:
         require_schema(payload, SCHEMA)
         if set(payload) != {"schema", "refit"}:
             raise InvariantError("unexpected founder-refit envelope fields")
-        result = from_payload(FounderRefit, payload["refit"])
+        refit_payload = payload["refit"]
+        if isinstance(refit_payload, Mapping) and isinstance(refit_payload.get("components"), (list, tuple)):
+            components_payload = []
+            normalized = False
+            for item in refit_payload["components"]:
+                if isinstance(item, Mapping) and ("yield_sites" not in item or "yield_rho" not in item):
+                    item = {**item, "yield_sites": item.get("yield_sites"), "yield_rho": item.get("yield_rho")}
+                    normalized = True
+                components_payload.append(item)
+            if normalized:
+                refit_payload = {**refit_payload, "components": components_payload}
+        result = from_payload(FounderRefit, refit_payload)
+        for value in result.components:
+            if (value.yield_sites is None) != (value.yield_rho is None):
+                raise InvariantError("refit yield_sites and yield_rho must be both present or both None")
+            if value.yield_sites is not None and value.yield_rho is not None:
+                if value.yield_sites.ndim != 1 or value.yield_rho.shape != (
+                    value.released.shape[0],
+                    len(value.yield_sites),
+                ):
+                    raise InvariantError("refit yield_sites and yield_rho axes do not match component panel")
         if painting is None:
             return result
         if result.contig != painting.contig or result.sample_ids != painting.sample_ids:
@@ -259,8 +283,9 @@ def _miss_identity(store, manifest) -> str:
 
 
 def site_miss(store, manifest, contig: str):
-    """The contig's site allele-loss rates (contracts.refit.SiteMiss) from the run's published fit, or None when the
-    contig has no site with a nonzero rate. Raises when the fit is not published."""
+    """The contig's site allele-loss rates and gated conversion/misfit classes (contracts.refit.SiteMiss) from the
+    run's published fit, or None when the contig has neither a nonzero allele-loss rate nor a gated class site.
+    Raises when the fit is not published."""
     from ...contracts.refit import SiteMiss
 
     request = expected(store, manifest, product="miss_fit")
@@ -269,24 +294,157 @@ def site_miss(store, manifest, contig: str):
         raise InvariantError("the founder refit and every later stage require the run's site allele-loss fit")
     require_schema(saved.payload, SCHEMA)
     rates = saved.payload["contigs"].get(contig)
-    if rates is None or not len(rates["sites"]):
+    if rates is None:
         return None
-    return SiteMiss(np.asarray(rates["sites"], dtype=np.int64), np.asarray(rates["rates"], dtype=np.float64),
-                    float(saved.payload["homozygote_factor"]))
+    loss_sites = np.asarray(rates["sites"], dtype=np.int64)
+    loss_rates = np.asarray(rates["rates"], dtype=np.float64)
+    raw_class_sites = rates.get("class_sites")
+    has_classes = raw_class_sites is not None and len(raw_class_sites) > 0
+    if not len(loss_sites) and not has_classes:
+        return None
+    if has_classes:
+        return SiteMiss(
+            loss_sites,
+            loss_rates,
+            float(saved.payload["homozygote_factor"]),
+            class_sites=np.asarray(raw_class_sites, dtype=np.int64),
+            class_weights=np.asarray(rates["class_weights"], dtype=np.float64),
+            conversion_grid=np.asarray(saved.payload["conversion_grid"], dtype=np.float64),
+            misfit_grid=np.asarray(saved.payload["misfit_grid"], dtype=np.float64),
+        )
+    return SiteMiss(loss_sites, loss_rates, float(saved.payload["homozygote_factor"]))
 
 
-def missed_evidence(store, manifest, contig: str, evidence):
+def _deployed_read_model(store, manifest, contig: str, n_samples: int):
+    """The contig's deployed library read model (the one its genotype likelihoods were made with)."""
+    from ...science.evidence.read_model.fit import fixed_model
+    from ..evidence import records as evidence_records
+
+    file = store.contig(contig)
+    summary_req = evidence_records.expected(store, manifest, product="summary", contig=contig)
+    saved = read_items(file, summary_req.key, summary_req.identity, summary_req.items)
+    if saved is None:
+        raise InvariantError(f"{contig}: site-class overrides require the evidence summary")
+    decisions = summary_req.decode(saved.payload).read_model
+    if decisions.applied:
+        return decisions.candidates[decisions.selected]
+    return fixed_model(manifest["parameters"]["evidence"]["read_model"]["fixed_error"], n_samples)
+
+
+def site_class_overrides(
+    store,
+    manifest,
+    contig: str,
+    evidence,
+    site,
+    *,
+    corrected_rows: tuple[int, ...] = (),
+    painting=None,
+    read_model=None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Materialize sparse ``(override_sites int64[M], override_gl float64[N, M, 3])`` for the contig's gated
+    conversion/misfit sites (science.refit.miss.site_class_likelihoods), or None when the contig has no gated class
+    sites (zero cost and zero extra disk reads on clean contigs)."""
+    if site is None or not site.has_classes:
+        return None
+    from ...science.refit.miss import site_class_likelihoods
+    from ...science.shared.cohort import gather_laws, painting_cohort
+    from ..evidence import records as evidence_records
+    from ..painting import records as painting_records
+
+    class_sites = np.asarray(site.class_sites, dtype=np.int64)
+    file = store.contig(contig)
+    ev_req = None
+
+    def evidence_identity() -> str:
+        nonlocal ev_req
+        if ev_req is None:
+            ev_req = evidence_records.expected(store, manifest, product="evidence", contig=contig)
+        return ev_req.identity
+
+    counts_source = getattr(evidence, "counts", None)
+    if counts_source is not None:
+        if isinstance(counts_source, np.ndarray):
+            sub_counts = np.ascontiguousarray(counts_source[:, class_sites], dtype=np.int32)
+        else:
+            sub_counts = np.ascontiguousarray(counts_source.gather(slice(None), class_sites), dtype=np.int32)
+    else:
+        with evidence_records.open_arrays(file, ("counts",), expected_identity=evidence_identity()) as windows:
+            sub_counts = np.ascontiguousarray(windows["counts"].gather(slice(None), class_sites), dtype=np.int32)
+
+    positions = getattr(evidence, "positions", None)
+    if positions is None:
+        positions = evidence_records.load_arrays(file, ("positions",), expected_identity=evidence_identity())["positions"]
+    positions = np.asarray(positions, dtype=np.int64)
+
+    if painting is None:
+        painted = painting_records.result_reader(
+            store, manifest, product="painting", contig=contig, panels=False, emissions=False
+        )
+        if painted is None:
+            raise InvariantError(f"{contig}: site-class overrides require the published fine painting")
+        saved = read_items(file, painted.key, painted.identity, painted.items)
+        if saved is None:
+            raise InvariantError(f"{contig}: fine painting publication is incomplete")
+        painting = painted.decode(saved.payload)
+
+    cohort = painting_cohort(painting, positions, evidence.loo_frequencies)
+    sub_laws = np.ascontiguousarray(gather_laws(cohort, class_sites), dtype=np.float64)
+
+    if read_model is None:
+        read_model = _deployed_read_model(store, manifest, contig, sub_counts.shape[0])
+    error, heterozygote = read_model.error_and_heterozygote()
+    inverse = read_model.heterozygote_inverse_concentration
+
+    override_gl = site_class_likelihoods(
+        sub_counts,
+        sub_laws,
+        site.class_weights,
+        error,
+        heterozygote,
+        inverse,
+        site.conversion_grid,
+        site.misfit_grid,
+        excluded_rows=corrected_rows,
+    )
+    return class_sites, override_gl
+
+
+def missed_evidence(
+    store,
+    manifest,
+    contig: str,
+    evidence,
+    *,
+    corrected_rows: tuple[int, ...] = (),
+    painting=None,
+    read_model=None,
+):
     """``evidence`` (a ContigEvidence or the painting's window evidence) with its genotype likelihoods seen through the
-    observation law's allele-loss channel at the run's site rates (science.shared.observation.MissedLikelihoods): the
-    input of every stage from the founder refit on. Unchanged (the same object) when the contig has no site with a
-    nonzero rate."""
+    observation law's allele-loss channel and gated conversion/misfit class overrides
+    (science.shared.observation.MissedLikelihoods): the input of every stage from the founder refit on. Unchanged
+    (the same object) when the contig has neither a nonzero allele-loss rate nor a gated class site."""
     from ...science.shared.observation import missed_view
 
     site = site_miss(store, manifest, contig)
     if site is None:
         return evidence
     rates = site.dense(evidence.likelihoods.shape[1])
-    return replace(evidence, likelihoods=missed_view(evidence.likelihoods, rates, site.homozygote_factor))
+    overrides = site_class_overrides(
+        store, manifest, contig, evidence, site,
+        corrected_rows=corrected_rows, painting=painting, read_model=read_model,
+    )
+    override_sites, override_gl = (None, None) if overrides is None else overrides
+    return replace(
+        evidence,
+        likelihoods=missed_view(
+            evidence.likelihoods,
+            rates,
+            site.homozygote_factor,
+            override_sites=override_sites,
+            override_gl=override_gl,
+        ),
+    )
 
 
 def _priors_identity(store, manifest) -> str:
@@ -357,6 +515,11 @@ def expected(
         raise InputError(f"unsupported refit reader product {product!r}")
     painting_identity, evidence_identity, payload_identity = _upstream(store, manifest, contig)
     parameters, ties, policy = _settings(manifest)
+    contamination_id = ""
+    if product not in ("histogram", "miss_profile"):
+        from ..painting import contamination_records
+
+        contamination_id = contamination_records.expected(store, manifest, product="contamination").identity
     expected_identity = derivation(
         parameters,
         contig=contig,
@@ -368,6 +531,7 @@ def expected(
         numerical_policy=policy,
         priors_identity="" if product in ("histogram", "miss_profile") else _priors_identity(store, manifest),
         miss_identity="" if product == "miss_profile" else _miss_identity(store, manifest),
+        contamination_identity=contamination_id,
         product=product if product in ("histogram", "miss_profile") else "refit",
     )
     return Reader(expected_identity, product, key=_PRODUCT_KEYS[product])

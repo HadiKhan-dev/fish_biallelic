@@ -7,6 +7,7 @@ The engine owns parallel compilation, cache publication and admission.
 """
 
 from . import exchange, pairs, tail_exchange
+from .alleles import cavity, gap_refit
 from .count_rule import founder_gate
 from .join import certify, emissions, objective, pair_segments, proposals, splice
 from .linker import emissions as linker_emissions
@@ -22,6 +23,8 @@ MODULES = (
     pairs,
     exchange,
     tail_exchange,
+    cavity,
+    gap_refit,
     founder_gate,
     certify,
     emissions,

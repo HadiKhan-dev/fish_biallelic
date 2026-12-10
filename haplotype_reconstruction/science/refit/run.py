@@ -12,11 +12,12 @@ from ...contracts.refit import ComponentRefit, FounderRefit, SiteMiss
 from ...contracts.roles import record_field
 from ...core.errors import InvariantError
 from ..shared.cohort import gather_laws, painting_cohort
-from ..shared.observation import background_likelihoods, miss_likelihoods, mix_likelihoods
+from ..shared.observation import apply_site_overrides, background_likelihoods, miss_likelihoods, mix_likelihoods
 from ..shared.parameters import RELEASE_LOG_ODDS
 from .parameters import CARRIER_CLASS_EDGES, RefitParameters
 from .refit import AcceptancePriors, class_priors, refit_alleles, start_gain_histogram, withhold_unidentified
 from .weights import carrier_labels, carrier_masses
+from .yield_loss import contig_depth_profile, estimate_component_yields, refit_yield_loss
 
 if TYPE_CHECKING:
     from ...contracts.evidence import ContigEvidence
@@ -41,6 +42,11 @@ def _components(painting: Painting, evidence: ContigEvidence, config: RefitParam
 
     cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
     rates = None if site_miss is None else site_miss.dense(evidence.n_sites)
+    if site_miss is not None and site_miss.has_classes and not site_miss.has_overrides:
+        raise InvariantError("site_miss carries gated class sites whose override likelihoods were not materialized")
+    override_sites = site_miss.override_sites if site_miss is not None and site_miss.has_overrides else None
+    override_gl = site_miss.override_gl if override_sites is not None else None
+    has_nan_override = False if override_gl is None else bool(np.isnan(override_gl).any())
 
     def inputs(component, panel, sites):
         """(carrier labels, mixed likelihoods, observed, carrier masses) of one component. The carriers are the decoded
@@ -50,14 +56,23 @@ def _components(painting: Painting, evidence: ContigEvidence, config: RefitParam
         top-four remainder approximation, on the read-state route the full-data read-state mass), and the masses of
         each track's row are what the refit's counts read.
 
-        The cell is scored under the refit's observation law: the allele-loss channel at the site rates (FR09: L_m before
-        the misread and the redraw, so P' and B are both on L_m; m = 0 leaves L unchanged). The weight w is the
-        painting's label posterior with the focal site removed: the division removes the factor the painting itself
-        multiplied in, which the first painting computed at m = 0, so w reads the raw likelihoods. It does not depend
-        on the focal site's observation law (the site is held out)."""
+        The cell is scored under the refit's observation law: gated conversion/misfit class overrides and the
+        allele-loss channel at the site rates (FR09: L_m before the misread and the redraw, so P' and B are both on
+        the updated law; ordinary sites keep raw L unchanged). The weight w is the painting's label posterior with the
+        focal site removed: the division removes the factor the painting itself multiplied in, which the first painting
+        computed on raw L, so w reads the raw likelihoods. It does not depend on the focal site's observation law (the
+        site is held out)."""
         labels = carrier_labels(component, panel.positions)
         raw = gather_likelihoods(founder.likelihoods, sites)
-        gl = raw if rates is None else miss_likelihoods(raw, rates[sites], site_miss.homozygote_factor)
+        gl = (
+            raw
+            if override_sites is None
+            else apply_site_overrides(
+                raw, sites, evidence.likelihoods.shape[1], override_sites, override_gl, has_nan=has_nan_override,
+            )
+        )
+        if rates is not None:
+            gl = miss_likelihoods(gl, rates[sites], site_miss.homozygote_factor)
         background = background_likelihoods(gl, gather_laws(cohort, sites))
         likelihoods = mix_likelihoods(gl, background, painting.robustness_epsilon, painting.allele_misread)
         masses = carrier_masses(painting, component, panel, raw, evidence.observed[:, sites], sites, emission_cohort)
@@ -109,6 +124,7 @@ def run_priors(histograms) -> AcceptancePriors:
 def refit_chromosome(
     painting: Painting, evidence: ContigEvidence, config: RefitParameters, *, reverse: bool = False,
     priors: AcceptancePriors | None = None, emission_cohort=None, site_miss: SiteMiss | None = None,
+    read_model=None, corrected_rows: tuple[int, ...] = (),
 ) -> FounderRefit:
     """Refit every painted component of one chromosome; the painting is unchanged.
 
@@ -121,13 +137,40 @@ def refit_chromosome(
     science.refit.weights; the full-data mass on the read-state route) and every count (carrier classes, supporters)
     counts each carrier by its mass of the row (4.36); the class priors' histogram (chromosome_histogram) scores the
     same cells. ``site_miss``: the run's site allele-loss rates on this contig (FR09, science.refit.miss; None: m = 0
-    everywhere).
+    everywhere). When ``evidence.counts`` and ``read_model`` are both supplied, also runs the per-founder Quasi-Poisson
+    read-yield channel and loss-only refit (FR10, science.refit.yield_loss), excluding both ``evidence.founder_excluded``
+    and QC-A ``corrected_rows`` and strictly skipping Front-1A gated ``site_miss`` loss/conversion/misfit sites.
     """
     if emission_cohort is None:
         emission_cohort = evidence.loo_frequencies
     units, inputs = _components(painting, evidence, config, site_miss, emission_cohort)
     if priors is None:
         priors = run_priors([chromosome_histogram(painting, evidence, config, site_miss, emission_cohort)])
+
+    use_yield = evidence.counts is not None and read_model is not None
+    if use_yield:
+        counts_all = np.asarray(
+            evidence.counts if isinstance(evidence.counts, np.ndarray) else evidence.counts.materialise(),
+            dtype=np.int32,
+        )
+        positions_all = np.asarray(evidence.positions, dtype=np.int64)
+        yield_excluded = np.asarray(evidence.founder_excluded, dtype=np.bool_).copy()
+        if corrected_rows:
+            yield_excluded[np.asarray(corrected_rows, dtype=np.int64)] = True
+        mu, site_dp, denom = contig_depth_profile(counts_all, yield_excluded)
+        err_s, het_s = read_model.error_and_heterozygote()
+        inv_conc = float(read_model.heterozygote_inverse_concentration)
+        yield_cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
+        skip_parts = []
+        if site_miss is not None:
+            if len(site_miss.sites):
+                skip_parts.append(np.asarray(site_miss.sites, dtype=np.int64))
+            if site_miss.has_classes and site_miss.class_sites is not None:
+                skip_parts.append(np.asarray(site_miss.class_sites, dtype=np.int64))
+            if site_miss.has_overrides and site_miss.override_sites is not None:
+                skip_parts.append(np.asarray(site_miss.override_sites, dtype=np.int64))
+        skip_ev_sites = np.unique(np.concatenate(skip_parts)) if skip_parts else np.zeros(0, dtype=np.int64)
+
     classes = len(priors.cells)
     changed_by_class = np.zeros(classes, dtype=np.int64)
     filled_by_class = np.zeros(classes, dtype=np.int64)
@@ -155,6 +198,66 @@ def refit_chromosome(
             mass_second=masses[:, :, 2],
             pair_mass=masses[:, :, 0],
         )
+        inference = np.where(panel.inference >= 0, refit_calls, -1).astype(np.int8)
+        # Published calls: a called cell the refit scores but cannot identify (one scoring carrier) is released
+        # unknown; the inference keeps it (withhold_unidentified). The changed cells and class counts above are the
+        # refit's moves.
+        published = withhold_unidentified(refit_calls, cell_class, priors.threshold)
+
+        yield_sites: np.ndarray | None = None
+        yield_rho: np.ndarray | None = None
+        if use_yield:
+            y_est = estimate_component_yields(
+                counts_all,
+                sites,
+                positions_all[sites],
+                component.labels[:, 0, :],
+                component.labels[:, 1, :],
+                component.bins.edges,
+                yield_excluded,
+                panel.released.shape[0],
+                mu,
+                site_dp,
+                denom,
+            )
+            active_cols = y_est.active_sites
+            active_rho = y_est.rho_loss
+            if len(active_cols) and len(skip_ev_sites):
+                keep_yield = ~np.isin(sites[active_cols], skip_ev_sites)
+                active_cols = active_cols[keep_yield]
+                active_rho = np.ascontiguousarray(active_rho[:, keep_yield], dtype=np.float64)
+            if len(active_cols):
+                yield_sites = active_cols
+                yield_rho = active_rho
+                published_before = published
+                published, inference = refit_yield_loss(
+                    published,
+                    inference,
+                    panel.inference,
+                    labels,
+                    masses[:, :, 0],
+                    observed,
+                    counts_all,
+                    sites,
+                    yield_cohort,
+                    yield_sites,
+                    yield_rho,
+                    err_s,
+                    het_s,
+                    inv_conc,
+                    float(painting.robustness_epsilon),
+                    float(painting.allele_misread),
+                    int(config.min_supporters),
+                    mass_first=masses[:, :, 1],
+                    mass_second=masses[:, :, 2],
+                    excluded_rows=corrected_rows,
+                    skip_ev_sites=skip_ev_sites,
+                )
+                moved = published != published_before
+                if np.any(moved):
+                    refit_calls = np.array(refit_calls, dtype=np.int8, copy=True)
+                    refit_calls[moved] = published[moved]
+
         del labels, likelihoods, observed, masses
         rows, columns = np.nonzero(refit_calls != panel.released)
         filled = panel.released[rows, columns] < 0
@@ -165,11 +268,6 @@ def refit_chromosome(
         np.add.at(filled_by_class, index[valid & filled], 1)
         guard_sites += int(np.count_nonzero(guard))
         certificate += residual.sum(axis=1)
-        inference = np.where(panel.inference >= 0, refit_calls, -1).astype(np.int8)
-        # Published calls: a called cell the refit scores but cannot identify (one scoring carrier) is released
-        # unknown; the inference keeps it (withhold_unidentified). The changed cells and class counts above are the
-        # refit's moves.
-        published = withhold_unidentified(refit_calls, cell_class, priors.threshold)
         components.append(
             ComponentRefit(
                 released=published,
@@ -179,6 +277,8 @@ def refit_chromosome(
                 changed_sites=columns.astype(np.int64),
                 gain_nats=gain[rows, columns],
                 filled=filled,
+                yield_sites=yield_sites,
+                yield_rho=yield_rho,
             )
         )
     excluded = tuple(

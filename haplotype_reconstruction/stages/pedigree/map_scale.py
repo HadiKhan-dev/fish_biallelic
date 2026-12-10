@@ -257,7 +257,7 @@ def _frame_evidence(store, manifest, contig, identity, contamination):
     evidence, corrected = contamination_stage.corrected_evidence_with_rows(
         store, manifest, contig, evidence, evidence_identity=identity
     )
-    return refit_records.missed_evidence(store, manifest, contig, evidence), corrected
+    return refit_records.missed_evidence(store, manifest, contig, evidence, corrected_rows=corrected), corrected
 
 
 def _contig_reads(store, manifest, contig: str, context: tuple, *,

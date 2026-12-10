@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 from haplotype_reconstruction.core.ties import WIDE_CLASS_QUANTA as WIDE_CLASS_QUANTA
 
-from ..shared.parameters import PATH_DIVISOR, TRACT_LENGTH_BP, TRACT_SHARE
+from ..shared.parameters import PATH_DIVISOR, RELEASE_LOG_ODDS, TRACT_LENGTH_BP, TRACT_SHARE
 from .count_rule.parameters import CountRuleParameters
 from .refinement.parameters import RefinementParameters
 
@@ -341,3 +341,144 @@ LINKER_MIN_ROUND_CELLS = 50000
 LINKER_MAX_PRODUCT_LOG_RANGE = 500.0
 LINKER_PROPAGATION_PRODUCT_FOUNDERS = 16
 LINKER_EDGE_PRODUCT_FOUNDERS = 32
+
+# --- Cavity-zipper unmasking and single-carrier non-dropout gap refit (release 4.38) -----------------------------
+# Shared by the final assembly's post-exchange gap refit (science.assembly.alleles.gap_refit) and local selection's
+# context refit (science.selection.context_refit). All thresholds are strictly 0/1 REF/ALT symmetric.
+# Log-likelihood-ratio hurdle (nats) for unmasking a founder block whose assembled alleles contradict its flanking
+# cavity carriers relative to the panel-mean uncalled emission (code 2): equals RELEASE_LOG_ODDS = ln((1 - e) / e)
+# (~6.907 nats, science.shared.parameters).
+GAP_REFIT_UNMASK_LOG_ODDS = RELEASE_LOG_ODDS
+# Minimum expected cavity carrier mass on at least one kept (non-unmasked) block for a founder row to qualify as an
+# established multi-carrier founder eligible for cavity-zipper unmasking (excludes 1-sample foreign haplotypes that
+# never carry >= 2 samples anywhere on the component while tolerating minor carrier uncertainty around 2 carriers).
+GAP_REFIT_ESTABLISHED_CARRIERS = 1.8
+# Maximum expected cavity carrier mass below which a duplicated block (multiplicity >= 2) of an established founder
+# is unmasked as a zero-carrier placeholder even when delta_own is near zero.
+GAP_REFIT_ZERO_CARRIER_MASS = 0.25
+# Maximum frontier-expansion cavity iterations per component (exact mask-digest cycle breaking stops earlier).
+GAP_REFIT_MAX_ITERATIONS = 20
+# Carrier-mass window [min, max] and dominant-carrier posterior weight floor certifying that an unmasked block is
+# genuinely single-carrier dominated; 0-carrier and multi-carrier unmasked blocks stay safely uncalled (-1).
+GAP_REFIT_SINGLE_CARRIER_MIN_MASS = 0.5
+GAP_REFIT_SINGLE_CARRIER_MAX_MASS = 1.5
+GAP_REFIT_SINGLE_CARRIER_TOP_WEIGHT = 0.70
+# Site-posterior confidence floor for sites entering the dominant carrier's non-dropout log-likelihood ratio
+# (HET_over_HOM + OPP_HOM vs the original assembled row, excluding HOM_over_HET deletion-shadow sites).
+GAP_REFIT_NONDROP_POSTERIOR = 0.90
+# Minimum non-dropout log-likelihood ratio (nats) required to release single-carrier calls on an unmasked block.
+GAP_REFIT_NONDROP_MIN_LLR = 0.0
+# Site-posterior threshold for releasing single-carrier calls on unmasked blocks passing the non-dropout gate
+# (matches ContextRefitParameters.posterior_threshold).
+GAP_REFIT_POSTERIOR_THRESHOLD = 0.99
+# Relative posterior band for conservative MAP background-copy counts in the ordered-pair cavity HMM
+# (matches selection.parameters.BACKGROUND_COUNT_BAND = 2^-15).
+GAP_REFIT_BACKGROUND_COUNT_BAND = 2.0**-15
+
+
+@dataclass(frozen=True)
+class GapRefitParameters:
+    """Cavity-zipper unmasking and HMM-anchored single-carrier non-dropout gap refit (release 4.38).
+
+    Unmasks duplicated placeholder slots and contiguous wrong blocks inside established founders'
+    single-carrier stretches using the ordered-pair cavity HMM (panel-mean uncalled emission, zero
+    background magnet), wipes chimeric duplicates to uncalled (-1), and releases single-carrier
+    site-posterior calls only where a single dominant carrier has strictly positive non-dropout
+    evidence over the replaced assembly row.
+    """
+
+    unmask_log_odds: float = field(
+        default=GAP_REFIT_UNMASK_LOG_ODDS,
+        metadata={
+            "units": "nats",
+            "provenance": (
+                "Unmask a candidate cell when its cavity-weighted emission relative to the panel-mean uncalled "
+                "emission falls below -RELEASE_LOG_ODDS (-6.907 nats); matches the pipeline release error budget."
+            ),
+        },
+    )
+    established_carriers: float = field(
+        default=GAP_REFIT_ESTABLISHED_CARRIERS,
+        metadata={
+            "units": "expected carriers",
+            "provenance": (
+                "Require expected carrier mass >= 1.8 on at least one kept block before unmasking any block of a "
+                "founder row, excluding 1-sample foreign or contaminant haplotypes."
+            ),
+        },
+    )
+    zero_carrier_mass: float = field(
+        default=GAP_REFIT_ZERO_CARRIER_MASS,
+        metadata={
+            "units": "expected carriers",
+            "provenance": (
+                "Unmask a duplicated block (multiplicity >= 2) of an established founder when its cavity carrier "
+                "mass is below 0.25, wiping zero-carrier duplicate placeholders."
+            ),
+        },
+    )
+    max_iterations: int = field(
+        default=GAP_REFIT_MAX_ITERATIONS,
+        metadata={
+            "units": "iterations",
+            "provenance": "Bound iterative frontier-expansion cavity passes at 20; exact cycle breaking stops earlier.",
+        },
+    )
+    single_carrier_min_mass: float = field(
+        default=GAP_REFIT_SINGLE_CARRIER_MIN_MASS,
+        metadata={
+            "units": "expected carriers",
+            "provenance": "Lower bound 0.5 on total cavity carrier mass for single-carrier allele release.",
+        },
+    )
+    single_carrier_max_mass: float = field(
+        default=GAP_REFIT_SINGLE_CARRIER_MAX_MASS,
+        metadata={
+            "units": "expected carriers",
+            "provenance": "Upper bound 1.5 on total cavity carrier mass for single-carrier allele release.",
+        },
+    )
+    single_carrier_top_weight: float = field(
+        default=GAP_REFIT_SINGLE_CARRIER_TOP_WEIGHT,
+        metadata={
+            "units": "probability",
+            "provenance": (
+                "Require the top carrier's cavity weight to reach 0.70 so single-carrier calls come from one "
+                "confidently anchored sample."
+            ),
+        },
+    )
+    nondrop_posterior: float = field(
+        default=GAP_REFIT_NONDROP_POSTERIOR,
+        metadata={
+            "units": "probability",
+            "provenance": (
+                "Evaluate the non-dropout log-likelihood ratio on sites whose refitted allele posterior reaches 0.90 "
+                "on either allele (strictly REF/ALT symmetric)."
+            ),
+        },
+    )
+    nondrop_min_llr: float = field(
+        default=GAP_REFIT_NONDROP_MIN_LLR,
+        metadata={
+            "units": "nats",
+            "provenance": (
+                "Require strictly positive (> 0 nats) non-dropout log-likelihood ratio (HET_over_HOM + OPP_HOM) "
+                "against the replaced assembly row to block deletion-shadow false calls."
+            ),
+        },
+    )
+    posterior_threshold: float = field(
+        default=GAP_REFIT_POSTERIOR_THRESHOLD,
+        metadata={
+            "units": "probability",
+            "provenance": "Release single-carrier refitted alleles when the site posterior reaches 0.99.",
+        },
+    )
+    background_count_band: float = field(
+        default=GAP_REFIT_BACKGROUND_COUNT_BAND,
+        metadata={
+            "units": "relative probability",
+            "provenance": "Relative posterior band 2^-15 for conservative MAP background-copy counts.",
+        },
+    )

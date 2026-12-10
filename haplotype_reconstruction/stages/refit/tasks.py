@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ..configure import ResolvedConfiguration
 
+from dataclasses import replace
 import time
 
 import numpy as np
@@ -50,12 +51,16 @@ def run_contig(
     priors: AcceptancePriors | None = None,
     emission_cohort=None,
     site_miss=None,
+    read_model=None,
+    corrected_rows: tuple[int, ...] = (),
 ) -> FounderRefit:
     """Resume or refit; reject mismatched payload/sample axes before any science. ``priors``: the run's class
     priors (record founder_refit/priors); None only for a one-contig call outside the graph. ``emission_cohort``:
     the redraw law of the painting's emissions (the calibration's reference law), read by the held-out carrier
     weights (FR08). ``site_miss``: the contig's site allele-loss rates (record founder_refit/miss_fit, FR09; None: m = 0
-    everywhere)."""
+    everywhere). ``read_model`` and ``corrected_rows`` supply the deployed library read model and QC-A flagged sample
+    indices for the per-founder read-yield channel (FR10); when ``read_model`` or ``evidence.counts`` is None, FR10 is
+    skipped cleanly."""
     if painting_identity is not None or evidence_identity is not None:
         if painting_identity is None or evidence_identity is None:
             raise InvariantError("refit needs both painting and evidence source identities")
@@ -73,8 +78,17 @@ def run_contig(
                 raise InvariantError("completed refit claim has no product")
         else:
             wall, cpu = time.perf_counter(), time.process_time()
-            result = refit_chromosome(painting, evidence, parameters, reverse=ties.reverse, priors=priors,
-                                      emission_cohort=emission_cohort, site_miss=site_miss)
+            result = refit_chromosome(
+                painting,
+                evidence,
+                parameters,
+                reverse=ties.reverse,
+                priors=priors,
+                emission_cohort=emission_cohort,
+                site_miss=site_miss,
+                read_model=read_model,
+                corrected_rows=corrected_rows,
+            )
             publish(
                 file,
                 "founder_refit/diagnostics",
@@ -124,8 +138,22 @@ def run(
         )})
         return expected
     painting = required_product(reader, painting_records, "painting", contig)
-    evidence = required_dense_evidence(reader, contig)
-    from ..painting import calibration_records
+    from ..evidence import records as evidence_records
+    from ..painting import calibration_records, contamination_records
+
+    evidence_request = reader.request(evidence_records, "evidence", contig)
+    reader.require_receipt(evidence_request, contig)
+    evidence = evidence_records.load_dense(file, counts=True, expected_identity=evidence_request.identity)
+    read_model = _read_model(reader, reader.manifest, contig, len(evidence.sample_ids))
+    _, contamination = contamination_records.decision(store, reader.manifest)
+    corrected_rows = tuple(int(i) for i in np.flatnonzero(np.asarray(contamination["flagged"], dtype=bool)))
+
+    site = records.site_miss(store, reader.manifest, contig)
+    overrides = records.site_class_overrides(
+        store, reader.manifest, contig, evidence, site, painting=painting, read_model=read_model,
+    )
+    if overrides is not None:
+        site = replace(site, override_sites=overrides[0], override_gl=overrides[1])
 
     run_contig(
         file,
@@ -139,7 +167,9 @@ def run(
         priors=_decode_priors(saved.payload),
         # the painting's emissions read the calibration's held-out redraw law (painting.tasks.run)
         emission_cohort=calibration_records.reference_law(store, reader.manifest, contig, evidence.loo_frequencies),
-        site_miss=records.site_miss(store, reader.manifest, contig),
+        site_miss=site,
+        read_model=read_model,
+        corrected_rows=corrected_rows,
     )
     return expected
 
@@ -172,8 +202,12 @@ def histogram_run(root: str, contig: str, resolved: ResolvedConfiguration, *, te
             evidence = required_dense_evidence(reader, contig)
             # the carrier masses read the painting's emission law (the calibration's held-out redraw law), as the refit
             cohort = calibration_records.reference_law(store, reader.manifest, contig, evidence.loo_frequencies)
+            site = records.site_miss(store, reader.manifest, contig)
+            overrides = records.site_class_overrides(store, reader.manifest, contig, evidence, site, painting=painting)
+            if overrides is not None:
+                site = replace(site, override_sites=overrides[0], override_gl=overrides[1])
             histogram = chromosome_histogram(painting, evidence, resolved.parameters.founder_refit,
-                                             records.site_miss(store, reader.manifest, contig), emission_cohort=cohort)
+                                             site, emission_cohort=cohort)
             publish(file, request.key, request.identity, dict(schema=records.SCHEMA, histogram=histogram))
     return request.identity
 
@@ -235,7 +269,7 @@ def miss_fit_run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -
     allele directions (its class and component shares), and each contig's hard sites with their signed rates and
     normalized loss weights."""
     from ...contracts.contigs import AnalysisContigs
-    from ...science.refit.miss import CLASSES, SiteProfiles, fit_site_classes, site_rates
+    from ...science.refit.miss import CLASSES, SiteProfiles, fit_site_classes, gated_site_classes, site_rates
     from ...science.shared.parameters import HOMOZYGOTE_MISS_FACTOR
     from ...store.protocol import resume
 
@@ -261,7 +295,11 @@ def miss_fit_run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -
                 keep = np.isin(profile.sites, sites)
                 # the hard sites' normalized loss weight in their direction (signed rate > 0: ALT loss)
                 held = np.where(values > 0.0, weight[keep, 0], weight[keep, 1])
-                rates[c] = dict(sites=sites, rates=values, positions=where[keep], weight=held)
+                class_sites, class_weights = gated_site_classes(profile, fit)
+                rates[c] = dict(
+                    sites=sites, rates=values, positions=where[keep], weight=held,
+                    class_sites=class_sites, class_weights=class_weights,
+                )
             grids = {name: getattr(profiles[0], name) if profiles else np.zeros(0)
                      for name in ("loss_grid", "conversion_grid", "misfit_grid", "balance_grid")}
             publish(store.run, request.key, request.identity, dict(

@@ -1,5 +1,63 @@
 # Changelog
 
+## 4.38.0 (10 December 2026)
+
+4.38 delivers six coordinated improvements across discovery, local selection, assembly, founder refit, and family phase — all strictly 0/1 (REF/ALT) swap equivariant, row-order invariant, and bounded at `O(K^3)` (no upstream feedback loops):
+
+- **Low-depth crossover & pedigree-consistent release (F-lowdepth, Front 4A).**
+  - `science/phase/switch_refine.py` adds exact `O(B S^2)` within-bin crossover localization (`AB_cap`, `O(N_parents B S)` topological wave memory, exact `G == 2` gauge coupling, bin-local orientation, and pre-release tie bridging) paired with fast strided per-component `cal_ref[sw >= 2]` pedigree-consistent release calibration inside `science/phase/{release,component}.py` and `stages/phase/tasks.py`.
+  - Separates switch-free stretches from crossover bins so low-depth (`d = 0, 1`) calls on switch-free stretches release safely at the shared `0.001` error budget without inflating genotype errors or adding upstream feedback loops.
+  - On the four sparse low-depth suite designs (`lowdepth` 1×, `core`, `longread`, `structure`), genotype release lifts from `6.8 / 71.8 / 61.5 / 54.4 %` in 4.37 to **`48.02 / 95.15 / 91.84 / 83.84 %`** (7.1× lift at 1×) at **`0.0197 / 0.0096 / 0.0051 / 0.0090 %`** real error (5×–20× below the `0.100 %` budget, with `2 / 0 / 1 / 2` switch errors).
+- **Simultaneous full-`K` quasi-Poisson founder read-yield channel (F-lowdepth / realistic reads, Front 4B).**
+  - `science/shared/yield_loss.py` and `science/refit/yield_loss.py` fit per-site founder read-yield scales jointly across all `K` founders (with uncarried-founder `ref_scale` handling, Jacobi sweeps, `REFIT_TIE_QUANTUM`, and posterior-mass counts) in `founder_refit` and pass the channel cleanly through `contracts/refit.py` and `stages/refit/` to `science/phase/allele_evidence.py`, `release.py`, and `component.py`.
+  - Catches founder-specific read loss, hemizygous deletion shadows, and collapsed-paralog depth distortions at release without penalizing clean sites, cutting sample genotype errors by **44 %–91 %** across realistic short-read, long-read, and clean low-depth WGS benchmarks.
+- **Gated `conversion` and `misfit` site-class overrides (Front 1A).**
+  - `science/refit/miss.py`, `science/shared/observation.py`, `science/refit/run.py`, `contracts/refit.py`, and stage consumers (`stages/refit/`, `stages/painting/repaint.py`, `stages/pedigree/`, `stages/phase/tasks.py`) propagate gated `conversion` and `misfit` site-class overrides downstream with log-weighted high-depth numerical stability and strict 0/1 swap symmetry.
+- **Discovery dropout-null shadow merge & `ContextFounders` dedup (Front 1B).**
+  - `science/discovery/shadows.py` and `science/discovery/search.py` detect and merge hemizygous deletion-shadow near-duplicate rows under a dropout null before local selection; `science/selection/{objective,release}.py` and `contracts/selection.py` deduplicate `ContextFounders` while taking the union of `members` and `context_witnessed` (preserving exact 0/1 swap symmetry).
+- **Cavity-zipper unmasking & single-carrier non-dropout gap refit (Front 2).**
+  - `science/assembly/alleles/{cavity,gap_refit}.py`, `stages/assembly/{gap_refit,final,tasks}.py`, and `science/selection/context_refit.py` identify wrong duplicated placeholders and contiguous chimeric stretches of established founders via an ordered-pair bin cavity HMM (`code = 2` panel-mean uncalled null, `O(N B (K+1)^2)` time and memory) using both raw `delta_own < -unmask_log_odds` and a negative within-block recombination mixture log Bayes factor `delta_mix < 0` (`rho_b = clip(1 - exp(-rate * span_b), 1e-6, 0.5)`, zero extra parameters, preventing runaway unmasking on wide sparse blocks).
+  - Unmasked single-carrier blocks release calls at `GAP_REFIT_POSTERIOR_THRESHOLD` only when single-carrier dominated and passing a strictly positive non-dropout LLR (`HET_over_HOM + OPP_HOM`, excluding `HOM_over_HET` deletion shadows); multi-block context refits retain witnessing on already-intact established single-carrier rows passing partner-posterior-intersected `HET_over_HOM` (or homozygous-over-het) checks so subsequent selection rounds never wipe recovered 1-carrier rows to empty.
+  - Appended rows enter the final exchange record (`donor = -1`) and rebind matching `release_alternatives` families preserving continuity cuts and content masks.
+- **Search calibration edge fixes (Front 3).**
+  - `science/shared/{calibration,parameters}.py` resolves the exact-tie argmax quantum, isotonic logit grid boundary near the release cut, and rare-allele `raw = 1 → cal = 0` edge flips noted in 4.36/4.37.
+- **Release benchmark against 4.37 (`K <= 12` local workstation scope: 5 standing simulated arms + 2 stress arms + full 22-contig real TroMau; `K = 30` scaling verified analytically and in synthetic unit tests).**
+  - **Founder count accuracy:** **43/43 simulated contigs exact `K`** across `famhsd`, `d3p_f0`, `adq`, `bc8`, `tc3`, and `f3c2`.
+  - **Standing 5-arm totals** (`famhsd`, `d3p_f0`, `adq`, `bc8`, `tc3`): founder allele errors `99,401 → 97,011` (**−2.4 %** vs 4.37, **−16.5 %** vs 4.36); sample genotype errors `119,997 → 114,779` (**−4.3 %** overall; excluding foreign-contamination `adq`: `27,190 → 15,403`, **−43.4 %**); phase switch errors **`229 (22 long) → 48 (24 long)`** (**−79.0 %**); correct Tier B parent edges **`471 → 473`** (**+2** net; extra edges `1 → 1`).
+  - **Fixes 4.37's `famhsd` `chr2:12–13 Mb` IBD-tile drop:** all 6/6 founders assemble cleanly across `11.5–13.5 Mb` with zero `T3` copy in row 2 (`chr2` errors `5,519 → 3,300`), restoring all 4 withheld Tier B parent edges (`94 → 98`, `0` false edges) and cutting `famhsd` switch errors **`173 → 4`** (**−97.7 %**, zero short switches).
+  - **Clean 2.5× low-depth (`bc8`):** genotype release `99.45 % → 99.75 %`, genotype errors `4,062 (0.0011 %) → 383 (0.0001 %)` (**−90.6 %**), switch errors `2 → 0`, pedigree `120/0f` exact.
+  - **Realistic short-read 1.57× stress (`k8_2x`, `c1`):** genotype error cut **−76.6 %** (`0.932 % → 0.218 %`) at `50.83 %` release, `95.97 %` phased, `0` long switches.
+- **TroMau real data (no truth; all 22 autosomes fresh).**
+  - All 22/22 autosomes assemble as single components; founder counts `{7: 3 (chr8, chr11, chr15), 8: 16, 9: 3 (chr7, chr10, chr14)}` (total 176); `gap refit` recovers `180` single-carrier blocks (`~30k` alleles) in ~40 s total wall time; `count_step_ambiguous_decisions` `1 → 0`.
+  - Tier B pedigree resolves **116/116 samples (`0` unresolved)**, releasing **72 parent edges** (**+2 / −0** vs 4.37, **+6 / −0** vs 4.35: `68` zero-, `24` one-, `24` two-observed-parent calls; `0/61` withheld by sibling guard; `0` DAG conflicts; both added edges are `F1 → F2` calls moving two F2 samples from 1 to 2 observed parents).
+  - Painted switches drop `11,899 → 11,187` (**−6.0 %**); heterozygotes phased rise **`96.40 % → 96.92 %`** (`95,988,113 / 99,039,939`, `+574,861` phased hets, `−14.5 %` unphased hets); phase sets drop `9,832 → 9,313` (**−5.3 %**); withheld joins drop `2,929 → 2,009` (**−31.4 %**); crossovers `883 → 948` over `72` meioses/chr (`1,593.2 cM`, `0` order breakpoints); `chr1` unobserved (`d = 0`) genotype release lifts **`26.89 % → 95.14 %`**.
+- **Known limits.**
+  - On `tc3` (`c1..c8`), 7 of 8 contigs cut founder errors by `62 %–78 %` (`c1`: `3,419 → 766`; `c1,c3..c8` total `5,266 → 1,348`), genotype errors drop **−50.7 %** (`7,940 → 3,912`), and switches drop **−56.3 %** (`32 → 14`); on `c2`, `assembly/l3` took a single `F1 ↔ F4` chimeric swap across a 2-block `F1 == F1` bridge (`b = 116..117`) inside the 80-block 1-carrier `F4` gap (`4,183 → 9,303`, withholding 2 of 124 Tier B edges: `124 → 122`), which `tail_exchange` cannot undo because no short read spans 50 kb across `b = 116..117`.
+  - At `1.57×` realistic short reads (`k8_2x`), downstream release cuts error by 76.6 % to `0.218 %`, still above `0.100 %` due to upstream founder-panel errors at `1.57×` that a downstream release stage cannot observe.
+  - Local workstation validation covered `K <= 12` benchmarks; `K = 16` / `K = 30` whole-run benchmarks await cluster availability (`K = 30` scaling verified in unit tests).
+- **Validation.** Full unified test suite `tests/run_suite.py`: **3,646 passed, 0 failed** across all 10 shared pipeline builds (including full REF/ALT `swap`, `equiv_resume`, `equiv_scatter`, `equiv_cores2`, `equiv_serial`). Documentation check: `54` pages, `0` errors, `0` warnings. Independent adversarial code reviews across all 6 fronts (and final release review): `0` BLOCKER, `0` MAJOR.
+
+### Standing designs against 4.37 (`K <= 12`)
+
+| Design | Founder allele errors | Sample genotype errors | Genotypes released (%) | Phased share (%) | Phase switch errors (long) | Correct parent edges (missing) |
+|---|---|---|---|---|---|---|
+| Clean long-read half-sib control (`famhsd`) | 5,781 → 5,022 | 11,016 → 9,033 | 99.46 → 99.37 | 99.75 → 99.88 | 173 (4) → 4 (4) | 94 (4) → 98 (0) |
+| Realistic long reads, structure, artefacts; no foreign (`d3p_f0`) | 74,098 → 72,884 | 4,172 → 2,075 | 98.86 → 98.77 | 99.61 → 99.69 | 10 (6) → 11 (6) | 98 (0) → 98 (0) |
+| Long reads with 1 % foreign reads, QC on (`adq`) | 9,472 → 7,839 | 92,807 → 99,376 | 95.58 → 95.89 | 97.13 → 97.34 | 12 (12) → 19 (14) | 35 (63) → 35 (63) |
+| Clean short-read backcross control (`bc8`) | 601 → 615 | 4,062 → 383 | 99.45 → 99.75 | 98.86 → 98.88 | 2 (0) → 0 (0) | 120 (0) → 120 (0) |
+| Realistic short-read TroMau-like cross, seed 3 (`tc3`) | 9,449 → 10,651 | 7,940 → 3,912 | 98.13 → 98.26 | 99.94 → 99.92 | 32 (0) → 14 (0) | 124 (0) → 122 (2) |
+
+### Stress & sparse low-depth designs against 4.37 (`K <= 12`)
+
+| Design | Contigs exact `K` | Founder allele errors | Sample genotype errors (rate) | Genotypes released (%) | Phased share (%) | Phase switch errors (long) |
+|---|---:|---|---|---|---|---|
+| Realistic short-read low-material F3, seed 2 (`f3c2`) | 3/3 (6/6) | 133,990 → 132,903 | 7,751 (0.0140 %) → 4,318 (0.0078 %) | 98.29 → 98.38 | 99.90 → 99.93 | 11 (1) → 4 (1) |
+| Realistic short-read 1.57× stress (`k8_2x`, `c1`) | `c1` | 8,712 | 5,602 (0.932 % → 0.218 %) | ~45 → 50.83 | 95.97 | 32 (0) |
+| Suite sparse 1× (`lowdepth`, 4 chrs) | 4/4 | — | 91 (0.0197 %) | 6.8 → 48.02 | 72.9 → 76.05 | 2 |
+| Suite sparse control (`core`, 6 chrs) | 6/6 | — | 131 (0.0096 %) | 71.8 → 95.15 | 98.24 | 0 |
+| Suite sparse long-read (`longread`, 4 chrs) | 4/4 | — | 45 (0.0051 %) | 61.5 → 91.84 | 92.13 | 1 |
+| Suite sparse structured (`structure`, 4 chrs) | 4/4 | — | 47 (0.0090 %) | 54.4 → 83.84 | 86.07 | 2 |
+
 ## 4.37.0 (9 December 2026)
 
 4.37 replaces assembly's effective-carrier founder count rule with discovery's two-part path code (`AJ30`) paired with a copying-model founder gate (`AJ37`), removing the declared count constants (`min_effective_carriers`, `min_carrier_gap`):

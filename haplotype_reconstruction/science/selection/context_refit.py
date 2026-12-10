@@ -18,7 +18,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from numba import get_num_threads, prange, types
+from numba import prange, types
 
 from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.panels import ComponentPanel, LocalPanel
@@ -30,8 +30,16 @@ from ..assembly.api import (
     INFO_FIELDS,
     INFO_MULTIMODAL,
     SETTING_HALF_BAND,
+    GapRefitParameters,
     SitePosteriorParameters,
+    cavity_carrier_weights as _carrier_weights,
+    cavity_carrier_weights_lanes as _carrier_weights_lanes,
+    cavity_emission_grid as _emission_grid,
+    cavity_workspace_bytes,
+    cavity_zipper_unmask,
     guard_withholds,
+    local_row_multiplicity,
+    single_carrier_block_calls,
     site_release_marginals,
     summarize_sites,
 )
@@ -52,251 +60,16 @@ __all__ = [
     "RefitFinished",
 ]
 
-RefitReport = dict[str, int | float | dict[int, int]]
+RefitReport = dict[str, int | float | dict[int, int] | list[tuple[int, int]]]
 RefitOutputs = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, RefitReport, np.ndarray]
 RefitFinished = tuple[int, list[ContextProposal], int, int, int, int, RefitReport]
-
-
-# Per site, a copy state's allele probability is 0 or 1 (a called founder), the site's panel-call frequency (an
-# uncalled founder) or the cell's cohort ALT frequency (the background state, a copy no founder explains: the
-# unexplained copy's law, science.shared.misfit): codes 0, 1, 2, 3. The emission term of a state pair depends only
-# on its unordered code pair, terms 0-9 for (0, 0), (0, 1), (0, 2), (0, 3), (1, 1), (1, 2), (1, 3), (2, 2), (2, 3),
-# (3, 3), or, for a founder paired with itself (both copies one founder), on its code: terms 10, 11, 12. Two
-# background copies, term 9, draw the cohort genotype itself.
-_EMISSION_TERMS = 13
-_TERM_LOW = (0, 0, 0, 0, 1, 1, 1, 2, 2, 3)
-_TERM_HIGH = (0, 1, 2, 3, 1, 2, 3, 2, 3, 3)
-_CODE_PAIR_TERM = (0, 1, 2, 3, 1, 4, 5, 6, 2, 5, 7, 8, 3, 6, 8, 9)
-_SELF_TERM = 10
-_BACKGROUND_PAIR_TERM = 9
-
-
-@kernel(overloads=((types.int64, types.float64, types.float64),), cache=True, inline="always", nogil=True)
-def _code_probability(code, uncalled, unexplained):
-    return unexplained if code == 3 else (uncalled if code == 2 else float(code))
-
-
-@kernel(
-    overloads=tuple(
-        (
-            types.Array(types.int8, 2, "C", readonly=frozen),
-            types.Array(types.float64, 3, "C", readonly=False),
-            types.Array(types.boolean, 2, "C", readonly=False),
-            types.Array(types.float64, 3, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=frozen),
-            types.Array(types.int64, 1, "C", readonly=frozen),
-        )
-        for frozen in (False, True)
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
-def _emission_grid(h, gl, observed, cohort, starts, stops):
-    """Per sample and bin, the summed log emission of every copy-state pair (sites added in
-    ascending order); the per-site ALT frequency of an uncalled founder allele, (1 + called ALT) / (2 + called).
-    ``gl`` are the component's mixed likelihoods (the run's outlier rate against the cohort law,
-    science.shared.observation), so a copy-state pair's site term is log[(1 - eps) P + eps B] up to the cell's own
-    constant (the row's sum). ``cohort`` float64[N, L, 2]: the cells' cohort homozygote shares (q0, q2), the law of
-    the background state: one background copy is ALT with q2 + q1 / 2, two draw the genotype (q0, q1, q2)."""
-    n, length, _ = gl.shape
-    k = len(h)
-    s = k + 1
-    emission = np.zeros((n, len(starts), s, s))
-    background = np.empty(length)
-    informative = np.empty(length, dtype=np.bool_)
-    code = np.empty((s, length), dtype=np.int64)
-    for site in range(length):
-        called = 0
-        alt = 0
-        for i in range(k):
-            if h[i, site] >= 0:
-                called += 1
-                alt += h[i, site]
-                code[i, site] = h[i, site]
-            else:
-                code[i, site] = 2
-        code[k, site] = 3
-        background[site] = (1.0 + alt) / (2.0 + called)
-        informative[site] = called > 0
-    width = 0
-    for b in range(len(starts)):
-        width = max(width, stops[b] - starts[b])
-    pair_term = np.array(_CODE_PAIR_TERM)
-    for sample in prange(n):
-        terms = np.empty((width, _EMISSION_TERMS))
-        for b in range(len(starts)):
-            start, stop = starts[b], stops[b]
-            for site in range(start, stop):
-                if not observed[sample, site] or not informative[site]:
-                    continue
-                e = gl[sample, site]
-                total = e.sum()
-                q0 = cohort[sample, site, 0]
-                q2 = cohort[sample, site, 1]
-                q1 = max(0.0, 1.0 - q0 - q2)
-                unexplained = q2 + 0.5 * q1
-                for term in range(_EMISSION_TERMS):
-                    if term == _BACKGROUND_PAIR_TERM:
-                        p0 = q0
-                        p1 = q1
-                        p2 = q2
-                    elif term < _SELF_TERM:
-                        # Symmetric in the two copies (IEEE products commute).
-                        qi = _code_probability(_TERM_LOW[term], background[site], unexplained)
-                        qj = _code_probability(_TERM_HIGH[term], background[site], unexplained)
-                        p0 = (1 - qi) * (1 - qj)
-                        p2 = qi * qj
-                        p1 = 1 - p0 - p2
-                    else:
-                        qi = _code_probability(term - _SELF_TERM, background[site], unexplained)
-                        p0 = 1 - qi
-                        p1 = 0.0
-                        p2 = qi
-                    likelihood = (e[0] * p0 + e[1] * p1 + e[2] * p2) / total if total > 0 else 1 / 3
-                    terms[site - start, term] = np.log(likelihood)
-            for i in range(s):
-                for j in range(i, s):
-                    value = 0.0
-                    for site in range(start, stop):
-                        if not observed[sample, site] or not informative[site]:
-                            continue
-                        if i == j and i < k:
-                            term = _SELF_TERM + code[i, site]
-                        else:
-                            term = pair_term[4 * code[i, site] + code[j, site]]
-                        value += terms[site - start, term]
-                    emission[sample, b, i, j] = value
-                    emission[sample, b, j, i] = value
-    return emission, background
-
-
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
-def _redraw_forward(x, pi, r):
-    s = len(pi)
-    out = np.empty_like(x)
-    row = x.sum(axis=1)
-    col = x.sum(axis=0)
-    total = x.sum()
-    for i in range(s):
-        for j in range(s):
-            out[i, j] = (
-                (1 - r) ** 2 * x[i, j] + r * (1 - r) * (row[i] * pi[j] + pi[i] * col[j]) + r * r * pi[i] * pi[j] * total
-            )
-    return out
-
-
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
-def _redraw_backward(x, pi, r):
-    s = len(pi)
-    out = np.empty_like(x)
-    row = x @ pi
-    col = pi @ x
-    total = pi @ row
-    for i in range(s):
-        for j in range(s):
-            out[i, j] = (1 - r) ** 2 * x[i, j] + r * (1 - r) * (row[i] + col[j]) + r * r * total
-    return out
-
-
-@kernel(
-    overloads=tuple(
-        (
-            types.Array(types.float64, 4, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=frozen),
-            types.float64,
-            types.float64,
-            types.float64,
-            types.int64,
-        )
-        for frozen in (False, True)
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
-def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes):
-    """Per sample and bin, the normalised cavity weights (bin emission excluded) of the ordered
-    state pairs (forward-backward over bins, each step normalised), written over ``weights``,
-    which holds the summed log emissions on entry (a sample's are read before its cavity weights
-    replace them, so one (N, B, S, S) array serves both). Returns per sample and bin the MAP
-    number of background copies (0, 1, 2): the smallest count among state pairs whose posterior
-    weight is within ``count_band`` times the largest weight (the conservative side)."""
-    n, bins, s, _ = weights.shape
-    pi = np.full(s, (1 - background_mass) / (s - 1))
-    pi[-1] = background_mass
-    slots = np.empty((n, bins), dtype=np.int8)
-    active = min(n, max(1, lanes))
-    for lane in prange(active):
-        predicted = np.empty((bins, s, s))
-        e_b = np.empty((s, s))
-        for sample in range(lane, n, active):
-            x = np.outer(pi, pi)
-            for b in range(bins):
-                if b:
-                    x = _redraw_forward(x, pi, -np.expm1(-(rate * intervals_morgans[b - 1])))
-                predicted[b] = x
-                e_b[:, :] = np.exp(weights[sample, b] - np.max(weights[sample, b]))
-                weights[sample, b] = e_b
-                x = x * e_b
-                x /= x.sum()
-            beta = np.ones((s, s))
-            for b in range(bins - 1, -1, -1):
-                e_b[:, :] = weights[sample, b]
-                w = predicted[b] * beta
-                w /= w.sum()
-                weights[sample, b] = w
-                w = w * e_b
-                w /= w.sum()
-                best = w[0, 0]
-                for i in range(s):
-                    for j in range(s):
-                        if w[i, j] > best:
-                            best = w[i, j]
-                floor = best - count_band * best
-                count = 2
-                for i in range(s):
-                    for j in range(s):
-                        if w[i, j] >= floor:
-                            value = (1 if i == s - 1 else 0) + (1 if j == s - 1 else 0)
-                            if value < count:
-                                count = value
-                slots[sample, b] = count
-                if b:
-                    beta = _redraw_backward(beta * e_b, pi, -np.expm1(-(rate * intervals_morgans[b - 1])))
-                    beta /= beta.sum()
-    return slots
-
-
-def _carrier_weights(weights, intervals_morgans, rate, background_mass, count_band):
-    lanes = min(int(weights.shape[0]), max(1, int(get_num_threads())))
-    return _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes)
 
 
 @kernel(
     overloads=(
         (
             types.Array(types.int8, 2, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.float64, 3, "C", readonly=False),
@@ -322,6 +95,7 @@ def _refit_sites(
     result,
     probabilities,
     supporters,
+    shells,
     gl,
     observed,
     cavity,
@@ -349,6 +123,7 @@ def _refit_sites(
         )
         probabilities[:, site] = q
         supporters[:, site] = np.maximum(count, mass)
+        shells[:, site - start] = shell
         site_info[:, site] = info
         site_boundary[site] = boundary
         site_bands[0, site] = inside
@@ -406,16 +181,10 @@ def _combine_duplicates(posterior, support, inverse, count):
 
 def refit_task_bytes(samples: int, sites: int, blocks: int, founders: int, threads: int = 1) -> int:
     """Planned peak additional bytes of one component refit: its sites' GL and mask slices,
-    the (N, B, S, S) emission / cavity array, each active thread's reused (B, S, S) forward
+    the (N, B, S, S) emission and cavity arrays, each active thread's reused (B, S, S) forward
     buffer, the refitted arrays and the site-posterior work (S = founders + 1). Worker startup and
     retained private memory are held separately for the pool lifetime."""
-    s = int(founders) + 1
-    active = min(int(samples), max(1, int(threads)))
-    slices = int(samples) * int(sites) * (3 * 8 + 1)
-    grid = 8 * int(samples) * int(blocks) * s * s
-    scratch = 8 * int(blocks) * s * s * active
-    outputs = 3 * 8 * int(founders) * int(sites)
-    return slices + grid + scratch + outputs
+    return cavity_workspace_bytes(samples, sites, blocks, founders, threads)
 
 
 def refit_component(
@@ -434,10 +203,12 @@ def refit_component(
     reverse: bool,
     census_sink: CensusSink | None = None,
     claim_threads: Callable[[], object] = lambda: None,
+    gap_parameters: GapRefitParameters = GapRefitParameters(),
 ) -> RefitOutputs:
     """(refitted calls, ALT posterior, carrier support, per-bin MAP background-copy counts
     (N, B), site-posterior report, released) of one component's founders ``h`` over its blocks' sites; the refitted
-    calls are the refit's releases where it released (``released``, bool) and ``h`` elsewhere.
+    calls are the refit's releases where it released (``released``, bool) and ``h`` elsewhere (except cells unmasked
+    by cavity-zipper gap refit, which remain -1 unless released by the 1-carrier non-dropout gate).
     ``cohort`` float[N, L, 2]: the cells' cohort homozygote shares in the coding of ``gl``, the law of the
     background state (a copy no founder explains; science.shared.misfit); None = the uniform allele law.
     ``census_key``: the component's key for the valley census of its carrier probabilities near
@@ -445,9 +216,58 @@ def refit_component(
     CPU share is re-read there; results do not depend on it)."""
     claim_threads()
     law = cohort_law(cohort, gl.shape[:2])
-    cavity, _uncalled = _emission_grid(h, gl, observed, law, starts, stops)
-    claim_threads()
-    slots = _carrier_weights(cavity, intervals_morgans, float(rate), float(unknown_mass), BACKGROUND_COUNT_BAND)
+    mult = local_row_multiplicity(h, starts, stops)
+    if gl.shape[0] > 0 and len(starts) >= 2 and len(h) >= 2 and np.any(mult >= 2):
+        unmask = cavity_zipper_unmask(
+            h,
+            mult,
+            gl,
+            observed,
+            law,
+            starts,
+            stops,
+            intervals_morgans,
+            float(rate),
+            float(unknown_mass),
+            gap_parameters,
+            return_cavity=True,
+            claim_threads=claim_threads,
+        )
+        unmasked = unmask.unmasked
+        carrier_mass = unmask.carrier_mass
+        assert unmask.cavity is not None and unmask.slots is not None
+        cavity = unmask.cavity
+        slots = unmask.slots
+    else:
+        cavity, _uncalled = _emission_grid(h, gl, observed, law, starts, stops)
+        claim_threads()
+        slots = _carrier_weights(cavity, intervals_morgans, float(rate), float(unknown_mass), BACKGROUND_COUNT_BAND)
+        unmasked = np.zeros((len(h), len(starts)), dtype=np.bool_)
+        k_rows = len(h)
+        if gl.shape[0] > 0 and k_rows > 0 and len(starts) > 0:
+            carried_all = (
+                cavity[:, :, :k_rows, :].sum(axis=3)
+                + cavity[:, :, :, :k_rows].sum(axis=2)
+                - np.diagonal(cavity, axis1=2, axis2=3)[:, :, :k_rows]
+            )
+            carrier_mass = np.ascontiguousarray(carried_all.sum(axis=0).T, dtype=np.float64)
+        else:
+            carrier_mass = np.zeros((k_rows, len(starts)), dtype=np.float64)
+    established = np.any((~unmasked) & (carrier_mass >= float(gap_parameters.established_carriers)), axis=1)
+    single_min = float(gap_parameters.single_carrier_min_mass)
+    single_max = float(gap_parameters.single_carrier_max_mass)
+    intact_1c = (
+        established[:, None]
+        & (~unmasked)
+        & (carrier_mass >= single_min)
+        & (carrier_mass <= single_max)
+    )
+    if len(starts) < 2 or gl.shape[0] == 0:
+        intact_1c[:, :] = False
+    else:
+        for b in np.flatnonzero(np.any(intact_1c, axis=0)):
+            lo_b, hi_b = int(starts[b]), int(stops[b])
+            intact_1c[:, b] &= np.any(h[:, lo_b:hi_b] >= 0, axis=1)
     if census_key is not None and census_enabled(census_sink):
         k = len(h)
         carried = (
@@ -466,23 +286,28 @@ def refit_component(
     result = np.full(h.shape, -1, dtype=h.dtype)
     probabilities = np.full(h.shape, 0.5)
     supporters = np.zeros(h.shape)
+    max_width = int(np.max(stops - starts)) if len(starts) else 0
+    shells = np.zeros((len(h), max(1, max_width)), dtype=np.float64)
     site_info = np.zeros((INFO_FIELDS, h.shape[1]), np.int64)
     site_boundary = np.zeros(h.shape[1])
     site_withheld = np.zeros(h.shape[1], np.int64)
     site_bands = np.zeros((2, h.shape[1]), np.int64)
     settings = SitePosteriorParameters().vector(reverse)
+    recovered_blocks = 0
     for b in range(len(starts)):
         claim_threads()
+        lo, hi = int(starts[b]), int(stops[b])
         _refit_sites(
             result,
             probabilities,
             supporters,
+            shells,
             gl,
             observed,
             cavity[:, b],
             law,
-            starts[b],
-            stops[b],
+            lo,
+            hi,
             float(config.posterior_threshold),
             float(config.min_support),
             site_info,
@@ -491,11 +316,52 @@ def refit_component(
             site_bands,
             settings,
         )
+        if np.any(unmasked[:, b]) or np.any(intact_1c[:, b]):
+            unm_blk = unmasked[:, b]
+            intact_blk = intact_1c[:, b]
+            multi_blk = site_info[INFO_MULTIMODAL, lo:hi] != 0
+            blk_calls, blk_passed, _blk_nd, _blk_cnt = single_carrier_block_calls(
+                h[:, lo:hi],
+                unm_blk,
+                gl[:, lo:hi],
+                observed[:, lo:hi],
+                np.ascontiguousarray(cavity[:, b], dtype=np.float64),
+                probabilities[:, lo:hi],
+                shells[:, : hi - lo],
+                multi_blk,
+                settings,
+                gap_parameters,
+                posterior_threshold=float(config.posterior_threshold),
+                intact_blk=intact_blk,
+            )
+            for r in np.flatnonzero(unm_blk):
+                # Preserve _refit_sites multi-carrier calls above the 0/1-carrier regime while keeping
+                # (r, b) in unmasked so withheld sites never fall back to the chimeric duplicate template.
+                if float(carrier_mass[r, b]) <= single_max:
+                    result[r, lo:hi] = blk_calls[r]
+                    if blk_passed[r]:
+                        recovered_blocks += 1
+            for r in np.flatnonzero(intact_blk):
+                if blk_passed[r]:
+                    # Keep established intact single-carrier rows witnessed across selection rounds
+                    # without overwriting any multi-carrier site calls released by _refit_sites.
+                    fill_mask = (result[r, lo:hi] < 0) & (blk_calls[r] >= 0)
+                    result[r, lo:hi] = np.where(fill_mask, blk_calls[r], result[r, lo:hi])
     released = result >= 0
-    result = np.where(released, result, h).astype(h.dtype)
-    report = summarize_sites(site_info, site_boundary, site_withheld)
+    if np.any(unmasked):
+        masked_sites = np.zeros(h.shape, dtype=np.bool_)
+        for b in np.flatnonzero(np.any(unmasked, axis=0)):
+            masked_sites[unmasked[:, b], int(starts[b]) : int(stops[b])] = True
+        result = np.where(released, result, np.where(masked_sites, -1, h)).astype(h.dtype)
+    else:
+        result = np.where(released, result, h).astype(h.dtype)
+    report: RefitReport = summarize_sites(site_info, site_boundary, site_withheld)
     report["half_band_sites"] = int(np.count_nonzero(site_bands[0]))
     report["support_band_sites"] = int(np.count_nonzero(site_bands[1]))
+    if np.any(unmasked):
+        report["gap_refit_unmasked_blocks"] = int(np.count_nonzero(unmasked))
+        report["gap_refit_recovered_blocks"] = int(recovered_blocks)
+        report["_gap_refit_unmasked"] = [(int(r), int(b)) for r, b in np.argwhere(unmasked)]
     return result, probabilities, supporters, slots, report, released
 
 
@@ -531,7 +397,8 @@ def finish_component(task: ContextRefitTask, outputs: RefitOutputs, observed: np
     """Finish one component into its member blocks without scheduling or evidence I/O.
 
     observed is bool[N,L_component]. The refit owns outputs and this function fills
-    its withheld calls from the released template. Input task arrays are unchanged.
+    its withheld calls from the released template (excluding cells unmasked by cavity-zipper
+    gap refit, which must not fall back to chimeric duplicates). Input task arrays are unchanged.
     Returns the component index, block proposals, changed/fill/site/founder counts,
     and the site-posterior report. Duplicate inference rows use consensus calls; local duplicates sum support.
     """
@@ -539,8 +406,16 @@ def finish_component(task: ContextRefitTask, outputs: RefitOutputs, observed: np
     template = task.template
     block_ids, starts, stops, carriers = task.block_ids, task.starts, task.stops, task.carriers
     index = task.index
-    # A withheld allele keeps the component's published (completion-filled) call.
-    fallback = (result < 0) & (template >= 0)
+    unmasked_pairs = report.get("_gap_refit_unmasked")
+    if unmasked_pairs:
+        report = {key: value for key, value in report.items() if key != "_gap_refit_unmasked"}
+        masked_sites = np.zeros(result.shape, dtype=np.bool_)
+        for r, b in unmasked_pairs:
+            masked_sites[int(r), int(starts[int(b)]) : int(stops[int(b)])] = True
+        fallback = (result < 0) & (template >= 0) & (~masked_sites)
+    else:
+        # A withheld allele keeps the component's published (completion-filled) call.
+        fallback = (result < 0) & (template >= 0)
     result[fallback] = template[fallback]
     changes = int(((result >= 0) & (template >= 0) & (result != template)).sum())
     fills = int(((result >= 0) & (template < 0)).sum())

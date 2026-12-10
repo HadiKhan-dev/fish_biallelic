@@ -9,7 +9,9 @@ from numpy.testing import assert_allclose, assert_array_equal
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.selection import ContextProposal
 from haplotype_reconstruction.science.selection import context_refit, run
+from haplotype_reconstruction.science.selection.objective import ContextFounders
 from haplotype_reconstruction.science.selection.parameters import ContextRefitParameters, SelectionParameters
+from haplotype_reconstruction.science.selection.release import context_witnessed
 from tests.methods.painting import _builders as painting
 
 
@@ -38,6 +40,8 @@ def test_selection_schedules_three_rounds_and_passes_only_current_context_witnes
     assert third.founders is None and third.witness is None
     assert_array_equal(second.founders, [[0, 1], [0, 1]])
     assert_array_equal(second.witness, [[True, False], [True, False]])
+    ctx = ContextFounders(second.founders)
+    assert len(ctx) == 1 and ctx.source.tolist() == [0]
     assert_array_equal(third.proposals[-1], [[0, 1]])
 
 
@@ -148,3 +152,57 @@ def test_finished_context_uses_fallback_and_combines_support_posterior_and_multi
     # Duplicate rows use the support-weighted mean and fall back to the ordinary mean at zero support.
     assert_allclose(first.support, [[4.0, 0.0]], rtol=0, atol=1e-10)
     assert_allclose(first.posterior_alt, [[0.25, 0.8]], rtol=0, atol=1e-10)
+
+
+@pytest.mark.method_unit("ls22", "ls28")
+def test_context_witnessed_unions_duplicate_kept_rows_under_permutation_and_swap():
+    """Two full-block context founders differing only at a non-kept site stay distinct in
+    finish_component, then collapse into one claimer after slicing [:, kept] in ContextFounders;
+    context_witnessed must OR-combine witness masks across all merged members so rescue is
+    strictly invariant to row permutation and 0/1 REF/ALT swap."""
+    positions = np.array([10, 20, 30, 40])
+    panels = (SimpleNamespace(positions=positions, block=5, sites=4),)
+    raw_h = np.array([[0, 1, 0, 0], [0, 1, 0, 1]], dtype=np.int8)
+    kept = np.array([True, True, True, False], dtype=bool)
+    witnessed_raw = np.array([[True, False, False, True], [False, True, True, True]], dtype=bool)
+    observed = np.ones((3, 4), dtype=bool)
+    map_ = ChromosomeGeneticMap("c1", default_rate_cm_per_mb=2)
+    support_base = np.full(raw_h.shape, 3.0)
+    slots = np.zeros((3, 1), dtype=np.int8)
+
+    def run_case(order: list[int], *, swap_alleles: bool, search_reversed: bool) -> np.ndarray:
+        h_in = (1 - raw_h[order]).astype(np.int8) if swap_alleles else raw_h[order].copy()
+        w_in = witnessed_raw[order].copy()
+        comp = painting.make_panel(h_in.tolist(), positions=positions, offsets=(0,), released=h_in.tolist())
+        (task,), skipped = context_refit.refit_tasks(
+            panels, (comp,), observed, positions, map_, SelectionParameters(),
+            unknown_mass=0.01, search_alleles_reversed=search_reversed,
+        )
+        assert skipped == 0 and len(task.h) == 2
+        # Align refit outputs with task.h's canonical row order (in the search allele frame).
+        search_h = (1 - h_in) if search_reversed else h_in
+        perm = [next(i for i, row in enumerate(search_h) if np.array_equal(row, target)) for target in task.h]
+        result = task.h.copy()
+        q = np.where(result == 1, 0.99, 0.01)
+        sup = support_base[order][perm]
+        wit = w_in[perm]
+        _, proposals, _, _, _, _, _ = context_refit.finish_component(
+            task, (result, q, sup, slots, {"sites": 4}, wit), observed
+        )
+        (proposal,) = proposals
+        assert proposal.founders is not None and proposal.founder_witness is not None
+        founders_kept = np.ascontiguousarray(proposal.founders[:, kept], dtype=np.int64)
+        witness_kept = np.ascontiguousarray(proposal.founder_witness[:, kept], dtype=bool)
+        assert founders_kept.shape == (2, 3)
+        ctx = ContextFounders(founders_kept)
+        assert len(ctx) == 1 and [m.tolist() for m in ctx.members] == [[0, 1]]
+        panel_kept = (1 - raw_h[:1, kept]) if swap_alleles else raw_h[:1, kept]
+        return context_witnessed(panel_kept.astype(np.int64), ctx, witness_kept)
+
+    expected = np.array([[True, True, True]], dtype=bool)
+    for order in ([0, 1], [1, 0]):
+        for swap_alleles in (False, True):
+            for search_reversed in (False, True):
+                got = run_case(order, swap_alleles=swap_alleles, search_reversed=search_reversed)
+                assert_array_equal(got, expected)
+

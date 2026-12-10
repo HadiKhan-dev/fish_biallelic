@@ -1,0 +1,1097 @@
+"""Ordered per-founder read-yield likelihood kernels and sparse state-yield helpers (FR10).
+
+When a founder haplotype has depressed local read yield rho_f < 1 relative to intact founders
+(for example from a hemizygous deletion or haplotype-local alignment bias), reads from a
+heterozygous carrier of ordered founder pair (x, y) no longer arrive with balanced 1:1
+haplotype representation:
+
+    (x = ALT, y = REF):  w_10 = (rho_x * b_alt) / (rho_x * b_alt + rho_y * b_ref)
+    (x = REF, y = ALT):  w_01 = (rho_y * b_alt) / (rho_y * b_alt + rho_x * b_ref)
+
+where (b_alt, b_ref) is the sample's pre-error library allele balance inverted from its deployed
+read model (error e_n, heterozygote ALT mean h_n = e_n + (1 - 2 e_n) b_alt). At equal yields
+rho_x == rho_y, w_10 = w_01 = b_alt and the ordered heterozygote probabilities equal h_n
+identically, maintaining continuity with the standard unordered genotype likelihoods.
+
+All kernels omit the common binomial coefficient log C(ref + alt, alt) (which cancels
+identically across g00, g01, g10, g11 upon normalization), hoist per-sample log error and
+per-(sample, site) homozygote / Beta-Binomial depth terms, and are strictly equivariant under
+swapping REF and ALT.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+from numba import prange, types
+from numpy.typing import NDArray
+
+from ...core.kernels import bounded_team, kernel
+from .cohort import gather_laws
+from .observation import misread_ordered, misread_unordered
+from .parameters import YIELD_DIFF_TOLERANCE, YIELD_LOG_FLOOR
+
+__all__ = [
+    "StateYieldTable",
+    "PhaseYieldContext",
+    "library_allele_balance",
+    "sample_read_scalars",
+    "betabinom_log_pq",
+    "ordered_yield_gl_hoisted",
+    "ordered_yield_gl",
+    "ordered_yield_mixed_logs",
+    "build_state_yield_table",
+    "patch_allele_evidence_yield",
+    "sample_yield_carrier_terms",
+    "patch_site_posteriors_yield",
+]
+
+_F = types.float64
+_I64 = types.int64
+_PROB_FLOOR = 1e-12
+_DENOM_FLOOR = 1e-30
+_INV_TOL = 1e-12
+
+
+def _ro(dtype, ndim: int):
+    return types.Array(dtype, ndim, "C", readonly=True, aligned=True)
+
+
+def _rw(dtype, ndim: int):
+    return types.Array(dtype, ndim, "C", readonly=False, aligned=True)
+
+
+def _frozen(array: np.ndarray, dtype) -> np.ndarray:
+    arr = np.ascontiguousarray(array, dtype=dtype)
+    view = arr.view()
+    view.flags.writeable = False
+    return view
+
+
+@kernel(overloads=((_F, _F),), cache=True, inline="always", nogil=True)
+def library_allele_balance(error, het):
+    """Invert pre-error library allele balance (b_alt, b_ref) from (error, het) with exact 0/1 swap symmetry.
+
+    Under REF <-> ALT swap (het -> 1 - het, error unchanged), (b_alt, b_ref) swaps to (b_ref, b_alt).
+    """
+    span = 1.0 - 2.0 * error
+    if span <= _PROB_FLOOR:
+        return 0.5, 0.5
+    b_alt = (het - error) / span
+    b_ref = ((1.0 - het) - error) / span
+    if b_alt <= 0.0:
+        return 0.0, 1.0
+    if b_ref <= 0.0:
+        return 1.0, 0.0
+    return b_alt, b_ref
+
+
+@kernel(overloads=((_I64, _I64, _F, _F, _F, _F, _F),), cache=True, inline="always", nogil=True)
+def betabinom_log_pq(alt, ref, p, q, inv, conc, bb_depth):
+    """Log Beta-Binomial(alt; alt+ref, p*conc, q*conc) or Binomial(alt; alt+ref, p) without log C(dp, alt).
+
+    ``conc = 1.0 / inv`` and ``bb_depth = lgamma(conc) - lgamma(alt + ref + conc)`` are hoisted per
+    (sample, site). Strictly symmetric under ``(alt <-> ref, p <-> q)``.
+    """
+    if p < _PROB_FLOOR:
+        p = _PROB_FLOOR
+        q = 1.0 - _PROB_FLOOR
+    elif q < _PROB_FLOOR:
+        q = _PROB_FLOOR
+        p = 1.0 - _PROB_FLOOR
+    if inv <= _INV_TOL:
+        return alt * math.log(p) + ref * math.log(q)
+    a = p * conc
+    b = q * conc
+    return (math.lgamma(alt + a) - math.lgamma(a)) + (math.lgamma(ref + b) - math.lgamma(b)) + bb_depth
+
+
+@kernel(
+    overloads=((_I64, _I64, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F),),
+    cache=True,
+    inline="always",
+    nogil=True,
+)
+def ordered_yield_gl_hoisted(ref, alt, e_n, b_alt, b_ref, inv, conc, l00, l11, bb_depth, rx, ry, m0, m2):
+    """Normalized 4-state ordered likelihoods (g00, g01, g10, g11) for carrier pair (x, y) using hoisted scalars.
+
+    States (u, v) = (allele on x, allele on y): 00 = hom-REF, 01 = (x=REF, y=ALT), 10 = (x=ALT, y=REF),
+    11 = hom-ALT. Normalized on the unordered scale g00 + 0.5*(g01 + g10) + g11 = 1, then mixed with
+    optional directional allele-loss rates (m0: ALT loss, m2: REF loss). Strictly 0/1-swap equivariant:
+    ``(ref <-> alt, b_alt <-> b_ref, l00 <-> l11, m0 <-> m2)`` swaps ``(g00 <-> g11, g01 <-> g10)``.
+    """
+    if ref + alt <= 0:
+        return 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0
+
+    # (1, 0): x carries ALT (weight rx * b_alt), y carries REF (weight ry * b_ref)
+    ax10 = rx * b_alt
+    ry10 = ry * b_ref
+    den10 = ax10 + ry10
+    if den10 > _DENOM_FLOOR:
+        w10 = ax10 / den10
+        v10 = ry10 / den10
+    else:
+        w10 = b_alt
+        v10 = b_ref
+    one_me = 1.0 - e_n
+    p10 = w10 * one_me + v10 * e_n
+    q10 = v10 * one_me + w10 * e_n
+
+    # (0, 1): x carries REF (weight rx * b_ref), y carries ALT (weight ry * b_alt)
+    ay01 = ry * b_alt
+    rx01 = rx * b_ref
+    den01 = ay01 + rx01
+    if den01 > _DENOM_FLOOR:
+        w01 = ay01 / den01
+        v01 = rx01 / den01
+    else:
+        w01 = b_alt
+        v01 = b_ref
+    p01 = w01 * one_me + v01 * e_n
+    q01 = v01 * one_me + w01 * e_n
+
+    l10 = betabinom_log_pq(alt, ref, p10, q10, inv, conc, bb_depth)
+    l01 = betabinom_log_pq(alt, ref, p01, q01, inv, conc, bb_depth)
+
+    top = l00 if l00 >= l11 else l11
+    if l10 > top:
+        top = l10
+    if l01 > top:
+        top = l01
+    g00 = math.exp(l00 - top)
+    g11 = math.exp(l11 - top)
+    g10 = math.exp(l10 - top)
+    g01 = math.exp(l01 - top)
+    norm = (g00 + g11) + 0.5 * (g01 + g10)
+    if norm <= 0.0:
+        return 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0
+    inv_norm = 1.0 / norm
+    g00 *= inv_norm
+    g11 *= inv_norm
+    g10 *= inv_norm
+    g01 *= inv_norm
+
+    if m0 > 0.0 or m2 > 0.0:
+        keep_m = 1.0 - (m0 + m2)
+        loss_term = m0 * g00 + m2 * g11
+        g10 = keep_m * g10 + loss_term
+        g01 = keep_m * g01 + loss_term
+    return g00, g01, g10, g11
+
+
+@kernel(
+    overloads=((_I64, _I64, _F, _F, _F, _F, _F, _F, _F),),
+    cache=True,
+    inline="always",
+    nogil=True,
+)
+def ordered_yield_gl(ref, alt, error, het, inverse, rx, ry, m0, m2):
+    """Standalone scalar ordered read-yield likelihoods (g00, g01, g10, g11) for one cell."""
+    dp = ref + alt
+    if dp <= 0:
+        return 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0
+    e_clamped = error
+    if e_clamped < _PROB_FLOOR:
+        e_clamped = _PROB_FLOOR
+    elif e_clamped > 1.0 - _PROB_FLOOR:
+        e_clamped = 1.0 - _PROB_FLOOR
+    log_e = math.log(e_clamped)
+    log_1me = math.log1p(-e_clamped)
+    l00 = alt * log_e + ref * log_1me
+    l11 = ref * log_e + alt * log_1me
+    b_alt, b_ref = library_allele_balance(e_clamped, het)
+    if inverse > _INV_TOL:
+        conc = 1.0 / inverse
+        bb_depth = math.lgamma(conc) - math.lgamma(dp + conc)
+    else:
+        conc = 0.0
+        bb_depth = 0.0
+    return ordered_yield_gl_hoisted(
+        ref, alt, e_clamped, b_alt, b_ref, inverse, conc, l00, l11, bb_depth, rx, ry, m0, m2
+    )
+
+
+@kernel(
+    overloads=(
+        (
+            _I64, _I64, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F,
+        ),
+    ),
+    cache=True,
+    inline="always",
+    nogil=True,
+)
+def ordered_yield_mixed_logs(
+    ref, alt, e_n, b_alt, b_ref, inv, conc, l00, l11, bb_depth, rx, ry, m0, m2, q0, q2, eps, allele_misread, pair_mass
+):
+    """Mixed observation log-likelihoods (lg00, lg01, lg10, lg11) under the ordered read-yield channel.
+
+    Applies ordered allele misread ``K_d`` (science.shared.observation.misread_ordered), outlier redraw
+    ``eps`` against the latent cohort law ``(q0, q1, q2)``, and carrier pair mass ``pair_mass``
+    (1.0 in phase allele evidence; held-out pair mass w in founder refit).
+    """
+    g00, g01, g10, g11 = ordered_yield_gl_hoisted(
+        ref, alt, e_n, b_alt, b_ref, inv, conc, l00, l11, bb_depth, rx, ry, m0, m2
+    )
+    q1 = 1.0 - (q0 + q2)
+    if q1 < 0.0:
+        q1 = 0.0
+    bg = (q0 * g00 + q2 * g11) + q1 * 0.5 * (g01 + g10)
+    c00, c01, c10, c11 = misread_ordered(g00, g01, g10, g11, allele_misread)
+    keep = 1.0 - eps
+    wb = (1.0 - pair_mass) * bg
+    p00 = pair_mass * (keep * c00 + eps * bg) + wb
+    p01 = pair_mass * (keep * c01 + eps * bg) + wb
+    p10 = pair_mass * (keep * c10 + eps * bg) + wb
+    p11 = pair_mass * (keep * c11 + eps * bg) + wb
+    return (
+        math.log(p00 if p00 > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR),
+        math.log(p01 if p01 > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR),
+        math.log(p10 if p10 > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR),
+        math.log(p11 if p11 > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR),
+    )
+
+
+@dataclass(frozen=True)
+class StateYieldTable:
+    """Sparse mapping from component release sites to painting-state relative read yields.
+
+    site_slot: int32[m] index into state_rho's second axis for yield-active release sites, or -1 on
+        inactive sites (memory O(m) regardless of K).
+    active_cols: int64[A_m] ascending release-site indices where site_slot >= 0.
+    state_rho: float64[S, A_m] loss-clamped relative read yields in [YIELD_RHO_FLOOR, 1.0] for every
+        painting state at the A_m active release sites (BACKGROUND state stays 1.0).
+    """
+
+    site_slot: NDArray[np.int32]
+    active_cols: NDArray[np.int64]
+    state_rho: NDArray[np.float64]
+
+    def __post_init__(self) -> None:
+        for name in ("site_slot", "active_cols", "state_rho"):
+            arr = getattr(self, name)
+            view = arr.view()
+            view.flags.writeable = False
+            object.__setattr__(self, name, view)
+
+    @property
+    def n_active(self) -> int:
+        return int(len(self.active_cols))
+
+
+@dataclass(frozen=True)
+class PhaseYieldContext:
+    """Compact per-component sparse read-yield bundle for family phase (strictly O(N * A_m) memory).
+
+    table: StateYieldTable mapping component release sites 0..m-1 to active slots 0..A_m-1 and state yields.
+    counts_active: int32[N, A_m, 2] raw (REF, ALT) read counts gathered ONLY at table.active_cols.
+    error: float64[N] per-sample base error rates from the deployed read model.
+    het: float64[N] per-sample heterozygote ALT read means from the deployed read model.
+    inverse: float shared Beta-Binomial inverse concentration from the deployed read model.
+    corrected: bool[N] QC-A contamination-corrected sample flags (corrected libraries keep their corrected GLs).
+    """
+
+    table: StateYieldTable
+    counts_active: NDArray[np.int32]
+    error: NDArray[np.float64]
+    het: NDArray[np.float64]
+    inverse: float
+    corrected: NDArray[np.bool_]
+
+    def __post_init__(self) -> None:
+        for name, dtype in (
+            ("counts_active", np.int32),
+            ("error", np.float64),
+            ("het", np.float64),
+            ("corrected", np.bool_),
+        ):
+            arr = np.ascontiguousarray(getattr(self, name), dtype=dtype)
+            view = arr.view()
+            view.flags.writeable = False
+            object.__setattr__(self, name, view)
+
+
+def build_state_yield_table(
+    yield_sites: np.ndarray | None,
+    yield_rho: np.ndarray | None,
+    panel_columns: np.ndarray,
+    state_classes: tuple[tuple[int, ...], ...],
+    n_states: int,
+    *,
+    exclude_cols: np.ndarray | None = None,
+    exclude_mask: np.ndarray | None = None,
+) -> StateYieldTable | None:
+    """Project sparse component-panel founder yields onto a component's release sites and painting states.
+
+    ``yield_sites`` int64[A] ascending component-panel column indices; ``yield_rho`` float64[K, A]
+    loss-clamped founder yields; ``panel_columns`` int64[m] panel column index of each release site;
+    ``state_classes`` tuple of founder-row tuples for the named painting states; ``n_states`` total states S.
+    Optional ``exclude_cols`` (int64 release-site indices) and ``exclude_mask`` (bool[m]) drop sites handled
+    by an alternative site-level observation model (such as family phase ``site_error``) so models are never
+    mixed. Returns None when no release site remains yield-active (zero cost on clean contigs or legacy records).
+    """
+    if yield_sites is None or yield_rho is None or len(yield_sites) == 0:
+        return None
+    panel_cols = np.asarray(panel_columns, dtype=np.int64)
+    m = len(panel_cols)
+    if m == 0 or n_states <= 0:
+        return None
+    y_sites = np.asarray(yield_sites, dtype=np.int64)
+    y_rho = np.asarray(yield_rho, dtype=np.float64)
+    pos = np.searchsorted(y_sites, panel_cols)
+    matched = pos < len(y_sites)
+    matched[matched] = y_sites[pos[matched]] == panel_cols[matched]
+    if exclude_mask is not None:
+        ex_mask = np.asarray(exclude_mask, dtype=np.bool_)
+        if ex_mask.shape != (m,):
+            raise ValueError(f"exclude_mask shape {ex_mask.shape} does not match release sites ({m},)")
+        matched &= ~ex_mask
+    if exclude_cols is not None and len(exclude_cols):
+        ex_cols = np.asarray(exclude_cols, dtype=np.int64)
+        valid_ex = ex_cols[(ex_cols >= 0) & (ex_cols < m)]
+        matched[valid_ex] = False
+    active_cols = np.flatnonzero(matched).astype(np.int64)
+    if len(active_cols) == 0:
+        return None
+
+    site_slot = np.full(m, -1, dtype=np.int32)
+    site_slot[active_cols] = np.arange(len(active_cols), dtype=np.int32)
+    rho_sub = y_rho[:, pos[active_cols]]
+    n_founders = y_rho.shape[0]
+    state_rho = np.ones((int(n_states), len(active_cols)), dtype=np.float64)
+    for st_i, members in enumerate(state_classes):
+        if st_i >= n_states:
+            break
+        valid = [int(r) for r in members if 0 <= int(r) < n_founders]
+        if len(valid) == 1:
+            state_rho[st_i] = rho_sub[valid[0]]
+        elif len(valid) > 1:
+            state_rho[st_i] = rho_sub[valid].mean(axis=0)
+    return StateYieldTable(site_slot=site_slot, active_cols=active_cols, state_rho=state_rho)
+
+
+def sample_read_scalars(error: np.ndarray, het: np.ndarray):
+    """Precompute frozen per-sample read scalars (err, log_e, log_1me, b_alt, b_ref) for hoisted yield kernels."""
+    err = np.clip(np.asarray(error, dtype=np.float64), _PROB_FLOOR, 1.0 - _PROB_FLOOR)
+    het_a = np.asarray(het, dtype=np.float64)
+    log_e = np.log(err)
+    log_1me = np.log1p(-err)
+    span = 1.0 - 2.0 * err
+    safe = span > _PROB_FLOOR
+    b_alt = np.where(safe, (het_a - err) / np.where(safe, span, 1.0), 0.5)
+    b_ref = np.where(safe, ((1.0 - het_a) - err) / np.where(safe, span, 1.0), 0.5)
+    low = b_alt <= 0.0
+    high = b_ref <= 0.0
+    b_alt = np.where(low, 0.0, np.where(high, 1.0, b_alt))
+    b_ref = np.where(low, 1.0, np.where(high, 0.0, b_ref))
+    return (
+        _frozen(err, np.float64),
+        _frozen(log_e, np.float64),
+        _frozen(log_1me, np.float64),
+        _frozen(b_alt, np.float64),
+        _frozen(b_ref, np.float64),
+    )
+
+
+def _patch_ae_overloads():
+    return tuple(
+        (
+            _rw(_F, 2),          # evidence [S, m]
+            _ro(_I64, 2),        # X0 [N, B]
+            _ro(_I64, 2),        # X1 [N, B]
+            _ro(_I64, 1),        # site_bin [m]
+            _ro(types.int8, 2),  # alleles [S, m]
+            _ro(gl_dtype, 3),    # site_gl [N, m, 3]
+            _ro(types.int32, 3), # counts_active [N, A_m, 2]
+            _ro(_F, 3),          # cohort_active [N, A_m, 2] (q0, q2)
+            _ro(types.bool_, 1), # excluded [N]
+            _ro(types.bool_, 1), # corrected [N]
+            _ro(_I64, 1),        # active_cols [A_m]
+            _ro(_F, 2),          # state_rho [S, A_m]
+            _ro(_F, 1),          # err [N]
+            _ro(_F, 1),          # log_e [N]
+            _ro(_F, 1),          # log_1me [N]
+            _ro(_F, 1),          # b_alt [N]
+            _ro(_F, 1),          # b_ref [N]
+            _F,                  # inverse
+            _ro(_F, 1),          # m0_active [A_m]
+            _ro(_F, 1),          # m2_active [A_m]
+            _F,                  # eps
+            _F,                  # allele_misread
+        )
+        for gl_dtype in (types.float32, _F)
+    )
+
+
+@kernel(overloads=_patch_ae_overloads(), cache=True, parallel=True, nogil=True)
+def _patch_allele_evidence_yield(
+    evidence,
+    X0,
+    X1,
+    site_bin,
+    alleles,
+    site_gl,
+    counts_active,
+    cohort_active,
+    excluded,
+    corrected,
+    active_cols,
+    state_rho,
+    err,
+    log_e,
+    log_1me,
+    b_alt,
+    b_ref,
+    inverse,
+    m0_active,
+    m2_active,
+    eps,
+    allele_misread,
+):
+    """Recompute evidence[:, s] for each active column s = active_cols[idx] under the ordered read-yield channel.
+
+    Takes sparse ``counts_active`` int32[N, A_m, 2] and ``cohort_active`` float64[N, A_m, 2] so callers never
+    materialise full [N, m, 2] arrays. Parallel over active columns with fixed 0..N-1 sample summation order.
+    """
+    n_samples = X0.shape[0]
+    n_states = alleles.shape[0]
+    n_active = active_cols.shape[0]
+    keep = 1.0 - eps
+    use_bb = inverse > _INV_TOL
+    conc = 1.0 / inverse if use_bb else 0.0
+    lgamma_conc = math.lgamma(conc) if use_bb else 0.0
+
+    for idx in prange(n_active):
+        s = active_cols[idx]
+        b = site_bin[s]
+        m0s = m0_active[idx]
+        m2s = m2_active[idx]
+        for x in range(n_states):
+            evidence[x, s] = 0.0
+        for n in range(n_samples):
+            if excluded[n]:
+                continue
+            l0 = X0[n, b]
+            l1 = X1[n, b]
+            if l0 < 0 or l0 >= n_states or l1 < 0 or l1 >= n_states:
+                continue
+            a0 = alleles[l0, s]
+            a1 = alleles[l1, s]
+            same = l0 == l1
+            v0 = (a0 >= 0) and (same or (a1 >= 0))
+            v1 = (a1 >= 0) and (a0 >= 0) and (not same)
+            if not v0 and not v1:
+                continue
+            q0 = cohort_active[n, idx, 0]
+            q2 = cohort_active[n, idx, 1]
+            rx = state_rho[l0, idx]
+            ry = state_rho[l1, idx]
+            if (not corrected[n]) and (abs(rx - ry) > YIELD_DIFF_TOLERANCE):
+                ref = np.int64(counts_active[n, idx, 0])
+                alt = np.int64(counts_active[n, idx, 1])
+                dp = ref + alt
+                l00 = alt * log_e[n] + ref * log_1me[n]
+                l11 = ref * log_e[n] + alt * log_1me[n]
+                bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_bb and dp > 0) else 0.0
+                lg00, lg01, lg10, lg11 = ordered_yield_mixed_logs(
+                    ref, alt, err[n], b_alt[n], b_ref[n], inverse, conc, l00, l11, bb_depth,
+                    rx, ry, m0s, m2s, q0, q2, eps, allele_misread, 1.0,
+                )
+                if same:
+                    e0 = lg11 - lg00
+                else:
+                    e0 = (lg11 - lg01) if a1 >= 1 else (lg10 - lg00)
+                e1 = (lg11 - lg10) if a0 >= 1 else (lg01 - lg00)
+            else:
+                g0 = float(site_gl[n, s, 0])
+                g1 = float(site_gl[n, s, 1])
+                g2 = float(site_gl[n, s, 2])
+                q1 = 1.0 - (q0 + q2)
+                if q1 < 0.0:
+                    q1 = 0.0
+                bg = (q0 * g0 + q2 * g2) + q1 * g1
+                t0, t1, t2 = misread_unordered(g0, g1, g2, allele_misread)
+                p0 = keep * t0 + eps * bg
+                p1 = keep * t1 + eps * bg
+                p2 = keep * t2 + eps * bg
+                lg0 = math.log(p0 if p0 > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR)
+                lg1 = math.log(p1 if p1 > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR)
+                lg2 = math.log(p2 if p2 > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR)
+                upper = lg2 - lg1
+                lower = lg1 - lg0
+                e0 = (lg2 - lg0) if same else (upper if a1 >= 1 else lower)
+                e1 = upper if a0 >= 1 else lower
+            if v0:
+                evidence[l0, s] += e0
+            if v1:
+                evidence[l1, s] += e1
+
+
+def _gather_counts_active(counts, active_cols: np.ndarray, m: int, count_columns: np.ndarray | None) -> np.ndarray:
+    cols = active_cols if count_columns is None else np.asarray(count_columns, dtype=np.int64)[active_cols]
+    if hasattr(counts, "gather"):
+        return np.asarray(counts.gather(slice(None), cols), dtype=np.int32)
+    arr = np.asarray(counts, dtype=np.int32)
+    if count_columns is None and arr.shape[1] == len(active_cols) and len(active_cols) != m:
+        return arr
+    return arr[:, cols]
+
+
+def _gather_cohort_active(cohort_laws, active_cols: np.ndarray, m: int, cohort_columns: np.ndarray | None) -> np.ndarray:
+    cols = active_cols if cohort_columns is None else np.asarray(cohort_columns, dtype=np.int64)[active_cols]
+    if isinstance(cohort_laws, np.ndarray):
+        if cohort_columns is None and cohort_laws.shape[1] == len(active_cols) and len(active_cols) != m:
+            out = np.asarray(cohort_laws, dtype=np.float64)
+        else:
+            out = np.asarray(cohort_laws[:, cols], dtype=np.float64)
+    else:
+        out = np.asarray(gather_laws(cohort_laws, cols), dtype=np.float64)
+    if out.shape[2] == 3:
+        out = out[..., (0, 2)]
+    return out
+
+
+def patch_allele_evidence_yield(
+    evidence: np.ndarray,
+    X: np.ndarray,
+    site_bin: np.ndarray,
+    alleles: np.ndarray,
+    site_gl: np.ndarray,
+    counts,
+    cohort_laws,
+    excluded: np.ndarray,
+    corrected: np.ndarray,
+    yield_table: StateYieldTable | None,
+    error: np.ndarray,
+    het: np.ndarray,
+    inverse: float,
+    eps: float,
+    *,
+    allele_misread: float = 0.0,
+    site_miss: np.ndarray | None = None,
+    count_columns: np.ndarray | None = None,
+    cohort_columns: np.ndarray | None = None,
+) -> np.ndarray:
+    """Patch carrier evidence ``evidence`` float64[S, m] in place on yield-active sites (for Pass 2 phase).
+
+    Inactive sites remain bit-identical to standard allele_evidence. ``counts`` may be a dense int32[N, m, 2],
+    a pre-gathered int32[N, A_m, 2], or a lazy ``PairArray``; ``cohort_laws`` may be a dense float64[N, m, 2],
+    a pre-gathered float64[N, A_m, 2], or a lazy ``CohortColumns`` / ``PaintingCohort``. Only the sparse
+    ``yield_table.active_cols`` columns are gathered (using optional ``count_columns`` / ``cohort_columns`` maps
+    when the source uses contig-wide column indices).
+    """
+    if yield_table is None or yield_table.n_active == 0 or evidence.shape[1] == 0:
+        return evidence
+    m = evidence.shape[1]
+    active_cols = yield_table.active_cols
+    counts_active = _gather_counts_active(counts, active_cols, m, count_columns)
+    cohort_active = _gather_cohort_active(cohort_laws, active_cols, m, cohort_columns)
+    if site_miss is not None:
+        sm = np.asarray(site_miss, dtype=np.float64)[active_cols]
+        m0_active = _frozen(np.maximum(sm, 0.0), np.float64)
+        m2_active = _frozen(np.maximum(-sm, 0.0), np.float64)
+    else:
+        zeros = _frozen(np.zeros(len(active_cols), dtype=np.float64), np.float64)
+        m0_active = zeros
+        m2_active = zeros
+    err_f, log_e, log_1me, b_alt, b_ref = sample_read_scalars(error, het)
+    gl_dtype = np.float32 if np.asarray(site_gl).dtype == np.float32 else np.float64
+    with bounded_team(len(active_cols)):
+        _patch_allele_evidence_yield(
+            evidence,
+            _frozen(X[:, 0, :], np.int64),
+            _frozen(X[:, 1, :], np.int64),
+            _frozen(site_bin, np.int64),
+            _frozen(alleles, np.int8),
+            _frozen(site_gl, gl_dtype),
+            _frozen(counts_active, np.int32),
+            _frozen(cohort_active, np.float64),
+            _frozen(excluded, np.bool_),
+            _frozen(corrected, np.bool_),
+            _frozen(active_cols, np.int64),
+            _frozen(yield_table.state_rho, np.float64),
+            err_f,
+            log_e,
+            log_1me,
+            b_alt,
+            b_ref,
+            float(inverse),
+            m0_active,
+            m2_active,
+            float(eps),
+            float(allele_misread),
+        )
+    return evidence
+
+
+_SAMPLE_TERMS_OVERLOAD = (
+    (
+        _rw(_F, 1),          # e0 [w]
+        _rw(_F, 1),          # e1 [w]
+        _ro(_I64, 1),        # labels0 [w]
+        _ro(_I64, 1),        # labels1 [w]
+        _ro(types.int8, 2),  # alleles [S, w]
+        _ro(types.int32, 2), # counts_active [A_m, 2]
+        _ro(_F, 2),          # cohort [w, 3] (q0, q1, q2)
+        _ro(types.int32, 1), # site_slot [w]
+        _ro(_F, 2),          # state_rho [S, A_m]
+        _F,                  # err_n
+        _F,                  # log_e_n
+        _F,                  # log_1me_n
+        _F,                  # b_alt_n
+        _F,                  # b_ref_n
+        _F,                  # inverse
+        _ro(_F, 1),          # m0_active [A_m]
+        _ro(_F, 1),          # m2_active [A_m]
+        _F,                  # eps
+        _F,                  # allele_misread
+    ),
+)
+
+
+@kernel(overloads=_SAMPLE_TERMS_OVERLOAD, cache=True, nogil=True)
+def _sample_yield_carrier_terms(
+    e0,
+    e1,
+    labels0,
+    labels1,
+    alleles,
+    counts_active,
+    cohort,
+    site_slot,
+    state_rho,
+    err_n,
+    log_e_n,
+    log_1me_n,
+    b_alt_n,
+    b_ref_n,
+    inverse,
+    m0_active,
+    m2_active,
+    eps,
+    allele_misread,
+):
+    """Overwrite one sample's own carrier terms (e0[i], e1[i]) on window sites with site_slot[i] >= 0 and |rx - ry| > tol.
+
+    Indexes sparse ``counts_active`` int32[A_m, 2] and ``m0_active``/``m2_active`` float64[A_m] by ``slot = site_slot[i]``
+    so windowed callers never materialise full [N, m, 2] count arrays.
+    """
+    n_states = alleles.shape[0]
+    width = site_slot.shape[0]
+    use_bb = inverse > _INV_TOL
+    conc = 1.0 / inverse if use_bb else 0.0
+    lgamma_conc = math.lgamma(conc) if use_bb else 0.0
+
+    for i in range(width):
+        slot = site_slot[i]
+        if slot < 0:
+            continue
+        l0 = labels0[i]
+        l1 = labels1[i]
+        if l0 < 0 or l0 >= n_states or l1 < 0 or l1 >= n_states:
+            continue
+        rx = state_rho[l0, slot]
+        ry = state_rho[l1, slot]
+        if abs(rx - ry) <= YIELD_DIFF_TOLERANCE:
+            continue
+        a0 = alleles[l0, i]
+        a1 = alleles[l1, i]
+        same = l0 == l1
+        if a0 < 0 or (not same and a1 < 0):
+            continue
+        ref = np.int64(counts_active[slot, 0])
+        alt = np.int64(counts_active[slot, 1])
+        dp = ref + alt
+        l00 = alt * log_e_n + ref * log_1me_n
+        l11 = ref * log_e_n + alt * log_1me_n
+        bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_bb and dp > 0) else 0.0
+        lg00, lg01, lg10, lg11 = ordered_yield_mixed_logs(
+            ref, alt, err_n, b_alt_n, b_ref_n, inverse, conc, l00, l11, bb_depth,
+            rx, ry, m0_active[slot], m2_active[slot], cohort[i, 0], cohort[i, 2],
+            eps, allele_misread, 1.0,
+        )
+        if same:
+            e0[i] = lg11 - lg00
+        else:
+            e0[i] = (lg11 - lg01) if a1 >= 1 else (lg10 - lg00)
+            e1[i] = (lg11 - lg10) if a0 >= 1 else (lg01 - lg00)
+
+
+def _active_miss_vectors(
+    site_miss: np.ndarray | None,
+    site_miss_active: np.ndarray | None,
+    slot_a: np.ndarray,
+    n_active: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if site_miss is not None and site_miss_active is not None:
+        raise ValueError("pass at most one of site_miss (window-length) or site_miss_active (active-length)")
+    if site_miss_active is not None:
+        sm_act = np.asarray(site_miss_active, dtype=np.float64)
+        if sm_act.shape != (n_active,):
+            raise ValueError(f"site_miss_active shape {sm_act.shape} does not match ({n_active},)")
+        return _frozen(np.maximum(sm_act, 0.0), np.float64), _frozen(np.maximum(-sm_act, 0.0), np.float64)
+    if site_miss is not None:
+        sm = np.asarray(site_miss, dtype=np.float64)
+        if sm.shape != (len(slot_a),):
+            raise ValueError(f"site_miss shape {sm.shape} does not match window ({len(slot_a)},)")
+        sm_act = np.zeros(n_active, dtype=np.float64)
+        act = slot_a >= 0
+        sm_act[slot_a[act]] = sm[act]
+        return _frozen(np.maximum(sm_act, 0.0), np.float64), _frozen(np.maximum(-sm_act, 0.0), np.float64)
+    zeros = _frozen(np.zeros(n_active, dtype=np.float64), np.float64)
+    return zeros, zeros
+
+
+def sample_yield_carrier_terms(
+    e0: np.ndarray,
+    e1: np.ndarray,
+    labels: np.ndarray,
+    alleles: np.ndarray,
+    counts_active: np.ndarray,
+    cohort: np.ndarray,
+    site_slot: np.ndarray | None,
+    state_rho: np.ndarray | None,
+    error: float,
+    het: float,
+    inverse: float,
+    eps: float,
+    *,
+    allele_misread: float = 0.0,
+    site_miss: np.ndarray | None = None,
+    site_miss_active: np.ndarray | None = None,
+    corrected: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Patch one sample's own-term vectors (e0, e1) in place on yield-active sites of a window (own_terms).
+
+    ``site_slot`` is the window slice ``yield_table.site_slot[left:right]``; ``state_rho`` [S, A_m] and
+    ``counts_active`` [A_m, 2] are unsliced sparse active-site arrays indexed by ``slot = site_slot[i]``;
+    ``labels`` [2, w], ``alleles`` [S, w], ``cohort`` [w, 3], and optional ``site_miss`` [w] are window-sliced
+    (or pass unsliced ``site_miss_active`` [A_m] instead of ``site_miss``). Returns immediately with zero work
+    when ``corrected`` is True or no site in the window has ``site_slot >= 0``.
+    """
+    if corrected or site_slot is None or state_rho is None or len(e0) == 0:
+        return e0, e1
+    slot_a = np.asarray(site_slot, dtype=np.int32)
+    if not np.any(slot_a >= 0):
+        return e0, e1
+    n_active = int(state_rho.shape[1])
+    cnt_a = np.asarray(counts_active, dtype=np.int32)
+    if cnt_a.shape != (n_active, 2):
+        raise ValueError(f"counts_active shape {cnt_a.shape} does not match ({n_active}, 2)")
+    m0_act, m2_act = _active_miss_vectors(site_miss, site_miss_active, slot_a, n_active)
+    err_c = min(max(float(error), _PROB_FLOOR), 1.0 - _PROB_FLOOR)
+    log_e_n = math.log(err_c)
+    log_1me_n = math.log1p(-err_c)
+    b_alt_n, b_ref_n = library_allele_balance(err_c, float(het))
+    _sample_yield_carrier_terms(
+        e0,
+        e1,
+        _frozen(labels[0], np.int64),
+        _frozen(labels[1], np.int64),
+        _frozen(alleles, np.int8),
+        _frozen(cnt_a, np.int32),
+        _frozen(cohort, np.float64),
+        _frozen(slot_a, np.int32),
+        _frozen(state_rho, np.float64),
+        err_c,
+        log_e_n,
+        log_1me_n,
+        float(b_alt_n),
+        float(b_ref_n),
+        float(inverse),
+        m0_act,
+        m2_act,
+        float(eps),
+        float(allele_misread),
+    )
+    return e0, e1
+
+
+def _patch_posteriors_overloads():
+    return tuple(
+        (
+            _rw(_F, 2),          # out [4, w]
+            _ro(_F, 3),          # post [B_loc, S, S]
+            _ro(_I64, 1),        # local_bin [w]
+            _ro(types.int8, 2),  # alleles [S, w]
+            _ro(gl_dtype, 2),    # gl [w, 3]
+            _ro(_F, 2),          # cohort [w, 3]
+            _F,                  # epsilon
+            _ro(_F, 2),          # flips [S, w]
+            _ro(_I64, 2),        # own_state [2, w]
+            _ro(_F, 2),          # own_flip [2, w]
+            _F,                  # allele_misread
+            _ro(types.int32, 1), # site_slot [w]
+            _ro(_F, 2),          # state_rho [S, A_m]
+            _ro(types.int32, 2), # counts_active [A_m, 2]
+            _F,                  # err_n
+            _F,                  # log_e_n
+            _F,                  # log_1me_n
+            _F,                  # b_alt_n
+            _F,                  # b_ref_n
+            _F,                  # inverse
+            _ro(_F, 1),          # m0_active [A_m]
+            _ro(_F, 1),          # m2_active [A_m]
+        )
+        for gl_dtype in (types.float32, _F)
+    )
+
+
+@kernel(overloads=_patch_posteriors_overloads(), cache=True, nogil=True)
+def _patch_site_posteriors_yield(
+    out,
+    post,
+    local_bin,
+    alleles,
+    gl,
+    cohort,
+    epsilon,
+    flips,
+    own_state,
+    own_flip,
+    allele_misread,
+    site_slot,
+    state_rho,
+    counts_active,
+    err_n,
+    log_e_n,
+    log_1me_n,
+    b_alt_n,
+    b_ref_n,
+    inverse,
+    m0_active,
+    m2_active,
+):
+    """Overwrite ONLY yield-active sites (site_slot[i] >= 0) in out[4, w] with exact ordered-yield posteriors.
+
+    Indexes sparse ``counts_active`` int32[A_m, 2] and ``m0_active``/``m2_active`` float64[A_m] by ``slot = site_slot[i]``
+    so windowed callers never materialise full [N, m, 2] count arrays. Hoists per-sample log errors and per-(sample, site)
+    homozygote / Beta-Binomial depth constants, and deduplicates distinct (rho_x, rho_y) pairs with exact (x, y) <-> (y, x)
+    swap symmetry. Inactive sites remain bit-identical to release_kernels.site_posteriors.
+    """
+    n_states = post.shape[1]
+    width = local_bin.shape[0]
+    e_hom = 1.0 - math.sqrt(1.0 - epsilon)
+    a_stay = 1.0 - e_hom
+    a_stay2 = a_stay * a_stay
+    d = allele_misread
+    use_bb = inverse > _INV_TOL
+    conc = 1.0 / inverse if use_bb else 0.0
+    lgamma_conc = math.lgamma(conc) if use_bb else 0.0
+
+    flip = np.empty(n_states, dtype=np.float64)
+    uniq_rho = np.empty(n_states, dtype=np.float64)
+    rho_id = np.empty(n_states, dtype=np.int32)
+    cache_stamp = np.full((n_states, n_states), -1, dtype=np.int32)
+    cache_gl = np.empty((n_states, n_states, 4), dtype=np.float64)
+
+    for i in range(width):
+        slot = site_slot[i]
+        if slot < 0:
+            continue
+
+        # Collect distinct rho values at this active site (typically U = 2: intact 1.0 and 1 depressed founder)
+        n_uniq = 0
+        for x in range(n_states):
+            rx = state_rho[x, slot]
+            found = -1
+            for u in range(n_uniq):
+                if uniq_rho[u] == rx:
+                    found = u
+                    break
+            if found < 0:
+                found = n_uniq
+                uniq_rho[n_uniq] = rx
+                n_uniq += 1
+            rho_id[x] = found
+        if n_uniq <= 1:
+            continue
+
+        b = local_bin[i]
+        out[0, i] = 0.0
+        out[1, i] = 0.0
+        out[2, i] = 0.0
+        out[3, i] = 0.0
+        g0 = float(gl[i, 0])
+        g1 = float(gl[i, 1])
+        g2 = float(gl[i, 2])
+        q0 = cohort[i, 0]
+        q1 = cohort[i, 1]
+        q2 = cohort[i, 2]
+        pi1 = q2 + 0.5 * q1
+        pi0 = 1.0 - pi1
+        ref = np.int64(counts_active[slot, 0])
+        alt = np.int64(counts_active[slot, 1])
+        dp = ref + alt
+        l00 = alt * log_e_n + ref * log_1me_n
+        l11 = ref * log_e_n + alt * log_1me_n
+        bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_bb and dp > 0) else 0.0
+        m0s = m0_active[slot]
+        m2s = m2_active[slot]
+
+        for x in range(n_states):
+            flip[x] = flips[x, i]
+        for t in range(2):
+            st = own_state[t, i]
+            if st >= 0:
+                flip[st] = own_flip[t, i]
+
+        t0, t1, t2 = misread_unordered(g0, g1, g2, d)
+
+        for x in range(n_states):
+            ax = alleles[x, i]
+            if ax < 0:
+                continue
+            dx = flip[x]
+            f1x = dx if ax == 0 else (1.0 - dx)
+            f0x = 1.0 - f1x
+            h00 = a_stay * f0x + e_hom * pi0
+            h01 = a_stay * f1x + e_hom * pi1
+            ux = rho_id[x]
+            rx = uniq_rho[ux]
+            for y in range(n_states):
+                ay = alleles[y, i]
+                if ay < 0:
+                    continue
+                p = post[b, x, y]
+                if p <= 0.0:
+                    continue
+                dy = flip[y]
+                f1y = dy if ay == 0 else (1.0 - dy)
+                f0y = 1.0 - f1y
+                h10 = a_stay * f0y + e_hom * pi0
+                h11 = a_stay * f1y + e_hom * pi1
+                uy = rho_id[y]
+                ry = uniq_rho[uy]
+                if ux != uy and abs(rx - ry) > YIELD_DIFF_TOLERANCE:
+                    if cache_stamp[ux, uy] != i:
+                        g00, g01, g10, g11 = ordered_yield_gl_hoisted(
+                            ref, alt, err_n, b_alt_n, b_ref_n, inverse, conc, l00, l11, bb_depth,
+                            rx, ry, m0s, m2s,
+                        )
+                        cache_gl[ux, uy, 0] = g00
+                        cache_gl[ux, uy, 1] = g01
+                        cache_gl[ux, uy, 2] = g10
+                        cache_gl[ux, uy, 3] = g11
+                        cache_stamp[ux, uy] = i
+                        cache_gl[uy, ux, 0] = g00
+                        cache_gl[uy, ux, 1] = g10
+                        cache_gl[uy, ux, 2] = g01
+                        cache_gl[uy, ux, 3] = g11
+                        cache_stamp[uy, ux] = i
+                    else:
+                        g00 = cache_gl[ux, uy, 0]
+                        g01 = cache_gl[ux, uy, 1]
+                        g10 = cache_gl[ux, uy, 2]
+                        g11 = cache_gl[ux, uy, 3]
+                    if d == 0.0:
+                        w00 = h00 * h10 * g00
+                        w01 = h00 * h11 * g01
+                        w10 = h01 * h10 * g10
+                        w11 = h01 * h11 * g11
+                    else:
+                        c00, c01, c10, c11 = misread_ordered(g00, g01, g10, g11, d)
+                        l00_p = a_stay2 * f0x * f0y
+                        l01_p = a_stay2 * f0x * f1y
+                        l10_p = a_stay2 * f1x * f0y
+                        l11_p = a_stay2 * f1x * f1y
+                        w00 = l00_p * c00 + (h00 * h10 - l00_p) * g00
+                        w01 = l01_p * c01 + (h00 * h11 - l01_p) * g01
+                        w10 = l10_p * c10 + (h01 * h10 - l10_p) * g10
+                        w11 = l11_p * c11 + (h01 * h11 - l11_p) * g11
+                else:
+                    if d == 0.0:
+                        w00 = h00 * h10 * g0
+                        w01 = h00 * h11 * g1
+                        w10 = h01 * h10 * g1
+                        w11 = h01 * h11 * g2
+                    else:
+                        l00_p = a_stay2 * f0x * f0y
+                        l01_p = a_stay2 * f0x * f1y
+                        l10_p = a_stay2 * f1x * f0y
+                        l11_p = a_stay2 * f1x * f1y
+                        w00 = l00_p * t0 + (h00 * h10 - l00_p) * g0
+                        w01 = l01_p * t1 + (h00 * h11 - l01_p) * g1
+                        w10 = l10_p * t1 + (h01 * h10 - l10_p) * g1
+                        w11 = l11_p * t2 + (h01 * h11 - l11_p) * g2
+                z = (w00 + w11) + (w01 + w10)
+                if z <= 0.0:
+                    continue
+                scale = p / z
+                out[0, i] += scale * w00
+                out[1, i] += scale * w01
+                out[2, i] += scale * w10
+                out[3, i] += scale * w11
+
+
+def patch_site_posteriors_yield(
+    out: np.ndarray,
+    post: np.ndarray,
+    local_bin: np.ndarray,
+    alleles: np.ndarray,
+    gl: np.ndarray,
+    cohort: np.ndarray,
+    epsilon: float,
+    flips: tuple[np.ndarray, np.ndarray, np.ndarray],
+    allele_misread: float,
+    site_slot: np.ndarray | None,
+    state_rho: np.ndarray | None,
+    counts_active: np.ndarray,
+    error: float,
+    het: float,
+    inverse: float,
+    *,
+    site_miss: np.ndarray | None = None,
+    site_miss_active: np.ndarray | None = None,
+    corrected: bool = False,
+) -> np.ndarray:
+    """Patch site posteriors ``out`` float64[4, w] in place on yield-active sites (release & switch zones).
+
+    ``site_slot`` is the window slice ``yield_table.site_slot[left:right]``; ``state_rho`` [S, A_m] and
+    ``counts_active`` [A_m, 2] are unsliced sparse active-site arrays indexed by ``slot = site_slot[i]``;
+    optional ``site_miss`` [w] is window-sliced (or pass unsliced ``site_miss_active`` [A_m] instead of
+    ``site_miss``). Returns ``out`` immediately with zero work when ``corrected`` is True or no site in the
+    window has ``site_slot >= 0``.
+    """
+    if corrected or site_slot is None or state_rho is None or len(local_bin) == 0:
+        return out
+    slot_a = np.asarray(site_slot, dtype=np.int32)
+    if not np.any(slot_a >= 0):
+        return out
+    n_active = int(state_rho.shape[1])
+    cnt_a = np.asarray(counts_active, dtype=np.int32)
+    if cnt_a.shape != (n_active, 2):
+        raise ValueError(f"counts_active shape {cnt_a.shape} does not match ({n_active}, 2)")
+    m0_act, m2_act = _active_miss_vectors(site_miss, site_miss_active, slot_a, n_active)
+    err_c = min(max(float(error), _PROB_FLOOR), 1.0 - _PROB_FLOOR)
+    log_e_n = math.log(err_c)
+    log_1me_n = math.log1p(-err_c)
+    b_alt_n, b_ref_n = library_allele_balance(err_c, float(het))
+    gl_dtype = np.float32 if np.asarray(gl).dtype == np.float32 else np.float64
+    _patch_site_posteriors_yield(
+        out,
+        _frozen(post, np.float64),
+        _frozen(local_bin, np.int64),
+        _frozen(alleles, np.int8),
+        _frozen(gl, gl_dtype),
+        _frozen(cohort, np.float64),
+        float(epsilon),
+        _frozen(flips[0], np.float64),
+        _frozen(flips[1], np.int64),
+        _frozen(flips[2], np.float64),
+        float(allele_misread),
+        _frozen(slot_a, np.int32),
+        _frozen(state_rho, np.float64),
+        _frozen(cnt_a, np.int32),
+        err_c,
+        log_e_n,
+        log_1me_n,
+        float(b_alt_n),
+        float(b_ref_n),
+        float(inverse),
+        m0_act,
+        m2_act,
+    )
+    return out

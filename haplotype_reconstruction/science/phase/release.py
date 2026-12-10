@@ -65,10 +65,17 @@ import numpy as np
 from ...contracts.phase import ReleaseTables, SampleRelease
 from ...contracts.roles import record_field
 from ..shared.cohort import dosage_window
+from ..shared.yield_loss import PhaseYieldContext, patch_site_posteriors_yield
 from . import release_kernels as kernels
 from .allele_evidence import own_terms
 from .model import LabelModel
 from .parameters import RELEASE_ADVANCE_TERMS, RELEASE_WINDOW, PhaseParameters
+from .switch_refine import (
+    ParentHomologues,
+    SwitchRefineContext,
+    orient_zone_slice_from_posts,
+    refine_sample_posteriors,
+)
 from .transmission_passages import transmission_breaks
 from .window import site_windows
 
@@ -99,6 +106,10 @@ class ReleaseInputs:
     allele_misread: float = record_field("state", units="probability", dtype="float64", stored=False, default=0.0)
     # The solve's per-window contiguous copies of site_alleles and flips (shared_windows), shared by all samples.
     shared_windows: dict | None = record_field("diagnostic", units="1", dtype="dict | None", stored=False, default=None)
+    # Optional calibrated interior departure rate for site release and switch-zone emissions (None: robust_epsilon).
+    release_epsilon: float | None = record_field("state", units="probability", dtype="float64 | None", stored=False, default=None)
+    # Optional sparse per-component read-yield context (FR10; None: standard unordered observation law everywhere).
+    yield_ctx: PhaseYieldContext | None = record_field("state", units="1", dtype="PhaseYieldContext | None", stored=False, default=None)
 
 
 def shared_windows(site_bin: np.ndarray, alleles: np.ndarray, flips: np.ndarray) -> dict:
@@ -229,6 +240,8 @@ def sample_flips(model, n, ctx):
     site_bin, alleles = ctx.site_bin, ctx.site_alleles
     state = np.empty((2, len(site_bin)), dtype=np.int64)
     flip = np.empty((2, len(site_bin)), dtype=np.float64)
+    yctx = ctx.yield_ctx
+    slot_all = None if yctx is None else yctx.table.site_slot
     windows = site_windows(site_bin, window=RELEASE_WINDOW) if ctx.windowed else ((0, len(site_bin)),)
     for left, right in windows:
         labels = np.ascontiguousarray(model.X[n][:, site_bin[left:right]])
@@ -236,6 +249,7 @@ def sample_flips(model, n, ctx):
             labels, alleles[:, left:right], ctx.site_gl[left:right], ctx.robust_epsilon,
             bool(ctx.excluded), ctx.allele_evidence[:, left:right], ctx.logit_prior,
             dosage_window(ctx.site_cohort, left, right), ctx.allele_misread,
+            yield_ctx=yctx, sample=n, site_slot=None if slot_all is None else slot_all[left:right],
         )
     return ctx.flips, state, flip
 
@@ -280,25 +294,44 @@ def _bridged_ties(ties, orientation, tau_s):
     return out
 
 
-def release_sample(model: LabelModel, n: int, ctx: ReleaseInputs, *, map_work=None) -> SampleRelease:
-    """One sample's release over the component's released sites.
+def compute_parent_state_only(
+    model: LabelModel, n: int, ctx: ReleaseInputs, refine: SwitchRefineContext
+) -> ParentHomologues:
+    """Recompute only compact ParentHomologues for an ancestor whose SampleRelease was resumed from memo."""
+    S = model.S
+    tables = release_tables(model, n)
+    em, T0, T1, TG = tables.emissions, tables.transition0, tables.transition1, tables.gauge_transition
+    flips = sample_flips(model, n, ctx)
+    alpha, beta = kernels.chain_messages(em, T0, T1, TG)
+    post = kernels.posterior_bins(alpha, beta)
+    gposts = label_pair_posterior(post, tables.labels0, tables.labels1, S)
+    eps_rel = float(ctx.robust_epsilon if ctx.release_epsilon is None else ctx.release_epsilon)
+    _, _, parent_state = refine_sample_posteriors(
+        model, n, tables, alpha, beta, post, gposts, flips, ctx.site_bin, ctx.site_alleles,
+        ctx.site_gl, ctx.site_cohort, eps_rel, ctx.allele_misread, refine,
+    )
+    assert parent_state is not None
+    return parent_state
 
-    ctx: site_bin int64 [m] (bin of each site), site_alleles int8 [S, m] (painting-state alleles at the sites),
-    site_gl float32 [m, 3] (this sample's genotype likelihoods at the sites), break_bins (this sample's painting tie
-    boundaries and withheld junction joins, as bins), tie_bins (optional: the painting tie boundaries among break_bins
-    that are not withheld junction joins), config; the solve's allele uncertainty (allele_evidence.py):
-    allele_evidence float64 [S, m] (E), flips float64 [S, m] (d of every state from E), logit_prior, robust_epsilon,
-    and excluded (this sample is kept out of the founder evidence).
-    Returns a SampleRelease with calls int8[m,2], undetermined bool[m], sorted
-    set-break bins, optional float32[2,m] reporting scores and optional
-    float64[2,2,B] source probabilities. Free-homologue chains are NaN. Inputs
-    are borrowed; arrays in the returned record are owned by this sample call.
-    The optional ordered map runs independent hard-cut intervals and final site
-    windows. Each item writes only its own bins and uses full-chain posteriors.
+
+def release_sample_with_refine(
+    model: LabelModel,
+    n: int,
+    ctx: ReleaseInputs,
+    *,
+    refine: SwitchRefineContext | None = None,
+    map_work=None,
+) -> tuple[SampleRelease, ParentHomologues | None]:
+    """One sample's release over the component's released sites, optionally applying post-solve switch-zone refinement.
+
+    When ``refine`` is supplied, propagates parent homologue uncertainty (B1) and localises switch zones at site
+    resolution (AB_cap) using ``ctx.release_epsilon`` (or ``ctx.robust_epsilon``), releasing all large intermediate
+    arrays before returning ``(SampleRelease, ParentHomologues | None)``.
     """
     config = ctx.config
     windowed = ctx.windowed
     tau_g, tau_p, tau_s = config.genotype_posterior, config.phase_posterior, config.set_posterior
+    eps_rel = float(ctx.robust_epsilon if ctx.release_epsilon is None else ctx.release_epsilon)
     B, S = model.B, model.S
     tables = release_tables(model, n)
     em, T0, T1, TG = tables.emissions, tables.transition0, tables.transition1, tables.gauge_transition
@@ -316,15 +349,17 @@ def release_sample(model: LabelModel, n: int, ctx: ReleaseInputs, *, map_work=No
     het_bins = np.flatnonzero(map0 != map1)
     partitioned = gauge and len(het_bins) > 0
     framed = not anchored_by_parent and children > 0 and len(het_bins) > 0
-    if partitioned or framed:
-        # The anchored posteriors below reuse the unanchored chain's messages.
+    alpha = beta = None
+    if partitioned or framed or refine is not None:
+        # The anchored posteriors and switch-zone refinement below reuse the unanchored chain's messages.
         alpha, beta = kernels.chain_messages(em, T0, T1, TG)
         post = kernels.posterior_bins(alpha, beta)
     else:
         post = kernels.forward_backward(em, T0, T1, TG, -1, np.ones((1, 1), dtype=np.bool_))
     gposts = label_pair_posterior(post, labs0, labs1, S)
     cuts = sorted({int(b) for b in forced if 0 < b < B})
-    set_breaks = []
+    set_breaks: list[int] = []
+    frame_breaks: tuple[int, ...] = ()
     if partitioned:
         posts = np.zeros((B, S, S))  # bins of a partition without an anchor: no phase
         het_conf = 1.0 - np.einsum("bxx->b", gposts)  # P(the label pair is heterozygous)
@@ -390,7 +425,7 @@ def release_sample(model: LabelModel, n: int, ctx: ReleaseInputs, *, map_work=No
             else [partition(bounds) for bounds in intervals]
         )
         set_breaks = [edge for interval in released for edge in interval]
-        alpha = beta = None  # the chain messages are not read below
+        frame_breaks = tuple(set_breaks)
     elif framed:
         # Relative to the frame at each interval's anchor; ties do not bound an interval (the children's chains
         # orient the sample across them, and _bridged_ties decides which ties stay breaks).
@@ -398,7 +433,8 @@ def release_sample(model: LabelModel, n: int, ctx: ReleaseInputs, *, map_work=No
         het_conf = 1.0 - np.einsum("bxx->b", gposts)
         candidates = het_bins[het_conf[het_bins] >= tau_p]
         tie_cuts = {int(b) for b in ctx.tie_bins}
-        boundaries = [0, *[c for c in cuts if c not in tie_cuts], B]
+        non_tie = [c for c in cuts if c not in tie_cuts]
+        boundaries = [0, *non_tie, B]
 
         def conditioned(start, hard, anchor, mask):
             """Label-pair posteriors [hard - start, S, S] of the complete chain restricted to ``mask`` at the anchor,
@@ -452,54 +488,150 @@ def release_sample(model: LabelModel, n: int, ctx: ReleaseInputs, *, map_work=No
             for bounds in intervals:
                 framed_interval(bounds)
         set_breaks = cuts
-        alpha = beta = None  # the chain messages are not read below
+        frame_breaks = tuple(non_tie)
     else:
         posts = gposts
         set_breaks = cuts
+
+    zones: list[tuple[int, int, np.ndarray]] = []
+    parent_state: ParentHomologues | None = None
+    if refine is not None:
+        assert alpha is not None and beta is not None
+        prop_bin, zones, parent_state = refine_sample_posteriors(
+            model, n, tables, alpha, beta, post, gposts, flips, site_bin, alleles, gl, cohort,
+            eps_rel, ctx.allele_misread, refine,
+        )
+        ord_bin = prop_bin if anchored_by_parent else posts
+    else:
+        prop_bin = gposts
+        ord_bin = posts
+    alpha = beta = None  # the chain messages are not read below
+
     ties = ctx.tie_bins
-    orientation = np.full(B, np.nan) if children and not anchored_by_parent and len(ties) else None
-    calls = np.full((len(site_bin), 2), -1, dtype=np.int8)
-    undetermined = np.zeros(len(site_bin), dtype=bool)
-    scores = np.empty((2, len(site_bin)), dtype=np.float32) if ctx.scores else None
-    shared = ctx.shared_windows
-
-    def release_sites(bounds):
-        left, right = bounds
-        law = dosage_window(cohort, left, right)
-        ordered = _site_posteriors(
-            posts, site_bin, alleles, gl, law, ctx.robust_epsilon, flips, left, right, shared=shared, allele_misread=ctx.allele_misread
-        )
-        # Without an anchored chain the unanchored and ordered release use the same site posteriors.
-        genotype = ordered
-        if partitioned or framed:
-            genotype = _site_posteriors(
-                gposts, site_bin, alleles, gl, law, ctx.robust_epsilon, flips, left, right, shared=shared, allele_misread=ctx.allele_misread
-            )
-        if orientation is not None and right > left:
-            bins = site_bin[left:right]
-            first, last = int(bins[0]), int(bins[-1]) + 1
-            # Tie bridging uses the gauge set statistic: the site model at no departure (no genotype law enters).
-            label_only = _site_posteriors(posts, site_bin, alleles, gl, law, 0.0, flips, left, right, shared=shared, allele_misread=ctx.allele_misread)
-            orientation[first:last] = bin_orientation(label_only, bins - first, tau_g, last - first)
-        kernels.site_calls(
-            genotype, ordered, tau_g, tau_p, calls[left:right], undetermined[left:right],
-            None if scores is None else scores[:, left:right],
-        )
-
     # Windows contain complete bins, so every output slice and median is independent.
     windows = (
         tuple(site_windows(site_bin, window=RELEASE_WINDOW))
         if windowed or map_work is not None
         else ((0, len(site_bin)),)
     )
+    shared = ctx.shared_windows
+    if children and not anchored_by_parent and len(ties):
+        # Compute tie bridging before site release so unbridged painting tie cuts enter frame_breaks and switch-zone
+        # orientation projection never borrows orientation across an unbridged tie break.
+        orientation = np.full(B, np.nan)
+
+        def orient_window(bounds):
+            left, right = bounds
+            if right <= left:
+                return
+            bins = site_bin[left:right]
+            first, last = int(bins[0]), int(bins[-1]) + 1
+            # Tie bridging uses the gauge set statistic: the site model at no departure (no genotype law enters).
+            label_only = _site_posteriors(
+                posts, site_bin, alleles, gl, dosage_window(None, left, right), 0.0, flips, left, right,
+                shared=shared, allele_misread=ctx.allele_misread,
+            )
+            orientation[first:last] = bin_orientation(label_only, bins - first, tau_g, last - first)
+
+        if map_work is not None and len(windows) > 1:
+            map_work(orient_window, windows)
+        else:
+            for bounds in windows:
+                orient_window(bounds)
+        bridged = _bridged_ties(ties, orientation, tau_s)
+        set_breaks = [c for c in cuts if c not in bridged]
+        if framed:
+            frame_breaks = tuple(set_breaks)
+
+    calls = np.full((len(site_bin), 2), -1, dtype=np.int8)
+    undetermined = np.zeros(len(site_bin), dtype=bool)
+    scores = np.empty((2, len(site_bin)), dtype=np.float32) if ctx.scores else None
+
+    yctx = ctx.yield_ctx
+    y_active = yctx is not None and not bool(yctx.corrected[n])
+    if y_active:
+        y_slot = yctx.table.site_slot
+        y_rho = yctx.table.state_rho
+        y_counts = yctx.counts_active[n]
+        y_err = float(yctx.error[n])
+        y_het = float(yctx.het[n])
+        y_inv = yctx.inverse
+
+    def _patch_yield(out, post_arr, loc_bin, al_arr, gl_arr, law_arr, fl_tuple, lo_s, hi_s):
+        patch_site_posteriors_yield(
+            out, post_arr, loc_bin, al_arr, gl_arr, law_arr, eps_rel, fl_tuple, ctx.allele_misread,
+            y_slot[lo_s:hi_s], y_rho, y_counts, y_err, y_het, y_inv,
+        )
+
+    def release_sites(bounds):
+        left, right = bounds
+        law = dosage_window(cohort, left, right)
+        ordered = _site_posteriors(
+            ord_bin, site_bin, alleles, gl, law, eps_rel, flips, left, right, shared=shared, allele_misread=ctx.allele_misread
+        )
+        # Without an anchored chain the unanchored and ordered release use the same site posteriors.
+        genotype = ordered
+        if partitioned or framed:
+            genotype = _site_posteriors(
+                prop_bin, site_bin, alleles, gl, law, eps_rel, flips, left, right, shared=shared, allele_misread=ctx.allele_misread
+            )
+        if y_active and bool(np.any(y_slot[left:right] >= 0)):
+            if left == 0 and right == len(site_bin):
+                win_al = alleles
+                win_fl = flips
+            else:
+                win = None if shared is None else shared.get((left, right))
+                if win is None:
+                    win = (np.ascontiguousarray(alleles[:, left:right]), np.ascontiguousarray(flips[0][:, left:right]))
+                win_al = win[0]
+                win_fl = (win[1], np.ascontiguousarray(flips[1][:, left:right]), np.ascontiguousarray(flips[2][:, left:right]))
+            win_bin = site_bin[left:right]
+            win_gl = gl[left:right]
+            _patch_yield(ordered, ord_bin, win_bin, win_al, win_gl, law, win_fl, left, right)
+            if genotype is not ordered:
+                _patch_yield(genotype, prop_bin, win_bin, win_al, win_gl, law, win_fl, left, right)
+        if zones:
+            flips_all, own_state, own_flip = flips
+            for s_lo, s_hi, z_gp in zones:
+                if s_hi <= left or s_lo >= right:
+                    continue
+                ov_lo = max(left, s_lo)
+                ov_hi = min(right, s_hi)
+                w_ov = ov_hi - ov_lo
+                idx = np.arange(w_ov, dtype=np.int64)
+                z_slice = np.require(z_gp[ov_lo - s_lo : ov_hi - s_lo], dtype=np.float64, requirements=("C", "W"))
+                al_ov = np.require(alleles[:, ov_lo:ov_hi], dtype=np.int8, requirements=("C", "W"))
+                gl_ov = np.require(gl[ov_lo:ov_hi], dtype=np.float32, requirements=("C", "W"))
+                lw_ov = np.require(law[ov_lo - left : ov_hi - left], dtype=np.float64, requirements=("C", "W"))
+                fl_ov = np.require(flips_all[:, ov_lo:ov_hi], dtype=np.float64, requirements=("C", "W"))
+                os_ov = np.require(own_state[:, ov_lo:ov_hi], dtype=np.int64, requirements=("C", "W"))
+                of_ov = np.require(own_flip[:, ov_lo:ov_hi], dtype=np.float64, requirements=("C", "W"))
+                out_g = kernels.site_posteriors(
+                    z_slice, idx, al_ov, gl_ov, lw_ov, eps_rel, fl_ov, os_ov, of_ov, ctx.allele_misread
+                )
+                ov_has_yield = y_active and bool(np.any(y_slot[ov_lo:ov_hi] >= 0))
+                if ov_has_yield:
+                    _patch_yield(out_g, z_slice, idx, al_ov, gl_ov, lw_ov, (fl_ov, os_ov, of_ov), ov_lo, ov_hi)
+                dst = slice(ov_lo - left, ov_hi - left)
+                genotype[:, dst] = out_g
+                if partitioned or framed:
+                    z_ord = orient_zone_slice_from_posts(z_slice, posts, site_bin[ov_lo:ov_hi], frame_breaks)
+                    out_o = kernels.site_posteriors(
+                        z_ord, idx, al_ov, gl_ov, lw_ov, eps_rel, fl_ov, os_ov, of_ov, ctx.allele_misread
+                    )
+                    if ov_has_yield:
+                        _patch_yield(out_o, z_ord, idx, al_ov, gl_ov, lw_ov, (fl_ov, os_ov, of_ov), ov_lo, ov_hi)
+                    ordered[:, dst] = out_o
+        kernels.site_calls(
+            genotype, ordered, tau_g, tau_p, calls[left:right], undetermined[left:right],
+            None if scores is None else scores[:, left:right],
+        )
+
     if map_work is not None and len(windows) > 1:
         map_work(release_sites, windows)
     else:
         for bounds in windows:
             release_sites(bounds)
-    if orientation is not None:
-        bridged = _bridged_ties(ties, orientation, tau_s)
-        set_breaks = [c for c in cuts if c not in bridged]
     passage_cuts = transmission_breaks(model, n, ctx, flips)
     if passage_cuts:
         cut_bins = np.zeros(B, dtype=bool)
@@ -514,15 +646,36 @@ def release_sample(model: LabelModel, n: int, ctx: ReleaseInputs, *, map_work=No
                 source = post.sum(axis=2 - k)  # [B, n_k]: homologue k's state marginal
                 chain[k, 0] = source[:, 0]
                 chain[k, 1] = source[:, 1]
-    return SampleRelease(calls, undetermined, tuple(set_breaks), scores, chain)
+    return SampleRelease(calls, undetermined, tuple(set_breaks), scores, chain), parent_state
+
+
+def release_sample(model: LabelModel, n: int, ctx: ReleaseInputs, *, map_work=None) -> SampleRelease:
+    """One sample's release over the component's released sites.
+
+    ctx: site_bin int64 [m] (bin of each site), site_alleles int8 [S, m] (painting-state alleles at the sites),
+    site_gl float32 [m, 3] (this sample's genotype likelihoods at the sites), break_bins (this sample's painting tie
+    boundaries and withheld junction joins, as bins), tie_bins (optional: the painting tie boundaries among break_bins
+    that are not withheld junction joins), config; the solve's allele uncertainty (allele_evidence.py):
+    allele_evidence float64 [S, m] (E), flips float64 [S, m] (d of every state from E), logit_prior, robust_epsilon,
+    and excluded (this sample is kept out of the founder evidence).
+    Returns a SampleRelease with calls int8[m,2], undetermined bool[m], sorted
+    set-break bins, optional float32[2,m] reporting scores and optional
+    float64[2,2,B] source probabilities. Free-homologue chains are NaN. Inputs
+    are borrowed; arrays in the returned record are owned by this sample call.
+    The optional ordered map runs independent hard-cut intervals and final site
+    windows. Each item writes only its own bins and uses full-chain posteriors.
+    """
+    return release_sample_with_refine(model, n, ctx, refine=None, map_work=map_work)[0]
 
 
 __all__ = [
     "ReleaseInputs",
+    "compute_parent_state_only",
     "release_tables",
     "label_pair_posterior",
     "sample_flips",
     "release_sample",
+    "release_sample_with_refine",
     "bin_orientation",
     "anchor_mask",
     "frame_mask",

@@ -30,7 +30,6 @@ from ...core.errors import InputError, InvariantError
 from ...core.ties import TieSettings
 from ...science.painting.diagnostics import summarise
 from ...science.painting.parameters import LABEL_ERROR_CORRELATION
-from ...science.shared.observation import missed_view
 from ...store.identity import code_dependency_identity
 from ...store.protocol import Derivation, NumericalPolicy, claim, mark_complete, resume
 from ...store.store import CheckpointStore
@@ -156,8 +155,6 @@ def run(
             read_setup = (
                 calibration_records.read_setup(store, reader.manifest, contig) if parameters.read_classes > 1 else None
             )
-            # 4.34: the observation law from the refit on reads the run's site allele-loss rates (science.refit.miss)
-            site_miss = refit_records.site_miss(store, reader.manifest, contig)
             # BACKGROUND's mass: the contig's estimate of the unexplained copy's mass, as the fine painting's
             from ..discovery import records as discovery_records
 
@@ -166,10 +163,11 @@ def run(
             def compute(source: ContigEvidence | WindowEvidence, corrected_rows: tuple[int, ...] = ()) -> Painting:
                 if source.payload_identity != payload_identity:
                     raise InvariantError("refit painting evidence payload binding differs")
-                if site_miss is not None:
-                    # every GL the decode gathers (scalar emissions, read state, release) passes the allele-loss channel
-                    source = replace(source, likelihoods=missed_view(
-                        source.likelihoods, site_miss.dense(source.likelihoods.shape[1]), site_miss.homozygote_factor))
+                # 4.34 / 4.38: every GL the decode gathers passes gated conversion/misfit overrides and the
+                # allele-loss channel (respecting QC-A corrected_rows)
+                source = refit_records.missed_evidence(
+                    store, reader.manifest, contig, source, corrected_rows=corrected_rows, painting=painted,
+                )
                 # The redraw law is the run's reference law (the one foreign entry is unlabelled, so no law depends
                 # on the refit's label order).
                 cohort = calibration_records.reference_law(store, reader.manifest, contig, source.loo_frequencies)

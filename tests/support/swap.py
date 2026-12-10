@@ -786,19 +786,33 @@ def _compare_json_values(
         out.append(f"{path}: {a!r} != {b!r}")
 
 
-def _negate_site_miss(doc):
+def _negate_site_miss(doc, g_conv: int = 0):
     if isinstance(doc, dict):
+        if "conversion_grid" in doc and isinstance(doc["conversion_grid"], (list, tuple)):
+            g_conv = len(doc["conversion_grid"])
         out = {}
         for k, v in doc.items():
             if k == "rates" and isinstance(v, list):
                 out[k] = [-x if isinstance(x, (int, float)) else x for x in v]
             elif k == "direction_sites" and isinstance(v, list) and len(v) == 2:
                 out[k] = [v[1], v[0]]
+            elif k == "class_weights" and isinstance(v, list) and g_conv > 0:
+                swapped = []
+                for row in v:
+                    if isinstance(row, list) and len(row) >= 1 + 2 * g_conv:
+                        swapped.append(
+                            [row[0]] + row[1 + g_conv : 1 + 2 * g_conv] + row[1 : 1 + g_conv] + row[1 + 2 * g_conv :]
+                        )
+                    elif isinstance(row, list):
+                        swapped.append(list(row))
+                    else:
+                        swapped.append(row)
+                out[k] = swapped
             else:
-                out[k] = _negate_site_miss(v)
+                out[k] = _negate_site_miss(v, g_conv)
         return out
     if isinstance(doc, list):
-        return [_negate_site_miss(v) for v in doc]
+        return [_negate_site_miss(v, g_conv) for v in doc]
     return doc
 
 
@@ -860,4 +874,38 @@ def report_differences(orig_run: Path, swap_run: Path, painting_maps: dict[tuple
         ):
             diag = diag | {"site_miss/hard_rate"}
         _compare_json_values(miss_orig, miss_swap, "site_miss", problems, diagnostic_paths=diag)
+
+    from haplotype_reconstruction.stages.refit import records as refit_records
+
+    for contig in ra.contigs:
+        rfa = ra._read(refit_records, "refit", contig, panels=False)
+        rfb = rb._read(refit_records, "refit", contig, panels=False)
+        if (rfa is None) != (rfb is None):
+            problems.append(f"{contig}: founder_refit presence differs")
+            continue
+        if rfa is None or rfb is None:
+            continue
+        if len(rfa.components) != len(rfb.components):
+            problems.append(f"{contig}: founder_refit component count differs")
+            continue
+        for comp_idx, (ca, cb) in enumerate(zip(rfa.components, rfb.components)):
+            if (ca.yield_sites is None) != (cb.yield_sites is None):
+                problems.append(f"{contig} c{comp_idx}: yield_sites presence differs")
+                continue
+            if ca.yield_sites is None:
+                continue
+            if not np.array_equal(ca.yield_sites, cb.yield_sites):
+                problems.append(f"{contig} c{comp_idx}: yield_sites differ")
+                continue
+            rho_b = np.asarray(cb.yield_rho, dtype=np.float64)
+            row_map = painting_maps.get((contig, comp_idx))
+            if row_map is not None and len(row_map) == rho_b.shape[0]:
+                inv_map = {orig_r: swap_r for swap_r, orig_r in row_map.items()}
+                perm = [inv_map[orig_r] for orig_r in range(rho_b.shape[0])]
+                rho_b = rho_b[perm]
+            if ca.yield_rho.shape != rho_b.shape:
+                problems.append(f"{contig} c{comp_idx}: yield_rho shape differs ({ca.yield_rho.shape} vs {rho_b.shape})")
+                continue
+            if not _array_close(ca.yield_rho, rho_b):
+                problems.append(f"{contig} c{comp_idx}: yield_rho differs")
     return problems

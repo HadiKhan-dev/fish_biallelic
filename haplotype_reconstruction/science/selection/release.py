@@ -28,12 +28,12 @@ __all__ = ["context_witnessed", "release", "local_panel"]
 
 def context_witnessed(panel: np.ndarray, context: ContextFounders, witness: np.ndarray) -> np.ndarray:
     """bool[K, L]: cells whose allele equals the call of the context founder claiming the row in the panel's
-    shortest description, where the context refit released that call (``witness``: one row per assembled founder,
-    aligned with the founders ``context`` was built from)."""
+    shortest description, where the context refit released that call for any input founder merged into that
+    claimer (``witness``: one row per assembled founder, aligned with the founders ``context`` was built from)."""
     panel = np.asarray(panel, dtype=np.int64)
     out = np.zeros(panel.shape, dtype=np.bool_)
     for founder, row in context.matched(panel):
-        out[row] |= (panel[row] == context.founders[founder]) & witness[context.source[founder]]
+        out[row] |= (panel[row] == context.founders[founder]) & witness[context.members[founder]].any(axis=0)
     return out
 
 
