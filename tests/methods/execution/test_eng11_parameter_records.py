@@ -64,7 +64,7 @@ def test_records_are_frozen_and_owned_by_parameter_modules():
 
 def test_every_parameter_with_a_default_is_in_the_generated_reference():
     # The reference has one section per record ("## <module> — <Class>") listing each defaulted field by name. A
-    # record whose fields are all required (TierThresholds) shows its values in the owning field's expression;
+    # record whose fields are all required (ReleaseThresholds) shows its values in the owning field's expression;
     # export's output-only record is not a model parameter module.
     text = (ROOT / "docs" / "reference" / "parameters.md").read_text()
     sections = {}

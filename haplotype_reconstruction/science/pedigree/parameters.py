@@ -6,7 +6,7 @@ affects: ``preparation`` into prepared factors, ``scoring`` into screens and sco
 M2 candidate panel, direction mismatch probability into scores, and the remaining decision parameters
 into the genome-wide decision.
 
-The Tier B resampling thresholds measure conditional support.
+The pedigree resampling thresholds measure conditional support.
 
 Method: docs/methods/pedigree.md#inputs-and-outputs.
 """
@@ -102,7 +102,7 @@ class PedigreeParameters:
     release: ReleaseParameters = field(
         default_factory=ReleaseParameters,
         metadata={
-            "provenance": "PD27; internal evidence-tier parameter group; units are declared by its fields.",
+            "provenance": "PD27; internal release-rule parameter group; units are declared by its fields.",
         },
     )
     exclusion: ExclusionParameters = field(

@@ -23,7 +23,7 @@ __all__ = ["render", "write_pedigree", "COLUMNS"]
 
 # Fixed published table schemas; report construction never reads expected data.
 COLUMNS = {
-    "tier_b_relationships": [
+    "relationships": [
         "Sample",
         "Parent1",
         "Parent2",
@@ -33,7 +33,7 @@ COLUMNS = {
         "ReleaseEvidence",
         "RelationshipBasis",
     ],
-    "tier_b_partial_relationships": [
+    "partial_relationships": [
         "Sample",
         "Parent1",
         "Parent2",
@@ -49,7 +49,7 @@ COLUMNS = {
         "RelationshipBasis",
     ],
     "complete_relationships": ["Sample", "Parent1", "Parent2", "ParentState", "ObservedParentCount", "InferenceStatus"],
-    "tier_b_candidate_sets": [
+    "candidate_sets": [
         "Sample",
         "ParentState",
         "ObservedParentCount",
@@ -64,8 +64,8 @@ COLUMNS = {
         "Parent2Supported",
         "ObservedParentCountMinimum",
         "ObservedParentCountMaximum",
-        "TierBFinalStateCall",
-        "TierBReleaseEvidence",
+        "FinalStateCall",
+        "ReleaseEvidence",
     ],
     "parent_state_calls": [
         "Sample",
@@ -79,9 +79,9 @@ COLUMNS = {
         "OrderRestricted",
         "GraphDirectionResolvedAlternative",
         "SelectedParentRoleProbability",
-        "TierBStateCall",
-        "TierBFinalStateCall",
-        "TierBReleaseEvidence",
+        "ReleasedStateCall",
+        "FinalStateCall",
+        "ReleaseEvidence",
     ],
     "diagnostics": [
         "Sample",
@@ -153,17 +153,17 @@ COLUMNS = {
         "ScoredCandidateCount2",
         "M2CandidateScreenIncomplete",
         "InferenceStatus",
-        "TierBStateCall",
-        "TierBExactConfiguration",
-        "TierBExactPair",
-        "TierBParent1",
-        "TierBParent2",
+        "ReleasedStateCall",
+        "ReleasedExactConfiguration",
+        "ReleasedExactPair",
+        "ReleasedParent1",
+        "ReleasedParent2",
         "ConfigurationSupportSet",
         "Parent1CandidateSet",
         "Parent2CandidateSet",
         "EvidenceConfigurationSet",
-        "TierBFinalStateCall",
-        "TierBReleaseEvidence",
+        "FinalStateCall",
+        "ReleaseEvidence",
     ],
     "call_explanations": [
         "Sample",
@@ -194,8 +194,8 @@ COLUMNS = {
         "IncompleteM2Search",
         "GraphChangedLocalConfiguration",
         "Interpretation",
-        "TierBFinalStateCall",
-        "TierBReleaseEvidence",
+        "FinalStateCall",
+        "ReleaseEvidence",
     ],
     "alternative_explanations": [
         "Sample",
@@ -286,12 +286,12 @@ COLUMNS = {
 
 # Empty row-dict frames have no header. Fixed-column frames retain their full header.
 EMPTY_COLUMNS = {
-    "tier_b_relationships": ("ReleaseEvidence", "RelationshipBasis"),
-    "tier_b_partial_relationships": ("RelationshipBasis",),
+    "relationships": ("ReleaseEvidence", "RelationshipBasis"),
+    "partial_relationships": ("RelationshipBasis",),
     "complete_relationships": (),
-    "tier_b_candidate_sets": ("TierBFinalStateCall", "TierBReleaseEvidence"),
-    "diagnostics": ("PaintedJunctionsPerMorgan", "TierBFinalStateCall", "TierBReleaseEvidence"),
-    "call_explanations": ("TierBFinalStateCall", "TierBReleaseEvidence"),
+    "candidate_sets": ("FinalStateCall", "ReleaseEvidence"),
+    "diagnostics": ("PaintedJunctionsPerMorgan", "FinalStateCall", "ReleaseEvidence"),
+    "call_explanations": ("FinalStateCall", "ReleaseEvidence"),
     "alternative_explanations": (),
     "search_diagnostics": (),
     "chromosome_summary": (),
@@ -454,10 +454,10 @@ def render(
             result[table] = pd.DataFrame([_count_row(v, names) for v in values], columns=columns)
             continue
         oriented = table in (
-            "tier_b_relationships",
-            "tier_b_partial_relationships",
+            "relationships",
+            "partial_relationships",
             "complete_relationships",
-            "tier_b_candidate_sets",
+            "candidate_sets",
         )
         if oriented and values and values[0].parent_slot_basis is not None:
             columns.insert(columns.index("Parent2") + 1, "ParentSlotBasis")
@@ -544,7 +544,7 @@ def _painted_junction_summary(rates: np.ndarray) -> dict[str, float | str]:
 
 
 _TIER_ORDER = {"clean": 0, "corrected": 1, "interpret_with_care": 2}
-_RELATIONSHIP_TABLES = ("tier_b_relationships", "tier_b_partial_relationships", "complete_relationships")
+_RELATIONSHIP_TABLES = ("relationships", "partial_relationships", "complete_relationships")
 
 
 def _contamination_tiers(frame, tiers: Mapping[str, str]):
@@ -614,7 +614,7 @@ def write_pedigree(
 # Published report column schemas.
 # Row-dict tables use a headerless empty constructor; these constants do not
 # impose columns on those tables. Scientific values remain upstream contract fields.
-TIER_B_RELATIONSHIPS_COLUMNS = (
+RELATIONSHIPS_COLUMNS = (
     "Sample",
     "Parent1",
     "Parent2",
@@ -639,7 +639,7 @@ TIER_B_RELATIONSHIPS_COLUMNS = (
         interpret_with_care (quality/contamination.csv; 4.22) (text).
 """
 
-TIER_B_PARTIAL_RELATIONSHIPS_COLUMNS = (
+PARTIAL_RELATIONSHIPS_COLUMNS = (
     "Sample",
     "Parent1",
     "Parent2",
@@ -695,7 +695,7 @@ COMPLETE_RELATIONSHIPS_COLUMNS = (
         interpret_with_care (quality/contamination.csv; 4.22) (text).
 """
 
-TIER_B_CANDIDATE_SETS_COLUMNS = (
+CANDIDATE_SETS_COLUMNS = (
     "Sample",
     "ParentState",
     "ObservedParentCount",
@@ -710,8 +710,8 @@ TIER_B_CANDIDATE_SETS_COLUMNS = (
     "Parent2Supported",
     "ObservedParentCountMinimum",
     "ObservedParentCountMaximum",
-    "TierBFinalStateCall",
-    "TierBReleaseEvidence",
+    "FinalStateCall",
+    "ReleaseEvidence",
 )
 """Columns in published order.
 
@@ -729,8 +729,8 @@ TIER_B_CANDIDATE_SETS_COLUMNS = (
     Parent2Supported: parent2 supported (1).
     ObservedParentCountMinimum: observed parent count minimum (1).
     ObservedParentCountMaximum: observed parent count maximum (1).
-    TierBFinalStateCall: tier b final state call (1).
-    TierBReleaseEvidence: tier b release evidence (1).
+    FinalStateCall: final state call (1).
+    ReleaseEvidence: release evidence (1).
 """
 
 PARENT_STATE_CALLS_COLUMNS = (
@@ -745,9 +745,9 @@ PARENT_STATE_CALLS_COLUMNS = (
     "OrderRestricted",
     "GraphDirectionResolvedAlternative",
     "SelectedParentRoleProbability",
-    "TierBStateCall",
-    "TierBFinalStateCall",
-    "TierBReleaseEvidence",
+    "ReleasedStateCall",
+    "FinalStateCall",
+    "ReleaseEvidence",
 )
 """Columns in published order.
 
@@ -762,9 +762,9 @@ PARENT_STATE_CALLS_COLUMNS = (
     OrderRestricted: the joint read restricted this child to the consensus birth order (1).
     GraphDirectionResolvedAlternative: graph direction resolved alternative (1).
     SelectedParentRoleProbability: selected parent role probability (1).
-    TierBStateCall: tier b state call (1).
-    TierBFinalStateCall: tier b final state call (1).
-    TierBReleaseEvidence: tier b release evidence (1).
+    ReleasedStateCall: released state call (1).
+    FinalStateCall: final state call (1).
+    ReleaseEvidence: release evidence (1).
 """
 
 DIAGNOSTICS_COLUMNS = (
@@ -837,17 +837,17 @@ DIAGNOSTICS_COLUMNS = (
     "ScoredCandidateCount2",
     "M2CandidateScreenIncomplete",
     "InferenceStatus",
-    "TierBStateCall",
-    "TierBExactConfiguration",
-    "TierBExactPair",
-    "TierBParent1",
-    "TierBParent2",
+    "ReleasedStateCall",
+    "ReleasedExactConfiguration",
+    "ReleasedExactPair",
+    "ReleasedParent1",
+    "ReleasedParent2",
     "ConfigurationSupportSet",
     "Parent1CandidateSet",
     "Parent2CandidateSet",
     "EvidenceConfigurationSet",
-    "TierBFinalStateCall",
-    "TierBReleaseEvidence",
+    "FinalStateCall",
+    "ReleaseEvidence",
 )
 """Columns in published order.
 
@@ -928,17 +928,17 @@ DIAGNOSTICS_COLUMNS = (
     ScoredCandidateCount2: scored candidate count2 (1).
     M2CandidateScreenIncomplete: m2 candidate screen incomplete (1).
     InferenceStatus: inference status (1).
-    TierBStateCall: tier b state call (1).
-    TierBExactConfiguration: tier b exact configuration (1).
-    TierBExactPair: tier b exact pair (1).
-    TierBParent1: tier b parent1 (1).
-    TierBParent2: tier b parent2 (1).
+    ReleasedStateCall: released state call (1).
+    ReleasedExactConfiguration: released exact configuration (1).
+    ReleasedExactPair: released exact pair (1).
+    ReleasedParent1: released parent1 (1).
+    ReleasedParent2: released parent2 (1).
     ConfigurationSupportSet: number of ordered items in pedigree/cell_items.csv (count).
     Parent1CandidateSet: number of ordered items in pedigree/cell_items.csv (count).
     Parent2CandidateSet: number of ordered items in pedigree/cell_items.csv (count).
     EvidenceConfigurationSet: number of ordered items in pedigree/cell_items.csv (count).
-    TierBFinalStateCall: tier b final state call (1).
-    TierBReleaseEvidence: tier b release evidence (1).
+    FinalStateCall: final state call (1).
+    ReleaseEvidence: release evidence (1).
 """
 
 CALL_EXPLANATIONS_COLUMNS = (
@@ -970,8 +970,8 @@ CALL_EXPLANATIONS_COLUMNS = (
     "IncompleteM2Search",
     "GraphChangedLocalConfiguration",
     "Interpretation",
-    "TierBFinalStateCall",
-    "TierBReleaseEvidence",
+    "FinalStateCall",
+    "ReleaseEvidence",
 )
 """Columns in published order.
 
@@ -1003,8 +1003,8 @@ CALL_EXPLANATIONS_COLUMNS = (
     IncompleteM2Search: incomplete m2 search (1).
     GraphChangedLocalConfiguration: graph changed local configuration (1).
     Interpretation: interpretation (1).
-    TierBFinalStateCall: tier b final state call (1).
-    TierBReleaseEvidence: tier b release evidence (1).
+    FinalStateCall: final state call (1).
+    ReleaseEvidence: release evidence (1).
 """
 
 ALTERNATIVE_EXPLANATIONS_COLUMNS = (
@@ -1235,7 +1235,7 @@ PARENT_SLOT_COLUMNS = ("ParentSlotBasis",)
 # coverage is not a cardinality bound. Keep render()'s record-facing view intact;
 # only publication separates the cells.
 COLLECTION_COLUMNS = {
-    "tier_b_candidate_sets": ("Parent1Candidates", "Parent2Candidates", "ConfigurationCandidates"),
+    "candidate_sets": ("Parent1Candidates", "Parent2Candidates", "ConfigurationCandidates"),
     "call_explanations": ("Parent1Candidates", "Parent2Candidates", "ConfigurationCandidates"),
     "diagnostics": (
         "ConfigurationSupportSet",

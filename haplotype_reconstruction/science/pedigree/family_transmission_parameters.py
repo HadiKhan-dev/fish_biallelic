@@ -9,7 +9,7 @@ from ...core.errors import SettingsError
 
 @dataclass(frozen=True)
 class FamilyTransmissionParameters:
-    """PD29 family transmission test of retained Tier B parent edges (after the sibling guard's fixed point). The
+    """PD29 family transmission test of retained released parent edges (after the sibling guard's fixed point). The
     witness role prior has no parameter: each segment's is eps(L) / 5 from the declared painting-failure process,
     in log space (family_transmission.role_log_weights)."""
 

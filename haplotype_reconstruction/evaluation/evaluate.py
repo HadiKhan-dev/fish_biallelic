@@ -44,7 +44,7 @@ from .tasks import ChromosomeEvaluation, ChromosomeInput, EvaluationReader, Eval
 # per parent group; the N50 columns and phased_share are derived from them.
 PHASE_COLUMNS = SAMPLE_COLUMNS
 
-# Parent groups: the number of released (Tier-B supported) pedigree edges into the sample, 0, 1 or 2.
+# Parent groups: the number of released pedigree edges into the sample, 0, 1 or 2.
 PARENT_GROUPS = ("parents0", "parents1", "parents2")
 
 # Reported-interval map columns, written after every earlier column.
@@ -97,7 +97,7 @@ SEGMENT_INTERPRETATION = (
 def pedigree_counts(
     sample_ids: Sequence[str], calls: PedigreeCalls, truth: PedigreeTable, names: Sequence[str]
 ) -> MetricRow:
-    """Tier-B calls vs the true pedigree of the analysed samples.
+    """Released pedigree calls vs the true pedigree of the analysed samples.
 
     ``sample_ids``/``calls``: pedigree.records.load_calls (PedigreeCalls: state -1 unresolved, parents -1 none);
     ``truth``: the simulation manifest's PedigreeTable of the analysed samples (parents outside the analysed
@@ -520,7 +520,7 @@ def evaluate_chromosome(
 
 
 def parent_counts_of(edges: ParentEdges | None, names: Sequence[str]) -> np.ndarray | None:
-    """Count released Tier-B edges per requested sample, not truth parents or cohorts."""
+    """Count released pedigree edges per requested sample, not truth parents or cohorts."""
     if edges is None:
         return None
     sample_ids = tuple(map(str, edges.sample_ids))

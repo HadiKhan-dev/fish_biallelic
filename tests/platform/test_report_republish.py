@@ -25,14 +25,14 @@ def test_republish_retires_files_the_new_family_no_longer_writes(tmp_path, monke
     unrelated = reports / "notes.txt"
     unrelated.write_text("kept")
 
-    old = _writer(["tier_a_relationships.csv", "tier_b_relationships.csv"])
+    old = _writer(["tier_b_relationships.csv", "relationships.csv"])
     report_resume._publish(None, receipt, (), {}, (), old, (reports,), {})
-    assert (reports / "tier_a_relationships.csv").is_file()
+    assert (reports / "tier_b_relationships.csv").is_file()
 
-    new = _writer(["tier_b_relationships.csv"])
+    new = _writer(["relationships.csv"])
     report_resume._publish(None, receipt, (), {}, (), new, (reports,), {})
 
-    assert not (reports / "tier_a_relationships.csv").exists()
-    assert (reports / "tier_b_relationships.csv").is_file()
+    assert not (reports / "tier_b_relationships.csv").exists()
+    assert (reports / "relationships.csv").is_file()
     assert unrelated.read_text() == "kept"  # a file the receipt never listed is not touched
-    assert json.loads(receipt.read_text())["files"] == ["pedigree/tier_b_relationships.csv"]
+    assert json.loads(receipt.read_text())["files"] == ["pedigree/relationships.csv"]

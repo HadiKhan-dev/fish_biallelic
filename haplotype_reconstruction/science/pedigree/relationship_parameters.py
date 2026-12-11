@@ -50,9 +50,13 @@ class RelationshipParameters:
                 "reference painting's probability that a member's released pair is wrong. Since 4.35 the PAIR units "
                 "read the run's own floor, (x + 1/2) / (sum(1 - q) + 1 / (2 d)) over the pairs the neutral fit links "
                 "(science.pedigree.allowances; 3e-6 to 1.3e-3 on the validation designs); this declared value stays "
-                "the floor of the TRIO units (true full-sib trios fail at 0.04 to 26 times the pair rate, above "
-                "0.001 on contaminated and structured designs, and no label-free choice of trios gave a robust "
-                "estimate) and of every unit of a run that links no pair."
+                "the floor of the TRIO units and of every unit of a run that links no pair. Across 6 simulated "
+                "designs true full-sib trio error spans 0 (bc8) and 2.85e-6 (tc3) to 6.17e-3 (adq); every label-free "
+                "estimator fails 2x truth calibration on at least one design (pair_error misses by up to 20x: 0.05x "
+                "on famhsd, 3.31x on f3c2; strongest trio candidate fam_FEAS@1e-2 hits 3.01x on tc3, 0.50x on f3c2 "
+                "with 24% non-sib contamination, 0/6 true trios on bc8, and truncates the top 17% of true trios on "
+                "adq). Keeping 1e-3 has zero decision impact (0/60 baseline and 0/98 post-fix withheld on adq, 0/0 "
+                "false on f3c2)."
             ),
         },
     )

@@ -2,23 +2,33 @@
 
 from numba import types
 
-from .read_layout import _READ_TAILS, _reset, _width, extend
+from .read_layout import _F64_1, _F64_2, _READ_TAILS, _reset, _width, extend
 from .relatives import OVERLOADS as RELATIVE_OVERLOADS
+
+_FAILURE_RW = (_F64_1, _F64_2, _F64_2)
+_FAILURE_RO = (
+    types.Array(types.float64, 1, "C", readonly=True, aligned=True),
+    types.Array(types.float64, 2, "C", readonly=True, aligned=True),
+    types.Array(types.float64, 2, "C", readonly=True, aligned=True),
+)
 
 OVERLOADS = {
     "read_forward._apply_log_emission": (
         (
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 4, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
+            types.int64,
+            types.int64,
         ),
     ),
     "read_forward._apply_probability_emission": (
         (
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 4, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
+            types.int64,
+            types.int64,
         ),
     ),
-    "read_forward._normalise": ((types.Array(types.float64, 2, "C", readonly=False, aligned=True),),),
 }
 
 
@@ -364,14 +374,14 @@ _PATH_OVERLOADS = (
     )
 
 
+_PATH_OVERLOADS = tuple(
+    sig[:14] + (_FAILURE_RO if not sig[4].mutable else _FAILURE_RW) + sig[14:]
+    for sig in _PATH_OVERLOADS
+)
+
 OVERLOADS["read_forward.score_path"] = extend(_PATH_OVERLOADS, *_READ_TAILS)
-for _name in ("_apply_probability_emission", "_apply_log_emission", "_normalise"):
-    OVERLOADS[f"read_forward.{_name}"] = tuple(dict.fromkeys(
-        (types.Array(types.float64, 3, "C", readonly=False, aligned=True),) + tuple(signature[1:])
-        for signature in OVERLOADS[f"read_forward.{_name}"]))
-# inline helpers (compiled into their callers) and the remaining kernels' observed overloads follow
-for _name in ("_initial_state", "_bin_products"):
-    OVERLOADS.setdefault(f"read_forward.{_name}", ())
+# inline helper (compiled into its callers) and the remaining kernels' observed overloads follow
+OVERLOADS.setdefault("read_forward._initial_state", ())
 
 
 _T2_OBSERVED = {
@@ -478,11 +488,15 @@ _T2_OBSERVED = {
     ),
 }
 for _name, _signatures in _T2_OBSERVED.items():
-    OVERLOADS[_name] = tuple(dict.fromkeys(tuple(OVERLOADS.get(_name, ())) + _signatures))
+    _with_fail = tuple(
+        sig[:14] + (_FAILURE_RO if not sig[4].mutable else _FAILURE_RW) + sig[14:]
+        for sig in _signatures
+    )
+    OVERLOADS[_name] = tuple(dict.fromkeys(tuple(OVERLOADS.get(_name, ())) + _with_fail))
 
 
 OVERLOADS["read_forward.score_path"] = tuple(
-    sig[:28] + (_reset, _width) + sig[28:] for sig in OVERLOADS["read_forward.score_path"])
+    sig[:31] + (_reset, _width) + sig[31:] for sig in OVERLOADS["read_forward.score_path"])
 
 
 # _m1_pairs also calls the uncached-path entry with literal source-slot flags. Its remaining
@@ -491,3 +505,21 @@ _m1_path = (types.int64, types.int64, types.literal(0), types.literal(1))
 OVERLOADS["read_forward.score_path"] = tuple(dict.fromkeys(
     OVERLOADS["read_forward.score_path"]
     + tuple(_m1_path + sig[1:-1] for sig in RELATIVE_OVERLOADS["relatives._m1_pairs"])))
+
+# _bin_products is a non-inlined helper called from score_path (with omitted reuse args) and from
+# read_block_forward._score_tile (both omitted and explicit background_row / reuse_background_row).
+_F64_3 = types.Array(types.float64, 3, "C", readonly=False, aligned=True)
+_BP_OMITTED = (types.Omitted(None), types.Omitted(False))
+_BP_REUSE = (_F64_1, types.boolean)
+_bp_base = tuple(dict.fromkeys(
+    (_F64_3, sig[0], sig[1], sig[2], sig[3], types.int64, sig[5], *sig[17:23], *sig[26:29])
+    for sig in OVERLOADS["read_forward.score_path"]
+))
+OVERLOADS["read_forward._bin_products"] = tuple(dict.fromkeys(
+    tuple(base + _BP_OMITTED for base in _bp_base)
+    + tuple(
+        base + _BP_REUSE
+        for base in _bp_base
+        if base[1] == types.int64 and base[2] == types.int64 and base[3] == types.int64 and base[4] == types.int64
+    )
+))

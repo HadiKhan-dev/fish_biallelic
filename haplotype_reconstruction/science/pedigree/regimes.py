@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from ...contracts.map_scale import MapScaleEstimate, MaterialChoice
-from ...contracts.pedigree import PreparedChromosome, TierReach
+from ...contracts.pedigree import MaterialReach, PreparedChromosome
 from ...core.errors import InvariantError
 from ..shared.material import unit_count
 from .blocks import component_length
@@ -61,7 +61,7 @@ class Regime:
     """``name`` is "not_assessable", "low_material" or "standard"."""
 
     name: str
-    reach: TierReach
+    reach: MaterialReach
 
 
 def layout(prepared: PreparedChromosome) -> Layout:
@@ -110,21 +110,21 @@ def axis(layouts: Sequence[Layout], material: MaterialParameters) -> MaterialAxi
     )
 
 
-def reach(morgans: float, units: int, material: MaterialParameters) -> TierReach:
+def reach(morgans: float, units: int, material: MaterialParameters) -> MaterialReach:
     """The material statement of a run of U = ``morgans`` working Morgans in ``units`` units."""
     if morgans < material.assessable_morgans:
-        name, tier_b = "not_assessable", False
-        verdict = f"Tier B not assessable (requires at least {material.assessable_morgans:g} Morgans)"
+        name, assessable = "not_assessable", False
+        verdict = f"pedigree not assessable (requires at least {material.assessable_morgans:g} Morgans)"
     elif morgans < material.standard_morgans:
-        name, tier_b = "low_material", True
-        verdict = f"Tier B assessable in the low-material regime (below {material.standard_morgans:g} Morgans)"
+        name, assessable = "low_material", True
+        verdict = f"pedigree assessable in the low-material regime (below {material.standard_morgans:g} Morgans)"
     else:
-        name, tier_b = "standard", True
-        verdict = "Tier B assessable in the standard regime"
+        name, assessable = "standard", True
+        verdict = "pedigree assessable in the standard regime"
     statement = (f"{morgans:.2f} working Morgans of informative material in {units} units of "
                  f"{material.unit_morgans:g} Morgan: {verdict}")
-    return TierReach(float(morgans), int(units), name, tier_b, material.unit_morgans,
-                     material.assessable_morgans, material.standard_morgans, statement)
+    return MaterialReach(float(morgans), int(units), name, assessable, material.unit_morgans,
+                         material.assessable_morgans, material.standard_morgans, statement)
 
 
 def classify(morgans: float, units: int, parameters: PedigreeParameters) -> Regime:
@@ -141,7 +141,7 @@ def effective(parameters: PedigreeParameters, regime: str) -> PedigreeParameters
     return replace(parameters,
         exposure=replace(parameters.exposure, minimum_exposed_units=1.0),
         release=replace(parameters.release, minimum_informative_units=1.0,
-            tier_b=replace(parameters.release.tier_b,
+            thresholds=replace(parameters.release.thresholds,
                 configuration_bootstrap=material.low_bootstrap, parent_bootstrap=material.low_bootstrap,
                 lobo_fraction=material.low_leave_one_out)))
 

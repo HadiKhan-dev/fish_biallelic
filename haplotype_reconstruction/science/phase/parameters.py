@@ -193,15 +193,28 @@ class PhaseParameters:
         default=(2.0**-10, 2.0**-9, 2.0**-8, 2.0**-7, 2.0**-6, 2.0**-5, 2.0**-4, 2.0**-3),
         metadata={
             "units": "probability",
-            "provenance": "D1 round 2; dyadic slab spans sparse to substantial recurrent wrong-allele reads in "
-                          "either homozygote, with equal weight per direction and rate.",
+            "provenance": (
+                "D1 round 2; dyadic slab [2^-10, 2^-3] spans sparse to substantial recurrent wrong-allele reads "
+                "in either homozygote, with equal weight per direction and rate. Upper bound 2^-3 = 0.125 is a "
+                "heterozygote (h = 0.5) identifiability wall (4x separation below 0.5): extending to 2^-1 = 0.5 "
+                "regressed genotype errors on all 3 realistic high-accuracy arms (tc3:c1 +75 / +8.5%, f3c2:chr2 "
+                "+178 / +4.9%, d3p_f0:chr1 +83 / +7.0%). Lower bound 2^-10 is active on real TroMau (mode 2^-7, "
+                "110-323 sites/contig at 2^-9, 43 at 2^-10 genome-wide). Continuous 1D MLE is 39.3x-40.8x slower "
+                "in CPU; 8-point quadrature on [2^-10, 2^-3] matches 32-point exact integration (symdiff <= 1) "
+                "and dyadic phase accuracy; keeping site_error over refit override_sites (88.3%-99.7% overlap) "
+                "avoids +81 to +835 (+6.8% to +23.1%) genotype error regressions on standard-depth realistic arms."
+            ),
         },
     )
     site_error_bic_penalty: float = field(
         default=0.5,
         metadata={
             "units": "nats per log site count",
-            "provenance": "D1 round 2; marginal gain must exceed the BIC charge for one fitted contig prevalence.",
+            "provenance": (
+                "D1 round 2; marginal gain must exceed 0.5 log(L) (Schwarz/Laplace penalty for one fitted contig "
+                "prevalence). Agrees 84/84 contigs (100%, 55/55 triggered) with exact Jeffreys marginal log Bayes "
+                "factor lbf_J > 0 across 12 audited runs (L = 1,500 to 329,391, tracking lbf_J within < 1 nat)."
+            ),
         },
     )
     site_error_direction_posterior: float = field(

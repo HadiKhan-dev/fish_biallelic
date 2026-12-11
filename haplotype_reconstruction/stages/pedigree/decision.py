@@ -27,6 +27,7 @@ from ...contracts.pedigree import (
     Pedigree,
     PedigreeReportInputs,
     PreparedChromosome,
+    RelationshipChance,
     RelationshipEvidence,
     RelationshipRequest,
     ReleasedDecision,
@@ -39,8 +40,9 @@ from ...core.errors import InputError, InvariantError
 from ...engine.cpu import TASK_THREADS
 from ...engine.records import record_diagnostic
 from ...engine.workers import ResidentRef, release_resident, release_shared_value, resident_value, retain
-from ...science.pedigree import material_veto, not_assessable, panel, regimes, resampling, stacking
+from ...science.pedigree import guard, material_veto, not_assessable, panel, regimes, resampling, stacking
 from ...science.pedigree import run as science
+from ...science.pedigree import witness_discovery
 from ...science.pedigree.decision import FullSelection
 from ...science.pedigree.exclusion_parameters import ExclusionParameters
 from ...science.pedigree.parameters import PedigreeParameters
@@ -496,19 +498,282 @@ def _release(
     veto_only: bool = False,
     veto: material_veto.VetoSet | None = None,
 ) -> Expansion | material_veto.VetoSet:
-    """Freeze the PD29 family transmission request after the guard's fixed point; score it per contig when any
-    retained edge has enough witnesses, then release. On the both-maps route each regime's chain runs this step,
-    so the family transmission vote acts in the veto regime's released calls as in the applied regime's."""
+    """After the guard's fixed point, discover painting-verified full-sib witnesses for any retained edge
+    with fewer than ``minimum_witnesses`` relatedness witnesses, then freeze and score the PD29 family
+    transmission request per contig and release. Skips witness discovery with zero overhead when every
+    retained edge already has enough relatedness witnesses. On the both-maps route each regime's chain runs
+    this step, so witness discovery and family transmission act in both the veto and applied regimes."""
     count_parts = len(science.exclusion_contigs(request))
     relationship_evidence = tuple(x for x in evidence[count_parts:] if isinstance(x, RelationshipEvidence))
-    transmitted, _ = science.transmission_request(decided, request, inputs.relatedness, inputs.observed_counts,
-                                                  parameters, relationship_evidence=relationship_evidence)
-    kwargs = dict(workers=workers, file=file, numerical_policy=numerical_policy, receipt=receipt,
-                  veto_only=veto_only, veto=veto)
+    effective_parameters = regimes.effective(parameters, decided.scores.regime)
+    preliminary_guard = guard.fixed_point(
+        request.before_edges, inputs.relatedness, request.relationship, relationship_evidence, effective_parameters
+    )
+    pair_plan = witness_discovery.plan_pair_screen(
+        decided.scores.sample_ids,
+        request.contigs,
+        request.before_edges,
+        preliminary_guard,
+        inputs.relatedness,
+        request.relationship,
+        relationship_evidence,
+        effective_parameters,
+    )
+    kwargs = dict(
+        workers=workers,
+        file=file,
+        numerical_policy=numerical_policy,
+        receipt=receipt,
+        veto_only=veto_only,
+        veto=veto,
+    )
+    if pair_plan is None:
+        return _dispatch_transmission(inputs, parameters, decided, request, evidence, None, **kwargs)
+    if not len(pair_plan.missing_request.dyads):
+        return _witness_pairs_gathered(inputs, parameters, decided, request, evidence, pair_plan, (), **kwargs)
+    chances_by_contig = {record.contig: record.components for record in relationship_evidence}
+    parts = tuple(
+        _witness_relationship_task(
+            p,
+            parameters,
+            pair_plan.missing_request,
+            index,
+            unit="witness_pairs",
+            cores=workers,
+            chances=chances_by_contig.get(p.contig),
+        )
+        for index, p in enumerate(inputs.prepared)
+    )
+    retained = retain((inputs, parameters, decided, request, evidence, pair_plan), "witness_pairs")
+    gather = Task(
+        TaskKey("pedigree", "witness_pairs_gather"),
+        _witness_pairs_retained,
+        args=(retained, tuple(ResultRef(t.key) for t in parts)),
+        kwargs=dict(file=file, numerical_policy=numerical_policy, receipt=receipt, veto_only=veto_only, veto=veto),
+        depends_on=tuple(t.key for t in parts),
+        affinity=_AFFINITY,
+        resources=ResourceRequest(max_cores=workers),
+        thread_argument="workers",
+    )
+    return Expansion(parts, gather)
+
+
+def _witness_pairs_retained(
+    reference: ResidentRef,
+    extra_pair_evidence: tuple[RelationshipEvidence, ...],
+    *,
+    workers: int = 1,
+    file: CheckpointFile | None = None,
+    numerical_policy: NumericalPolicy | None = None,
+    receipt: bool = False,
+    veto_only: bool = False,
+    veto: material_veto.VetoSet | None = None,
+) -> Expansion | material_veto.VetoSet:
+    """Borrow the retained decision bundle after per-contig witness pair scoring."""
+    inputs, parameters, decided, request, evidence, pair_plan = resident_value(reference)
+    try:
+        return _witness_pairs_gathered(
+            inputs,
+            parameters,
+            decided,
+            request,
+            evidence,
+            pair_plan,
+            tuple(extra_pair_evidence),
+            workers=workers,
+            file=file,
+            numerical_policy=numerical_policy,
+            receipt=receipt,
+            veto_only=veto_only,
+            veto=veto,
+        )
+    finally:
+        release_resident(reference)
+
+
+def _witness_pairs_gathered(
+    inputs: DecisionStageInputs,
+    parameters: PedigreeParameters,
+    decided: Decision,
+    request: ExclusionRequest,
+    evidence: tuple[ExclusionEvidence | RelationshipEvidence, ...],
+    pair_plan: witness_discovery.PairDiscoveryPlan,
+    extra_pair_evidence: tuple[RelationshipEvidence, ...],
+    *,
+    workers: int = 1,
+    file: CheckpointFile | None = None,
+    numerical_policy: NumericalPolicy | None = None,
+    receipt: bool = False,
+    veto_only: bool = False,
+    veto: material_veto.VetoSet | None = None,
+) -> Expansion | material_veto.VetoSet:
+    """Screen candidate dyads and dispatch per-contig PD28 trio verification for passing candidates."""
+    count_parts = len(science.exclusion_contigs(request))
+    relationship_evidence = tuple(x for x in evidence[count_parts:] if isinstance(x, RelationshipEvidence))
+    effective_parameters = regimes.effective(parameters, decided.scores.regime)
+    trio_plan = witness_discovery.plan_trio_verification(
+        pair_plan,
+        request.relationship,
+        relationship_evidence,
+        extra_pair_evidence,
+        effective_parameters,
+    )
+    kwargs = dict(
+        workers=workers,
+        file=file,
+        numerical_policy=numerical_policy,
+        receipt=receipt,
+        veto_only=veto_only,
+        veto=veto,
+    )
+    if trio_plan is None:
+        return _dispatch_transmission(inputs, parameters, decided, request, evidence, None, **kwargs)
+    if not len(trio_plan.missing_request.trios):
+        return _witness_trios_gathered(inputs, parameters, decided, request, evidence, trio_plan, (), **kwargs)
+    chances_by_contig = {record.contig: record.components for record in relationship_evidence}
+    parts = tuple(
+        _witness_relationship_task(
+            p,
+            parameters,
+            trio_plan.missing_request,
+            index,
+            unit="witness_trios",
+            cores=workers,
+            chances=chances_by_contig.get(p.contig),
+        )
+        for index, p in enumerate(inputs.prepared)
+    )
+    retained = retain((inputs, parameters, decided, request, evidence, trio_plan), "witness_trios")
+    gather = Task(
+        TaskKey("pedigree", "witness_trios_gather"),
+        _witness_trios_retained,
+        args=(retained, tuple(ResultRef(t.key) for t in parts)),
+        kwargs=dict(file=file, numerical_policy=numerical_policy, receipt=receipt, veto_only=veto_only, veto=veto),
+        depends_on=tuple(t.key for t in parts),
+        affinity=_AFFINITY,
+        resources=ResourceRequest(max_cores=workers),
+        thread_argument="workers",
+    )
+    return Expansion(parts, gather)
+
+
+def _witness_trios_retained(
+    reference: ResidentRef,
+    extra_trio_evidence: tuple[RelationshipEvidence, ...],
+    *,
+    workers: int = 1,
+    file: CheckpointFile | None = None,
+    numerical_policy: NumericalPolicy | None = None,
+    receipt: bool = False,
+    veto_only: bool = False,
+    veto: material_veto.VetoSet | None = None,
+) -> Expansion | material_veto.VetoSet:
+    """Borrow the retained decision bundle after per-contig witness trio verification."""
+    inputs, parameters, decided, request, evidence, trio_plan = resident_value(reference)
+    try:
+        return _witness_trios_gathered(
+            inputs,
+            parameters,
+            decided,
+            request,
+            evidence,
+            trio_plan,
+            tuple(extra_trio_evidence),
+            workers=workers,
+            file=file,
+            numerical_policy=numerical_policy,
+            receipt=receipt,
+            veto_only=veto_only,
+            veto=veto,
+        )
+    finally:
+        release_resident(reference)
+
+
+def _witness_trios_gathered(
+    inputs: DecisionStageInputs,
+    parameters: PedigreeParameters,
+    decided: Decision,
+    request: ExclusionRequest,
+    evidence: tuple[ExclusionEvidence | RelationshipEvidence, ...],
+    trio_plan: witness_discovery.TrioDiscoveryPlan,
+    extra_trio_evidence: tuple[RelationshipEvidence, ...],
+    *,
+    workers: int = 1,
+    file: CheckpointFile | None = None,
+    numerical_policy: NumericalPolicy | None = None,
+    receipt: bool = False,
+    veto_only: bool = False,
+    veto: material_veto.VetoSet | None = None,
+) -> Expansion | material_veto.VetoSet:
+    """Select verified witnesses from combined trio evidence, then freeze and dispatch PD29."""
+    count_parts = len(science.exclusion_contigs(request))
+    relationship_evidence = tuple(x for x in evidence[count_parts:] if isinstance(x, RelationshipEvidence))
+    effective_parameters = regimes.effective(parameters, decided.scores.regime)
+    extra_witnesses = witness_discovery.select_witnesses(
+        trio_plan,
+        request.relationship,
+        relationship_evidence,
+        extra_trio_evidence,
+        effective_parameters,
+    )
+    return _dispatch_transmission(
+        inputs,
+        parameters,
+        decided,
+        request,
+        evidence,
+        extra_witnesses,
+        workers=workers,
+        file=file,
+        numerical_policy=numerical_policy,
+        receipt=receipt,
+        veto_only=veto_only,
+        veto=veto,
+    )
+
+
+def _dispatch_transmission(
+    inputs: DecisionStageInputs,
+    parameters: PedigreeParameters,
+    decided: Decision,
+    request: ExclusionRequest,
+    evidence: tuple[ExclusionEvidence | RelationshipEvidence, ...],
+    extra_witnesses: Mapping[tuple[int, int], tuple[int, ...]] | None,
+    *,
+    workers: int = 1,
+    file: CheckpointFile | None = None,
+    numerical_policy: NumericalPolicy | None = None,
+    receipt: bool = False,
+    veto_only: bool = False,
+    veto: material_veto.VetoSet | None = None,
+) -> Expansion | material_veto.VetoSet:
+    """Freeze the PD29 family transmission request (with any discovered witnesses) and score per contig."""
+    count_parts = len(science.exclusion_contigs(request))
+    relationship_evidence = tuple(x for x in evidence[count_parts:] if isinstance(x, RelationshipEvidence))
+    transmitted, _ = science.transmission_request(
+        decided,
+        request,
+        inputs.relatedness,
+        inputs.observed_counts,
+        parameters,
+        relationship_evidence=relationship_evidence,
+        extra_witnesses=extra_witnesses,
+    )
+    kwargs = dict(
+        workers=workers,
+        file=file,
+        numerical_policy=numerical_policy,
+        receipt=receipt,
+        veto_only=veto_only,
+        veto=veto,
+    )
     if not len(transmitted.parents):
-        return _release_final(inputs, parameters, decided, request, evidence, (), **kwargs)
+        return _release_final(
+            inputs, parameters, decided, request, evidence, (), extra_witnesses=extra_witnesses, **kwargs
+        )
     parts = tuple(_transmission_task(p, parameters, transmitted, cores=workers) for p in inputs.prepared)
-    retained = retain((inputs, parameters, decided, request, evidence), "transmission")
+    retained = retain((inputs, parameters, decided, request, evidence, extra_witnesses), "transmission")
     gather = Task(
         TaskKey("pedigree", "release_transmitted"),
         _release_transmitted,
@@ -534,11 +799,23 @@ def _release_transmitted(
     veto: material_veto.VetoSet | None = None,
 ) -> Expansion | material_veto.VetoSet:
     """Borrow the retained decision bundle again with the per-contig family transmission evidence."""
-    inputs, parameters, decided, request, evidence = resident_value(reference)
+    inputs, parameters, decided, request, evidence, extra_witnesses = resident_value(reference)
     try:
-        return _release_final(inputs, parameters, decided, request, evidence, tuple(transmission_evidence),
-                              workers=workers, file=file, numerical_policy=numerical_policy, receipt=receipt,
-                              veto_only=veto_only, veto=veto)
+        return _release_final(
+            inputs,
+            parameters,
+            decided,
+            request,
+            evidence,
+            tuple(transmission_evidence),
+            extra_witnesses=extra_witnesses,
+            workers=workers,
+            file=file,
+            numerical_policy=numerical_policy,
+            receipt=receipt,
+            veto_only=veto_only,
+            veto=veto,
+        )
     finally:
         release_resident(reference)
 
@@ -551,6 +828,7 @@ def _release_final(
     evidence: tuple[ExclusionEvidence | RelationshipEvidence, ...],
     transmission_evidence: tuple[TransmissionEvidence, ...],
     *,
+    extra_witnesses: Mapping[tuple[int, int], tuple[int, ...]] | None = None,
     workers: int = 1,
     file: CheckpointFile | None = None,
     numerical_policy: NumericalPolicy | None = None,
@@ -573,6 +851,7 @@ def _release_final(
         relationship_evidence=relationship_evidence,
         transmission_evidence=transmission_evidence,
         unresolved_rate_samples=sum(inputs.identities.exclusion_rate_at_top),
+        extra_witnesses=extra_witnesses,
     )
     if veto_only:
         return material_veto.veto_set(released, inputs.genome.regime)
@@ -801,6 +1080,63 @@ def _relationship_task(
         kwargs=dict(file=file, identity=identity),
         inputs=(RecordKey(prepared.contig, PREPARED),),
         outputs=(RecordKey(prepared.contig, relationship.KEY),),
+        affinity=prepared.contig,
+        resources=ResourceRequest(max_cores=cores),
+        thread_argument="threads",
+    )
+
+
+def _witness_relationship_stored(
+    reference: StoredPrepared,
+    parameters: PedigreeParameters,
+    request: RelationshipRequest,
+    contig_index: int,
+    *,
+    threads: int = 1,
+    chances: tuple[RelationshipChance, ...] | None = None,
+) -> RelationshipEvidence:
+    if reference.summary.scored_component_count == 0:
+        return RelationshipEvidence(
+            reference.contig,
+            request.sample_ids,
+            request.dyads,
+            request.trios,
+            np.zeros((len(request.dyads), 4), dtype=np.float64),
+            np.zeros((len(request.trios), 4), dtype=np.float64),
+            (),
+        )
+    prepared = load_product(reference.file, PREPARED, reference.identity, prepare.PreparedAdapter())
+    if prepared is None:
+        raise InvariantError("relationship evidence requires complete prepared inputs")
+    return relationship.run(prepared, parameters, request, contig_index, threads=threads, chances=chances)
+
+
+def _witness_relationship_task(
+    prepared: PreparedChromosome | StoredPrepared,
+    parameters: PedigreeParameters,
+    request: RelationshipRequest,
+    contig_index: int,
+    *,
+    unit: str,
+    cores: int,
+    chances: tuple[RelationshipChance, ...] | None = None,
+) -> Task:
+    if not isinstance(prepared, StoredPrepared):
+        return Task(
+            TaskKey("pedigree", unit, prepared.contig),
+            relationship.run,
+            args=(prepared, parameters, request, contig_index),
+            kwargs=dict(chances=chances),
+            affinity=prepared.contig,
+            resources=ResourceRequest(max_cores=cores),
+            thread_argument="threads",
+        )
+    return Task(
+        TaskKey("pedigree", unit, prepared.contig),
+        _witness_relationship_stored,
+        args=(prepared, parameters, request, contig_index),
+        kwargs=dict(chances=chances),
+        inputs=(RecordKey(prepared.contig, PREPARED),),
         affinity=prepared.contig,
         resources=ResourceRequest(max_cores=cores),
         thread_argument="threads",

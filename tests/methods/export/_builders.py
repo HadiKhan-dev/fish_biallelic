@@ -55,6 +55,7 @@ from haplotype_reconstruction.contracts.pedigree import (
     GuardSummary,
     GuardView,
     GuardViewRow,
+    MaterialReach,
     ParentEdges,
     ParentStateView,
     PartialRelationshipView,
@@ -65,7 +66,6 @@ from haplotype_reconstruction.contracts.pedigree import (
     RelativeContrasts,
     SearchDiagnosticView,
     SibshipPrior,
-    TierReach,
 )
 from haplotype_reconstruction.contracts.phase import PhaseDiagnostics, PhasedSamples
 from haplotype_reconstruction.contracts.recombination import (
@@ -579,8 +579,8 @@ def make_pedigree(
     slot_basis = ("unordered", "single", "none") if with_slot_basis else (None, None, None)
 
     if with_empty_tables:
-        rel_b: tuple[RelationshipView, ...] = ()
-        partial_b: tuple[PartialRelationshipView, ...] = ()
+        rel_rows: tuple[RelationshipView, ...] = ()
+        partial_rows: tuple[PartialRelationshipView, ...] = ()
         complete: tuple[RelationshipView, ...] = ()
         cand_sets: tuple[CandidateView, ...] = ()
         state_calls: tuple[ParentStateView, ...] = ()
@@ -605,12 +605,12 @@ def make_pedigree(
         guard_v = GuardView(rows=(), cleaning_iterations=0, cleaning_converged=True, cleaning_iteration_bound=10)
         blocks: tuple[BlockSummaryView, ...] = ()
     else:
-        rel_b = (
-            RelationshipView(0, 1, 2, 2, 2.0, "tier_b_supported_two_observed_parents", "unit_resampling", slot_basis[0], None, "family"),
-            RelationshipView(1, 2, -1, 1, 1.0, "tier_b_supported_one_observed_parent", "unit_resampling", slot_basis[1], None, "pair_only"),
+        rel_rows = (
+            RelationshipView(0, 1, 2, 2, 2.0, "released_two_observed_parents", "unit_resampling", slot_basis[0], None, "family"),
+            RelationshipView(1, 2, -1, 1, 1.0, "released_one_observed_parent", "unit_resampling", slot_basis[1], None, "pair_only"),
             RelationshipView(2, -1, -1, -1, float("nan"), "unresolved", "none", slot_basis[2], None, ""),
         )
-        partial_b = (
+        partial_rows = (
             PartialRelationshipView(0, 1, 2, 2, 2.0, "ok", True, True, True, 2, 2, "unit_resampling", slot_basis[0], None, "family"),
             PartialRelationshipView(1, 2, -1, 1, 1.0, "ok", True, False, True, 1, 1, "unit_resampling", slot_basis[1], None, "pair_only"),
             PartialRelationshipView(2, -1, -1, -1, float("nan"), "unresolved", False, False, False, 0, 2, "none", slot_basis[2], None, ""),
@@ -700,11 +700,11 @@ def make_pedigree(
                 scored_candidate_count2=1,
                 m2_candidate_screen_incomplete=False,
                 inference_status="ok",
-                tier_b_state_call=i < 2,
-                tier_b_exact_configuration=i < 2,
-                tier_b_exact_pair=i == 0,
-                tier_b_parent1=i < 2,
-                tier_b_parent2=i == 0,
+                released_state_call=i < 2,
+                released_exact_configuration=i < 2,
+                released_exact_pair=i == 0,
+                released_parent1=i < 2,
+                released_parent2=i == 0,
                 configuration_support_set=(
                     ConfigurationSupport(2, (1, 2), 0.9124),
                     ConfigurationSupport(0, (), 0.0876),
@@ -714,8 +714,8 @@ def make_pedigree(
                 parent1_candidate_set=(1, 2) if i == 0 else (),
                 parent2_candidate_set=(2,) if i == 0 else (),
                 evidence_configuration_set=((1, 2), (1,)) if i == 0 else (),
-                tier_b_final_state_call=i < 2,
-                tier_b_release_evidence="unit_resampling" if i < 2 else "none",
+                final_state_call=i < 2,
+                release_evidence="unit_resampling" if i < 2 else "none",
             )
             for i in range(n)
         )
@@ -774,7 +774,7 @@ def make_pedigree(
         rel_c = (
             RelativeContrasts(
                 pairs=np.asarray([[0, 1]], dtype=np.int64),
-                views=(("tier_b", "complete"),),
+                views=(("released", "complete"),),
                 second_degree=np.asarray([15.2], dtype=np.float64),
                 full_sib=np.asarray([18.4], dtype=np.float64),
                 usable_chromosomes=np.asarray([1], dtype=np.int64),
@@ -824,10 +824,10 @@ def make_pedigree(
         )
 
     views = PedigreeViews(
-        tier_b_relationships=rel_b,
-        tier_b_partial_relationships=partial_b,
+        relationships=rel_rows,
+        partial_relationships=partial_rows,
         complete_relationships=complete,
-        tier_b_candidate_sets=cand_sets,
+        candidate_sets=cand_sets,
         parent_state_calls=state_calls,
         diagnostics=diags,
         call_explanations=call_expl,
@@ -856,11 +856,11 @@ def make_pedigree(
         observed_parent_minimum=np.asarray([2, 1, 0], dtype=np.int64),
         observed_parent_maximum=np.asarray([2, 1, 2], dtype=np.int64),
     )
-    reach = TierReach(
+    reach = MaterialReach(
         informative_morgans=14.0 if regime == "standard" else 6.0,
         informative_units=14 if regime == "standard" else 6,
         regime=regime,
-        tier_b_reachable=regime != "not_assessable",
+        assessable=regime != "not_assessable",
         unit_morgans=1.0,
         assessable_morgans=4.0,
         standard_morgans=10.0,

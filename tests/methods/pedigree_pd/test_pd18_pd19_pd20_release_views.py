@@ -1,4 +1,4 @@
-"""PD18, PD19, PD20: Tier B state and exact-configuration release (PD18), complete acyclic best-guess view (PD19),
+"""PD18, PD19, PD20: Pedigree state and exact-configuration release (PD18), complete acyclic best-guess view (PD19),
 and marginal / partial parent edges (PD20)."""
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from haplotype_reconstruction.science.shared.parameters import RELEASE_LOG_ODDS
 pytestmark = pytest.mark.method_unit("pd18", "pd19", "pd20")
 
 
-# ------------------------------------------------------------------------- PD18: Tier B state & exact configuration
+# ------------------------------------------------------------------------- PD18: state & exact configuration release
 def test_pd18_orientation_cutoff_closed_form():
     params = builders.fast_parameters()
     p = params.release.orientation_reversal_probability
@@ -35,13 +35,13 @@ def test_pd18_orientation_cutoff_closed_form():
 
 
 def test_pd18_inclusive_threshold_boundaries():
-    """Every fraction and orientation threshold in tier_calls is inclusive (>=)."""
+    """Every fraction and orientation threshold in release_calls is inclusive (>=)."""
     n = 4
     alt = builders.small_alternatives(n)
     ids = builders.names(n)
     eligibility = ParentEligibility.unrestricted(ids)
     params = builders.fast_parameters()
-    t = params.release.tier_b
+    t = params.release.thresholds
 
     local_rows = {
         0: builders.row_of(alt, 0, (1,)),  # exact boundary -> passes
@@ -63,13 +63,13 @@ def test_pd18_inclusive_threshold_boundaries():
         parent_bootstrap=np.array([[t.parent_bootstrap, np.nan]] * n),
         parent_loco=np.array([[t.lobo_fraction, np.nan], [t.lobo_fraction, np.nan], [t.lobo_fraction - 1e-6, np.nan], [t.lobo_fraction, np.nan]]),
     )
-    calls = release.tier_calls(full, ev, eligibility, params)
+    calls = release.release_calls(full, ev, eligibility, params)
     assert calls.state[0] == M1 and calls.row[0] == local_rows[0]
-    assert calls.status[0] == "tier_b_supported_one_observed_parent"
-    assert calls.state[1] == UNRESOLVED and calls.status[1] == "unresolved_below_tier_b_state_support"
-    assert calls.state[2] == UNRESOLVED and calls.status[2] == "unresolved_tier_b_no_stable_parent"
+    assert calls.status[0] == "released_one_observed_parent"
+    assert calls.state[1] == UNRESOLVED and calls.status[1] == "unresolved_below_state_support"
+    assert calls.state[2] == UNRESOLVED and calls.status[2] == "unresolved_no_stable_parent"
     assert calls.state[3] == M1 and calls.row[3] == -1
-    assert calls.status[3] == "tier_b_parent_state_supported_identity_unresolved"
+    assert calls.status[3] == "parent_state_supported_identity_unresolved"
 
 
 def test_pd18_orientation_cutoff_boundary_in_child_evidence():
@@ -105,10 +105,10 @@ def test_pd18_releases_marginal_m0_under_uniform_prior_with_resampling_support()
     counts = builders.support_counts(full, alt, fits=100)
     evidence = release.child_evidence(full, builders.resampling_of(counts), alt, np.full(n, 10.0),
                                       np.zeros((n, n)), params)
-    calls = release.tier_calls(full, evidence, ParentEligibility.unrestricted(builders.names(n)), params)
+    calls = release.release_calls(full, evidence, ParentEligibility.unrestricted(builders.names(n)), params)
     assert calls.state[0] == M0
     assert calls.row[0] == builders.row_of(alt, 0)
-    assert calls.status[0] == "tier_b_supported_zero_observed_parents"
+    assert calls.status[0] == "released_zero_observed_parents"
 
 
 def test_pd18_status_precedence_all_branches():
@@ -153,15 +153,15 @@ def test_pd18_status_precedence_all_branches():
         configuration_bootstrap=config_boot,
         orientation_resolved=oriented,
     )
-    calls = release.tier_calls(full, ev, eligibility, params)
+    calls = release.release_calls(full, ev, eligibility, params)
     assert calls.status == (
         "excluded_by_parent_eligibility",
-        "unresolved_below_tier_b_state_support",
-        "unresolved_tier_b_no_stable_parent",
-        "unresolved_below_tier_b_state_support",
-        "tier_b_parent_state_supported_graph_conflict",
-        "tier_b_parent_state_supported_orientation_unresolved",
-        "tier_b_parent_state_supported_identity_unresolved",
+        "unresolved_below_state_support",
+        "unresolved_no_stable_parent",
+        "unresolved_below_state_support",
+        "parent_state_supported_graph_conflict",
+        "parent_state_supported_orientation_unresolved",
+        "parent_state_supported_identity_unresolved",
     )
     assert calls.state.tolist() == [UNRESOLVED, UNRESOLVED, UNRESOLVED, UNRESOLVED, M1, M1, M2]
     assert calls.row.tolist() == [-1] * n
@@ -172,7 +172,7 @@ def test_pd18_status_precedence_all_branches():
 
 
 # ------------------------------------------------------------------------- PD19: Complete view
-def test_pd19_complete_calls_statuses_and_displaced_row_tier_ineligibility():
+def test_pd19_complete_calls_statuses_and_displaced_row_release_ineligibility():
     n = 6
     alt = builders.small_alternatives(n)
     ids = builders.names(n)
@@ -206,19 +206,19 @@ def test_pd19_complete_calls_statuses_and_displaced_row_tier_ineligibility():
     assert comp.status == (
         "excluded_by_parent_eligibility",
         "selected_one_observed_parent",
-        "graph_displaced_direction_resolved_same_state_hypothesis_not_tier_eligible",
-        "graph_displaced_hypothesis_not_tier_eligible",
+        "graph_displaced_direction_resolved_same_state_hypothesis_not_release_eligible",
+        "graph_displaced_hypothesis_not_release_eligible",
         "custom_identity_tie",
         "custom_state_tie",
     )
     assert comp.state.tolist() == [UNRESOLVED, M1, M1, M0, M1, UNRESOLVED]
     assert comp.row.tolist() == [-1, local_rows[1], graph_rows[2], graph_rows[3], -1, -1]
 
-    # Displaced rows (2 and 3) are acyclic in complete view but NOT tier-eligible for exact release.
+    # Displaced rows (2 and 3) are acyclic in complete view but NOT eligible for exact release.
     ev = builders.passing_evidence(full, alt)
-    tier_b = release.tier_calls(full, ev, eligibility, params)
-    assert tier_b.row[2] == -1 and tier_b.status[2] == "tier_b_parent_state_supported_graph_conflict"
-    assert tier_b.row[3] == -1 and tier_b.status[3] == "tier_b_parent_state_supported_graph_conflict"
+    released = release.release_calls(full, ev, eligibility, params)
+    assert released.row[2] == -1 and released.status[2] == "parent_state_supported_graph_conflict"
+    assert released.row[3] == -1 and released.status[3] == "parent_state_supported_graph_conflict"
 
 
 # ------------------------------------------------------------------------- PD20: Marginal (partial) edges
@@ -228,14 +228,14 @@ def test_pd20_marginal_edges_independent_of_state_release_and_respects_orientati
     ids = builders.names(n)
     eligibility = ParentEligibility.unrestricted(ids)
     params = builders.fast_parameters()
-    t = params.release.tier_b
+    t = params.release.thresholds
 
     # Child 0: exact M2 release -> copied directly, count_minimum == count_maximum == 2.
     # Child 1: state UNRESOLVED (state_bootstrap=0.0), local==graph M2 (0, 2); parent 0 passes all 4 supports +
     #          oriented, parent 2 fails graph_parent_loco -> releases ONLY parent 0, raises count_minimum to 1 while
     #          keeping count_maximum == 2!
     # Child 2: state UNRESOLVED, local==graph M1 (0,), all 4 parent supports pass, orientation_resolved=False ->
-    #          withheld as tier_b_marginal_parent_orientation_unresolved, count_minimum stays 0.
+    #          withheld as marginal_parent_orientation_unresolved, count_minimum stays 0.
     # Child 3: graph_conflict=True -> no marginal edge despite 1.0 parent supports.
     # Child 4: informative_units < 3 -> no marginal edge despite 1.0 parent supports.
     # Child 5: no graph_conflict flag (local_row == -1), local_parents != graph_parents -> skipped.
@@ -268,7 +268,7 @@ def test_pd20_marginal_edges_independent_of_state_release_and_respects_orientati
         orientation_resolved=oriented,
         informative_units=info,
     )
-    calls = release.tier_calls(full, ev, eligibility, params)
+    calls = release.release_calls(full, ev, eligibility, params)
     assert calls.state[0] == M2 and calls.row[0] == local_rows[0]
     assert all(calls.state[c] == UNRESOLVED for c in (1, 2, 3, 4, 5))
 
@@ -277,17 +277,17 @@ def test_pd20_marginal_edges_independent_of_state_release_and_respects_orientati
     assert bool(partial.exact[0]) is True
     assert partial.parents[0].tolist() == [1, 2]
     assert partial.count_minimum[0] == 2 and partial.count_maximum[0] == 2
-    # Child 1: marginal parent 0 retained even though state did NOT pass tier!
+    # Child 1: marginal parent 0 retained even though state did NOT pass release cutoffs!
     assert bool(partial.exact[1]) is False
     assert partial.parents[1].tolist() == [0, NO_PARENT]
     assert partial.supported[1].tolist() == [True, False]
     assert partial.count_minimum[1] == 1 and partial.count_maximum[1] == 2
-    assert partial.status[1] == "tier_b_marginal_parent_support"
+    assert partial.status[1] == "marginal_parent_support"
     # Child 2: orientation withheld
     assert partial.parents[2].tolist() == [NO_PARENT, NO_PARENT]
     assert partial.supported[2].tolist() == [False, False]
     assert partial.count_minimum[2] == 0 and partial.count_maximum[2] == 2
-    assert partial.status[2] == "tier_b_marginal_parent_orientation_unresolved"
+    assert partial.status[2] == "marginal_parent_orientation_unresolved"
     # Children 3, 4, 5: blocked by graph_conflict / insufficient units / parent mismatch
     for c in (3, 4, 5):
         assert partial.supported[c].tolist() == [False, False]

@@ -228,7 +228,7 @@ class PedigreeCalls:
     state:   int8 [N] observed-parent count 0/1/2, or UNRESOLVED (-1).
     parents: int64 [N, 2] parent sample indices, NO_PARENT (-1) for an empty or unresolved slot;
              parent order is arbitrary (sample-array order of the configuration).
-    status:  inference status per sample (e.g. "tier_b_supported_one_observed_parent").
+    status:  inference status per sample (e.g. "released_one_observed_parent").
     """
 
     state: np.ndarray = record_field("call", axes=("N",), units="1", dtype="int8")
@@ -238,7 +238,7 @@ class PedigreeCalls:
 
 @dataclass(frozen=True)
 class ParentEdges:
-    """Supported Tier-B parent -> child edges: the pedigree input of family phase and recombination.
+    """Supported released parent -> child edges: the pedigree input of family phase and recombination.
 
     parents, children, slots: int64 [E]; ``slots`` is 0 for the child's Parent1 column, 1 for Parent2.
     Edges are ordered by child, then slot. An edge does not establish whether the child's other
@@ -264,21 +264,20 @@ class ParentEdges:
 
 
 @dataclass(frozen=True)
-class TierReach:
+class MaterialReach:
     """What the run's material allows (DESIGN_417): its working Morgans, units and the regime cut values.
 
     informative_morgans: U, the working Morgans of the informative painting components; informative_units: the
     material units resampled (round(U) nominal units, empty ones omitted). The regime reads U alone: below
-    ``assessable_morgans`` Tier B is not assessed, below ``standard_morgans`` it uses the low-material regime,
-    and from ``standard_morgans`` it uses the standard regime. Both assessable regimes use the same Tier B
-    release thresholds.
+    ``assessable_morgans`` the pedigree is not assessed, below ``standard_morgans`` it uses the low-material regime,
+    and from ``standard_morgans`` it uses the standard regime.
     ``statement``: one line for the log and reports.
     """
 
     informative_morgans: float = record_field("obs", axes=(), units="Morgans", dtype="float")
     informative_units: int = record_field("obs", axes=(), units="1", dtype="int")
     regime: str = record_field("report", axes=(), units="1", dtype="str")
-    tier_b_reachable: bool = record_field("report", axes=(), units="1", dtype="bool")
+    assessable: bool = record_field("report", axes=(), units="1", dtype="bool")
     unit_morgans: float = record_field("report", axes=(), units="Morgans", dtype="float")
     assessable_morgans: float = record_field("report", axes=(), units="Morgans", dtype="float")
     standard_morgans: float = record_field("report", axes=(), units="Morgans", dtype="float")
@@ -573,11 +572,11 @@ class ChildEvidence:
 
 
 @dataclass(frozen=True)
-class TierCalls:
-    """Exact configurations for Tier B or the complete DAG view.
+class ConfigurationCalls:
+    """Exact configurations for the released pedigree or the complete DAG view.
 
     Both views carry the state int8 [N] (UNRESOLVED), row int64 [N] (-1 if identity is unresolved)
-    and status tuple[str]. Tier B also carries state_pass, identity_pass and orientation_withheld
+    and status tuple[str]. Released calls also carry state_pass, identity_pass and orientation_withheld
     bool [N] and parent_flags bool [N, 2] for resampling stability and orientation of each local parent slot.
     """
 
@@ -592,7 +591,7 @@ class TierCalls:
 
 @dataclass(frozen=True)
 class PartialEdges:
-    """Edge-level release of one tier.
+    """Edge-level pedigree release.
 
     parents int64 [N, 2] released or exact-configuration parents per slot (NO_PARENT otherwise);
     supported bool [N, 2]; exact bool [N] (exact configuration released); count_minimum /
@@ -613,7 +612,7 @@ class PartialEdges:
 
 @dataclass(frozen=True)
 class CandidateSets:
-    """Tier-B candidate sets: parents [N, 2] (supported singletons), side candidates and the
+    """Released candidate sets: parents [N, 2] (supported singletons), side candidates and the
     configuration candidates (tuples of sample indices), exact flags and statuses."""
 
     parents: np.ndarray = record_field("report", axes=("N", "2"), units="1", dtype="int64")
@@ -631,9 +630,9 @@ class CandidateSets:
 class CountReleaseBasis:
     """The fitted views and eligibility that the post-guard parent count may use (PD22)."""
 
-    tier_b: TierCalls = record_field("call", dtype="TierCalls")
-    partial_b: PartialEdges = record_field("call", dtype="PartialEdges")
-    complete: TierCalls = record_field("state", dtype="TierCalls")
+    calls: ConfigurationCalls = record_field("call", dtype="ConfigurationCalls")
+    partial: PartialEdges = record_field("call", dtype="PartialEdges")
+    complete: ConfigurationCalls = record_field("state", dtype="ConfigurationCalls")
     graph_conflict: np.ndarray = record_field("state", axes=("N",), dtype="bool")
     informative_units: np.ndarray = record_field("state", axes=("N",), units="map units", dtype="float64")
     rows: np.ndarray = record_field("state", axes=("A", "3"), dtype="int64")
@@ -674,15 +673,15 @@ class CountDiagnostic:
 class CountRelease:
     """Result of the full-marker release.
 
-    tier_b / partial_b: the final Tier-B views (released children: row = the complete graph row,
-    status "tier_b_fixed_genome_directed_exclusion", release evidence
+    calls / partial: the final released views (released children: row = the complete graph row,
+    status "fixed_genome_directed_exclusion", release evidence
     "mendelian_exclusion_and_supported_direction"); released bool [N]; kept: per child the
     remaining candidate (0 or 1 sample index). ``records``: one typed record per target child.
     dyads / log_e / observed_sites: the evidence used (possibly empty).
     """
 
-    tier_b: TierCalls = record_field("call", axes=(), units="1", dtype="TierCalls")
-    partial_b: PartialEdges = record_field("call", axes=(), units="1", dtype="PartialEdges")
+    calls: ConfigurationCalls = record_field("call", axes=(), units="1", dtype="ConfigurationCalls")
+    partial: PartialEdges = record_field("call", axes=(), units="1", dtype="PartialEdges")
     released: np.ndarray = record_field("call", axes=("N",), units="1", dtype="bool")
     kept: tuple[tuple[int, ...], ...] = record_field("call", axes=(), units="1", dtype="tuple[tuple[int, ...], ...]")
     records: tuple[CountDiagnostic, ...] = record_field("state", dtype="tuple[CountDiagnostic, ...]")
@@ -701,7 +700,7 @@ class Decision:
     full / orientation / adjusted (state, identity scores) / trace: the
     full-data fit and its per-row terms.
     informative: int64 [N] material units whose own evidence picks a unique state; informative_units: float64 [N]
-    the same count (read by the tier rules: each unit counts one); informative_morgans: float64 [N] those units'
+    the same count (read by the release rules: each unit counts one); informative_morgans: float64 [N] those units'
     working Morgans (reported).
     """
 
@@ -717,11 +716,11 @@ class Decision:
     resampling: Resampling = record_field("state", axes=(), units="1", dtype="Resampling")
     informative: np.ndarray = record_field("state", axes=("N",), units="1", dtype="int64")
     evidence: ChildEvidence = record_field("state", axes=(), units="1", dtype="ChildEvidence")
-    tier_b: TierCalls = record_field("state", axes=(), units="1", dtype="TierCalls")
-    complete: TierCalls = record_field("state", axes=(), units="1", dtype="TierCalls")
-    partial_b: PartialEdges = record_field("state", axes=(), units="1", dtype="PartialEdges")
+    calls: ConfigurationCalls = record_field("state", axes=(), units="1", dtype="ConfigurationCalls")
+    complete: ConfigurationCalls = record_field("state", axes=(), units="1", dtype="ConfigurationCalls")
+    partial: PartialEdges = record_field("state", axes=(), units="1", dtype="PartialEdges")
     candidates: CandidateSets = record_field("state", axes=(), units="1", dtype="CandidateSets")
-    reach: TierReach = record_field("state", axes=(), units="1", dtype="TierReach")
+    reach: MaterialReach = record_field("state", axes=(), units="1", dtype="MaterialReach")
     birth_order: BirthOrderRecord = record_field("state", axes=(), units="1", dtype="BirthOrderRecord")
     tie_events: TieCounts = record_field("diagnostic", dtype="TieCounts")
     informative_units: np.ndarray = record_field("state", axes=("N",), units="units", dtype="float64")
@@ -822,9 +821,9 @@ class GuardRelatedness:
 
 @dataclass(frozen=True)
 class Pedigree:
-    """Complete released pedigree and retained numerical state, published atomically as schema 10 (4.18: material
-    units; 4.22: the birth-order layer) with working-map diagnostics, joint transmission direction likelihoods and
-    columnar exclusion evidence."""
+    """Complete released pedigree and retained numerical state, published atomically as schema 13 (4.18: material
+    units; 4.22: the birth-order layer; 4.39: unified release naming) with working-map diagnostics, joint transmission
+    direction likelihoods and columnar exclusion evidence."""
 
     sample_ids: tuple[str, ...] = record_field("obs", axes=(), units="1", dtype="tuple[str, ...]")
     contigs: tuple[str, ...] = record_field("obs", axes=(), units="1", dtype="tuple[str, ...]")
@@ -833,7 +832,7 @@ class Pedigree:
     calls: PedigreeCalls = record_field("call", axes=(), units="1", dtype="PedigreeCalls")
     edges: ParentEdges = record_field("call", axes=(), units="1", dtype="ParentEdges")
     complete: PedigreeCalls = record_field("call", axes=(), units="1", dtype="PedigreeCalls")
-    reach: TierReach = record_field("report", axes=(), units="1", dtype="TierReach")
+    reach: MaterialReach = record_field("report", axes=(), units="1", dtype="MaterialReach")
     eligibility: EligibilityRecord = record_field("state", axes=(), units="1", dtype="EligibilityRecord")
     panel: CandidatePanel | None = record_field("state", axes=(), units="1", dtype="CandidatePanel | None")
     support: SupportRecord | None = record_field("call", axes=(), units="1", dtype="SupportRecord | None")
@@ -853,7 +852,7 @@ class Pedigree:
     label_allowances: LabelAllowances | None = record_field(
         "report", dtype="LabelAllowances | None", default=None, kw_only=True
     )
-    schema: int = schema_field(12)
+    schema: int = schema_field(13)
 
 
 @dataclass(frozen=True)
@@ -1132,8 +1131,8 @@ class CandidateView:
     parent2_supported: bool = record_field("report", units="1", dtype="bool")
     observed_parent_count_minimum: int = record_field("report", units="1", dtype="int")
     observed_parent_count_maximum: int = record_field("report", units="1", dtype="int")
-    tier_b_final_state_call: bool = record_field("report", dtype="bool", default=False)
-    tier_b_release_evidence: str = record_field("report", dtype="str", default="")
+    final_state_call: bool = record_field("report", dtype="bool", default=False)
+    release_evidence: str = record_field("report", dtype="str", default="")
     parent_slot_basis: str | None = record_field("report", dtype="str | None", default=None)
     parents_before_guard: tuple[int, int] | None = record_field("report", dtype="tuple[int, int] | None", default=None)
 
@@ -1210,11 +1209,11 @@ class DiagnosticView:
     scored_candidate_count2: int = record_field("report", units="1", dtype="int")
     m2_candidate_screen_incomplete: bool = record_field("report", units="1", dtype="bool")
     inference_status: str = record_field("report", units="1", dtype="str")
-    tier_b_state_call: bool = record_field("report", units="1", dtype="bool")
-    tier_b_exact_configuration: bool = record_field("report", units="1", dtype="bool")
-    tier_b_exact_pair: bool = record_field("report", units="1", dtype="bool")
-    tier_b_parent1: bool = record_field("report", units="1", dtype="bool")
-    tier_b_parent2: bool = record_field("report", units="1", dtype="bool")
+    released_state_call: bool = record_field("report", units="1", dtype="bool")
+    released_exact_configuration: bool = record_field("report", units="1", dtype="bool")
+    released_exact_pair: bool = record_field("report", units="1", dtype="bool")
+    released_parent1: bool = record_field("report", units="1", dtype="bool")
+    released_parent2: bool = record_field("report", units="1", dtype="bool")
     configuration_support_set: tuple[ConfigurationSupport, ...] = record_field(
         "report", units="1", dtype="tuple[ConfigurationSupport, ...]"
     )
@@ -1223,8 +1222,8 @@ class DiagnosticView:
     evidence_configuration_set: tuple[tuple[int, ...], ...] = record_field(
         "report", units="1", dtype="tuple[tuple[int, ...], ...]"
     )
-    tier_b_final_state_call: bool = record_field("report", dtype="bool", default=False)
-    tier_b_release_evidence: str = record_field("report", dtype="str", default="")
+    final_state_call: bool = record_field("report", dtype="bool", default=False)
+    release_evidence: str = record_field("report", dtype="str", default="")
 
 
 @dataclass(frozen=True)
@@ -1242,9 +1241,9 @@ class ParentStateView:
     order_restricted: bool = record_field("report", units="1", dtype="bool")
     graph_direction_resolved_alternative: bool = record_field("report", units="1", dtype="bool")
     selected_parent_role_probability: float = record_field("report", units="1", dtype="float64")
-    tier_b_state_call: bool = record_field("report", units="1", dtype="bool")
-    tier_b_final_state_call: bool = record_field("report", units="1", dtype="bool")
-    tier_b_release_evidence: str = record_field("report", units="1", dtype="str")
+    released_state_call: bool = record_field("report", units="1", dtype="bool")
+    final_state_call: bool = record_field("report", units="1", dtype="bool")
+    release_evidence: str = record_field("report", units="1", dtype="str")
 
 
 @dataclass(frozen=True)
@@ -1281,8 +1280,8 @@ class CallExplanationView:
     incomplete_m2_search: bool = record_field("report", units="1", dtype="bool")
     graph_changed_local_configuration: bool = record_field("report", units="1", dtype="bool")
     interpretation: str = record_field("report", units="1", dtype="str")
-    tier_b_final_state_call: bool = record_field("report", dtype="bool", default=False)
-    tier_b_release_evidence: str = record_field("report", dtype="str", default="")
+    final_state_call: bool = record_field("report", dtype="bool", default=False)
+    release_evidence: str = record_field("report", dtype="str", default="")
 
 
 @dataclass(frozen=True)
@@ -1397,16 +1396,16 @@ class PedigreeViews:
     before their explicit composition step, never repaired by the product reader.
     """
 
-    tier_b_relationships: tuple[RelationshipView, ...] = record_field(
+    relationships: tuple[RelationshipView, ...] = record_field(
         "report", axes=(), dtype="tuple[RelationshipView, ...]"
     )
-    tier_b_partial_relationships: tuple[PartialRelationshipView, ...] = record_field(
+    partial_relationships: tuple[PartialRelationshipView, ...] = record_field(
         "report", axes=(), dtype="tuple[PartialRelationshipView, ...]"
     )
     complete_relationships: tuple[RelationshipView, ...] = record_field(
         "report", axes=(), dtype="tuple[RelationshipView, ...]"
     )
-    tier_b_candidate_sets: tuple[CandidateView, ...] = record_field(
+    candidate_sets: tuple[CandidateView, ...] = record_field(
         "report", axes=(), dtype="tuple[CandidateView, ...]"
     )
     parent_state_calls: tuple[ParentStateView, ...] = record_field(
@@ -1572,8 +1571,9 @@ class RelationshipEvidence:
 
 @dataclass(frozen=True)
 class TransmissionRequest:
-    """PD29: retained Tier B edges with enough witnesses, frozen after the guard's fixed point. Edge e tests parent
-    ``parents[e]`` of child ``children[e]`` with witnesses ``members[offsets[e]:offsets[e + 1]]`` (in test order)."""
+    """PD29: retained released parent edges with enough witnesses, frozen after the guard's fixed point. Edge e tests
+    parent ``parents[e]`` of child ``children[e]`` with witnesses ``members[offsets[e]:offsets[e + 1]]`` (in test
+    order)."""
 
     sample_ids: tuple[str, ...] = record_field("obs", dtype="tuple[str, ...]")
     contigs: tuple[str, ...] = record_field("obs", dtype="tuple[str, ...]")
@@ -1649,7 +1649,7 @@ class ExclusionRequest:
 
 @dataclass(frozen=True)
 class PedigreePrecheck:
-    """The sample requirement (N >= 3); material is stated by TierReach, never by a count of contigs."""
+    """The sample requirement (N >= 3); material is stated by MaterialReach, never by a count of contigs."""
 
     samples: int = record_field("obs", dtype="int64")
     basis: str = record_field("diagnostic", dtype="str")

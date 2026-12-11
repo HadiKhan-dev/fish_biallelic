@@ -349,6 +349,34 @@ OVERLOADS["forward.pair_site_likelihood"] = tuple(
     signature + (types.boolean,) for signature in OVERLOADS["forward.site_likelihood"]
 )
 
+OVERLOADS["forward.advance_parent_slot"] = tuple(
+    (
+        types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+        types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+        types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+        types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+        types.Array(types.float64, 1, "C", readonly=ro_proj, aligned=True),
+        types.Array(types.float64, 1, "C", readonly=ro_proj, aligned=True),
+        types.Array(types.float64, 1, "C", readonly=ro_proj, aligned=True),
+        types.Array(types.float64, 1, "C", readonly=ro_proj, aligned=True),
+        types.Array(types.float64, 1, "C", readonly=ro_proj, aligned=True),
+        types.Array(types.float64, 1, "C", readonly=ro_proj, aligned=True),
+        types.int64,
+        types.float64,
+        types.int8,
+        types.float64,
+        types.float64,
+        types.Array(types.float64, 1, "C", readonly=ro_null, aligned=True),
+        types.float64,
+        types.float64,
+        axis,
+        types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+        types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+    )
+    for ro_proj, ro_null in ((False, False), (True, False), (True, True))
+    for axis in (types.literal(0), types.literal(1))
+)
+
 
 _T2_OBSERVED = {
     "forward.advance": (

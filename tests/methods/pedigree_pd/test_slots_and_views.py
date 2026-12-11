@@ -8,7 +8,7 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 import pedigree_pd_builders as builders
-from haplotype_reconstruction.contracts.pedigree import PartialEdges, TierCalls
+from haplotype_reconstruction.contracts.pedigree import ConfigurationCalls, PartialEdges
 from haplotype_reconstruction.core.errors import InputError
 from haplotype_reconstruction.science.pedigree import api, relatives, run, slots, views
 from haplotype_reconstruction.stages.framework import load_product, publish_product
@@ -26,13 +26,13 @@ def _partial(pairs):
                         minimum.astype(np.int8), ("released",) * len(parents), ("unit_resampling",) * len(parents))
 
 
-def _tier(alternatives, selected):
+def _calls(alternatives, selected):
     rows = np.full(alternatives.n_samples, -1, dtype=np.int64)
     states = np.full(len(rows), -1, dtype=np.int8)
     for child, pair in selected.items():
         rows[child] = builders.row_of(alternatives, child, pair)
         states[child] = len(pair)
-    return TierCalls(states, rows, ("tier_b",) * len(rows))
+    return ConfigurationCalls(states, rows, ("released",) * len(rows))
 
 
 @pytest.mark.method_unit("pd24")
@@ -68,8 +68,8 @@ def test_final_state_view_requires_a_count_consistent_released_row():
                      builders.row_of(alternatives, 3, ())])
     states = np.array([2, 1, -1, 0], dtype=np.int8)
     pre_release = np.array([True, True, False, True])
-    exact = TierCalls(states, rows, ("ok", "withheld_identity", "unresolved", "ok"), state_pass=pre_release)
-    release = SimpleNamespace(tier_b=exact)
+    exact = ConfigurationCalls(states, rows, ("ok", "withheld_identity", "unresolved", "ok"), state_pass=pre_release)
+    release = SimpleNamespace(calls=exact)
     assert_array_equal(views.final_state_calls(release, alternatives.rows), [True, False, False, True])
     rendered = views.relationships(exact, alternatives.rows)
     assert rendered[0].parent1 == 1 and rendered[0].parent2 == 2
@@ -81,17 +81,17 @@ def test_final_state_view_requires_a_count_consistent_released_row():
 @pytest.mark.method_unit("pd26")
 def test_relative_proxy_memberships_preserve_pre_guard_views_and_only_use_usable_chromosomes():
     alternatives = builders.small_alternatives(4)
-    pre_guard = _tier(alternatives, {2: (0, 1)})
-    complete = _tier(alternatives, {2: (0, 3)})
+    pre_guard = _calls(alternatives, {2: (0, 1)})
+    complete = _calls(alternatives, {2: (0, 3)})
     partial = _partial([[-1, -1], [-1, -1], [0, 1], [-1, -1]])
     released = SimpleNamespace(
         decision=SimpleNamespace(inputs=SimpleNamespace(alternatives=alternatives), complete=complete),
-        count_release=SimpleNamespace(tier_b=pre_guard, partial_b=partial),
+        count_release=SimpleNamespace(calls=pre_guard, partial=partial),
         calls=SimpleNamespace(parents=np.full((4, 2), -1)),
     )
     requested = run.relative_request(released)
     assert_array_equal(requested.pairs, [[2, 0], [2, 1], [2, 3]])
-    assert requested.views == (("tier_b", "tier_b_partial", "complete"), ("tier_b", "tier_b_partial"), ("complete",))
+    assert requested.views == (("released", "partial", "complete"), ("released", "partial"), ("complete",))
     second = np.array([[-1.0, 5.0, 2.0], [3.5, 9.5, 8.0]])
     full = np.array([[0.0, -1.0, -1.0], [-2.0, -3.0, 7.0]])
     usable = np.array([[True, False, True], [True, False, False]])

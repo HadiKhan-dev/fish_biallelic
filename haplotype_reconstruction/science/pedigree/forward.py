@@ -328,6 +328,69 @@ def apply_null(current, output, diagonal, off, frequency, axis):
                 )
 
 
+@kernel(overloads=OVERLOADS["forward.advance_parent_slot"], cache=True, nogil=True)
+def advance_parent_slot(
+    active,
+    detached,
+    par_stay,
+    work,
+    pi_next,
+    stay,
+    alpha,
+    beta,
+    row_arm,
+    column_arm,
+    pivot,
+    excursion,
+    branch,
+    null_diagonal,
+    null_off,
+    null_frequency,
+    p01,
+    p10,
+    axis,
+    prefix,
+    suffix,
+):
+    """Advance one parent slot's 2-state (z=0 parent bridge, z=1 detached null) pair of [S, S] planes in place
+    along ``axis`` (0 or 1).
+
+    State-preserving detachment (z: 0 -> 1) and detached stay (z: 1 -> 1) both apply the child's null kernel, so by
+    linearity they share one apply_null call on p11 * detached + p01 * active. Re-attachment (z: 1 -> 0) uses the
+    row-stochastic kernel P(a' | a) = pi_next[a] * 1_{a'=a} + (1 - pi_next[a]) * pi_next[a'].
+    """
+    states = active.shape[0]
+    p00 = 1.0 - p01
+    p11 = 1.0 - p10
+    for a in range(states):
+        for b in range(states):
+            work[a, b] = p11 * detached[a, b] + p01 * active[a, b]
+    if axis == 0:
+        apply_bridge(active, par_stay, stay, alpha, beta, row_arm, column_arm, pivot, 0, prefix, suffix, branch)
+        if excursion > 0.0:
+            apply_excursion(active, par_stay, excursion, 0)
+        for b in range(states):
+            rem = 0.0
+            for a in range(states):
+                rem += detached[a, b] * max(0.0, 1.0 - pi_next[a])
+            for a in range(states):
+                pa = pi_next[a]
+                active[a, b] = p00 * par_stay[a, b] + p10 * pa * (detached[a, b] + rem)
+        apply_null(work, detached, null_diagonal, null_off, null_frequency, 0)
+    else:
+        apply_bridge(active, par_stay, stay, alpha, beta, row_arm, column_arm, pivot, 1, prefix, suffix, branch)
+        if excursion > 0.0:
+            apply_excursion(active, par_stay, excursion, 1)
+        for a in range(states):
+            rem = 0.0
+            for b in range(states):
+                rem += detached[a, b] * max(0.0, 1.0 - pi_next[b])
+            for b in range(states):
+                pa = pi_next[b]
+                active[a, b] = p00 * par_stay[a, b] + p10 * pa * (detached[a, b] + rem)
+        apply_null(work, detached, null_diagonal, null_off, null_frequency, 1)
+
+
 @kernel(overloads=OVERLOADS["forward.advance"], cache=True, nogil=True)
 def advance(
     current,
@@ -565,6 +628,14 @@ def model_arguments(projection: Projection) -> tuple:
         projection.pivot,
         projection.excursion,
         projection.branch,
+    )
+
+
+def failure_arguments(projection: Projection) -> tuple:
+    return (
+        projection.failure_init,
+        projection.failure_enter,
+        projection.failure_exit,
     )
 
 

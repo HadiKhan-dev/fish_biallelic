@@ -127,10 +127,10 @@ def test_pedigree_report_publishes_typed_views_in_input_order_without_recomputin
     product = B.make_pedigree()
     rendered = pedigree.render(product.views, product.sample_ids)
     assert tuple(rendered)[:4] == (
-        "tier_b_relationships", "tier_b_partial_relationships", "complete_relationships", "tier_b_candidate_sets",
+        "relationships", "partial_relationships", "complete_relationships", "candidate_sets",
     )
     paths = {path.name: path for path in pedigree.write_pedigree(tmp_path, product, ("c", "b", "a"))}
-    name = "tier_b_relationships"
+    name = "relationships"
     original = rendered[name]
     expected = tables.frame_in_input_order(original, ("c", "b", "a")).fillna("")
     rows = _rows(paths[f"{name}.csv"])

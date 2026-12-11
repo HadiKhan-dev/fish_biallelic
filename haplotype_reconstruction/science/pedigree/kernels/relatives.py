@@ -2,7 +2,7 @@
 
 from numba import types
 
-from .read_layout import _CACHE_ARGUMENT, _READ_TERMS, _reset, _width, extend
+from .read_layout import _CACHE_ARGUMENT, _F64_1, _F64_2, _READ_TERMS, _reset, _width, extend
 
 OVERLOADS = {
     "relatives._full_sib": (
@@ -214,6 +214,12 @@ OVERLOADS = {
 }
 
 
+# relatives._m1_pairs takes (failure_init, failure_enter, failure_exit) right after branch (index 11).
+_FAILURE_RW = (_F64_1, _F64_2, _F64_2)
+OVERLOADS["relatives._m1_pairs"] = tuple(
+    sig[:11] + _FAILURE_RW + sig[11:] for sig in OVERLOADS["relatives._m1_pairs"]
+)
+
 # the relatives' proxies also take the batch's class-transfer cache (or None) and its first child
 for _name in ("_second_degree", "_full_sib", "_proxy_kernel"):
     OVERLOADS[f"relatives.{_name}"] = extend(OVERLOADS[f"relatives.{_name}"],
@@ -229,7 +235,7 @@ OVERLOADS["relatives._second_degree"] = tuple(
 OVERLOADS["relatives._full_sib"] = tuple(
     sig[:25] + (_reset, _width) + sig[25:] for sig in OVERLOADS["relatives._full_sib"])
 OVERLOADS["relatives._m1_pairs"] = tuple(
-    sig[:25] + (_reset, _width) + sig[25:] for sig in OVERLOADS["relatives._m1_pairs"])
+    sig[:28] + (_reset, _width) + sig[28:] for sig in OVERLOADS["relatives._m1_pairs"])
 
 # Parallel wrappers take the live team size from their Python caller.
 for _name in ("_proxy_kernel", "_m1_pairs"):

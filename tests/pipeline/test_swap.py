@@ -1,8 +1,8 @@
 """Standing pipeline REF/ALT swap-equivariance test: biased short reads through observations -> swap -> two VCF runs.
 
 Continuous values are checked in support.swap at rtol = 1e-6, atol = 1e-9 (AGENTS 2.6); discrete outputs (calls,
-positions, QC flags, read-model selection/identifiability/polish counts, Tier B edges) compare exact; search and tie
-diagnostics are excluded.
+positions, QC flags, read-model selection/identifiability/polish counts, released pedigree edges) compare exact; search
+and tie diagnostics are excluded.
 """
 
 from __future__ import annotations
@@ -84,18 +84,18 @@ def test_exported_vcfs_are_equivariant_under_ref_alt_swap(run_path):
     assert not problems, "\n".join(problems)
 
 
-def test_released_reports_and_tier_b_edges_are_equivariant_under_ref_alt_swap(run_path):
+def test_released_reports_and_pedigree_edges_are_equivariant_under_ref_alt_swap(run_path):
     import json
 
     orig, swapped = _twin_runs(run_path)
     panel_problems, painting_maps = founder_panel_differences(orig, swapped)
     assert not panel_problems, "\n".join(panel_problems)
     summary = json.loads((orig / "pedigree" / "summary.json").read_text())
-    assert summary["reach"]["tier_b_reachable"] is True
+    assert summary["reach"]["assessable"] is True
     edges = set()
-    for rel in ("tier_b_relationships.csv", "tier_b_partial_relationships.csv"):
+    for rel in ("relationships.csv", "partial_relationships.csv"):
         with (orig / "pedigree" / rel).open(newline="") as stream:
             edges |= {(r["sample"], p) for r in csv.DictReader(stream) for p in (r["parent1"], r["parent2"]) if p}
-    assert edges, "expected reconstructed Tier B pedigree edges in the swap design"
+    assert edges, "expected reconstructed pedigree edges in the swap design"
     problems = report_differences(orig, swapped, painting_maps)
     assert not problems, "\n".join(problems)

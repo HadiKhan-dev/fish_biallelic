@@ -84,12 +84,12 @@ class MaterialChoice:
     the working_map route); applied_regime: the regime whose full rule produced the product (the lower of the two
     under both_maps); veto_regime: the other regime under both_maps, whose released calls a call must also be in, or
     "".
-    withheld_calls / withheld_edges: Tier B calls and edges that the working map alone releases and the product
+    withheld_calls / withheld_edges: released calls and edges that the working map alone releases and the product
     does not release identically, whichever rule withheld them (the applied regime's own rule or the veto).
     added_calls / added_edges: those the product releases and the working map alone does not (0 except on the
     estimate route). A call released differently counts in both. -1 means the counts were not computed because
     the product is not assessable but the working map alone is. vetoed_calls / vetoed_edges: the part withheld
-    by the veto pass itself (status tier_b_material_veto). straddles: the regime cut-offs (Morgans) inside
+    by the veto pass itself (status material_veto). straddles: the regime cut-offs (Morgans) inside
     [estimate_low_morgans, estimate_high_morgans]. statement: the decision and the counts in words (the run log
     prints it)."""
 

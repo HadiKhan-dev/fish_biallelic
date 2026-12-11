@@ -225,38 +225,64 @@ def null_frequency(pi: np.ndarray, available: np.ndarray, prior: float) -> np.nd
     return out
 
 
+def parent_failure_transition(p, component: PreparedComponent, parent: int, boundary: int,
+                              nf_next: np.ndarray) -> np.ndarray:
+    """Dense 2S x 2S transition matrix for one parent slot under the 2-state PRESERVE_BG chain,
+    indexed z * S + s with z=0 (parent bridge) and z=1 (detached null)."""
+    states = p.n_states
+    p01 = float(p.failure_enter[parent, boundary])
+    p10 = float(p.failure_exit[parent, boundary])
+    p00, p11 = 1.0 - p01, 1.0 - p10
+    bridge = dense_bridge(p, parent, boundary)
+    null_m = null_kernel(component.transition, component.selector_switch_probability[boundary], boundary, states,
+                         nf_next)
+    pi_next = np.asarray(p.pi[parent, boundary + 1], dtype=np.float64)
+    reattach = np.diag(pi_next) + np.outer(np.maximum(0.0, 1.0 - pi_next), pi_next)
+    return np.block([[p00 * bridge, p01 * null_m], [p10 * reattach, p11 * null_m]])
+
+
 def forward_reference(p, component: PreparedComponent, child: int, first: int, second: int, mode: int,
                       prior: float = 1.0) -> tuple[float, int]:
     """Configuration log likelihood of ``child`` (mode 0: M0, 1: M1 with ``first``, 2: M2 with both) by a dense
-    forward pass over the ordered transmitted pair: initial slot laws, at each bin edge the first slot's transition
-    then the second's (a candidate's bridge with its excursion, else the null kernel), and the product of the
+    forward pass over the ordered transmitted pair with 2-state parent painting-failure chains on active parental
+    slots: initial slot laws, at each bin edge the first slot's transition then the second's, and the product of the
     observed markers' likelihoods at full strength. Returns (log likelihood without the code's per-marker scale,
     observed marker count)."""
     states, bins = p.n_states, p.n_bins
     nf = null_frequency(np.asarray(p.pi), np.asarray(p.available), prior)[child]
     slot_parent = [first if mode >= 1 else -1, second if mode == 2 else -1]
-    laws = [p.pi[q, 0] if q >= 0 else nf[0] for q in slot_parent]
-    current = np.outer(laws[0], laws[1])
+
+    def slot_init(q: int) -> np.ndarray:
+        if q < 0:
+            return nf[0].copy()
+        pf0 = float(p.failure_init[q])
+        return np.concatenate([(1.0 - pf0) * p.pi[q, 0], pf0 * nf[0]])
+
+    current = np.outer(slot_init(slot_parent[0]), slot_init(slot_parent[1]))
     total = 0.0
     count = 0
     for b in range(bins):
         if b > 0:
             for axis, q in enumerate(slot_parent):
-                t = (dense_bridge(p, q, b - 1) if q >= 0 else
+                t = (parent_failure_transition(p, component, q, b - 1, nf[b]) if q >= 0 else
                      null_kernel(component.transition, component.selector_switch_probability[b - 1], b - 1, states,
                                  nf[b]))
                 current = t.T @ current if axis == 0 else current @ t
-        log_emission = np.zeros((states, states))
+        n0, n1 = current.shape
+        log_emission = np.zeros((n0, n1))
         for m in range(p.bin_start[b], p.bin_stop[b]):
             if not component.observed[child, m]:
                 continue
             count += 1
-            for f in range(states):
-                for s in range(states):
-                    a = p.candidate_alt[slot_parent[0], m, f] if slot_parent[0] >= 0 else p.state_alt[f, m]
-                    c = p.candidate_alt[slot_parent[1], m, s] if slot_parent[1] >= 0 else p.state_alt[s, m]
-                    log_emission[f, s] += np.log(site_likelihood(component.genotype_likelihoods[child, m], a, c,
-                                                                 f == s and f < states - 1))
+            for i0 in range(n0):
+                z0, f = divmod(i0, states)
+                a = p.candidate_alt[slot_parent[0], m, f] if (slot_parent[0] >= 0 and z0 == 0) else p.state_alt[f, m]
+                for i1 in range(n1):
+                    z1, s = divmod(i1, states)
+                    c = (p.candidate_alt[slot_parent[1], m, s]
+                         if (slot_parent[1] >= 0 and z1 == 0) else p.state_alt[s, m])
+                    log_emission[i0, i1] += np.log(site_likelihood(component.genotype_likelihoods[child, m], a, c,
+                                                                   f == s and f < states - 1))
         top = log_emission.max()
         current = current * np.exp(log_emission - top)
         mass = current.sum()

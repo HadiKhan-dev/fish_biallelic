@@ -19,7 +19,7 @@ from ...contracts.pedigree import PreparedComponent, RelativeContrasts
 from ...core.kernels import kernel
 from ...core.numerics import ordered_sum
 from . import resident
-from .forward import apply_bridge, apply_excursion, apply_null, model_arguments, pair_site_likelihood
+from .forward import apply_bridge, apply_excursion, apply_null, failure_arguments, model_arguments, pair_site_likelihood
 from .kernels.relatives import OVERLOADS
 from .parameters import PedigreeParameters
 from .read_forward import read_arguments, score_path
@@ -506,6 +506,9 @@ def _m1_pairs(
     pivot,
     excursion,
     branch,
+    failure_init,
+    failure_enter,
+    failure_exit,
     state_alt,
     gl,
     coefficient,
@@ -546,6 +549,9 @@ def _m1_pairs(
                 pivot,
                 excursion,
                 branch,
+                failure_init,
+                failure_enter,
+                failure_exit,
                 state_alt,
                 gl,
                 coefficient,
@@ -615,8 +621,8 @@ def component_contrasts(
         claim_threads()
         chosen = np.ascontiguousarray(pairs[batch])
         m1[batch] = _m1_pairs(
-            chosen, *model_arguments(projection), *common, products, child_start, *read_arguments(terms), classes,
-            get_num_threads(),
+            chosen, *model_arguments(projection), *failure_arguments(projection), *common, products, child_start,
+            *read_arguments(terms), classes, get_num_threads(),
         )
         claim_threads()
         # the proxies read the batch's class transfers too (read_transfer.carry_bin)

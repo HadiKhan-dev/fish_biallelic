@@ -1,7 +1,7 @@
 """Publish complete pedigree records as plain stored-field dictionaries and lists.
 
 The record codec owns recursive field/schema/type validation. This pedigree adapter owns only
-whole-product completeness of schema-10 products: composed reports and views, a search row for
+whole-product completeness of schema-13 products: composed reports and views, a search row for
 every sample and a summary for every configured chromosome. A cold reader never repairs reports
 or reruns science.
 """
@@ -22,10 +22,10 @@ __all__ = ["PedigreeAdapter"]
 
 
 class PedigreeAdapter:
-    """Lossless schema-12 fields (11: no Tier A, no prior-sensitivity fits; 12: the run's label allowances), decoded
-    to read-only arrays by the shared record codec codec."""
+    """Lossless schema-13 fields (12: the run's label allowances; 13: unified release naming), decoded
+    to read-only arrays by the shared record codec."""
 
-    schema = 12
+    schema = 13
 
     def encode(self, product: records.Pedigree) -> Mapping[str, Any]:
         require_schema({"schema": product.schema}, self.schema)

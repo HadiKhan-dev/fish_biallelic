@@ -57,7 +57,10 @@ class MaterialParameters:
                 "Morgans nothing is assessed: the low-material rule released non-parents in mixed-family designs "
                 "at 3.5-5 M (12 of 971 against 0 of 600 at 5-7 M) and in small families; from 5 M every design "
                 "passes the tested criterion (8 M on its literal point reading). V5 (64 end-to-end cells, "
-                "g4c5_12): no hold criterion fires below 12 M. Replaces DESIGN_417 rev 3's 3.5 (MCAL: 3.5-5 M in excess)."
+                "g4c5_12): no hold criterion fires below 12 M. Confirmed on synthetic 3.0-3.47 M slices of "
+                "parent-free f3c2: even under low-material cutoffs (0.95/0.95/1.0), 3.0-3.47 M slices release 1-2 "
+                "false full-sib or grandparent edges (1 FP per slice even with failure-law + relative "
+                "alternatives), while 5.46 M stays at 0 false edges."
             ),
         },
     )
@@ -66,16 +69,18 @@ class MaterialParameters:
         metadata={
             "units": "Morgan",
             "provenance": (
-                "MCAL section 4.2 calibrated the standard-regime boundary at 12 working Morgans under the "
-                "previous release rule. Below 12 M that rule "
-                "released more non-parents than their own reference (multi-chromosome genomes of >= 15 M) in "
-                "small families (11-12 M: 10 of 486 against 10 of 1,379, p = 0.035) and in parent-free sib-rich "
-                "designs (10-11 M: 10 releases per 3,808 parentless children against 2 per 6,720, p = 0.008); "
-                "from 12 M no excess in any design (10 M on the cumulative test; per-design power 0.1-0.4 near "
-                "the cut, so an empirical calibration, not demonstrated equivalence). V5: rev 3's 9.5 released "
-                "4.46 edges per 100 parentless children on sib-rich cells read on a 2.5x long map (hold H2); "
-                "12 returns the 9.5-12 M band to the low-material rule, as 4.16.1 (0.11 per 100), and passes the "
-                "direction positive control (SCORE_g4c5_12, CONTROL_SCORE_g4c5_12)."
+                "MCAL section 4.2 calibrated the standard-regime boundary at 12 working Morgans: below 12 M the "
+                "standard rule released more non-parents than their own reference (multi-chromosome genomes of "
+                ">= 15 M) in small families (11-12 M: 10 of 486 against 10 of 1,379, p = 0.035) and in parent-free "
+                "sib-rich designs (10-11 M: 10 releases per 3,808 parentless children against 2 per 6,720, "
+                "p = 0.008); from 12 M no excess in any design (10 M on the cumulative test). V5: rev 3's 9.5 "
+                "released 4.46 edges per 100 parentless children on sib-rich cells read on a 2.5x long map (hold "
+                "H2); 12 returns the 9.5-12 M band to the low-material rule (0.11 per 100) and passes the "
+                "direction positive control (SCORE_g4c5_12, CONTROL_SCORE_g4c5_12). Confirmed on synthetic 5.46 M "
+                "replays of parent-free f3c2: standard cutoffs (0.7/0.7/0.8) release 12 false edges (8 full-sib, "
+                "3 grandparent, 1 half-sib) and 12 state errors (6 false edges and 12 state errors even with "
+                "failure-law + relative alternatives); a single tighter 0.90/0.95 cutoff drops rc2_tromau "
+                "(72 -> 62) and adq (98 -> 92)."
             ),
         },
     )
@@ -85,7 +90,7 @@ class MaterialParameters:
         metadata={
             "units": "fraction",
             "provenance": (
-                "DESIGN_4154 A4; Tier B configuration and parent bootstrap cut-off of the low-material band "
+                "DESIGN_4154 A4; configuration and parent bootstrap release cut-off of the low-material band "
                 "(assessable_morgans <= U < standard_morgans), where adjacent units of one chromosome are dependent."
             ),
         },

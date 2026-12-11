@@ -1,4 +1,4 @@
-"""Painting relationship evidence on every pre-guard Tier-B edge (PD23).
+"""Painting relationship evidence on every pre-guard released edge (PD23).
 
 The fixed point withdraws irreversibly, recomputing linked-family cleaning against
 surviving edges. Likelihoods are summed over contigs before taking process margins;
@@ -33,7 +33,7 @@ __all__ = [
 ]
 WITHHELD, KEPT, UNTESTED = "withheld", "kept", "untested"
 LINKED = "linked"
-STATUS = "tier_b_sibling_guard_withheld"
+STATUS = "sibling_guard_withheld"
 
 
 def edge_families(sample_ids, parents, children, relatedness, config: PedigreeParameters, *, cleaning_edges=None):
@@ -290,7 +290,7 @@ def fixed_point(edges, relatedness, request, records, config: PedigreeParameters
 
 
 def apply_calls(calls: PedigreeCalls, edges: ParentEdges, guard: GuardRecord) -> tuple[PedigreeCalls, ParentEdges]:
-    """Withdraw guard-vetoed Tier B edges and the affected count calls.
+    """Withdraw guard-vetoed released edges and the affected count calls.
 
     Surviving marginal edges remain; affected count bounds become [survivors, 2].
     The complete view is not a released view and is not changed (PD23).

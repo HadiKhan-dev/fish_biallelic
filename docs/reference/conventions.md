@@ -60,9 +60,9 @@ The name identifies a decision. The kind selects its scale rule; a fixed width i
 | `'painting.relabel_rank'` | `ties.policy('painting.relabel_rank', kind='nll', reverse=convention_reverse)` | [label_continuity.py:874](../../haplotype_reconstruction/science/painting/label_continuity.py) |
 | `'pedigree.junction.trace'` | `policy('pedigree.junction.trace', kind='probability', reverse=reverse)` | [junctions.py:354](../../haplotype_reconstruction/science/pedigree/junctions.py) |
 | `'pedigree.screen.rank'` | `tie_rules.policy('pedigree.screen.rank', kind='probability', reverse=reverse)` | [panel.py:153](../../haplotype_reconstruction/science/pedigree/panel.py) |
-| `'pedigree.bridge.hall'` | `policy('pedigree.bridge.hall', kind='probability', reverse=reverse)` | [projection.py:249](../../haplotype_reconstruction/science/pedigree/projection.py) |
-| `'pedigree.bridge.search'` | `policy('pedigree.bridge.search', kind='probability', reverse=reverse)` | [projection.py:251](../../haplotype_reconstruction/science/pedigree/projection.py) |
-| `'pedigree.bridge.pivot'` | `policy('pedigree.bridge.pivot', kind='probability', reverse=reverse)` | [projection.py:252](../../haplotype_reconstruction/science/pedigree/projection.py) |
+| `'pedigree.bridge.hall'` | `policy('pedigree.bridge.hall', kind='probability', reverse=reverse)` | [projection.py:257](../../haplotype_reconstruction/science/pedigree/projection.py) |
+| `'pedigree.bridge.search'` | `policy('pedigree.bridge.search', kind='probability', reverse=reverse)` | [projection.py:259](../../haplotype_reconstruction/science/pedigree/projection.py) |
+| `'pedigree.bridge.pivot'` | `policy('pedigree.bridge.pivot', kind='probability', reverse=reverse)` | [projection.py:260](../../haplotype_reconstruction/science/pedigree/projection.py) |
 | `'selection.bank.admission'` | `fixed_policy('selection.bank.admission', quanta.nll, reverse=reverse)` | [bank.py:234](../../haplotype_reconstruction/science/selection/bank.py) |
 | `kind` | `fixed_policy(kind, quantum, reverse=reverse)` | [bank.py:183](../../haplotype_reconstruction/science/selection/bank.py) |
 | `'selection.start.outcome'` | `fixed_policy('selection.start.outcome', tolerance, reverse=reverse)` | [rounds.py:91](../../haplotype_reconstruction/science/selection/rounds.py) |

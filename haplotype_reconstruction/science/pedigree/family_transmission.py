@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Mapping
 
 import numpy as np
 
+from ...core.errors import InputError
 from .family_models import Mapper, _maps, family_models
 from .orientation import unit_failure
 
@@ -183,41 +185,39 @@ def _trajectory_classes(schedule) -> np.ndarray:
     raise ValueError("family transmission needs the schedule's trajectory class table")
 
 
-def request(sample_ids, contigs, before, guard_record, relatedness, relationship_request, relationship_records,
-            observed_counts, parameters):
-    """(TransmissionRequest, witnesses per guard vote) after the guard's fixed point (PD29).
+def relatedness_witnesses(before, guard_record, relatedness, relationship_request, relationship_records, parameters):
+    """Surviving relatedness witnesses per retained post-guard edge, before witness capping.
 
-    Witnesses of a retained edge: the guard's tested members of the child's relatedness family (linked members
-    removed against the retained edges), minus those failing the guard's family check, minus those with a retained
-    parent other than C or a retained parent of S; at most ``maximum_witnesses`` by relatedness member support, then
-    observed-site counts in configured contig order, then the witness's own family-check margins (no sample names;
-    complete ties keep the guard's member order). The family check prices each witness by the guard record's
-    witness prior (the final pass's). The guard's 'both hypotheses fail' set-aside is not applied: it depends on C,
-    the hypothesis under test."""
-    from ...contracts.pedigree import TransmissionRequest
+    Returns ``(retained, parents_of, adjacent, keep_by_edge, content_by_edge)`` where ``retained`` is the set of
+    retained ``(parent, child)`` edges, ``parents_of`` maps each child to its retained parent set, ``adjacent`` maps
+    each sample to its retained parents and children, and ``keep_by_edge[(p, c)]`` holds the members of ``f.tested``
+    passing the guard's family check and the conflicting-parent filter (with ``content_by_edge[(p, c)]`` holding each
+    member's family-check content key).
+    """
     from . import guard
     from .sibship import witness_price
 
-    ft = parameters.family_transmission
     rp = parameters.relationship
     withheld = guard_record.withheld
     retained = {(int(p), int(c)) for p, c in zip(before.parents.tolist(), before.children.tolist(), strict=True)}
     retained -= set(withheld)
     parents_of: dict[int, set[int]] = {}
+    adjacent: dict[int, set[int]] = {}
     for p, c in retained:
         parents_of.setdefault(c, set()).add(p)
+        adjacent.setdefault(p, set()).add(c)
+        adjacent.setdefault(c, set()).add(p)
     trio = guard.summed_margins(relationship_request, relationship_records)[1] if relationship_records else {}
     support = np.nan_to_num(np.asarray(relatedness.member_support, dtype=np.float64), nan=0.0)
-    counts = np.asarray(observed_counts, dtype=np.int64)
-    witnesses: dict[tuple[int, int], int] = {}
-    tested: list[tuple[int, int, list[int]]] = []
+    keep_by_edge: dict[tuple[int, int], list[int]] = {}
+    content_by_edge: dict[tuple[int, int], dict[int, tuple[float, ...]]] = {}
     for vote in guard_record.votes:
         f = vote.family
         if vote.call == guard.WITHHELD:
             continue
         c, p = int(f.child), int(f.parent)
         partners = guard.check_partner_map(f, rp.sibship_check_partners)
-        keep = []
+        keep: list[int] = []
         content: dict[int, tuple[float, ...]] = {}
         for w in f.tested:
             price = witness_price(guard_record.sibship, min(support[c], support[w]))
@@ -229,8 +229,89 @@ def request(sample_ids, contigs, before, guard_record, relatedness, relationship
             keep.append(int(w))
             # content key: the witness's own family-check margins (data, independent of C and of sample names)
             content[int(w)] = tuple(sorted(-round(float(trio[tuple(sorted((c, w, o)))]), 9) for o in others))
-        keep.sort(key=lambda w: (-float(support[w]), tuple(-int(x) for x in counts[:, w]), content[w]))
-        keep = keep[: ft.maximum_witnesses]
+        keep_by_edge[(p, c)] = keep
+        content_by_edge[(p, c)] = content
+    return retained, parents_of, adjacent, keep_by_edge, content_by_edge
+
+
+def request(
+    sample_ids,
+    contigs,
+    before,
+    guard_record,
+    relatedness,
+    relationship_request,
+    relationship_records,
+    observed_counts,
+    parameters,
+    *,
+    extra_witnesses: Mapping[tuple[int, int], tuple[int, ...]] | None = None,
+):
+    """(TransmissionRequest, witnesses per guard vote) after the guard's fixed point (PD29).
+
+    Witnesses of a retained edge: the guard's tested members of the child's relatedness family (linked members
+    removed against the retained edges), minus those failing the guard's family check, minus those with a retained
+    parent other than C or a retained parent of S; at most ``maximum_witnesses`` by relatedness member support, then
+    observed-site counts in configured contig order, then the witness's own family-check margins (no sample names;
+    complete ties keep the guard's member order). The family check prices each witness by the guard record's
+    witness prior (the final pass's). The guard's 'both hypotheses fail' set-aside is not applied: it depends on C,
+    the hypothesis under test.
+
+    ``extra_witnesses``: optional mapping ``(parent, child) -> tuple[int, ...]`` of painting-verified full-sib
+    witnesses (``science.pedigree.witness_discovery``) for retained edges whose relatedness witness count is below
+    ``minimum_witnesses``. Edges that already have at least ``minimum_witnesses`` relatedness witnesses are untouched.
+    For an edge below ``minimum_witnesses``, eligible non-adjacent, non-conflicting-parent witnesses from
+    ``extra_witnesses[(parent, child)]`` replace the incomplete relatedness fragment when at least
+    ``minimum_witnesses`` survive, ordered by observed-site counts in configured contig order (preserving the
+    caller's tie order) and capped at ``maximum_witnesses``."""
+    from ...contracts.pedigree import TransmissionRequest
+    from . import guard
+
+    ft = parameters.family_transmission
+    n_samples = len(sample_ids)
+    _, parents_of, adjacent, keep_by_edge, content_by_edge = relatedness_witnesses(
+        before, guard_record, relatedness, relationship_request, relationship_records, parameters
+    )
+    support = np.nan_to_num(np.asarray(relatedness.member_support, dtype=np.float64), nan=0.0)
+    counts = np.asarray(observed_counts, dtype=np.int64)
+    witnesses: dict[tuple[int, int], int] = {}
+    tested: list[tuple[int, int, list[int]]] = []
+    for vote in guard_record.votes:
+        f = vote.family
+        if vote.call == guard.WITHHELD:
+            continue
+        c, p = int(f.child), int(f.parent)
+        keep = list(keep_by_edge[(p, c)])
+        content = content_by_edge[(p, c)]
+        if len(keep) >= ft.minimum_witnesses:
+            keep.sort(key=lambda w: (-float(support[w]), tuple(-int(x) for x in counts[:, w]), content[w]))
+            keep = keep[: ft.maximum_witnesses]
+        elif extra_witnesses is not None:
+            supplied = extra_witnesses.get((p, c))
+            if supplied:
+                c_adjacent = adjacent.get(c, set())
+                c_parents = parents_of.get(c, set())
+                seen: set[int] = set()
+                augmented: list[int] = []
+                for raw_w in supplied:
+                    w = int(raw_w)
+                    if w < 0 or w >= n_samples:
+                        raise InputError("extra witness index must lie on the sample axis")
+                    if w in seen or w == c or w == p or w in c_adjacent:
+                        continue
+                    if parents_of.get(w, set()) - {p} - c_parents:
+                        continue
+                    seen.add(w)
+                    augmented.append(w)
+                if len(augmented) >= ft.minimum_witnesses:
+                    augmented.sort(key=lambda w: tuple(-int(x) for x in counts[:, w]))
+                    keep = augmented[: ft.maximum_witnesses]
+            if len(keep) < ft.minimum_witnesses:
+                keep.sort(key=lambda w: (-float(support[w]), tuple(-int(x) for x in counts[:, w]), content[w]))
+                keep = keep[: ft.maximum_witnesses]
+        else:
+            keep.sort(key=lambda w: (-float(support[w]), tuple(-int(x) for x in counts[:, w]), content[w]))
+            keep = keep[: ft.maximum_witnesses]
         witnesses[(p, c)] = len(keep)
         if len(keep) >= ft.minimum_witnesses:
             tested.append((c, p, keep))

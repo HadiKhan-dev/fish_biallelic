@@ -1,4 +1,4 @@
-"""Pedigree exposure, direction, selection, resampling and evidence tier parameters."""
+"""Pedigree exposure, direction, selection, resampling and release parameters."""
 
 from __future__ import annotations
 from dataclasses import dataclass, field
@@ -39,7 +39,11 @@ class ExposureParameters:
         metadata={
             "provenance": (
                 "PD05 / DESIGN_417 D2; require 3 exposed material units (1-Morgan units of the working map) in the "
-                "standard regime; 1 in the low-material band."
+                "standard regime; 1 in the low-material band. Checked inside every bootstrap/LOBO fit (so LOBO at "
+                "0.8 requires >= 4 exposed units). Sparse-exposure truth check (k = 2 exposed units): relaxing both "
+                "minimum_exposed_units and minimum_informative_units to 1 caused 4 false edges and 5/21 state errors "
+                "on parent-free f3c2, 2/57 wrong states (1 wrong M0) on bc8, and 5/19 wrong states (1 wrong M0) on "
+                "adq; restoring either 3-unit gate gives 0 false edges and 0 state errors at k = 2."
             ),
         },
     )
@@ -72,8 +76,9 @@ class DirectionParameters:
                 "each error pattern of a member's two labels below by its independence value at this floor (one "
                 "wrong label 0.01 (1 - 0.01), both 0.01^2) and gives a wrong label's whole mass to whichever class a "
                 "hypothesis needs, so an over-confident posterior is never more decisive than 4.20 in either. "
-                "Decision replays at 0.001, 0.01 and 0.1, all with the 4.21 vote algebra (before R4b), agreed at "
-                "Tier B for a real multi-generation cross, the TroMau cross and large known-truth simulations; 0.1 "
+                "Decision replays at 0.001, 0.01 and 0.1, all with the 4.21 vote algebra (before R4b), agreed on "
+                "released calls for a real multi-generation cross, the TroMau cross and large known-truth "
+                "simulations; 0.1 "
                 "added false full-fit edges in a 30-founder known-truth simulation. Since 4.35 the value in force is "
                 "the run's own (science.pedigree.allowances: the direction kernel's own mismatch on "
                 "the pairs the neutral fit links, 1.4e-5 to 1.7e-2 on the validation designs); this declared value "
@@ -120,8 +125,13 @@ class DirectionParameters:
         default=0.02,
         metadata={
             "provenance": (
-                "PD06; pair-level failure probability 0.02 bounds the orientation correction, and the orientation "
-                "prior that the run's direction model reads from the direction-free fit (within [0.01, 0.99])."
+                "PD06; pair-level failure probability 0.02 bounds the orientation correction (cap 4.60 nats, "
+                "[-3.91, +0.68]), and the orientation prior that the run's direction model reads from the "
+                "direction-free fit (within [0.01, 0.99]). Kept declared: structurally unidentifiable (0/538 true "
+                "pairs consistently reversed across 6 simulated designs); joint empirical-Bayes (rho, eta, e) fails "
+                "the consistently-reversed-loop check via O(1/P) collapse on large clean cohorts (e_hat = 0.0030 at "
+                "P = 400, cap 6.51 nats), blindness when S0 <= 0, and confounding by neutral S0 errors on "
+                "contaminated long reads (adq: e_hat = 0.072-0.085 with 0 true reversals)."
             ),
         },
     )
@@ -160,51 +170,59 @@ class ResamplingParameters:
 
 
 @dataclass(frozen=True)
-class TierThresholds:
-    """Release cut-offs of one evidence tier (fractions of resampled fits)."""
+class ReleaseThresholds:
+    """Pedigree release cut-offs (fractions of resampled fits)."""
 
     configuration_bootstrap: float = field(
         metadata={
-            "provenance": "PD18; minimum fraction of bootstrap fits selecting the configuration for this release tier.",
+            "provenance": "PD18; minimum fraction of bootstrap fits selecting the configuration for release.",
         },
     )
     parent_bootstrap: float = field(
         metadata={
             "provenance": (
-                "PD18; minimum fraction of bootstrap fits selecting the parent identity for this release tier."
+                "PD18; minimum fraction of bootstrap fits selecting the parent identity for release."
             ),
         },
     )
     lobo_fraction: float = field(
         metadata={
-            "provenance": "PD18; minimum fraction of leave-one-unit-out (LOBO) fits supporting this release tier.",
+            "provenance": "PD18; minimum fraction of leave-one-unit-out (LOBO) fits supporting release.",
         },
     )
 
 
 @dataclass(frozen=True)
 class ReleaseParameters:
-    """Tier B release rules for both assessable material regimes."""
+    """Unified pedigree release rules for both assessable material regimes."""
 
-    # A tier call needs the child's own per-unit state evidence to pick a unique winner on at least this many
+    # A release call needs the child's own per-unit state evidence to pick a unique winner on at least this many
     # material units (1 in the low-material band).
     minimum_informative_units: float = field(
         default=3.0,
         metadata={
             "provenance": (
-                "PD18/PD20/PD21 / DESIGN_417 D2; require 3 material units with a unique child-evidence state winner."
+                "PD18/PD20/PD21 / DESIGN_417 D2; require 3 material units with a unique child-evidence state winner "
+                "(checked on full data, admitting k = 3 cleanly). Active sparse-exposure safety gate: dropping both "
+                "unit gates to 1 at k = 2 exposed units caused 4 false edges and 5/21 state errors on parent-free "
+                "f3c2, 2/57 wrong states on bc8, and 5/19 on adq; minimum_informative_units = 3 eliminates all k = 2 "
+                "errors."
             ),
         },
     )
-    tier_b: TierThresholds = field(
-        default_factory=lambda: TierThresholds(0.7, 0.7, 0.8),
+    thresholds: ReleaseThresholds = field(
+        default_factory=lambda: ReleaseThresholds(0.7, 0.7, 0.8),
         metadata={
             "provenance": (
-                "PD18/PD20/PD21; the single release tier's configuration-bootstrap, parent-bootstrap and "
-                "leave-one-out cutoffs (0.7, 0.7, 0.8) in the standard material regime (the low-material regime "
-                "uses MaterialParameters.low_bootstrap / low_leave_one_out). Resampling fractions are stability "
-                "statistics, not probabilities: at RELEASE_POSTERIOR they withheld every true edge of the "
-                "contaminated long-read design (lab433 arm s1, adq 33 -> 0)."
+                "PD18/PD20/PD21; configuration-bootstrap, parent-bootstrap and leave-one-out release cutoffs "
+                "(0.7, 0.7, 0.8) in the standard material regime (the low-material regime uses "
+                "MaterialParameters.low_bootstrap / low_leave_one_out). Resampling stability cannot be replaced by "
+                "a single calibrated posterior (P >= 0.999 without resampling gave 14 false edges and 46/51 state "
+                "errors on parent-free f3c2, where two full sibs in M2 beat single-donor alternatives by up to "
+                "+58.8 nats), nor by global variance scaling or Student-t / Bayesian-bootstrap calibrators (adq "
+                "recall collapsed to 0-18/98); at RELEASE_POSTERIOR they withheld every true edge of adq (lab433 "
+                "arm s1, 33 -> 0); a single unified 0.90/0.95 cutoff dropped rc2_tromau (72 -> 62) and adq "
+                "(98 -> 92)."
             ),
         },
     )
@@ -218,13 +236,15 @@ class ReleaseParameters:
             ),
         },
     )
-    # Candidate sets carry this much configuration probability mass.
+    # Candidate sets carry this much empirical bootstrap configuration support mass within the called state.
     support_set_coverage: float = field(
         default=0.95,
         metadata={
             "provenance": (
-                "PD18/PD20/PD21; probability mass 0.95 retained by configuration candidate sets, including "
-                "boundary ties."
+                "PD18/PD20/PD21; empirical bootstrap configuration-support mass 0.95 retained within the called "
+                "state (falling back to finite full-data softmax only when bootstrap counts in that state are all "
+                "zero), including boundary ties. Untempered full-data softmax collapsed onto 1-2 rows with 0/3 "
+                "truth coverage on ambiguous simulated calls."
             ),
         },
     )

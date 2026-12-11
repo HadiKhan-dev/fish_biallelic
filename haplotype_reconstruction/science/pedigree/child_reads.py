@@ -126,18 +126,19 @@ def batch_reads(sites, chosen: np.ndarray, observed: np.ndarray):
     initial = np.zeros((len(deep), classes), dtype=np.float64)
     initial[:, 0] = 1.0
     if len(chosen):
+        active = ~deep & (counts > 0)
         first = np.asarray(sites.laws[chosen[0]], dtype=np.float64)
         alt = np.empty((0, 0))
         if foreign is None:
-            initial[~deep] = first[~deep]
+            initial[active] = first[active]
             args = (np.empty((0, 0, 0)), np.empty(0), np.empty(0), np.empty((0, 0)), np.empty((0, 0)),
                     np.empty((1, len(sites.laws), 0)))
         else:
-            absence = np.exp(-foreign.depth[~deep])
-            initial[~deep, :own] = absence[:, None] * first[~deep]
+            absence = np.exp(-foreign.depth[active])
+            initial[active, :own] = absence[:, None] * first[active]
             weights = foreign.site_weights(len(sites.laws))
-            entry_weights = weights[:, chosen[0]] if len(weights) == 1 else weights[~deep, chosen[0]]
-            initial[~deep, own:] = (1.0 - absence[:, None]) * entry_weights
+            entry_weights = weights[:, chosen[0]] if len(weights) == 1 else weights[active, chosen[0]]
+            initial[active, own:] = (1.0 - absence[:, None]) * entry_weights
             alt = np.require(sites.alt, dtype=np.float64, requirements=["C", "W"])
             args = (foreign.counts, foreign.error, foreign.loss, foreign.survival, foreign.absent, weights)
         _fill(np.ascontiguousarray(sites.composed, dtype=np.float64),

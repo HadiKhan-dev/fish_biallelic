@@ -123,9 +123,9 @@ def chromosome_ranking(
         full, pieces = read_m2.component_scores(state.projection, state.terms, trios, axis, n_pieces, claim_threads)
         totals += full
         terms = state.terms
-        # A bin normalization sums S*S*D cells. Include per-site class movement and emission in
-        # the numerical guard, and rescore near float32 boundaries using the original evaluation.
-        rounding_work += (state.projection.n_bins * state.projection.n_states**2 * terms.n_classes
+        # A bin normalization sums 4*S*S*D cells (2x2 parent-failure layers). Include per-site class movement and
+        # emission in the numerical guard, and rescore near float32 boundaries using the original evaluation.
+        rounding_work += (4 * state.projection.n_bins * state.projection.n_states**2 * terms.n_classes
                           + (terms.site_stop[:, -1] - terms.site_start[:, 0]) * (terms.n_classes + 4))
         if placement is not None:
             parts.append(pieces)

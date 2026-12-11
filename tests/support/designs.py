@@ -176,7 +176,7 @@ def _merge(base: dict, extra: dict) -> None:
 _EQUIV = dict(contigs=3, length_bp=35_000_000, sites=500)
 
 DESIGNS = {
-    # Main known-truth design (from probe2 d6x25_1500_s404): every stage, 116/120 true Tier B edges, 0 false, ~79% phased.
+    # Main known-truth design (from probe2 d6x25_1500_s404): every stage, 116/120 true pedigree edges, 0 false, ~79% phased.
     "core": Design("core", contigs=6, length_bp=25_000_000, sites=1500, seed=404, cost=3.0),
     # ~1x depth, the supported floor, sized so pedigree is assessable (4 x 30 Mb = 6 M).
     "lowdepth": Design("lowdepth", contigs=4, length_bp=30_000_000, sites=1500, seed=401,
@@ -193,7 +193,7 @@ DESIGNS = {
     "equiv_cores2": Design("equiv_cores2", **_EQUIV, steps="cores2", cost=3.0),
     "equiv_serial": Design("equiv_serial", **_EQUIV, steps="serial"),
     # Standing REF/ALT swap test: biased short reads through observations -> swap -> two VCF-route runs.
-    # 2 x 65 Mb = 6.50 nominal Morgans keeps Tier B in the assessable low_material regime (~5.7 informative Morgans);
+    # 2 x 65 Mb = 6.50 nominal Morgans keeps the pedigree in the assessable low_material regime (~5.7 informative Morgans);
     # 1100 sites/contig meets site_quality.minimum_calibration_sites (1000) so site QC runs on every contig.
     "swap": Design(
         "swap",

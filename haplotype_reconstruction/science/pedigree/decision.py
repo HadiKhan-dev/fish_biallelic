@@ -2,7 +2,7 @@
 
 Steps: configuration rows of the eligible universe -> the full-data
 fit (orientation, exposure gate, birth-order layer, state, identity, joint read) ->
-unit bootstrap and leave-one-unit-out (LOBO) fits -> per-child support -> Tier B calls, complete views,
+unit bootstrap and leave-one-unit-out (LOBO) fits -> per-child support -> released calls, complete views,
 marginal edges and candidate sets.
 
 Method: docs/methods/pedigree.md#one-weighted-fit.
@@ -247,10 +247,10 @@ def decide_resampled(state: FullFit, resampled: Resampling, config: PedigreePara
     tie_events = counter.record()
     log_odds = trace["orientation_log_odds"]
     evidence = release.child_evidence(full, resampled, alternatives, informative_count, log_odds, config)
-    tier_b = release.tier_calls(full, evidence, eligibility, config)
+    calls = release.release_calls(full, evidence, eligibility, config)
     complete = release.complete_calls(full, eligibility, alternatives)
-    partial_b = release.partial_edges(tier_b, evidence, alternatives, config)
-    candidates = release.candidate_sets(tier_b, partial_b, full, alternatives, resampled, log_odds, config)
+    partial = release.partial_edges(calls, evidence, alternatives, config)
+    candidates = release.candidate_sets(calls, partial, full, alternatives, resampled, log_odds, config)
     birth_order = BirthOrderRecord(
         burn_in_sweeps=config.order.burn_in_sweeps,
         full_sweeps=int(trace["birth_order_sweeps"]),
@@ -272,9 +272,9 @@ def decide_resampled(state: FullFit, resampled: Resampling, config: PedigreePara
         resampled,
         informative,
         evidence,
-        tier_b,
+        calls,
         complete,
-        partial_b,
+        partial,
         candidates,
         regime.reach,
         birth_order,

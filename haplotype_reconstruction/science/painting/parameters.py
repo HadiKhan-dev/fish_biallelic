@@ -669,7 +669,7 @@ class PaintingParameters:
                 "Read-state confidence strength, fixed (4.25 item 4; held-out read prediction could not select it). "
                 "Forced 1-32 on 21 known-truth designs: 8 best or within the 8-16 plateau on all but one (std_h: "
                 "16); larger values raise genotype errors on clean designs (famhs_d 0.013 / 0.018 / 0.028 % at "
-                "8 / 16 / 32) with zero false Tier B edges throughout."
+                "8 / 16 / 32) with zero false released pedigree edges throughout."
             ),
         },
     )

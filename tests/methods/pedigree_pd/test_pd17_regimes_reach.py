@@ -1,5 +1,5 @@
-"""PD17: tier reach and the material statement (material regimes depend on working Morgans U alone, never on contig or
-unit count; precheck refuses N < 3 only; Haldane working-map axis, fallback rescaling, not-assessable product,
+"""PD17: material reach and the material statement (material regimes depend on working Morgans U alone, never on contig
+or unit count; precheck refuses N < 3 only; Haldane working-map axis, fallback rescaling, not-assessable product,
 map-scale regime routing and explicit both-maps veto)."""
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ def test_default_regime_boundaries_are_inclusive_on_lower_end(morgans, expected_
     params = builders.fast_parameters()
     classified = regimes.classify(morgans, units=10, parameters=params)
     assert classified.name == expected_name
-    assert classified.reach.tier_b_reachable is expected_b
+    assert classified.reach.assessable is expected_b
     # The reach record copies the supplied material without arithmetic.
     assert classified.reach.informative_morgans == float(morgans)
     assert classified.reach.informative_units == 10
@@ -64,7 +64,7 @@ def test_custom_standard_cut_and_unit_count_independence():
     one_unit = regimes.classify(10.0, units=1, parameters=params)
     many_units = regimes.classify(10.0, units=40, parameters=params)
     assert one_unit.name == many_units.name == "standard"
-    assert one_unit.reach.tier_b_reachable and many_units.reach.tier_b_reachable
+    assert one_unit.reach.assessable and many_units.reach.assessable
 
 
 @pytest.mark.parametrize(
@@ -82,15 +82,15 @@ def test_material_parameters_refuse_invalid_cuts(kwargs):
         MaterialParameters(**kwargs)
 
 
-def test_effective_parameters_apply_regime_specific_tier_b_cutoffs():
+def test_effective_parameters_apply_regime_specific_release_cutoffs():
     params = builders.fast_parameters()
     standard = regimes.effective(params, "standard")
     low = regimes.effective(params, "low_material")
     assert standard is params
     # Directly configured fractions and unit counts. Allow roundoff below any meaningful support difference.
     for effective, expected in ((standard, (0.7, 0.7, 0.8)), (low, (0.95, 0.95, 1.0))):
-        tier = effective.release.tier_b
-        actual = (tier.configuration_bootstrap, tier.parent_bootstrap, tier.lobo_fraction)
+        cutoffs = effective.release.thresholds
+        actual = (cutoffs.configuration_bootstrap, cutoffs.parent_bootstrap, cutoffs.lobo_fraction)
         np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-10)
     assert low.exposure.minimum_exposed_units == 1.0
     assert low.release.minimum_informative_units == 1.0
@@ -213,7 +213,7 @@ def test_material_choice_routes_straddle_and_both_maps_veto(family_release):
     assert choice_both.applied_regime == "low_material"
     assert choice_both.veto_regime == "standard"
     assert choice_both.straddles == (5.0, 12.0)
-    assert applied_both.name == "low_material" and applied_both.reach.tier_b_reachable
+    assert applied_both.name == "low_material" and applied_both.reach.assessable
     np.testing.assert_allclose(morgans_both, 6.5, rtol=1e-9, atol=1e-10)
     assert regimes.reference_regime(choice_both) == ""
 
@@ -238,7 +238,7 @@ def test_material_choice_routes_straddle_and_both_maps_veto(family_release):
     assert outcome.children == frozenset({2})
     assert outcome.edges == frozenset({(1, 2)})
     assert vetoed.calls.state[2] == UNRESOLVED
-    assert vetoed.calls.status[2] == material_veto.STATUS_B
+    assert vetoed.calls.status[2] == material_veto.STATUS
     assert vetoed.edges.observed_parent_minimum[2] == 1 and vetoed.edges.observed_parent_maximum[2] == 2
 
     comp = material_veto.compare(base_veto, material_veto.veto_set(vetoed, "low_material"))

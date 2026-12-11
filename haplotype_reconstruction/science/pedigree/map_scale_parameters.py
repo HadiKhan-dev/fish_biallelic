@@ -67,7 +67,9 @@ class MapScaleParameters:
             "units": "cM/Mb",
             "provenance": (
                 "Rev 2-5: log-spaced rate grid (low, high, points) of the misfit-weight fit; the error-run chain "
-                "uses every second point (71, log step 0.089). An estimate at either end is at the grid edge."
+                "uses every second point (71, log step 0.089) with 3-point parabolic refinement matching continuous "
+                "1D MLE within 0.033%-0.135% (<= 0.14%) across all 7 fitted runs with 0 route or CI changes. An "
+                "estimate at either end is at the grid edge."
             ),
         },
     )
@@ -75,7 +77,11 @@ class MapScaleParameters:
         default=(0.2, 50.0, 29),
         metadata={
             "units": "cM/Mb",
-            "provenance": "Rev 4: the coarse log grid (low, high, points) of the relationship tests' nuisance rate.",
+            "provenance": (
+                "Rev 4: the coarse log grid (low, high, points) of the relationship tests' nuisance rate; refining "
+                "with pair_error_rates to 31 x 61 (eps in [1e-4, 0.45], r in [0.05, 100]) changes 0/8 runs' "
+                "exclusions."
+            ),
         },
     )
     misfit_weights: tuple[float, ...] = field(
@@ -84,24 +90,43 @@ class MapScaleParameters:
             "units": "probability",
             "provenance": (
                 "Rev 3: weight delta of the misfit column (mean over all state pairs: panel or painting misfit) "
-                "mixed into each frame emission; profiled by maximum likelihood."
+                "mixed into each frame emission; profiled by maximum likelihood (strictly interior on all "
+                "multi-unit runs, delta in {3e-4, 1e-3, 1e-2}; forcing delta = 0 or painting.robustness_epsilon "
+                "induces -8.8% on f3c2 to +6.2% on famhsd and adq)."
             ),
         },
     )
     pair_error_rates: tuple[float, ...] = field(
         default=(0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2),
-        metadata={"units": "probability", "provenance": "Rev 2: observation error grid of the pair-test chains."},
+        metadata={
+            "units": "probability",
+            "provenance": (
+                "Rev 2: observation error grid of the pair-test chains; refining to 31 x 61 changes 0/8 runs' "
+                "exclusions, whereas replacing with painting.robustness_epsilon alters exclusions on 3/8 runs "
+                "(k8_2x: 1, d3p_f0: 5, famhsd: 2; painted-track mismatch on TroMau is 0.05 vs "
+                "robustness_epsilon 0.0025)."
+            ),
+        },
     )
     target_entry_rates: tuple[float, ...] = field(
         default=(0.0, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 0.1),
         metadata={
             "units": "probability per frame",
-            "provenance": "Rev 4 G4 (ii): entry grid of a track leaving its parents' classes (0 = the full-sib chain).",
+            "provenance": (
+                "Rev 4 G4 (ii): entry grid of a track leaving its parents' classes (0 = the full-sib chain); "
+                "widening/refining entry x exit to 11 x 10 gives 8/8 identical pass-0 target removals."
+            ),
         },
     )
     target_exit_rates: tuple[float, ...] = field(
         default=(3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 0.1, 0.3),
-        metadata={"units": "probability per frame", "provenance": "Rev 4 G4 (ii): exit grid of such an excursion."},
+        metadata={
+            "units": "probability per frame",
+            "provenance": (
+                "Rev 4 G4 (ii): exit grid of such an excursion; widening/refining entry x exit to 11 x 10 gives "
+                "8/8 identical pass-0 target removals."
+            ),
+        },
     )
     error_run_starts: tuple[float, ...] = field(
         default=(0.0, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2),
@@ -115,18 +140,27 @@ class MapScaleParameters:
     )
     error_run_ends: tuple[float, ...] = field(
         default=(0.02, 0.1, 0.4),
-        metadata={"units": "probability per frame", "provenance": "Rev 4 er: end probability xi of an error run."},
+        metadata={
+            "units": "probability per frame",
+            "provenance": (
+                "Rev 4 er: end probability xi of an error run (mean length <= 50 frames); extending below 0.02 "
+                "(to 0.005) absorbs true crossovers, biasing f3c2 down -18.7% (1.153 -> 0.937 cM/Mb) and widening "
+                "TroMau's lower CI (0.325 -> 0.270)."
+            ),
+        },
     )
     consistency_alpha: float = field(
         default=0.01,
         metadata={
             "units": "probability",
             "provenance": (
-                "Rev 5 R5.2: family-wise level of the family-consistency test (Bonferroni over the active families, "
-                "t(df) reference of the quasi-likelihood z, df from the family-within-unit deviance on the material "
-                "units, 4.21 C11; rev 5 used contigs). Null calibration on units: 1 of 65 development genomes refused "
-                "(one-sided 95 % upper bound 7 %; the genome contig strata also refuse), 1 of 126 simulated genomes; "
-                "null families beyond the t(df) 0.995 quantile 0.010."
+                "Rev 5 R5.2: family-wise level of the family-consistency goodness-of-fit diagnostic (Bonferroni "
+                "over active families, t(df) reference of the quasi-likelihood z on material units; distinct from "
+                "RELEASE_ERROR = 0.001 because Type I error falls back safely to working_map). Null calibration: "
+                "1 of 65 development genomes and 1 of 126 simulated genomes refused (0.0%-0.9% null refusal; all 7 "
+                "fitted validation runs have max|z| <= 1.91 vs z_crit >= 3.22, min p = 0.062). Tightening to 0.001 "
+                "raises missed 2x-2.5x outlier families 2.9x-6.6x in 1,000-rep MC (6.1% -> 23.5% at U = 15, F = 4) and "
+                "collapses 2-family outlier refusal (adq 4x: 85.7% -> 4.8%; d3p_f0 3x: 60.0% -> 0.0%)."
             ),
         },
     )
@@ -135,7 +169,9 @@ class MapScaleParameters:
         metadata={
             "provenance": (
                 "Rev 4/5: with three or more families the most deviant family is dropped when |z| exceeds 1.25 "
-                "z_crit (an identifiable outlier, e.g. a guard failure), and the test repeats."
+                "z_crit (an identifiable outlier, e.g. a guard failure), and the test repeats. In 1,000-rep MC "
+                "1.25 cuts silent clean-family drops 10x vs 1.0 under overdispersed null (1.0% -> 0.1%) while "
+                "beating 1.5 on outlier recovery (77.2% vs 48.9%) and RMSE (0.1017 vs 0.1088)."
             ),
         },
     )

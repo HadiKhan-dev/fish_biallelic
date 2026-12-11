@@ -1,5 +1,64 @@
 # Changelog
 
+## 4.39.0 (11 December 2026)
+
+4.39 upgrades pedigree inference and release with three zero-new-constant improvements (`PRESERVE_BG`, painting-verified PD29 witness discovery, and unified pedigree release naming with empirical bootstrap candidate sets), a `64×` speedup on foreign-read M2 scoring, and truth-checked provenance closures across `G-tier`, `G-rest`, and `P-misc` — all strictly 0/1 (REF/ALT) swap equivariant, label-free (zero sample metadata), and bounded at `O(K^3)`:
+
+- **2-state parent painting-failure HMM (`PRESERVE_BG`, zero new constants).**
+  - `science/pedigree/{projection,forward,read_forward,read_block_forward,read_score,read_m2,certificates,selective_bounds,pair_bound_screen,relatives}.py` and `science/pedigree/kernels/` model each candidate parent slot with a binary painting-failure state `z in {0: parent bridge, 1: detached null}` parameterized solely by the existing shared `FAILURE_RATE = 0.2/M` and `FAILURE_LENGTH = 0.0025 M` (`science/shared/parameters.py`), smoothly modulated by the parent's raw `BACKGROUND` posterior `g / (1 + g)` (no threshold, strictly row-stochastic, exact Kronecker factorization across the 4 M2 layers).
+  - Acts inside the M1 candidate screen (`-60` LOCO floor), sound `2S × S` backward upper-bound certificates, M2 panel ranking/scoring, and relative contrasts, rescuing true parent edges previously dropped under foreign long reads or localized stretch artefacts while preserving full unrelated/sibling rejection.
+  - Also fixes a zero-observed non-deep child read-class initialization edge (`child_reads.batch_reads`: `active = ~deep & (counts > 0)`).
+- **Structured foreign-read M2 stripe-bank speedup (`read_m2.py`).**
+  - Removes a 4.25.0 relict `shape[1] == shape[2]` gate in `read_m2._share_component` (foreign reads have been a single label-free class since 4.27/4.35), extends `_prepare_bank`'s `_transpose_gap` backward sweep to all `leave == 1` bins, and fixes `_regular` to bound the exact expanded `C × C` transition matrix entries (merging `gap[own, j] + persist`), exact row sums, NaN-safe corners, and within-bin dynamic range `(upper - lower) <= 640.0`.
+  - Eliminates 100 % fallback to `read_score.component_m2` caused by float32 subnormal `persist = 1.4e-45` entries at long inter-marker gaps (`64.1×` speedup on `f3c2 chr2`, `94.40 s → 1.47 s`, `0/496` fallbacks, `max_rel <= 4e-16` vs reference across `f3c2`, `adq`, `tc3`, `d3p_f0`, and real `TroMau`).
+- **Zero-constant painting-verified full-sib witness discovery for PD29 (`science/pedigree/witness_discovery.py`).**
+  - When a released parent edge has `< minimum_witnesses` relatedness witnesses, `witness_discovery` discovers full-sib witnesses directly from the existing PD28 pair and trio HMMs using only existing parameters (`withholding_score = RELEASE_LOG_ODDS`, `0.0` MAP margin `FS > D2`, trio pool bounded by `max(sibship_check_partners, maximum_witnesses)` = 16, iterative median clipped trio consistency, and `RelationshipChance` reuse inside `stages/pedigree/{relationship,decision}.py`).
+  - Achieves `100 %` witness precision across all simulated arms (`378/0`), withholds `tc3`'s double-grandparent false positive `T1 -> F2_7_4` at `-20.18` nats, and retains `55/55` PD29-tested real `TroMau` edges (`+69.20 .. +106.07` nats).
+- **Unified pedigree release naming, bootstrap candidate sets & schema 13.**
+  - Retires all legacy "Tier B" terminology across code, published reports, evaluation, docs, and tests in favour of one unified pedigree release procedure: `pedigree/tier_b_{relationships,partial_relationships,candidate_sets}.csv` → `pedigree/{relationships,partial_relationships,candidate_sets}.csv`; `TierThresholds` → `ReleaseThresholds`; `ReleaseParameters.tier_b` → `.thresholds`; `TierReach` → `MaterialReach` (`.assessable`); `TierCalls` → `ConfigurationCalls`; `Pedigree.schema` and `PedigreeAdapter.schema` `12 → 13` (fresh run root required; contamination and assembly tiers unchanged).
+  - `science/pedigree/release.py` computes `support_set_coverage = 0.95` candidate sets from empirical unit-bootstrap configuration frequencies (`cumulative / total >= coverage`, preserving exact released parents and aligning M2 slots cleanly) instead of untempered within-state softmax (`0/2 → 2/2` truth coverage on ambiguous baseline `adq`, `99.8 %` across resolved states).
+- **Closed truth-checked provenance (`G-tier`, `G-rest`, `P-misc` KEEP-DECLARED items).**
+  - Documented measured truth-check proofs in parameter records (`science/pedigree/{decision,map_scale,material,relationship,scoring}_parameters.py`, `science/phase/parameters.py`, `science/painting/parameters.py`) and [Pedigree methods](docs/methods/pedigree.md) for all constants proven necessary and kept declared: resampling release gates & material cuts (`5 M`, `12 M`, `3` exposed/informative units; single-posterior `G-Pure` falsified on parent-free `f3c2`), `pair_failure_probability = 0.02`, A10 trio `isolated_error = 1e-3`, `null_anchored_retention_nats = 60.0`, `map_scale` grids / `consistency_alpha = 0.01` / `drop_margin = 1.25`, `K`-invariant Perks `null_prior_samples = 1.0`, and phase `site_error_rates (2^-10 .. 2^-3)` / `BIC = 0.5`. Also documented the falsification of symmetric relative-alternative augmentations (`Theorem 1` descendant leakage; `ContrastRel` M1-holdout collapse) and unit-level `FL` mixtures.
+- **Release benchmark against 4.38 (`K <= 12` local workstation scope: 9-arm Layer A full pedigree stage replay + 5-arm Layer B fresh from-scratch `haplotypes run` + `haplotypes evaluate`).**
+  - **9-arm pedigree accuracy (8 simulated arms, 786 true edges + real 22-contig `TroMau`):** exact parent edges rise `510/1 (64.9 %) → 730/0 (92.9 %, +220 TP, 0 FP)`; partial parent edges rise `557/1 (70.9 %) → 752/0 (95.7 %, +195 TP, 0 FP)`; **wrong parent-state calls fall `14 → 0` (all 14 fixed across `adq`, `ti2`, `ti10`, `tc3`, `f3c2`)**; clean controls (`bc8` `120/0`, `famhsd` `98/0`, `d3p_f0` `98/0`) remain `100 %`.
+  - **Downstream phasing & recombination gains (fresh end-to-end 4.39.0 runs, exact integer match with Layer A):**
+    - **`adq` (1 % foreign LR):** exact `35/0 → 94/0` (partial `60/0 → 98/0`, `100 %`), wrong states `5 → 0`; sample genotype errors **`99,376 → 92,050` (−7.4 %)** at higher release (`95.89 % → 96.49 %`); phased hets **`97.34 % → 99.44 %`**; phase sets `1,404 → 1,077` (−23.3 %, N50 `32.40 → 35.57 Mb`); set-aligned errors **`101,757 → 2,023` (−98.0 %)**; switch errors **`19 (14 long) → 8 (5 long)` (−57.9 %)**; called crossovers **`791 → 1,317` (+66.5 %, `97.7 %` hit rate)**.
+    - **`ti2` (0.2 % stretch):** exact `34/0 → 102/0` (partial `53/0 → 109/0`), wrong states `2 → 0`; phased hets `98.49 % → 99.64 %`; phase sets `1,975 → 1,405` (−28.9 %); called crossovers **`270 → 579` (`2.1×`, `100.0 %` hit rate)**; switches `15 (0) → 15 (0)`.
+    - **`ti10` (1 % stretch):** exact `3/0 → 96/0` (partial `5/0 → 106/0`), wrong states `5 → 0`; phased hets `99.25 % → 99.43 %`; phase sets `2,939 → 1,732` (−41.1 %, N50 `9.32 → 15.97 Mb`); called crossovers **`14 → 578` (`41.3×`, `97.1 %` hit rate)**.
+    - **`tc3` (TroMau-like cross):** exact `122/1 → 122/0` (`T1 -> F2_7_4` withheld by PD29), wrong states `1 → 0`; gt errors (`3,912`), switches (`14(0)`), and crossovers (`699`) unchanged; phased hets `99.92 % → 99.95 %`.
+    - **`f3c2` (parent-free F3):** exact `0/0`, wrong states `1 → 0` (`F3_41` fixed); switches `4 (1) → 1 (1)`; total E2E wall time `43.0 min`.
+  - **TroMau real data (no truth; all 22 autosomes Layer A replay):** **`72 / 72` exact and partial edges (`+0 / −0` vs 4.38)**, **`116 / 116` resolved states (`68` zero-, `24` one-, `24` two-observed-parent calls; `0` state diffs)**, `0` DAG conflicts, `55` PD29-tested edges (`+69.20 .. +106.07` nats, `0` withheld).
+- **Known limits.**
+  - On `low_material` (`6.4 M`) runs with large unparented F2 full-sib families (`tc3`, `ti2`, `ti10`), `PRESERVE_BG` allows full siblings to clear `-60` LOCO and compete with `M0` in a small fraction of 6-unit bootstrap draws (`boot ~ 0.87–0.94 < 0.95`), conservatively shifting unparented F2 samples from `M0` to `unresolved` (`tc3` `46→21`, `ti2` `44→10`, `ti10` `44→1`) with `0` false edges and `0` wrong states. All `standard`-regime runs (`bc8`, `famhsd`, `d3p_f0`, `adq`, real `TroMau`) keep `100 %` of `M0` calls.
+  - `tc3` retains `1` missed true edge (`A3 -> F1_A3_1`, `boot = 0.86 < 0.95` under the `low_material` gate).
+  - Local workstation validation covered `K <= 12` benchmarks; `K = 16` / `K = 30` whole-run benchmarks await cluster availability (`K = 30` scaling verified analytically and in unit tests).
+- **Validation.** Full unified test suite `tests/run_suite.py --cores 32`: **3,694 passed, 0 failed** (`+48` tests over 4.38) across all `1,654/1,654` kernels and all 10 shared pipeline builds (including REF/ALT `swap`, `equiv_resume`, `equiv_scatter`, `equiv_cores2`, `equiv_serial`). Documentation check: `54` pages, `0` errors, `0` warnings; repo-wide `Tier B` grep `0` hits. Independent adversarial reviews across all three fronts, the `read_m2` speedup, and the full 86-file release diff: **`PASS` (`0` BLOCKER, `0` MAJOR)**.
+
+### Standing & stress pedigree accuracy against 4.38 (Layer A 9-arm replay, `K <= 12`)
+
+| Design (True edges, regime) | 4.38 Exact TP/FP | **4.39 Exact TP/FP** | 4.38 Partial TP/FP | **4.39 Partial TP/FP** | 4.38 Wrong states | **4.39 Wrong states** |
+|---|---:|---:|---:|---:|---:|---:|
+| Long reads + 1 % foreign, QC on (`adq`, 98, std) | 35 / 0 | **94 / 0** | 60 / 0 | **98 / 0** | 5 | **0** |
+| Realistic short reads + 0.2 % stretch (`ti2`, 124, low) | 34 / 0 | **102 / 0** | 53 / 0 | **109 / 0** | 2 | **0** |
+| Realistic short reads + 1 % stretch (`ti10`, 124, low) | 3 / 0 | **96 / 0** | 5 / 0 | **106 / 0** | 5 | **0** |
+| TroMau-like cross, seed 3 (`tc3`, 124, low) | 122 / 1 | **122 / 0** | 123 / 1 | **123 / 0** | 1 | **0** |
+| Clean short-read backcross (`bc8`, 120, std) | 120 / 0 | **120 / 0** | 120 / 0 | **120 / 0** | 0 | **0** |
+| Clean long-read half-sib (`famhsd`, 98, std) | 98 / 0 | **98 / 0** | 98 / 0 | **98 / 0** | 0 | **0** |
+| Realistic long reads, no foreign (`d3p_f0`, 98, std) | 98 / 0 | **98 / 0** | 98 / 0 | **98 / 0** | 0 | **0** |
+| Parent-free low-material F3 (`f3c2`, 0, low) | 0 / 0 | **0 / 0** | 0 / 0 | **0 / 0** | 1 | **0** |
+| **8-Sim Total (786 true edges)** | **510 / 1** | **730 / 0** | **557 / 1** | **752 / 0** | **14** | **0** |
+| Real `TroMau` (22 autosomes, no truth) | 72 (116/116) | **72 (+0/−0, 116/116)** | 72 | **72 (+0/−0)** | — | **0 withheld (55 PD29)** |
+
+### Fresh end-to-end downstream comparison against 4.38 (Layer B, `K <= 12`)
+
+| Design | Sample genotype errors | Genotypes released (%) | Phased share (%) | Phase sets (N50 Mb) | Set-aligned errors | Switch errors (long) | Called crossovers (hit %) |
+|---|---|---|---|---|---|---|---|
+| `adq` | 99,376 → **92,050** | 95.89 → **96.49** | 97.34 → **99.44** | 1,404 (32.4) → **1,077 (35.6)** | 101,757 → **2,023** | 19 (14) → **8 (5)** | 791 (97.0) → **1,317 (97.7)** |
+| `ti2` | 3,425 → **3,422** | 97.67 → 97.65 | 98.49 → **99.64** | 1,975 (16.0) → **1,405 (16.0)** | 12 → 12 | 15 (0) → 15 (0) | 270 (100.0) → **579 (100.0)** |
+| `ti10` | 3,466 → 3,471 | 95.54 → 95.43 | 99.25 → **99.43** | 2,939 (9.3) → **1,732 (16.0)** | 43 → 2,884 | 19 (1) → 20 (2) | 14 (100.0) → **578 (97.1)** |
+| `tc3` | 3,912 → 3,912 | 98.26 → 98.26 | 99.92 → **99.95** | 1,492 (16.0) → 1,493 (16.0) | 7 → 7 | 14 (0) → 14 (0) | 699 (100.0) → 699 (100.0) |
+| `f3c2` | 4,318 → **4,317** | 98.38 → 98.38 | 99.93 → 99.93 | 871 (22.1) → **866 (22.1)** | 5,663 → **5,659** | 4 (1) → **1 (1)** | 0 → 0 |
+
 ## 4.38.0 (10 December 2026)
 
 4.38 delivers six coordinated improvements across discovery, local selection, assembly, founder refit, and family phase — all strictly 0/1 (REF/ALT) swap equivariant, row-order invariant, and bounded at `O(K^3)` (no upstream feedback loops):

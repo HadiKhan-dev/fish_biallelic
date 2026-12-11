@@ -11,6 +11,7 @@ from numba import prange
 from ...core.kernels import kernel
 from .forward import (
     ChildTerms,
+    failure_arguments,
     model_arguments,
     terms_args,
 )
@@ -32,6 +33,9 @@ def _m0_kernel(
     pivot,
     excursion,
     branch,
+    failure_init,
+    failure_enter,
+    failure_exit,
     state_alt,
     child_gl,
     coefficient,
@@ -53,9 +57,9 @@ def _m0_kernel(
         if eligible_child[child]:
             full[child] = score_path(
                 child, 0, 0, 0, pi, candidate_alt, stay, alpha, beta, row_arm, column_arm, pivot, excursion, branch,
-                state_alt, child_gl, coefficient, site_index, site_start, site_stop, null_diagonal, null_off,
-                null_frequency, mismatch, None, 0, read_offset, read_initial, read_reset, read_width, read_operator,
-                read_ratio_table, None,
+                failure_init, failure_enter, failure_exit, state_alt, child_gl, coefficient, site_index, site_start,
+                site_stop, null_diagonal, null_off, null_frequency, mismatch, None, 0, read_offset, read_initial,
+                read_reset, read_width, read_operator, read_ratio_table, None,
             )
         else:
             full[child] = -np.inf
@@ -75,6 +79,9 @@ def _dyads(
     pivot,
     excursion,
     branch,
+    failure_init,
+    failure_enter,
+    failure_exit,
     available,
     state_alt,
     gl,
@@ -103,9 +110,9 @@ def _dyads(
         else:
             output[i] = score_path(
                 c, p, 0, 1, pi, candidate_alt, stay, alpha, beta, row_arm, column_arm, pivot, excursion, branch,
-                state_alt, gl, coefficient, indices, starts, stops, null_diag, null_off, null_frequency, mismatch,
-                products, first_child, read_offset, read_initial, read_reset, read_width, read_operator,
-                read_ratio_table, class_cache,
+                failure_init, failure_enter, failure_exit, state_alt, gl, coefficient, indices, starts, stops,
+                null_diag, null_off, null_frequency, mismatch, products, first_child, read_offset, read_initial,
+                read_reset, read_width, read_operator, read_ratio_table, class_cache,
             )
     return output
 
@@ -114,8 +121,10 @@ def component_m0(
     p: Projection, t: ChildTerms, eligible_children: np.ndarray, claim_threads: Callable[[], int | None]
 ) -> np.ndarray:
     claim_threads()
-    return _m0_kernel(*model_arguments(p), *terms_args(p, t), np.ascontiguousarray(eligible_children),
-                      *read_arguments(t))
+    return _m0_kernel(
+        *model_arguments(p), *failure_arguments(p), *terms_args(p, t), np.ascontiguousarray(eligible_children),
+        *read_arguments(t),
+    )
 
 
 # Pair chunks per M1 query call: the calling thread re-reads its CPU share before each chunk, so a
@@ -137,14 +146,14 @@ def component_m1(
     ChildTerms.common_null_second) and ``classes`` the class-transfer cache (ChildTerms.class_cache) of the children
     from ``first_child`` (None: none). Gaps carrying the foreign class apply their stored gap."""
     pairs = np.ascontiguousarray(pairs, dtype=np.int64)
-    model, terms, reads = model_arguments(p), terms_args(p, t), read_arguments(t)
+    model, failure, terms, reads = model_arguments(p), failure_arguments(p), terms_args(p, t), read_arguments(t)
     output = np.empty(len(pairs))
     step = max(_CLAIM_CHUNK_MINIMUM, -(-len(pairs) // _CLAIM_CHUNKS))
     for start in range(0, max(1, len(pairs)), step):
         claim_threads()
         chunk = pairs[start : start + step]
         output[start : start + len(chunk)] = _dyads(
-            chunk, *model, p.available, *terms, zero_scores, products, first_child, *reads, classes
+            chunk, *model, *failure, p.available, *terms, zero_scores, products, first_child, *reads, classes
         )
     return output
 
@@ -165,6 +174,9 @@ def _m2_kernel(
     pivot,
     excursion,
     branch,
+    failure_init,
+    failure_enter,
+    failure_exit,
     state_alt,
     child_gl,
     coefficient,
@@ -194,9 +206,10 @@ def _m2_kernel(
                 first = second
             full[row] = score_path(
                 child, first, second, mode, pi, candidate_alt, stay, alpha, beta, row_arm,
-                column_arm, pivot, excursion, branch, state_alt, child_gl, coefficient, site_index, site_start,
-                site_stop, null_diagonal, null_off, null_frequency, mismatch, common_products, first_cached_child,
-                read_offset, read_initial, read_reset, read_width, read_operator, read_ratio_table, class_cache,
+                column_arm, pivot, excursion, branch, failure_init, failure_enter, failure_exit,
+                state_alt, child_gl, coefficient, site_index, site_start, site_stop, null_diagonal, null_off,
+                null_frequency, mismatch, common_products, first_cached_child, read_offset, read_initial,
+                read_reset, read_width, read_operator, read_ratio_table, class_cache,
             )
     return full
 
@@ -231,8 +244,11 @@ def component_m2(
         order = np.argsort(active_children, kind="stable")
         active_rows = active_rows[order]
         active_children = active_children[order]
-    model, args, reads = model_arguments(projection), terms_args(projection, terms), read_arguments(terms)
-    from .read_block_forward import row_chunk, row_tiles, score_block_rows
+    model = model_arguments(projection)
+    failure = failure_arguments(projection)
+    args = terms_args(projection, terms)
+    reads = read_arguments(terms)
+    from .read_block_forward import row_chunk, row_tiles, score_block_rows, tile_limit
 
     batch = terms.trio_batch
     cuts = np.searchsorted(active_children, np.arange(0, children + batch, batch))
@@ -258,12 +274,15 @@ def component_m2(
             if classes is None:
                 units, offsets = balanced_units(child_cost[chosen[:, 0]], threads)
                 two[batch_rows] = _m2_kernel(
-                    chosen, units, offsets, projection.available, *model, *args, products, child_start, *reads, None,
+                    chosen, units, offsets, projection.available, *model, *failure, *args, products, child_start,
+                    *reads, None,
                 )
             else:
-                tiles = row_tiles(chosen[:, 0], threads)
-                scores = score_block_rows(chosen, tiles, threads, child_cost, single_block, 1, availability,
-                                          *model, *args, *reads, classes, child_start, products)
+                tiles = row_tiles(chosen[:, 0], threads, tile_limit(projection.n_states, terms.n_classes))
+                scores = score_block_rows(
+                    chosen, tiles, threads, child_cost, single_block, 1, availability,
+                    *model, *failure, *args, *reads, classes, child_start, products,
+                )
                 two[batch_rows] = scores[:, 0]
             first = last
         del products, classes

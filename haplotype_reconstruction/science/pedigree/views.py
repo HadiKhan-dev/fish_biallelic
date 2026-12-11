@@ -24,6 +24,7 @@ from ...contracts.pedigree import (
     CallExplanationView,
     CandidateView,
     ChromosomeSummaryView,
+    ConfigurationCalls,
     ConfigurationSupport,
     CountRelease,
     Decision,
@@ -41,7 +42,6 @@ from ...contracts.pedigree import (
     RelativeContrasts,
     SearchDiagnosticView,
     StructuralCompatibility,
-    TierCalls,
 )
 from ...core.numerics import ordered_sum
 from .orientation import parent_role_probability
@@ -116,7 +116,7 @@ def _structure(decision: Decision, config: PedigreeParameters) -> StructuralComp
 
 
 def diagnostics(decision: Decision, config: PedigreeParameters) -> tuple[DiagnosticView, ...]:
-    """One row per sample: selections, margins, support fractions, structure and tier flags."""
+    """One row per sample: selections, margins, support fractions, structure and release flags."""
     full, alternatives, evidence = decision.full, decision.alternatives, decision.evidence
     rows, states = alternatives.rows, alternatives.states
     sample_ids = decision.scores.sample_ids
@@ -147,6 +147,7 @@ def diagnostics(decision: Decision, config: PedigreeParameters) -> tuple[Diagnos
             alternatives,
             full.decision_scores,
             config.release.support_set_coverage,
+            counts=boot.local_configuration,
             reverse=config.reverse_conventions,
         )
         parent_coverage = [np.nan, np.nan]
@@ -158,9 +159,9 @@ def diagnostics(decision: Decision, config: PedigreeParameters) -> tuple[Diagnos
                 parent_direction[slot] = decision.orientation.order_probability[child, parent]
             if len(selected) > 1 and alternatives.panel_row[local_row] >= 0:
                 pair_explainability = explainability[alternatives.panel_row[local_row]]
-        tier_b = decision.tier_b
-        # Tier views always carry their pass flags (only the complete view leaves them None).
-        assert tier_b.state_pass is not None and tier_b.identity_pass is not None
+        calls = decision.calls
+        # Released views always carry their pass flags (only the complete view leaves them None).
+        assert calls.state_pass is not None and calls.identity_pass is not None
         records.append(
             DiagnosticView(
                 sample=child,
@@ -237,11 +238,11 @@ def diagnostics(decision: Decision, config: PedigreeParameters) -> tuple[Diagnos
                     alternatives.scored_counts[child, 2] < alternatives.full_counts[child, 2]
                 ),
                 inference_status=decision.complete.status[child],
-                tier_b_state_call=bool(tier_b.state_pass[child]),
-                tier_b_exact_configuration=bool(tier_b.identity_pass[child]),
-                tier_b_exact_pair=bool(tier_b.identity_pass[child] and local_state == M2),
-                tier_b_parent1=bool(decision.partial_b.supported[child, 0]),
-                tier_b_parent2=bool(decision.partial_b.supported[child, 1]),
+                released_state_call=bool(calls.state_pass[child]),
+                released_exact_configuration=bool(calls.identity_pass[child]),
+                released_exact_pair=bool(calls.identity_pass[child] and local_state == M2),
+                released_parent1=bool(decision.partial.supported[child, 0]),
+                released_parent2=bool(decision.partial.supported[child, 1]),
                 configuration_support_set=configuration_support(
                     child_rows, boot.local_configuration, rows, states, config.release.support_set_coverage
                 ),
@@ -253,7 +254,7 @@ def diagnostics(decision: Decision, config: PedigreeParameters) -> tuple[Diagnos
     return tuple(records)
 
 
-def relationships(calls: TierCalls, rows: np.ndarray) -> tuple[RelationshipView, ...]:
+def relationships(calls: ConfigurationCalls, rows: np.ndarray) -> tuple[RelationshipView, ...]:
     """Materialize full relationship rows in sample order; unresolved counts are NaN."""
     result = []
     for child, state in enumerate(calls.state):
@@ -287,10 +288,10 @@ def partial_relationships(partial: PartialEdges) -> tuple[PartialRelationshipVie
 
 def candidate_sets(decision: Decision, release: CountRelease) -> tuple[CandidateView, ...]:
     """Apply the final count release to candidate rows, preserving the M0 configuration ((),)."""
-    sets, partial = decision.candidates, decision.partial_b
-    final, final_partial = release.tier_b, release.partial_b
+    sets, partial = decision.candidates, decision.partial
+    final, final_partial = release.calls, release.partial
     result = []
-    for child, state in enumerate(decision.tier_b.state):
+    for child, state in enumerate(decision.calls.state):
         first, second = sets.side_candidates[child]
         record = CandidateView(
             child,
@@ -418,7 +419,7 @@ def explanations(
 
 def final_state_calls(release: CountRelease, rows: np.ndarray) -> np.ndarray:
     """A final state is called only when its observed-parent count equals the released row count."""
-    final = release.tier_b
+    final = release.calls
     return np.asarray(
         [
             int(state) != UNRESOLVED and int(state) == len(_row_parents(rows, int(final.row[child])))
@@ -440,20 +441,20 @@ def build(
     """Compute all pre-slot numeric views from supplied decision/reports; no input is mutated."""
     rows = decision.alternatives.rows
     final = final_state_calls(release, rows)
-    evidence = release.partial_b.release_evidence
+    evidence = release.partial.release_evidence
     diagnostic = diagnostics(decision, config)
     candidates = candidate_sets(decision, release)
     call_rows, alternative_rows = explanations(decision, candidates, diagnostic, release)
     diagnostic = tuple(
-        replace(r, tier_b_final_state_call=bool(final[r.sample]), tier_b_release_evidence=evidence[r.sample])
+        replace(r, final_state_call=bool(final[r.sample]), release_evidence=evidence[r.sample])
         for r in diagnostic
     )
     candidates = tuple(
-        replace(r, tier_b_final_state_call=bool(final[r.sample]), tier_b_release_evidence=evidence[r.sample])
+        replace(r, final_state_call=bool(final[r.sample]), release_evidence=evidence[r.sample])
         for r in candidates
     )
     call_rows = tuple(
-        replace(r, tier_b_final_state_call=bool(final[r.sample]), tier_b_release_evidence=evidence[r.sample])
+        replace(r, final_state_call=bool(final[r.sample]), release_evidence=evidence[r.sample])
         for r in call_rows
     )
     state_calls = tuple(
@@ -469,9 +470,9 @@ def build(
             r.order_restricted,
             r.graph_direction_resolved_alternative,
             r.selected_parent_role_probability,
-            r.tier_b_state_call,
-            r.tier_b_final_state_call,
-            r.tier_b_release_evidence,
+            r.released_state_call,
+            r.final_state_call,
+            r.release_evidence,
         )
         for r in diagnostic
     )
@@ -506,8 +507,8 @@ def build(
             for i, c in enumerate(scores.contigs)
         )
     return PedigreeViews(
-        tuple(replace(r, release_evidence=evidence[r.sample]) for r in relationships(release.tier_b, rows)),
-        partial_relationships(release.partial_b),
+        tuple(replace(r, release_evidence=evidence[r.sample]) for r in relationships(release.calls, rows)),
+        partial_relationships(release.partial),
         relationships(decision.complete, rows),
         candidates,
         state_calls,
@@ -562,10 +563,10 @@ def orient(views: PedigreeViews, orientation: ParentOrientation) -> PedigreeView
     """Orient the relationship and candidate views, preserving every paired slot column."""
     return replace(
         views,
-        tier_b_relationships=tuple(_orient_relationship(r, orientation) for r in views.tier_b_relationships),
+        relationships=tuple(_orient_relationship(r, orientation) for r in views.relationships),
         complete_relationships=tuple(_orient_relationship(r, orientation) for r in views.complete_relationships),
-        tier_b_partial_relationships=tuple(_orient_partial(r, orientation) for r in views.tier_b_partial_relationships),
-        tier_b_candidate_sets=tuple(_orient_candidate(r, orientation) for r in views.tier_b_candidate_sets),
+        partial_relationships=tuple(_orient_partial(r, orientation) for r in views.partial_relationships),
+        candidate_sets=tuple(_orient_candidate(r, orientation) for r in views.candidate_sets),
     )
 
 
@@ -635,10 +636,10 @@ def _guard_candidate(
         exact_configuration_resolved=False,
         parent_state=UNRESOLVED,
         observed_parent_count=float("nan"),
-        inference_status="tier_b_sibling_guard_withheld",
+        inference_status="sibling_guard_withheld",
         parent_slot_basis="none" if parent1 < 0 and parent2 < 0 else row.parent_slot_basis,
-        tier_b_final_state_call=False,
-        tier_b_release_evidence="sibling_guard",
+        final_state_call=False,
+        release_evidence="sibling_guard",
     )
 
 
@@ -666,17 +667,17 @@ def apply_guard(views: PedigreeViews, guard: GuardRecord | GuardView) -> Pedigre
 
     return replace(
         views,
-        tier_b_relationships=tuple(
-            relationship_basis(_guard_relationship(r, children, "tier_b_sibling_guard_withheld"))
-            for r in views.tier_b_relationships
+        relationships=tuple(
+            relationship_basis(_guard_relationship(r, children, "sibling_guard_withheld"))
+            for r in views.relationships
         ),
-        tier_b_partial_relationships=tuple(
-            relationship_basis(_guard_partial(r, withheld, children, "tier_b_sibling_guard_withheld"))
-            for r in views.tier_b_partial_relationships
+        partial_relationships=tuple(
+            relationship_basis(_guard_partial(r, withheld, children, "sibling_guard_withheld"))
+            for r in views.partial_relationships
         ),
-        tier_b_candidate_sets=tuple(_guard_candidate(r, withheld, children) for r in views.tier_b_candidate_sets),
+        candidate_sets=tuple(_guard_candidate(r, withheld, children) for r in views.candidate_sets),
         parent_state_calls=tuple(
-            replace(r, tier_b_final_state_call=False, tier_b_release_evidence="sibling_guard")
+            replace(r, final_state_call=False, release_evidence="sibling_guard")
             if r.sample in children
             else r
             for r in views.parent_state_calls

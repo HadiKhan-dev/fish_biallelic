@@ -138,9 +138,9 @@ def test_unit_count_versus_working_morgans_and_separate_tie_scope():
     np.testing.assert_allclose(decided.informative_morgans[:2], [4.5, 7.0], rtol=1e-9, atol=1e-10)
 
     # Child 0 has 3 informative units (>= 3) -> passes; child 1 has 2 (< 3) despite 7.0 Morgans -> unresolved.
-    assert decided.tier_b.state[0] == M0
-    assert decided.tier_b.state[1] == UNRESOLVED
-    assert decided.tier_b.status[1] == "unresolved_below_tier_b_state_support"
+    assert decided.calls.state[0] == M0
+    assert decided.calls.state[1] == UNRESOLVED
+    assert decided.calls.status[1] == "unresolved_below_state_support"
 
     # Unit winner ties live under the dedicated informative_unit scope.
     scopes = {e.kind: e for e in decided.tie_events.entries}
@@ -155,10 +155,10 @@ def test_minimum_informative_units_threshold_has_no_tie_band():
     params = builders.fast_parameters()  # minimum_informative_units = 3.0
     full = builders.release_selection(alt, {c: builders.row_of(alt, c) for c in range(n)})
     ev = builders.passing_evidence(full, alt, informative_units=np.array([3.0, 3.0 - 1e-12, 2.0]))
-    calls = release.tier_calls(
+    calls = release.release_calls(
         full, ev, ParentEligibility.unrestricted(builders.names(n)), params
     )
     assert calls.state.tolist() == [M0, UNRESOLVED, UNRESOLVED]
-    assert calls.status[0] == "tier_b_supported_zero_observed_parents"
-    assert calls.status[1] == "unresolved_below_tier_b_state_support"
-    assert calls.status[2] == "unresolved_below_tier_b_state_support"
+    assert calls.status[0] == "released_zero_observed_parents"
+    assert calls.status[1] == "unresolved_below_state_support"
+    assert calls.status[2] == "unresolved_below_state_support"

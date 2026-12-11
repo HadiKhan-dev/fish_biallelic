@@ -95,7 +95,7 @@ unmapped contigs and the tails outside the knots.
 
 Genetic coordinates include fallback extensions and determine transition probabilities. The pedigree and the
 relatedness support measure material on the same working map: a supplied map, else `rate_cm_per_mb`. The pedigree's
-regime reads U, the working Morgans of the informative painted components. Tier B is the sole release tier and
+regime reads U, the working Morgans of the informative painted components. The pedigree
 is assessable from 5 Morgans. Below `standard_morgans` (12 by default), the low-material regime uses one-unit
 exposure and informative minimums, 0.95 for configuration and parent bootstrap, and 1.0 for leave-one-unit-out
 support. From `standard_morgans`, the standard regime uses three-unit minimums and cutoffs of 0.7, 0.7 and 0.8.

@@ -2,7 +2,9 @@
 
 from numba import types
 
-from .read_layout import _CACHE_ARGUMENT, _I64_1, _READ_TERMS, _reset, _width, extend
+from .read_layout import _CACHE_ARGUMENT, _F64_1, _F64_2, _I64_1, _READ_TERMS, _reset, _width, extend
+
+_FAILURE_RW = (_F64_1, _F64_2, _F64_2)
 
 OVERLOADS = {
     "read_score._dyads": (
@@ -166,7 +168,13 @@ OVERLOADS = {
 }
 
 
+OVERLOADS["read_score._m0_kernel"] = tuple(
+    sig[:10] + _FAILURE_RW + sig[10:] for sig in OVERLOADS["read_score._m0_kernel"]
+)
 for _name in ("_m2_kernel", "_dyads"):
+    OVERLOADS[f"read_score.{_name}"] = tuple(
+        sig[:11] + _FAILURE_RW + sig[11:] for sig in OVERLOADS[f"read_score.{_name}"]
+    )
     OVERLOADS[f"read_score.{_name}"] = extend(OVERLOADS[f"read_score.{_name}"],
                                                  *((*_READ_TERMS, cache) for cache in _CACHE_ARGUMENT))
 OVERLOADS["read_score._m0_kernel"] = extend(OVERLOADS["read_score._m0_kernel"], _READ_TERMS)
@@ -237,17 +245,18 @@ _T2_OBSERVED = {
     ),
 }
 for _name, _signatures in _T2_OBSERVED.items():
-    OVERLOADS[_name] = tuple(dict.fromkeys(tuple(OVERLOADS.get(_name, ())) + _signatures))
+    _with_fail = tuple(sig[:11] + _FAILURE_RW + sig[11:] for sig in _signatures)
+    OVERLOADS[_name] = tuple(dict.fromkeys(tuple(OVERLOADS.get(_name, ())) + _with_fail))
 
 
 OVERLOADS["read_score._m0_kernel"] = tuple(
-    sig[:23] + (_reset, _width) + sig[23:] for sig in OVERLOADS["read_score._m0_kernel"])
+    sig[:26] + (_reset, _width) + sig[26:] for sig in OVERLOADS["read_score._m0_kernel"])
 OVERLOADS["read_score._m2_kernel"] = tuple(
-    sig[:1] + (mask,) + sig[1:25] + (_reset, _width) + sig[25:]
+    sig[:1] + (mask,) + sig[1:28] + (_reset, _width) + sig[28:]
     for sig in OVERLOADS["read_score._m2_kernel"]
     for mask in (types.boolean[::1], types.Array(types.boolean, 1, "C", readonly=True)))
 OVERLOADS["read_score._dyads"] = tuple(
-    sig[:27] + (_reset, _width) + sig[27:] for sig in OVERLOADS["read_score._dyads"])
+    sig[:30] + (_reset, _width) + sig[30:] for sig in OVERLOADS["read_score._dyads"])
 
 
 # M2's scalar fallback uses the same balanced static team assignment as the tile route.

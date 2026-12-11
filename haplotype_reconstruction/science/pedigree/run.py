@@ -9,7 +9,7 @@ must agree; slots are filtered rather than reassigned after withdrawal.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 
@@ -57,7 +57,7 @@ __all__ = [
 
 
 def precheck(n_samples: int, *, basis: str = "informative") -> PedigreePrecheck:
-    """Reject N < 3. Material (never a count of contigs) is stated by the run's TierReach."""
+    """Reject N < 3. Material (never a count of contigs) is stated by the run's MaterialReach."""
     if n_samples < 3:
         raise InputError(f"pedigree requires at least 3 samples; received {n_samples}")
     return PedigreePrecheck(n_samples, basis)
@@ -100,7 +100,7 @@ def start_inputs(scores: GenomeScores, parameters: PedigreeParameters) -> decisi
 
 
 def complete_decision(state: decision.FullFit, resampled: Resampling, parameters: PedigreeParameters) -> Decision:
-    """Complete the decision after resampling with Tier B calls, support, views and candidate sets."""
+    """Complete the decision after resampling with released calls, support, views and candidate sets."""
     return decision.decide_resampled(state, resampled, regimes.effective(parameters, state.scores.regime))
 
 
@@ -112,8 +112,8 @@ def exclusion_request(
     configured contig's material (the fixed exclusion weights, DESIGN_417 D9)."""
     parameters = regimes.effective(parameters, decided.scores.regime)
     sample_ids, rows = decided.scores.sample_ids, decided.alternatives.rows
-    dyads = count.target_dyads(decided.tier_b, rows, decided.eligibility).reshape(-1, 2)
-    before = api.edges(decided.partial_b, sample_ids)
+    dyads = count.target_dyads(decided.calls, rows, decided.eligibility).reshape(-1, 2)
+    before = api.edges(decided.partial, sample_ids)
     families = guard.edge_families(sample_ids, before.parents, before.children, relatedness, parameters)
     relationship = guard.relationship_request(families, sample_ids, contigs, parameters,
                                               allowances=decided.scores.label_allowances)
@@ -133,6 +133,7 @@ def transmission_request(
     parameters: PedigreeParameters,
     *,
     relationship_evidence=(),
+    extra_witnesses: Mapping[tuple[int, int], tuple[int, ...]] | None = None,
 ):
     """Freeze the PD29 family transmission request after the guard's fixed point: (request, witnesses per edge)."""
     parameters = regimes.effective(parameters, decided.scores.regime)
@@ -140,7 +141,7 @@ def transmission_request(
                                     parameters)
     return family_transmission.request(decided.scores.sample_ids, request.contigs, request.before_edges, preliminary,
                                        relatedness, request.relationship, relationship_evidence, observed_counts,
-                                       parameters)
+                                       parameters, extra_witnesses=extra_witnesses)
 
 
 def release_decision(
@@ -154,6 +155,7 @@ def release_decision(
     relationship_evidence=(),
     transmission_evidence=(),
     unresolved_rate_samples: int = 0,
+    extra_witnesses: Mapping[tuple[int, int], tuple[int, ...]] | None = None,
 ) -> ReleasedDecision:
     """Combine configured evidence, guard/count, orient and check the second guard; no scoring.
     ``unresolved_rate_samples``: samples whose outlier rate sits at the calibration grid's top (their exclusion dyads
@@ -205,15 +207,15 @@ def release_decision(
     # PD29: one family transmission pass on the edges the guard retained (no iteration with the guard's cleaning)
     transmitted, witnesses = family_transmission.request(sample_ids, request.contigs, before, preliminary_guard,
                                                          relatedness, request.relationship, relationship_evidence,
-                                                         observed_counts, parameters)
+                                                         observed_counts, parameters, extra_witnesses=extra_witnesses)
     if len(transmitted.parents) and len(transmission_evidence) == 0:
         raise InvariantError("the family transmission request needs its per-contig evidence")
     preliminary_guard = family_transmission.apply(preliminary_guard, transmitted, witnesses, transmission_evidence,
                                                   parameters)
     released = count.release_counts(
         CountReleaseBasis(
-            decided.tier_b,
-            decided.partial_b,
+            decided.calls,
+            decided.partial,
             decided.complete,
             decided.evidence.graph_conflict,
             decided.informative_units,
@@ -238,28 +240,28 @@ def release_decision(
         observed_counts,
         sample_ids,
         [
-            api.calls(released.tier_b, rows).parents,
+            api.calls(released.calls, rows).parents,
             api.calls(decided.complete, rows).parents,
             decided.candidates.parents,
-            np.where(released.partial_b.supported, released.partial_b.parents, NO_PARENT),
-            np.where(decided.partial_b.supported, decided.partial_b.parents, NO_PARENT),
+            np.where(released.partial.supported, released.partial.parents, NO_PARENT),
+            np.where(decided.partial.supported, decided.partial.parents, NO_PARENT),
         ],
         reverse=parameters.reverse_conventions,
     )
-    ordered_edges = api.edges(released.partial_b, sample_ids, orientation)
+    ordered_edges = api.edges(released.partial, sample_ids, orientation)
     if set(zip(ordered_edges.parents.tolist(), ordered_edges.children.tolist(), strict=True)) != edge_set:
         raise InvariantError("count release changed the edges the guard was scored for")
     final_guard = guard.fixed_point(ordered_edges, relatedness, request.relationship, relationship_evidence, parameters)
     final_transmitted, final_witnesses = family_transmission.request(
         sample_ids, request.contigs, ordered_edges, final_guard, relatedness, request.relationship,
-        relationship_evidence, observed_counts, parameters)
+        relationship_evidence, observed_counts, parameters, extra_witnesses=extra_witnesses)
     if final_transmitted.digest != transmitted.digest:
         raise InvariantError("family transmission request differs after released slot ordering")
     final_guard = family_transmission.apply(final_guard, final_transmitted, final_witnesses, transmission_evidence,
                                             parameters)
     if final_guard.withheld != preliminary_guard.withheld:
         raise InvariantError("guard withdrawals differ after released slot ordering")
-    pre_guard_calls = api.calls(released.tier_b, rows, orientation)
+    pre_guard_calls = api.calls(released.calls, rows, orientation)
     final_calls, final_edges = guard.apply_calls(pre_guard_calls, ordered_edges, final_guard)
     summary = ExclusionSummary(
         model="full-marker-mendelian-directed-observation-v1",
@@ -361,7 +363,7 @@ def exclusion_contigs(request: ExclusionRequest) -> tuple[tuple[str, float], ...
 
 
 def relative_request(released: ReleasedDecision) -> RelativeRequest:
-    """PD26 request: sorted pairs from post-count Tier B, partial B and complete, before guard.
+    """PD26 request: sorted pairs from post-count released, partial and complete views, before guard.
 
     View membership follows insertion order; duplicate memberships are
     retained. Slot orientation cannot change the pair set or membership order.
@@ -369,10 +371,10 @@ def relative_request(released: ReleasedDecision) -> RelativeRequest:
     rows = released.decision.inputs.alternatives.rows
     memberships: dict[tuple[int, int], list[str]] = {}
     for label, parents in (
-        ("tier_b", api.calls(released.count_release.tier_b, rows).parents),
+        ("released", api.calls(released.count_release.calls, rows).parents),
         (
-            "tier_b_partial",
-            np.where(released.count_release.partial_b.supported, released.count_release.partial_b.parents, NO_PARENT),
+            "partial",
+            np.where(released.count_release.partial.supported, released.count_release.partial.parents, NO_PARENT),
         ),
         ("complete", api.calls(released.decision.complete, rows).parents),
     ):

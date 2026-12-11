@@ -86,8 +86,14 @@ def score_schedules(
     contig_index: int,
     *,
     sequence_chunk: int = SEQUENCE_CHUNK,
+    chances: Sequence[RelationshipChance] | None = None,
 ) -> RelationshipEvidence:
-    """Production scoring seam, with bounded sequence chunks and ordered component sums."""
+    """Production scoring seam, with bounded sequence chunks and ordered component sums.
+
+    When ``chances`` holds matching precomputed ``RelationshipChance`` laws for every component
+    (e.g. from the guard's already-scored ``RelationshipEvidence``), those exact chance and
+    persistence laws are reused without recomputing cohort pair/trio reference statistics.
+    """
     if tuple(sample_ids) != request.sample_ids or request.contigs[contig_index] != contig:
         raise InputError("relationship task axes differ from request")
     if isinstance(sequence_chunk, bool) or int(sequence_chunk) != sequence_chunk or sequence_chunk < 1:
@@ -95,22 +101,41 @@ def score_schedules(
     sequence_chunk = int(sequence_chunk)
     pair = np.zeros((len(request.dyads), 4))
     trio = np.zeros((len(request.trios), 4))
-    chances = []
+    reusable = None
+    if (
+        chances is not None
+        and len(chances) == len(components)
+        and all(
+            ch.component_index == int(index)
+            and len(ch.pair_chance) == part.classes.shape[1]
+            and len(ch.trio_chance) == part.classes.shape[1]
+            and len(ch.reference_triples) == parameters.relationship.reference_triples
+            for ch, part, index in zip(chances, components, component_indices, strict=True)
+        )
+    ):
+        reusable = chances
+    recorded_chances = []
     rates = science.process_rates(parameters.relationship)
-    for part, theta, index in zip(components, thetas, component_indices, strict=True):
+    for pos, (part, theta, index) in enumerate(zip(components, thetas, component_indices, strict=True)):
         if part.classes.shape[0] != len(sample_ids):
             raise InputError("relationship schedules differ from requested sample axis")
         claim_threads()
-        rng = stream(
-            "pedigree.relationship.reference",
-            seed=parameters.resampling.bootstrap_seed,
-            index=contig_index,
-            key=int(index),
-        )
-        references = reference_triples(sample_ids, parameters.relationship.reference_triples, rng)
-        q = science.pair_chance(part.classes, part.known)
-        s = science.pair_persistence(part.classes, part.known)
-        qt, st = science.trio_reference(part.classes, part.known, references)
+        if reusable is not None:
+            cached = reusable[pos]
+            q, s = cached.pair_chance, cached.pair_persistence
+            qt, st = cached.trio_chance, cached.trio_persistence
+            references = cached.reference_triples
+        else:
+            rng = stream(
+                "pedigree.relationship.reference",
+                seed=parameters.resampling.bootstrap_seed,
+                index=contig_index,
+                key=int(index),
+            )
+            references = reference_triples(sample_ids, parameters.relationship.reference_triples, rng)
+            q = science.pair_chance(part.classes, part.known)
+            s = science.pair_persistence(part.classes, part.known)
+            qt, st = science.trio_reference(part.classes, part.known, references)
         distances = science.haldane_distances(theta)
         if len(distances) != part.classes.shape[1]:
             raise InputError("relationship theta and scheduled bin axes differ")
@@ -133,8 +158,10 @@ def score_schedules(
                     ),
                 )
                 del x
-        chances.append(RelationshipChance(int(index), q, s, qt, st, references))
-    return RelationshipEvidence(contig, tuple(sample_ids), request.dyads, request.trios, pair, trio, tuple(chances))
+        recorded_chances.append(RelationshipChance(int(index), q, s, qt, st, references))
+    return RelationshipEvidence(
+        contig, tuple(sample_ids), request.dyads, request.trios, pair, trio, tuple(recorded_chances)
+    )
 
 
 def run(
@@ -146,6 +173,7 @@ def run(
     threads: int = 1,
     file: CheckpointFile | None = None,
     identity: str | None = None,
+    chances: Sequence[RelationshipChance] | None = None,
 ) -> RelationshipEvidence:
     """Rebuild schedules exactly as scoring, resume complete contigs, publish atomically."""
     if (file is None) != (identity is None):
@@ -179,6 +207,7 @@ def run(
             request,
             parameters,
             contig_index,
+            chances=chances,
         )
     if file is not None:
         assert identity is not None

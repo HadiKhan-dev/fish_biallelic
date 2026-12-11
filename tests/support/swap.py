@@ -78,9 +78,9 @@ NON_DIAGNOSTIC_TABLES = [
     ("founder_refit/excluded_samples.csv", ("contig", "item")),
     ("founder_refit/site_miss.csv", ("contig", "position")),
     ("founder_refit/site_miss_fit.csv", None),
-    ("pedigree/tier_b_relationships.csv", ("sample",)),
-    ("pedigree/tier_b_partial_relationships.csv", ("sample",)),
-    ("pedigree/tier_b_candidate_sets.csv", ("sample",)),
+    ("pedigree/relationships.csv", ("sample",)),
+    ("pedigree/partial_relationships.csv", ("sample",)),
+    ("pedigree/candidate_sets.csv", ("sample",)),
     ("pedigree/complete_relationships.csv", ("sample",)),
     ("pedigree/parent_state_calls.csv", ("sample",)),
     ("pedigree/call_explanations.csv", ("sample",)),
@@ -831,7 +831,7 @@ def _jsonable(value):
 
 
 def report_differences(orig_run: Path, swap_run: Path, painting_maps: dict[tuple[str, int], dict[int, int]]) -> list[str]:
-    """Compare non-diagnostic CSV tables, JSONs, Tier B edges, and `site_miss` modulo REF <-> ALT."""
+    """Compare non-diagnostic CSV tables, JSONs, released pedigree edges, and `site_miss` modulo REF <-> ALT."""
     from haplotype_reconstruction.interface.api import open_results
 
     problems: list[str] = []
@@ -850,7 +850,7 @@ def report_differences(orig_run: Path, swap_run: Path, painting_maps: dict[tuple
             b = _transform_json(b, JSON_SWAP_RULES[name])
         _compare_json_values(a, b, name, problems)
 
-    for rel in ("pedigree/tier_b_relationships.csv", "pedigree/tier_b_partial_relationships.csv"):
+    for rel in ("pedigree/relationships.csv", "pedigree/partial_relationships.csv"):
         edges = {}
         for label, run in (("orig", orig_run), ("swap", swap_run)):
             _, rows = _read_csv_rows(run / rel)

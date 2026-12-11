@@ -61,8 +61,12 @@ class ScoringParameters:
         default=1.0,
         metadata={
             "provenance": (
-                "PS04; 1 uniform pseudo-sample keeps every founder state possible in the leave-child-out null "
-                "source."
+                "PS04; Perks Dirichlet prior (1/S per state, total weight w = 1.0 independent of K) keeps every "
+                "founder state possible in the leave-child-out null source with K-invariant shrinkage 1/(N + 1) "
+                "(2.44% at K = 30, N = 40, M0 KL bias -0.22 nats over 15 M vs 27.9% shrinkage and -12.1 nats bias "
+                "under O(K) Jeffreys w = S/2 = 15.5). Replayed across 7 assessable runs (6 simulated designs and "
+                "real TroMau; w in {0.25, 0.5, 1.0, 2.0, S/2}): 0 edge/state changes on 6/7 runs, while w = 0.5 "
+                "added +1 false pre-guard partial edge on parent-free f3c2 (0 at w = 1.0)."
             ),
         },
     )
@@ -72,9 +76,9 @@ class ScoringParameters:
     # takes the floor profile, whose genome sum is M0(c) - t (selective_m1.search_batch). Leaving the most adverse
     # contig out keeps a candidate that one region excludes (a sib's IBD0 contig): the decision's bootstrap and
     # leave-one-unit-out fits down-weight that region, and in the paired replays of the item 6 design the plain genome
-    # level (L >= -60 or -150) released false Tier B edges on the parent-free f3 design. The score is empirical:
+    # level (L >= -60 or -150) released false edges on the parent-free f3 design. The score is empirical:
     # Markov's e^-t bound for a true parent would need calibrated joint laws. The selected level of 60 nats
-    # preserves the 4.24 Tier B edges in the paired replays. At 150 nats, a true Tier B identity on
+    # preserves the 4.24 released edges in the paired replays. At 150 nats, a true released identity on
     # cs_tl becomes unresolved despite remaining in the screen. At 60, one unreleased foreign-read stress dyad
     # falls below the retention level. An excluded identity's raw full-data likelihood ratio against M0 is below
     # e^-t, so their total is at most (N - 1) e^-t (docs ps12).
@@ -83,8 +87,13 @@ class ScoringParameters:
         metadata={
             "units": "nats",
             "provenance": (
-                "PS12. The 60-nat leave-one-contig-out level preserved the released 4.24 edges. "
-                "The 150-nat replay lost one true Tier B release on cs_tl (4.25 item 6 decision replays)."
+                "PS12. Compute screen with excluded tail mass (N - 1) e^-60 < 10^-23 against M0: drops 0 true "
+                "parents across 7 simulated designs (including the stretch-stress base_ti2 simulation; under the "
+                "parent painting-failure HMM, minimum true-parent LOCO(M1 - M0) is strictly positive everywhere: "
+                "+10.8 on adq, +6.6 on tc3, +28.5 to +67.6 on clean controls). Tightening toward 12 nats barely "
+                "reduces non-parents on f3c2 (3,791 vs ~3,400, 2,834 >= 0 still hitting the 256-pair cap) while "
+                "shrinking stress margin; 150 nats lost one true released identity on cs_tl and worsened M2 cap "
+                "binding on f3c2."
             ),
         },
     )

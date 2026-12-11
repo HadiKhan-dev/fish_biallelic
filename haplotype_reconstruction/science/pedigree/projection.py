@@ -107,6 +107,10 @@ class Projection:
     state_alt:     float64 [S, M] ALT probability of each state at each marker (BACKGROUND last).
     bin_start, bin_stop: int64 [B] marker ranges of the bins.
     available:     bool [N] candidates with source evidence.
+    raw_background: float64 [N, B] parent raw BACKGROUND posterior (before transmission_unexplained).
+    failure_init:  float64 [N] bin-0 probability of parent painting failure (z_0 = 1).
+    failure_enter: float64 [N, B-1] per-edge detachment probability p01 = P(z_{k+1} = 1 | z_k = 0).
+    failure_exit:  float64 [N, B-1] per-edge re-attachment probability p10 = P(z_{k+1} = 0 | z_k = 1).
     """
 
     pi: np.ndarray
@@ -123,6 +127,10 @@ class Projection:
     bin_start: np.ndarray
     bin_stop: np.ndarray
     available: np.ndarray
+    raw_background: np.ndarray
+    failure_init: np.ndarray
+    failure_enter: np.ndarray
+    failure_exit: np.ndarray
 
     @property
     def n_bins(self) -> int:
@@ -630,6 +638,47 @@ def failure_joint(selector: np.ndarray, rate: float, length: float) -> tuple:
     return chain_joint(p, p * z, (1.0 - p) * z)
 
 
+def parent_failure_chain(
+    raw_background: np.ndarray, selector: np.ndarray, rate: float, length: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-candidate 2-state parent painting-failure chain (z in {0: parent bridge, 1: detached null}):
+    (failure_init [N], failure_enter [N, B-1], failure_exit [N, B-1]).
+
+    Uses the shared painting-failure process (``rate`` per Morgan, mean ``length`` Morgans) on the selector's Haldane
+    distances d_b = -log(1 - 2 tau_b) / 2, smoothly modulated by each candidate's raw BACKGROUND posterior
+    g = raw_background[p, b] in [0, 1] through q_bg = g / (1 + g) in [0, 1/2]:
+      - bin 0:         pf0 = 1 - (1 - pf)(1 - q_bg(0)) = pf + (1 - pf) q_bg(0)
+      - edge k -> k+1: p01 = 1 - (1 - p01_base)(1 - q_bg(k+1)) = p01_base + (1 - p01_base) q_bg(k+1)
+                       p10 = p10_base * (1 - g(k+1))
+    with pf = rate / (rate + 1/length), mx = 1 - exp(-(rate + 1/length) d_b), p01_base = pf * mx,
+    p10_base = (1 - pf) * mx. Strictly stochastic (probabilities in [0, 1]), threshold-free and 0/1 equivariant."""
+    lam = float(rate)
+    mean_len = float(length)
+    if not (math.isfinite(lam) and lam >= 0.0 and math.isfinite(mean_len) and mean_len > 0.0):
+        raise InvariantError(
+            f"parent failure parameters require finite rate >= 0 and length > 0 (got {rate!r}, {length!r})"
+        )
+    raw_bg = np.clip(np.asarray(raw_background, dtype=np.float64), 0.0, 1.0)
+    rl = lam * mean_len
+    pf = rl / (1.0 + rl)
+    q0 = raw_bg[:, 0] / (1.0 + raw_bg[:, 0])
+    failure_init = np.ascontiguousarray(np.clip(pf + (1.0 - pf) * q0, 0.0, 1.0), dtype=np.float64)
+    tau = np.minimum(np.asarray(selector, dtype=np.float64), 0.5)
+    with np.errstate(divide="ignore", over="ignore"):  # tau = 1/2 -> distance = inf -> mx = 1
+        distance = -0.5 * np.log1p(-2.0 * tau)
+        exponent = np.where(distance > 0.0, (1.0 + rl) * (distance / mean_len), 0.0)
+    mx = np.clip(-np.expm1(-exponent), 0.0, 1.0)
+    p01_base = pf * mx
+    p10_base = (1.0 - pf) * mx
+    g_next = raw_bg[:, 1:]
+    q_next = g_next / (1.0 + g_next)
+    failure_enter = np.ascontiguousarray(
+        np.clip(p01_base[None, :] + (1.0 - p01_base[None, :]) * q_next, 0.0, 1.0), dtype=np.float64
+    )
+    failure_exit = np.ascontiguousarray(np.clip(p10_base[None, :] * (1.0 - g_next), 0.0, 1.0), dtype=np.float64)
+    return failure_init, failure_enter, failure_exit
+
+
 def chain_joint(share: float, entry: np.ndarray, exit_: np.ndarray) -> tuple:
     """(P(off, off), P(off, on), P(on, off), P(on, on)) per edge of a stationary two-state chain with share ``share``
     and per-edge entry and exit probabilities ((1 - share) entry = share exit)."""
@@ -790,6 +839,10 @@ def project(
             float(residual),
             condition,
         )
+    raw_background = np.ascontiguousarray(laws.pi[:, :, -1], dtype=np.float64)
+    failure_init, failure_enter, failure_exit = parent_failure_chain(
+        raw_background, component.selector_switch_probability, failure_rate, failure_length
+    )
     return Projection(
         pi,
         candidate_alt,
@@ -805,4 +858,8 @@ def project(
         bin_start,
         bin_stop,
         laws.available,
+        raw_background,
+        failure_init,
+        failure_enter,
+        failure_exit,
     )

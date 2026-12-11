@@ -434,7 +434,7 @@ def run_checks(
                 "the pedigree will be not assessable",)
     if configured_morgans < material.standard_morgans:
         return (f"{size} is below the standard regime's {material.standard_morgans:g} Morgans; "
-                "Tier B can be assessed in the low-material regime (informative material is measured after painting)",)
+                "the pedigree can be assessed in the low-material regime (informative material is measured after painting)",)
     return ()
 
 

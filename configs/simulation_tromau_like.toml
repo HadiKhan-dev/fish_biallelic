@@ -4,7 +4,7 @@
 # (116 sequenced; the 50 F2 of the last five pairs have unsequenced parents, so they have no sequenced parent, like the
 # real cross's unsupported samples). Short paired-end reads under the realistic preset, with the mate mapping loss
 # reshaped for a diverged lineage (see docs/methods/simulation.md, "A TroMau-like cross"). 8 x 16 Mb at 5 cM/Mb is
-# 6.4 working Morgans: the pedigree runs in its low-material regime (12 Morgans for the standard Tier B thresholds).
+# 6.4 working Morgans: the pedigree runs in its low-material regime (12 Morgans for the standard release thresholds).
 version = 4
 
 [input]

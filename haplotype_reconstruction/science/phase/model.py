@@ -1,6 +1,6 @@
 """The family-phase model of one painting component and its MAP by exact block coordinate ascent.
 
-Every sample has two homologues. Homologue k of a sample with a released (Tier-B) slot-k parent is a copy of one of
+Every sample has two homologues. Homologue k of a sample with a released slot-k parent is a copy of one of
 that parent's homologues (its meiosis chain V switches with the Haldane fraction between bin centres) or, for a run,
 not a copy (V = 2: a painting or panel error, conversion or mutation, or a false edge), with a free label then.
 Homologue k of a sample without a slot-k parent is a free label path under the painting's copying process. Emissions

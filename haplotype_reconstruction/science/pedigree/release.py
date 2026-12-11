@@ -1,20 +1,18 @@
-"""Release rules: Tier B configuration calls, marginal parent edges and candidate sets.
+"""Release rules: configuration calls, marginal parent edges and candidate sets.
 
-A tier releases a child's marginal parent state when enough material units carry its own unique state evidence, the
-state survives the unit-bootstrap and leave-one-unit-out (LOBO) cut-offs and, for M1 and M2,
+The release rule calls a child's marginal parent state when enough material units carry its own unique state evidence,
+the state survives the unit-bootstrap and leave-one-unit-out (LOBO) cut-offs and, for M1 and M2,
 some parent of the local configuration is stable; it releases the exact
 configuration when the local configuration is also the graph's choice,
 is resampling-stable as local and graph configuration, each named parent is stable, and every
 edge has a decisive full-data orientation (direction is always inferred). Marginal ("partial") edges are
 released one by one from the same acyclic solution when the exact configuration is not. Candidate
-sets report the identities carrying most of the evidence when identity stays unresolved.
+sets report the identities carrying most of the empirical bootstrap support when identity stays unresolved.
 
-Method: docs/methods/pedigree.md#release-tier.
+Method: docs/methods/pedigree.md#release-rule.
 """
 
 from __future__ import annotations
-
-from typing import cast
 
 import numpy as np
 
@@ -26,8 +24,8 @@ from ...contracts.pedigree import (
     UNRESOLVED,
     CandidateSets,
     ChildEvidence,
+    ConfigurationCalls,
     PartialEdges,
-    TierCalls,
 )
 from ...core import ties as tie_rules
 from .alternatives import Alternatives, softmax_finite
@@ -39,7 +37,7 @@ from .selection import Selection
 __all__ = [
     "orientation_cutoff",
     "child_evidence",
-    "tier_calls",
+    "release_calls",
     "complete_calls",
     "partial_edges",
     "coverage_rows",
@@ -139,14 +137,14 @@ def child_evidence(
     )
 
 
-def tier_calls(
+def release_calls(
     full: Selection,
     evidence: ChildEvidence,
     eligibility: ParentEligibility,
     config: PedigreeParameters,
-) -> TierCalls:
-    """Release Tier B parent states and exact configurations."""
-    thresholds = config.release.tier_b
+) -> ConfigurationCalls:
+    """Release parent states and exact configurations."""
+    thresholds = config.release.thresholds
     n = len(full.local_state)
     state_out = np.full(n, UNRESOLVED, dtype=np.int8)
     row_out = np.full(n, -1, dtype=np.int64)
@@ -200,15 +198,15 @@ def tier_calls(
             status.append("excluded_by_parent_eligibility")
         elif not passed:
             status.append(
-                "unresolved_tier_b_no_stable_parent"
+                "unresolved_no_stable_parent"
                 if unidentified
-                else "unresolved_below_tier_b_state_support"
+                else "unresolved_below_state_support"
             )
         else:
             state_out[child] = state
             if exact:
                 row_out[child] = row
-                status.append(f"tier_b_supported_{STATE_NAMES[state]}")
+                status.append(f"released_{STATE_NAMES[state]}")
             else:
                 suffix = (
                     "graph_conflict"
@@ -217,11 +215,11 @@ def tier_calls(
                     if withheld[child]
                     else "identity_unresolved"
                 )
-                status.append(f"tier_b_parent_state_supported_{suffix}")
-    return TierCalls(state_out, row_out, tuple(status), state_pass, identity_pass, withheld, flags)
+                status.append(f"parent_state_supported_{suffix}")
+    return ConfigurationCalls(state_out, row_out, tuple(status), state_pass, identity_pass, withheld, flags)
 
 
-def complete_calls(full: Selection, eligibility: ParentEligibility, alternatives: Alternatives) -> TierCalls:
+def complete_calls(full: Selection, eligibility: ParentEligibility, alternatives: Alternatives) -> ConfigurationCalls:
     """The full-data acyclic view (not a release)."""
     n = len(full.local_state)
     state_out = np.full(n, UNRESOLVED, dtype=np.int8)
@@ -239,20 +237,20 @@ def complete_calls(full: Selection, eligibility: ParentEligibility, alternatives
             status.append(
                 f"selected_{STATE_NAMES[graph_state]}"
                 if graph_row == local_row
-                else "graph_displaced_direction_resolved_same_state_hypothesis_not_tier_eligible"
+                else "graph_displaced_direction_resolved_same_state_hypothesis_not_release_eligible"
                 if full.direction_resolved[child]
-                else "graph_displaced_hypothesis_not_tier_eligible"
+                else "graph_displaced_hypothesis_not_release_eligible"
             )
         elif local_state != UNRESOLVED:
             state_out[child] = local_state
             status.append(full.unresolved_reason[child] or "parent_state_resolved_identity_unresolved")
         else:
             status.append(full.unresolved_reason[child] or "unresolved_parent_state")
-    return TierCalls(state_out, row_out, tuple(status))
+    return ConfigurationCalls(state_out, row_out, tuple(status))
 
 
 def partial_edges(
-    calls: TierCalls,
+    calls: ConfigurationCalls,
     evidence: ChildEvidence,
     alternatives: Alternatives,
     config: PedigreeParameters,
@@ -262,13 +260,13 @@ def partial_edges(
     Edges come only from children whose local configuration is the graph's (no conflict) and
     with enough informative units; a stable edge with an unresolved orientation is withheld.
     """
-    thresholds = config.release.tier_b
+    thresholds = config.release.thresholds
     n = len(calls.state)
     parents = np.full((n, 2), NO_PARENT, dtype=np.int64)
     for child in range(n):
         parents[child] = _row_parents(alternatives.rows, int(calls.row[child]))
     supported = parents >= 0
-    exact = np.asarray([status.startswith("tier_b_supported_") for status in calls.status])
+    exact = np.asarray([status.startswith("released_") for status in calls.status])
     known = calls.state != UNRESOLVED
     count_minimum = np.where(known, calls.state, 0).astype(np.int64)
     count_maximum = np.where(known, calls.state, 2).astype(np.int64)
@@ -308,9 +306,9 @@ def partial_edges(
                 retained += 1
         if retained:
             count_minimum[child] = max(int(count_minimum[child]), retained)
-            status[child] = "tier_b_marginal_parent_support"
+            status[child] = "marginal_parent_support"
         elif withheld:
-            status[child] = "tier_b_marginal_parent_orientation_unresolved"
+            status[child] = "marginal_parent_orientation_unresolved"
     return PartialEdges(
         parents,
         supported,
@@ -323,16 +321,43 @@ def partial_edges(
     )
 
 
-def coverage_rows(rows: np.ndarray, scores: np.ndarray, coverage: float, *, reverse=False) -> tuple[int, ...]:
-    """Fewest rows, by descending softmax probability (ties by row), carrying ``coverage`` mass.
+def coverage_rows(
+    rows: np.ndarray,
+    scores: np.ndarray,
+    coverage: float,
+    *,
+    counts: np.ndarray | None = None,
+    reverse: bool = False,
+) -> tuple[int, ...]:
+    """Fewest rows, by descending support probability (ties by row), carrying ``coverage`` mass.
+
+    When bootstrap configuration ``counts`` are supplied and have positive total mass over ``rows``, empirical
+    bootstrap frequencies define the within-state probabilities so candidate sets reflect unit-resampling
+    uncertainty rather than untempered composite-likelihood softmax. Falls back to finite ``scores`` softmax
+    only when ``counts`` are omitted or all zero on ``rows``.
 
     Probabilities in one tie class (probability quantum, ``core.ties``) are tied: they are ordered by row and a
     cut inside a class keeps the whole class (GL noise reorders near-equal probabilities)."""
     candidate_rows = np.asarray(rows, dtype=np.int64)
-    probabilities = softmax_finite(scores[candidate_rows])
+    if not len(candidate_rows):
+        return ()
+    raw_counts: np.ndarray | None = None
+    total_counts = 0.0
+    if counts is not None:
+        raw = np.asarray(counts[candidate_rows], dtype=np.float64)
+        total_counts = float(np.sum(raw))
+        if total_counts > 0.0:
+            raw_counts = raw
+            probabilities = raw / total_counts
+        else:
+            probabilities = softmax_finite(scores[candidate_rows])
+    else:
+        probabilities = softmax_finite(scores[candidate_rows])
     positive = probabilities > 0.0
     candidate_rows = candidate_rows[positive]
     probabilities = probabilities[positive]
+    if raw_counts is not None:
+        raw_counts = raw_counts[positive]
     if not len(candidate_rows):
         return ()
     ranked = tie_rules.tie_classes(
@@ -349,8 +374,13 @@ def coverage_rows(rows: np.ndarray, scores: np.ndarray, coverage: float, *, reve
         if cut_class is not None and ranked.classes[position] != cut_class:
             break
         selected.append(int(candidate_rows[position]))
-        cumulative += float(probabilities[position])
-        if cut_class is None and cumulative >= coverage:
+        if raw_counts is not None:
+            cumulative += float(raw_counts[position])
+            reached = (cumulative / total_counts) >= coverage
+        else:
+            cumulative += float(probabilities[position])
+            reached = cumulative >= coverage
+        if cut_class is None and reached:
             cut_class = ranked.classes[position]
     return tuple(selected)
 
@@ -363,7 +393,8 @@ def support_sides(
     decision_scores: np.ndarray,
     coverage: float,
     *,
-    reverse=False,
+    counts: np.ndarray | None = None,
+    reverse: bool = False,
 ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
     """(Parent1 side, Parent2 side, configuration rows) of the evidence set of an M1/M2 state.
 
@@ -375,7 +406,13 @@ def support_sides(
     if state not in (M1, M2):
         return (), (), ()
     states = alternatives.states
-    support = coverage_rows(child_rows[states[child_rows] == state], decision_scores, coverage, reverse=reverse)
+    support = coverage_rows(
+        child_rows[states[child_rows] == state],
+        decision_scores,
+        coverage,
+        counts=counts,
+        reverse=reverse,
+    )
     if not support:
         return (), (), ()
     rows = alternatives.rows
@@ -383,7 +420,10 @@ def support_sides(
         return tuple(dict.fromkeys(int(rows[r, 1]) for r in support)), (), support
     pairs = [frozenset((int(rows[r, 1]), int(rows[r, 2]))) for r in support]
     if len(pairs) == 1:
-        return (int(rows[support[0], 1]),), (int(rows[support[0], 2]),), support
+        a, b = int(rows[support[0], 1]), int(rows[support[0], 2])
+        if row >= 0 and (a == int(rows[row, 2]) or b == int(rows[row, 1])):
+            a, b = b, a
+        return (a,), (b,), support
     common = set(pairs[0])
     for pair in pairs[1:]:
         common.intersection_update(pair)
@@ -397,7 +437,7 @@ def support_sides(
 
 
 def candidate_sets(
-    calls: TierCalls,
+    calls: ConfigurationCalls,
     partial: PartialEdges,
     full: Selection,
     alternatives: Alternatives,
@@ -405,8 +445,8 @@ def candidate_sets(
     orientation_log_odds: np.ndarray,
     config: PedigreeParameters,
 ) -> CandidateSets:
-    """Tier-B candidate sets: supported singleton sides, side candidates, configuration sets."""
-    thresholds = config.release.tier_b
+    """Released candidate sets: supported singleton sides, side candidates, configuration sets."""
+    thresholds = config.release.thresholds
     cutoff = orientation_cutoff(config)
     boot, loco = resampling.bootstrap, resampling.loco
     n = len(calls.state)
@@ -429,6 +469,7 @@ def candidate_sets(
                 alternatives,
                 full.decision_scores,
                 config.release.support_set_coverage,
+                counts=boot.local_configuration,
                 reverse=config.reverse_conventions,
             )
         for slot, side in enumerate((first, second)):
@@ -444,31 +485,38 @@ def candidate_sets(
         if state == UNRESOLVED:
             status = (
                 calls.status[child]
-                if calls.status[child] == "unresolved_tier_b_no_stable_parent"
-                else "unresolved_below_tier_b_state_support"
+                if calls.status[child] == "unresolved_no_stable_parent"
+                else "unresolved_below_state_support"
             )
         elif exact[child]:
-            status = "tier_b_exact_configuration"
+            status = "exact_configuration"
         elif np.any(parents[child] >= 0):
-            status = "tier_b_partial_parent_with_candidate_set"
+            status = "partial_parent_with_candidate_set"
         elif first or second or configuration_rows:
-            status = "tier_b_candidate_set_identity_unresolved"
+            status = "candidate_set_identity_unresolved"
         else:
-            status = "tier_b_parent_state_only"
+            status = "parent_state_only"
         configurations.append(
             tuple(tuple(int(parent) for parent in alternatives.rows[r, 1:] if parent >= 0) for r in configuration_rows)
         )
         sides.append((tuple(first), tuple(second)))
+        # Exact calls always populate their released parents even when the 95% bootstrap candidate set has >1 row.
         # Retained marginal edges replace the sides (no complete configuration is invented).
-        if not partial.exact[child] and np.any(partial.supported[child]):
+        if exact[child]:
+            parents[child] = _row_parents(alternatives.rows, int(calls.row[child]))
+        elif not partial.exact[child] and np.any(partial.supported[child]):
+            side_list = list(sides[-1])
             for slot in range(2):
                 if partial.supported[child, slot]:
-                    parents[child, slot] = partial.parents[child, slot]
-                    # cast: the generator below always yields exactly the two sides.
-                    sides[-1] = cast(
-                        tuple[tuple[int, ...], tuple[int, ...]],
-                        tuple((int(partial.parents[child, s]),) if s == slot else sides[-1][s] for s in range(2)),
-                    )
+                    parent = int(partial.parents[child, slot])
+                    other = 1 - slot
+                    if parents[child, other] == parent:
+                        parents[child, other] = NO_PARENT
+                    if parent in side_list[other]:
+                        side_list[other] = tuple(p for p in side_list[other] if p != parent)
+                    parents[child, slot] = parent
+                    side_list[slot] = (parent,)
+            sides[-1] = (side_list[0], side_list[1])
             status = partial.status[child]
         statuses.append(status)
     return CandidateSets(parents, tuple(sides), tuple(configurations), exact, tuple(statuses))

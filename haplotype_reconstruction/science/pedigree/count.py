@@ -20,19 +20,19 @@ from ...core.errors import InputError
 from . import exclusion
 from .eligibility import ParentEligibility
 from .parameters import PedigreeParameters
-from .release import PartialEdges, TierCalls
+from .release import ConfigurationCalls, PartialEdges
 
 __all__ = ["target_dyads", "release_counts"]
 
 
-def target_dyads(tier_b: TierCalls, rows: np.ndarray, eligibility: ParentEligibility) -> np.ndarray:
-    """int64 [D, 2] (child, candidate): every eligible candidate of each child whose Tier-B count
+def target_dyads(calls: ConfigurationCalls, rows: np.ndarray, eligibility: ParentEligibility) -> np.ndarray:
+    """int64 [D, 2] (child, candidate): every eligible candidate of each child whose released count
     is unresolved (no state, or fewer released parents than the called count)."""
     dyads: list[tuple[int, int]] = []
     for child in np.flatnonzero(eligibility.children):
-        row = int(tier_b.row[child])
+        row = int(calls.row[child])
         named = 0 if row < 0 else int(np.count_nonzero(rows[row, 1:] >= 0))
-        state = int(tier_b.state[child])
+        state = int(calls.state[child])
         if state == UNRESOLVED or named != state:
             dyads.extend((int(child), int(parent)) for parent in np.flatnonzero(eligibility.parents[child]))
     return np.asarray(dyads, dtype=np.int64).reshape(-1, 2)
@@ -57,7 +57,7 @@ def release_counts(
     supported directions: a withheld edge neither removes its child as a reverse candidate of its parent nor counts
     as a supported parent, and a child with a withheld edge is not released (the guard leaves its count unresolved).
     """
-    tier_b, partial_b, complete = basis.tier_b, basis.partial_b, basis.complete
+    calls, partial, complete = basis.calls, basis.partial, basis.complete
     graph_conflict, informative, rows = basis.graph_conflict, basis.informative_units, basis.rows
     eligibility = basis.eligibility
     sample_ids = eligibility.sample_ids
@@ -72,22 +72,22 @@ def release_counts(
     outgoing: list[set[int]] = [set() for _ in range(n)]
     for child in range(n):
         for slot in range(2):
-            if partial_b.supported[child, slot] and (int(partial_b.parents[child, slot]), child) not in withheld:
-                outgoing[int(partial_b.parents[child, slot])].add(child)
+            if partial.supported[child, slot] and (int(partial.parents[child, slot]), child) not in withheld:
+                outgoing[int(partial.parents[child, slot])].add(child)
     if log_e_upper is not None:
         if np.any(certifiable & (log_e < threshold) & (log_e_upper >= threshold) & (log_e != log_e_upper)):
             raise InputError("unresolved exclusion interval requires exact refinement")
-    state = tier_b.state.copy()
-    row = tier_b.row.copy()
-    status = list(tier_b.status)
-    parents = partial_b.parents.copy()
-    supported = partial_b.supported.copy()
-    exact = partial_b.exact.copy()
-    count_minimum = partial_b.count_minimum.copy()
-    count_maximum = partial_b.count_maximum.copy()
-    partial_state = partial_b.state.copy()
-    partial_status = list(partial_b.status)
-    release_evidence = list(partial_b.release_evidence)
+    state = calls.state.copy()
+    row = calls.row.copy()
+    status = list(calls.status)
+    parents = partial.parents.copy()
+    supported = partial.supported.copy()
+    exact = partial.exact.copy()
+    count_minimum = partial.count_minimum.copy()
+    count_maximum = partial.count_maximum.copy()
+    partial_state = partial.state.copy()
+    partial_status = list(partial.status)
+    release_evidence = list(partial.release_evidence)
     released = np.zeros(n, dtype=np.bool_)
     kept_by_child: list[tuple[int, ...]] = [()] * n
     records = []
@@ -98,7 +98,7 @@ def release_counts(
         compatible = {p for p in candidates if not covered or not excludes[evidence[child, p]]}
         reverse = compatible & outgoing[child]
         survivors = compatible - reverse
-        named = {int(p) for p in partial_b.parents[child][partial_b.supported[child]]}
+        named = {int(p) for p in partial.parents[child][partial.supported[child]]}
         supported_parents = {p for p in named if (p, child) not in withheld}
         guard_withheld = len(supported_parents) != len(named)
         complete_row = int(complete.row[child])
@@ -147,7 +147,7 @@ def release_counts(
         kept_by_child[child] = kept
         state[child] = len(kept)
         row[child] = complete_row
-        status[child] = "tier_b_fixed_genome_directed_exclusion"
+        status[child] = "fixed_genome_directed_exclusion"
         partial_state[child] = len(kept)
         partial_status[child] = status[child]
         release_evidence[child] = "mendelian_exclusion_and_supported_direction"
@@ -155,14 +155,14 @@ def release_counts(
         supported[child] = parents[child] >= 0
         exact[child] = True
         count_minimum[child] = count_maximum[child] = len(kept)
-    final = TierCalls(
+    final = ConfigurationCalls(
         state,
         row,
         tuple(status),
-        tier_b.state_pass,
-        tier_b.identity_pass,
-        tier_b.orientation_withheld,
-        tier_b.parent_flags,
+        calls.state_pass,
+        calls.identity_pass,
+        calls.orientation_withheld,
+        calls.parent_flags,
     )
     final_partial = PartialEdges(
         parents,

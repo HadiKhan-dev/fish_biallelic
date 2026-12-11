@@ -1,4 +1,4 @@
-"""PD22: full-marker count release (score every candidate of unresolved/count-only Tier-B targets; exclude only
+"""PD22: full-marker count release (score every candidate of unresolved/count-only pedigree targets; exclude only
 certifiable scores reaching log(2N/alpha); reject threshold-straddling intervals on certifiable dyads; remove compatible
 reverse directions supported by non-withheld outgoing edges; release M0/M1 count only under complete evidence,
 sufficient informative units, no graph conflict, <= 1 survivor, concordance with supported & complete parents, and no
@@ -18,12 +18,12 @@ from haplotype_reconstruction.contracts.pedigree import (
     M2,
     NO_PARENT,
     UNRESOLVED,
+    ConfigurationCalls,
     CountExclusion,
     CountReleaseBasis,
     ExclusionEvidence,
     ParentEligibility,
     PartialEdges,
-    TierCalls,
 )
 from haplotype_reconstruction.core.errors import InputError
 from haplotype_reconstruction.science.pedigree import count, exclusion
@@ -105,12 +105,12 @@ def test_target_dyads_selects_only_unresolved_and_count_only_children():
     # Child 1: exact M1 (row >= 0, named 1 == state 1) -> NOT a target
     # Child 2: count-only M1 (state 1, row -1 -> named 0 != 1) -> TARGET
     # Child 3: unresolved (state -1) -> TARGET
-    tier_b = TierCalls(
+    calls = ConfigurationCalls(
         state=np.array([M0, M1, M1, UNRESOLVED], dtype=np.int8),
         row=np.array([builders.row_of(alt, 0), builders.row_of(alt, 1, (0,)), -1, -1], dtype=np.int64),
         status=("ok",) * n,
     )
-    dyads = count.target_dyads(tier_b, alt.rows, eligibility)
+    dyads = count.target_dyads(calls, alt.rows, eligibility)
     expected = [(2, 0), (2, 1), (2, 3), (3, 0), (3, 1), (3, 2)]
     assert [tuple(row) for row in dyads.tolist()] == expected
 
@@ -119,8 +119,8 @@ def test_target_dyads_selects_only_unresolved_and_count_only_children():
 def _basis(
     alt,
     *,
-    tier_state,
-    tier_row,
+    call_state,
+    call_row,
     partial_parents,
     partial_supported,
     complete_state,
@@ -130,29 +130,29 @@ def _basis(
 ):
     n = alt.n_samples
     ids = builders.names(n)
-    tb = TierCalls(
-        np.asarray(tier_state, dtype=np.int8),
-        np.asarray(tier_row, dtype=np.int64),
+    calls = ConfigurationCalls(
+        np.asarray(call_state, dtype=np.int8),
+        np.asarray(call_row, dtype=np.int64),
         ("pre_status",) * n,
         state_pass=np.zeros(n, dtype=bool),
         identity_pass=np.zeros(n, dtype=bool),
         orientation_withheld=np.zeros(n, dtype=bool),
         parent_flags=np.zeros((n, 2), dtype=bool),
     )
-    pb = PartialEdges(
+    partial = PartialEdges(
         np.asarray(partial_parents, dtype=np.int64),
         np.asarray(partial_supported, dtype=bool),
         np.zeros(n, dtype=bool),
         np.zeros(n, dtype=np.int64),
         np.full(n, 2, dtype=np.int64),
-        tb.state.copy(),
+        calls.state.copy(),
         ("pre_partial",) * n,
         ("unit_resampling",) * n,
     )
-    comp = TierCalls(np.asarray(complete_state, dtype=np.int8), np.asarray(complete_row, dtype=np.int64), ("comp",) * n)
+    comp = ConfigurationCalls(np.asarray(complete_state, dtype=np.int8), np.asarray(complete_row, dtype=np.int64), ("comp",) * n)
     gc = np.zeros(n, dtype=bool) if graph_conflict is None else np.asarray(graph_conflict, dtype=bool)
     inf = np.full(n, 10.0) if informative is None else np.asarray(informative, dtype=np.float64)
-    return CountReleaseBasis(tb, pb, comp, gc, inf, alt.rows, ParentEligibility.unrestricted(ids))
+    return CountReleaseBasis(calls, partial, comp, gc, inf, alt.rows, ParentEligibility.unrestricted(ids))
 
 
 def test_release_counts_m0_m1_reverse_removal_and_withheld_reverse():
@@ -180,8 +180,8 @@ def test_release_counts_m0_m1_reverse_removal_and_withheld_reverse():
     partial_supported = np.array([[False, False], [True, False], [True, False], [False, False]])
     basis = _basis(
         alt,
-        tier_state=[UNRESOLVED, UNRESOLVED, M1, M0],
-        tier_row=[-1, -1, r2_m1, r3_m0],
+        call_state=[UNRESOLVED, UNRESOLVED, M1, M0],
+        call_row=[-1, -1, r2_m1, r3_m0],
         partial_parents=partial_parents,
         partial_supported=partial_supported,
         complete_state=[M0, M1, M1, M0],
@@ -195,16 +195,16 @@ def test_release_counts_m0_m1_reverse_removal_and_withheld_reverse():
     res = count.release_counts(basis, bounds, params)
     assert res.released.tolist() == [True, True, False, False]
     assert res.kept[0] == () and res.kept[1] == (3,)
-    assert res.tier_b.state[0] == M0 and res.tier_b.row[0] == r0_m0
-    assert res.tier_b.state[1] == M1 and res.tier_b.row[1] == r1_m1
-    assert res.tier_b.status[0] == "tier_b_fixed_genome_directed_exclusion"
-    assert res.tier_b.status[1] == "tier_b_fixed_genome_directed_exclusion"
-    assert res.partial_b.release_evidence[0] == "mendelian_exclusion_and_supported_direction"
-    assert res.partial_b.release_evidence[1] == "mendelian_exclusion_and_supported_direction"
-    assert res.partial_b.count_minimum[0] == 0 and res.partial_b.count_maximum[0] == 0
-    assert res.partial_b.count_minimum[1] == 1 and res.partial_b.count_maximum[1] == 1
+    assert res.calls.state[0] == M0 and res.calls.row[0] == r0_m0
+    assert res.calls.state[1] == M1 and res.calls.row[1] == r1_m1
+    assert res.calls.status[0] == "fixed_genome_directed_exclusion"
+    assert res.calls.status[1] == "fixed_genome_directed_exclusion"
+    assert res.partial.release_evidence[0] == "mendelian_exclusion_and_supported_direction"
+    assert res.partial.release_evidence[1] == "mendelian_exclusion_and_supported_direction"
+    assert res.partial.count_minimum[0] == 0 and res.partial.count_maximum[0] == 0
+    assert res.partial.count_minimum[1] == 1 and res.partial.count_maximum[1] == 1
     # Original resampling flags are preserved unchanged.
-    assert not np.any(res.tier_b.state_pass) and not np.any(res.tier_b.identity_pass)
+    assert not np.any(res.calls.state_pass) and not np.any(res.calls.identity_pass)
 
     # Diagnostic for child 0 records reverse removal of 2 and uses_supported_directions=True.
     diag0 = {r.child: r for r in res.records}[0]
@@ -231,8 +231,8 @@ def test_release_counts_rejects_straddling_certifiable_interval_and_respects_cer
     thr = exclusion.log_threshold(n, params.exclusion.alpha)
     basis = _basis(
         alt,
-        tier_state=[UNRESOLVED, M0, M0],
-        tier_row=[-1, builders.row_of(alt, 1), builders.row_of(alt, 2)],
+        call_state=[UNRESOLVED, M0, M0],
+        call_row=[-1, builders.row_of(alt, 1), builders.row_of(alt, 2)],
         partial_parents=np.full((n, 2), NO_PARENT),
         partial_supported=np.zeros((n, 2), dtype=bool),
         complete_state=[M0, M0, M0],
@@ -285,8 +285,8 @@ def test_release_counts_blocks_on_each_safety_and_concordance_gate(failure_mode)
     ]
     basis = _basis(
         alt,
-        tier_state=[UNRESOLVED, M0, M0, M0],
-        tier_row=[-1, builders.row_of(alt, 1), builders.row_of(alt, 2), builders.row_of(alt, 3)],
+        call_state=[UNRESOLVED, M0, M0, M0],
+        call_row=[-1, builders.row_of(alt, 1), builders.row_of(alt, 2), builders.row_of(alt, 3)],
         partial_parents=np.full((n, 2), NO_PARENT),
         partial_supported=np.zeros((n, 2), dtype=bool),
         complete_state=comp_state,

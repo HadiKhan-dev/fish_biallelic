@@ -2,10 +2,10 @@
 
 The working map and the estimated map can put the run's material in different regimes. On the both-maps route the
 lower regime's rule runs the whole pedigree and the higher regime's rule runs to its released calls (``VetoSet``);
-the product then releases a Tier B call only when the veto regime releases the same call (same observed-parent count
+the product then releases a call only when the veto regime releases the same call (same observed-parent count
 and the same parents), and an edge only when the veto regime releases it too. The intersection is computed
 explicitly because the regimes apply different exposure and informative-unit minimums to the fit and release.
-A withheld call becomes unresolved with status ``tier_b_material_veto``. Edges released by both survive as
+A withheld call becomes unresolved with status ``material_veto``. Edges released by both survive as
 marginal edges, as after the sibling guard.
 
 The report counts what the product withholds (and adds) relative to the working map alone (``compare``, ``report``):
@@ -25,15 +25,15 @@ import numpy as np
 from ...contracts.pedigree import NO_PARENT, UNRESOLVED, ParentEdges, PedigreeCalls, ReleasedDecision
 
 __all__ = ["VetoSet", "VetoOutcome", "Comparison", "veto_set", "empty_set", "apply", "apply_views", "compare",
-           "report", "STATUS_B", "EVIDENCE"]
+           "report", "STATUS", "EVIDENCE"]
 
-STATUS_B = "tier_b_material_veto"
+STATUS = "material_veto"
 EVIDENCE = "material_veto"
 
 
 @dataclass(frozen=True)
 class VetoSet:
-    """A regime's released Tier B calls (state int8 [N], parents int64 [N, 2]), Tier B edges (int64 [E, 2] of
+    """A regime's released calls (state int8 [N], parents int64 [N, 2]) and edges (int64 [E, 2] of
     parent, child). The role is "veto" for the both-maps veto regime or "reference" for the working map's
     regime when counted against the product."""
 
@@ -46,7 +46,7 @@ class VetoSet:
 
 @dataclass(frozen=True)
 class VetoOutcome:
-    """Children whose Tier B call the veto withheld and the (parent, child) edges it withheld."""
+    """Children whose released call the veto withheld and the (parent, child) edges it withheld."""
 
     regime: str
     children: frozenset[int]
@@ -54,7 +54,7 @@ class VetoOutcome:
 
 
 def veto_set(released: ReleasedDecision, regime: str) -> VetoSet:
-    """Use one row per sample and released edge to represent a regime's Tier B release."""
+    """Use one row per sample and released edge to represent a regime's release."""
     calls, edges = released.calls, released.edges
     pairs = np.stack([np.asarray(edges.parents, np.int64), np.asarray(edges.children, np.int64)], axis=1)
     return VetoSet(regime, np.array(calls.state, dtype=np.int8), np.array(calls.parents, dtype=np.int64), pairs)
@@ -80,7 +80,7 @@ def _unresolve(calls: PedigreeCalls, children, status: str) -> PedigreeCalls:
 
 
 def apply(released: ReleasedDecision, veto: VetoSet) -> tuple[ReleasedDecision, VetoOutcome]:
-    """Withhold every Tier B call and edge of ``released`` that the veto regime does not release identically."""
+    """Withhold every released call and edge of ``released`` that the veto regime does not release identically."""
     calls, edges = released.calls, released.edges
     if veto.state.shape != calls.state.shape:
         raise ValueError("the veto regime's calls follow another sample axis")
@@ -106,14 +106,14 @@ def apply(released: ReleasedDecision, veto: VetoSet) -> tuple[ReleasedDecision, 
         return released, outcome
     return replace(
         released,
-        calls=_unresolve(calls, sorted(children), STATUS_B),
+        calls=_unresolve(calls, sorted(children), STATUS),
         edges=vetoed,
     ), outcome
 
 
 @dataclass(frozen=True)
 class Comparison:
-    """Tier B calls and edges withheld or added relative to the reference regime."""
+    """Released calls and edges withheld or added relative to the reference regime."""
 
     withheld_calls: int
     withheld_edges: int
@@ -153,10 +153,10 @@ def report(choice, comparison: Comparison, outcome: VetoOutcome | None = None):
                  f"(the product is not assessable and releases no call)")
     else:
         words = (f"; relative to the working map alone ({choice.working_regime}) the product withholds "
-                 f"{c.withheld_calls} Tier B calls and {c.withheld_edges} Tier B edges"
-                 + (f" ({vetoed_calls} Tier B calls by the veto itself)" if vetoed_calls else ""))
+                 f"{c.withheld_calls} released calls and {c.withheld_edges} released edges"
+                 + (f" ({vetoed_calls} released calls by the veto itself)" if vetoed_calls else ""))
         if c.added_calls or c.added_edges:
-            words += f", and adds {c.added_calls} Tier B calls and {c.added_edges} Tier B edges"
+            words += f", and adds {c.added_calls} released calls and {c.added_edges} released edges"
     head, sep, warning = choice.statement.partition("; WARNING:")
     return replace(
         choice,
@@ -168,7 +168,7 @@ def report(choice, comparison: Comparison, outcome: VetoOutcome | None = None):
 
 
 def apply_views(views, outcome: VetoOutcome):
-    """Withdraw the vetoed Tier B calls and edges from the report views, keeping candidate lists and pre-veto parents
+    """Withdraw the vetoed released calls and edges from the report views, keeping candidate lists and pre-veto parents
     (``parents_before_guard`` records the parents before the veto, as before the sibling guard)."""
     if not outcome.children:
         return views
@@ -179,10 +179,10 @@ def apply_views(views, outcome: VetoOutcome):
             return row
         return replace(row, parent1=NO_PARENT, parent2=NO_PARENT, relationship_basis="",
                        parents_before_guard=(row.parent1, row.parent2), parent_state=UNRESOLVED,
-                       observed_parent_count=float("nan"), inference_status=STATUS_B, parent_slot_basis="none",
+                       observed_parent_count=float("nan"), inference_status=STATUS, parent_slot_basis="none",
                        release_evidence=EVIDENCE if row.release_evidence is not None else None)
 
-    def partial(row, status=STATUS_B):
+    def partial(row, status=STATUS):
         if row.sample not in children:
             return row
         first = (row.parent1, row.sample) in withheld
@@ -200,11 +200,11 @@ def apply_views(views, outcome: VetoOutcome):
 
     return replace(
         views,
-        tier_b_relationships=tuple(relationship(r) for r in views.tier_b_relationships),
-        tier_b_partial_relationships=tuple(partial(r) for r in views.tier_b_partial_relationships),
-        tier_b_candidate_sets=tuple(partial(r) for r in views.tier_b_candidate_sets),
+        relationships=tuple(relationship(r) for r in views.relationships),
+        partial_relationships=tuple(partial(r) for r in views.partial_relationships),
+        candidate_sets=tuple(partial(r) for r in views.candidate_sets),
         parent_state_calls=tuple(
-            replace(r, tier_b_final_state_call=False, tier_b_release_evidence=EVIDENCE) if r.sample in children else r
+            replace(r, final_state_call=False, release_evidence=EVIDENCE) if r.sample in children else r
             for r in views.parent_state_calls
         ),
     )

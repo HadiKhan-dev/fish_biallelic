@@ -1,4 +1,5 @@
-"""Exact M2 transfers shared by the ordered allele words observed in a child-bin."""
+"""Exact M2 transfers shared by the ordered allele words observed in a child-bin (with 2-state parent
+painting-failure chains, PRESERVE_BG)."""
 
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ from numba import prange, types
 from ...core.kernels import bounded_team, kernel
 from ..painting.api import configuration_weights
 from .certificates import dense_bridges
-from .forward import _SMALLEST_NORMAL
+from .forward import _SMALLEST_NORMAL, failure_arguments
 from .kernels.read_layout import _F32_3, _F64_1, _F64_2, _F64_3, _F64_4, _I64_1, _I64_2, _reset
 from .read_gaps import apply_gap
 from .read_transfer import move_gap
@@ -18,8 +19,10 @@ from .read_transfer import move_gap
 _I = types.int64
 _BOOL_1 = types.Array(types.boolean, 1, "C")
 _BOOL_2 = types.Array(types.boolean, 2, "C")
+_F64_5 = types.Array(types.float64, 5, "C")
 _RO_GL = types.Array(types.float64, 3, "C", readonly=True)
 _BRIDGES = (_F64_3,) * 5 + (_I64_2, _F64_2, types.Array(types.int8, 2, "C"))
+_FAILURE = (_F64_1, _F64_2, _F64_2)
 _NULL = (_F64_2, _F64_2, _F64_3)
 _DENSE_CLASSES = 16
 _DENSE_STATES = 8
@@ -29,13 +32,13 @@ _STRIPE_CHILDREN = 8
 
 
 @kernel(overloads=((_F64_2, _I64_1, _I64_1, _I64_1, _I, _I, _I),), inline="always")
-def _word_codes(alt, sites, candidates, codes, founders, start, stop):
-    """Named words lead the dictionary, even when a candidate repeats one."""
-    count = founders + len(candidates)
+def _word_codes(alt, sites, candidates, codes, panel_words, start, stop):
+    """Panel words (named founders + null BACKGROUND) lead the dictionary, even when a candidate repeats one."""
+    count = panel_words + len(candidates)
     words = np.empty(count, np.int64)
     unique, named = 0, 0
     for i in range(count):
-        word = i if i < founders else founders + candidates[i - founders]
+        word = i if i < panel_words else panel_words + candidates[i - panel_words]
         code = 0
         while code < unique:
             same = True
@@ -51,7 +54,7 @@ def _word_codes(alt, sites, candidates, codes, founders, start, stop):
             words[unique] = word
             unique += 1
         codes[i] = code
-        if i < founders:
+        if i < panel_words:
             named = unique
     return words, named, unique
 
@@ -94,7 +97,7 @@ def _weighted_emission(out, corners, weights):
 
 @kernel(overloads=((_F32_3, _I, _I, _I, _F64_3),), inline="always")
 def _regular(operator, base, count, classes, corners):
-    """Bound positive paths and row sums before forming an unscaled product."""
+    """Bound positive expanded-matrix paths, row sums and within-bin dynamic range before forming an unscaled product."""
     lower, upper = 0.0, 0.0
     carried = base >= 0
     for h in range(count):
@@ -102,30 +105,50 @@ def _regular(operator, base, count, classes, corners):
         for a in range(4):
             for d in range(classes):
                 value = corners[h, a, d]
-                low = min(low, value)
-                high = max(high, value)
-        if not (low > 0.0 and high < np.inf):
-            return False
+                if not (value > 0.0 and value < np.inf):
+                    return False
+                if value < low:
+                    low = value
+                if value > high:
+                    high = value
         lower += min(0.0, math.log(low))
         upper += max(0.0, math.log(high))
         if carried:
             small, large = np.inf, 0.0
             gap = operator[base + h]
             rows, cols = gap.shape
+            structured = cols > rows
+            width = cols - 1 if structured else cols
+            own = rows - 1
+            persist = np.float64(gap[own, width]) if structured else 0.0
+            if persist < 0.0 or not np.isfinite(persist):
+                return False
             for i in range(rows):
-                for j in range(cols):
+                row_sum = persist if (structured and i == own) else 0.0
+                for j in range(width):
                     value = np.float64(gap[i, j])
                     if value < 0.0 or not np.isfinite(value):
                         return False
-                    if value > 0.0:
-                        small = min(small, value)
-                    large = max(large, value)
-            if not (0.0 < large < np.inf):
+                    row_sum += value
+                    if structured and i == own and j >= own:
+                        diag = value + persist
+                        if diag > 0.0 and diag < small:
+                            small = diag
+                        if width > own + 1 and value > 0.0 and value < small:
+                            small = value
+                    elif value > 0.0 and value < small:
+                        small = value
+                if row_sum <= 0.0 or not np.isfinite(row_sum):
+                    return False
+                if row_sum > large:
+                    large = row_sum
+            if not (0.0 < small < np.inf and 0.0 < large < np.inf):
                 return False
             lower += min(0.0, math.log(small))
-            upper += max(0.0, math.log(large * cols))
-    # Leave headroom for normalization, rounding and the addition of selector cells.
-    return lower >= -640.0 and upper <= 640.0
+            upper += max(0.0, math.log(large))
+    # Bound both endpoints and dynamic range (lower <= 0 <= upper) so neither positive paths nor row sums
+    # underflow or overflow in float64 across the bin.
+    return (upper - lower) <= 640.0
 
 
 @kernel(overloads=((_F64_1, _F64_1, _F64_1, _F32_3, _reset, _I, _I, _I),), inline="always")
@@ -172,7 +195,8 @@ _BANK_SIG = (
 def _prepare_bank(gl, jobs, candidates, sites, offset, alt, read_offset, obs_offset, reset, operator, ratio,
                   codes, dimensions, plans, values, corners, regular, unresolved):
     """Build disjoint child-bin dictionaries and their ordered read products in parallel."""
-    founders = alt.shape[0] - gl.shape[0]
+    panel_words = alt.shape[0] - gl.shape[0]
+    founders = panel_words - 1
     classes = ratio.shape[2]
     for j in prange(len(jobs)):
         child, start, stop, enter, leave = jobs[j]
@@ -194,18 +218,18 @@ def _prepare_bank(gl, jobs, candidates, sites, offset, alt, read_offset, obs_off
         begin, size, mode = plans[j]
         if not count or mode == 0:
             continue
-        # Cache the product-law emissions by allele word. A repeated unresolved label needs its own law.
+        # Cache the product-law emissions by allele word. A repeated unresolved named label needs its own law.
         for label in range(founders):
             for h in range(start, stop):
                 if 0.0 < alt[label, sites[h]] < 1.0:
                     unresolved[j, label] = True
                     break
-        words, named, unique = _word_codes(alt, sites, candidates[j], codes[j], founders, start, stop)
+        words, named, unique = _word_codes(alt, sites, candidates[j], codes[j], panel_words, start, stop)
         dimensions[j, 0], dimensions[j, 1] = named, unique
         emission = np.empty(width)
         current, moved = np.empty(width), np.empty(width)
         # Retain one workspace across all word pairs of this child-bin.
-        bank = np.empty((enter if mode == 1 and (leave > 1 or enter <= _DENSE_CLASSES) else 0, width))
+        bank = np.empty((enter if mode == 1 and leave > 1 else 0, width))
         for a in range(unique):
             for b in range(unique if a < named else named):
                 pair = a * unique + b if a < named else named * unique + (a - named) * named + b
@@ -214,14 +238,14 @@ def _prepare_bank(gl, jobs, candidates, sites, offset, alt, read_offset, obs_off
                     for h in range(count):
                         site = sites[start + h]
                         _weights(table[h * 4:(h + 1) * 4], alt[words[a], site], alt[words[b], site])
-                elif leave == 1 and enter > _DENSE_CLASSES:
+                elif leave == 1:
                     current[:] = 1.0
                     for h in range(count - 1, -1, -1):
                         site = sites[start + h]
                         _emission(emission, factors[h], alt[words[a], site], alt[words[b], site], False)
                         for d in range(width):
                             current[d] *= emission[d]
-                        _transpose_gap(current, moved, operator, base + h)
+                        _transpose_gap(current, moved, operator, base + h if base >= 0 else -1)
                     table[:] = current[:enter]
                 else:
                     product = table.reshape((enter, leave))
@@ -241,26 +265,31 @@ def _prepare_bank(gl, jobs, candidates, sites, offset, alt, read_offset, obs_off
                             product[i, d] = bank[i, d]
 
 
-@kernel(overloads=((_F64_3, _F64_3, _F64_2, _F64_2, _I),), inline="always")
-def _move_selectors(current, work, first, second, width):
+@kernel(overloads=((_F64_3, _F64_3, _F64_2, _I),), inline="always")
+def _dense_axis0(current, output, mat, width):
     states = current.shape[0]
     for a in range(states):
         for b in range(states):
             for d in range(width):
-                work[a, b, d] = 0.0
+                output[a, b, d] = 0.0
         for source in range(states):
-            weight = first[a, source]
+            weight = mat[a, source]
             for b in range(states):
                 for d in range(width):
-                    work[a, b, d] += weight * current[source, b, d]
+                    output[a, b, d] += weight * current[source, b, d]
+
+
+@kernel(overloads=((_F64_3, _F64_3, _F64_2, _I),), inline="always")
+def _dense_axis1(current, output, mat, width):
+    states = current.shape[0]
     for a in range(states):
         for b in range(states):
             for d in range(width):
-                current[a, b, d] = 0.0
+                output[a, b, d] = 0.0
             for source in range(states):
-                weight = second[b, source]
+                weight = mat[b, source]
                 for d in range(width):
-                    current[a, b, d] += weight * work[a, source, d]
+                    output[a, b, d] += weight * current[a, source, d]
 
 
 @kernel(overloads=((_F64_3, _F64_3, _F64_1, _F64_1, _F64_1, _F64_1, _F64_1, _I, _F64_2, _F64_2, _F64_1, types.int8,
@@ -274,7 +303,6 @@ def _bridge_lanes(current, output, stay, alpha, beta, row_arm, column_arm, pivot
     states = current.shape[0]
     for outer in range(states):
         if branch == 3:
-            # Hall star: prefix[0] and suffix[0] hold the sums below and above the pivot (apply_bridge's left, right).
             for d in range(width):
                 prefix[0, d] = 0.0
                 suffix[0, d] = 0.0
@@ -412,49 +440,147 @@ def _excursion_lanes(current, output, probability, total, axis, width):
                     output[outer, destination, d] = keep * output[outer, destination, d] + total[d]
 
 
-@kernel(overloads=((_F64_3, _F64_3, _I, _I, _I, *_BRIDGES, _F64_2, _F64_2, _F64_1, _I),), inline="always")
-def _advance_lanes(current, work, p, q, boundary, stay, alpha, beta, row_arm, column_arm, pivot, excursion, branch,
-                   prefix, suffix, total, width):
-    """forward.advance in mode 2 (parents ``p`` then ``q``) on the classes d < ``width`` of ``current`` [S, S, C], the
-    classes as lanes; the result returns to ``current``. Each class's values are advance's on that class's plane."""
-    _bridge_lanes(current, work, stay[p, boundary], alpha[p, boundary], beta[p, boundary], row_arm[p, boundary],
-                  column_arm[p, boundary], pivot[p, boundary], prefix, suffix, total, branch[p, boundary], width)
-    probability = excursion[p, boundary]
-    if probability > 0.0:
-        _excursion_lanes(current, work, probability, total, 0, width)
-    _bridge_lanes_second(work, current, stay[q, boundary], alpha[q, boundary], beta[q, boundary],
-                         row_arm[q, boundary], column_arm[q, boundary], pivot[q, boundary], prefix, suffix, total,
-                         branch[q, boundary], width)
-    probability = excursion[q, boundary]
-    if probability > 0.0:
-        _excursion_lanes(work, current, probability, total, 1, width)
+@kernel(overloads=((_F64_3, _F64_3, types.float64, types.float64, _F64_1, _F64_1, _I, _I),), inline="always")
+def _null_lanes(current, output, diagonal, off, frequency, total, axis, width):
+    """forward.apply_null on selector ``axis`` of the classes d < ``width`` of ``current`` [S, S, C]."""
+    states = current.shape[0]
+    coefficient = diagonal - off
+    move = states * off
+    if axis == 0:
+        for outer in range(states):
+            for d in range(width):
+                total[d] = 0.0
+            for source in range(states):
+                for d in range(width):
+                    total[d] += current[source, outer, d]
+            for destination in range(states):
+                w = move * frequency[destination]
+                for d in range(width):
+                    output[destination, outer, d] = coefficient * current[destination, outer, d] + w * total[d]
+    else:
+        for outer in range(states):
+            for d in range(width):
+                total[d] = 0.0
+            for source in range(states):
+                for d in range(width):
+                    total[d] += current[outer, source, d]
+            for destination in range(states):
+                w = move * frequency[destination]
+                for d in range(width):
+                    output[outer, destination, d] = coefficient * current[outer, destination, d] + w * total[d]
+
+
+@kernel(overloads=tuple((
+    _F64_3, _F64_3, _F64_3, _F64_3, _I, _I, _F64_3, _F64_4, *_BRIDGES,
+    types.float64, types.float64, _F64_1, types.float64, types.float64,
+    _F64_2, _F64_2, _F64_1, axis, _I,
+) for axis in (types.literal(0), types.literal(1))), cache=True, nogil=True)
+def _parent_slot_lanes(
+    active, detached, par_stay, work, parent, boundary, pi, bridge,
+    stay, alpha, beta, row_arm, column_arm, pivot, excursion, branch,
+    null_diag, null_off, null_freq, p01, p10, prefix, suffix, total, axis, width,
+):
+    """Exact 2-state parent-slot step on [S, S, C] planes (active=z0, detached=z1) along ``axis`` in place."""
+    states = active.shape[0]
+    p00 = 1.0 - p01
+    p11 = 1.0 - p10
+    for a in range(states):
+        for b in range(states):
+            for d in range(width):
+                work[a, b, d] = p11 * detached[a, b, d] + p01 * active[a, b, d]
+    if bridge.shape[0]:
+        if axis == 0:
+            _dense_axis0(active, par_stay, bridge[parent, boundary], width)
+        else:
+            _dense_axis1(active, par_stay, bridge[parent, boundary], width)
+    else:
+        if axis == 0:
+            _bridge_lanes(
+                active, par_stay, stay[parent, boundary], alpha[parent, boundary], beta[parent, boundary],
+                row_arm[parent, boundary], column_arm[parent, boundary], pivot[parent, boundary],
+                prefix, suffix, total, branch[parent, boundary], width,
+            )
+        else:
+            _bridge_lanes_second(
+                active, par_stay, stay[parent, boundary], alpha[parent, boundary], beta[parent, boundary],
+                row_arm[parent, boundary], column_arm[parent, boundary], pivot[parent, boundary],
+                prefix, suffix, total, branch[parent, boundary], width,
+            )
+        probability = excursion[parent, boundary]
+        if probability > 0.0:
+            _excursion_lanes(active, par_stay, probability, total, axis, width)
+    pi_next = pi[parent, boundary + 1]
+    if axis == 0:
+        for b in range(states):
+            for d in range(width):
+                total[d] = 0.0
+            for a in range(states):
+                w = max(0.0, 1.0 - pi_next[a])
+                for d in range(width):
+                    total[d] += detached[a, b, d] * w
+            for a in range(states):
+                pa = pi_next[a]
+                for d in range(width):
+                    active[a, b, d] = p00 * par_stay[a, b, d] + p10 * pa * (detached[a, b, d] + total[d])
+    else:
+        for a in range(states):
+            for d in range(width):
+                total[d] = 0.0
+            for b in range(states):
+                w = max(0.0, 1.0 - pi_next[b])
+                for d in range(width):
+                    total[d] += detached[a, b, d] * w
+            for b in range(states):
+                pa = pi_next[b]
+                for d in range(width):
+                    active[a, b, d] = p00 * par_stay[a, b, d] + p10 * pa * (detached[a, b, d] + total[d])
+    _null_lanes(work, detached, null_diag, null_off, null_freq, total, axis, width)
 
 
 _ROW_ARGS = (
     _I64_2, _I64_2, _I64_1, _I64_1, _I64_2, _I64_1, _I64_1, _F64_2,
-    _reset, _F32_3, *_BANK, _F64_3, _F64_2, _F64_4, *_BRIDGES, *_NULL,
-    _I, _I, _I64_1, _F64_4, _F64_1, _F64_2,
+    _reset, _F32_3, *_BANK, _F64_3, _F64_2, _F64_4, *_BRIDGES, *_FAILURE, *_NULL,
+    _I, _I, _I64_1, _F64_5, _F64_1, _F64_2,
 )
 
 
 @kernel(overloads=(_ROW_ARGS,), cache=True, parallel=True, nogil=True)
 def _advance_rows(rows, parents, offsets, obs_offset, jobs, sites, read_offset, alt, reset, operator,
                   codes, dimensions, plans, values, corners, regular, unresolved, pi, initial, bridge, stay,
-                  alpha, beta, row_arm, column_arm, pivot, excursion, branch, null_diagonal, null_off, null_frequency,
-                  first_bin, bins, piece, state, totals, pieces):
-    """Independent trios, with continuous state over all stripes of their component."""
-    states, classes = state.shape[1], state.shape[3]
+                  alpha, beta, row_arm, column_arm, pivot, excursion, branch, failure_init, failure_enter,
+                  failure_exit, null_diagonal, null_off, null_frequency, first_bin, bins, piece, state, totals,
+                  pieces):
+    """Independent trios, with continuous 4-layer (2x2 parent-failure) state over all stripes of their component."""
+    states, classes = state.shape[2], state.shape[4]
     founders = states - 1
     for r in prange(len(rows)):
         child, p, q = rows[r]
         local, slot_p, slot_q = parents[r]
         current = state[r]
         if first_bin == 0:
-            for a in range(states):
-                for b in range(states):
-                    for d in range(classes):
-                        current[a, b, d] = pi[p, 0, a] * pi[q, 0, b] * initial[child, d]
-        work = np.empty_like(current)
+            carried_child = read_offset[child + 1] > read_offset[child]
+            pf1 = failure_init[p]
+            pf2 = failure_init[q]
+            for z1 in range(2):
+                w1 = pf1 if z1 == 1 else (1.0 - pf1)
+                for z2 in range(2):
+                    w2 = pf2 if z2 == 1 else (1.0 - pf2)
+                    w12 = w1 * w2
+                    layer = 2 * z1 + z2
+                    for a in range(states):
+                        f1 = null_frequency[child, 0, a] if z1 == 1 else pi[p, 0, a]
+                        for b in range(states):
+                            f2 = null_frequency[child, 0, b] if z2 == 1 else pi[q, 0, b]
+                            val0 = w12 * f1 * f2
+                            if carried_child:
+                                for d in range(classes):
+                                    current[layer, a, b, d] = val0 * initial[child, d]
+                            else:
+                                current[layer, a, b, 0] = val0
+                                for d in range(1, classes):
+                                    current[layer, a, b, d] = 0.0
+        par_stay = np.empty((states, states, classes))
+        work = np.empty((states, states, classes))
         lane_prefix, lane_suffix = np.empty((states + 1, classes)), np.empty((states + 1, classes))
         emission, moved = np.empty(classes), np.empty(classes)
         for z in range(bins):
@@ -467,77 +593,118 @@ def _advance_rows(rows, parents, offsets, obs_offset, jobs, sites, read_offset, 
             block = first_bin + z
             _, start, stop, enter, leave = jobs[j]
             if block > 0:
-                if bridge.shape[0]:
-                    _move_selectors(current, work, bridge[p, block - 1], bridge[q, block - 1], enter)
-                else:
-                    # forward.advance on each live class plane, the classes as lanes (the same values per class)
-                    _advance_lanes(current, work, p, q, block - 1, stay, alpha, beta, row_arm, column_arm, pivot,
-                                   excursion, branch, lane_prefix, lane_suffix, moved, enter)
+                boundary = block - 1
+                nd = null_diagonal[child, boundary]
+                no = null_off[child, boundary]
+                nf = null_frequency[child, block]
+                p01_1, p10_1 = failure_enter[p, boundary], failure_exit[p, boundary]
+                p01_2, p10_2 = failure_enter[q, boundary], failure_exit[q, boundary]
+                # Step A: axis 0 (parent p) for z2 = 0 and z2 = 1
+                _parent_slot_lanes(
+                    current[0], current[2], par_stay, work, p, boundary, pi, bridge,
+                    stay, alpha, beta, row_arm, column_arm, pivot, excursion, branch,
+                    nd, no, nf, p01_1, p10_1, lane_prefix, lane_suffix, moved, 0, enter,
+                )
+                _parent_slot_lanes(
+                    current[1], current[3], par_stay, work, p, boundary, pi, bridge,
+                    stay, alpha, beta, row_arm, column_arm, pivot, excursion, branch,
+                    nd, no, nf, p01_1, p10_1, lane_prefix, lane_suffix, moved, 0, enter,
+                )
+                # Step B: axis 1 (parent q) for z1 = 0 and z1 = 1
+                _parent_slot_lanes(
+                    current[0], current[1], par_stay, work, q, boundary, pi, bridge,
+                    stay, alpha, beta, row_arm, column_arm, pivot, excursion, branch,
+                    nd, no, nf, p01_2, p10_2, lane_prefix, lane_suffix, moved, 1, enter,
+                )
+                _parent_slot_lanes(
+                    current[2], current[3], par_stay, work, q, boundary, pi, bridge,
+                    stay, alpha, beta, row_arm, column_arm, pivot, excursion, branch,
+                    nd, no, nf, p01_2, p10_2, lane_prefix, lane_suffix, moved, 1, enter,
+                )
             carried = read_offset[child + 1] > read_offset[child]
             base = read_offset[child] + start - obs_offset[child] if carried else -1
             width = classes if carried else 1
             mass = 0.0
             named, unique = dimensions[j]
             begin, size, mode = plans[j]
-            for a in range(states):
-                u = a if a < founders else founders + slot_p
-                for b in range(states):
-                    v = b if b < founders else founders + slot_q
-                    cell = current[a, b]
-                    if stop > start:
-                        pair = -1
-                        repeated_named = a == b and a < founders
-                        if mode and not (repeated_named and unresolved[j, a]):
-                            x, y = codes[j, u], codes[j, v]
-                            if x < named:
-                                pair = x * unique + y
-                            elif y < named:
-                                pair = named * unique + (x - named) * named + y
-                        if mode == 1 and pair >= 0:
-                            table = values[begin + pair * size:begin + (pair + 1) * size]
-                            for d in range(leave):
-                                moved[d] = 0.0
-                            for i in range(enter):
-                                weight = cell[i]
-                                for d in range(leave):
-                                    moved[d] += weight * table[i * leave + d]
-                            cell[:leave] = moved[:leave]
+            for z1 in range(2):
+                for z2 in range(2):
+                    layer = 2 * z1 + z2
+                    for a in range(states):
+                        if a < founders:
+                            u = a
+                            word_p = a
+                        elif z1 == 1:
+                            u = founders
+                            word_p = founders
                         else:
-                            word_p = a if a < founders else founders + p
-                            word_q = b if b < founders else founders + q
-                            for h in range(stop - start):
-                                if mode == 2 and pair >= 0:
-                                    pos = begin + pair * size + h * 4
-                                    _weighted_emission(emission[:width], corners[offsets[j] + h],
-                                                       values[pos:pos + 4])
+                            u = states + slot_p
+                            word_p = states + p
+                        for b in range(states):
+                            if b < founders:
+                                v = b
+                                word_q = b
+                            elif z2 == 1:
+                                v = founders
+                                word_q = founders
+                            else:
+                                v = states + slot_q
+                                word_q = states + q
+                            cell = current[layer, a, b]
+                            if stop > start:
+                                pair = -1
+                                repeated_named = a == b and a < founders
+                                if mode and not (repeated_named and unresolved[j, a]):
+                                    x, y = codes[j, u], codes[j, v]
+                                    if x < named:
+                                        pair = x * unique + y
+                                    elif y < named:
+                                        pair = named * unique + (x - named) * named + y
+                                if mode == 1 and pair >= 0:
+                                    table = values[begin + pair * size:begin + (pair + 1) * size]
+                                    for d in range(leave):
+                                        moved[d] = 0.0
+                                    for i in range(enter):
+                                        weight = cell[i]
+                                        for d in range(leave):
+                                            moved[d] += weight * table[i * leave + d]
+                                    cell[:leave] = moved[:leave]
                                 else:
-                                    site = sites[start + h]
-                                    first_alt, second_alt = alt[word_p, site], alt[word_q, site]
-                                    factors = corners[offsets[j] + h]
-                                    _emission(emission[:width], factors, first_alt, second_alt, repeated_named)
-                                _site_step(cell, moved, emission, operator, reset,
-                                           base + h if carried else -1, enter if h == 0 else width,
-                                           leave if h == stop - start - 1 else width)
-                    elif enter > leave:
-                        for d in range(1, enter):
-                            cell[0] += cell[d]
-                    for d in range(leave):
-                        mass += cell[d]
+                                    for h in range(stop - start):
+                                        if mode == 2 and pair >= 0:
+                                            pos = begin + pair * size + h * 4
+                                            _weighted_emission(emission[:width], corners[offsets[j] + h],
+                                                               values[pos:pos + 4])
+                                        else:
+                                            site = sites[start + h]
+                                            first_alt, second_alt = alt[word_p, site], alt[word_q, site]
+                                            factors = corners[offsets[j] + h]
+                                            _emission(emission[:width], factors, first_alt, second_alt,
+                                                      repeated_named)
+                                        _site_step(cell, moved, emission, operator, reset,
+                                                   base + h if carried else -1, enter if h == 0 else width,
+                                                   leave if h == stop - start - 1 else width)
+                            elif enter > leave:
+                                for d in range(1, enter):
+                                    cell[0] += cell[d]
+                            for d in range(leave):
+                                mass += cell[d]
             if not (_SMALLEST_NORMAL <= mass < np.inf):
                 totals[r] = np.nan
                 break
             inverse = 1.0 / mass
-            for a in range(states):
-                for b in range(states):
-                    for d in range(leave):
-                        current[a, b, d] *= inverse
+            for layer in range(4):
+                for a in range(states):
+                    for b in range(states):
+                        for d in range(leave):
+                            current[layer, a, b, d] *= inverse
             increment = math.log(mass)
             totals[r] += increment
             if pieces.shape[1]:
                 pieces[r, piece[block]] += increment
 
 
-def _stripe_bank(jobs, parent_counts, founders, classes):
+def _stripe_bank(jobs, parent_counts, panel_words, classes):
     """Plan transfer storage in doubles. The factored representation preserves each rounded gap.
 
     Two wide axes use the emission factors and the structured gaps in observation order. A one-column
@@ -548,7 +715,7 @@ def _stripe_bank(jobs, parent_counts, founders, classes):
     enter, leave = jobs[:, 3], jobs[:, 4]
     dense = (classes <= _DENSE_CLASSES) | (enter == 1) | (leave == 1)
     cells = np.where(dense, enter * leave, count * 4)
-    pairs = founders * (founders + 2 * parent_counts)
+    pairs = panel_words * (panel_words + 2 * parent_counts)
     needed = np.where(count > 0, pairs * cells, 0)
     plans = np.empty((len(jobs), 3), np.int64)
     size = 0
@@ -586,7 +753,7 @@ def component_scores(projection, terms, trios, axis, n_pieces, claim_threads):
 def _share_component(p, t, rows, axis, n_pieces, claim_threads):
     states, bins, classes = p.n_states, p.n_bins, t.n_classes
     founders = states - 1
-    alt = np.ascontiguousarray(np.vstack((p.state_alt[:-1], p.candidate_alt[:, :, -1])))
+    alt = np.ascontiguousarray(np.vstack((p.state_alt, p.candidate_alt[:, :, -1])))
     bridge_args = (p.stay, p.alpha, p.beta, p.row_arm, p.column_arm, p.pivot, p.excursion, p.branch)
     claim_threads()
     with bounded_team(max(1, len(p.pi) * (bins - 1))):
@@ -601,7 +768,7 @@ def _share_component(p, t, rows, axis, n_pieces, claim_threads):
     row_cuts = np.append(row_cuts, len(rows))
     read_offset = t.read_offset if classes > 1 else np.zeros_like(t.read_offset)
     obs_start = np.ascontiguousarray(t.site_start[:, 0])
-    max_rows = max(1, _WORK_BYTES // (8 * states * states * classes))
+    max_rows = max(1, _WORK_BYTES // (8 * 4 * states * states * classes))
     first = 0
     # Bound resident forward states. Only an oversized child's independent rows are cut mid-child.
     while first < len(rows):
@@ -624,7 +791,7 @@ def _share_component(p, t, rows, axis, n_pieces, claim_threads):
             parents[i, len(group_parents):] = group_parents[-1]
             mask = local == i
             parent_slots[mask, 1:] = np.searchsorted(group_parents, selected[mask, 1:])
-        state = np.empty((len(selected), states, states, classes))
+        state = np.empty((len(selected), 4, states, states, classes))
         carried = np.diff(read_offset)[children_here] > 0
         for b0 in range(0, bins, _STRIPE_BINS):
             b1 = min(bins, b0 + _STRIPE_BINS)
@@ -637,15 +804,13 @@ def _share_component(p, t, rows, axis, n_pieces, claim_threads):
                                     enter.ravel(), leave.ravel()))
             offsets = np.concatenate(([0], np.cumsum(jobs[:, 2] - jobs[:, 1])))
             candidates_here = np.repeat(parents, width, axis=0)
-            codes = np.empty((len(jobs), founders + parents.shape[1]), dtype=np.int64)
+            codes = np.empty((len(jobs), states + parents.shape[1]), dtype=np.int64)
             dimensions = np.zeros((len(jobs), 2), dtype=np.int64)
             regular = np.ones(len(jobs), dtype=bool)
             unresolved = np.zeros((len(jobs), founders), dtype=bool)
-            if t.read_operator.shape[1] == t.read_operator.shape[2]:
-                plans, values = _stripe_bank(jobs, np.repeat(parent_counts, width), founders, classes)
-            else:
-                # Allele words can share independent emissions, but the carried factor depends on label identity.
-                plans, values = np.zeros((len(jobs), 3), np.int64), np.empty(0)
+            # Structured foreign-read operators (shape[2] > shape[1], any donors >= 1) are label-free and linear in the
+            # read-class vector (read_gaps.apply_gap), so allele-word bin transfers share identically with square ops.
+            plans, values = _stripe_bank(jobs, np.repeat(parent_counts, width), states, classes)
             corners = np.empty((offsets[-1], 4, classes + 1))
             claim_threads()
             with bounded_team(len(jobs)):
@@ -656,7 +821,8 @@ def _share_component(p, t, rows, axis, n_pieces, claim_threads):
                 _advance_rows(selected, parent_slots, offsets, obs_start, jobs, t.site_index, read_offset, alt,
                               t.read_reset, t.read_operator, codes, dimensions, plans, values, corners, regular,
                               unresolved,
-                              p.pi, t.read_initial, bridge, *bridge_args, t.null_diagonal, t.null_off,
-                              t.null_frequency, b0, width, axis, state, totals[first:last], pieces[first:last])
+                              p.pi, t.read_initial, bridge, *bridge_args, *failure_arguments(p),
+                              t.null_diagonal, t.null_off, t.null_frequency, b0, width, axis, state,
+                              totals[first:last], pieces[first:last])
         first = last
     return totals, pieces

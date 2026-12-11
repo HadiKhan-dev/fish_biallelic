@@ -1,4 +1,4 @@
-"""Block certificates: exact null slot and relaxed uncertain parental alleles.
+"""Block certificates: exact null slot, 2-state parent painting-failure envelope, and relaxed uncertain parental alleles.
 Method: docs/methods/pedigree.md#candidate-panel
 """
 
@@ -8,7 +8,7 @@ import numpy as np
 from numba import prange
 
 from ...core.kernels import kernel
-from .forward import site_likelihood
+from .forward import pair_site_likelihood, site_likelihood
 from .kernels.bounds import OVERLOADS
 from .numerical_parameters import CERTIFICATE_GL_ULPS
 
@@ -80,26 +80,28 @@ def dense_bridges(stay, alpha, beta, row_arm, column_arm, pivot, branch, excursi
 
 @kernel(overloads=OVERLOADS["certificates.scale_common"], cache=True, parallel=True, nogil=True)
 def scale_common(common):
-    """(emission bounds relative to each child and bin's largest log bound [n, B, S, S], that largest log bound [n,
-    B]; 0 where none is finite)."""
-    count, bins, k, _ = common.shape
-    scaled = np.empty((count, bins, k, k))
+    """(emission bounds relative to each child and bin's largest log bound [n, B, 2, S, S], that largest log bound
+    [n, B]; 0 where none is finite)."""
+    count, bins, layers, k, _ = common.shape
+    scaled = np.empty((count, bins, layers, k, k))
     scales = np.zeros((count, bins))
     for task in prange(count * bins):
         ci, b = task // bins, task % bins
         maximum = -np.inf
-        for s in range(k):
-            for t in range(k):
-                x = common[ci, b, s, t]
-                if np.isfinite(x):
-                    maximum = max(maximum, x)
+        for z in range(layers):
+            for s in range(k):
+                for t in range(k):
+                    x = common[ci, b, z, s, t]
+                    if np.isfinite(x) and x > maximum:
+                        maximum = x
         if not np.isfinite(maximum):
             maximum = 0.0
         scales[ci, b] = maximum
-        for s in range(k):
-            for t in range(k):
-                x = common[ci, b, s, t]
-                scaled[ci, b, s, t] = math.exp(x - maximum) if np.isfinite(x) else np.nan
+        for z in range(layers):
+            for s in range(k):
+                for t in range(k):
+                    x = common[ci, b, z, s, t]
+                    scaled[ci, b, z, s, t] = math.exp(x - maximum) if np.isfinite(x) else np.nan
     return scaled, scales
 
 
@@ -112,9 +114,19 @@ def block_upper(
     tv,
     mass,
     ref_mass,
+    pi_lo,
+    pi_hi,
+    pi_tv,
+    pi_mass,
+    pi_ref_mass,
+    p01_min,
+    p01_max,
+    p10_min,
+    p10_max,
     null_diag,
     null_off,
     null_frequency,
+    pi,
     stay,
     alpha,
     beta,
@@ -126,43 +138,63 @@ def block_upper(
     scaled,
     scales,
 ):
-    """Apply the finite global emission envelope; no unreachable allele-envelope fallback."""
+    """Sound 2S x S backward upper-bound envelope for the 2-state PRESERVE_BG M1 HMM over block [first, stop).
+
+    For every candidate p in group g and every bin boundary k = b - 1:
+      - slot 2 advances backward via the exact child null kernel on both z=0 and z=1;
+      - z=1 slot 1 stays via the exact child null kernel (null1) and re-attaches via the groupwise upper bound on
+        R_{p, b}(s, .) = pi[p, b, s] 1_{.=s} + (1 - pi[p, b, s]) pi[p, b, .];
+      - z=0 slot 1 stays via the reference bridge + TV/mass envelope (b0_hat) and detaches via exact null1;
+      - the linear mixtures in p01 in [p01_min, p01_max] and p10 in [p10_min, p10_max] take their exact endpoint
+        maxima.
+    """
     groups = len(refs)
-    k = scaled.shape[3]
+    k = scaled.shape[4]
     output = np.empty((len(children), groups))
     for task in prange(len(children) * groups):
         ci, g = task // groups, task % groups
         c = children[ci]
         p = refs[g]
         score = 0.0
-        value = np.empty((k, k))
+        value = np.empty((2, k, k))
         work = np.empty_like(value)
-        ref = np.empty_like(value)
+        null1 = np.empty((k, k))
+        ref = np.empty((k, k))
         prefix = np.empty((k + 1, k))
         suffix = np.empty_like(prefix)
         arm = np.empty(k)
         lo_v = np.empty(k)
         hi_v = np.empty(k)
         sum_v = np.empty(k)
+        e_ref = np.empty(k)
         value[:] = 1.0
         for b in range(stop - 1, first - 1, -1):
             local = b - first
-            for s in range(k):
-                for t in range(k):
-                    value[s, t] *= scaled[ci, b, s, t]
+            for z in range(2):
+                for s in range(k):
+                    for t in range(k):
+                        value[z, s, t] *= scaled[ci, b, z, s, t]
             score += scales[ci, b]
             if b:
-                # Null slot (exact): stay with nd - no >= 0 (ChildTerms checks), else move to a state drawn
-                # from the child's null frequencies at bin b; every term is nonnegative.
-                keep = null_diag[c, b - 1] - null_off[c, b - 1]
-                move = k * null_off[c, b - 1]
-                for s in range(k):
-                    total = 0.0
-                    for t in range(k):
-                        total += null_frequency[c, b, t] * value[s, t]
-                    for t in range(k):
-                        work[s, t] = keep * value[s, t] + move * total
                 boundary = b - 1
+                # Slot 2 null kernel (exact on both z=0 and z=1): every term is nonnegative.
+                keep = null_diag[c, boundary] - null_off[c, boundary]
+                move = k * null_off[c, boundary]
+                for z in range(2):
+                    for s in range(k):
+                        total = 0.0
+                        for t in range(k):
+                            total += null_frequency[c, b, t] * value[z, s, t]
+                        for t in range(k):
+                            work[z, s, t] = keep * value[z, s, t] + move * total
+                # Slot 1 detached null backward (exact on work[1]).
+                for t in range(k):
+                    total = 0.0
+                    for s in range(k):
+                        total += null_frequency[c, b, s] * work[1, s, t]
+                    for s in range(k):
+                        null1[s, t] = keep * work[1, s, t] + move * total
+                # Slot 1 reference bridge backward and column statistics on work[0].
                 piv = pivot[p, boundary]
                 kind = branch[p, boundary]
                 for t in range(k):
@@ -170,47 +202,79 @@ def block_upper(
                     hi_v[t] = 0.0
                     sum_v[t] = 0.0
                     arm[t] = 0.0
+                    e_ref[t] = 0.0
                     for s in range(k):
-                        lo_v[t] = min(lo_v[t], work[s, t])
-                        hi_v[t] = max(hi_v[t], work[s, t])
-                        sum_v[t] += work[s, t]
+                        w0 = work[0, s, t]
+                        if w0 < lo_v[t]:
+                            lo_v[t] = w0
+                        if w0 > hi_v[t]:
+                            hi_v[t] = w0
+                        sum_v[t] += w0
+                        e_ref[t] += pi[p, b, s] * w0
                         if piv >= 0:
-                            arm[t] += row_arm[p, boundary, s] * work[s, t]
+                            arm[t] += row_arm[p, boundary, s] * w0
                 if kind == 3:
                     for s in range(k):
                         for t in range(k):
-                            ref[s, t] = stay[p, boundary, s] * work[s, t]
+                            ref[s, t] = stay[p, boundary, s] * work[0, s, t]
                             if s == piv:
                                 ref[s, t] += arm[t]
                             else:
-                                ref[s, t] += alpha[p, boundary, s] * work[piv, t]
+                                ref[s, t] += alpha[p, boundary, s] * work[0, piv, t]
                 else:
                     prefix[0, :] = 0.0
                     suffix[k, :] = 0.0
                     for s in range(k):
                         for t in range(k):
-                            prefix[s + 1, t] = prefix[s, t] + beta[p, boundary, s] * work[s, t]
+                            prefix[s + 1, t] = prefix[s, t] + beta[p, boundary, s] * work[0, s, t]
                     for s in range(k - 1, -1, -1):
                         for t in range(k):
-                            suffix[s, t] = suffix[s + 1, t] + beta[p, boundary, s] * work[s, t]
+                            suffix[s, t] = suffix[s + 1, t] + beta[p, boundary, s] * work[0, s, t]
                     for s in range(k):
                         for t in range(k):
-                            x = stay[p, boundary, s] * work[s, t] + alpha[p, boundary, s] * (
+                            x = stay[p, boundary, s] * work[0, s, t] + alpha[p, boundary, s] * (
                                 prefix[s, t] + suffix[s + 1, t]
                             )
                             if piv >= 0:
-                                x += column_arm[p, boundary, s] * work[piv, t]
+                                x += column_arm[p, boundary, s] * work[0, piv, t]
                                 if s == piv:
                                     x += arm[t]
                             ref[s, t] = x
                 ex = excursion[p, boundary]
-                for s in range(k):
-                    for t in range(k):
+                e01_lo = p01_min[g, local]
+                e01_hi = p01_max[g, local]
+                e10_lo = p10_min[g, local]
+                e10_hi = p10_max[g, local]
+                pm = pi_mass[g, local]
+                prm = pi_ref_mass[g, local]
+                ptv = pi_tv[g, local]
+                for t in range(k):
+                    span = hi_v[t] - lo_v[t]
+                    e_bound = e_ref[t] / prm + ptv * span if np.isfinite(ptv) else hi_v[t]
+                    e_hat = pm * (hi_v[t] if hi_v[t] < e_bound else e_bound)
+                    for s in range(k):
                         r = ref[s, t]
                         if ex > 0.0:
-                            r = (1 - ex) * r + ex * sum_v[t] / k
-                        bounded = r / ref_mass[g, local, s] + tv[g, local, s] * (hi_v[t] - lo_v[t])
-                        value[s, t] = mass[g, local, s] * min(hi_v[t], bounded)
+                            r = (1.0 - ex) * r + ex * sum_v[t] / k
+                        t_val = tv[g, local, s]
+                        bounded = r / ref_mass[g, local, s] + t_val * span if np.isfinite(t_val) else hi_v[t]
+                        b0_hat = mass[g, local, s] * (hi_v[t] if hi_v[t] < bounded else bounded)
+
+                        w0 = work[0, s, t]
+                        pl = pi_lo[g, local, s]
+                        ph = pi_hi[g, local, s]
+                        r_a = pl * w0 + (1.0 - pl) * e_hat
+                        r_b = ph * w0 + (1.0 - ph) * e_hat
+                        r0_hat = r_a if r_a >= r_b else r_b
+
+                        n1 = null1[s, t]
+                        v0_a = (1.0 - e01_lo) * b0_hat + e01_lo * n1
+                        v0_b = (1.0 - e01_hi) * b0_hat + e01_hi * n1
+                        value[0, s, t] = v0_a if v0_a >= v0_b else v0_b
+
+                        v1_a = (1.0 - e10_lo) * n1 + e10_lo * r0_hat
+                        v1_b = (1.0 - e10_hi) * n1 + e10_hi * r0_hat
+                        value[1, s, t] = v1_a if v1_a >= v1_b else v1_b
             maximum = np.max(value)
             if maximum <= 0.0 or not np.isfinite(maximum):
                 score = np.inf
@@ -223,36 +287,46 @@ def block_upper(
 
 @kernel(overloads=OVERLOADS["certificates.global_common_logs"], cache=True, parallel=True, nogil=True)
 def global_common_logs(children, state_alt, gl, coefficient, indices, starts, stops, mismatch):
-    """Relax only uncertain parental alleles to [0,1]; retain the null chain.
-
-    All groups share the complete emission operator. Exact known
-    founder alleles stay fixed. This is a weaker bound, never a point model.
-    """
+    """Per-child, per-bin log emission bounds [n, B, 2, S, S]:
+    layer 0 (z=0 parent bridge) relaxes uncertain parental alleles (including candidate-specific BACKGROUND) to [0, 1];
+    layer 1 (z=1 detached null) uses the exact unconditioned state_alt law (identical to M0)."""
     bins = starts.shape[1]
     k = len(state_alt)
-    result = np.empty((len(children), bins, k, k))
+    last = k - 1
+    result = np.empty((len(children), bins, 2, k, k))
     for item in prange(len(children) * bins):
         ci, b = item // bins, item % bins
         c = children[ci]
         for s in range(k):
             for t in range(k):
-                total = 0.0
+                total0 = 0.0
+                total1 = 0.0
+                same_named = s == t and s < last
                 for slot in range(starts[c, b], stops[c, b]):
                     site = indices[slot]
                     a = state_alt[s, site]
                     other = state_alt[t, site]
-                    if a == 0.0 or a == 1.0:
-                        likelihood = site_likelihood(gl[c, site], coefficient[c, site], a, other, mismatch)
-                    elif s == t and s < k - 1:
-                        likelihood = max(
-                            site_likelihood(gl[c, site], coefficient[c, site], 0.0, 0.0, mismatch),
-                            site_likelihood(gl[c, site], coefficient[c, site], 1.0, 1.0, mismatch),
-                        )
+                    pad = CERTIFICATE_GL_ULPS * EPS * max(1.0, 3.0 * np.max(gl[c, site]))
+                    if s < last and (a == 0.0 or a == 1.0):
+                        val = math.log(site_likelihood(gl[c, site], coefficient[c, site], a, other, mismatch) + pad)
+                        total0 += val
+                        total1 += val
                     else:
-                        likelihood = max(
-                            site_likelihood(gl[c, site], coefficient[c, site], 0.0, other, mismatch),
-                            site_likelihood(gl[c, site], coefficient[c, site], 1.0, other, mismatch),
+                        if same_named:
+                            like0 = max(
+                                site_likelihood(gl[c, site], coefficient[c, site], 0.0, 0.0, mismatch),
+                                site_likelihood(gl[c, site], coefficient[c, site], 1.0, 1.0, mismatch),
+                            )
+                        else:
+                            like0 = max(
+                                site_likelihood(gl[c, site], coefficient[c, site], 0.0, other, mismatch),
+                                site_likelihood(gl[c, site], coefficient[c, site], 1.0, other, mismatch),
+                            )
+                        like1 = pair_site_likelihood(
+                            gl[c, site], coefficient[c, site], a, other, mismatch, same_named
                         )
-                    total += math.log(likelihood + CERTIFICATE_GL_ULPS * EPS * max(1.0, 3 * np.max(gl[c, site])))
-                result[ci, b, s, t] = total
+                        total0 += math.log(like0 + pad)
+                        total1 += math.log(like1 + pad)
+                result[ci, b, 0, s, t] = total0
+                result[ci, b, 1, s, t] = total1
     return result

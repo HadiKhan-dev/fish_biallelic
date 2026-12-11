@@ -27,8 +27,8 @@ Inspect these products after completion:
 | `export/manifest.json` | Export options, per-contig summaries and written file lists |
 | `export/*.founders.vcf.gz` | Released founder alleles; simulation A/C encodes abstract 0/1 |
 | `export/*.samples.vcf.gz` | Released sample genotypes and phase sets (`GT:PS`) |
-| `pedigree/tier_b_relationships.csv` | Primary released observed-parent relationships |
-| `pedigree/tier_b_candidate_sets.csv` | Retained ambiguity in parent identities/configurations |
+| `pedigree/relationships.csv` | Primary released observed-parent relationships |
+| `pedigree/candidate_sets.csv` | Retained ambiguity in parent identities/configurations |
 | `recombination/` | Conditional maps, event intervals, exposure tables and plots |
 | `evaluation/` | Truth-based summaries and metric tables |
 

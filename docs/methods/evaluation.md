@@ -73,7 +73,7 @@ Cost and scope: O(N · L). These terms describe the unit’s work/storage dimens
 <a id="ou37"></a>
 ## ou37 Pedigree metrics
 
-Match inferred Tier-B calls to observed-parent truth by sample name, ignoring arbitrary slot order. Require both correct parent state and exact parent set for an exact configuration; an unresolved empty call is not exact. Count directed correct, missing and extra edges independently. Cohort labels are not substituted for individual truth.
+Match inferred released pedigree calls to observed-parent truth by sample name, ignoring arbitrary slot order. Require both correct parent state and exact parent set for an exact configuration; an unresolved empty call is not exact. Count directed correct, missing and extra edges independently. Cohort labels are not substituted for individual truth.
 
 Implementation: [evaluation/evaluate.py](../../haplotype_reconstruction/evaluation/evaluate.py).
 

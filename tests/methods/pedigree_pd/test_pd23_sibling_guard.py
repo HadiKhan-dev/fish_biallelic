@@ -298,7 +298,7 @@ def test_fixed_point_cascading_and_irreversible_withdrawals_and_apply_calls():
     calls_b = PedigreeCalls(state, parents, ("ok",) * 20)
     g_b, g_edges = guard.apply_calls(calls_b, edges, rec)
 
-    # Children 2, 4, 5 had a withheld edge -> unresolved in Tier B; child 7 keeps its call.
+    # Children 2, 4, 5 had a withheld edge -> unresolved in released calls; child 7 keeps its call.
     for c in (2, 4, 5):
         assert g_b.state[c] == UNRESOLVED and g_b.status[c] == guard.STATUS
     assert g_b.state[7] == M1
@@ -331,7 +331,7 @@ def test_apply_guard_views_relationship_basis_and_complete_invariance(family_rel
     # Craft a GuardRecord from rel_dec.guard:
     # - child 2: BOTH parents (0, 1) kept with relationship_basis='family' -> row gets 'family'
     # - child 3: parent 0 'family', parent 1 'pair_only' -> row gets 'pair_only' (requires EVERY parent to be 'family')
-    # - child 4: parent 1 WITHHELD -> child 4 cleared in tier_b_relationships, candidate list kept, complete untouched!
+    # - child 4: parent 1 WITHHELD -> child 4 cleared in relationships, candidate list kept, complete untouched!
     new_votes = []
     for v in rel_dec.guard.votes:
         p, c = v.family.parent, v.family.child
@@ -347,13 +347,13 @@ def test_apply_guard_views_relationship_basis_and_complete_invariance(family_rel
     custom_guard = replace(rel_dec.guard, votes=tuple(new_votes))
 
     guarded = views.apply_guard(pre_views, custom_guard)
-    assert guarded.tier_b_relationships[2].relationship_basis == "family"
-    assert guarded.tier_b_relationships[3].relationship_basis == "pair_only"
-    assert guarded.tier_b_relationships[5].relationship_basis == ""  # M0 has no released parent
-    assert guarded.tier_b_relationships[4].parent_state == UNRESOLVED
-    assert guarded.tier_b_relationships[4].inference_status == guard.STATUS
+    assert guarded.relationships[2].relationship_basis == "family"
+    assert guarded.relationships[3].relationship_basis == "pair_only"
+    assert guarded.relationships[5].relationship_basis == ""  # M0 has no released parent
+    assert guarded.relationships[4].parent_state == UNRESOLVED
+    assert guarded.relationships[4].inference_status == guard.STATUS
     # Candidate list retains the pre-guard candidates for child 4.
-    assert guarded.tier_b_candidate_sets[4].configuration_candidates == pre_views.tier_b_candidate_sets[4].configuration_candidates
+    assert guarded.candidate_sets[4].configuration_candidates == pre_views.candidate_sets[4].configuration_candidates
     # Complete view is unchanged by the guard.
     assert guarded.complete_relationships == pre_views.complete_relationships
 

@@ -279,9 +279,9 @@ Source: [`CHROMOSOME_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pa
 | 10 | `unidentified` | share of the painted length where a track is background or an unanchored class and none abstains (1). |
 | 11 | `abstained` | share of the painted length where a track abstains; the four shares sum to 1 (1). |
 
-## pedigree/tier_b_relationships.csv
+## pedigree/relationships.csv
 
-Source: [`TIER_B_RELATIONSHIPS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
+Source: [`RELATIONSHIPS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
 
 | Position | Column | Meaning and unit |
 |---|---|---|
@@ -297,9 +297,9 @@ Source: [`TIER_B_RELATIONSHIPS_COLUMNS`](../../haplotype_reconstruction/outputs/
 
 `parent_slot_basis` is inserted immediately after `parent2` when the typed view carries slot assignment: `unordered`, `single` or `none`. The slots do not imply sex.
 
-## pedigree/tier_b_partial_relationships.csv
+## pedigree/partial_relationships.csv
 
-Source: [`TIER_B_PARTIAL_RELATIONSHIPS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
+Source: [`PARTIAL_RELATIONSHIPS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
 
 | Position | Column | Meaning and unit |
 |---|---|---|
@@ -336,9 +336,9 @@ Source: [`COMPLETE_RELATIONSHIPS_COLUMNS`](../../haplotype_reconstruction/output
 
 `parent_slot_basis` is inserted immediately after `parent2` when the typed view carries slot assignment: `unordered`, `single` or `none`. The slots do not imply sex.
 
-## pedigree/tier_b_candidate_sets.csv
+## pedigree/candidate_sets.csv
 
-Source: [`TIER_B_CANDIDATE_SETS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
+Source: [`CANDIDATE_SETS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
 
 | Position | Column | Meaning and unit |
 |---|---|---|
@@ -356,8 +356,8 @@ Source: [`TIER_B_CANDIDATE_SETS_COLUMNS`](../../haplotype_reconstruction/outputs
 | 12 | `parent2_supported` | parent2 supported (1). |
 | 13 | `observed_parent_count_minimum` | observed parent count minimum (1). |
 | 14 | `observed_parent_count_maximum` | observed parent count maximum (1). |
-| 15 | `tier_b_final_state_call` | tier b final state call (1). |
-| 16 | `tier_b_release_evidence` | tier b release evidence (1). |
+| 15 | `final_state_call` | final state call (1). |
+| 16 | `release_evidence` | release evidence (1). |
 
 `parent_slot_basis` is inserted immediately after `parent2` when the typed view carries slot assignment: `unordered`, `single` or `none`. The slots do not imply sex.
 
@@ -378,9 +378,9 @@ Source: [`PARENT_STATE_CALLS_COLUMNS`](../../haplotype_reconstruction/outputs/re
 | 9 | `order_restricted` | the joint read restricted this child to the consensus birth order (1). |
 | 10 | `graph_direction_resolved_alternative` | graph direction resolved alternative (1). |
 | 11 | `selected_parent_role_probability` | selected parent role probability (1). |
-| 12 | `tier_b_state_call` | tier b state call (1). |
-| 13 | `tier_b_final_state_call` | tier b final state call (1). |
-| 14 | `tier_b_release_evidence` | tier b release evidence (1). |
+| 12 | `released_state_call` | released state call (1). |
+| 13 | `final_state_call` | final state call (1). |
+| 14 | `release_evidence` | release evidence (1). |
 
 ## pedigree/diagnostics.csv
 
@@ -457,17 +457,17 @@ Source: [`DIAGNOSTICS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/p
 | 67 | `scored_candidate_count2` | scored candidate count2 (1). |
 | 68 | `m2_candidate_screen_incomplete` | m2 candidate screen incomplete (1). |
 | 69 | `inference_status` | inference status (1). |
-| 70 | `tier_b_state_call` | tier b state call (1). |
-| 71 | `tier_b_exact_configuration` | tier b exact configuration (1). |
-| 72 | `tier_b_exact_pair` | tier b exact pair (1). |
-| 73 | `tier_b_parent1` | tier b parent1 (1). |
-| 74 | `tier_b_parent2` | tier b parent2 (1). |
+| 70 | `released_state_call` | released state call (1). |
+| 71 | `released_exact_configuration` | released exact configuration (1). |
+| 72 | `released_exact_pair` | released exact pair (1). |
+| 73 | `released_parent1` | released parent1 (1). |
+| 74 | `released_parent2` | released parent2 (1). |
 | 75 | `configuration_support_set` | number of ordered items in pedigree/cell_items.csv (count). |
 | 76 | `parent1_candidate_set` | number of ordered items in pedigree/cell_items.csv (count). |
 | 77 | `parent2_candidate_set` | number of ordered items in pedigree/cell_items.csv (count). |
 | 78 | `evidence_configuration_set` | number of ordered items in pedigree/cell_items.csv (count). |
-| 79 | `tier_b_final_state_call` | tier b final state call (1). |
-| 80 | `tier_b_release_evidence` | tier b release evidence (1). |
+| 79 | `final_state_call` | final state call (1). |
+| 80 | `release_evidence` | release evidence (1). |
 
 ## pedigree/call_explanations.csv
 
@@ -503,8 +503,8 @@ Source: [`CALL_EXPLANATIONS_COLUMNS`](../../haplotype_reconstruction/outputs/rep
 | 26 | `incomplete_m2_search` | incomplete m2 search (1). |
 | 27 | `graph_changed_local_configuration` | graph changed local configuration (1). |
 | 28 | `interpretation` | interpretation (1). |
-| 29 | `tier_b_final_state_call` | tier b final state call (1). |
-| 30 | `tier_b_release_evidence` | tier b release evidence (1). |
+| 29 | `final_state_call` | final state call (1). |
+| 30 | `release_evidence` | release evidence (1). |
 
 ## pedigree/alternative_explanations.csv
 

@@ -146,7 +146,7 @@ def search_diagnostics(
     reverse: bool = False,
 ) -> tuple[SearchDiagnosticView, ...]:
     """Screen ranks of the panel boundary and of the called parents (diagnostics, not a certificate
-    of search adequacy): ``called_parents`` int64 [N, 2] of the final Tier-B calls."""
+    of search adequacy): ``called_parents`` int64 [N, 2] of the final released calls."""
     records = []
     scores = panel.screen_scores
     capped = set(panel.capped_children)

@@ -7,6 +7,7 @@ import numpy as np
 from numba import prange
 
 from ...core.kernels import kernel
+from .forward import failure_arguments
 from .kernels.block_scores import OVERLOADS
 from .read_forward import (
     _apply_log_emission,
@@ -37,6 +38,9 @@ def _score_tile(
     pivot,
     excursion,
     branch,
+    failure_init,
+    failure_enter,
+    failure_exit,
     state_alt,
     child_gl,
     coefficient,
@@ -64,10 +68,19 @@ def _score_tile(
     states = state_alt.shape[0]
     bins = site_start.shape[1]
     classes = read_initial.shape[1]
-    full = np.empty((count, classes, states, states), dtype=np.float64)
+    max_layers = 1
+    for r in range(count):
+        m = resolved[start + r, 3]
+        if m == 2:
+            max_layers = 4
+            break
+        if m == 1 and max_layers < 2:
+            max_layers = 2
+    full = np.empty((count, max_layers, classes, states, states), dtype=np.float64)
     mix = np.empty((classes, states, states), dtype=np.float64)
-    work = np.empty((states, states), dtype=np.float64)
-    scratch = np.empty_like(work)
+    work = np.empty((max_layers, states, states), dtype=np.float64)
+    par_stay = np.empty((states, states), dtype=np.float64)
+    scratch = np.empty((states, states), dtype=np.float64)
     prefix = np.empty(states + 1, dtype=np.float64)
     suffix = np.empty(states + 1, dtype=np.float64)
     factor = np.empty(classes, dtype=np.float64)
@@ -77,8 +90,10 @@ def _score_tile(
     background_row = np.empty(states - 1, dtype=np.float64)
     for r in range(count):
         row = start + r
-        _initial_state(full[r], resolved[row, 0], resolved[row, 1], resolved[row, 2], resolved[row, 3], pi,
-                       null_frequency, read_initial)
+        _initial_state(
+            full[r], resolved[row, 0], resolved[row, 1], resolved[row, 2], resolved[row, 3], pi,
+            null_frequency, failure_init, read_initial,
+        )
         for block in range(n_blocks):
             scores[row, block] = 0.0
     for block in range(bins):
@@ -88,33 +103,48 @@ def _score_tile(
             if not alive[r]:
                 continue
             row = start + r
-            child, first_parent, second_parent, mode = resolved[row, 0], resolved[row, 1], resolved[row, 2], resolved[
-                row, 3]
-            first_source = first_parent if mode >= 1 else -1
-            second_source = second_parent if mode == 2 else -1
+            child, first_parent, second_parent, mode = (
+                resolved[row, 0], resolved[row, 1], resolved[row, 2], resolved[row, 3]
+            )
+            n1 = 2 if mode >= 1 else 1
+            n2 = 2 if mode == 2 else 1
+            layers = n1 * n2
             if block > 0:
-                advance_classes(full[r][:read_width[child, block]], scratch, child, first_parent, second_parent, mode,
-                                block - 1, stay, alpha, beta, row_arm, column_arm, pivot, excursion, branch,
-                                null_diagonal, null_off, null_frequency, prefix, suffix)
-            if count > 1 and first_source >= 0:
-                reuse = child == cached_child and first_source == cached_parent
+                advance_classes(
+                    full[r], read_width[child, block], par_stay, scratch, child, first_parent, second_parent, mode,
+                    block - 1, pi, stay, alpha, beta, row_arm, column_arm, pivot, excursion, branch,
+                    null_diagonal, null_off, null_frequency, failure_enter, failure_exit, prefix, suffix,
+                )
+            if count > 1 and mode >= 1:
+                reuse = child == cached_child and first_parent == cached_parent
                 stable_product = _bin_products(
                     work, child, first_parent, second_parent, mode, block, candidate_alt, state_alt, child_gl,
                     coefficient, site_index, site_start, site_stop, mismatch, common_products, first_cached_child,
                     background_row, reuse,
                 )
-                cached_child, cached_parent = (child, first_source) if stable_product else (-1, -1)
+                cached_child, cached_parent = (child, first_parent) if stable_product else (-1, -1)
             else:
-                stable_product = _bin_products(work, child, first_parent, second_parent, mode, block, candidate_alt,
-                                               state_alt, child_gl, coefficient, site_index, site_start, site_stop,
-                                               mismatch, common_products, first_cached_child)
-            carry_bin(full[r], mix, factor, column, child, block, first_source, second_source, candidate_alt,
-                      state_alt, child_gl, site_index, site_start, site_stop, read_offset, read_reset, read_width,
-                      read_operator, read_ratio_table, class_cache, child - first_cached_child, moved)
+                stable_product = _bin_products(
+                    work, child, first_parent, second_parent, mode, block, candidate_alt,
+                    state_alt, child_gl, coefficient, site_index, site_start, site_stop,
+                    mismatch, common_products, first_cached_child,
+                )
+            if classes > 1:
+                for z1 in range(n1):
+                    f_src = first_parent if (mode >= 1 and z1 == 0) else -1
+                    for z2 in range(n2):
+                        s_src = second_parent if (mode == 2 and z2 == 0) else -1
+                        carry_bin(
+                            full[r, z1 * n2 + z2], mix, factor, column, child, block, f_src, s_src, candidate_alt,
+                            state_alt, child_gl, site_index, site_start, site_stop, read_offset, read_reset,
+                            read_width, read_operator, read_ratio_table, class_cache, child - first_cached_child,
+                            moved,
+                        )
+            w_next = read_width[child, block + 1]
             if stable_product:
-                increment = _apply_probability_emission(full[r][:read_width[child, block + 1]], work)
+                increment = _apply_probability_emission(full[r], work, layers, w_next)
             else:
-                increment = _apply_log_emission(full[r][:read_width[child, block + 1]], work)
+                increment = _apply_log_emission(full[r], work, layers, w_next)
             if np.isfinite(increment):
                 scores[row, target] += increment
             else:
@@ -124,11 +154,13 @@ def _score_tile(
 
 
 @kernel(overloads=OVERLOADS["read_block_forward.score_block_rows"], cache=True, parallel=True, nogil=True)
-def score_block_rows(rows, tiles, threads, child_cost, block_of_bin, n_blocks, available, pi, candidate_alt, stay, alpha, beta,
-                     row_arm, column_arm, pivot, excursion, branch, state_alt, child_gl, coefficient,
-                     site_index, site_start, site_stop, null_diagonal, null_off, null_frequency, mismatch,
-                     read_offset, read_initial, read_reset, read_width, read_operator, read_ratio_table,
-                     class_cache=None, first_child=0, common_products=None):
+def score_block_rows(
+    rows, tiles, threads, child_cost, block_of_bin, n_blocks, available, pi, candidate_alt, stay, alpha, beta,
+    row_arm, column_arm, pivot, excursion, branch, failure_init, failure_enter, failure_exit, state_alt, child_gl,
+    coefficient, site_index, site_start, site_stop, null_diagonal, null_off, null_frequency, mismatch,
+    read_offset, read_initial, read_reset, read_width, read_operator, read_ratio_table,
+    class_cache=None, first_child=0, common_products=None,
+):
     """[R, H] block contributions; unavailable parental slots follow the original raw M1/M0 fallback.
     ``tiles``: row offsets of the tiles scored together (_score_tile; any grouping gives the same values: rows of
     one child share the class transfers). ``class_cache``: class_transfers of the rows' children from
@@ -155,11 +187,13 @@ def score_block_rows(rows, tiles, threads, child_cost, block_of_bin, n_blocks, a
     for group in prange(len(offsets) - 1):
         for cell in range(offsets[group], offsets[group + 1]):
             tile = units[cell]
-            _score_tile(resolved, tiles[tile], tiles[tile + 1], block_of_bin, n_blocks, pi, candidate_alt, stay, alpha,
-                        beta, row_arm, column_arm, pivot, excursion, branch, state_alt, child_gl, coefficient,
-                        site_index, site_start, site_stop, null_diagonal, null_off, null_frequency, mismatch,
-                        common_products, first_child, read_offset, read_initial, read_reset, read_width, read_operator,
-                        read_ratio_table, class_cache, output)
+            _score_tile(
+                resolved, tiles[tile], tiles[tile + 1], block_of_bin, n_blocks, pi, candidate_alt, stay, alpha,
+                beta, row_arm, column_arm, pivot, excursion, branch, failure_init, failure_enter, failure_exit,
+                state_alt, child_gl, coefficient, site_index, site_start, site_stop, null_diagonal, null_off,
+                null_frequency, mismatch, common_products, first_child, read_offset, read_initial, read_reset,
+                read_width, read_operator, read_ratio_table, class_cache, output,
+            )
     return output
 
 
@@ -187,6 +221,11 @@ def row_tiles(children: np.ndarray, threads: int, largest: int = TILE_ROWS) -> n
         size //= 2
 
 
+def tile_limit(n_states: int, n_classes: int) -> int:
+    """Cap tile width so a 4-layer [count, 4, C, S, S] float64 tile workspace stays L2-resident (<= 1 MiB) at K=30."""
+    return max(1, min(TILE_ROWS, (1 << 20) // (8 * 4 * max(1, n_classes) * max(1, n_states) ** 2)))
+
+
 def row_chunk(threads: int) -> int:
     # Reclaim CPUs between calls. Each call has enough rows for several
     # tiles per thread, and at least 512 on narrow teams to amortise dispatch.
@@ -211,11 +250,13 @@ def component_block_scores(projection, terms, rows, block_of_bin, n_blocks, clai
     rows[swap, 2] = -1
     rows, inverse = np.unique(rows, axis=0, return_inverse=True)
     inverse = inverse.reshape(-1)
-    arguments = (np.array(available, copy=True), projection.pi, projection.candidate_alt, projection.stay,
-                 projection.alpha, projection.beta, projection.row_arm, projection.column_arm, projection.pivot,
-                 projection.excursion, projection.branch, projection.state_alt, terms.gl, terms.coefficient,
-                 terms.site_index, terms.site_start, terms.site_stop, terms.null_diagonal,
-                 terms.null_off, terms.null_frequency, terms.mismatch, *read_arguments(terms))
+    arguments = (
+        np.array(available, copy=True), projection.pi, projection.candidate_alt, projection.stay,
+        projection.alpha, projection.beta, projection.row_arm, projection.column_arm, projection.pivot,
+        projection.excursion, projection.branch, *failure_arguments(projection), projection.state_alt, terms.gl,
+        terms.coefficient, terms.site_index, terms.site_start, terms.site_stop, terms.null_diagonal,
+        terms.null_off, terms.null_frequency, terms.mismatch, *read_arguments(terms),
+    )
     output = np.empty((len(rows), n_blocks))
     children, batch = terms.gl.shape[0], terms.trio_batch
     child_cost = chain_work(terms.site_start, terms.site_stop, terms.read_width)
@@ -238,7 +279,7 @@ def component_block_scores(projection, terms, rows, block_of_bin, n_blocks, clai
             if cache is None:
                 tiles = np.arange(len(chosen) + 1, dtype=np.int64)
             else:
-                tiles = row_tiles(chosen[:, 0], threads)
+                tiles = row_tiles(chosen[:, 0], threads, tile_limit(projection.n_states, terms.n_classes))
             output[chunk] = score_block_rows(
                 chosen, tiles, threads, child_cost, block_of_bin, n_blocks, *arguments, cache, child_start, products
             )

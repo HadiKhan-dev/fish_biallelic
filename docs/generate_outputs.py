@@ -131,10 +131,10 @@ def render() -> str:
                 raise ValueError(f"{key}: {name} has no documented meaning")
             out.append(f"| {position} | `{name}` | {meaning.replace('|', '&#124;')} |")
         if path.stem == "pedigree" and constant in (
-            "TIER_B_RELATIONSHIPS_COLUMNS",
-            "TIER_B_PARTIAL_RELATIONSHIPS_COLUMNS",
+            "RELATIONSHIPS_COLUMNS",
+            "PARTIAL_RELATIONSHIPS_COLUMNS",
             "COMPLETE_RELATIONSHIPS_COLUMNS",
-            "TIER_B_CANDIDATE_SETS_COLUMNS",
+            "CANDIDATE_SETS_COLUMNS",
         ):
             out += [
                 "",

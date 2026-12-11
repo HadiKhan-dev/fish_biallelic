@@ -123,7 +123,7 @@ def pedigree_scores(
 
 
 def decide(scores: GenomeScores, parameters: PedigreeParameters):
-    """Run the full-data fit, resampling, support and Tier B release on one process in plan order."""
+    """Run the full-data fit, resampling, support and pedigree release on one process in plan order."""
     from haplotype_reconstruction.science.pedigree import resampling, run
 
     state = run.start_full_fit(scores, parameters)
@@ -262,7 +262,7 @@ def release_selection(alternatives, local_rows: dict[int, int], graph_rows: dict
 
 
 def passing_evidence(selection, alternatives, **overrides):
-    """ChildEvidence in which every support passes every tier (1.0), 10 informative units, every edge oriented
+    """ChildEvidence in which every support passes every release cutoff (1.0), 10 informative units, every edge oriented
     and every M0 prior agreeing; ``overrides`` replace fields (arrays copied in)."""
     from haplotype_reconstruction.contracts.pedigree import ChildEvidence
 

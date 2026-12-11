@@ -469,7 +469,7 @@ With the earlier decoder, the same 30 ONT samples had 0.05280% genotype error in
 simulation and 0.00579% in the pure ONT control. Chromosomes 8 and 20 accounted for 87.1% of the mixed ONT
 errors in that comparison. On the saved mixed inputs, replay with the destination-aware decoder gave
 0.09390% genotype error in fine painting and 0.10685% in the reference repaint for the ONT samples.
-The mixed replay released 92 of 98 true Tier B parent edges and had zero false parent edges, including
+The mixed replay released 92 of 98 true parent edges and had zero false parent edges, including
 partial calls.
 
 At clean calls with qAF ≥ 0.999, the saved simulations recorded 623 label errors in `seed`
@@ -639,8 +639,8 @@ turning reference-homologue reads into ALT reads at heterozygous sites only, whi
 symmetric read error) does not represent. Under the simulator's physical reference mapping loss (the realistic
 presets), the corrected model changed genotype errors by +0.07 % (short-read f3) and +0.18 % (a TroMau-like short-read
 design) under their own calibration (+0.15 % and +0.51 % at a fixed divisor of 4), with fewer long phase switches
-and set-aligned errors, and removed 31 % of the genotype errors of the realistic long-read design; Tier B edges were
-identical in all of them. The bc8, hsrand and std results stayed close to the D5 baseline. All released Tier B
+and set-aligned errors, and removed 31 % of the genotype errors of the realistic long-read design; released pedigree edges were
+identical in all of them. The bc8, hsrand and std results stayed close to the D5 baseline. All released pedigree
 edges matched truth. Famhs 2.5x went from 94 to 93 of 98 true edges. The release withheld G0_B → F1_2 when its
 bootstrap fraction fell from 0.709 to 0.671, crossing the 0.70 cutoff. The true pair remained the local winner and
 leave-one-block-out passed with 14 of 15 replicates. The prototype that corrected only the visible matrices also

@@ -13,6 +13,7 @@ import numpy as np
 
 from ...contracts.pedigree import (
     NO_PARENT,
+    ConfigurationCalls,
     CountRelease,
     Decision,
     GuardRecord,
@@ -21,7 +22,6 @@ from ...contracts.pedigree import (
     PedigreeCalls,
     PedigreeReportInputs,
     PedigreeViews,
-    TierCalls,
 )
 from ...core.errors import InvariantError
 from . import slots, views
@@ -35,16 +35,18 @@ __all__ = [
 ]
 
 
-def calls(tier: TierCalls, rows: np.ndarray, orientation: slots.ParentOrientation | None = None) -> PedigreeCalls:
+def calls(
+    selected: ConfigurationCalls, rows: np.ndarray, orientation: slots.ParentOrientation | None = None
+) -> PedigreeCalls:
     """Materialize int8[N] states and int64[N,2] parents, optionally ordering slots."""
-    parents = np.full((len(tier.state), 2), NO_PARENT, dtype=np.int64)
-    for child, row in enumerate(tier.row):
+    parents = np.full((len(selected.state), 2), NO_PARENT, dtype=np.int64)
+    for child, row in enumerate(selected.row):
         if row >= 0:
             named = [int(parent) for parent in rows[row, 1:] if parent >= 0]
             parents[child, : len(named)] = named
     if orientation is not None:
         parents = orientation.orient(parents)[0]
-    return PedigreeCalls(tier.state.copy(), parents, tier.status)
+    return PedigreeCalls(selected.state.copy(), parents, selected.status)
 
 
 def edges(
