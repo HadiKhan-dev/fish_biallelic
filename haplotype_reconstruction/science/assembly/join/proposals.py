@@ -36,16 +36,19 @@ from haplotype_reconstruction.core.kernels import kernel
 
 from .. import orders as tie_rules
 from ..parameters import NOVELTY_TOLERANCE, SWAP_PASSES
-from .emissions import pair_index
+from .emissions import as_penalties, pair_index
 from .kernels import overloads_for
 from .objective import max_range
 
 
 @kernel(overloads=overloads_for(__name__, "prefix_scores"), cache=True, parallel=True, nogil=True)
-def prefix_scores(flat, block_start, block_haps, block_bins, local, candidates, order, common_prefix, penalty, samples):
+def prefix_scores(
+    flat, block_start, block_haps, block_bins, block_offsets, local, candidates, order, common_prefix, penalties, samples
+):
     """Per-sample scores of the candidates in ``order`` (one strand on the candidate, the other
     on a panel path or the candidate), the DP rows of a shared prefix reused; emissions: an
-    EmissionLayout's arrays."""
+    EmissionLayout's arrays; ``block_offsets``: int64[B] first bin of each block; ``penalties``:
+    float64[T] per-edge switch penalties."""
     m, blocks = candidates.shape
     k = len(local)
     result = np.empty((samples, m))
@@ -75,8 +78,9 @@ def prefix_scores(flat, block_start, block_haps, block_bins, local, candidates, 
                 dp = prefix_dp[b + 1]
                 dp[:] = prefix_dp[b]
                 started = starts[b]
+                t0 = block_offsets[b]
                 for site in range(bins):
-                    switch_base = max_range(dp, 0, k + 1, -np.inf) - penalty
+                    switch_base = max_range(dp, 0, k + 1, -np.inf) - penalties[t0 + site] if started else 0.0
                     for mate in range(k + 1):
                         e = flat[row + mate_offsets[b, c, mate] + site]
                         dp[mate] = (max(dp[mate], switch_base) if started else 0.0) + e
@@ -102,7 +106,7 @@ def prepare_candidate_scores(layout, candidates):
 
 
 @kernel(overloads=overloads_for(__name__, "block_restart_scores"), cache=True, parallel=True, nogil=True)
-def block_restart_scores(flat, block_start, block_haps, block_bins, local, penalty, samples):
+def block_restart_scores(flat, block_start, block_haps, block_bins, block_offsets, local, penalties, samples):
     """W[s, b, r]: prefix_scores' recursion over block b alone for candidate row r, started
     afresh at the block's first bin (-inf for rows a block does not have).
 
@@ -119,13 +123,14 @@ def block_restart_scores(flat, block_start, block_haps, block_bins, local, penal
         b = task % blocks
         haps, bins = block_haps[b], block_bins[b]
         dp = np.empty(k + 1)
+        t0 = block_offsets[b]
         for c in range(haps):
             if bins == 0:
                 result[sample, b, c] = 0.0
                 continue
             row = block_start[b] + sample * (haps * (haps + 1) // 2) * bins
             for site in range(bins):
-                switch_base = max_range(dp, 0, k + 1, -np.inf) - penalty if site else 0.0
+                switch_base = max_range(dp, 0, k + 1, -np.inf) - penalties[t0 + site] if site else 0.0
                 for mate in range(k + 1):
                     partner = local[mate, b] if mate < k else c
                     e = flat[row + pair_index(c, partner) * bins + site]
@@ -162,7 +167,9 @@ def candidate_novelty(local, candidates, penalty, panel_scores, eligible, *, wor
     value equals the all-candidate computation. Returns (novelty, candidates scored exactly)."""
     layout, order, _ = workspace
     samples = layout.samples
-    restart = block_restart_scores(*layout.arrays(), local, float(penalty), samples)
+    penalties = as_penalties(penalty, layout.total_bins)
+    offsets = np.ascontiguousarray(layout.offsets[:-1], dtype=np.int64)
+    restart = block_restart_scores(*layout.arrays(), offsets, local, penalties, samples)
     margin = panel_scores - NOVELTY_TOLERANCE * (1.0 + np.abs(panel_scores))
     possible = _possibly_novel(restart, candidates, margin) & eligible
     novelty = np.zeros(len(candidates))
@@ -174,7 +181,9 @@ def candidate_novelty(local, candidates, penalty, panel_scores, eligible, *, wor
     if len(chosen) > 1:
         equal = paths[1:] == paths[:-1]
         common[1:] = np.where(equal.all(axis=1), paths.shape[1], np.argmin(equal, axis=1))
-    scores = prefix_scores(*layout.arrays(), local, paths, np.arange(len(chosen)), common, float(penalty), samples)
+    scores = prefix_scores(
+        *layout.arrays(), offsets, local, paths, np.arange(len(chosen)), common, penalties, samples
+    )
     novelty[chosen] = np.maximum(scores - panel_scores[:, None], 0.0).sum(axis=0)
     return novelty, len(chosen)
 

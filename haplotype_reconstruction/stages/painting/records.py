@@ -83,7 +83,7 @@ def derivation(
 
 def reference_key(parameters: PaintingParameters) -> str:
     """No second product when fine and reference grids coincide."""
-    return PAINTING if parameters.snps_per_bin == parameters.reference_snps_per_bin else REFERENCE
+    return PAINTING if parameters.reference_grid else REFERENCE
 
 
 def reference_derivation(fine_identity: str, *, numerical_policy: NumericalPolicy | None = None) -> str:

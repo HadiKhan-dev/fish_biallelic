@@ -103,7 +103,7 @@ panels are built in batches within it and a commitment beyond it is an error.
 Discovery can leave two recombinant rows in one block. A panel assembled from whole prepared rows then has the
 two founders' tails exchanged from a site inside that block, and samples that carry a founder straight through pay
 a switch there. Site exchange gives the objective F a way to fit those tails. It runs after the diplotype exchange
-when a component has at least two founders and more than ten objective sites.
+when a component has at least two founders and at least two objective sites (`offers_site_exchange`).
 
 For founder rows a < b and a component site t, the trial keeps both paths before t and exchanges them from t on.
 For an interior cut, append two literal splices to the containing block. Each takes its own prepared row before
@@ -114,21 +114,25 @@ therefore follow the donor. The final product records the source and donor row I
 order. In later blocks the paths swap prepared rows. A cut at a block boundary swaps paths starting with that
 block and adds zero rows.
 
-The exchange record uses schema 4. Assembly records written by 4.27 are recomputed in 4.28 because their
-exchange schema is unsupported.
+The exchange record uses schema 5.
 
-Price all founder pairs at cuts spaced ten objective sites apart, using discovery's bin size. Backward and forward
-max-plus passes join the best suffix and prefix scores at each cut. They use the refinement window's float32 gap
-costs and float64 log emissions. Swapping the two founder labels in the suffix message prices the same coded
-panel as the built trial. Only states containing exactly one of the two labels change, including the two
-homozygotes. Each row's best three partners suffice to find the best state that avoids both labels.
+Price all founder pairs on a symmetric Morgan-capped coarse grid (`site_exchange_coarse_grid`): cuts march
+symmetrically inward from both ends of the objective sites so every step between consecutive coarse cuts (and at
+both tails) spans at most `SITE_EXCHANGE_MAX_COARSE_MORGANS` (`0.00025` M = `0.025` cM) and at most
+`SITE_EXCHANGE_MAX_COARSE_SITES` (`25`) objective sites, falling back to single-site resolution wherever adjacent
+objective sites are further apart than `0.025` cM (exact chromosome-mirror symmetric and 0/1 REF/ALT invariant).
+Backward and forward max-plus passes join the best suffix and prefix scores at each cut. They use the refinement
+window's float32 gap costs and float64 log emissions. Swapping the two founder labels in the suffix message prices
+the same coded panel as the built trial. Only states containing exactly one of the two labels change, including
+the two homozygotes. Each row's best three partners suffice to find the best state that avoids both labels.
 
 For each pair, group adjacent coarse cuts whose cohort gain and gain without the strongest sample both exceed
 the acceptance quantum. Check eligibility before forming the groups. Retained release families with panels
 exclude cuts strictly inside their site spans. Their first site and the boundary after their last site remain
 eligible. Equal-F families allow cuts. An interior cut also needs two free prepared-row slots. An ineligible
 objective site splits a passing group. For each eligible run of passing cuts, take the highest-gain coarse cut
-(earliest on ties) and price eligible sites in its run within ten objective sites on either side. Keep the
+(earliest on ties) and price eligible sites in its run inside its exact adjacent coarse-grid bracket
+`[prev_coarse, next_coarse]` (inclusive, bounded by `[1, M - 1]` at the component ends). Keep the
 highest-gain site passing both comparisons. Offer up to 2K candidates in decreasing priced gain, breaking ties
 by a, b and t.
 

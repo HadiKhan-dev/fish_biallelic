@@ -13,7 +13,7 @@ so a sample uninformative somewhere would have an arbitrary state there.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import numba
 import numpy as np
@@ -23,7 +23,10 @@ from numba.typed import List
 from haplotype_reconstruction.contracts.panels import FounderComponent
 from haplotype_reconstruction.core.kernels import kernel
 
-from ..linker.proxies import proxy_from_usable
+from ..linker.proxies import DEFAULT_COLDSPOT_CAP, DEFAULT_ENDPOINT_ANCHORS, proxy_from_usable
+
+if TYPE_CHECKING:
+    from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 
 INSUFFICIENT_JOINT_SAMPLES = "insufficient_joint_informative_samples"
 
@@ -41,13 +44,33 @@ def component_sites(component: FounderComponent, prepared) -> tuple[np.ndarray, 
     return sites, usable
 
 
-def informative_sites(component: FounderComponent, prepared, max_sites: int, usable_mask=None) -> np.ndarray:
+def informative_sites(
+    component: FounderComponent,
+    prepared,
+    max_sites: int,
+    usable_mask=None,
+    *,
+    genetic_map: ChromosomeGeneticMap | None = None,
+    endpoint_anchors: int = DEFAULT_ENDPOINT_ANCHORS,
+    coldspot_cap: int = DEFAULT_COLDSPOT_CAP,
+) -> np.ndarray:
     """Contig site indices (int64, ascending) at which a sample counts as informative for the
     component: its usable linking-proxy sites."""
     sites, usable = component_sites(component, prepared)
     if usable_mask is not None:
         usable &= usable_mask
-    proxy = proxy_from_usable(usable, max_sites)
+    positions = None
+    if genetic_map is not None:
+        panels = prepared[component.start : component.stop]
+        positions = np.concatenate([panel.positions for panel in panels])
+    proxy = proxy_from_usable(
+        usable,
+        max_sites,
+        positions=positions,
+        genetic_map=genetic_map,
+        endpoint_anchors=endpoint_anchors,
+        coldspot_cap=coldspot_cap,
+    )
     return np.ascontiguousarray(sites[proxy[usable[proxy]]])
 
 
@@ -77,12 +100,32 @@ def _informative_samples(neutral, site_sets):
     return result
 
 
-def informative_masks(components, prepared, neutral: np.ndarray, max_sites: int, *, usable_masks=None) -> np.ndarray:
+def informative_masks(
+    components,
+    prepared,
+    neutral: np.ndarray,
+    max_sites: int,
+    *,
+    usable_masks=None,
+    genetic_map: ChromosomeGeneticMap | None = None,
+    endpoint_anchors: int = DEFAULT_ENDPOINT_ANCHORS,
+    coldspot_cap: int = DEFAULT_COLDSPOT_CAP,
+) -> np.ndarray:
     """bool[n, N] informative samples of every component (float64 neutral evidence)."""
     site_sets = List.empty_list(numba.types.int64[::1])
     for index, component in enumerate(components):
         shared = None if usable_masks is None else usable_masks[index]
-        site_sets.append(informative_sites(component, prepared, max_sites, shared))
+        site_sets.append(
+            informative_sites(
+                component,
+                prepared,
+                max_sites,
+                shared,
+                genetic_map=genetic_map,
+                endpoint_anchors=endpoint_anchors,
+                coldspot_cap=coldspot_cap,
+            )
+        )
     return _informative_samples(neutral, site_sets)
 
 
@@ -133,12 +176,30 @@ def symmetric_ranges(breaks, batch_size: int) -> list:
 
 
 def partition(
-    components, prepared, neutral, *, batch_size: int, min_informative: int, max_sites: int, masks=None
+    components,
+    prepared,
+    neutral,
+    *,
+    batch_size: int,
+    min_informative: int,
+    max_sites: int,
+    masks=None,
+    genetic_map: ChromosomeGeneticMap | None = None,
+    endpoint_anchors: int = DEFAULT_ENDPOINT_ANCHORS,
+    coldspot_cap: int = DEFAULT_COLDSPOT_CAP,
 ) -> LevelPartition:
     """Mark phase breaks and cut the components into batches (see the module docstring)."""
     components = list(components)
     if masks is None:
-        masks = informative_masks(components, prepared, neutral, max_sites)
+        masks = informative_masks(
+            components,
+            prepared,
+            neutral,
+            max_sites,
+            genetic_map=genetic_map,
+            endpoint_anchors=endpoint_anchors,
+            coldspot_cap=coldspot_cap,
+        )
     joint: np.ndarray = np.zeros(max(0, len(components) - 1), dtype=np.int64)
     for boundary in range(len(components) - 1):
         left, right = components[boundary], components[boundary + 1]

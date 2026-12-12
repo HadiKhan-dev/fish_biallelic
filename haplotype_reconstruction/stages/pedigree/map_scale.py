@@ -188,7 +188,8 @@ def _component_inputs(store, manifest, contig_index, contig, rows, threads, *,
             sites.append(reads_science.FrameSites(
                 contig_index, np.asarray(comp.states.positions), np.asarray(comp.states.alt_probability()),
                 np.asarray(comp.states.background_frequency), np.asarray(comp.bins.starts, dtype=np.int64),
-                np.asarray(comp.bins.stops, dtype=np.int64), int(comp.states.n_states)))
+                np.asarray(comp.bins.stops, dtype=np.int64), int(comp.states.n_states),
+                window_index=np.asarray(comp.bins.window_index, dtype=np.int64)))
             out.append(frames_science.component_input(
                 contig_index, comp.bins.centers, comp.local_keys, comp.eligible, comp.classes, comp.status,
                 int(comp.states.n_classes), int(comp.states.n_states), None, rows))

@@ -431,3 +431,124 @@ def test_calibrate_preserves_polarity_prevents_inflation_and_is_swap_equivariant
         calls = np.where(cal >= level, 1, np.where(1.0 - cal >= level, 0, -1))
         calls_sw = np.where(1.0 - cal_sw >= level, 1, np.where(cal_sw >= level, 0, -1))
         np.testing.assert_array_equal(calls_sw, calls)
+
+
+@pytest.mark.parametrize("binned", [False, True])
+def test_six_row_permutation_invariance_and_swap_equivariance_with_ties(binned):
+    """Whole-block AND binned calibration (assign_states -> block_terms -> fit_calibration -> calibrate)
+    are strictly row-permutation invariant and 0/1 REF/ALT swap equivariant on a 6-row panel containing
+    complementary rows, tied diploid pairs, undetermined cells, contamination, and failed sites."""
+    rng = np.random.default_rng(44060 if binned else 44061)
+    k, samples, sites = 6, 80, 60
+    base_rows = rng.integers(0, 2, size=(k, sites), dtype=np.int64)
+    # Build exact ties:
+    # - Rows 0 & 1 are complements (0/1 swap == row swap!),
+    # - Rows 2 & 3 agree on sites 12..sites-1 and form tied pairs (2, 4) vs (3, 5) on shared genotypes,
+    # - Rows 4 & 5 agree on sites 0..35 (creating multi-bin ties on the first half and switches on the second half).
+    base_rows[1] = 1 - base_rows[0]
+    base_rows[3, 12:] = base_rows[2, 12:]
+    base_rows[5, :36] = base_rows[4, :36]
+    # Ensure rows 2/3 & 4/5 also create exact pair ties on whole-block genotypes for a subset of samples.
+    base_rows[3, :12] = base_rows[2, :12]
+
+    genotypes = np.empty((samples, sites), dtype=np.int64)
+    for s in range(samples):
+        if s < 20:
+            # Exact pair tie between (2, 4) and (3, 4) (plus (2, 5)/(3, 5) on first half)
+            a, b = 2, 4
+            genotypes[s] = base_rows[a] + base_rows[b]
+        elif s < 35:
+            # Complementary symmetry pair (0, 1) -> always het!
+            genotypes[s] = base_rows[0] + base_rows[1]
+        elif s < 50:
+            # Recombinant sample switching at midpoint from (0, 2) to (0, 4)
+            mid = sites // 2
+            genotypes[s, :mid] = base_rows[0, :mid] + base_rows[2, :mid]
+            genotypes[s, mid:] = base_rows[0, mid:] + base_rows[4, mid:]
+        elif s < 65:
+            # Single known + cohort copy (exercises single-row category ties between 2 & 3)
+            genotypes[s] = base_rows[2] + (rng.random(sites) < 0.5).astype(np.int64)
+        else:
+            # General pairs across all 6 rows
+            a, b = s % k, (s + 2) % k
+            genotypes[s] = base_rows[a] + base_rows[b]
+
+    # Inject 4% carrier contamination and 5% failed sites plus 10% missingness.
+    contam = rng.random((samples, sites)) < 0.04
+    genotypes = np.where(contam, (genotypes + rng.integers(1, 3, size=(samples, sites))) % 3, genotypes)
+    failed = rng.random(sites) < 0.05
+    genotypes[:, failed] = rng.integers(0, 3, size=(samples, int(failed.sum())))
+
+    likelihoods = _reads(genotypes, 6, rng)
+    observed = rng.random((samples, sites)) >= 0.10
+    likelihoods[~observed] = 1.0 / 3.0
+    cohort = np.stack(
+        [rng.uniform(0.10, 0.45, (samples, sites)), rng.uniform(0.10, 0.45, (samples, sites))],
+        axis=-1,
+    )
+    stored = np.where(base_rows == 1, 0.99, 0.01)
+    # Add undetermined P == 0.5 cells to exercise both-known, one-known, and both-undet branches.
+    stored[0, 3:7] = 0.5
+    stored[1, 3:7] = 0.5
+    stored[4, 20:24] = 0.5
+
+    morgans = np.linspace(0.0, 0.008, sites, dtype=np.float64) if binned else None
+    logl = np.log(np.clip(likelihoods, 1e-300, None))
+    rows_map, _ = map_rows(stored)
+    entry = unknown_entry_cost(k, 0.03)
+
+    f_ref, s_ref, p_ref, _ = assign_states(logl, cohort, rows_map, entry, morgans=morgans)
+    terms_ref = block_terms(likelihoods, observed, cohort, stored, 0.03, TIE, morgans=morgans)
+    fit_ref = fit_calibration(*pooled_terms([terms_ref]))
+    cal_ref = calibrate(stored, terms_ref.site_llr, terms_ref.site_frequency, fit_ref)
+    assert terms_ref.heldout.sum() > 0.0
+
+    # Verify across 10 diverse permutations of the 6 rows (including full reversal).
+    perms = [np.arange(k - 1, -1, -1, dtype=np.int64)] + [rng.permutation(k).astype(np.int64) for _ in range(9)]
+    for perm in perms:
+        inv_perm = np.argsort(perm)
+        inv_ext = np.append(inv_perm, k)
+        fp, sp, pp, _ = assign_states(logl, cohort, rows_map[perm], entry, morgans=morgans)
+        mapped_a = np.minimum(inv_ext[f_ref], inv_ext[s_ref])
+        mapped_b = np.maximum(inv_ext[f_ref], inv_ext[s_ref])
+        np.testing.assert_array_equal(fp, mapped_a)
+        np.testing.assert_array_equal(sp, mapped_b)
+        np.testing.assert_allclose(pp, p_ref, rtol=1e-9, atol=1e-10)
+
+        terms_p = block_terms(likelihoods, observed, cohort, stored[perm], 0.03, TIE, morgans=morgans)
+        # Integer held-out bin counts must be exact under any row permutation.
+        np.testing.assert_array_equal(terms_p.heldout, terms_ref.heldout)
+        np.testing.assert_allclose(terms_p.site_llr, terms_ref.site_llr, rtol=1e-9, atol=1e-10)
+        fit_p = fit_calibration(*pooled_terms([terms_p]))
+        np.testing.assert_allclose(fit_p.map_logit, fit_ref.map_logit, rtol=1e-9, atol=1e-10)
+        np.testing.assert_allclose(fit_p.failure_rate, fit_ref.failure_rate, rtol=1e-9, atol=1e-10)
+        cal_p = calibrate(stored[perm], terms_p.site_llr, terms_p.site_frequency, fit_p)
+        np.testing.assert_allclose(cal_p[inv_perm], cal_ref, rtol=1e-9, atol=1e-10)
+
+    # Strict 0/1 REF/ALT swap equivariance on the exact same tied 6-row fixture.
+    rows_sw, _ = map_rows(1.0 - stored)
+    f_sw, s_sw, p_sw, _ = assign_states(
+        np.ascontiguousarray(logl[..., ::-1]),
+        np.ascontiguousarray(cohort[..., ::-1]),
+        rows_sw,
+        entry,
+        morgans=morgans,
+    )
+    np.testing.assert_array_equal(f_sw, f_ref)
+    np.testing.assert_array_equal(s_sw, s_ref)
+    np.testing.assert_allclose(p_sw, p_ref, rtol=1e-9, atol=1e-10)
+
+    terms_sw = block_terms(
+        np.ascontiguousarray(likelihoods[..., ::-1]),
+        observed,
+        np.ascontiguousarray(cohort[..., ::-1]),
+        1.0 - stored,
+        0.03,
+        TIE,
+        morgans=morgans,
+    )
+    np.testing.assert_array_equal(terms_sw.heldout, terms_ref.heldout)
+    np.testing.assert_allclose(terms_sw.site_llr, terms_ref.site_llr, rtol=1e-9, atol=1e-10)
+    fit_sw = fit_calibration(*pooled_terms([terms_sw]))
+    cal_sw = calibrate(1.0 - stored, terms_sw.site_llr, terms_sw.site_frequency, fit_sw)
+    np.testing.assert_allclose(1.0 - cal_sw, cal_ref, rtol=1e-9, atol=1e-10)

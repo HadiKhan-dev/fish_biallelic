@@ -34,12 +34,46 @@ class FamilyParameters:
             ),
         },
     )
-    family_site_step: int = field(
-        default=20,
+    coldspot_plateau_cap: int = field(
+        default=16,
         metadata={
             "provenance": (
-                "Stride through eligible family sites (sites); thins the family likelihood "
-                "evidence."
+                "Maximum sites kept symmetrically from any contiguous zero-Morgan plateau (ΔM = 0) on a contig "
+                "with a supplied genetic map, and minimum per-contig site floor before the contig cap (sites; "
+                "Wave 0B H6 check: bounds a 20 Mb / 100k-SNP coldspot to <= 16 sites and preserves 103 true "
+                "parents where unbudgeted thinning loses 28)."
+            ),
+        },
+    )
+    sites_per_morgan: float = field(
+        default=2000.0,
+        metadata={
+            "provenance": (
+                "Target family-site density per Morgan of a contig's working genetic span (sites/Morgan; 20 "
+                "sites/cM). Matches the map-free 10 kb spacing floor seamlessly at 5 cM/Mb (100 sites/Mb); "
+                "selected in the Wave 0B H6 sweep across standing and sparse crosses without dense-WGS runtime "
+                "inflation."
+            ),
+        },
+    )
+    max_contig_sites: int = field(
+        default=10_000,
+        metadata={
+            "provenance": (
+                "Maximum family sites retained per contig (sites; Wave 0B H6 check: caps dense whole-genome "
+                "terms memory 7.8x on 1M-site contigs while leaving standard crosses within budget)."
+            ),
+        },
+    )
+    map_free_bp_step: float = field(
+        default=10_000.0,
+        metadata={
+            "provenance": (
+                "Physical-spacing denominator for the fallback-span floor (bp per site; ceil(fallback_bp / "
+                "map_free_bp_step) over the physical span measured by the fallback rate, i.e., the whole contig "
+                "without a map file and any tail beyond a partial map's knots). Proven mandatory in Wave 0B H6 "
+                "under a 10x-low 0.5 cM/Mb fallback map on 5 cM/Mb truth so the rate estimator retains >= "
+                "1,000 determined sites (4,907 with the floor vs 756 without)."
             ),
         },
     )

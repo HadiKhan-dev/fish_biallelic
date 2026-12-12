@@ -428,13 +428,20 @@ def make_component_painting(
             stops=np.zeros(0, dtype=np.int64),
             centers=np.zeros(0, dtype=np.float64),
             edges=np.zeros(0, dtype=np.int64),
+            window_index=np.zeros(0, dtype=np.int64),
         )
         n_edges = 0
     else:
         starts = np.linspace(0, n_sites, n_bins + 1, dtype=np.int64)[:-1]
         stops = np.linspace(0, n_sites, n_bins + 1, dtype=np.int64)[1:]
         centers = 0.5 * (edges_arr[:-1] + edges_arr[1:])
-        bins = PaintingBins(starts=starts, stops=stops, centers=centers, edges=edges_arr)
+        bins = PaintingBins(
+            starts=starts,
+            stops=stops,
+            centers=centers,
+            edges=edges_arr,
+            window_index=np.arange(n_bins, dtype=np.int64),
+        )
         n_edges = max(0, n_bins - 1)
     transitions = PaintingTransitions(
         n_states=k + 1,

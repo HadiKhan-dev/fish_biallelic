@@ -771,8 +771,9 @@ Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_recons
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
+| `schema` | `int` | diagnostic | () | 1 | int | True | `2` |
 | `blocks` | `int` | state | () | block | int | True | `required` |
+| `block_spans` | `NDArray[np.int64]` | state | ('B', '2') | site | int64 | True | `required` |
 
 ## discovery.DiscoveryOmission
 
@@ -870,7 +871,7 @@ Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconst
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `3` |
+| `schema` | `int` | diagnostic | () | 1 | int | True | `4` |
 | `payload_identity` | `str` | obs | () | 1 | str | True | `required` |
 | `contig` | `str` | obs | () | 1 | str | True | `required` |
 | `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | True | `required` |
@@ -880,7 +881,7 @@ Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconst
 | `observed` | `NDArray[np.bool_] &#124; PairArray` | evidence | ('N', 'L') | 1 | bool | True | `required` |
 | `discovery_sites` | `NDArray[np.bool_]` | state | ('L',) | 1 | bool | True | `required` |
 | `founder_excluded` | `NDArray[np.bool_]` | state | ('N',) | 1 | bool | True | `required` |
-| `block_spans` | `NDArray[np.int64]` | state | ('B', '2') | site | int64 | True | `required` |
+| `site_information` | `NDArray[np.float64]` | evidence | ('L',) | nats | float64 | True | `required` |
 | `cohort_frequencies` | `NDArray[np.float64] &#124; None` | state | ('L', '3') | probability | float64 | True | `None` |
 | `loo_frequencies` | `NDArray[np.float32] &#124; None` | state | ('N', 'L', '2') | probability | float32 | True | `None` |
 | `search_alleles_reversed` | `bool` | obs | () | 1 | bool | True | `False` |
@@ -1434,6 +1435,7 @@ Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconst
 | `stops` | `NDArray[np.int64]` | state | ('B',) | site | int64 | True | `required` |
 | `centers` | `NDArray[np.float64]` | state | ('B',) | bp | float64 | True | `required` |
 | `edges` | `NDArray[np.int64]` | state | ('B+1',) | bp | int64 | True | `required` |
+| `window_index` | `NDArray[np.int64]` | state | ('B',) | window | int64 | True | `required` |
 
 ## painting.PaintingTransitions
 
@@ -3186,7 +3188,7 @@ Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruc
 | `packed_emissions` | `np.ndarray &#124; None` | evidence | ('N', 'S*(S+1)/2', 'M') | nats | float64? | True | `required` |
 | `robustness_epsilon` | `float` | state | () | 1 | float64 | True | `required` |
 | `emission_log_floor` | `float` | state | () | nats | float64 | True | `required` |
-| `bins_per_reference_window` | `int` | state | () | bins | int64 | True | `required` |
+| `window_index` | `np.ndarray` | state | ('M',) | window | int64 | True | `required` |
 | `allele_misread` | `float` | state | () | probability | float64 | True | `0.0` |
 | `paths` | `np.ndarray &#124; None` | call | ('N', '2', 'M') | 1 | int8 | True | `None` |
 | `pair_states` | `np.ndarray &#124; None` | state | ('N', 'M', 'P', '2') | 1 | uint8 | True | `None` |

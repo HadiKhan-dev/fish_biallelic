@@ -52,7 +52,14 @@ def test_assignment_matches_the_documented_band_rule(seed, k):
     rows = rng.integers(0, 2, (k, sites)).astype(np.int64)
     (assignments, cost, slots, mask), workspace = run(likelihoods, observed, rows)
     expected = B.ref_assign(
-        likelihoods, observed, rows, None, 10, 10.0, workspace.quanta.sample, workspace.unknown_entry(len(rows))
+        likelihoods,
+        observed,
+        rows,
+        None,
+        workspace.pattern_chunk_sites,
+        workspace.switch_cost(len(rows)),
+        workspace.quanta.sample,
+        workspace.unknown_entry(len(rows)),
     )
     np.testing.assert_array_equal(assignments, expected[0])
     np.testing.assert_allclose(cost, expected[1], **COST)
@@ -148,7 +155,7 @@ def test_unknown_copy_odds_hold_either_sign_at_k30(mass, flat_slot):
     likelihoods[0] = 1.0 / 3.0
     observed[0] = True
     rows = rng.integers(0, 2, (k, 24)).astype(np.int64)
-    model = replace(FixedKModelParameters(), snps_per_bin=4)
+    model = replace(FixedKModelParameters(), pattern_chunk_sites=4)
     workspace = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET, unknown_copy_mass=mass)
     entry = workspace.unknown_entry(k)
     # one logarithm: 1e-9 relative; at w = 1/31 the odds are 0 up to rounding (1e-12 absolute)
@@ -194,7 +201,7 @@ def test_switching_viterbi_limits(seed):
     rows = rng.integers(0, 2, (3, 25)).astype(np.int64)
     emissions = B.site_log_emissions(likelihoods, observed, rows)
     per_bin = B.binned(emissions, 5)
-    model = replace(FixedKModelParameters(), snps_per_bin=5)
+    model = replace(FixedKModelParameters(), pattern_chunk_sites=5)
     entry = B.unknown_entry(start_copy_mass(9), 3) * B.unknown_copies(3)  # the workspace's start for 9 samples
     (_, free, _, _), workspace = run(likelihoods, observed, rows, model, bin_reset=1.0)
     assert workspace.switch_cost(3) == 0.0  # by construction: 4 x (log(1 - (1 - 1/4)) - log(1/4))
@@ -236,7 +243,8 @@ def test_state_change_cost_is_the_copying_cost_at_the_blocks_bin_gap():
     # 1e-9 relative: logs and exponentials of a few float64 values, far above rounding.
     tol = dict(rtol=1e-9, atol=1e-10)
     config = DiscoveryParameters()
-    assert config.model.snps_per_bin == 10
+    assert config.model.pattern_chunk_sites == 8
+    assert config.model.snps_per_bin == 8
     per_bp = 5e-8  # 5 cM/Mb
     genetic_map = ChromosomeGeneticMap("contig", default_rate_cm_per_mb=5.0)
     rng = np.random.default_rng(0)
@@ -248,17 +256,17 @@ def test_state_change_cost_is_the_copying_cost_at_the_blocks_bin_gap():
         likelihoods, observed = B.random_likelihoods(rng, 3, sites)
         return B.block_evidence(likelihoods, observed, kept=kept)  # sites 100 bp apart
 
-    # 30 sites in 10-site bins: bin centres (each bin's middle site) 1,000 bp apart.
-    np.testing.assert_allclose(block_bin_reset(evidence(30), config, genetic_map), rho(1000), **tol)
-    # 25 sites: bins of 10, 10 and 5 sites, centres 1,000 and 800 bp apart: the median, 900 bp.
-    np.testing.assert_allclose(block_bin_reset(evidence(25), config, genetic_map), rho(900), **tol)
+    # 24 sites in 8-site bins: bin centres (each bin's middle site) 800 bp apart.
+    np.testing.assert_allclose(block_bin_reset(evidence(24), config, genetic_map), rho(800), **tol)
+    # 20 sites: bins of 8, 8 and 4 sites, centres 800 and 600 bp apart: the median, 700 bp.
+    np.testing.assert_allclose(block_bin_reset(evidence(20), config, genetic_map), rho(700), **tol)
     # A short block has one bin per site: adjacent sites, 100 bp.
-    np.testing.assert_allclose(block_bin_reset(evidence(8), config, genetic_map), rho(100), **tol)
-    # Only discovery sites count: every other site of 40 kept, so 20 sites 200 bp apart and centres 2,000 bp apart.
-    kept = np.arange(40) % 2 == 0
-    np.testing.assert_allclose(block_bin_reset(evidence(40, kept), config, genetic_map), rho(2000), **tol)
+    np.testing.assert_allclose(block_bin_reset(evidence(6), config, genetic_map), rho(100), **tol)
+    # Only discovery sites count: every other site of 32 kept, so 16 sites 200 bp apart and centres 1,600 bp apart.
+    kept = np.arange(32) % 2 == 0
+    np.testing.assert_allclose(block_bin_reset(evidence(32, kept), config, genetic_map), rho(1600), **tol)
     # The same from map coordinates (the selection bank's route).
-    np.testing.assert_allclose(bin_reset(np.arange(30) * 100 * per_bp, config), rho(1000), **tol)
+    np.testing.assert_allclose(bin_reset(np.arange(24) * 100 * per_bp, config), rho(800), **tol)
 
     reset = rho(1000)
     for k in (1, 2, 6, 30):

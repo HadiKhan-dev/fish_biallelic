@@ -22,8 +22,8 @@ from ...science.painting import emissions, fidelity
 from ...science.painting.emissions import ArraySource, EmissionBuilder
 from ...science.painting.label_continuity import relabel_component
 from ...science.painting.parameters import (
-    EMISSION_CACHE_MAX_BYTES, LABEL_ERROR_CORRELATION, PAIR_MASS_TOP, READ_STATE_BATCH_BYTES, READ_TABLE_CACHE_BYTES,
-    PaintingParameters,
+    EMISSION_CACHE_MAX_BYTES, LABEL_ERROR_CORRELATION, NOMINAL_WINDOW_SITES, PAIR_MASS_TOP,
+    READ_STATE_BATCH_BYTES, READ_TABLE_CACHE_BYTES, PaintingParameters,
 )
 from ...science.painting.run import (ComponentDecoding, PaintingEvidence, _raw_batches,
                                       component_model, decoding_grid, decoding_model, decode_batch, release_component)
@@ -44,8 +44,8 @@ class PaintingProgress(Protocol):
 PROGRESS_BLOCK_SAMPLES = 16
 
 
-def _packed_bytes(panel, samples, config):
-    states, bins = decoding_grid(panel, config)
+def _packed_bytes(panel, samples, config, genetic_map):
+    states, bins = decoding_grid(panel, config, genetic_map)
     return 8 * samples * (states.n_states * (states.n_states + 1) // 2) * bins.n_bins
 
 
@@ -212,7 +212,7 @@ def decode_component(
     (painting.held_out; ComponentDecoding.held_out).
     """
     n_samples = likelihoods.shape[0]
-    states, bins = decoding_grid(panel, config)
+    states, bins = decoding_grid(panel, config, genetic_map)
     n_states = states.n_states
     n_bins = bins.n_bins
     if n_bins == 0:
@@ -254,7 +254,6 @@ def decode_component(
     capable, transitions, local_keys, public_ids, sites = decoding_model(
         states, bins, evidence_sites, genetic_map, model
     )
-    group = config.reference_snps_per_bin // config.snps_per_bin
     if confidence_model is not None:
         transitions = replace(transitions, site_correlation=float(confidence_model.site_correlation))
     # The label-error statistic's chain: a pass of its own when its strength differs from the release chain's, with
@@ -354,7 +353,7 @@ def decode_component(
         scalar = raw.raw if hasattr(raw, "path_only") else raw          # the label emissions (read state: the scalar part)
         if confidence_model is not None:
             scaled = scalar * emissions.confidence_scale(
-                informative, bins.starts, site_correlation, confidence_model.site_correlation, group
+                informative, bins.starts, site_correlation, confidence_model.site_correlation, bins.window_index
             )[:, None, :]
             held = fit_emissions.get(float(confidence_model.site_correlation))
             if held:
@@ -367,7 +366,7 @@ def decode_component(
             label = (model, raw)                    # the label-error strength is the path strength
         elif label_scaled:
             labelled = scalar * emissions.confidence_scale(
-                informative, bins.starts, site_correlation, LABEL_ERROR_CORRELATION, group
+                informative, bins.starts, site_correlation, LABEL_ERROR_CORRELATION, bins.window_index
             )[:, None, :]
             if hasattr(raw, "path_only"):
                 held = fit_emissions.get(float(LABEL_ERROR_CORRELATION))
@@ -465,6 +464,7 @@ def _component_sources(
     observed: ArraySource,
     sites: np.ndarray,
     config: PaintingParameters,
+    genetic_map: ChromosomeGeneticMap,
     budget: int,
 ) -> tuple[tuple[Any, Any, np.ndarray, np.ndarray | None], int]:
     """((likelihoods, observed, panel-site map, contig columns) to build the component's emissions from, the emission
@@ -482,7 +482,7 @@ def _component_sources(
     if not (hasattr(likelihoods, "resident_columns") and hasattr(observed, "resident_columns")):
         return unchanged
     states = build_states(panel.positions, panel.inference, panel.kept, panel.cohort_alt)
-    bins = build_bins(states.positions, config.snps_per_bin, config.reference_snps_per_bin)
+    bins = build_bins(states.positions, genetic_map, config)
     if bins.n_bins == 0:
         return unchanged
     packed = 8 * likelihoods.shape[0] * (states.n_states * (states.n_states + 1) // 2) * bins.n_bins
@@ -561,7 +561,7 @@ def paint_chromosome(
             if outcome.accepted:
                 panel = relabel_rows(panel, outcome.row_maps)
         (component_likelihoods, component_observed, sites, columns), budget = _component_sources(
-            panel, likelihoods, observed, panel.site_indices(), config, cache_remaining
+            panel, likelihoods, observed, panel.site_indices(), config, genetic_map, cache_remaining
         )
         # From a resident copy the builder reads contig-wide per-site arrays at the copy's contig columns.
         builder = emission_builder if columns is None else partial(emission_builder, columns=columns)
@@ -573,7 +573,7 @@ def paint_chromosome(
         read_state, _ = _read_state(emission_builder)
         confidence = release_correlation != float(site_correlation)
         def plan(fit_panel):
-            states, bins = decoding_grid(fit_panel, config)
+            states, bins = decoding_grid(fit_panel, config, genetic_map)
             if not bins.n_bins:
                 return batch_samples, batch_samples, None, READ_STATE_BATCH_BYTES, False
             selected = emissions.contig_columns(np.asarray(sites, dtype=np.int64)[states.site_indices], columns)
@@ -597,7 +597,7 @@ def paint_chromosome(
                 fit_panel, component_likelihoods, component_observed, sites, config, genetic_map,
                 robustness_epsilon=epsilon, site_correlation=float(correlation), batch_samples=fit_batch,
                 cache_emissions=(
-                    _packed_bytes(fit_panel, component_likelihoods.shape[0], config) <= budget
+                    _packed_bytes(fit_panel, component_likelihoods.shape[0], config, genetic_map) <= budget
                     if hold_fit is None else hold_fit
                 ),
                 emission_builder=builder, fit_workspace_bytes=fit_workspace, emission_sink=keep if reuse else None,
@@ -716,6 +716,6 @@ def paint_chromosome(
         allele_misread=allele_misread,
         emission_divisor=1.0
         + (site_correlation if confidence_correlation is None else confidence_correlation)
-        * (config.reference_snps_per_bin - 1),
-        path_divisor=1.0 + site_correlation * (config.reference_snps_per_bin - 1),
+        * (NOMINAL_WINDOW_SITES - 1),
+        path_divisor=1.0 + site_correlation * (NOMINAL_WINDOW_SITES - 1),
     )

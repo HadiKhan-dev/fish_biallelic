@@ -23,8 +23,11 @@ class ObservationParameters:
     strict_outlier_rate: the outlier rate of the pilot's strict fits, from which the run's rate is estimated (the
         numerical lower bound: a fit at a tolerant rate leaves its own discordance in the cells and reads it back;
         the estimate is never fed into the fits that make it; ADVICE2 section 8, addendum of 16 November 2026).
-    minimum_unit_cells: a (sample, block) unit enters the two-level estimate with at least this many observed cells of
-        known founder states.
+    minimum_unit_cells: ceiling of the adaptive per-block observed-cell threshold for a (sample, block) unit to enter
+        the two-level diagnostic; a block with ``L_b`` discovery sites requires
+        ``min(minimum_unit_cells, max(minimum_unit_cells_floor, L_b // 2))`` observed cells of known founder states.
+    minimum_unit_cells_floor: hard lower bound of that adaptive per-block threshold so sparse discovery blocks (e.g.
+        ~42-site information-floored blocks) retain unit survival while still excluding tiny fragments.
     grid_points, grid_low, grid_high: the log grid of outlier rates on which unit likelihoods are evaluated.
     """
 
@@ -58,7 +61,23 @@ class ObservationParameters:
     )
     minimum_unit_cells: int = field(
         default=50,
-        metadata={"units": "cells", "provenance": "A (sample, block) unit needs 50 cells of known states."},
+        metadata={
+            "units": "cells",
+            "provenance": (
+                "Upper cap of the adaptive per-block unit cell threshold min(minimum_unit_cells, "
+                "max(minimum_unit_cells_floor, block_sites // 2)); active on blocks with >= 100 discovery sites."
+            ),
+        },
+    )
+    minimum_unit_cells_floor: int = field(
+        default=16,
+        metadata={
+            "units": "cells",
+            "provenance": (
+                "Lower bound of the adaptive per-block unit cell threshold for sparse H2 discovery blocks "
+                "(release 4.40 Wave 0A Catch #2; restores unit survival on ~42-site information-floored blocks)."
+            ),
+        },
     )
     grid_points: int = field(
         default=31, metadata={"units": "points", "provenance": "31 log-spaced rates from grid_low to grid_high."}
@@ -66,10 +85,17 @@ class ObservationParameters:
     grid_low: float = field(default=1e-7, metadata={"units": "probability", "provenance": "Lowest rate of the grid."})
     grid_high: float = field(default=0.3, metadata={"units": "probability", "provenance": "Highest rate of the grid."})
 
+    def unit_cell_threshold(self, block_sites: int) -> int:
+        """Adaptive minimum known-state observed cells for one block with ``block_sites`` discovery sites."""
+        return min(int(self.minimum_unit_cells), max(int(self.minimum_unit_cells_floor), int(block_sites) // 2))
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.allele_misread < 0.5:
             raise SettingsError("allele_misread must be finite and in [0, 0.5)")
+        if int(self.minimum_unit_cells) < 1:
+            raise SettingsError("minimum_unit_cells must be >= 1")
+        if int(self.minimum_unit_cells_floor) < 1:
+            raise SettingsError("minimum_unit_cells_floor must be >= 1")
 
 
 __all__ = ["ObservationParameters"]

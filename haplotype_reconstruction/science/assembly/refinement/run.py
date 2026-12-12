@@ -6,7 +6,6 @@ no files, runtime configuration, clocks or live resource admission occur here.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
@@ -68,13 +67,14 @@ def _tie_record(counter):
 
 
 def bin_floor(level: int, prepared, config: RefinementParameters) -> int:
-    """The level's minimum surrogate bin: levels 1-2 share the chromosome's resolution
-    max(proposal_min_sites_per_bin, ceil(chromosome sites / proposal_max_bins)), so the many small
-    early components do not each get a chromosome's bin budget; later levels use the minimum."""
-    if level <= 2:
-        sites = sum(panel.sites for panel in prepared)
-        return max(config.proposal_min_sites_per_bin, math.ceil(sites / config.proposal_max_bins))
-    return config.proposal_min_sites_per_bin
+    """Legacy integer surrogate-bin record field for level summaries and derivations.
+
+    Under H10 Morgan block sub-binning each prepared block determines its own sub-bin count
+    from its genetic span (<= surrogate_one_bin_morgans -> 1, else up to surrogate_max_bins_per_block),
+    independent of site count or hierarchy level. Returns 1 as the nominal floor.
+    """
+    del level, prepared, config
+    return 1
 
 
 def macro_context(component, l1_context):

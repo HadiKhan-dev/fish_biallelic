@@ -27,9 +27,11 @@ Science reads no environment variables. The application establishes the numerica
 
 | Variable | Runtime use | Readers |
 |---|---|---|
+| `NUMBA_` | Optional external execution-scope identifier for private cache naming; no scientific effect. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py) |
 | `NUMBA_*` | Inherited code-generation controls can change compiled code; the compilation cache keys their values. NUMBA_CACHE_DIR, NUMBA_NUM_THREADS and NUMBA_THREADING_LAYER are excluded from that key. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py) |
 | `NUMBA_CACHE_DIR` | Base of the host's shared compilation cache (`<base>/<host>/<code key>`) when `[execution] scratch` is not set; the runtime passes its chosen cache directory to workers through it. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py), [runtime.py](../../haplotype_reconstruction/engine/runtime.py) |
-| `NUMBA_NUM_THREADS` | Inherited runtime team capacity. | [runtime.py](../../haplotype_reconstruction/engine/runtime.py) |
+| `NUMBA_NUM_THREADS` | Inherited runtime team capacity. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py), [runtime.py](../../haplotype_reconstruction/engine/runtime.py) |
+| `NUMBA_THREADING_LAYER` | Optional external execution-scope identifier for private cache naming; no scientific effect. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py) |
 | `SLURM_JOB_ID` | Present inside a Slurm job: the compilation cache may use the job's SLURM_TMPDIR. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py) |
 | `SLURM_MEM_PER_NODE` | Optional memory-limit input in MiB, subordinate to validated process limits. | [runtime.py](../../haplotype_reconstruction/engine/runtime.py) |
 | `SLURM_TMPDIR` | Job-local storage for the host's shared compilation cache inside a Slurm job. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py) |

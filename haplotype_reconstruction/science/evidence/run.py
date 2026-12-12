@@ -1,4 +1,4 @@
-"""Prepare a contig: site/sample quality, read-model calibration, likelihoods and discovery blocks."""
+"""Prepare a contig: site/sample quality, read-model calibration, likelihoods and site information."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from haplotype_reconstruction.core.concurrency import ThreadSource
 from haplotype_reconstruction.core.errors import InputError
 
 from ..shared.cohort import leave_one_out_frequencies
-from .blocks import _block_spans
+from ..shared.information import site_information
 from .compact import build_likelihoods
 from .likelihoods import _observation_mask
 from .likelihoods import likelihoods_by_sample as likelihoods_by_sample
@@ -41,7 +41,8 @@ def prepare_contig(
 
     Order (as base): site filter and contamination QC on all input SNPs; read-model calibration
     on the kept sites of every analysed sample (flagged samples included); normalised
-    likelihoods; observation mask; discovery sites (all samples); 200-site blocks.
+    likelihoods; observation mask; discovery sites (all samples); map-free per-site empirical
+    genotype mutual information (founder-view active cohort).
     """
     if reads.n_sites == 0:
         raise InputError(f"{reads.contig}: no biallelic SNPs to analyse")
@@ -96,6 +97,16 @@ def prepare_contig(
         likelihoods, observed, kept.n_sites, excluded=founder_excluded,
         map_work=map_work if map_cohort is None else map_cohort, full_cohort=True,
     )
+    obs_dense = observed if isinstance(observed, np.ndarray) else _observation_mask(counts)
+    active_samples = obs_dense.any(axis=1) & ~founder_excluded
+    site_info = site_information(
+        likelihoods,
+        obs_dense,
+        cohort,
+        active_samples=active_samples,
+        discovery_sites=discovery_sites,
+    )
+    del obs_dense
     evidence = ContigEvidence(
         payload_identity="",
         cohort_frequencies=cohort,
@@ -108,7 +119,7 @@ def prepare_contig(
         observed=observed,
         discovery_sites=discovery_sites,
         founder_excluded=founder_excluded,
-        block_spans=_block_spans(kept.n_sites, config.block_sites),
+        site_information=site_info,
         search_alleles_reversed=search_alleles_reversed,
     )
     return PreparedEvidence(

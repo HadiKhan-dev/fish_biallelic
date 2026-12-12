@@ -12,11 +12,11 @@ from haplotype_reconstruction.contracts.assembly import AssemblyProduct, Release
 from haplotype_reconstruction.contracts.panels import materialise
 from haplotype_reconstruction.science.assembly import exchange
 from haplotype_reconstruction.science.assembly.exchange import (
-    SITE_EXCHANGE_STRIDE,
     _price_cut,
     _site_trial,
     coded_alleles,
     pair_tables,
+    site_exchange_coarse_grid,
     site_exchange_pass,
     site_exchange_prices,
 )
@@ -65,7 +65,7 @@ def _component(cut=None, second=None):
 
 
 def _exchange(simulated, families=()):
-    settings = replace(B.settings(simulated), min_sites_per_bin=10)
+    settings = B.settings(simulated)
     components, record, remaining = exchange_components(
         (simulated.component,), simulated.panels, simulated.evidence,
         (None,), settings, families, B.team(min(2, numba.config.NUMBA_NUM_THREADS)),
@@ -88,7 +88,6 @@ def test_repairs_a_planted_exchange_inside_a_block():
     assert passed["accepted"] == []
     accepted, = passed["site_exchange"]["accepted"]
     assert accepted["block"] == 2
-    assert cut % SITE_EXCHANGE_STRIDE != 0
     assert accepted["site"] == cut
     assert accepted["block_site"] == cut % 40
     assert accepted["rows"] == [0, 1]
@@ -197,11 +196,15 @@ def test_prices_equal_direct_scores_at_every_cut_and_pair():
             panel = haps.copy()
             panel[[a, b], site:] = haps[[b, a], site:]
             expected[cut, p] = score(panel) - baseline
-    for stride in (1, 3, SITE_EXCHANGE_STRIDE):
+    for stride in (1, 3, 10):
         total, strongest = site_exchange_prices(haps, evidence, kept, hazards, stride)
         # Ordered dense and unordered factored recursions add the same terms in different orders.
         assert_allclose(total, expected[::stride].sum(axis=-1), rtol=1e-9, atol=1e-10)
         assert_allclose(strongest, expected[::stride].max(axis=-1), rtol=1e-9, atol=1e-10)
+    coarse = site_exchange_coarse_grid(kept, hazards)
+    total, strongest = site_exchange_prices(haps, evidence, kept, hazards, cuts=coarse)
+    assert_allclose(total, expected[coarse].sum(axis=-1), rtol=1e-9, atol=1e-10)
+    assert_allclose(strongest, expected[coarse].max(axis=-1), rtol=1e-9, atol=1e-10)
 
 
 def test_cut_maxima_equal_plain_state_enumeration():
@@ -427,8 +430,8 @@ def test_two_founders_can_exchange_in_one_block():
     simulated = replace(simulated, panels=(panel,), evidence=evidence)
 
     assert has_candidates(simulated.component, simulated.panels)
-    # The stage and pass use objective sites, even when the physical block spans several strides.
-    short = replace(panel, kept=np.arange(sites) < SITE_EXCHANGE_STRIDE)
+    # Fewer than two objective sites leave no interior cut, even when the physical block is wider.
+    short = replace(panel, kept=np.arange(sites) < 1)
     assert not has_candidates(simulated.component, (short,))
     empty = site_exchange_pass(
         simulated.component.rows, (short,), (None,), evidence, short.kept, np.zeros(sites), short.kept, None, None,
@@ -619,15 +622,15 @@ def test_second_iteration_work_limit_keeps_first_fit_rows_and_equal_f_family(mon
         # Supply an equal-F tie on the uninformative suffix independently of which ties the fitter found.
         return chosen, scores, [dict(_equal_f_family(chosen.rows))]
 
-    def first_cut_then_second(rows, panels, latent, evidence, kept, hazards, eligible, build, team):
+    def first_cut_then_second(rows, panels, latent, evidence, kept, hazards, eligible, build, team, **kwargs):
         if panels[2].rows == 4:
             first = np.zeros_like(eligible)
             first[90:94] = eligible[90:94]
             # The fixture gives the first pass room for only one interior commitment.
             return site_exchange_pass(
-                rows, panels, latent, evidence, kept, hazards, first, build, team, row_capacity=6,
+                rows, panels, latent, evidence, kept, hazards, first, build, team, row_capacity=6, **kwargs,
             )
-        return site_exchange_pass(rows, panels, latent, evidence, kept, hazards, eligible, build, team)
+        return site_exchange_pass(rows, panels, latent, evidence, kept, hazards, eligible, build, team, **kwargs)
 
     monkeypatch.setattr(stage.SweepEngine, "converge", stop_second)
     monkeypatch.setattr(stage, "_terminal_family", publish_family)
@@ -677,14 +680,15 @@ def _map_floor_case(samples, *, threshold):
     team = B.team(min(4, numba.config.NUMBA_NUM_THREADS))
     build = _builder(sim.panels, evidence, kept, hazards)
     trial_rows, trial_panels, latent, _ = _site_trial(sim.component.rows, sim.panels, (None,), 0, 1, 0, cut)
+    coarse = site_exchange_coarse_grid(kept, hazards)
     with team.scope():
-        total, strongest = site_exchange_prices(start, evidence, kept, hazards, SITE_EXCHANGE_STRIDE)
+        total, strongest = site_exchange_prices(start, evidence, kept, hazards, cuts=coarse)
         exact = build(trial_panels, latent).per_sample(trial_rows, team)
         delta = exact - build(sim.panels, (None,)).per_sample(sim.component.rows, team)
         if threshold:
             offered, _, _ = exchange._priced_site_candidates(start, evidence, kept, hazards, kept, kept)
             assert (0, 1, cut) in [candidate[:3] for candidate in offered]
-    row = cut // SITE_EXCHANGE_STRIDE
+    row = int(np.flatnonzero(coarse == cut)[0])
     expected = np.array([delta.sum(), delta.sum() - delta.max()])
     priced = np.array([total[row, 0], total[row, 0] - strongest[row, 0]])
     # One micro-nat per sample leaves room for the different order of the same score terms.
@@ -702,19 +706,22 @@ def test_four_sample_cut_above_exact_deletion_floor_is_offered():
 
 
 def test_eligibility_splits_groups_and_filters_before_shortlist(monkeypatch):
-    sites = 91
+    sites = 100
     haps = np.zeros((2, sites), dtype=np.int16)
     evidence = np.zeros((1, sites, 3), dtype=np.float32)
     kept = np.ones(sites, dtype=bool)
-    hazards = np.zeros(sites)
+    # 0.0025 cM per edge (hazard = 5e-5 at rate 2.0) -> coarse grid at [10, 20, 30, 40, 50, 60, 70, 80, 90].
+    hazards = np.full(sites, 5e-5)
+    hazards[0] = 0.0
+    assert_array_equal(site_exchange_coarse_grid(kept, hazards), np.arange(10, 100, 10))
     family, capacity = kept.copy(), kept.copy()
-    family[[20, 35]] = False  # 35 splits two otherwise adjacent passing coarse cuts.
+    family[[20, 35]] = False  # 35 splits two otherwise adjacent passing coarse cuts (30 and 40).
     capacity[80] = False
-    coarse = np.array([0, 8, 100, 7, 6, 0, 1, 0, 99, 5], dtype=np.float64)[:, None]
+    coarse = np.array([8, 100, 7, 6, 0, 1, 0, 99, 5], dtype=np.float64)[:, None]
     exact = np.zeros(sites)
     exact[[9, 30, 34, 35, 41, 60, 80, 88]] = [8, 7, 7, 100, 6, 1, 99, 5]
 
-    def prices(*args):
+    def prices(*args, **kwargs):
         return coarse, np.zeros_like(coarse)
 
     def requests(dosages, founders, evidence, kept, hazards, cuts, offsets, trials):

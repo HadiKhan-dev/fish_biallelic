@@ -112,8 +112,9 @@ the focal read).
 On the genotype-likelihood route (`read_classes = 1`) w is a fixed-model GL division with a top-four remainder
 approximation, computed without another decode. The painting's bin emission is a product of per-site factors
 `e_j(pair)`: the site's floored probability of its mixed likelihoods under the pair's genotype law (two copies of one
-class share one allele), raised to `1 / D`, D the bin's design effect at the release chain's strength
-(`PaintingTransitions.site_correlation`). Holding the chain, its copying model and the design effects fixed,
+class share one allele), raised to `1 / D`, where `D = 1 + max(n_w - 1, 0) * r` is the bin's design effect at the
+release chain's strength (`PaintingTransitions.site_correlation`), accumulating informative-site counts `n_w` over the
+explicit parent reference windows declared by `PaintingBins.window_index` (`science/refit/weights.py`). Holding the chain, its copying model and the design effects fixed,
 `gamma_b^-j(pair) = [gamma_b(pair) / e_j(pair)] / sum_s gamma_b(s) / e_j(s)`. The painting product keeps the
 `PAIR_MASS_TOP` = 4 largest faithful unordered pair masses of each sample and bin (`ComponentPainting.pair_masses`,
 [pr12](painting.md#pr12)); they are divided by their own factors, and the remainder `1 - sum` by the factor of the

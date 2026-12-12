@@ -73,11 +73,15 @@ def run(
     from ...science.assembly.evidence import DEPTH_ROWS
     from ..inputs.calibration import calibrated_panels
 
+    genetic_map = working_maps(store, reader.manifest, maps).for_contig(contig)
+
     # The selected panels' posterior calibrated against held-out carriers and failed sites, one fit for the contig's
     # panels of this round (science.shared.calibration): every likelihood of assembly reads the calibrated P(ALT);
     # local selection's released calls are unchanged. The fit is recorded in the role's completion summary.
     selected, calibration = calibrated_panels(
-        store, reader.manifest, contig, selected, founder, threads=spare_threads(max(1, len(selected))),
+        store, reader.manifest, contig, selected, founder,
+        genetic_map=genetic_map,
+        threads=spare_threads(max(1, len(selected))),
         label="" if context is None else f" context {context}",
     )
 
@@ -131,7 +135,7 @@ def run(
         )
     session = AssemblySession(
         AssemblyInputs(
-            tuple(selected), view, working_maps(store, reader.manifest, maps).for_contig(contig),
+            tuple(selected), view, genetic_map,
             search_alleles_reversed=evidence.search_alleles_reversed,
             release_level=release_level,
             calibration=calibration.summary(),

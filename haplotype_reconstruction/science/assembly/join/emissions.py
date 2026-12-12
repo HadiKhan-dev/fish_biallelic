@@ -1,9 +1,11 @@
-"""Binned emissions of one joined batch, and the join's switch penalty and bin size.
+"""Binned emissions of one joined batch, equal-Morgan binning, and per-edge switch penalties.
 
 The join scores a panel per sample by a Viterbi programme over unordered pairs of panel paths
-(:mod:`.objective`) on *binned* emissions: block j's sites are cut into bins of ``sites_per_bin``
-consecutive sites, and the emission of the founder pair (a, c) (local rows of block j) at bin t is
-the sum over the bin's usable sites of the robust, floored, centred log likelihood
+(:mod:`.objective`) on *binned* emissions: each input component j is split into equal-Morgan
+bins of genetic width at most ``max_bin_morgans`` (empty bins omitted; sparse bins with fewer
+than ``min_bin_sites`` sites coalesced mirror-symmetrically up to ``bin_merge_max_morgans``;
+zero-span coldspots collapse to one bin), and the emission of the founder pair (a, c) (local rows of block j) at
+bin t is the sum over the bin's usable sites of the robust, floored, centred log likelihood
 
     e = max(log(0.99 P(g | a, c) + 0.01 / 3), -2) - log(1 / 3),
 
@@ -13,27 +15,37 @@ is unknown, the seven predictive pair codes of the linker (an unknown allele is 
 two founders copying the same prepared row share one latent allele, so a pair of copies of one
 unknown allele is homozygous). Every allele is the block's pre-fill inference call.
 
+Each non-empty bin carries its endpoint-midpoint cumulative Morgan centre
+``0.5 * (M[start] + M[stop - 1])``. The copying-model switch penalty across edge ``(t - 1) -> t``
+is ``path_strength(corrected) * c(rho(d_t), K)`` where ``d_t = max(0, M_bin[t] - M_bin[t - 1])``
+(floored through :data:`science.shared.copying.RESET_PROBABILITY_FLOOR`) and ``K`` is the largest
+founder count among the batch's input components, scaled by the continuous Morgan batch-length
+factor with sparse-array site guard
+``max(1, sqrt(min(span_morgans / length_reference_morgans, total_sites / length_reference_sites)))``.
+
 Usable sites are kept (discovery) sites at which at least one founder of the block is called; a
 sample whose likelihoods are uniform or sum to zero at a site contributes nothing there. Values
 are float64, accumulated per (sample, pair, bin) in site order.
 
-Owns: binned emission layout and site/bin aggregation.
+Owns: equal-Morgan binning, per-edge switch penalties, emission layout and site/bin aggregation.
 Must not: read files, environment, live memory or clocks, or emit logs/warnings.
 Method: docs/methods/assembly.md#aj01.
-Invariant: Bins never cross blocks; evidence normalisation uses float32 and sums use float64.
+Invariant: Bins never cross blocks; binning is chromosome-mirror symmetric; evidence normalisation
+uses float32 and sums use float64.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
 from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel
-from haplotype_reconstruction.science.shared.copying import bin_switch_cost
+from haplotype_reconstruction.science.shared.copying import COPYING_RATE, reset_probability, switch_cost
 from haplotype_reconstruction.science.shared.emissions import (
     CENTER,
     centred_likelihoods,
@@ -43,12 +55,7 @@ from haplotype_reconstruction.science.shared.emissions import (
 )
 
 from ..pairs import emission_pair_index as pair_index
-from ..parameters import path_strength
-from ..parameters import BINS_PER_BLOCK as _BINS_PER_BLOCK
-from ..parameters import LENGTH_FLAT_SITES as _LENGTH_FLAT_SITES
-from ..parameters import LENGTH_REFERENCE_SITES as _LENGTH_REFERENCE_SITES
-from ..parameters import MAX_SITES_PER_BIN as _MAX_SITES_PER_BIN
-from ..parameters import MIN_SITES_PER_BIN as _MIN_SITES_PER_BIN
+from ..parameters import JoinParameters, path_strength
 from .kernels import overloads_for
 
 if TYPE_CHECKING:
@@ -56,53 +63,429 @@ if TYPE_CHECKING:
     from haplotype_reconstruction.contracts.panels import ComponentPanel
 
 
-# Bin size bounds: about 20 bins per input block, between 10 and 100 sites per bin.
+_CEIL_SNAP_TOLERANCE = 1e-11
+_MIDPOINT_TOLERANCE = 1e-11
+_FLOOR_SNAP_TOLERANCE = 1e-11
+_COORD_ULP_SCALE = 1e-13
 
 
-def base_switch_penalty(blocks: Sequence[ComponentPanel], bin_sites: int, genetic_map, corrected: bool) -> float:
-    """The copying-model part of the join's penalty per change of a sample's unordered state between bins (nats).
+def _ceil_snap(ratio: float, tol: float = _CEIL_SNAP_TOLERANCE) -> int:
+    """Ceiling snapped down when within relative/absolute ``tol`` above an integer.
 
-    path strength x c(rho, K): the copying process's cost of one homologue changing founder across the typical gap
-    between adjacent bins (science.shared.copying.bin_switch_cost: median map distance between the centres of the
-    batch's bins, which start anew in every block as binned_emissions lays them out; K the largest founder count
-    among the input blocks), at assembly's path strength (parameters.path_strength: the cost alone where the
-    batch's evidence carries the read-sharing correction, ``corrected``, else the shared path divisor). ``blocks``:
-    the batch's input components in genomic order; ``bin_sites``: the batch's sites per bin (:func:`sites_per_bin`);
-    ``genetic_map``: the contig's working map.
+    Prevents IEEE-754 subtraction drift on exact-cM spans (e.g. ``1.2015 - 1.2000`` yielding
+    ``3.0000000000000004`` bins) from jumping by one bin under chromosome mirroring or coordinate
+    translation.
     """
-    founders = max(int(block.founders) for block in blocks)
-    return path_strength(corrected) * bin_switch_cost([block.positions for block in blocks], bin_sites, founders, genetic_map)
+    nearest = round(ratio)
+    if ratio > nearest and ratio - nearest <= tol * max(1.0, abs(nearest)):
+        return int(nearest)
+    return int(math.ceil(ratio))
 
 
-def length_factor(site_counts: Sequence[int]) -> float:
-    """The batch-length factor of the join's penalty (parameters.LENGTH_FLAT_SITES): 1 while the batch's output
-    (mean block length x blocks) has at most LENGTH_FLAT_SITES sites, else sqrt(output sites /
-    LENGTH_REFERENCE_SITES). An inherited empirical threshold that limits the influence of evidence accumulated over
-    a long batch; not part of the copying model."""
-    output_sites = float(np.mean(site_counts)) * len(site_counts)
-    if output_sites <= _LENGTH_FLAT_SITES:
-        return 1.0
-    return math.sqrt(output_sites / _LENGTH_REFERENCE_SITES)
+def _symmetric_coalesce_bins(
+    spans: list[tuple[int, int]],
+    pos: np.ndarray,
+    m: np.ndarray,
+    *,
+    has_map: bool,
+    fallback_rate: float,
+    min_sites: int,
+    max_merge_morgans: float,
+    coord_scale: float,
+) -> list[tuple[int, int]]:
+    """Mirror-symmetric round-based coalescing of sparse join bins (< ``min_sites``) within a block.
+
+    Identical outside-in paired contraction logic to ``painting/states.py:_symmetric_coalesce_spans``:
+    merges adjacent bins whenever either bin has fewer than ``min_sites`` sites and their combined
+    genetic span is at most ``max_merge_morgans`` (within a coordinate-scaled ULP tolerance),
+    guaranteeing exact invariance under chromosome reversal.
+    """
+    if len(spans) <= 1 or min_sites <= 1 or max_merge_morgans <= 0.0:
+        return list(spans)
+
+    dm_tol = max(_CEIL_SNAP_TOLERANCE * max(max_merge_morgans, 1e-6), _COORD_ULP_SCALE * coord_scale)
+
+    def span_dm(s_lo: int, e_hi: int) -> float:
+        if not has_map:
+            return float((pos[e_hi - 1] - pos[s_lo]) * fallback_rate)
+        return max(0.0, float(m[e_hi - 1] - m[s_lo]))
+
+    def can_merge(s_lo: int, e_hi: int) -> tuple[bool, float, int, int]:
+        dm = span_dm(s_lo, e_hi)
+        if dm > max_merge_morgans + dm_tol:
+            return False, math.inf, 0, 0
+        return True, dm, e_hi - s_lo, int(pos[e_hi - 1] - pos[s_lo])
+
+    current = list(spans)
+    while len(current) > 1:
+        m_bins = len(current)
+        under = [(e - s) < min_sites for s, e in current]
+        if not any(under):
+            break
+
+        n_edges = m_bins - 1
+        eligible = [False] * n_edges
+        edge_dm = [0.0] * n_edges
+        edge_cnt = [0] * n_edges
+        edge_bp = [0] * n_edges
+        any_eligible = False
+        for i in range(n_edges):
+            if not (under[i] or under[i + 1]):
+                continue
+            ok, dm, cnt, bp = can_merge(current[i][0], current[i + 1][1])
+            if ok:
+                eligible[i] = True
+                edge_dm[i] = dm
+                edge_cnt[i] = cnt
+                edge_bp[i] = bp
+                any_eligible = True
+        if not any_eligible:
+            break
+
+        def edge_less(a: int, b: int) -> bool:
+            if edge_dm[a] < edge_dm[b] - dm_tol:
+                return True
+            if abs(edge_dm[a] - edge_dm[b]) <= dm_tol:
+                return (edge_cnt[a], edge_bp[a]) < (edge_cnt[b], edge_bp[b])
+            return False
+
+        blocked = [False] * n_edges
+        merged_round = False
+        while True:
+            active = [eligible[i] and not blocked[i] for i in range(n_edges)]
+            if not any(active):
+                break
+            local_best = [False] * n_edges
+            for i in range(n_edges):
+                if not active[i]:
+                    continue
+                if i > 0 and active[i - 1] and edge_less(i - 1, i):
+                    continue
+                if i + 1 < n_edges and active[i + 1] and edge_less(i + 1, i):
+                    continue
+                local_best[i] = True
+
+            runs: list[tuple[int, int]] = []
+            idx = 0
+            while idx < n_edges:
+                if local_best[idx]:
+                    lo = idx
+                    while idx + 1 < n_edges and local_best[idx + 1]:
+                        idx += 1
+                    runs.append((lo, idx))
+                idx += 1
+
+            merges: dict[int, int] = {}
+            newly_blocked = False
+            for lo, hi in runs:
+                run_len = hi - lo + 2
+                if run_len % 2 == 0:
+                    for w in range(lo, hi + 1, 2):
+                        merges[w] = w + 1
+                elif run_len % 4 == 3:
+                    center = lo + run_len // 2
+                    for w in range(lo, center - 1, 2):
+                        merges[w] = w + 1
+                    if can_merge(current[center - 1][0], current[center + 1][1])[0]:
+                        merges[center - 1] = center + 1
+                    elif run_len == 3:
+                        blocked[lo] = True
+                        blocked[hi] = True
+                        newly_blocked = True
+                    for w in range(center + 2, hi + 1, 2):
+                        merges[w] = w + 1
+                else:  # run_len % 4 == 1 (run_len >= 5)
+                    center = lo + run_len // 2
+                    for w in range(lo, center, 2):
+                        merges[w] = w + 1
+                    for w in range(center + 1, hi + 1, 2):
+                        merges[w] = w + 1
+
+            if merges:
+                nxt: list[tuple[int, int]] = []
+                w = 0
+                while w < m_bins:
+                    if w in merges:
+                        end_w = merges[w]
+                        nxt.append((current[w][0], current[end_w][1]))
+                        w = end_w + 1
+                    else:
+                        nxt.append(current[w])
+                        w += 1
+                current = nxt
+                merged_round = True
+                break
+            if not newly_blocked:
+                break
+
+        if not merged_round:
+            break
+    return current
 
 
-def switch_penalty(blocks: Sequence[ComponentPanel], bin_sites: int, genetic_map, corrected: bool) -> float:
-    """The join's penalty per change of a sample's unordered state between bins (nats): base_switch_penalty x
-    length_factor of the batch's blocks."""
-    return base_switch_penalty(blocks, bin_sites, genetic_map, corrected) * length_factor(
-        [len(block.positions) for block in blocks]
+def morgan_bin_count_bound(span_morgans: float, site_count: int, max_bin_morgans: float) -> int:
+    """Strict O(1) upper bound on the number of non-empty equal-Morgan bins of one component.
+
+    Matches :func:`morgan_join_bins` for cost and memory sizing without scanning every site:
+    zero-span coldspots and single-site components yield 1 bin, empty components yield 0, and
+    recombining components never exceed ``min(site_count, n_int + (n_int even))`` (the optional +1
+    covers an exact-midpoint singleton slot under even ``n_int``).
+    """
+    sites = int(site_count)
+    if sites <= 0:
+        return 0
+    span = max(0.0, float(span_morgans))
+    width = float(max_bin_morgans)
+    if sites == 1 or span <= 0.0 or width <= 0.0:
+        return 1
+    n_int = max(1, _ceil_snap(span / width))
+    return min(sites, n_int + (1 if (n_int % 2) == 0 else 0))
+
+
+@dataclass(frozen=True)
+class JoinBinning:
+    """Chromosome-mirror-symmetric equal-Morgan binning of one joined batch.
+
+    site_bins: per-block int64[L_j] compressed bin index in ``0 .. bin_counts[j] - 1``.
+    bin_counts: number of non-empty bins per input component.
+    bin_morgans: float64[total_bins] endpoint-midpoint cumulative Morgan centre of every bin.
+    span_morgans: total genetic span ``M[-1] - M[0]`` of the batch (Morgans).
+    """
+
+    site_bins: tuple[np.ndarray, ...]
+    bin_counts: tuple[int, ...]
+    bin_morgans: np.ndarray
+    span_morgans: float
+
+    @property
+    def total_bins(self) -> int:
+        return int(len(self.bin_morgans))
+
+    @property
+    def total_sites(self) -> int:
+        return sum(len(sb) for sb in self.site_bins)
+
+
+def morgan_join_bins(
+    blocks: Sequence[ComponentPanel],
+    genetic_map,
+    max_bin_morgans: float = JoinParameters.max_bin_morgans,
+    *,
+    min_bin_sites: int = JoinParameters.min_bin_sites,
+    max_merge_morgans: float = JoinParameters.bin_merge_max_morgans,
+) -> JoinBinning:
+    """Build mirror-symmetric equal-Morgan bins per input component (empty bins omitted).
+
+    Inside each component j with genetic span ``S_j > 0``, sites are partitioned into
+    ``n_int = max(1, _ceil_snap(S_j / max_bin_morgans))`` equal-Morgan intervals measured
+    symmetrically from both component ends; sites at the exact midpoint occupy the centre slot so
+    mirror symmetry holds for both odd and even ``n_int``. Empty intervals are dropped, sparse
+    bins holding fewer than ``min_bin_sites`` sites are coalesced symmetrically while their
+    merged genetic span stays at most ``max_merge_morgans`` (an exact no-op on dense WGS), and
+    each kept bin receives the endpoint-midpoint Morgan centre ``0.5 * (M[start] + M[stop - 1])``.
+    Components with ``S_j == 0`` (coldspots) or one site collapse to a single bin.
+    """
+    max_width = float(max_bin_morgans)
+    min_sites = int(min_bin_sites)
+    max_merge = float(max_merge_morgans)
+    site_bins_list: list[np.ndarray] = []
+    bin_counts: list[int] = []
+    center_parts: list[np.ndarray] = []
+    first_pos: int | None = None
+    last_pos: int | None = None
+    has_map = bool(getattr(genetic_map, "has_map", True))
+    fallback_rate = float(getattr(genetic_map, "fallback_rate_per_bp", 0.0)) if not has_map else 0.0
+    map_cm = getattr(genetic_map, "map_cm", None) if has_map else None
+    map_scale = (
+        max(1.0, abs(float(map_cm[-1]) - float(map_cm[0])) / 100.0)
+        if map_cm is not None and len(map_cm) > 0
+        else 0.0
+    )
+
+    for block in blocks:
+        pos = np.asarray(block.positions, dtype=np.int64).reshape(-1)
+        length = len(pos)
+        if length == 0:
+            site_bins_list.append(np.empty(0, dtype=np.int64))
+            bin_counts.append(0)
+            continue
+        if first_pos is None:
+            first_pos = int(pos[0])
+        last_pos = int(pos[-1])
+        m = np.asarray(genetic_map.cumulative_morgans(pos), dtype=np.float64).reshape(-1)
+        span = max(0.0, float((pos[-1] - pos[0]) * fallback_rate) if not has_map else float(m[-1] - m[0]))
+        if span <= 0.0 or max_width <= 0.0 or length == 1:
+            site_bins_list.append(np.zeros(length, dtype=np.int64))
+            bin_counts.append(1)
+            center_parts.append(np.array([0.5 * (m[0] + m[-1])], dtype=np.float64))
+            continue
+        n_int = max(1, _ceil_snap(span / max_width))
+        if not has_map:
+            m_left = (pos - pos[0]).astype(np.float64) * fallback_rate
+            m_right = (pos[-1] - pos).astype(np.float64) * fallback_rate
+        else:
+            m_left = m - m[0]
+            m_right = m[-1] - m
+        diff = m_left - m_right
+        mid_eps = _MIDPOINT_TOLERANCE * span
+        left = diff < -mid_eps
+        right = diff > mid_eps
+        mid = ~(left | right)
+        raw = np.empty(length, dtype=np.int64)
+        even = (n_int % 2) == 0
+        half_max = (n_int // 2 - 1) if even else (n_int // 2)
+        right_top = n_int if even else (n_int - 1)
+        if np.any(left):
+            raw[left] = np.minimum(
+                half_max,
+                np.floor((m_left[left] / span) * n_int + _FLOOR_SNAP_TOLERANCE).astype(np.int64),
+            )
+        if np.any(mid):
+            raw[mid] = n_int // 2
+        if np.any(right):
+            raw[right] = right_top - np.minimum(
+                half_max,
+                np.floor((m_right[right] / span) * n_int + _FLOOR_SNAP_TOLERANCE).astype(np.int64),
+            )
+        # raw is non-decreasing in genomic order; compress empty intervals away.
+        _, first_idx, counts = np.unique(raw, return_index=True, return_counts=True)
+        n_bins = int(len(counts))
+        if n_bins > 1 and min_sites > 1 and max_merge > 0.0 and np.any(counts < min_sites):
+            spans = [(int(f), int(f + c)) for f, c in zip(first_idx, counts, strict=True)]
+            coord_scale = max(map_scale, span) if has_map else 0.0
+            merged = _symmetric_coalesce_bins(
+                spans,
+                pos,
+                m,
+                has_map=has_map,
+                fallback_rate=fallback_rate,
+                min_sites=min_sites,
+                max_merge_morgans=max_merge,
+                coord_scale=coord_scale,
+            )
+            first_idx = np.asarray([s for s, _ in merged], dtype=np.int64)
+            counts = np.asarray([e - s for s, e in merged], dtype=np.int64)
+            n_bins = int(len(counts))
+        compressed = np.ascontiguousarray(np.repeat(np.arange(n_bins, dtype=np.int64), counts))
+        site_bins_list.append(compressed)
+        bin_counts.append(n_bins)
+        last_idx = first_idx + counts - 1
+        center_parts.append(0.5 * (m[first_idx] + m[last_idx]))
+
+    all_centers = (
+        np.ascontiguousarray(np.concatenate(center_parts), dtype=np.float64)
+        if center_parts
+        else np.empty(0, dtype=np.float64)
+    )
+    span_morgans = (
+        0.0
+        if first_pos is None or last_pos is None
+        else max(0.0, float(genetic_map.interval_morgans(first_pos, last_pos)))
+    )
+    return JoinBinning(
+        site_bins=tuple(site_bins_list),
+        bin_counts=tuple(bin_counts),
+        bin_morgans=all_centers,
+        span_morgans=span_morgans,
     )
 
 
-def bin_size(site_counts: Sequence[int]) -> int:
-    """Sites per bin for blocks of these lengths: mean sites // 20, clamped to [10, 100]."""
-    mean_sites = np.mean(site_counts)
-    return int(min(_MAX_SITES_PER_BIN, max(_MIN_SITES_PER_BIN, mean_sites // _BINS_PER_BLOCK)))
+def length_factor(
+    span_morgans: float,
+    reference_morgans: float = JoinParameters.length_reference_morgans,
+    *,
+    n_sites: int | None = None,
+    reference_sites: int = JoinParameters.length_reference_sites,
+) -> float:
+    """Continuous Morgan batch-length factor with sparse-array site guard.
+
+    When ``n_sites`` is omitted, returns ``max(1, sqrt(L_M / L_0))``. When ``n_sites`` is
+    supplied, returns ``max(1, sqrt(min(L_M / L_0, n_sites / N_0)))`` so sparse arrays with
+    fewer than ``reference_sites`` sites do not suffer Morgan penalty explosion while dense WGS
+    and zero-recombination coldspots remain governed purely by ``span_morgans / reference_morgans``.
+    Exact-mirror symmetric.
+    """
+    ref = float(reference_morgans)
+    if not (math.isfinite(ref) and ref > 0.0):
+        raise ValueError("reference_morgans must be finite and positive")
+    span = max(0.0, float(span_morgans))
+    ratio = span / ref
+    if n_sites is not None:
+        ref_sites = float(reference_sites)
+        if not (math.isfinite(ref_sites) and ref_sites > 0.0):
+            raise ValueError("reference_sites must be finite and positive")
+        ratio = min(ratio, max(0.0, float(n_sites)) / ref_sites)
+    if ratio <= 1.0:
+        return 1.0
+    return math.sqrt(ratio)
 
 
-def sites_per_bin(site_counts: Sequence[int], max_bins: int) -> int:
-    """The join's bin size for one batch: :func:`bin_size`, raised so that the batch has at most
-    about ``max_bins`` bins (max(bin_size, ceil(total sites / max_bins)))."""
-    return max(bin_size(site_counts), math.ceil(sum(int(n) for n in site_counts) / max_bins))
+def base_switch_penalties(
+    blocks: Sequence[ComponentPanel],
+    bin_morgans: np.ndarray,
+    corrected: bool,
+) -> np.ndarray:
+    """Per-edge copying-model switch penalties float64[total_bins] (nats; entry 0 is 0.0).
+
+    Entry ``t`` (``1 <= t < total_bins``) prices a state change across edge ``(t - 1) -> t`` at
+    ``path_strength(corrected) * switch_cost(reset_probability(d_t, COPYING_RATE), K)``, where
+    ``d_t = max(0.0, bin_morgans[t] - bin_morgans[t - 1])`` (floored via ``RESET_PROBABILITY_FLOOR``
+    in :func:`science.shared.copying.reset_probability`) and ``K`` is the largest founder count
+    among ``blocks``.
+    """
+    founders = max(int(block.founders) for block in blocks)
+    strength = path_strength(corrected)
+    centres = np.asarray(bin_morgans, dtype=np.float64).reshape(-1)
+    total = len(centres)
+    penalties = np.zeros(total, dtype=np.float64)
+    for t in range(1, total):
+        distance = max(0.0, float(centres[t] - centres[t - 1]))
+        penalties[t] = strength * switch_cost(reset_probability(distance, COPYING_RATE), founders)
+    return penalties
+
+
+def switch_penalties(
+    blocks: Sequence[ComponentPanel],
+    binning: JoinBinning,
+    corrected: bool,
+    *,
+    reference_morgans: float = JoinParameters.length_reference_morgans,
+    reference_sites: int = JoinParameters.length_reference_sites,
+) -> np.ndarray:
+    """Per-edge join switch penalties float64[total_bins]: ``base_switch_penalties * length_factor``."""
+    base = base_switch_penalties(blocks, binning.bin_morgans, corrected)
+    factor = length_factor(
+        binning.span_morgans,
+        reference_morgans,
+        n_sites=binning.total_sites,
+        reference_sites=reference_sites,
+    )
+    return np.ascontiguousarray(base * factor, dtype=np.float64)
+
+
+def as_penalties(penalty: np.ndarray | Sequence[float] | float, total_bins: int) -> np.ndarray:
+    """Normalise a scalar, edge-length ``(B - 1)`` or bin-length ``B`` penalty specification to
+    a writable C-contiguous ``float64[B]`` vector for the join kernels (entry 0 is unused/0.0 and
+    entry ``t >= 1`` is the switch cost across edge ``(t - 1) -> t``)."""
+    bins = int(total_bins)
+    if np.ndim(penalty) == 0:
+        out = np.full(bins, float(penalty), dtype=np.float64)
+        if bins > 0:
+            out[0] = 0.0
+        return out
+    arr = np.asarray(penalty, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(f"join penalties must be scalar or 1-d, got shape {arr.shape}")
+    if len(arr) == bins:
+        if arr.flags.c_contiguous and arr.flags.writeable and arr.dtype == np.float64:
+            return arr
+        return np.array(arr, dtype=np.float64, order="C", copy=True)
+    if bins > 0 and len(arr) == bins - 1:
+        out = np.empty(bins, dtype=np.float64)
+        out[0] = 0.0
+        out[1:] = arr
+        return out
+    raise ValueError(f"expected join penalty length {bins} or {max(0, bins - 1)}, got {len(arr)}")
 
 
 class EmissionLayout:
@@ -155,19 +538,21 @@ class EmissionLayout:
 
 
 @kernel(overloads=overloads_for(__name__, "_binned_log_emissions"), cache=True, parallel=True, nogil=True)
-def _binned_log_emissions(flat, start, likelihoods, offset, alleles, source_rows, usable, complete, sites_per_bin):
+def _binned_log_emissions(
+    flat, start, likelihoods, offset, alleles, source_rows, usable, complete, site_bins, n_bins
+):
     """Fill one block's binned emissions into ``flat`` (EmissionLayout order, from ``start``).
 
     likelihoods: float[S, L_total, 3] the batch's evidence; the block's sites are the columns
     offset .. offset + L - 1. alleles: int8[K, L] inference calls; source_rows: int32[K, L];
-    usable: kept sites with some called founder; complete: every founder called at the site.
+    usable: kept sites with some called founder; complete: every founder called at the site;
+    site_bins: int64[L] bin index in ``0 .. n_bins - 1`` of each site.
 
     At a complete site only the three dosage codes occur, so only their logs are evaluated; the
     values are the same as with all seven (each code's log is computed alone).
     """
     founders, sites = alleles.shape
-    bins = (sites + sites_per_bin - 1) // sites_per_bin
-    width = (founders * (founders + 1) // 2) * bins
+    width = (founders * (founders + 1) // 2) * n_bins
     for sample in prange(likelihoods.shape[0]):
         base = start + sample * width
         for index in range(width):
@@ -180,7 +565,7 @@ def _binned_log_emissions(flat, start, likelihoods, offset, alleles, source_rows
             informative, p0, p1, p2 = centred_likelihoods(p0, p1, p2)
             if not informative:
                 continue
-            column = site // sites_per_bin
+            column = site_bins[site]
             if complete[site]:
                 for code in range(3):
                     logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
@@ -188,7 +573,7 @@ def _binned_log_emissions(flat, start, likelihoods, offset, alleles, source_rows
                     allele = alleles[first, site]
                     for second in range(first, founders):
                         value = logs[allele + alleles[second, site]]
-                        flat[base + pair_index(first, second) * bins + column] += value
+                        flat[base + pair_index(first, second) * n_bins + column] += value
             else:
                 for code in range(7):
                     logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
@@ -201,11 +586,15 @@ def _binned_log_emissions(flat, start, likelihoods, offset, alleles, source_rows
                                 source_rows[first, site] == source_rows[second, site],
                             )
                         ]
-                        flat[base + pair_index(first, second) * bins + column] += value
+                        flat[base + pair_index(first, second) * n_bins + column] += value
 
 
-def binned_emissions(inputs: JoinInputs, sites_per_bin: int, claim: Callable[[], int] | None = None) -> EmissionLayout:
-    """The binned emissions of every block of a join (``inputs``: JoinInputs).
+def binned_emissions(
+    inputs: JoinInputs,
+    binning: JoinBinning,
+    claim: Callable[[], int] | None = None,
+) -> EmissionLayout:
+    """The binned emissions of every block of a join (``inputs``: JoinInputs; ``binning``: JoinBinning).
 
     Each block reads its pre-fill inference calls, its kept mask and its source rows (founders
     copying one prepared row share an unknown allele); the evidence is ``inputs.gl``. The Numba
@@ -216,13 +605,16 @@ def binned_emissions(inputs: JoinInputs, sites_per_bin: int, claim: Callable[[],
     layout = EmissionLayout(
         inputs.sample_count,
         [block.founders for block in blocks],
-        [math.ceil(len(block.positions) / sites_per_bin) for block in blocks],
+        binning.bin_counts,
     )
     for j, block in enumerate(blocks):
         alleles = np.ascontiguousarray(block.inference, dtype=np.int8)
         called = alleles >= 0
         usable = np.ascontiguousarray(np.asarray(block.kept, dtype=np.bool_) & called.any(axis=0))
         complete = np.ascontiguousarray(called.all(axis=0))
+        site_bins = np.ascontiguousarray(binning.site_bins[j], dtype=np.int64)
+        if not site_bins.flags.writeable:
+            site_bins = site_bins.copy()
         if claim is not None:
             claim()
         _binned_log_emissions(
@@ -234,9 +626,20 @@ def binned_emissions(inputs: JoinInputs, sites_per_bin: int, claim: Callable[[],
             np.ascontiguousarray(block.source_rows, dtype=np.int32),
             usable,
             complete,
-            int(sites_per_bin),
+            site_bins,
+            int(binning.bin_counts[j]),
         )
     return layout
 
 
-__all__ = ["switch_penalty", "base_switch_penalty", "length_factor", "bin_size", "sites_per_bin", "EmissionLayout", "binned_emissions"]
+__all__ = [
+    "JoinBinning",
+    "morgan_bin_count_bound",
+    "morgan_join_bins",
+    "base_switch_penalties",
+    "length_factor",
+    "switch_penalties",
+    "as_penalties",
+    "EmissionLayout",
+    "binned_emissions",
+]

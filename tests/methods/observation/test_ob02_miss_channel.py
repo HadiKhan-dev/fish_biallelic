@@ -171,7 +171,7 @@ def test_the_view_gathers_through_the_channel_and_is_accepted_as_evidence_likeli
     evidence = ContigEvidence(
         contig="c", sample_ids=tuple("abcd"), positions=np.arange(6) * 10 + 1, likelihoods=view,
         observed=np.ones((4, 6), bool), discovery_sites=np.ones(6, bool), founder_excluded=np.zeros(4, bool),
-        block_spans=np.array([[0, 6]]), counts=None, cohort_frequencies=None, loo_frequencies=None,
+        site_information=np.zeros(6, dtype=np.float64), counts=None, cohort_frequencies=None, loo_frequencies=None,
         payload_identity="p",
     )
     assert evidence.likelihoods is view

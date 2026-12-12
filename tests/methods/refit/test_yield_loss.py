@@ -1039,7 +1039,8 @@ def test_refit_chromosome_pair_array_and_site_miss_persistence_filter():
         positions=positions,
         site_indices=np.arange(n_sites, dtype=np.int64),
     )
-    bins = SimpleNamespace(n_bins=n_bins, edges=bin_edges, starts=np.arange(n_bins, dtype=np.int64))
+    bins = SimpleNamespace(n_bins=n_bins, edges=bin_edges, starts=np.arange(n_bins, dtype=np.int64),
+                           window_index=np.arange(n_bins, dtype=np.int64))
     @dataclass(frozen=True)
     class _Panel:
         released: np.ndarray
@@ -1069,7 +1070,7 @@ def test_refit_chromosome_pair_array_and_site_miss_persistence_filter():
         components=(comp,),
         robustness_epsilon=0.01,
         allele_misread=0.0,
-        parameters=SimpleNamespace(read_classes=2, snps_per_bin=10, reference_snps_per_bin=10, emission_log_floor=1e-12),
+        parameters=SimpleNamespace(read_classes=2, emission_log_floor=1e-12),
     )
     ev = SimpleNamespace(
         contig="c1",

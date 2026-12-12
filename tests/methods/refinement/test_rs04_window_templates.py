@@ -15,29 +15,46 @@ def expected_starts(units, width, stride):
     return sorted(set(range(0, units - width + 1, stride)) | {units - width})
 
 
-@pytest.mark.parametrize("blocks", [3, 8, 9, 13, 20])
-def test_fine_templates_cover_blocks_with_width_eight_and_stride_four(blocks):
-    from haplotype_reconstruction.science.assembly.refinement.parameters import FINE_STRIDE, FINE_WINDOW
-    from haplotype_reconstruction.science.assembly.refinement.proposals import window_templates
+@pytest.mark.parametrize("blocks", [3, 8, 12, 13, 20])
+def test_fine_templates_cover_blocks_with_morgan_clamped_width_and_stride(blocks):
+    from haplotype_reconstruction.science.assembly.refinement.parameters import (
+        FINE_WINDOW_MAX,
+        FINE_WINDOW_MIN,
+        FINE_WINDOW_MORGANS,
+    )
+    from haplotype_reconstruction.science.assembly.refinement.proposals import RefinementWindows, window_templates
 
+    assert (FINE_WINDOW_MORGANS, FINE_WINDOW_MIN, FINE_WINDOW_MAX) == (0.015, 4, 12)
+    # Without a map, fine windows fall back to the upper clamp (12, stride 6).
     templates = window_templates(blocks, None)
-    assert (FINE_WINDOW, FINE_STRIDE) == (8, 4)
-    assert templates == [("fine", a, min(blocks, a + 8)) for a in expected_starts(blocks, 8, 4)]
+    assert templates == [("fine", a, min(blocks, a + 12)) for a in expected_starts(blocks, 12, 6)]
     assert templates[-1][2] == blocks  # the last block is always covered
+    # With Morgan-derived widths (e.g. 0.25 cM blocks -> fine width 6, stride 3).
+    rw = RefinementWindows(6, 3, 4, 2, 48, 12, 6)
+    morgan_templates = window_templates(blocks, None, windows=rw)
+    assert morgan_templates == [("fine", a, min(blocks, a + 6)) for a in expected_starts(blocks, 6, 3)]
+    assert morgan_templates[-1][2] == blocks
 
 
-@pytest.mark.parametrize("units", [2, 4, 5, 7])
+@pytest.mark.parametrize("units", [2, 4, 6, 7, 10])
 def test_coarse_templates_follow_every_fine_template(units):
-    from haplotype_reconstruction.science.assembly.refinement.parameters import COARSE_STRIDE, COARSE_WINDOW
-    from haplotype_reconstruction.science.assembly.refinement.proposals import window_templates
+    from haplotype_reconstruction.science.assembly.refinement.parameters import (
+        COARSE_WINDOW_MAX,
+        COARSE_WINDOW_MIN,
+        COARSE_WINDOW_MORGANS,
+    )
+    from haplotype_reconstruction.science.assembly.refinement.proposals import RefinementWindows, window_templates
 
+    assert (COARSE_WINDOW_MORGANS, COARSE_WINDOW_MIN, COARSE_WINDOW_MAX) == (0.08, 2, 6)
     groups = [(2 * u, 2 * u + 2) for u in range(units)]
     templates = window_templates(2 * units, groups)
     kinds = [kind for kind, _, _ in templates]
     assert kinds == sorted(kinds, key=lambda k: k != "fine")  # every fine template before every coarse one
     coarse = [t for t in templates if t[0] == "coarse"]
-    assert (COARSE_WINDOW, COARSE_STRIDE) == (4, 2)
-    assert coarse == [("coarse", i, min(units, i + 4)) for i in expected_starts(units, 4, 2)]
+    assert coarse == [("coarse", i, min(units, i + 6)) for i in expected_starts(units, 6, 3)]
+    rw = RefinementWindows(6, 3, 4, 2, 48, 12, 6)
+    morgan_coarse = [t for t in window_templates(2 * units, groups, windows=rw) if t[0] == "coarse"]
+    assert morgan_coarse == [("coarse", i, min(units, i + 4)) for i in expected_starts(units, 4, 2)]
 
 
 def test_proposals_list_focal_founders_in_index_order_with_block_row_alphabets():

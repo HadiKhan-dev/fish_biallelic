@@ -16,8 +16,8 @@ from tests.methods.relatedness import _builders as B
 
 pytestmark = pytest.mark.method_unit("rl01")
 
-# Keep every site: these tests are about the terms, not the site gates (rl03).
-EVERY_SITE = FamilyParameters(minor_allele_frequency=0.0, minimum_observed=0.0, family_site_step=1)
+# Keep every site: these tests are about the terms, not the site gates or map budget (rl03).
+EVERY_SITE = FamilyParameters(minor_allele_frequency=0.0, minimum_observed=0.0, coldspot_plateau_cap=10_000)
 
 
 def _random_evidence(rng, n=6, sites=40):

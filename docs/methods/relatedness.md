@@ -35,11 +35,18 @@ Cost and scope: O(L_c) per contig: the stored law is read, not refitted.
 <a id="rl03"></a>
 ## rl03 Site selection and thinning (family sites)
 
-For family sites, apply the inclusive minor-frequency gate and compare the floating mean of the Boolean observation mask with the inclusive observed-share threshold, then thin the survivors.
+For family sites, apply the inclusive minor-frequency gate (`minor_allele_frequency`, on `min(p, 1 - p)`) and compare the floating mean of the Boolean observation mask with the inclusive observed-share threshold (`minimum_observed`). Then apply the four-step physical-independence and map budget on each contig:
+
+1. **Read-sharing spacing first:** enforce the contig's resolved read-sharing range across all gate-passing sites so no two kept sites lie closer than the range (an unresolved range arrives as 0 and leaves all gate-passing sites intact).
+2. **Zero-Morgan plateau cap:** on a contig with a supplied genetic map (`has_map`), cap every contiguous zero-Morgan plateau (`ΔM = 0`) within the map's knot span to at most `coldspot_plateau_cap` symmetrically, uniformly spaced sites.
+3. **Per-contig target budget:** set the target count `M_target = min(max_contig_sites, max(coldspot_plateau_cap, ceil(sites_per_morgan * L_M), map_free_floor))`, where `L_M` is the surviving genetic span in Morgans and `map_free_floor = ceil(fallback_bp / map_free_bp_step)` over the physical span measured by the fallback rate (all of a map-free contig, any tail outside a partial map's knots, and 0 inside a map's knots), protecting genome-wide rate estimation against a mis-scaled fallback map.
+4. **Symmetric thinning:** if surviving sites `E <= M_target`, retain all `E` sites; otherwise select `M_target` sites by uniform chromosome-mirror-symmetric spacing.
+
+Selection depends only on `min(p, 1 - p)`, the observation mask, physical positions, the read-sharing range and the genetic map, preserving REF/ALT swap invariance and sample-order invariance without reading sample metadata.
 
 Implementation: [science/relatedness/run.py](../../haplotype_reconstruction/science/relatedness/run.py).
 
-Parameters by name: `minor_allele_frequency`, `minimum_observed`, `family_site_step`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `minor_allele_frequency`, `minimum_observed`, `coldspot_plateau_cap`, `sites_per_morgan`, `max_contig_sites`, `map_free_bp_step`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L_c). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 

@@ -13,7 +13,12 @@ from tests.methods.painting import _builders as builders
 
 def test_changing_held_out_values_cannot_change_their_predicted_genotype_laws():
     case = builders.simulated_component(620, n_samples=4, n_sites=24, n_founders=2, depth=7.0)
-    parameters = builders.config(snps_per_bin=4, reference_snps_per_bin=8, calibration_folds=2)
+    parameters = builders.config(
+        max_bin_morgans=0.01, max_bin_sites=4, reference_window_morgans=0.02, reference_window_max_bp=500_000,
+        reference_window_max_sites=8, reference_window_min_sites=1, calibration_folds=2,
+        calibration_fold_max_bp=60_000, calibration_fold_min_bp=60_000, calibration_fold_min_sites=1,
+        calibration_fold_max_morgans=1.0,
+    )
     options = dict(fold=1, folds=2, batch_samples=4, reverse=False, divisor=2.0,
                    emission_builder=builders.builder(case.cohort), copy_mass=builders.COPY_MASS)
 
@@ -35,7 +40,8 @@ def test_changing_held_out_values_cannot_change_their_predicted_genotype_laws():
 def test_single_divisor_replay_and_shared_fold_score_the_same_observed_cells(fold):
     case = builders.simulated_component(609, n_samples=4, n_sites=16, n_founders=2, depth=6.0)
     parameters = builders.config(
-        snps_per_bin=4, reference_snps_per_bin=8, calibration_folds=2, divisor_grid=(1.0, 2.0),
+        max_bin_morgans=0.01, max_bin_sites=4, reference_window_morgans=0.02, reference_window_max_bp=500_000,
+        reference_window_max_sites=8, reference_window_min_sites=1, calibration_folds=2, divisor_grid=(1.0, 2.0),
     )
     data = builders.evidence(case.likelihoods, case.observed, case.cohort)
     options = dict(batch_samples=4, reverse=False, emission_builder=builders.builder(case.cohort),

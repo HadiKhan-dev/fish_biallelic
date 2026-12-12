@@ -100,9 +100,22 @@ def test_calibration_retains_the_fixed_model_for_disabled_or_empty_folds():
     config = ReadModelParameters(fold_window_bp=20)
     model, result = calibration.calibrate(counts, positions, replace(config, enabled=False))
     assert model is None and result.fallback_reason == "calibration disabled"
-    model, result = calibration.calibrate(counts, positions, config)
+
+    # Zero-span contig (all sites at one coordinate) cannot be separated into train and held-out folds.
+    zero_span = np.full(len(positions), 10, dtype=np.int64)
+    model, result = calibration.calibrate(counts, zero_span, config)
     assert model is None and not result.applied
     assert result.fold_observations == (3 * len(positions), 0)
+    assert "training and held-out folds" in result.fallback_reason
+
+    # Multi-window contig where held-out sites carry zero admitted observations also invokes the empty-fold fallback.
+    wide_positions = np.arange(1, 61, dtype=np.int64)
+    wide_counts = np.zeros((3, len(wide_positions), 2), dtype=np.int32)
+    train_sites = (wide_positions // config.fold_window_bp) % 4 < 2
+    wide_counts[:, train_sites, :] = 2
+    model, result = calibration.calibrate(wide_counts, wide_positions, config)
+    assert model is None and not result.applied
+    assert result.fold_observations == (3 * int(train_sites.sum()), 0)
     assert "training and held-out folds" in result.fallback_reason
 
 

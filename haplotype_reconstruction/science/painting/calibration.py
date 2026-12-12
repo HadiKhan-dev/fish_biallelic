@@ -13,10 +13,10 @@ from ..shared.cohort import gather_laws
 from ..shared.observation import background_likelihoods, misread_matrix
 from . import emissions, fidelity
 from .genotype_laws import dosage_laws
-from .parameters import EMISSION_CACHE_MAX_BYTES
+from .parameters import EMISSION_CACHE_MAX_BYTES, NOMINAL_WINDOW_SITES
 from .label_continuity import relabel_component
 from .run import component_model, decoding_grid, decoding_model, _raw_batches
-from .states import with_cohort
+from .states import build_calibration_fold_blocks, with_cohort
 
 
 @dataclass(frozen=True)
@@ -45,7 +45,9 @@ def hidden_part(bins, b, fold, folds):
     return start + fold * width // folds, start + (fold + 1) * width // folds
 
 
-def correlation(divisor, reference_sites):
+def correlation(divisor, reference_sites=NOMINAL_WINDOW_SITES):
+    """Site correlation r = (divisor - 1) / (NOMINAL_WINDOW_SITES - 1) applied per reference window via
+    D = 1 + max(n_w - 1, 0) * r."""
     return (float(divisor) - 1.0) / (int(reference_sites) - 1)
 
 
@@ -161,20 +163,38 @@ def hidden_scores(mass, paths, site_bin, probabilities, gl, observed, epsilon, b
 
 
 def _fold_view(states, bins, sites, evidence, fold, folds, batch_samples, emission_builder, allele_misread=0.0,
-               *, collect_scores=True):
-    """One fold's view of a component, read once for every divisor: the observed flags with the fold's part of every
-    window hidden, the shared weight-one evidence build, the hidden sites (selected-site indices, in order) with
-    their bins and evidence columns and, per sample batch, their normalised genotype likelihoods and original
-    observed flags."""
-    parts = [hidden_part(bins, b, fold, folds) for b in range(bins.n_bins)]
-    hidden_sites = np.concatenate([np.arange(low, high, dtype=np.int64) for low, high in parts])
-    site_bin = np.repeat(np.arange(bins.n_bins, dtype=np.int64), [high - low for low, high in parts])
+               *, collect_scores=True, fold_blocks=None):
+    """One fold's view of a component, read once for every divisor: the observed flags with the fold's hidden sites
+    masked, the shared weight-one evidence build, the hidden sites (selected-site indices, in order) with their
+    reference bins and evidence columns and, per sample batch, their normalised genotype likelihoods and original
+    observed flags.
+
+    When ``fold_blocks`` is supplied (H12 Job B contiguous read-independent blocks), hides every block k with
+    ``k % folds == fold``. Otherwise (legacy read_classes = 1 within-window divisor calibration), hides ``hidden_part``
+    of every reference window.
+    """
+    if fold_blocks is not None:
+        parts = [blk for k, blk in enumerate(fold_blocks) if (k % folds) == fold]
+        if parts:
+            hidden_sites = np.concatenate([np.arange(low, high, dtype=np.int64) for low, high in parts])
+            site_bin = np.searchsorted(bins.stops, hidden_sites, side="right").astype(np.int64)
+        else:
+            hidden_sites = np.zeros(0, dtype=np.int64)
+            site_bin = np.zeros(0, dtype=np.int64)
+    else:
+        parts = [hidden_part(bins, b, fold, folds) for b in range(bins.n_bins)]
+        hidden_sites = (
+            np.concatenate([np.arange(low, high, dtype=np.int64) for low, high in parts])
+            if parts
+            else np.zeros(0, dtype=np.int64)
+        )
+        site_bin = np.repeat(np.arange(bins.n_bins, dtype=np.int64), [high - low for low, high in parts])
     hidden_columns = sites[states.site_indices][hidden_sites]
     hidden = np.zeros(evidence.observed.shape[1], dtype=np.bool_)
     hidden[hidden_columns] = True
     held = {}
     n_samples = evidence.observed.shape[0]
-    for start in range(0, n_samples, batch_samples) if collect_scores else ():
+    for start in range(0, n_samples, batch_samples) if collect_scores and len(hidden_columns) else ():
         stop = min(start + batch_samples, n_samples)
         values, seen = emissions.gather_sites(
             evidence.likelihoods, evidence.observed, hidden_columns, slice(start, stop)
@@ -184,7 +204,7 @@ def _fold_view(states, bins, sites, evidence, fold, folds, batch_samples, emissi
         del values
     return (
         HiddenObserved(evidence.observed, hidden),
-        emissions.SharedEmissions(emission_builder, 1, EMISSION_CACHE_MAX_BYTES),
+        emissions.SharedEmissions(emission_builder, EMISSION_CACHE_MAX_BYTES),
         hidden_sites,
         site_bin,
         hidden_columns,
@@ -201,7 +221,7 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
     ``law`` float32[N, H, 2]: filled with every sample's predicted genotype law at the hidden sites instead of
     scoring."""
     masked, shared, hidden_sites, site_bin, hidden_columns, held = view
-    r = correlation(divisor, reference.reference_snps_per_bin)
+    r = correlation(divisor)
     model = component_model(
         panel,
         evidence.likelihoods,
@@ -231,7 +251,7 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
         emission_cache_bytes=EMISSION_CACHE_MAX_BYTES,
         emission_builder=shared,
     )
-    states, bins = decoding_grid(painted, reference)
+    states, bins = decoding_grid(painted, reference, genetic_map)
     capable, _, local_keys, _, selected = decoding_model(states, bins, sites, genetic_map, model)
     if not np.array_equal(selected[hidden_sites], hidden_columns):
         raise ValueError("label continuity changed the selected sites of a calibration component")
@@ -279,20 +299,28 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
 
 
 def reference_fold(panels, evidence, config, genetic_map, epsilon, *, fold, folds, batch_samples, reverse,
-                   emission_builder, divisor, copy_mass):
-    """Predict every sample's genotype law at the columns of one held-out fold: (contig columns int64[H], laws
-    float32[N, H, 2])."""
-    reference = replace(config, snps_per_bin=config.reference_snps_per_bin)
+                   emission_builder, divisor, copy_mass, read_sharing_reach_bp=0):
+    """Predict every sample's genotype law at the columns of one read-independent Job B calibration fold:
+    (contig columns int64[H], laws float32[N, H, 2])."""
+    reference = replace(config, reference_grid=True)
     sites, laws = [], []
     n_samples = evidence.observed.shape[0]
     panels = with_cohort(panels, evidence.loo_frequencies)
     for panel in panels:
-        states, bins = decoding_grid(panel, reference)
+        states, bins = decoding_grid(panel, reference, genetic_map)
         if not bins.n_bins:
             continue
         columns = panel.site_indices()
+        fold_blocks = build_calibration_fold_blocks(
+            states.positions,
+            genetic_map,
+            config,
+            read_sharing_reach_bp=int(read_sharing_reach_bp),
+            folds=int(folds),
+        )
         view = _fold_view(
-            states, bins, columns, evidence, fold, folds, batch_samples, emission_builder, collect_scores=False,
+            states, bins, columns, evidence, fold, folds, batch_samples, emission_builder,
+            collect_scores=False, fold_blocks=fold_blocks,
         )
         held_columns = view[4]
         if not len(held_columns):
@@ -318,17 +346,19 @@ def divisor_unit(
     The (fold, divisor) units of a contig are independent of one another. The stage fits one candidate this way (a
     step command's --divisor); a fold's candidates go through divisor_scores, which computes the same units in
     sequence on one shared fold view, with the same values."""
-    reference = replace(config, snps_per_bin=config.reference_snps_per_bin)
+    reference = replace(config, reference_grid=True)
     scores, paths, cells = [], [], 0
     panels = with_cohort(panels, evidence.loo_frequencies)
     for panel in panels:
-        states, bins = decoding_grid(panel, reference)
+        states, bins = decoding_grid(panel, reference, genetic_map)
         if not bins.n_bins:
             continue
         sites = panel.site_indices()
         view = _fold_view(
             states, bins, sites, evidence, fold, config.calibration_folds, batch_samples, emission_builder, allele_misread
         )
+        if not len(view[4]):
+            continue
         score, path, count = _divisor_unit(
             panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor,
             copy_mass=copy_mass,
@@ -353,12 +383,12 @@ def divisor_scores(panels, evidence, config, genetic_map, epsilon, *, batch_samp
         grid = sorted(set(config.divisor_grid))
         if len(grid) == 1:
             return ()
-    reference = replace(config, snps_per_bin=config.reference_snps_per_bin)
+    reference = replace(config, reference_grid=True)
     folds = range(config.calibration_folds) if folds is None else folds
     totals = {(divisor, fold): [[], [], 0] for divisor in grid for fold in folds}
     panels = with_cohort(panels, evidence.loo_frequencies)
     for panel in panels:
-        states, bins = decoding_grid(panel, reference)
+        states, bins = decoding_grid(panel, reference, genetic_map)
         if not bins.n_bins:
             continue
         sites = panel.site_indices()
@@ -366,6 +396,8 @@ def divisor_scores(panels, evidence, config, genetic_map, epsilon, *, batch_samp
             view = _fold_view(
                 states, bins, sites, evidence, fold, config.calibration_folds, batch_samples, emission_builder, allele_misread
             )
+            if not len(view[4]):
+                continue
             for divisor in grid:
                 score, path, count = _divisor_unit(
                     panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor,

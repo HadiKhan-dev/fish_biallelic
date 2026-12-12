@@ -83,9 +83,20 @@ def score(prepared, compact, chromosome, panel, eligibility, parameters, offset,
         "transmission_grid", "pair_incompatible", "pair_chance_exposure", "pair_bins")}
     descriptors = []
     reverse = parameters.reverse_conventions if reverse is None else reverse
+    comp_weights = [
+        exposure.bin_morgan_weights(
+            component.selector_switch_probability,
+            parameters.exposure.nominal_bin_morgans,
+            switch_clip=material.switch_clip,
+            fallback_uniform=False,
+        )
+        for component in prepared.components
+    ]
+    if sum(float(w.sum()) for w in comp_weights) <= 0.0:
+        comp_weights = [np.ones(component.n_bins, dtype=np.float64) for component in prepared.components]
     start = float(offset)
     piece_start = 0
-    for component in prepared.components:
+    for component, comp_w in zip(prepared.components, comp_weights, strict=True):
         axis, description = blocks.pieces(component.selector_switch_probability, start, last, material,
                                           component.component_index)
         start += blocks.component_length(component.selector_switch_probability, material)
@@ -118,16 +129,17 @@ def score(prepared, compact, chromosome, panel, eligibility, parameters, offset,
         present = np.count_nonzero(component.state_classes >= 0, axis=2)
         for piece in description:
             first, stop = piece.first_bin, piece.stop_bin
+            piece_w = comp_w[first:stop]
             matched, exposed, explained, pair_exposed = exposure.expected_structure(
                 np.ascontiguousarray(state.pair_masses[:, first:stop]), component.anchored_states,
-                required, trios, component.sources.available, claim_threads)
+                required, trios, component.sources.available, claim_threads, bin_weights=piece_w)
             for key, value in (("edge_matched", matched[edges[:, 0], edges[:, 1]]),
                                ("edge_exposed", exposed[edges[:, 0], edges[:, 1]]),
                                ("pair_explained", explained), ("pair_exposed", pair_exposed),
                                ("junctions", costs[:, max(first, 1) - 1:stop - 1].sum(axis=1)),
-                               ("callable_bins", present[:, first:stop].sum(axis=1))):
+                               ("callable_bins", present[:, first:stop] @ piece_w)):
                 parts[key].append(np.asarray(value, dtype=np.float64)[None])
-            parts["total_bins"].append(float(stop - first))
+            parts["total_bins"].append(float(piece_w.sum()))
             parts["informative_markers"].append(int(component.bin_sizes[first:stop].sum()))
         claim_threads()
         # The transmission blocks at every value of the mismatch grid (the decision takes the run's own allowance

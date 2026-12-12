@@ -72,7 +72,15 @@ def interval_values(weights, first, second, qa, qb, out):
 
 
 @kernel(overloads=overloads_for(__name__, "pair_segment_dp"), cache=True, nogil=True)
-def pair_segment_dp(emission, first, second, qa, qb, penalty, prune=True):
+def pair_segment_dp(emission, first, second, qa, qb, penalties, prune=True):
+    """Exact segment DP for all pair-excluded forward maxima under per-edge ``penalties[t]``.
+
+    ``penalties`` is float64[m] with entry 0 unused and ``penalties[t]`` the switch penalty
+    across edge ``(t - 1) -> t``. Dominance pruning at bin ``t`` tests whether segment ``[u..t]``
+    can beat switching at the *outgoing* edge ``t -> t + 1`` (cost ``penalties[t + 1]``, skipped
+    at the terminal bin ``t = m - 1``) so certificates stay exact across non-uniform / coldspot
+    transitions.
+    """
     m, Q = emission.shape
     P = len(qa)
     values = np.empty((m, P))
@@ -98,22 +106,24 @@ def pair_segment_dp(emission, first, second, qa, qb, penalty, prune=True):
             for z in range(Q):
                 weights[u, z] += emission[t, z]
             interval_values(weights[u], first, second, qa, qb, interval)
+            pu = penalties[u]
             for d in range(P):
                 if not alive[u, d]:
                     continue
                 pair_visits += 1
-                v = interval[d] if u == 0 else values[u - 1, d] - penalty + interval[d]
+                v = interval[d] if u == 0 else values[u - 1, d] - pu + interval[d]
                 scores[u, d] = v
                 if v > values[t, d]:
                     values[t, d] = v
         max_active = max(max_active, active_count)
-        if prune:
+        if prune and t + 1 < m:
+            next_penalty = penalties[t + 1]
             for u in range(t + 1):
                 if not active[u]:
                     continue
                 keep = False
                 for d in range(P):
-                    if alive[u, d] and scores[u, d] <= values[t, d] - penalty:
+                    if alive[u, d] and scores[u, d] <= values[t, d] - next_penalty:
                         alive[u, d] = False
                     if alive[u, d]:
                         keep = True
@@ -148,7 +158,7 @@ def workspace_bytes(k, m, queries):
 
 
 @kernel(overloads=overloads_for(__name__, "regions"), cache=True, nogil=True)
-def regions(flat, block_start, block_haps, block_bins, rows, penalty, sample, qa, qb):
+def regions(flat, block_start, block_haps, block_bins, rows, penalties, sample, qa, qb):
     k = rows.shape[0]
     first, second = pair_lists(np.ones(k, np.bool_))
     m = 0
@@ -162,7 +172,7 @@ def regions(flat, block_start, block_haps, block_bins, rows, penalty, sample, qa
         base = block_start[block] + sample * (haps * (haps + 1) // 2) * bins
         _gather_states(flat, base, haps, bins, rows, first, second, block, emission[offset : offset + bins])
         offset += bins
-    return pair_segment_dp(emission, first, second, qa, qb, penalty)[0]
+    return pair_segment_dp(emission, first, second, qa, qb, penalties)[0]
 
 
 __all__ = ["best_without", "interval_values", "pair_segment_dp", "choose_segments", "workspace_bytes", "regions"]

@@ -174,7 +174,7 @@ def test_checked_block_receipt_resumes_and_binds_evidence_and_observation(tmp_pa
     assert ids != records.identities(config, **{**inputs, "map_identity": "map-v2"})  # the working map prices a switch
     file = CheckpointFile(tmp_path / "c1.ckpt", name="c1", kind="contig")
     key = records.block_key(0)
-    tasks.publish_plan(file, ids[records.PLAN], 1)
+    tasks.publish_plan(file, ids[records.PLAN], np.array([[0, 8]], dtype=np.int64))
     first = tasks.execute_block(file, ids[key], evidence, config, outlier_rate=0.0, bin_reset=builders.BIN_RESET)
     assert first is not None
     assert resume(file, records.diagnostic_key(0), ids[key]) is not None
@@ -249,7 +249,7 @@ def test_the_published_blocks_give_the_estimate_selection_and_painting_read(tmp_
                   map_identity="map-v1", numerical_policy=NumericalPolicy.current(), ties=tasks._DEFAULT_TIES)
     ids = records.identities(config, **inputs)
     file = CheckpointFile(tmp_path / "c1.ckpt", name="c1", kind="contig")
-    tasks.publish_plan(file, ids[records.PLAN], 2)
+    tasks.publish_plan(file, ids[records.PLAN], np.array([[0, 30], [30, 60]], dtype=np.int64))
     blocks = []
     for index, (seed, injected) in enumerate(((11, 3), (12, 5))):
         likelihoods, observed, _ = _unexplained_block(seed, injected)

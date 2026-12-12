@@ -44,7 +44,13 @@ class PhaseParameters:
         parental homologue it copies there is pinned by the parent's own reads: on each flank the parent's pair beats
         every pair putting the other junction label on that homologue, whatever the partner, by at least this many
         nats.
-      junction_pin_reference_bins: the flank window of that test (reference windows, cut at the relative's own label changes).
+      junction_pin_morgans: genetic flank span (Morgans) inspected on each side of a junction candidate while
+        the parent's labels stay put (capped by ``junction_pin_max_bp`` in coldspots and ``junction_pin_max_bins``).
+      junction_pin_max_bp: physical flank cap (bp) for the Morgan flank walk on low-recombination/coldspot spans.
+      junction_pin_max_bins: fine-bin cap for the Morgan flank walk.
+      junction_pin_min_sites: minimum painted sites inspected on each flank before stopping on sparse maps
+        (guarded by ``junction_pin_max_morgans_sparse``).
+      junction_pin_max_morgans_sparse: hard genetic ceiling (Morgans) on the sparse-map site-floor flank walk.
     Release (release.py):
       The release's site model: given its label pair, each homologue carries its label's panel allele (with its own
         leave-one-out flip probability, allele_evidence.py) or, with probability e = 1 - sqrt(1 - eps), departs to an
@@ -151,11 +157,45 @@ class PhaseParameters:
             "units": "nats",
         },
     )
-    junction_pin_reference_bins: int = field(
-        default=10,
+    junction_pin_morgans: float = field(
+        default=0.02,
         metadata={
-            "provenance": "FP10; inspect up to 10 painting reference windows per flank, stopping at parental label changes.",
-            "units": "reference windows",
+            "provenance": (
+                "FP10 / H14; inspect at least 2.0 cM (10 x 0.20 cM reference windows; matching baseline's ~2.2 cM "
+                "flank on TroMau chr6) per flank while parental labels stay put."
+            ),
+            "units": "Morgans",
+        },
+    )
+    junction_pin_max_bp: int = field(
+        default=2_000_000,
+        metadata={
+            "provenance": "FP10 / H14; 2 Mb physical flank cap preventing unbounded walks in Delta M = 0 coldspots.",
+            "units": "bp",
+        },
+    )
+    junction_pin_max_bins: int = field(
+        default=200,
+        metadata={
+            "provenance": "FP10 / H14; fine-bin cap on the Morgan flank walk.",
+            "units": "bins",
+        },
+    )
+    junction_pin_min_sites: int = field(
+        default=1000,
+        metadata={
+            "provenance": (
+                "FP10 / H14; sparse-map site floor matching baseline 10 x 100 painted sites per flank, recovering "
+                "all pinnable flanks on fine Morgan grids (TroMau chr6 audit: 88 -> 82 = unbounded)."
+            ),
+            "units": "sites",
+        },
+    )
+    junction_pin_max_morgans_sparse: float = field(
+        default=0.25,
+        metadata={
+            "provenance": "FP10 / H14; 25 cM genetic ceiling bounding the sparse-map site-floor flank extension.",
+            "units": "Morgans",
         },
     )
     genotype_posterior: float = field(
@@ -239,9 +279,14 @@ class PhaseParameters:
     def __post_init__(self):
         if not self.failure_rate > 0 or not self.failure_length > 0:
             raise SettingsError("family_phase failure_rate (per Morgan) and failure_length (Morgans) must be positive")
-        for name in ("max_sweeps", "junction_min_samples", "junction_pin_reference_bins"):
+        for name in ("max_sweeps", "junction_min_samples", "junction_pin_max_bp", "junction_pin_max_bins",
+                     "junction_pin_min_sites"):
             if int(getattr(self, name)) != getattr(self, name) or getattr(self, name) < 1:
                 raise SettingsError(f"family_phase.{name} must be a positive integer")
+        if not self.junction_pin_morgans > 0 or not self.junction_pin_max_morgans_sparse > 0:
+            raise SettingsError("family_phase junction pin Morgan bounds must be positive")
+        if self.junction_pin_max_morgans_sparse < self.junction_pin_morgans:
+            raise SettingsError("family_phase.junction_pin_max_morgans_sparse must be at least junction_pin_morgans")
         for name in ("genotype_posterior", "phase_posterior", "set_posterior"):
             if not 0.5 < getattr(self, name) < 1:
                 raise SettingsError(f"family_phase.{name} must lie strictly between 0.5 and 1")
@@ -288,16 +333,26 @@ EMPTY_COMPONENT_BIN_SITES = 100
 # Post-solve topological parent-uncertainty propagation and site-level switch-zone refinement (docs/methods/family_phase.md).
 # Total-variation threshold between adjacent bin posteriors that triggers a site-level switch zone (probability).
 SWITCH_ZONE_TV_THRESHOLD = 0.05
-# Bins padded on each side of a detected switch edge to bound the site-level HMM window (bins).
+# Bins padded on each side of a detected switch edge to bound the site-level HMM window (bins), expanded
+# symmetrically until both SWITCH_ZONE_PAD_MORGANS and SWITCH_ZONE_PAD_MIN_SITES are met (capped at
+# SWITCH_ZONE_PAD_MAX_SITES on Delta M = 0 coldspots).
 SWITCH_ZONE_PAD_BINS = 1
+SWITCH_ZONE_PAD_MORGANS = 0.0005
+SWITCH_ZONE_PAD_MIN_SITES = 25
+SWITCH_ZONE_PAD_MAX_SITES = 256
 # Minimum bin posterior mass across the padded window to retain a state pair in the site-level HMM (probability).
 SWITCH_ZONE_ACTIVE_MASS = 1e-4
 # Maximum active state pairs retained per site-level switch zone, bounding O(W M^2) work at large K (state pairs).
 SWITCH_ZONE_MAX_STATES = 16
 # Truncation radius of the exponential read-sharing kernel exp(-d / carry_bp); exp(-14) < 1e-6 (carry lengths).
 SWITCH_ZONE_READ_CUTOFF_MULTIPLIER = 14.0
-# Minimum bin distance from any unordered MAP switch edge in either solve for interior calibration cells (bins).
+# Minimum exclusion margin from any unordered MAP switch edge in either solve for interior calibration cells:
+# at least INTERIOR_SWITCH_DISTANCE bins, expanded symmetrically until both INTERIOR_MARGIN_MORGANS (0.20 cM) and
+# INTERIOR_MARGIN_MIN_SITES (50 sites) are covered, capped at INTERIOR_MARGIN_MAX_SITES (512 sites) on coldspots.
 INTERIOR_SWITCH_DISTANCE = 2
+INTERIOR_MARGIN_MORGANS = 0.002
+INTERIOR_MARGIN_MIN_SITES = 50
+INTERIOR_MARGIN_MAX_SITES = 512
 # Deterministic striding cap for per-contig interior departure calibration on painting's reference cells (cells).
 CAL_REF_MAX_CELLS = 1_000_000
 # Minimum interior calibration cells required before replacing painting's saved outlier rate (cells).

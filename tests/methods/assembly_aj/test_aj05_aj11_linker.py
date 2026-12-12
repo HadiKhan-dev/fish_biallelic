@@ -17,6 +17,7 @@ from haplotype_reconstruction.science.assembly.linker.kernels import edge_log_co
 from haplotype_reconstruction.science.assembly.linker.proxies import proxy_indices
 from haplotype_reconstruction.science.assembly.linker.scan import BlockScans
 from haplotype_reconstruction.science.assembly.parameters import LinkerParameters
+from haplotype_reconstruction.science.shared.copying import COPYING_RATE
 from tests.methods.assembly_aj.test_aj01_aj04_join_objective import component
 
 
@@ -25,7 +26,8 @@ def test_linker_proxy_and_class_emissions_keep_the_cohort_scale():
     alleles = np.array([[0, -1, 1, -1, 0, 0], [1, 0, -1, -1, 1, 1]], dtype=np.int8)
     rows = np.array([[0, 0, 0, 1, 0, 0], [1, 1, 1, 2, 1, 1]], dtype=np.int32)
     kept = np.array([True, False, True, True, True, True])
-    assert_array_equal(proxy_indices(alleles, kept, 2), [0, 4])
+    # Endpoint-anchored selection clamps to the first and last usable sites (0 and 5) at max_sites = 2.
+    assert_array_equal(proxy_indices(alleles, kept, 2), [0, 5])
     assert_array_equal(proxy_indices(alleles, kept, 6), np.arange(6))
     expected_codes = [
         [0, 1, 1, 2], [6, 3, 3, 0], [2, 4, 4, 6], [6, 5, 5, 6], [0, 1, 1, 2], [0, 1, 1, 2]
@@ -65,14 +67,14 @@ def test_linker_scan_matches_enumerated_ordered_pair_and_tract_paths(backward, s
                           axis=1, dtype=np.float64)
     path_weight *= np.where(quality[:, 0] == 0, 1 - error, error)
     for edge, bp in enumerate(np.diff(positions)):
-        theta = bp * rate
-        stay = (1 - theta) / (1 + theta)
-        switch = theta / (1 + theta)
-        change_count = np.count_nonzero(state_paths[:, edge, :2] != state_paths[:, edge + 1, :2], axis=1)
+        d = bp * rate
+        rho = -math.expm1(-COPYING_RATE * d)
+        haploid = np.array([[1.0 - rho + rho / 2.0, rho / 2.0], [rho / 2.0, 1.0 - rho + rho / 2.0]])
         entry = error * (1 - math.exp(-bp / ((1 - error) * tract)))
         exit_ = (1 - error) * (1 - math.exp(-bp / ((1 - error) * tract)))
         quality_transition = np.array([[1 - entry, entry], [exit_, 1 - exit_]])
-        path_weight *= np.choose(change_count, [stay, switch, 0.0])
+        path_weight *= haploid[state_paths[:, edge, 0], state_paths[:, edge + 1, 0]]
+        path_weight *= haploid[state_paths[:, edge, 1], state_paths[:, edge + 1, 1]]
         path_weight *= quality_transition[quality[:, edge], quality[:, edge + 1]]
     initial, terminal = (-1, 0) if backward else (0, -1)
     expected = np.log(np.bincount(pairs[:, terminal], path_weight * weights[pairs[:, initial]], minlength=4))

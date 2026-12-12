@@ -76,6 +76,9 @@ def _fit(root, contig, resolved, maps, cores, function, *, allele_misread=0.0, r
         )
         if function in (science.divisor_unit, science.divisor_scores):
             options["allele_misread"] = allele_misread
+        if function is science.reference_fold:
+            sharing = evidence_records.load_read_sharing(file, ev.identity)
+            options["read_sharing_reach_bp"] = 0 if sharing is None else int(sharing.consumer_curve()[2])
         # BACKGROUND's mass in every model fit: the contig's estimate of the unexplained copy's mass (as the painting)
         options["copy_mass"] = discovery_records.copy_mass(store, manifest, contig).mass
         value = function(
@@ -334,11 +337,15 @@ def _gather_reference(root, contig, folds, *, team=1):
             evidence_id = evidence_records.expected(store, manifest, product="evidence", contig=contig).identity
             gl = evidence_records.load_likelihoods(file, expected_identity=evidence_id)
             observed = evidence_records.load_observed(file, expected_identity=evidence_id, likelihoods=gl)
-            cells = observation_fit.collect_cells(gl, observed, sites, own, sums, team)
+            all_positions = evidence_records.load_arrays(
+                file, ("positions",), expected_identity=evidence_id
+            )["positions"]
+            site_positions = np.ascontiguousarray(all_positions[sites], dtype=np.int64)
+            cells = observation_fit.collect_cells(gl, observed, sites, own, sums, team, positions=site_positions)
             publish(file, request.key, request.identity, dict(
                 schema=1, sites=sites, own=own, sums=sums, coefficients=cells.coefficients, offsets=cells.offsets,
-                markers=cells.markers, fold_seconds=fold_seconds, seconds=perf_counter() - wall,
-                cpu_seconds=process_time() - cpu,
+                markers=cells.markers, positions=cells.positions, fold_seconds=fold_seconds,
+                seconds=perf_counter() - wall, cpu_seconds=process_time() - cpu,
             ))
     return request.identity
 
@@ -386,39 +393,44 @@ def _pooled_cells(store, manifest, contigs):
     cursor = offsets[:-1].copy()
     coefficients = np.empty((offsets[-1], 4), dtype=np.float64)
     markers = np.empty(offsets[-1], dtype=np.int32)
+    positions = np.empty(offsets[-1], dtype=np.int64)
 
     def load(contig):
-        return _stored(store, manifest, "reference", contig, fields=("coefficients", "markers"))
+        return _stored(store, manifest, "reference", contig, fields=("coefficients", "markers", "positions"))
 
     def scatter(part):
-        shard, local_offsets, starts, origin = part
+        shard, local_offsets, starts, pos_origin, pos_base = part
         for start, lo, hi in zip(starts, local_offsets[:-1], local_offsets[1:], strict=True):
             stop = start + hi - lo
             coefficients[start:stop] = shard["coefficients"][lo:hi]
-            markers[start:stop] = shard["markers"][lo:hi] + origin
+            markers[start:stop] = shard["markers"][lo:hi]
+            positions[start:stop] = shard["positions"][lo:hi] - pos_base + pos_origin
 
-    origin = 0
-    width = observation_fit.SANDWICH_WINDOWS[-1]
+    pos_origin = 0
+    width = observation_fit.SANDWICH_WINDOWS_BP[-1]
     # Overlap I/O and copying for ordinary chromosomes without multiplying
     # the temporary working set for large coefficient shards.
     largest = max((int(row["offsets"][-1]) for row in headers), default=0)
-    cell_bytes = coefficients.itemsize * coefficients.shape[1] + markers.itemsize
+    cell_bytes = coefficients.itemsize * coefficients.shape[1] + markers.itemsize + positions.itemsize
     batch_size = 4 if largest * cell_bytes <= (1 << 30) else 1
     for batch in batched(zip(contigs, headers, shard_counts, strict=True), batch_size):
         shards = threaded_each(load, (c for c, _, _ in batch))
         parts = []
         for shard, (_, header, lengths) in zip(shards, batch, strict=True):
             local_offsets = header["offsets"]
-            parts.append((shard, local_offsets, cursor.copy(), origin))
+            nonempty = lengths > 0
+            first = local_offsets[:-1][nonempty]
+            last = local_offsets[1:][nonempty] - 1
+            pos_base = int(shard["positions"][first].min()) if len(first) else 0
+            parts.append((shard, local_offsets, cursor.copy(), pos_origin, pos_base))
             cursor += lengths
-            # Each sample ends at its largest marker. Align both widths so
-            # that neither interval can cross a chromosome boundary.
-            last = local_offsets[1:][lengths > 0] - 1
+            # Align each contig to the coarse physical sandwich width so no block crosses a contig boundary.
             if len(last):
-                origin += width * (int(shard["markers"][last].max()) // width + 1)
+                span_bp = int(shard["positions"][last].max()) - pos_base
+                pos_origin += width * (span_bp // width + 1)
         threaded_each(scatter, parts)
         del shards, parts, shard
-    return observation_fit.Cells(coefficients, offsets, markers), headers
+    return observation_fit.Cells(coefficients, offsets, markers, positions), headers
 
 
 def _timed_observation_start(cells, start, observed):
@@ -535,8 +547,8 @@ def run(root, product, contig, resolved, maps, ties, *, cores=1):
                     sample_rate_at_top=tuple(outlier.get("sample_rate_at_top", ())),
                     confidence_divisor=divisor,
                     path_divisor=path,
-                    confidence_correlation=science.correlation(divisor, config.reference_snps_per_bin),
-                    path_correlation=science.correlation(path, config.reference_snps_per_bin),
+                    confidence_correlation=science.correlation(divisor),
+                    path_correlation=science.correlation(path),
                     divisor_pooled=pooled,
                     divisor_contigs=contigs,
                     seconds=perf_counter() - began,

@@ -1,17 +1,24 @@
 """Within-block sum-product scans of the linker's normal/error-tract model (scaled and log-domain scans).
 
-Each sample is a diploid pair of founder copies inside one block. Between adjacent emission sites at most one
-of the two copies switches founder (relative zero/one-switch weights of a per-meiosis recombination fraction,
-normalised to row mass 1). A two-state quality indicator follows a continuous-distance Markov process: in the
-normal state the pair emits through its predictive class (``linker.emissions``), in the error state a genotype
-redrawn from the cohort's genotype frequencies (the outlier law: 0 in the centred view); ancestry transitions apply in both
-states. Each block starts the quality indicator at stationarity and marginalises it at the opposite end; the
-backward scan is the adjoint of the same operator (not a reversed heuristic).
+Each sample is a diploid pair of founder copies inside one block. Between adjacent emission sites both
+homologues evolve independently under the shared Li-Stephens copying process (``science.shared.copying``)
+at rate ``COPYING_RATE`` per Morgan: with reset probability ``rho = -expm1(-r d)`` across genetic distance
+``d`` Morgans, each homologue transitions by ``T = (1 - rho) I + (rho / K) 1 1^T``. The exact diploid
+transition ``(T ⊗ T) v`` is applied on unordered pairs ``(a <= b)`` in ``O(K^2)`` time and ``O(K)`` scratch
+with strictly non-negative additions (no prefix/suffix subtraction or ``<= 1``-switch truncation):
+``c0 * v[a, b] + c1 * (R[a] + R[b]) + c2 * S``, where ``R[a] = sum_b v[a, b]`` and ``S = sum_a R[a]``.
 
-A scan maps a log prior over ordered founder pairs (S x K^2) at the block's first (forward) or last (backward)
-site to the log likelihood of the block's data and the pair at the opposite end, for every sample. The scaled
-scan works on 32-sample lanes (vectorised across samples) with O(K^2) row-exclusion sums per site; a sample
-whose numbers leave the safe range is rescored by the log-domain scan of the same model.
+A two-state quality indicator follows a continuous-distance Markov process: in the normal state the pair
+emits through its predictive class (``linker.emissions``), in the error state a genotype redrawn from the
+cohort's genotype frequencies (the outlier law: 0 in the centred view); ancestry transitions apply in both
+states. Each block starts the quality indicator at stationarity and marginalises it at the opposite end;
+since ``T`` is symmetric, the backward scan is the exact adjoint of the forward operator.
+
+A scan maps a log prior over ordered founder pairs (S x K^2) at the block's first (forward) or last
+(backward) site to the log likelihood of the block's data and the pair at the opposite end, for every
+sample. The scaled scan works on 32-sample lanes (vectorised across samples) with O(K) row-sum scratch per
+lane; a sample whose numbers leave the safe range is rescored by the log-domain scan of the exact same
+model.
 
 
 Owns the linker scan boundary (AJ06). Must not read files, clocks or
@@ -31,6 +38,7 @@ from numba import prange, types
 
 from haplotype_reconstruction.core.kernels import bounded_team, kernel
 
+from ...shared.copying import COPYING_RATE
 from ..parameters import (
     LINKER_LANE_WIDTH as _LANE_WIDTH,
 )
@@ -40,16 +48,8 @@ from ..parameters import (
 from ..parameters import (
     LINKER_MIN_ROUND_CELLS as _MIN_ROUND_CELLS,
 )
-
-# Range guards and lane costs are named in the assembly parameter module.
 from ..parameters import (
     LINKER_MIN_SCALED_MASS as _MIN_SCALED_MASS,
-)
-from ..parameters import (
-    LINKER_THETA_CAP as _THETA_CAP,
-)
-from ..parameters import (
-    LINKER_THETA_FLOOR as _THETA_FLOOR,
 )
 
 
@@ -60,40 +60,73 @@ from ..parameters import (
             types.float64,
             types.int64,
             types.Array(types.float64, 1, "C", readonly=False),
+            types.float64,
         ),
         (
             types.Array(types.int64, 1, "C", readonly=False),
             types.float64,
             types.int64,
             types.none,
+            types.float64,
         ),
     ),
     cache=True,
     nogil=True,
 )
-def _transition_weights(positions, rate, founders, morgans):
-    """Stay and per-other-founder switch weights of each interval between adjacent emission sites.
+def _transition_coeffs(positions, rate, founders, morgans, copying_rate):
+    """Exact independent diploid Li-Stephens coefficients ``(c0, c1, c2)`` and log coefficients ``(lc0, lc1, lc2)``.
 
-    One homologue switches between retained markers at most (the approximation conditions on zero or one
-    switch). theta = max(1, distance bp) x rate, or the interval's genetic distance (Morgans) when a map is
-    given, capped at 0.5; the weights (1 - theta)^2 and theta (1 - theta) / (K - 1) are normalised to row
-    mass 1.
+    Across genetic distance ``d`` Morgans (from ``morgans[i]`` when given, else ``max(1, dx) * rate``) at
+    haploid reset rate ``r = copying_rate``, ``rho = -expm1(-r * d)``, ``s = exp(-r * d)``, ``u = rho / K``,
+    so ``(T ⊗ T)_{(a,b)->(a',b')} = c0 * delta_{a,a'} delta_{b,b'} + c1 * (delta_{a,a'} + delta_{b,b'}) + c2``
+    with ``c0 = s^2``, ``c1 = s * u``, ``c2 = u^2``. At ``d = 0`` or ``K = 1``, ``(c0, c1, c2) = (1, 0, 0)``
+    and ``(lc0, lc1, lc2) = (0, -inf, -inf)``.
     """
-    stay = np.empty(len(positions) - 1)
-    switch = np.empty_like(stay)
-    for site in range(len(stay)):
-        theta = max(1, positions[site + 1] - positions[site]) * rate
+    n = len(positions) - 1
+    c0 = np.empty(n, np.float64)
+    c1 = np.empty(n, np.float64)
+    c2 = np.empty(n, np.float64)
+    lc0 = np.empty(n, np.float64)
+    lc1 = np.empty(n, np.float64)
+    lc2 = np.empty(n, np.float64)
+    inv_k = 1.0 / float(founders)
+    log_inv_k = -math.log(float(founders))
+    for site in range(n):
         if morgans is not None:
-            theta = morgans[site]
-        theta = min(theta, _THETA_CAP)
-        if theta < _THETA_FLOOR or founders == 1:
-            stay[site], switch[site] = 1.0, 0.0
+            d = morgans[site]
         else:
-            same = (1.0 - theta) ** 2
-            other = theta * (1.0 - theta) / (founders - 1)
-            mass = same + 2.0 * (founders - 1) * other
-            stay[site], switch[site] = same / mass, other / mass
-    return stay, switch
+            dx = positions[site + 1] - positions[site]
+            d = (1.0 if dx < 1 else float(dx)) * rate
+        if d < 0.0:
+            d = 0.0
+        rd = copying_rate * d
+        if rd <= 0.0 or founders <= 1:
+            c0[site] = 1.0
+            c1[site] = 0.0
+            c2[site] = 0.0
+            lc0[site] = 0.0
+            lc1[site] = -np.inf
+            lc2[site] = -np.inf
+        else:
+            rho = -math.expm1(-rd)
+            if rho <= 0.0:
+                c0[site] = 1.0
+                c1[site] = 0.0
+                c2[site] = 0.0
+                lc0[site] = 0.0
+                lc1[site] = -np.inf
+                lc2[site] = -np.inf
+            else:
+                stay_h = math.exp(-rd)
+                rk = rho * inv_k
+                c0[site] = stay_h * stay_h
+                c1[site] = stay_h * rk
+                c2[site] = rk * rk
+                log_rk = math.log(rho) + log_inv_k
+                lc0[site] = -2.0 * rd
+                lc1[site] = -rd + log_rk
+                lc2[site] = 2.0 * log_rk
+    return c0, c1, c2, lc0, lc1, lc2
 
 
 def _quality_transitions(positions, fraction, tract_bp):
@@ -139,28 +172,10 @@ def _to_lanes(weights, error_weights, width):
         (
             types.int64,
             types.int64,
-            types.int64,
-        ),
-    ),
-    cache=True,
-    inline="always",
-    nogil=True,
-)
-def _pair_index(a, b, founders):
-    """Upper-triangle index of the unordered founder pair (min(a, b), max(a, b))."""
-    if a > b:
-        a, b = b, a
-    return a * founders - a * (a - 1) // 2 + (b - a)
-
-
-@kernel(
-    overloads=(
-        (
-            types.int64,
-            types.int64,
             types.Array(types.float64, 4, "C", readonly=False),
             types.Array(types.float64, 3, "C", readonly=False),
             types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 2, "C", readonly=False),
@@ -175,8 +190,10 @@ def _pair_index(a, b, founders):
             types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 3, "C", readonly=False),
-            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
         ),
@@ -191,8 +208,9 @@ def _scan_lane_block(
     wl,
     ewl,
     invalid_emission,
-    stay,
-    switch,
+    c0,
+    c1,
+    c2,
     quality,
     priors,
     founders,
@@ -205,8 +223,10 @@ def _scan_lane_block(
     error,
     nxt_normal,
     nxt_error,
-    ex_normal,
-    ex_error,
+    row_n,
+    row_e,
+    tot_n,
+    tot_e,
     vec,
     log_scale,
 ):
@@ -214,11 +234,12 @@ def _scan_lane_block(
 
     Every inner loop runs over the block's lanes (vectorised across samples); per sample the operations,
     operands and their order do not depend on its lane. The normal and error state matrices are symmetric:
-    each keeps its upper triangle (pair order), so a normalisation divides each unordered cell once. A sample
-    is unsafe (the log-domain scan rescores it) on an invalid emission, a non-finite prior, a prior range above
-    _MAX_LOG_RANGE, a non-positive or non-finite scale, or a scaled mass below _MIN_SCALED_MASS. An unsafe lane
-    keeps computing values that are never read; logarithms are taken only while a lane is safe. vec rows:
-    0 scale, 1 prefix, 2 suffix, 3 largest prior.
+    each keeps its upper triangle (pair order), so exact ``(T ⊗ T) v`` uses only ``O(K)`` non-negative row
+    sums ``row_n``, ``row_e`` and total sums ``tot_n``, ``tot_e`` with zero subtraction. A sample is unsafe
+    (the log-domain scan rescores it) on an invalid emission, a non-finite prior, a prior range above
+    _MAX_LOG_RANGE, a non-positive or non-finite scale, or a scaled mass below _MIN_SCALED_MASS. An unsafe
+    lane keeps computing values that are never read; logarithms are taken only while a lane is safe.
+    vec rows: 0 scale, 1 largest prior.
     """
     sites = wl.shape[1]
     pairs = founders * (founders + 1) // 2
@@ -238,7 +259,7 @@ def _scan_lane_block(
             if flag or prior_max - prior_min > _MAX_LOG_RANGE:
                 flag = True
         unsafe[sample] = flag
-        vec[3, j] = prior_max
+        vec[1, j] = prior_max
     first = sites - 1 if backward else 0
     for j in range(lanes):
         vec[0, j] = 0.0
@@ -248,7 +269,7 @@ def _scan_lane_block(
             f = emission_indices[first, k]
             for j in range(lanes):
                 sample = base + j
-                prior = math.exp(priors[sample, a * founders + b] - vec[3, j]) if not unsafe[sample] else 0.0
+                prior = math.exp(priors[sample, a * founders + b] - vec[1, j]) if not unsafe[sample] else 0.0
                 n = prior * wl[block, first, f, j]
                 e = prior * ewl[block, first, j]
                 if not backward:
@@ -269,7 +290,7 @@ def _scan_lane_block(
             unsafe[sample] = True
             log_scale[j] = 0.0
         elif not unsafe[sample]:
-            log_scale[j] = vec[3, j] + math.log(scale)
+            log_scale[j] = vec[1, j] + math.log(scale)
     for p in range(pairs):
         for j in range(lanes):
             n = normal[p, j] / vec[0, j]
@@ -281,38 +302,35 @@ def _scan_lane_block(
     for step in range(1, sites):
         site = sites - 1 - step if backward else step
         interval = site if backward else site - 1
-        # Row exclusions of both symmetric matrices, ex[row, col] = sum of the row's other entries as a
-        # prefix plus a suffix sum (no cancellation from subtracting a dominant state); M[row, col] is read
-        # as M[min, max].
-        for row in range(founders):
+        # Exact row sums and total sum of the full symmetric K x K state matrices (non-negative additions only).
+        for a in range(founders):
             for j in range(lanes):
-                vec[1, j] = 0.0
-                vec[2, j] = 0.0
-            for col in range(founders):
-                p = _pair_index(row, col, founders)
-                for j in range(lanes):
-                    ex_normal[row, col, j] = vec[1, j]
-                    vec[1, j] += normal[p, j]
-            for col in range(founders - 1, -1, -1):
-                p = _pair_index(row, col, founders)
-                for j in range(lanes):
-                    ex_normal[row, col, j] += vec[2, j]
-                    vec[2, j] += normal[p, j]
+                row_n[a, j] = 0.0
+                row_e[a, j] = 0.0
+        k = 0
+        for a in range(founders):
             for j in range(lanes):
-                vec[1, j] = 0.0
-                vec[2, j] = 0.0
-            for col in range(founders):
-                p = _pair_index(row, col, founders)
+                row_n[a, j] += normal[k, j]
+                row_e[a, j] += error[k, j]
+            k += 1
+            for b in range(a + 1, founders):
                 for j in range(lanes):
-                    ex_error[row, col, j] = vec[1, j]
-                    vec[1, j] += error[p, j]
-            for col in range(founders - 1, -1, -1):
-                p = _pair_index(row, col, founders)
-                for j in range(lanes):
-                    ex_error[row, col, j] += vec[2, j]
-                    vec[2, j] += error[p, j]
+                    vn = normal[k, j]
+                    ve = error[k, j]
+                    row_n[a, j] += vn
+                    row_n[b, j] += vn
+                    row_e[a, j] += ve
+                    row_e[b, j] += ve
+                k += 1
+        for j in range(lanes):
+            tot_n[j] = 0.0
+            tot_e[j] = 0.0
+        for a in range(founders):
+            for j in range(lanes):
+                tot_n[j] += row_n[a, j]
+                tot_e[j] += row_e[a, j]
         nn, ne, en, ee = quality[interval]
-        st, sw = stay[interval], switch[interval]
+        w0, w1, w2 = c0[interval], c1[interval], c2[interval]
         for j in range(lanes):
             vec[0, j] = 0.0
         k = 0
@@ -320,8 +338,8 @@ def _scan_lane_block(
             for b in range(a, founders):
                 f = emission_indices[site, k]
                 for j in range(lanes):
-                    hn = st * normal[k, j] + sw * (ex_normal[a, b, j] + ex_normal[b, a, j])
-                    he = st * error[k, j] + sw * (ex_error[a, b, j] + ex_error[b, a, j])
+                    hn = w0 * normal[k, j] + w1 * (row_n[a, j] + row_n[b, j]) + w2 * tot_n[j]
+                    he = w0 * error[k, j] + w1 * (row_e[a, j] + row_e[b, j]) + w2 * tot_e[j]
                     if backward:
                         n = nn * hn + ne * he
                         e = en * hn + ee * he
@@ -378,6 +396,7 @@ def _scan_lane_block(
             types.Array(types.boolean, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.float64, 2, "C", readonly=False),
             types.int64,
@@ -399,8 +418,9 @@ def _scaled_scan(
     wl,
     ewl,
     invalid_emission,
-    stay,
-    switch,
+    c0,
+    c1,
+    c2,
     quality,
     priors,
     founders,
@@ -420,16 +440,18 @@ def _scaled_scan(
         lanes = min(width, samples - block * width)
         normal, error = np.empty((pairs, width)), np.empty((pairs, width))
         nxt_normal, nxt_error = np.empty((pairs, width)), np.empty((pairs, width))
-        ex_normal, ex_error = np.empty((founders, founders, width)), np.empty((founders, founders, width))
-        vec, log_scale = np.empty((4, width)), np.empty(width)
+        row_n, row_e = np.empty((founders, width)), np.empty((founders, width))
+        tot_n, tot_e = np.empty(width), np.empty(width)
+        vec, log_scale = np.empty((2, width)), np.empty(width)
         _scan_lane_block(
             block,
             lanes,
             wl,
             ewl,
             invalid_emission,
-            stay,
-            switch,
+            c0,
+            c1,
+            c2,
             quality,
             priors,
             founders,
@@ -442,8 +464,10 @@ def _scaled_scan(
             error,
             nxt_normal,
             nxt_error,
-            ex_normal,
-            ex_error,
+            row_n,
+            row_e,
+            tot_n,
+            tot_e,
             vec,
             log_scale,
         )
@@ -452,31 +476,9 @@ def _scaled_scan(
 @kernel(
     overloads=(
         (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
-def _row_exclusions(values, out):
-    """out[row, col] = log sum of the row's other entries (prefix + suffix log sums, no subtraction)."""
-    for row in range(values.shape[0]):
-        prefix = -np.inf
-        for col in range(values.shape[1]):
-            out[row, col] = prefix
-            prefix = np.logaddexp(prefix, values[row, col])
-        suffix = -np.inf
-        for col in range(values.shape[1] - 1, -1, -1):
-            out[row, col] = np.logaddexp(out[row, col], suffix)
-            suffix = np.logaddexp(suffix, values[row, col])
-
-
-@kernel(
-    overloads=(
-        (
             types.Array(types.float32, 3, "C", readonly=False),
             types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 2, "C", readonly=False),
@@ -492,13 +494,23 @@ def _row_exclusions(values, out):
     nogil=True,
 )
 def _log_scan(
-    log_emissions, error_logs, stay, switch, quality, priors, founders, backward, emission_indices, error_fraction
+    log_emissions,
+    error_logs,
+    lc0,
+    lc1,
+    lc2,
+    quality,
+    priors,
+    founders,
+    backward,
+    emission_indices,
+    error_fraction,
 ):
-    """The same scan in the log domain (the numerical fallback for unsafe samples, not a different model);
-    prefix/suffix log sums exclude a homologue without subtracting a dominant term or cubic loops."""
+    """Exact log-domain scan of the same independent diploid Li-Stephens model (numerical fallback for unsafe
+    samples): O(K^2) per site using O(K) row log-sum-exp buffers and zero subtraction."""
     samples, sites, _ = log_emissions.shape
     output = np.full((samples, founders * founders), -np.inf)
-    log_stay, log_switch, log_quality = np.log(stay), np.log(switch), np.log(quality)
+    log_quality = np.log(quality)
     lp = math.log(error_fraction) if error_fraction > 0 else -np.inf
     ln = math.log1p(-error_fraction)
     for sample in prange(samples):
@@ -506,8 +518,8 @@ def _log_scan(
         error = np.empty_like(normal)
         next_normal = np.empty_like(normal)
         next_error = np.empty_like(normal)
-        xn = np.empty_like(normal)
-        xe = np.empty_like(normal)
+        rn = np.empty(founders)
+        re = np.empty(founders)
         first = sites - 1 if backward else 0
         k = 0
         for a in range(founders):
@@ -524,17 +536,30 @@ def _log_scan(
         for step in range(1, sites):
             site = sites - 1 - step if backward else step
             interval = site if backward else site - 1
-            _row_exclusions(normal, xn)
-            _row_exclusions(error, xe)
+            tn = -np.inf
+            te = -np.inf
+            for a in range(founders):
+                acc_n = -np.inf
+                acc_e = -np.inf
+                for b in range(founders):
+                    acc_n = np.logaddexp(acc_n, normal[a, b])
+                    acc_e = np.logaddexp(acc_e, error[a, b])
+                rn[a] = acc_n
+                re[a] = acc_e
+                tn = np.logaddexp(tn, acc_n)
+                te = np.logaddexp(te, acc_e)
             nn, ne, en, ee = log_quality[interval]
+            w0, w1, w2 = lc0[interval], lc1[interval], lc2[interval]
             k = 0
             for a in range(founders):
                 for b in range(a, founders):
                     hn = np.logaddexp(
-                        log_stay[interval] + normal[a, b], log_switch[interval] + np.logaddexp(xn[a, b], xn[b, a])
+                        np.logaddexp(w0 + normal[a, b], w1 + np.logaddexp(rn[a], rn[b])),
+                        w2 + tn,
                     )
                     he = np.logaddexp(
-                        log_stay[interval] + error[a, b], log_switch[interval] + np.logaddexp(xe[a, b], xe[b, a])
+                        np.logaddexp(w0 + error[a, b], w1 + np.logaddexp(re[a], re[b])),
+                        w2 + te,
                     )
                     if backward:
                         n = np.logaddexp(nn + hn, ne + he)
@@ -560,13 +585,22 @@ def _log_scan(
     return output
 
 
+def _mutable_c_array(array: np.ndarray, dtype: np.dtype | type) -> np.ndarray:
+    """Return a C-contiguous writeable array of ``dtype`` (zero-copy when already matching)."""
+    arr = np.asarray(array, dtype=dtype)
+    if arr.flags.c_contiguous and arr.flags.writeable:
+        return arr
+    return np.array(arr, dtype=dtype, order="C", copy=True)
+
+
 class BlockScans:
     """One block's fixed scan data and its cached zero-prior scores, shared by every gap fit of a batch.
 
     Built once per block from the block's log emissions (float32[S, L, C], C = 3 or 7 classes), the pair
     codes (uint8[L, K * K]), the emission sites' positions (int64[L], L >= 1) and either a per-bp rate or the
-    intervals' genetic distances. The error emission of a sample at a site is the mean of its three genotype
-    likelihoods (log-sum-exp of the first three classes minus log 3): an independent uniformly drawn genotype.
+    intervals' genetic distances. Within-block ancestry transitions follow the exact independent diploid
+    Li-Stephens model ``T ⊗ T`` at rate ``copying_rate`` (default ``COPYING_RATE`` per Morgan). The error
+    emission of a sample at a site is 0 in the centred view (the outlier law).
 
     ``scan(priors, backward=..., threads=...)`` returns float64[S, K * K] scores. A prior that is the same for
     every pair of a sample (finite) is the zero-prior scan plus that constant; the zero-prior scan of each
@@ -588,15 +622,19 @@ class BlockScans:
         morgans: np.ndarray | None,
         error_fraction: float,
         error_tract_bp: float,
+        copying_rate: float = COPYING_RATE,
     ) -> None:
         if log_emissions.shape[1] == 0:
             raise ValueError("a linker block needs at least one emission site")
+        if int(founders) < 1:
+            raise ValueError("a linker block needs at least one founder")
         self.founders = int(founders)
         self.error_fraction = float(error_fraction)
-        self.log_emissions = log_emissions
+        self.copying_rate = float(copying_rate)
+        self.log_emissions = _mutable_c_array(log_emissions, np.float32)
         upper = np.array([a * self.founders + b for a in range(self.founders) for b in range(a, self.founders)])
-        self.emission_indices = np.ascontiguousarray(codes[:, upper])
-        values: np.ndarray = log_emissions.astype(np.float64)
+        self.emission_indices = _mutable_c_array(codes[:, upper], np.uint8)
+        values: np.ndarray = self.log_emissions.astype(np.float64)
         invalid = ~np.isfinite(values) | (np.abs(values) > _MAX_LOG_RANGE)
         invalid_emission = np.any(invalid, axis=(1, 2))
         values[invalid] = 0.0
@@ -604,7 +642,7 @@ class BlockScans:
         del values, invalid
         # In an error tract the genotype is redrawn from the cohort (the outlier law): its likelihood in the centred
         # view is sum_g q(g) L~(g) = 1, a log emission of 0 at every site.
-        self.error_logs = np.zeros(log_emissions.shape[:2], dtype=np.float64)
+        self.error_logs = np.zeros(self.log_emissions.shape[:2], dtype=np.float64)
         error_weights = np.exp(self.error_logs)
         invalid_emission |= np.any(~np.isfinite(error_weights) | (error_weights <= 0), axis=1)
         self.invalid_emission = invalid_emission
@@ -613,10 +651,14 @@ class BlockScans:
             np.ascontiguousarray(weights), error_weights, _LANE_WIDTH
         )
         del weights, error_weights
-        self.stay, self.switch = _transition_weights(positions, float(rate), self.founders, morgans)
-        self.quality = _quality_transitions(positions, self.error_fraction, float(error_tract_bp))
+        positions_arr = _mutable_c_array(positions, np.int64)
+        morgans_arr = None if morgans is None else _mutable_c_array(morgans, np.float64)
+        self.c0, self.c1, self.c2, self.lc0, self.lc1, self.lc2 = _transition_coeffs(
+            positions_arr, float(rate), self.founders, morgans_arr, self.copying_rate
+        )
+        self.quality = _quality_transitions(positions_arr, self.error_fraction, float(error_tract_bp))
         # Rounds of lane blocks are worth it only for scans with a large lane block (see _MIN_ROUND_CELLS).
-        self._rounds = len(positions) * (self.founders * (self.founders + 1) // 2) >= _MIN_ROUND_CELLS
+        self._rounds = len(positions_arr) * (self.founders * (self.founders + 1) // 2) >= _MIN_ROUND_CELLS
         self._fixed: list[np.ndarray | None] = [None, None]
         self._locks = (threading.Lock(), threading.Lock())
 
@@ -627,20 +669,27 @@ class BlockScans:
     def scan(
         self, priors: np.ndarray | None = None, *, backward: bool = False, threads: Callable[[], int] | None = None
     ) -> np.ndarray:
-        """float64[S, K * K] log scores of the block given log pair priors at its entry (None = zero priors)."""
+        """float64[S, K * K] log scores of the block given symmetric log pair priors at its entry (None = zero priors).
+
+        ``priors`` must be symmetric across ordered founder pairs (``priors[s, a * K + b] == priors[s, b * K + a]``)
+        because both scaled and log scans read only the upper triangle ``a <= b``.
+        """
+        is_backward = bool(backward)
         if priors is not None and np.all(np.isfinite(priors[:, 0])) and np.all(priors == priors[:, :1]):
-            return self.scan(backward=backward, threads=threads) + priors[:, :1]
+            return self.scan(backward=is_backward, threads=threads) + priors[:, :1]
         if priors is None:
-            direction = int(backward)
+            direction = int(is_backward)
             with self._locks[direction]:
                 if self._fixed[direction] is None:
                     self._fixed[direction] = self._scan(
-                        np.zeros((self.samples, self.founders * self.founders)), backward, threads
+                        np.zeros((self.samples, self.founders * self.founders)), is_backward, threads
                     )
                 return cast(np.ndarray, self._fixed[direction])
-        return self._scan(priors, backward, threads)
+        return self._scan(priors, is_backward, threads)
 
     def _scan(self, priors, backward, threads=None):
+        is_backward = bool(backward)
+        priors_arr = _mutable_c_array(priors, np.float64)
         result = np.full((self.samples, self.founders * self.founders), -np.inf)
         unsafe = np.empty(self.samples, dtype=np.bool_)
         blocks = self.lane_weights.shape[0]
@@ -655,12 +704,13 @@ class BlockScans:
                     self.lane_weights,
                     self.lane_error_weights,
                     self.invalid_emission,
-                    self.stay,
-                    self.switch,
+                    self.c0,
+                    self.c1,
+                    self.c2,
                     self.quality,
-                    priors,
+                    priors_arr,
                     self.founders,
-                    backward,
+                    is_backward,
                     self.emission_indices,
                     self.error_fraction,
                     result,
@@ -674,12 +724,13 @@ class BlockScans:
                 result[unsafe] = _log_scan(
                     self.log_emissions[selected],
                     self.error_logs[selected],
-                    self.stay,
-                    self.switch,
+                    self.lc0,
+                    self.lc1,
+                    self.lc2,
                     self.quality,
-                    priors[selected],
+                    priors_arr[selected],
                     self.founders,
-                    backward,
+                    is_backward,
                     self.emission_indices,
                     self.error_fraction,
                 )

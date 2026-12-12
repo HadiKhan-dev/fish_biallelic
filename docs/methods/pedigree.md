@@ -163,12 +163,16 @@ process in both models, so the test does not select on a sib's crossover count).
   simulations follow Haldane's model; under crossover interference the chain over-reads by about 2 to 5 % (an
   untested bias on real data, in the risky direction). The estimate is therefore not a conservative (low) reading at
   low rates, which is why it may only veto by default and is adopted only under test-agree.
-- **Material units.** The working units of replication of the consistency test and the interval are equal-material units: the
-  material units of the working map along the frame-bearing span of the map-free contigs (configured order, no gap
-  between contigs; `MaterialParameters.unit_morgans` and `tail_morgans`, the pedigree's own), each with the exact
-  split of every sequence's forward log-likelihood into per-frame predictive terms summed per unit (their sum is the
-  sequence's log-likelihood). No count of chromosomes or contigs decides anything (owner, 13 Nov 2026; rev 5 required
-  five contigs, bootstrapped contigs and took contigs as the strata of the dispersion).
+- **Material units (two-pass Stage-1 unitization).** Stage 1 fits the preliminary recombination rate `er_p1` and misfit
+  weight `delta` on the fine rate grid (`frame_loglik`), then scales frame coordinates to Stage-1 realized Morgans
+  (`pos * 1e-8 * er_p1` on map-free contigs, and linearly rescaling file-map spans to `er_p1 * 1e-8 * p_span` when
+  `er_p1` is finite and positive) before cutting equal-material units (`unit_segments`, `MaterialParameters.unit_morgans`
+  and `tail_morgans`, configured contig order, no gap between contigs), while retaining per-frame error-run nuisances
+  (`error_run_starts`, `error_run_ends`). Scaling units by `er_p1` ensures a 5x–10x too-low fallback rate cannot
+  compress `unit_count` below `minimum_interval_units` (disarming `map_scale`) and a 5x too-high fallback rate cannot
+  shatter units. Each unit holds the exact split of every sequence's forward log-likelihood into per-frame predictive
+  terms summed per unit (their sum is the sequence's log-likelihood). No count of chromosomes or contigs decides
+  anything.
 - **Family consistency.** z_f = d_f / sqrt(phi_f (v_f + v_rest)), d_f the log difference between a family's own
   estimate and the others', v the profile-curvature variances (both read the families' totals), phi_f the
   family-within-unit deviance per degree of freedom of the other families (floored at 1): in each unit, twice the
@@ -382,7 +386,19 @@ The within-bin conditional uses the same incoming class message, site factors an
 It averages the untempered configuration conditional under the tempered class posterior, including the foreign
 class. A missing marker or zero BACKGROUND marginal keeps the panel frequency.
 
-**Parent painting-failure chain (`PRESERVE_BG`).** Alongside the unexplained-stretch mixture, `parent_failure_chain` builds a per-candidate binary failure chain `z ∈ {0: parent bridge, 1: detached null}` driven by the shared painting-failure CTMC (`failure_region_rate` λ per Morgan, `failure_region_length` l Morgans) on the Haldane distances `d_b = -0.5 log(1 - 2 τ_b)` of `selector_switch_probability`, with stationary share `p_f = λ / (λ + 1/l)`, edge mixing `m_x = 1 - exp(-(λ + 1/l) d_b)`, and base transitions `p01_base = p_f m_x`, `p10_base = (1 - p_f) m_x`. Each candidate `p`'s raw (pre-mixture) `BACKGROUND` posterior `g = raw_background[p, b] ∈ [0, 1]` smoothly modulates detachment and re-attachment through `q_bg(b) = g / (1 + g) ∈ [0, 1/2]`: bin-0 detachment `failure_init = p_f + (1 - p_f) q_bg(0)`, per-edge detachment `failure_enter = p01 = p01_base + (1 - p01_base) q_bg(b + 1)`, and per-edge re-attachment `failure_exit = p10 = p10_base (1 - g(b + 1))`. The chain is strictly stochastic, threshold-free, REF/ALT swap equivariant, and introduces no extra tunable parameters.
+**Parent painting-failure chain (`PRESERVE_BG`).** Alongside the unexplained-stretch mixture, `parent_failure_chain` constructs a per-candidate 2-state Markov chain `z ∈ {0: parent bridge, 1: detached null}` as the exact subdivision-invariant, time-reversible Markov projection of `Z_k = F_k ∨ B_k` for two independent indicator chains on the Haldane distances `d_k = -0.5 log(1 - 2 τ_k)` of `selector_switch_probability` (`τ_k = 0.5` yields `d_k = ∞`, `m_x = 1`):
+
+- `F_k`: the stationary continuous-time painting-failure process (`failure_region_rate` λ per Morgan, `failure_region_length` l Morgans), with stationary share `p_f = λ / (λ + 1/l)`, edge mixing `m_x = 1 - exp(-(λ + 1/l) d_k)`, and base entry `p01_base = p_f m_x` (exit `(1 - p_f) m_x`).
+- `B_k ~ Bern(q_k)`: driven by each candidate `p`'s raw (pre-mixture) `BACKGROUND` posterior `g_k = raw_background[p, k] ∈ [0, 1]` via `q_k = g_k / (1 + g_k) ∈ [0, 1/2]`, mixing the maximally coupled zero-distance transition (weight `1 - m_x`) with an independent draw `Bern(q_{k+1})` (weight `m_x`):
+  - `q_enter_0 = max(0, q_{k+1} - q_k) / (1 - q_k)`, `q_exit_0 = max(0, q_k - q_{k+1}) / q_k` (`0` when `q_k = 0`),
+  - `q_enter_eff = m_x q_{k+1} + (1 - m_x) q_enter_0`, `q_exit_eff = m_x (1 - q_{k+1}) + (1 - m_x) q_exit_0`.
+
+The projected chain `Z_k = F_k ∨ B_k` preserves exact marginals `P(Z_k = 1) = p_f + (1 - p_f) q_k` at every bin:
+
+- bin 0: `failure_init = P(Z_0 = 1) = p_f + (1 - p_f) q_0`,
+- edge `k -> k + 1`: `failure_enter = p01 = p01_base + (1 - p01_base) q_enter_eff`, and `failure_exit = p10 = (1 - p_f) (p01_base (1 - q_k) (1 - q_enter_eff) + q_k q_exit_eff) / P(Z_k = 1)`, taking the continuous limit `m_x (1 - q_{k+1})` when `P(Z_k = 1) = 0`.
+
+The chain is strictly stochastic (probabilities in `[0, 1]`), subdivision-invariant, time-reversible under chromosome mirror, threshold-free, REF/ALT swap equivariant, and introduces no extra tunable parameters.
 
 Implementation: [science/pedigree/read_sources.py](../../haplotype_reconstruction/science/pedigree/read_sources.py), [science/pedigree/projection.py](../../haplotype_reconstruction/science/pedigree/projection.py).
 
@@ -574,13 +590,13 @@ Parameters: supplied typed inputs and the stage's [parameter record](../referenc
 Cost and scope: O(T (M + B) S²). These terms describe the unit's work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="ps17"></a>
-## ps17 Posterior-expected exposure (bins)
+## ps17 Posterior-expected exposure (Morgan-weighted nominal bins)
 
-Compute anchored shared/explained and fully anchored nonmatching pair probabilities, clipping rounding residues. Each unordered edge is evaluated with its lower sample index in the child role and then mirrored. Sum over the bins of each piece, so exposure adds over pieces into units. Evidence-free members contribute zero; diagonal matched/exposed values are retained. Exposure is posterior expectation, not an observed meiosis count.
+Compute anchored shared/explained and fully anchored nonmatching pair probabilities, clipping rounding residues. Each unordered edge is evaluated with its lower sample index in the child role and then mirrored. Weight every component bin by its Morgan exposure weight (`bin_morgan_weights`): endpoint bins take their single adjacent edge Haldane distance from `selector_switch_probability` and interior bins take `0.5 * (d[b - 1] + d[b])` (edges at or below `SELECTOR_SWITCH_FLOOR` contribute `0.0` Morgans), divided by `ExposureParameters.nominal_bin_morgans` (`0.002` M = `0.20` cM, matching `reference_window_morgans`), so $\Delta M = 0$ coldspot bins carry zero weight while `0.20` cM reference windows carry weight `1.0` (falling back to uniform unit weights at chromosome scope only when total genetic length is zero). Accumulate Morgan-weighted `edge_matched`, `edge_exposed`, `pair_explained`, `pair_exposed`, `callable_bins`, and `total_bins` over the bins of each piece so exposure adds over pieces into units with exact chromosome-mirror symmetry (piece floor imputation in `science/pedigree/stacking.py` still uses integer bin counts `stop_bin - first_bin`). Evidence-free members contribute zero; diagonal matched/exposed values are retained. Exposure is posterior expectation, not an observed meiosis count.
 
-Implementation: [science/pedigree/exposure.py](../../haplotype_reconstruction/science/pedigree/exposure.py).
+Implementation: [science/pedigree/exposure.py](../../haplotype_reconstruction/science/pedigree/exposure.py), [science/pedigree/block_scoring.py](../../haplotype_reconstruction/science/pedigree/block_scoring.py).
 
-Parameters by name: `report_edge_coverage`, `report_pair_explainability`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `nominal_bin_morgans`, `report_edge_coverage`, `report_pair_explainability`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O((E/2 + T)·B·S(S+1)/2); O((E + T) B S²/2). These terms describe the unit's work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -778,11 +794,11 @@ Cost and scope: O(H A) over H units and A configuration rows.
 <a id="pd05"></a>
 ## pd05 Exposure gate and units
 
-Require every named edge and M2 pair to meet inclusive exposed-bin, exposure-fraction and unit thresholds, with no tie band. Each exposed material unit counts one, once even when bootstrap weight repeats it. An untestable row retains M0 as its state score and has no finite identity score. Validate edge membership and required exposure fields.
+Require every named edge and M2 pair to meet inclusive Morgan-weighted exposed-bin, Morgan-weighted exposure-fraction and unit thresholds ([ps17](#ps17)), with no tie band. Each exposed material unit counts one, once even when bootstrap weight repeats it. An untestable row retains M0 as its state score and has no finite identity score. Validate edge membership and required exposure fields.
 
 Implementation: [science/pedigree/selection.py](../../haplotype_reconstruction/science/pedigree/selection.py).
 
-Parameters by name: `minimum_edge_exposed_bins`, `minimum_pair_exposed_bins`, `minimum_exposed_fraction`, `minimum_exposed_units`, `preparation`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `minimum_edge_exposed_bins`, `minimum_pair_exposed_bins`, `minimum_exposed_fraction`, `minimum_exposed_units`, `nominal_bin_morgans`, `preparation`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(H (E + T)). These terms describe the unit's work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -1413,17 +1429,16 @@ among homologues of samples with both labels known, the pair chance law is
 This pair chance law describes two independent genotypes drawn from the cohort class frequencies. In 15 of 16
 validation cases it is 0.002–0.046 below the cohort's empirical pair sharing. The trio chance law is the empirical
 feasibility of relationship-blind cohort triples.
-Pair persistence pools adjacent-bin 1→1 events over all unordered sample pairs, without a requested-pair filter.
-Unknown bins break persistence event adjacency; component boundaries never supply events. The no-event
-persistence is 0.5. A bin with no known homologues uses the upper clipped chance probability.
+Pair persistence pools reversible (chromosome-mirror-symmetric) transition events across active adjacent bins with strictly positive genetic distance ($\Delta M > 2 \times$ `SELECTOR_SWITCH_FLOOR`; `_active_edges`) over all unordered sample pairs, without a requested-pair filter, counting both directions on each active known edge so $s = 2 n_{11} / (2 n_{11} + n_{10} + n_{01})$ (falling back to all adjacent edges only when distances are absent or every edge in the component has zero genetic distance). Excluding $\Delta M = 0$ coldspot edges prevents zero-recombination plateaus from inflating persistence $s$. Unknown bins break persistence event adjacency; component boundaries never supply events. The no-event persistence is 0.5. A bin with no known homologues uses the upper clipped chance probability.
 
 Draw `reference_triples` triples of distinct samples per component without regard to relationships. Draw on the
 sample identifiers in sorted order using the named `pedigree.relationship.reference` PCG64 stream seeded by the
 pedigree bootstrap seed plus the zero-based configured contig index and the semantic component index as the
 stream key. Each component has its own stream; completion order cannot select draws.
 Identifiers serve as keys only. Trio phi_t is the fraction of known references with observation one;
-`q_t = clip(1−phi_t, 1e−3, 1−1e−3)`. With no known references phi_t is zero. Pool adjacent 1→1 events over the
-reference triples for trio persistence, again using 0.5 without events. Store the references and both chance laws
+`q_t = clip(1−phi_t, 1e−3, 1−1e−3)`. With no known references phi_t is zero. Pool reversible adjacent transition
+events ($s = 2 n_{11} / (2 n_{11} + n_{10} + n_{01})$) over active ($\Delta M > 0$) edges of the reference triples for
+trio persistence, again using 0.5 without active events. Store the references and both chance laws
 with each component's evidence. Per-contig records bind preparation, parameters, request, axes and random seed;
 completed contigs resume independently and are published under an owned relationship key. Requested observations
 are scored in fixed chunks of `relationship_sequence_chunk` sequences (execution grain only). Binary sequence

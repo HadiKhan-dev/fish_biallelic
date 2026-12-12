@@ -28,6 +28,8 @@ Uses science.assembly.api: cavity_emission_grid
 Uses science.assembly.api: cavity_carrier_weights
 Uses science.assembly.api: cavity_carrier_weights_lanes
 Uses science.assembly.api: cavity_workspace_bytes
+Uses science.assembly.api: build_cavity_subbins
+Uses science.assembly.api: endpoint_midpoint_intervals
 Uses science.assembly.api: cavity_zipper_unmask
 Uses science.assembly.api: local_row_multiplicity
 Uses science.assembly.api: single_carrier_block_calls

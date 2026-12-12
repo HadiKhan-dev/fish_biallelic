@@ -247,16 +247,34 @@ def fit(frames: Frames, coordinate_maps: Mapping[int, ChromosomeGeneticMap] | No
     if claim_threads is not None:
         claim_threads()
     ll_p1 = frame_loglik(offsets, pos, em, entry, grid_fine, deltas)
-    delta = float(deltas[argmax_refined(ll_p1.sum(axis=0), grid_fine)[1]])
+    er_p1, delta_idx, _ = argmax_refined(ll_p1.sum(axis=0), grid_fine)
+    delta = float(deltas[delta_idx])
     del ll_p1
     contig_of_frame = np.repeat(np.asarray(frames.contig, np.int64), np.diff(offsets))
+    # Two-pass unitization (H13): partition resampling material units using the Stage-1 preliminary rate er_p1 rather
+    # than the uncorrected working map, so a 5x-10x too-low fallback rate cannot compress unit_count below
+    # minimum_interval_units (silently disarming map_scale), and a 5x too-high fallback rate cannot shatter units.
+    valid_er = math.isfinite(er_p1) and er_p1 > 0.0
     if coordinate_maps is None:
-        coordinate = pos / (100.0 * positions_scale)
+        # frame_loglik fits er_p1 in Morgans per 1e8 units of pos (_PER_BP = 1e-8), so pos * _PER_BP * er_p1 gives
+        # Stage-1 realized Morgans for any positions_scale; only fall back to the uncorrected file map if invalid.
+        coordinate = pos * _PER_BP * float(er_p1) if valid_er else pos / (100.0 * positions_scale)
     else:
-        coordinate = np.empty(len(pos))
+        coordinate = np.empty(len(pos), dtype=np.float64)
         for c in np.unique(contig_of_frame):
             mask = contig_of_frame == c
-            coordinate[mask] = coordinate_maps[int(c)].cumulative_morgans(pos[mask])
+            cmap = coordinate_maps[int(c)]
+            if valid_er and not cmap.has_map:
+                coordinate[mask] = pos[mask] * _PER_BP * float(er_p1)
+            else:
+                mapped = np.asarray(cmap.cumulative_morgans(pos[mask]), dtype=np.float64)
+                if valid_er and len(mapped) >= 2:
+                    m_min = float(mapped.min())
+                    p_span = float(pos[mask].max() - pos[mask].min())
+                    m_span = float(mapped.max() - m_min)
+                    if p_span > 0.0 and m_span > 0.0:
+                        mapped = (mapped - m_min) * (float(er_p1) * _PER_BP * p_span / m_span)
+                coordinate[mask] = mapped
     _unit, segment, segment_unit, units, axis_morgans = unit_segments(contig_of_frame, coordinate, offsets, material)
     starts = np.asarray(p.error_run_starts, dtype=np.float64)
     ends = np.asarray(p.error_run_ends, dtype=np.float64)

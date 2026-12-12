@@ -20,8 +20,8 @@ RATE_FLOOR = 1e-12
 """Numerical lower limit of the joint fit; keeps positive density at boundary cells."""
 MISREAD_STARTS = (0.001, 0.01)
 """Initial per-allele error probabilities for the two independent fits in the recovery study."""
-SANDWICH_WINDOWS = (100, 1000)
-"""Number of consecutive evidence markers in the two sampling interval scales."""
+SANDWICH_WINDOWS_BP = (50_000, 500_000)
+"""Physical block widths (bp: 50 kb, 500 kb; Wave 0C H12) for the two block-sandwich SE scales."""
 RATE_SCORE_TOLERANCE = 1e-7
 """Maximum projected rate score per observed cell for a converged fit."""
 MATERIAL_RATE_DIFFERENCE = 1e-4
@@ -45,21 +45,24 @@ class Cells:
 
     Coefficient columns hold A(0), A'(0), A''(0)/2, and B, where
     A(d) = p . (K_d L) and B = q[-n] . L. Sample offsets avoid an
-    index per cell; the marker coordinate also defines both sandwich blocks.
+    index per cell; ``markers`` carries int32 evidence column indices (read by family
+    phase switch refinement), and ``positions`` carries int64 physical bp coordinates
+    (aligned per contig to ``SANDWICH_WINDOWS_BP[-1]``) defining both physical sandwich
+    block scales.
     """
 
     coefficients: np.ndarray
     offsets: np.ndarray
     markers: np.ndarray
+    positions: np.ndarray | None = None
 
     @property
     def samples(self) -> int:
         return len(self.offsets) - 1
 
 
-
-@kernel(overloads=((_GL, _GL, _GL, _SEEN, _I1, _I1, _F2, _MARKERS),), parallel=True, nogil=True, cache=True)
-def _fit_coefficients(gl, own, other, observed, sites, offsets, coefficients, markers):
+@kernel(overloads=((_GL, _GL, _GL, _SEEN, _I1, _I1, _I1, _F2, _MARKERS, _I1),), parallel=True, nogil=True, cache=True)
+def _fit_coefficients(gl, own, other, observed, sites, site_positions, offsets, coefficients, markers, positions):
     for n in prange(len(own)):
         cell = offsets[n]
         for s in range(len(sites)):
@@ -81,24 +84,37 @@ def _fit_coefficients(gl, own, other, observed, sites, offsets, coefficients, ma
             coefficients[cell, 2] = contrast * (p0 - p1 + p2)
             coefficients[cell, 3] = q0 * l0 + q1 * l1 + q2 * l2
             markers[cell] = sites[s]
+            positions[cell] = site_positions[s]
             cell += 1
 
 
-def collect_cells(likelihoods, observed, sites, own, sums, batch_samples):
-    """Use the held-out reference predictions and raw observed GLs to build one contig's cells."""
-    seen = np.ascontiguousarray(gather_observed(observed, sites))
+def collect_cells(likelihoods, observed, sites, own, sums, batch_samples, *, positions=None):
+    """Use the held-out reference predictions and raw observed GLs to build one contig's cells.
+
+    ``positions`` int64[H] (optional): physical bp position of each column in ``sites`` for
+    physical ``SANDWICH_WINDOWS_BP`` block-sandwich SEs.
+    """
+    sites = np.require(sites, dtype=np.int64, requirements=("C", "W"))
+    site_positions = (
+        sites if positions is None else np.require(positions, dtype=np.int64, requirements=("C", "W"))
+    )
+    seen = np.require(gather_observed(observed, sites), dtype=np.bool_, requirements=("C", "W"))
     offsets = np.r_[0, seen.sum(axis=1, dtype=np.int64).cumsum()]
     coefficients = np.empty((offsets[-1], 4), dtype=np.float64)
     markers = np.empty(offsets[-1], dtype=np.int32)
+    cell_positions = np.empty(offsets[-1], dtype=np.int64)
     for start in range(0, len(own), batch_samples):
         stop = min(start + batch_samples, len(own))
         rows = slice(start, stop)
-        gl = np.ascontiguousarray(gather_likelihoods(likelihoods, sites, rows))
-        p = np.ascontiguousarray(own[rows], dtype=np.float64)
+        gl = np.require(gather_likelihoods(likelihoods, sites, rows), dtype=np.float64, requirements=("C", "W"))
+        p = np.require(own[rows], dtype=np.float64, requirements=("C", "W"))
         q = painting_leave_one_out(p, sums, len(own))
         with bounded_team(stop - start):
-            _fit_coefficients(gl, p, q, seen[rows], sites, offsets[start:stop + 1], coefficients, markers)
-    return Cells(coefficients, offsets, markers)
+            _fit_coefficients(
+                gl, p, q, seen[rows], sites, site_positions, offsets[start:stop + 1],
+                coefficients, markers, cell_positions,
+            )
+    return Cells(coefficients, offsets, markers, None if positions is None else cell_positions)
 
 
 @kernel(overloads=((_F2, _I1, _F1, _F),), parallel=True, nogil=True, cache=True)
@@ -314,11 +330,11 @@ def common_epsilon(cells, d):
     return float(brentq(slope, RATE_FLOOR, RATE_LIMIT, xtol=RATE_FLOOR))
 
 
-@kernel(overloads=((_F2, _I1, _MARKERS, _F1, _F, _F, _F1, _F, _F, _F, _I, _I),),
+@kernel(overloads=((_F2, _I1, _I1, _F1, _F, _F, _F1, _F, _F, _F, _I, _I, _I),),
         parallel=True, nogil=True, cache=True)
-def _block_influences(coefficients, offsets, markers, eps, d, common, d_sample, d_global,
-                      common_curvature, common_cross, width, blocks):
-    """Return each library's contribution to each shared genomic block's influence."""
+def _block_influences(coefficients, offsets, positions, eps, d, common, d_sample, d_global,
+                      common_curvature, common_cross, origin, width, blocks):
+    """Return each library's contribution to each shared physical genomic block's influence."""
     result = np.zeros((len(eps), blocks, 2), dtype=np.float64)
     seen = np.zeros((len(eps), blocks), dtype=np.bool_)
     for n in prange(len(eps)):
@@ -327,13 +343,14 @@ def _block_influences(coefficients, offsets, markers, eps, d, common, d_sample, 
         block = -1
         su, sv, sc = 0.0, 0.0, 0.0
         for i in range(first, stop):
-            block_i = markers[i] // width
+            block_i = (positions[i] - origin) // width
             if block_i != block and i != first:
-                influence_d = d_sample[n] * su + d_global * sv
-                influence_e = (sc - common_cross * influence_d) / common_curvature
-                result[n, block, 0] = influence_d
-                result[n, block, 1] = influence_e
-                seen[n, block] = True
+                if 0 <= block < blocks:
+                    influence_d = d_sample[n] * su + d_global * sv
+                    influence_e = (sc - common_cross * influence_d) / common_curvature
+                    result[n, block, 0] += influence_d
+                    result[n, block, 1] += influence_e
+                    seen[n, block] = True
                 su, sv, sc = 0.0, 0.0, 0.0
             block = block_i
             a0, a1, a2, background = coefficients[i]
@@ -342,11 +359,11 @@ def _block_influences(coefficients, offsets, markers, eps, d, common, d_sample, 
             su += (background - a) * inv
             sv += (1.0 - eps_n) * (a1 + 2.0 * d * a2) * inv
             sc += (background - a) / ((1.0 - common) * a + common * background)
-        if first < stop:
+        if first < stop and 0 <= block < blocks:
             influence_d = d_sample[n] * su + d_global * sv
             influence_e = (sc - common_cross * influence_d) / common_curvature
-            result[n, block, 0] = influence_d
-            result[n, block, 1] = influence_e
+            result[n, block, 0] += influence_d
+            result[n, block, 1] += influence_e
             seen[n, block] = True
     return result, seen
 
@@ -356,7 +373,7 @@ def _interval(rate, se):
 
 
 def sampling_uncertainty(cells, theta, common, observed, *, hessian=None):
-    """Block sandwich conditional on the reference paintings and the active bounds.
+    """Physical-bp block sandwich conditional on the reference paintings and the active bounds.
 
     The common-score influence also follows the joint estimate of d. The
     observed-information correlation uses the prototype's joint sample mean.
@@ -385,21 +402,35 @@ def sampling_uncertainty(cells, theta, common, observed, *, hessian=None):
     if _at_bound(common) or information <= 0.0:
         information = np.inf
     windows = {}
-    # The two scales share an origin and the coarse width is a multiple of the
+    # The two physical scales share an origin and the coarse width is a multiple of the
     # fine width. Each block's influence is linear in its three score sums.
-    width = SANDWICH_WINDOWS[0]
+    width = SANDWICH_WINDOWS_BP[0]
+    coarse = SANDWICH_WINDOWS_BP[-1]
+    coords = np.require(
+        cells.markers if cells.positions is None else cells.positions,
+        dtype=np.int64,
+        requirements=("C", "W"),
+    )
     nonempty = np.diff(cells.offsets) > 0
-    last_markers = cells.markers[cells.offsets[1:][nonempty] - 1]
-    blocks = int(last_markers.max()) // width + 1
+    start_all = int(cells.offsets[0])
+    stop_all = int(cells.offsets[-1])
+    if not nonempty.any() or stop_all <= start_all or len(coords) == 0:
+        return correlation, {}
+    active_coords = coords[start_all:stop_all]
+    origin = (int(active_coords.min()) // coarse) * coarse
+    blocks = (int(active_coords.max()) - origin) // width + 1
+    coeffs = np.require(cells.coefficients, dtype=np.float64, requirements=("C", "W"))
+    offsets = np.require(cells.offsets, dtype=np.int64, requirements=("C", "W"))
     with bounded_team(cells.samples):
         rows, seen = _block_influences(
-            cells.coefficients, cells.offsets, cells.markers, np.ascontiguousarray(theta[:-1]), d, common,
-            np.ascontiguousarray(d_influence[:-1]), d_influence[-1], information, common_cross, width, blocks,
+            coeffs, offsets, coords, np.require(theta[:-1], dtype=np.float64, requirements=("C", "W")), d, common,
+            np.require(d_influence[:-1], dtype=np.float64, requirements=("C", "W")), d_influence[-1],
+            information, common_cross, origin, width, blocks,
         )
     fine = rows.sum(axis=0)
     occupied = seen.any(axis=0)
-    for width in SANDWICH_WINDOWS:
-        starts = np.arange(0, blocks, width // SANDWICH_WINDOWS[0])
+    for width in SANDWICH_WINDOWS_BP:
+        starts = np.arange(0, blocks, width // SANDWICH_WINDOWS_BP[0])
         influences = np.add.reduceat(fine, starts, axis=0).T
         d_se, eps_se = (float(np.linalg.norm(r)) for r in influences)
         windows[str(width)] = dict(
@@ -587,7 +618,7 @@ def fit(cells: Cells, pilot_epsilon: float, *, start_fit=None) -> dict:
     profiles = {} if unresolved_d else _boundary_profiles(cells, theta, common)
     return dict(
         epsilon=common, sample_rates=np.where(observed, theta[:-1], common),
-        allele_misread=float(theta[-1]), allele_misread_se=sandwich.get(str(SANDWICH_WINDOWS[-1]), {}).get("d_se"),
+        allele_misread=float(theta[-1]), allele_misread_se=sandwich.get(str(SANDWICH_WINDOWS_BP[-1]), {}).get("d_se"),
         eps_d_correlation=correlation, sandwich=sandwich, starts=tuple(row for _, row, _, _ in fits),
         starts_agreement=agreement, observed_cells=int(cells.offsets[-1]), unresolved=unresolved,
         sample_rate_unresolved=tuple(bool(v) for v in unresolved_samples),

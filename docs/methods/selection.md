@@ -222,7 +222,7 @@ Cost and scope: O(K_p K L). These terms describe the unit’s work/storage dimen
 <a id="ls18"></a>
 ## ls18 Bank sources: discovery fixed-K refits, best-scored start sets, released starts
 
-Fit discovery-derived sources, reuse complete endpoint keys, and select each source's best-scored families (the panel's marginal likelihood, [di10](discovery.md#di10)) with nested score/NLL classes and the preferred count. Release each start, filling only its uncalled candidate positions from its own latent panel. Deduplicate complete row/mass starts before multi-start search.
+Fit discovery-derived sources on discovery's Option 4B Morgan HMM workspace (passing the block's genetic intervals), reuse complete endpoint keys, and select each source's best-scored families (the panel's marginal likelihood, [di10](discovery.md#di10)) with nested score/NLL classes and the preferred count. Release each start from its per-bin RLE assignments (`BinAssignments` when present), filling only its uncalled candidate positions from its own latent panel. Deduplicate complete row/mass starts before multi-start search.
 
 Implementation: [science/selection/bank.py](../../haplotype_reconstruction/science/selection/bank.py).
 
@@ -314,29 +314,29 @@ Cost and scope: Three block-selection rounds and two context assembly/refit pass
 <a id="ls26"></a>
 ## ls26 Context coverage and component founder rows (de-duplication, template consensus)
 
-Restrict evidence to kept discovery sites, match complete component coverage, and collapse duplicate context rows into consensus templates. Deduplicate and fit in the contig’s canonical allele coding. Context proposals return in input coding. Use the map object’s interval distances for the context chain. Skip incompatible coverage explicitly; disagreeing called duplicate alleles yield unknown template cells.
+Restrict evidence to kept discovery sites, match complete component coverage, and collapse duplicate context rows into consensus templates. Deduplicate and fit in the contig’s canonical allele coding. Context proposals return in input coding. Compute per-site `site_morgans` along the component from the working map and measure adjacent block intervals between endpoint Morgan midpoints `0.5 * (M[start] + M[stop - 1])` (`endpoint_midpoint_intervals`, strictly chromosome-mirror symmetric and immune to skewed SNP density). Skip incompatible coverage explicitly; disagreeing called duplicate alleles yield unknown template cells.
 
-Implementation: [science/selection/context_refit.py](../../haplotype_reconstruction/science/selection/context_refit.py).
+Implementation: [science/selection/context_refit.py](../../haplotype_reconstruction/science/selection/context_refit.py), [science/assembly/alleles/cavity.py](../../haplotype_reconstruction/science/assembly/alleles/cavity.py).
 
 Parameters by name: `redraw_rate_per_morgan`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(K_c L_c log K_c). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="ls27"></a>
-## ls27 Context-refit bin HMM: emission grid and cavity weights
+## ls27 Context-refit bin HMM: Morgan cavity sub-bins, emission grid and cavity weights
 
-Construct pair emissions in ascending site order, centre/exponentiate each bin and normalise forward/backward recurrences. A called founder emits its allele, an uncalled founder allele the frequency of the panel's calls at the site, and the background state [the unexplained copy](observation.md#ux01)'s law at its mass, the contig's estimate: one background copy is ALT with the cell's cohort ALT frequency, two draw the cohort genotype. Compute cavity weights on this same grid. Background-count summaries are diagnostic; no memory route may change the recurrence or candidate set.
+Partition any component block whose own Morgan span exceeds `cavity_max_bin_morgans` (`0.005` M = `0.50` cM) symmetrically into equal-Morgan cavity sub-bins (`build_cavity_subbins`), with an explicit mirror-symmetric midpoint slot for exact-midpoint sites when the sub-bin count is even and empty intervals omitted; blocks within `0.50` cM remain single bins. Adjacent sub-bin transitions use `endpoint_midpoint_intervals`, and within-bin recombination probabilities $\rho_b = 1 - \exp(-r\,\mathrm{span}_b)$ (`block_recombination_probability`) read each sub-bin's own Morgan span `spans_morgans` so flanking gaps never distort $\rho_b$. Construct pair emissions in ascending site order over the sub-bin grid, centre/exponentiate each sub-bin and normalise forward/backward recurrences. A called founder emits its allele, an uncalled founder allele the frequency of the panel's calls at the site, and the background state [the unexplained copy](observation.md#ux01)'s law at its mass, the contig's estimate: one background copy is ALT with the cell's cohort ALT frequency, two draw the cohort genotype. Compute cavity weights on this same sub-bin grid (`_carrier_weights_lanes`): each sample's raw log emissions stay untouched during the linear forward-backward pass (`_redraw_forward`, `_redraw_backward`), and whenever any linear normalisation sum underflows to $\le$ `_MIN_NORMAL` (`sys.float_info.min`) or becomes non-finite, or any edge has tiny or zero redraw floor ($r \cdot \min_{\pi_i > 0} \pi_i <$ `_MIN_EDGE_FLOOR` $= 10^{-50}$), that sample falls back in-place with zero extra workspace RAM to exact log-space forward-backward (`_redraw_forward_log`, `_redraw_backward_log`). When cavity-zipper unmasking runs over duplicate local rows (`cavity_zipper_unmask`), masking decisions remain strictly at the whole-block level (aggregating sub-bin carrier mass by site-weighted mean and summing $\Delta_{\mathrm{own}}$ and $\Delta_{\mathrm{mix}}$ over each block's sub-bins) so duplicate rows never self-leak across sub-bins inside a duplicated block, with a Morgan-scaled frontier iteration budget `zipper_iteration_budget` (`zipper_reach_morgans = 0.05` M = `5.0` cM divided by the median block interval, clamped to `[zipper_min_iterations, zipper_max_iterations] = [10, 40]`, falling back to `zipper_max_iterations` on a 0 cM coldspot). Background-count summaries aggregate sub-bin MAP counts to block level by maximum and remain diagnostic; no memory route may change the recurrence or candidate set.
 
-Implementation: [science/selection/context_refit.py](../../haplotype_reconstruction/science/selection/context_refit.py).
+Implementation: [science/selection/context_refit.py](../../haplotype_reconstruction/science/selection/context_refit.py), [science/assembly/alleles/cavity.py](../../haplotype_reconstruction/science/assembly/alleles/cavity.py), [science/assembly/alleles/gap_refit.py](../../haplotype_reconstruction/science/assembly/alleles/gap_refit.py).
 
-Parameters by name: `redraw_rate_per_morgan`, `context_refit`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `redraw_rate_per_morgan`, `cavity_max_bin_morgans`, `zipper_reach_morgans`, `zipper_min_iterations`, `zipper_max_iterations`, `context_refit`, `model`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: O(N L_c S^2); O(N L_c); O(N B S^2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Cost and scope: O(N L_c S^2); O(N L_c); O(N B_sub S^2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="ls28"></a>
 ## ls28 Context-refit site release, fallback and proposal construction (multiplicity, witness)
 
-Compute site-release marginals; reject multimodal or guard-withheld cells before applying named support and probability gates. Prefer released refit calls, then retained calls, then eligible template fallback. Deduplicate local rows, combine witness masks and carry multiplicity into context proposals; the context dictionary code ([ls04](#ls04)) collapses identical local rows and called masks into a single claimer.
+Compute site-release marginals per sub-bin; reject multimodal or guard-withheld cells before applying named support and probability gates. For unmasked or intact single-carrier rows in subdivided blocks, `single_carrier_block_calls` consumes the 4D sub-binned cavity slice `(N, M_sub, K+1, K+1)`, evaluates single-carrier dominance per sub-bin, and pools contiguous sub-bin runs sharing the same dominant carrier into `non_dropout_llr` so short sub-bins retain power while mid-block carrier switches cannot contaminate one another. Prefer released refit calls, then retained calls, then eligible template fallback. Deduplicate local rows, combine witness masks and carry multiplicity into context proposals; the context dictionary code ([ls04](#ls04)) collapses identical local rows and called masks into a single claimer.
 
 Implementation: [science/selection/context_refit.py](../../haplotype_reconstruction/science/selection/context_refit.py).
 

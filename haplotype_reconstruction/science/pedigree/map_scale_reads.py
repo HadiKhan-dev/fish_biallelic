@@ -332,7 +332,8 @@ class ScalarFrames:
 class FrameSites:
     """What a component's frame emissions are rebuilt from: its contig (index in the run's order), the painted
     (selected) sites' positions, the labels' ALT probabilities [S - 1, L] and BACKGROUND's frequency [L], the bins'
-    site ranges (starts, stops [B]) and the label count S (BACKGROUND included)."""
+    site ranges (starts, stops [B]), the label count S (BACKGROUND included) and the fine-bin to reference-window
+    mapping ``window_index`` (int64 [B]; None defaults to one window per bin)."""
 
     contig: int
     positions: np.ndarray
@@ -341,6 +342,7 @@ class FrameSites:
     starts: np.ndarray
     stops: np.ndarray
     n_states: int
+    window_index: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -523,7 +525,7 @@ class ReadFrames:
                 built, _, _ = builder.build_at(
                     evidence.likelihoods, evidence.observed, columns, batch, site.alt, site.background, starts,
                     stops, data.parameters, bins=selected_bins, robustness_epsilon=data.robustness_epsilon,
-                    site_correlation=data.site_correlation,
+                    site_correlation=data.site_correlation, window_index=site.window_index,
                 )
                 emission = np.ascontiguousarray(built.raw[:, upper, :])
                 read, read_log, _, perm = built.chain_inputs()

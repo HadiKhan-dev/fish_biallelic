@@ -14,6 +14,7 @@ from typing import Protocol
 
 import numpy as np
 
+from ..core.errors import InvariantError
 from .pedigree import ParentEdges
 from .roles import record_field
 
@@ -130,7 +131,7 @@ class PhasePainting:
     )
     robustness_epsilon: float = field(metadata={"role": "state", "axes": (), "units": "1", "dtype": "float64"})
     emission_log_floor: float = field(metadata={"role": "state", "axes": (), "units": "nats", "dtype": "float64"})
-    bins_per_reference_window: int = record_field("state", axes=(), units="bins", dtype="int64")
+    window_index: np.ndarray = record_field("state", axes=("M",), units="window", dtype="int64")
     allele_misread: float = record_field("state", axes=(), units="probability", dtype="float64", default=0.0)
     # The painting's decoded pair path (ComponentPainting.paths; -1 for ineligible samples): the tie scan reads it
     # inside guarded abstention gaps (FP11). None (hand-built inputs): the released tracks alone.
@@ -146,6 +147,25 @@ class PhasePainting:
     pair_masses: np.ndarray | None = record_field(
         "state", axes=("N", "M", "P"), units="probability", dtype="float32", default=None, kw_only=True
     )
+
+    def __post_init__(self) -> None:
+        win = np.asarray(self.window_index, dtype=np.int64)
+        n_bins = len(self.bins.starts)
+        if win.ndim != 1 or len(win) != n_bins:
+            raise InvariantError(f"PhasePainting.window_index must have shape ({n_bins},); got {win.shape}")
+        if n_bins > 0:
+            if int(win[0]) != 0:
+                raise InvariantError(f"PhasePainting.window_index must start at 0; got {int(win[0])}")
+            if n_bins > 1:
+                diffs = np.diff(win)
+                if np.any((diffs < 0) | (diffs > 1)):
+                    raise InvariantError("PhasePainting.window_index must be non-decreasing contiguous 0..W-1")
+        if (
+            not isinstance(self.window_index, np.ndarray)
+            or self.window_index.dtype != np.int64
+            or not self.window_index.flags.c_contiguous
+        ):
+            object.__setattr__(self, "window_index", np.ascontiguousarray(win, dtype=np.int64))
 
 
 @dataclass(frozen=True)

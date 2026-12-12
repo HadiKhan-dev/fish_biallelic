@@ -29,13 +29,13 @@ Parameters by name: `allele_misread`, `reset_rate`, `map_probability_floor`, `pa
 Cost and scope: O(1); O(gap). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="rc03"></a>
-## rc03 Surrogate bin size and binned surrogate emissions
+## rc03 Morgan surrogate sub-binning and binned surrogate emissions
 
-Choose the surrogate bin size from the component length, contig-level floor where applicable and named proposal limits. Restart bins within each block. Sum emissions in site order, using hard dosages for fully called blocks and distinct uncalled-row pair codes elsewhere. This binning changes offered moves and therefore belongs to the scientific parameters, not runtime tuning.
+Partition each prepared block independently into chromosome-mirror-symmetric equal-Morgan surrogate sub-bins (`surrogate_block_bins`, `morgan_surrogate_bins`): blocks whose genetic span satisfies $\Delta M_b \le$ `surrogate_one_bin_morgans` (`0.0025` M = `0.25` cM, matching discovery `target_morgans`, with `1e-11` relative ULP snap), including `0` cM coldspots and dense blocks, stay a single surrogate bin ($m_b = 1$, keeping the one-bin fast paths active). Wider blocks split symmetrically into up to `surrogate_max_bins_per_block` (`4`) equal-Morgan intervals (with a dedicated centre slot for exact-midpoint sites when the interval count is even, omitting empty sub-bins), each carrying its endpoint-midpoint cumulative Morgan centre. The surrogate's uniform Potts switch penalty is `path_strength(corrected) * switch_cost(reset_probability(med_gap, reset_rate), k_max)` over the median Morgan gap between adjacent surrogate bin centres. Sum emissions in site order into each site's sub-bin, using hard dosages for fully called blocks and distinct uncalled-row pair codes elsewhere. This binning changes offered moves and therefore belongs to the scientific parameters, not runtime tuning.
 
 Implementation: [science/assembly/refinement/component_workspace.py](../../haplotype_reconstruction/science/assembly/refinement/component_workspace.py), [science/assembly/refinement/run.py](../../haplotype_reconstruction/science/assembly/refinement/run.py).
 
-Parameters by name: `proposal_max_bins`, `proposal_min_sites_per_bin`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `surrogate_one_bin_morgans`, `surrogate_max_bins_per_block`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L R_b^2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -293,13 +293,13 @@ Parameters: supplied typed inputs and the stage’s [parameter record](../refere
 Cost and scope: O(S K^3); O(S l K^2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="rs04"></a>
-## rs04 Window surrogate H, window templates and coarse alphabets
+## rs04 Window surrogate H, Morgan-clamped window templates and coarse alphabets
 
-Enumerate fine templates before coarse templates, then focal founders in index order. Fine alphabets contain prepared block rows; coarse alphabets contain distinct founder/context paths. Close the flank messages under the fixed Potts penalty and retain the incumbent alphabet row first. The surrogate selects offers only; template and focal order remain acceptance tie keys.
+Size proposal windows from the component's median unit genetic span and clamp to declared unit-count bounds (`refinement_windows`): fine windows over prepared blocks target `FINE_WINDOW_MORGANS` (`0.015` M = `1.5` cM) clamped to `[FINE_WINDOW_MIN, FINE_WINDOW_MAX] = [4, 12]` blocks with stride `max(1, fine_window // 2)`; coarse windows over L1 spans target `COARSE_WINDOW_MORGANS` (`0.08` M = `8.0` cM) clamped to `[COARSE_WINDOW_MIN, COARSE_WINDOW_MAX] = [2, 6]` L1 units with stride `max(1, coarse_window // 2)`; long polish windows over prepared blocks target `LONG_WINDOW_MORGANS` (`0.12` M = `12.0` cM) clamped to `[LONG_WINDOW_MIN, LONG_WINDOW_MAX] = [16, 64]` blocks with stride `max(1, long_window // 4)` and private correction width `max(LONG_CORRECTION_MIN, min(LONG_CORRECTION_MAX, fine_window))` (`[4, 16]` blocks). Enumerate fine templates before coarse templates, then focal founders in index order. Fine alphabets contain prepared block rows; coarse alphabets contain distinct founder/context paths. Close the flank messages under the fixed Potts penalty and retain the incumbent alphabet row first. The surrogate selects offers only; template and focal order remain acceptance tie keys.
 
 Implementation: [science/assembly/refinement/proposals.py](../../haplotype_reconstruction/science/assembly/refinement/proposals.py).
 
-Parameters by name: `proposal_max_bins`, `proposal_min_sites_per_bin`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `surrogate_one_bin_morgans`, `surrogate_max_bins_per_block`, `FINE_WINDOW_MORGANS`, `FINE_WINDOW_MIN`, `FINE_WINDOW_MAX`, `COARSE_WINDOW_MORGANS`, `COARSE_WINDOW_MIN`, `COARSE_WINDOW_MAX`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: Fine/coarse template counts scale with B and context spans divided by named strides, each with K focal problems; alphabet pair tables are quadratic in alphabet size.
 
@@ -473,7 +473,7 @@ Generate long-window beam offers, choose the incumbent and agreement-ranked dono
 
 Implementation: [science/assembly/refinement/fit.py](../../haplotype_reconstruction/science/assembly/refinement/fit.py).
 
-Parameters by name: `LONG_WINDOW`, `LONG_STRIDE`, `LONG_CORRECTION`, `LONG_DONORS`, `LONG_BEAM_WIDTH`, `BRIDGE_BATCH_BYTES`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `LONG_WINDOW_MORGANS`, `LONG_WINDOW_MIN`, `LONG_WINDOW_MAX`, `LONG_CORRECTION_MIN`, `LONG_CORRECTION_MAX`, `LONG_DONORS`, `LONG_BEAM_WIDTH`, `BRIDGE_BATCH_BYTES`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 Regenerate variants at every fixed point in current labels: three equally agreeing donors can
 have different correction rows, and their index tie determines which two survive. Neither the
@@ -486,7 +486,7 @@ Gain recursions are max-plus over founder states, with sample sums in fixed orde
 gains use the forward orientation, even after a reverse acceptance sweep; reverse-oriented gains
 are excluded because their arithmetic can differ in the last bits.
 
-Cost and scope: O(B K / LONG_STRIDE); O(N · LONG_WINDOW blocks · K²). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Cost and scope: O(B K / long_stride); O(N · long_window blocks · K²). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="rs17"></a>
 ## rs17 Bridges (fine-window precursor plus suffix exchange)

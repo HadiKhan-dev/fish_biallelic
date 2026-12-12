@@ -33,7 +33,14 @@ from ...core.ties import TieCensus, TieSettings
 from ...science.painting.diagnostics import ModelTrajectory, PaintingDiagnostics, summarise
 from ...science.shared.cohort import gather_laws
 from ...science.shared.observation import background_likelihoods
-from ...science.painting.emissions import ArraySource, contig_columns, gather_sites, mix_window, tempered_into
+from ...science.painting.emissions import (
+    ArraySource,
+    contig_columns,
+    gather_sites,
+    mix_window,
+    tempered_into,
+    window_bin_starts,
+)
 from ...science.painting.fidelity import ChainModel
 from ...science.painting.parameters import (
     EMISSION_CACHE_MAX_BYTES,
@@ -110,11 +117,13 @@ def windowed_emissions(
     sample_tile: int = 1,
     window_bytes: int = WINDOW_BYTES,
     columns: np.ndarray | None = None,
+    window_index: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Gather bounded whole-reference windows and use the one scientific emission formula. ``cohort`` float64[L, 3]
     the contig's cohort genotype frequencies: each gathered window is mixed at ``robustness_epsilon`` (mix_window).
     ``columns``: when ``likelihoods`` and ``observed`` are a resident copy, the contig column of each of its columns
     (the cohort is read at contig_columns(sites, columns)); None when ``sites`` are contig columns.
+    ``window_index``: int64[B] parent reference window per bin (defaults to 0..B-1).
 
     Parts and storage windows never split the reference-window denominator. Windows preserve every bin's
     ascending site accumulation, including its last short bin. Arrays and storage
@@ -132,8 +141,13 @@ def windowed_emissions(
     informative = np.empty_like(flags)
     if not len(bin_starts):
         return raw, flags, informative
-    largest = int(np.max(bin_stops - bin_starts))
-    group = config.reference_snps_per_bin // config.snps_per_bin
+    win_idx = (
+        np.arange(len(bin_starts), dtype=np.int64)
+        if window_index is None
+        else np.asarray(window_index, dtype=np.int64)
+    )
+    w_starts = np.r_[window_bin_starts(win_idx), len(bin_starts)]
+    n_wins = len(w_starts) - 1
     part_bins = np.arange(len(bin_starts), dtype=np.int64) if parts is None else np.asarray(parts[2], dtype=np.int64)
     if isinstance(likelihoods, WindowArray):
         # Flags are already a returned output. Fill them once before GL work so
@@ -153,10 +167,17 @@ def windowed_emissions(
         )
     for sample_window in sample_windows:
         first_sample, last_sample = sample_window.start - start, sample_window.stop - start
-        width = max(1, window_bytes // max(1, 25 * (last_sample - first_sample) * largest))
-        width = max(group, (width // group) * group)
-        for first_bin in range(0, len(bin_starts), width):
-            last_bin = min(len(bin_starts), first_bin + width)
+        max_sites_chunk = max(1, window_bytes // max(1, 25 * (last_sample - first_sample)))
+        w_lo = 0
+        while w_lo < n_wins:
+            first_bin = int(w_starts[w_lo])
+            w_hi = w_lo + 1
+            while w_hi < n_wins:
+                cand_last_bin = int(w_starts[w_hi + 1])
+                if int(bin_stops[cand_last_bin - 1]) - int(bin_starts[first_bin]) > max_sites_chunk:
+                    break
+                w_hi += 1
+            last_bin = int(w_starts[w_hi])
             left, right = int(bin_starts[first_bin]), int(bin_stops[last_bin - 1])
             first_part, last_part = (
                 (first_bin, last_bin)
@@ -182,6 +203,7 @@ def windowed_emissions(
                 stops,
                 part_bins,
                 bin_starts,
+                win_idx,
                 (first_part, last_part),
                 (first_bin, last_bin),
                 left,
@@ -192,6 +214,7 @@ def windowed_emissions(
                 first_sample,
                 site_correlation=site_correlation,
             )
+            w_lo = w_hi
     return raw, flags, informative
 
 
@@ -332,7 +355,7 @@ def run_contig(
             )})
             with claim(file, records.REFERENCE, reference_identity, blocking=False) as needed:
                 if needed:
-                    reference_parameters = replace(parameters, snps_per_bin=parameters.reference_snps_per_bin)
+                    reference_parameters = replace(parameters, reference_grid=True)
                     batch = max(1, max(threads, max_threads or threads) if batch_samples is None else batch_samples)
 
                     def compute_reference(source: ContigEvidence | WindowEvidence) -> Painting:

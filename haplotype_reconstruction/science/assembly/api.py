@@ -11,7 +11,9 @@ from .alleles.cavity import (
     _carrier_weights as cavity_carrier_weights,
     _carrier_weights_lanes as cavity_carrier_weights_lanes,
     _emission_grid as cavity_emission_grid,
+    build_cavity_subbins,
     cavity_workspace_bytes,
+    endpoint_midpoint_intervals,
 )
 from .alleles.gap_refit import (
     cavity_zipper_unmask,
@@ -58,6 +60,8 @@ __all__ = [
     "cavity_carrier_weights",
     "cavity_carrier_weights_lanes",
     "cavity_workspace_bytes",
+    "build_cavity_subbins",
+    "endpoint_midpoint_intervals",
     "cavity_zipper_unmask",
     "local_row_multiplicity",
     "single_carrier_block_calls",

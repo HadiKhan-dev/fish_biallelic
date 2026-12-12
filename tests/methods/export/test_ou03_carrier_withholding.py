@@ -250,7 +250,7 @@ def test_ou03_compute_release_uses_refit_calls_and_checks_alignment():
         observed=observed,
         discovery_sites=np.ones(4, dtype=bool),
         founder_excluded=np.zeros(1, dtype=bool),
-        block_spans=np.asarray([[0, 4]], dtype=np.int64),
+        site_information=np.zeros(4, dtype=np.float64),
     )
 
     rel = compute_release(ReleaseInputs(assembly=assembly, painting=painting, refit=refit, evidence=evidence))
@@ -270,7 +270,7 @@ def test_ou03_compute_release_uses_refit_calls_and_checks_alignment():
         observed=np.ones((1, 3), dtype=bool),
         discovery_sites=np.ones(3, dtype=bool),
         founder_excluded=np.zeros(1, dtype=bool),
-        block_spans=np.asarray([[0, 3]], dtype=np.int64),
+        site_information=np.zeros(3, dtype=np.float64),
     )
     with pytest.raises(InvariantError, match="missing from the evidence record"):
         compute_release(ReleaseInputs(assembly=assembly, painting=painting, refit=refit, evidence=bad_ev))

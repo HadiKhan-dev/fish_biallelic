@@ -33,42 +33,58 @@ estimates its own rate of changes per component and reports it.
 
 Every stage that prices a change reads this model.
 
-- **Per homologue and per gap.** Local selection redraws at rate r on the gaps between a block's sites; the
-  refinement objective charges c(rho, K) per changed homologue on each sample's own gaps; the painting starts its
-  estimate at the same number (its rate counts changes to another founder, r (1 - 1/K) under this model, so the
-  start shares the number and not the scale). The relatedness stage's source-ancestry state, which changes only in
-  a meiosis of a hybrid, redraws at 4 (r - 1), an F2 first-order match (4 per Morgan).
+- **Per homologue and per gap.** Local selection redraws at rate r on the gaps between a block's sites; the assembly
+  linker evolves both homologues independently via the exact $O(K^2)$ $(T \otimes T)$ transition across each
+  emission-site gap ([aj06](assembly.md#aj06)); the refinement objective charges c(rho, K) per changed homologue on
+  each sample's own gaps; the painting starts its estimate at the same number (its rate counts changes to another
+  founder, r (1 - 1/K) under this model, so the start shares the number and not the scale). The relatedness stage's
+  source-ancestry state, which changes only in a meiosis of a hybrid, redraws at 4 (r - 1), an F2 first-order match
+  (4 per Morgan).
 - **Binned objectives.** Discovery's fixed-K cost, the join and the refinement's proposal surrogate take a maximum
-  over paths of evidence summed over the sites of each bin. They charge one scalar per change of a sample's
-  unordered pair between bins: path divisor x c at the unit's typical gap between bins, the median map distance
-  between the centres (middle sites) of adjacent bins as the objective cuts them, bins starting anew in every
-  block. The motivation for the path divisor (4, the value the painting's path strength uses) is that summed
-  per-site evidence overstates what a stretch of sites says about a path, because reads span sites; its value is
-  empirical. The join and the surrogate read assembly's own strength instead: the cost alone
-  (`ASSEMBLY_PATH_DIVISOR`, 1) where assembly's scoring view removes the repeated heterozygote penalty that shared
-  reads cause ([assembly evidence view](assembly.md#read-sharing)), the path divisor where the view is not
-  corrected; discovery keeps the path divisor. The join's K is the largest founder count of the joined components, at every level of the
-  hierarchy; a batch-length factor outside this model multiplies its penalty for long batches (assembly methods,
-  aj02), and its exploratory painting, a proposal device, runs at half the unmultiplied penalty. Discovery's copy chooses
-  among the K rows and the unknown copy. The surrogate's K is the component's largest row count; it ranks offers
-  only, and acceptance uses the objective's own per-gap costs.
+  over paths of evidence summed over the sites of each Morgan bin, with bins starting anew in every block or component:
+  - *Discovery* ([di03](discovery.md#di03), [di04](discovery.md#di04)) partitions kept sites into Morgan HMM bins
+    ($\Delta M \le 0.025$ cM) and prices each adjacent bin edge $e$ by its exact bin-centre gap
+    `penalties[e] = PATH_DIVISOR * c(rho_e, K + 1)` (choosing among the $K$ rows and the unknown copy), charging
+    `penalties[e]` for a 1-homologue switch and `2 * penalties[e]` for a simultaneous 2-homologue switch. The
+    motivation for `PATH_DIVISOR` (4, the value the painting's path strength uses) is that summed per-site evidence
+    overstates what a stretch of sites says about a path because reads span sites.
+  - *The join* ([aj01](assembly.md#aj01), [aj02](assembly.md#aj02)) partitions each input component symmetrically into
+    equal-Morgan bins ($\Delta M \le 0.05$ cM, with mirror-symmetric coalescing of sparse bins holding fewer than
+    `min_bin_sites` sites up to `bin_merge_max_morgans`) and prices each adjacent edge $(t - 1) \to t$ by its
+    endpoint-midpoint Morgan gap: assembly's path strength (`ASSEMBLY_PATH_DIVISOR` = 1 where assembly's scoring view
+    carries the [read-sharing correction](assembly.md#read-sharing), `PATH_DIVISOR` where it does not) times
+    `c(rho_t, K)` for the largest founder count $K$ of the joined components, multiplied by the continuous Morgan
+    batch-length factor with sparse-array site guard
+    `max(1.0, sqrt(min(L_M / length_reference_morgans, n_sites / length_reference_sites)))`
+    (`length_reference_morgans = 0.015` M, `length_reference_sites = 2000` sites: dense WGS and zero-recombination
+    coldspots remain governed purely by `L_M / length_reference_morgans`, while sparse arrays with fewer than `2000`
+    sites are protected against Morgan penalty inflation; exploratory painting uses half the unmultiplied per-edge
+    penalty). The join charges one penalty per change of a sample's unordered pair between bins, whether one homologue
+    changes or both.
+  - *The refinement surrogate* ([rc03](refinement.md#rc03), [rs05](refinement.md#rs05)) keeps prepared blocks within
+    $0.25$ cM as one surrogate bin (splitting wider blocks symmetrically into up to 4 sub-bins) and uses one scalar
+    Potts penalty per component: assembly's path strength times `c(rho, K)` at the median Morgan gap between adjacent
+    surrogate bin centres for the component's largest row count. It ranks offers only; acceptance uses the objective's
+    exact per-homologue per-gap costs.
 - **Proposal horizon of the join.** Transitions may skip components while the expected resets inside them, r times
   their mean span in Morgans, stay within the tolerance.
 
-These binned forms are approximations of the model, chosen on known-truth designs. They charge the same for one
-changed homologue and for two. One scalar stands for every gap of a unit, so a long gap or a recombination hotspot
-inside a block, batch or component is priced at the unit's median gap. The factor 4 is an empirical constant: with c
-alone the join failed on truth (one catastrophic relink); 2, 4 and 8 times c could not be ranked on designs of six
+In the join and the refinement surrogate, charging one penalty for an unordered-pair state change is an approximation
+of the per-homologue model (and the surrogate's scalar Potts penalty stands for every edge of the component to rank
+proposals, before exact site-level scoring). The factor 4 is an empirical constant: with c alone on uncorrected
+evidence the join failed on truth (one catastrophic relink); 2, 4 and 8 times c could not be ranked on designs of six
 to eight founder haplotypes, where single chromosome-scale junctions decide the totals; discovery and the surrogate
 were compared at 1 and 4 times c.
 
 Implementation: [science/shared/copying.py](../../haplotype_reconstruction/science/shared/copying.py),
 [science/shared/parameters.py](../../haplotype_reconstruction/science/shared/parameters.py),
-[science/assembly/join/emissions.py](../../haplotype_reconstruction/science/assembly/join/emissions.py),
+[science/discovery/blocks.py](../../haplotype_reconstruction/science/discovery/blocks.py),
 [science/discovery/fixed_k/workspace.py](../../haplotype_reconstruction/science/discovery/fixed_k/workspace.py),
+[science/assembly/join/emissions.py](../../haplotype_reconstruction/science/assembly/join/emissions.py),
+[science/assembly/linker/scan.py](../../haplotype_reconstruction/science/assembly/linker/scan.py),
 [science/assembly/refinement/component_workspace.py](../../haplotype_reconstruction/science/assembly/refinement/component_workspace.py).
 
-Parameters by name: `COPYING_RATE`, `PATH_DIVISOR`, `ASSEMBLY_PATH_DIVISOR`. Values and provenance are in the
+Parameters by name: `COPYING_RATE`, `PATH_DIVISOR`, `ASSEMBLY_PATH_DIVISOR`, `length_reference_morgans`, `length_reference_sites`. Values and provenance are in the
 [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: one pass over a unit's blocks and O(bins) map look-ups for the typical gap in the join and the surrogate; discovery maps a block's discovery sites (at most a few hundred); the cost itself is closed form.
+Cost and scope: O(bins) map look-ups for per-edge bin gaps in discovery and joins and for the surrogate's median gap; the cost itself is closed form.

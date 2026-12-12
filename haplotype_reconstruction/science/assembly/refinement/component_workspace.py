@@ -36,19 +36,126 @@ from haplotype_reconstruction.science.shared.emissions import (
 
 from ..pairs import emission_pair_index as pair_index
 from .capabilities import EvidenceWindows
-from ...shared.copying import bin_switch_cost
+from ...shared.copying import reset_probability, switch_cost
 from ..parameters import path_strength
 from .objective import pair_code7
 from .overloads import overloads_for
-from .parameters import DEFAULT_GENOTYPE_ERROR, DEFAULT_RESET_RATE, MAP_PROBABILITY_FLOOR
+from .parameters import (
+    DEFAULT_GENOTYPE_ERROR,
+    DEFAULT_RESET_RATE,
+    DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK,
+    DEFAULT_SURROGATE_ONE_BIN_MORGANS,
+    MAP_PROBABILITY_FLOOR,
+)
 from .window import (
     informative_samples,
     map_normalisers,
 )
 
+# Relative ULP snap for Morgan threshold / bin-boundary comparisons (exact chromosome-mirror symmetry
+# even at 500-1000 cM map coordinates where 1 ULP of cumulative Morgans is ~2e-15 M).
+_SURROGATE_SNAP_REL = 1e-11
+
+
+def surrogate_block_bins(
+    positions: NDArray[np.int64] | Sequence[int],
+    genetic_map: ChromosomeGeneticMap | None,
+    *,
+    one_bin_morgans: float = DEFAULT_SURROGATE_ONE_BIN_MORGANS,
+    max_bins_per_block: int = DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK,
+) -> tuple[NDArray[np.int64], int, NDArray[np.float64]]:
+    """Assign each site of one prepared block to a Morgan surrogate sub-bin (H10).
+
+    Returns (site_bins int64[L], bin_count, bin_centers_morgans float64[bin_count]).
+
+    Blocks with ``genetic_map is None``, ``L <= 1``, or map span ``ΔM_b <= one_bin_morgans``
+    (with ``_SURROGATE_SNAP_REL = 1e-11`` relative ULP snap for exact chromosome-mirror symmetry),
+    including 0 cM coldspots and dense WGS blocks, stay ``m_b = 1`` so the one-bin fast paths
+    (_parent_one_bin / _dominance_one_bin) stay active. Wider blocks split symmetrically into
+    ``min(max_bins_per_block, max(1, ceil_snap(ΔM_b / one_bin_morgans)))`` equal-Morgan intervals
+    using a dedicated midpoint slot for even ``m_b`` (matching ``join/emissions.py`` so odd-L blocks
+    with a site at the exact genetic midpoint remain 100% mirror-symmetric, up to ``m_b + 1`` bins
+    when occupied), with empty sub-bins omitted.
+    """
+    pos = np.asarray(positions, dtype=np.int64).reshape(-1)
+    length = len(pos)
+    if length == 0:
+        return np.empty(0, dtype=np.int64), 0, np.empty(0, dtype=np.float64)
+    threshold = float(one_bin_morgans)
+    max_bins = max(1, int(max_bins_per_block))
+    if not (math.isfinite(threshold) and threshold > 0.0):
+        raise ValueError("surrogate_one_bin_morgans must be finite and positive")
+    if genetic_map is None:
+        return np.zeros(length, dtype=np.int64), 1, np.zeros(1, dtype=np.float64)
+    m = np.asarray(genetic_map.cumulative_morgans(pos), dtype=np.float64).reshape(-1)
+    if length == 1:
+        return np.zeros(1, dtype=np.int64), 1, np.array([float(m[0])], dtype=np.float64)
+    span = float(genetic_map.interval_morgans(int(pos[0]), int(pos[-1])))
+    if span <= 0.0 or span <= threshold * (1.0 + _SURROGATE_SNAP_REL) or max_bins == 1:
+        return np.zeros(length, dtype=np.int64), 1, np.array([0.5 * (float(m[0]) + float(m[-1]))], dtype=np.float64)
+    ratio = span / threshold
+    snapped = ratio - _SURROGATE_SNAP_REL * max(1.0, ratio)
+    m_b = min(max_bins, max(1, int(math.ceil(snapped))))
+    if m_b <= 1:
+        return np.zeros(length, dtype=np.int64), 1, np.array([0.5 * (float(m[0]) + float(m[-1]))], dtype=np.float64)
+    d_left = np.maximum(0.0, np.asarray(genetic_map.interval_morgans(int(pos[0]), pos), dtype=np.float64))
+    d_right = np.maximum(0.0, np.asarray(genetic_map.interval_morgans(pos, int(pos[-1])), dtype=np.float64))
+    diff = d_left - d_right
+    mid_eps = _SURROGATE_SNAP_REL * span
+    left = diff < -mid_eps
+    right = diff > mid_eps
+    mid = ~(left | right)
+    raw = np.empty(length, dtype=np.int64)
+    even = (m_b % 2) == 0
+    half_max = (m_b // 2 - 1) if even else (m_b // 2)
+    right_top = m_b if even else (m_b - 1)
+    if np.any(left):
+        raw[left] = np.minimum(
+            half_max,
+            np.floor((d_left[left] / span) * m_b + _SURROGATE_SNAP_REL).astype(np.int64),
+        )
+    if np.any(mid):
+        raw[mid] = m_b // 2
+    if np.any(right):
+        raw[right] = right_top - np.minimum(
+            half_max,
+            np.floor((d_right[right] / span) * m_b + _SURROGATE_SNAP_REL).astype(np.int64),
+        )
+    uniq, first_idx, counts = np.unique(raw, return_index=True, return_counts=True)
+    n_bins = int(len(uniq))
+    comp = np.repeat(np.arange(n_bins, dtype=np.int64), counts)
+    last_idx = first_idx + counts - 1
+    centers = 0.5 * (m[first_idx] + m[last_idx])
+    return np.ascontiguousarray(comp, dtype=np.int64), n_bins, np.ascontiguousarray(centers, dtype=np.float64)
+
+
+def morgan_surrogate_bins(
+    panels: Sequence[PreparedPanel],
+    genetic_map: ChromosomeGeneticMap | None,
+    *,
+    one_bin_morgans: float = DEFAULT_SURROGATE_ONE_BIN_MORGANS,
+    max_bins_per_block: int = DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK,
+) -> tuple[list[NDArray[np.int64]], NDArray[np.int64], NDArray[np.float64]]:
+    """Compute per-block Morgan surrogate bin assignments, bin counts, and bin Morgan centres."""
+    site_bins: list[NDArray[np.int64]] = []
+    bin_counts: list[int] = []
+    center_parts: list[NDArray[np.float64]] = []
+    for panel in panels:
+        sb, count, centers = surrogate_block_bins(
+            panel.positions,
+            genetic_map,
+            one_bin_morgans=one_bin_morgans,
+            max_bins_per_block=max_bins_per_block,
+        )
+        site_bins.append(sb)
+        bin_counts.append(count)
+        center_parts.append(centers)
+    all_centers = np.concatenate(center_parts) if center_parts else np.empty(0, dtype=np.float64)
+    return site_bins, np.asarray(bin_counts, dtype=np.int64), np.ascontiguousarray(all_centers, dtype=np.float64)
+
 
 @kernel(overloads=overloads_for(__name__, "binned_emissions"), cache=True, parallel=True, nogil=True)
-def binned_emissions(evidence, offsets, leaves, keeps, full, bin_size, outputs):
+def binned_emissions(evidence, offsets, leaves, keeps, full, site_bins, outputs):
     """Binned surrogate emissions of every block and pair of its local rows, into the zeroed
     outputs[b] float64 (S, R_b(R_b + 1)/2, bins_b) (symmetric in the two rows).
 
@@ -56,12 +163,13 @@ def binned_emissions(evidence, offsets, leaves, keeps, full, bin_size, outputs):
     emission max(log(0.99 P + 0.01/3), -2) - log(1/3), P the pair's genotype likelihood (hard
     dosage when every row of the block is called at its kept sites, else the predictive pair codes
     with unknown alleles marginalised using the same latent identities as the exact score), summed
-    over the sites of each bin of bin_size block sites."""
+    into each site's Morgan surrogate sub-bin ``site_bins[block][site]``."""
     samples = len(evidence)
     for task in prange(len(leaves) * samples):
         block, sample = (task // samples, task % samples)
         local = leaves[block]
         kept = keeps[block]
+        sb = site_bins[block]
         out = outputs[block]
         logs = np.empty(7, np.float64)
         for site in range(local.shape[1]):
@@ -80,15 +188,14 @@ def binned_emissions(evidence, offsets, leaves, keeps, full, bin_size, outputs):
             else:
                 for code in range(7):
                     logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
+            bin_index = sb[site]
             for first in range(len(local)):
                 for second in range(first, len(local)):
                     if full[block]:
                         code = local[first, site] + local[second, site]
                     else:
                         code = pair_code7(local[first, site], local[second, site])
-                    value = logs[code]
-                    bin_index = site // bin_size
-                    out[sample, pair_index(first, second), bin_index] += value
+                    out[sample, pair_index(first, second), bin_index] += logs[code]
 
 
 # ------------------------------------------------------------------ map-derived switch costs
@@ -160,10 +267,13 @@ class ComponentWorkspace:
     count_samples: int64 evidence rows of the informative samples (informative_samples), the
         samples the count rule reads (its S); None when every sample is
         informative (or, degenerate, none is: every score is then 0 and every row is kept).
-    bin_size: surrogate bin (sites) = max(min_sites_per_bin, ceil(L_c / max_bins)).
+    site_bins: per-block int64 (L_b,) Morgan surrogate sub-bin indices 0..m_b - 1 (morgan_surrogate_bins).
+    bin_counts: int64 (B,) surrogate bin count m_b per prepared block.
+    bin_centers_morgans: float64 (sum_b m_b,) endpoint-midpoint Morgan centre of every surrogate bin.
+    bin_size: summary effective sites per surrogate bin, ceil(L_c / sum_b m_b) (at least 1).
     emissions: per block float64 (S, R_b(R_b + 1)/2, bins_b) binned surrogate emissions.
-    penalty: the binned surrogate's uniform cost of a diplotype state change (nats): path divisor x the copying
-        process's cost of a change across the typical gap between bins.
+    penalty: the binned surrogate's uniform cost of a diplotype state change (nats): path strength x the copying
+        process's cost of a change across the median Morgan gap between adjacent surrogate bins.
     hazards: float64 (L_c,) physical-edge reset hazards of the genetic map (map_hazards); the windows
         and normalisers(K) derive the objective's switch costs and normalisers from them.
     """
@@ -173,8 +283,8 @@ class ComponentWorkspace:
         panels: Sequence[PreparedPanel],
         evidence: NDArray[np.float32],
         *,
-        min_sites_per_bin: int,
-        max_bins: int,
+        surrogate_one_bin_morgans: float = DEFAULT_SURROGATE_ONE_BIN_MORGANS,
+        surrogate_max_bins_per_block: int = DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK,
         genetic_map: ChromosomeGeneticMap | None = None,
         genotype_error: float = DEFAULT_GENOTYPE_ERROR,
         reset_rate: float = DEFAULT_RESET_RATE,
@@ -205,7 +315,16 @@ class ComponentWorkspace:
         )
         self.offsets = np.asarray([0, *np.cumsum([panel.sites for panel in self.panels])], np.int64)
         self.samples = int(evidence.shape[0])
-        self.bin_size = max(int(min_sites_per_bin), math.ceil(int(self.offsets[-1]) / max_bins))
+        site_bins, bin_counts, bin_centers = morgan_surrogate_bins(
+            self.panels,
+            genetic_map,
+            one_bin_morgans=surrogate_one_bin_morgans,
+            max_bins_per_block=surrogate_max_bins_per_block,
+        )
+        self.site_bins = tuple(site_bins)
+        self.bin_counts = bin_counts
+        self.bin_centers_morgans = bin_centers
+        self.bin_size = max(1, math.ceil(int(self.offsets[-1]) / max(1, int(bin_counts.sum()))))
         # The objective's sites are the kept sites with at least one called
         # prepared row (the assembly's usable sites, join/emissions.py; the binned surrogate's mask). A site
         # where every prepared row is uncalled is excluded: there every panel's pairs are unknown-allele codes and
@@ -220,17 +339,20 @@ class ComponentWorkspace:
         positions = np.concatenate([np.asarray(panel.positions, np.int64) for panel in self.panels])
         self.hazards = map_hazards(positions, genetic_map, reset_rate, map_probability_floor)
         # The binned surrogate's uniform cost of a diplotype state change: the copying process's cost of a change
-        # across this component's typical gap between bins, at assembly's path strength (parameters.path_strength:
-        # the cost alone where ``evidence`` carries the read-sharing correction, ``corrected``, else the shared path
-        # divisor; docs/methods/genetic_map.md#cp01).
+        # across this component's typical Morgan gap between adjacent surrogate bins, at assembly's path strength
+        # (parameters.path_strength: the cost alone where ``evidence`` carries the read-sharing correction,
+        # ``corrected``, else the shared path divisor; docs/methods/genetic_map.md#cp01).
         # It ranks offers only; acceptance uses the per-homologue costs of the map hazards.
-        self.penalty = path_strength(corrected) * bin_switch_cost(
-            [panel.positions for panel in self.panels],
-            self.bin_size,
-            max(int(panel.rows) for panel in self.panels),
-            genetic_map,
-            reset_rate,
-        )
+        if len(self.bin_centers_morgans) >= 2:
+            med_gap = float(np.median(np.maximum(0.0, np.diff(self.bin_centers_morgans))))
+        elif len(self.panels) > 0 and len(self.panels[0].positions) > 0 and len(self.panels[-1].positions) > 0:
+            med_gap = float(
+                genetic_map.interval_morgans(int(self.panels[0].positions[0]), int(self.panels[-1].positions[-1]))
+            )
+        else:
+            med_gap = 0.0
+        k_max = max(int(panel.rows) for panel in self.panels)
+        self.penalty = path_strength(corrected) * switch_cost(reset_probability(med_gap, reset_rate), k_max)
         self.genetic_map = genetic_map
         self.reset_rate = float(reset_rate)
         self.map_probability_floor = float(map_probability_floor)
@@ -264,16 +386,21 @@ class ComponentWorkspace:
         return self.samples if self.count_samples is None else len(self.count_samples)
 
     def _binned_emissions(self):
-        keeps, outputs, full = List(), List(), []
-        for panel in self.panels:
+        keeps, outputs, site_bins_list, full = List(), List(), List(), []
+        for panel, sb, m_b in zip(self.panels, self.site_bins, self.bin_counts.tolist(), strict=True):
             kept = np.asarray(panel.kept, np.bool_)
             called = panel.inference >= 0
             full.append(bool(np.all(called[:, kept])))
             keeps.append(np.ascontiguousarray(kept & np.any(called, axis=0)))
-            bins = (panel.sites + self.bin_size - 1) // self.bin_size
-            outputs.append(np.zeros((self.samples, panel.rows * (panel.rows + 1) // 2, bins), np.float64))
+            sb_arr = (
+                np.array(sb, dtype=np.int64, order="C", copy=True)
+                if not sb.flags.writeable
+                else np.ascontiguousarray(sb, np.int64)
+            )
+            site_bins_list.append(sb_arr)
+            outputs.append(np.zeros((self.samples, panel.rows * (panel.rows + 1) // 2, int(m_b)), np.float64))
         binned_emissions(
-            self.evidence, self.offsets, self.leaves, keeps, np.asarray(full, np.bool_), self.bin_size, outputs
+            self.evidence, self.offsets, self.leaves, keeps, np.asarray(full, np.bool_), site_bins_list, outputs
         )
         return list(outputs)
 
@@ -283,6 +410,8 @@ __all__ = [
     "binned_emissions",
     "coded_leaf",
     "map_hazards",
+    "morgan_surrogate_bins",
+    "surrogate_block_bins",
     "frozen",
     "component_evidence",
     "ComponentWorkspace",

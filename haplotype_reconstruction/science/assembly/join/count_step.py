@@ -1,7 +1,7 @@
 """The join's founder-count step: the pipeline's count rule with the novelty condition.
 
 The join objective is :mod:`.objective`'s (per sample, the maximum over sequences of unordered
-panel-path pairs of binned emissions minus a uniform penalty per state change). Same-count moves
+panel-path pairs of binned emissions minus per-edge switch penalties per state change). Same-count moves
 are judged by it alone. A count move compares a larger panel X+ (K paths) with X- = X+ minus one path
 f (a death of f or a birth of f) and keeps X+ iff the code test of
 :func:`assembly.count_rule.criterion.decide` (C_K: the batch span's founder path code over its prepared
@@ -74,6 +74,7 @@ from ..count_rule.shadow_family import SHADOW_PRIOR, shadow_family_decision
 from ..parameters import SPARSE_RELATIVE
 from .certify import PanelForwards
 from .diagnostics import append_event, ordered_refit_events
+from .emissions import as_penalties
 from .moves import improves as _improves
 from .objective import column_sums, score_samples
 from .state import DEFAULT_TIE_SETTINGS, Panel, PanelKey, Path, SearchState, search_tie_policy
@@ -286,7 +287,7 @@ class CountStep:
         self,
         *,
         layout: EmissionLayout,
-        penalty: float,
+        penalty: np.ndarray | float,
         code: count_criterion.FounderCode,
         samples: int,
         geometry: RowGeometry,
@@ -309,7 +310,7 @@ class CountStep:
         self.record_count_family = record_count_family
         self.total_bins = layout.total_bins
         self.offsets = np.ascontiguousarray(layout.offsets[:-1], dtype=np.int64)
-        self.penalty = float(penalty)
+        self.penalty = as_penalties(penalty, self.total_bins)
         self.code = code
         self.samples = int(samples)
         self.geometry = geometry

@@ -9,6 +9,7 @@ from haplotype_reconstruction.contracts.assembly import AssemblyProduct, Release
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel, materialise_released
 from haplotype_reconstruction.science.assembly.alleles.cavity import (
+    _carrier_weights_lanes,
     _emission_grid,
     _emission_grid_with_code2,
     block_recombination_probability,
@@ -883,3 +884,295 @@ def test_sparse_wide_blocks_with_recombinants_never_runaway_unmask():
     assert_array_equal(res_swap.unmasked, res.unmasked)
     assert_allclose(res_swap.delta_own, res.delta_own, rtol=1e-9, atol=1e-10)
     assert_allclose(res_swap.carrier_mass, res.carrier_mass, rtol=1e-9, atol=1e-10)
+
+
+def test_carrier_weights_log_space_fallback_zero_cm_and_backward_only_underflow():
+    """On a 0 cM map with 10,000-nat opposing emissions (including a backward-only underflow trap
+    where every forward step stays normal), _carrier_weights_lanes falls back to exact log-space
+    without losing raw emissions, matching the analytic cavity sum, finite, normalized, and valid slots."""
+    n, bins, s = 3, 7, 4
+    bg = 0.05
+    rate = 2.0
+    count_band = 1e-4
+    intervals = np.zeros(bins - 1, dtype=np.float64)
+
+    raw_l = np.full((n, bins, s, s), -10_000.0, dtype=np.float64)
+    # Sample 0: opposing 10,000-nat blocks with two competitive bridge pairs so cavity is nontrivial.
+    for b in (0, 1, 2):
+        raw_l[0, b, 0, 1] = raw_l[0, b, 1, 0] = 0.0
+        raw_l[0, b, 1, 2] = raw_l[0, b, 2, 1] = -3_000.0
+        raw_l[0, b, 0, 2] = raw_l[0, b, 2, 0] = -3_000.25
+    for b in (3, 4, 5):
+        raw_l[0, b, 2, 3] = raw_l[0, b, 3, 2] = 0.0
+        raw_l[0, b, 1, 2] = raw_l[0, b, 2, 1] = -3_000.0
+        raw_l[0, b, 0, 2] = raw_l[0, b, 2, 0] = -2_999.75
+    raw_l[0, 6, :, :] = -5.0
+    raw_l[0, 6, 1, 2] = raw_l[0, 6, 2, 1] = -0.375
+    raw_l[0, 6, 0, 2] = raw_l[0, 6, 2, 0] = -0.125
+
+    # Sample 1: pure opposing 10,000-nat blocks with a background winner at full posterior.
+    for b in range(3):
+        raw_l[1, b, 0, 0] = 0.0
+        raw_l[1, b, 3, 3] = -4_000.0
+    for b in range(3, bins):
+        raw_l[1, b, 1, 1] = 0.0
+        raw_l[1, b, 3, 3] = -4_000.0
+
+    # Sample 2: backward-only underflow trap (every linear forward step has total >= ~1e-196 > min_normal,
+    # while backward beta underflows (2, 2) so predicted[2] * beta == 0.0).
+    raw_l[2, 0, 0, 0] = 0.0
+    raw_l[2, 0, 2, 2] = -450.0
+    raw_l[2, 1, 0, 0] = -450.0
+    raw_l[2, 1, 2, 2] = 0.0
+    for b in range(2, bins):
+        raw_l[2, b, 1, 1] = 0.0
+        raw_l[2, b, 2, 2] = -450.0
+
+    pi = np.full(s, (1.0 - bg) / (s - 1), dtype=np.float64)
+    pi[-1] = bg
+    log_pi_pair = np.log(pi)[:, None] + np.log(pi)[None, :]
+
+    exact_cav = np.empty_like(raw_l)
+    exact_slots = np.empty((n, bins), dtype=np.int8)
+    for sample in range(n):
+        tot_l = raw_l[sample].sum(axis=0)
+        lp = log_pi_pair + tot_l
+        lp -= lp.max()
+        post = np.exp(lp)
+        post /= post.sum()
+        best = float(post.max())
+        floor = best - count_band * best
+        exp_slot = 2
+        for i in range(s):
+            for j in range(s):
+                if post[i, j] >= floor:
+                    exp_slot = min(exp_slot, (1 if i == s - 1 else 0) + (1 if j == s - 1 else 0))
+        for b in range(bins):
+            lc = log_pi_pair + (tot_l - raw_l[sample, b])
+            lc -= lc.max()
+            w = np.exp(lc)
+            w /= w.sum()
+            exact_cav[sample, b] = w
+            exact_slots[sample, b] = exp_slot
+
+    for readonly in (False, True):
+        iv = intervals.copy()
+        if readonly:
+            iv.setflags(write=False)
+        cav = raw_l.copy()
+        slots = _carrier_weights_lanes(cav, iv, rate, bg, count_band, 2)
+        assert np.all(np.isfinite(cav))
+        assert_allclose(cav.sum(axis=(2, 3)), np.ones((n, bins)), rtol=1e-9, atol=1e-10)
+        # Exact log-space cavity matches analytic sum (1e-9/1e-10 well above ~1e-12 float64 cancellation on 18k nats).
+        assert_allclose(cav, exact_cav, rtol=1e-9, atol=1e-10)
+        assert_array_equal(slots, exact_slots)
+        assert np.all((slots >= 0) & (slots <= 2))
+
+
+def test_carrier_weights_sub_underflow_r_mirror_and_pair_symmetry():
+    """At r = 1e-200 (where r^2 underflows to exact 0.0 in float64) with 10,000-nat opposing emissions,
+    _carrier_weights_lanes stays finite, normalized, chromosome-mirror symmetric, and bit-exact (i, j) symmetric."""
+    n, bins, s = 2, 6, 4
+    bg = 0.04
+    rate = 1.0
+    count_band = 1e-4
+    intervals = np.full(bins - 1, 1e-200, dtype=np.float64)
+    assert intervals[0] * intervals[0] == 0.0
+
+    raw_l = np.full((n, bins, s, s), -10_000.0, dtype=np.float64)
+    # Sample 0: opposing asymmetric schedule across bins so forward and backward differ nontrivially.
+    for b in (0, 1):
+        raw_l[0, b, 0, 1] = raw_l[0, b, 1, 0] = 0.0
+        raw_l[0, b, 1, 2] = raw_l[0, b, 2, 1] = -2_500.0
+    raw_l[0, 2, 0, 3] = raw_l[0, 2, 3, 0] = -10.0
+    raw_l[0, 2, 1, 2] = raw_l[0, 2, 2, 1] = 0.0
+    for b in (3, 4, 5):
+        raw_l[0, b, 2, 3] = raw_l[0, b, 3, 2] = 0.0
+        raw_l[0, b, 1, 2] = raw_l[0, b, 2, 1] = -2_400.0
+    # Sample 1: two-homologue opposing switch requiring r^2 path (which underflows in linear space).
+    for b in range(3):
+        raw_l[1, b, 0, 0] = 0.0
+    for b in range(3, bins):
+        raw_l[1, b, 2, 2] = 0.0
+
+    cav_fwd = raw_l.copy()
+    slots_fwd = _carrier_weights_lanes(cav_fwd, intervals, rate, bg, count_band, 2)
+    cav_rev = np.ascontiguousarray(raw_l[:, ::-1, :, :])
+    slots_rev = _carrier_weights_lanes(cav_rev, np.ascontiguousarray(intervals[::-1]), rate, bg, count_band, 2)
+
+    assert np.all(np.isfinite(cav_fwd)) and np.all(np.isfinite(cav_rev))
+    assert_allclose(cav_fwd.sum(axis=(2, 3)), np.ones((n, bins)), rtol=1e-9, atol=1e-10)
+    assert_allclose(cav_rev.sum(axis=(2, 3)), np.ones((n, bins)), rtol=1e-9, atol=1e-10)
+    # Bit-exact by construction: _lse4_sym and row/col logsumexp are commutative in (i, j).
+    assert_array_equal(cav_fwd, np.swapaxes(cav_fwd, 2, 3))
+    assert_array_equal(cav_rev, np.swapaxes(cav_rev, 2, 3))
+    # Exact reversibility of the redraw Markov chain under chromosome mirror.
+    assert_allclose(cav_rev[:, ::-1], cav_fwd, rtol=1e-9, atol=1e-10)
+    assert_array_equal(slots_rev[:, ::-1], slots_fwd)
+    assert np.all((slots_fwd >= 0) & (slots_fwd <= 2))
+
+
+def test_cavity_zipper_unmask_zero_cm_strong_opposing_emissions_finite_and_swap_equivariant():
+    """End-to-end cavity_zipper_unmask on a flat 0 cM component with >1,500-nat opposing emissions
+    produces strictly finite outputs and exact 0/1 REF/ALT swap equivariance."""
+    rng = np.random.default_rng(44099)
+    k, blocks, sites_per_block, samples = 4, 6, 120, 12
+    total_sites = blocks * sites_per_block
+    starts = np.arange(0, total_sites, sites_per_block, dtype=np.int64)
+    stops = starts + sites_per_block
+    intervals = np.zeros(blocks - 1, dtype=np.float64)
+    site_morgans = np.zeros(total_sites, dtype=np.float64)
+
+    h_true = rng.integers(0, 2, size=(k, total_sites), dtype=np.int8)
+    for b in range(blocks):
+        lo = int(starts[b])
+        for f in range(k):
+            h_true[f, lo : lo + 4] = (f >> np.arange(4)) & 1
+
+    # Samples 0..2 carry (0, 3) on blocks 0..2 and opposing (1, 2) on blocks 3..5 so 0 cM linear
+    # forward-backward underflows on strong emissions; remaining samples copy clean founder pairs.
+    dosage = np.zeros((samples, total_sites), dtype=np.int64)
+    for b in range(blocks):
+        lo, hi = int(starts[b]), int(stops[b])
+        for s in range(samples):
+            if s < 3:
+                f1, f2 = (0, 3) if b < 3 else (1, 2)
+            else:
+                f1, f2 = s % k, (s + 1) % k
+            dosage[s, lo:hi] = h_true[f1, lo:hi] + h_true[f2, lo:hi]
+
+    # Sharp GLs (~15+ nats per site mismatch -> >1,800 nats per 120-site block).
+    gl = np.full((samples, total_sites, 3), 1e-8, dtype=np.float64)
+    for g in (0, 1, 2):
+        gl[:, :, g] = np.where(dosage == g, 1.0 - 2e-8, 1e-8)
+    obs = np.ones((samples, total_sites), dtype=np.bool_)
+    cohort = np.full((samples, total_sites, 2), 0.25, dtype=np.float64)
+
+    h_inf = h_true.copy()
+    h_inf[3, starts[2] : stops[2]] = h_true[1, starts[2] : stops[2]]
+    mult = np.ones((k, blocks), dtype=np.int64)
+    mult[1, 2] = 2
+    mult[3, 2] = 2
+
+    res = cavity_zipper_unmask(
+        h_inf, mult, gl, obs, cohort, starts, stops, intervals, COPYING_RATE, 0.01, site_morgans=site_morgans
+    )
+    assert res.cavity is not None and res.slots is not None
+    assert np.all(np.isfinite(res.cavity))
+    assert np.all(np.isfinite(res.delta_own))
+    assert np.all(np.isfinite(res.carrier_mass))
+    assert_allclose(res.cavity.sum(axis=(2, 3)), 1.0, rtol=1e-9, atol=1e-10)
+    assert np.all((res.slots >= 0) & (res.slots <= 2))
+
+    res_sw = cavity_zipper_unmask(
+        complement_calls(h_inf),
+        mult,
+        np.ascontiguousarray(gl[..., ::-1]),
+        obs,
+        np.ascontiguousarray(cohort[..., ::-1]),
+        starts,
+        stops,
+        intervals,
+        COPYING_RATE,
+        0.01,
+        site_morgans=site_morgans,
+    )
+    assert res_sw.cavity is not None and res_sw.slots is not None
+    assert_array_equal(res_sw.unmasked, res.unmasked)
+    assert_array_equal(res_sw.slots, res.slots)
+    assert_allclose(res_sw.cavity, res.cavity, rtol=1e-9, atol=1e-10)
+    assert_allclose(res_sw.delta_own, res.delta_own, rtol=1e-9, atol=1e-10)
+    assert_allclose(res_sw.carrier_mass, res.carrier_mass, rtol=1e-9, atol=1e-10)
+
+
+def test_carrier_weights_silent_individual_state_underflow_regression_and_normal_bit_identity():
+    """Adversarial blocker regression: on 0 cM or tiny-r edges where a competing state drops
+    -400 + -400 = -800 nats (silent float64 underflow to 0.0) while the losing state drops
+    -500 + -500 in steps that each keep total > _MIN_NORMAL, _carrier_weights_lanes must route
+    directly to exact log-space rather than returning inverted cavity weights and slots.
+    On normal maps (has_tiny_edge=False), the linear fast path remains bit-identical."""
+    bins, s = 5, 4
+    count_band = 1e-4
+
+    cases = [
+        # (bg, drop_00_per_bin, expected_w00_bin4)
+        (0.05, -500.0, ((0.95 / 3.0) / 0.05) ** 2 * np.exp(-200.0)),  # ~5.55e-86 vs 1.0
+        (0.04, -450.0, ((0.96 / 3.0) / 0.04) ** 2 * np.exp(-100.0)),  # ~2.38e-42 vs 1.0
+    ]
+    for bg, drop_00, expected_w00 in cases:
+        raw_l = np.full((1, bins, s, s), -10_000.0, dtype=np.float64)
+        # Bins 0, 1: (0,0)=0, (3,3)=-400 -> (3,3) sum = -800 (underflows linear x to 0.0 after bin 1).
+        raw_l[0, 0, 0, 0] = 0.0
+        raw_l[0, 0, 3, 3] = -400.0
+        raw_l[0, 1, 0, 0] = 0.0
+        raw_l[0, 1, 3, 3] = -400.0
+        # Bins 2, 3: (0,0)=drop_00, (3,3)=0 -> each step keeps linear total ~ exp(drop_00) >> _MIN_NORMAL!
+        raw_l[0, 2, 0, 0] = drop_00
+        raw_l[0, 2, 3, 3] = 0.0
+        raw_l[0, 3, 0, 0] = drop_00
+        raw_l[0, 3, 3, 3] = 0.0
+        # Bin 4: neutral tie (0,0)=0, (3,3)=0 so cavity at bin 4 exposes exact full-sum ratio.
+        raw_l[0, 4, 0, 0] = 0.0
+        raw_l[0, 4, 3, 3] = 0.0
+
+        for edge_u in (0.0, 1e-200):
+            intervals = np.full(bins - 1, edge_u, dtype=np.float64)
+            cav = raw_l.copy()
+            slots = _carrier_weights_lanes(cav, intervals, 1.0, bg, count_band, 1)
+            assert np.all(np.isfinite(cav))
+            assert_allclose(cav.sum(axis=(2, 3)), np.ones((1, bins)), rtol=1e-9, atol=1e-10)
+            # Bin 4 cavity must give (3,3) weight ~1.0 and (0,0) weight expected_w00 (NEVER inverted 1.0 vs 0.0!).
+            assert_allclose(cav[0, 4, 3, 3], 1.0, rtol=1e-9, atol=1e-10)
+            assert_allclose(cav[0, 4, 0, 0], expected_w00, rtol=1e-9, atol=0.0)
+            # Full posterior favors (3,3) by >= +96 nats -> all 5 bins must report 2 background copies!
+            assert_array_equal(slots[0], np.full(bins, 2, dtype=np.int8))
+
+    # Normal WGS map (has_tiny_edge=False): verify linear fast path stays bit-identical to pure linear pass.
+    rng = np.random.default_rng(44088)
+    raw_norm = rng.uniform(-12.0, 0.0, size=(3, 6, s, s))
+    raw_norm = 0.5 * (raw_norm + np.swapaxes(raw_norm, 2, 3))
+    iv_norm = np.full(5, 0.005, dtype=np.float64)
+    bg_norm = 0.05
+    rate_norm = 2.0
+    cav_got = raw_norm.copy()
+    slots_got = _carrier_weights_lanes(cav_got, iv_norm, rate_norm, bg_norm, count_band, 1)
+
+    # Independent pure-linear reference using the exact linear recurrence.
+    from haplotype_reconstruction.science.assembly.alleles.cavity import _redraw_backward, _redraw_forward
+
+    pi = np.full(s, (1.0 - bg_norm) / (s - 1), dtype=np.float64)
+    pi[-1] = bg_norm
+    ref_cav = np.empty_like(raw_norm)
+    ref_slots = np.empty((3, 6), dtype=np.int8)
+    for sample in range(3):
+        pred = np.empty((6, s, s), dtype=np.float64)
+        e_list = np.empty((6, s, s), dtype=np.float64)
+        x = np.outer(pi, pi)
+        for b in range(6):
+            if b:
+                x = _redraw_forward(x, pi, -np.expm1(-(rate_norm * iv_norm[b - 1])))
+            pred[b] = x
+            e_list[b] = np.exp(raw_norm[sample, b] - np.max(raw_norm[sample, b]))
+            x = x * e_list[b]
+            x /= x.sum()
+        beta = np.ones((s, s), dtype=np.float64)
+        for b in range(5, -1, -1):
+            w = pred[b] * beta
+            w /= w.sum()
+            ref_cav[sample, b] = w
+            post = w * e_list[b]
+            post /= post.sum()
+            best = float(post.max())
+            floor = best - count_band * best
+            cnt = 2
+            for i in range(s):
+                for j in range(s):
+                    if post[i, j] >= floor:
+                        cnt = min(cnt, (1 if i == s - 1 else 0) + (1 if j == s - 1 else 0))
+            ref_slots[sample, b] = cnt
+            if b:
+                beta = _redraw_backward(beta * e_list[b], pi, -np.expm1(-(rate_norm * iv_norm[b - 1])))
+                beta /= beta.sum()
+    # Numba LLVM vs NumPy pairwise sum agree to ~1 ULP (observed <= 2e-16); 1e-9/1e-10 per AGENTS.md §2.6.
+    assert_allclose(cav_got, ref_cav, rtol=1e-9, atol=1e-10)
+    assert_array_equal(slots_got, ref_slots)

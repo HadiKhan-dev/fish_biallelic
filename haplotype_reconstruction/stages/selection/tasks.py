@@ -388,6 +388,7 @@ def _run_refit(
             reverse=reverse,
             census_sink=census_sink,
             claim_threads=share_reader(SHARE_REREAD_SECONDS),  # re-read the share between kernels (refits start together, one per CPU)
+            site_morgans=task.site_morgans,
         )
     return finish_component(task, output, seen)
 
@@ -495,7 +496,7 @@ def context_expansion(
             ),
             outputs=() if scope is None else (RecordKey(contig, scope.key("refit", spec.index)),),
             resources=ResourceRequest(
-                1, max_threads, refit_task_bytes(observed.shape[0], len(spec.columns), len(spec.starts), len(spec.h), max_threads)
+                1, max_threads, refit_task_bytes(observed.shape[0], len(spec.columns), spec.cavity_bins, len(spec.h), max_threads)
             ),
             thread_argument="threads",
         )

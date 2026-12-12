@@ -17,8 +17,9 @@ class JunctionInputs:
     E: np.ndarray = record_field("evidence", units="nats", dtype="float64", stored=False)
     par: np.ndarray = record_field("call", units="1", dtype="int64", stored=False)
     config: PhaseParameters = record_field("state", units="1", dtype="PhaseParameters", stored=False)
-
-    bins_per_reference_window: int = record_field("state", units="bins", dtype="int64", stored=False)
+    bin_distance_morgans: np.ndarray = record_field("state", units="Morgans", dtype="float64", stored=False)
+    bin_centers: np.ndarray = record_field("state", units="bp", dtype="float64", stored=False)
+    bin_site_counts: np.ndarray = record_field("state", units="sites", dtype="int64", stored=False)
 
     @property
     def N(self) -> int:
@@ -101,15 +102,28 @@ def _flanks_pinned(
 ) -> bool:
     """Both flanks of edge j: p's pair (x, y), with x on homologue h at the flank's first bin, beats every pair
     that puts the alternative label z = alternatives[flank][x] on homologue h, whatever the partner (per bin, the
-    best partner label), over up to ``junction_pin_reference_bins`` reference windows while p's labels stay put, by at least
-    ``junction_pin_nats``. The partner is free because a pair alternative can fit the same unphased reads (two
-    rows exchanged together): holding it fixed would mistake that ambiguity for evidence. A flank with no
-    alternative to x (x not in the map, or mapped to itself) passes when ``unaffected_passes`` and fails
-    otherwise."""
+    best partner label), while p's labels stay put across the Morgan + site-floor flank window, by at least
+    ``junction_pin_nats``. The walk always inspects the immediate edge bin and continues while either within the
+    Morgan flank (<= ``junction_pin_morgans``, <= ``junction_pin_max_bp``, < ``junction_pin_max_bins``) or still
+    below the sparse-map site floor (< ``junction_pin_min_sites``, <= ``junction_pin_max_morgans_sparse``, capped
+    physically at ``junction_pin_max_bp`` in Delta M = 0 coldspots and ``10 * junction_pin_max_bp`` otherwise).
+    Distance and physical span are accumulated outward from the edge for exact chromosome-mirror symmetry. The
+    partner is free because a pair alternative can fit the same unphased reads (two rows exchanged together):
+    holding it fixed would mistake that ambiguity for evidence. A flank with no alternative to x (x not in the
+    map, or mapped to itself) passes when ``unaffected_passes`` and fails otherwise."""
     X, E, B = model.X, model.E, model.B
-    window = model.config.junction_pin_reference_bins * model.bins_per_reference_window
-    flanks = ((j - 1, max(-1, j - 1 - window), -1), (j, min(B, j + window), 1))
-    for (start, stop, step), alternative in zip(flanks, alternatives, strict=False):
+    cfg = model.config
+    pin_morgans = float(cfg.junction_pin_morgans)
+    max_bp = float(cfg.junction_pin_max_bp)
+    max_bins = int(cfg.junction_pin_max_bins)
+    min_sites = int(cfg.junction_pin_min_sites)
+    max_morgans_sparse = float(cfg.junction_pin_max_morgans_sparse)
+    sparse_max_bins = max(max_bins, min_sites)
+    dm = np.asarray(model.bin_distance_morgans, dtype=np.float64)
+    centers = np.asarray(model.bin_centers, dtype=np.float64)
+    site_counts = np.asarray(model.bin_site_counts, dtype=np.int64)
+    flanks = ((j - 1, -1, -1), (j, B, 1))
+    for (start, limit, step), alternative in zip(flanks, alternatives, strict=False):
         x, y = int(X[p, h, start]), int(X[p, 1 - h, start])
         z = alternative.get(x, x)
         if z == x:
@@ -117,10 +131,39 @@ def _flanks_pinned(
                 continue
             return False
         llr = 0.0
-        for t in range(start, stop, step):
+        dm_acc = 0.0
+        dbp_acc = 0.0
+        flank_sites = 0
+        steps = 0
+        t = start
+        while t != limit:
             if int(X[p, h, t]) != x or int(X[p, 1 - h, t]) != y:
                 break
+            if steps > 0:
+                edge = t if step < 0 else t - 1
+                dm_acc += float(dm[edge])
+                dbp_acc += abs(float(centers[edge + 1]) - float(centers[edge]))
+                within_morgan = (
+                    dm_acc <= pin_morgans + 1e-12
+                    and dbp_acc <= max_bp + 1e-9
+                    and steps < max_bins
+                )
+                # Bound sparse site-floor walks physically in Delta M = 0 coldspots (<= max_bp) and near-coldspots
+                # (<= 10 * max_bp) while preserving sparse positive-Morgan arrays up to max_morgans_sparse (25 cM).
+                cold_capped = dm_acc <= 1e-12 and dbp_acc > max_bp + 1e-9
+                need_sites = (
+                    flank_sites < min_sites
+                    and dm_acc <= max_morgans_sparse + 1e-12
+                    and dbp_acc <= 10.0 * max_bp + 1e-9
+                    and not cold_capped
+                    and steps < sparse_max_bins
+                )
+                if not (within_morgan or need_sites):
+                    break
             llr += E[p, x, y, t] - E[p, z, :, t].max()
-        if llr < model.config.junction_pin_nats:
+            flank_sites += int(site_counts[t])
+            steps += 1
+            t += step
+        if llr < cfg.junction_pin_nats:
             return False
     return True

@@ -297,6 +297,71 @@ def reference_mosaic_evidence(evidence, kept, partial, hazards, coded, tested, a
                 cur = z_back[idx][cur]
         g_val = sum(e_r[f] - e_null[z_seq[idx]][f] for idx, f in enumerate(cov))
         sw_val = sum(step_c[idx] for idx in range(1, len(cov)) if z_seq[idx] != z_seq[idx - 1])
+
+        seq_sites = [f for f in range(length) if n_f[f] > 0 or (bool(kept[f]) and int(coded[row, f]) >= 0)]
+        if any(bool(kept[f]) and int(coded[row, f]) >= 0 for f in seq_sites):
+            from haplotype_reconstruction.science.assembly.parameters import SEQUENCE_MISMATCH_RATE
+
+            mis_pen = math.log((1.0 - SEQUENCE_MISMATCH_RATE) / SEQUENCE_MISMATCH_RATE)
+            unk_pen = math.log(2.0 * (1.0 - SEQUENCE_MISMATCH_RATE))
+            lex_tol = 1e-11
+
+            def seq_emit(x_row, f_site):
+                if not bool(kept[f_site]):
+                    return 0.0
+                ra = int(coded[row, f_site])
+                if ra < 0:
+                    return 0.0
+                xa = int(alternative[x_row, f_site])
+                if xa == ra:
+                    return 0.0
+                return -mis_pen if xa >= 0 else -unk_pen
+
+            dp_s = [seq_emit(x, seq_sites[0]) for x in others]
+            dp_d = [e_null[x][seq_sites[0]] if n_f[seq_sites[0]] > 0 else 0.0 for x in others]
+            s_back = [[0] * ka for _ in range(len(seq_sites))]
+            for idx in range(1, len(seq_sites)):
+                f_prev, f = seq_sites[idx - 1], seq_sites[idx]
+                mass = sum(hazards[k] for k in range(f_prev + 1, f + 1))
+                rho = max(-math.expm1(-mass), FLOOR)
+                c = 0.0 if rho >= 1.0 else (math.log1p(-rho * (1.0 - 1.0 / ka)) - math.log(rho) + math.log(ka))
+                max_seq = max(dp_s)
+                tol_prev = lex_tol * (1.0 + abs(max_seq))
+                top_i = max(
+                    (i for i in range(ka) if dp_s[i] >= max_seq - tol_prev),
+                    key=lambda i: (dp_d[i], -i),
+                )
+                top_s, top_d = dp_s[top_i], dp_d[top_i]
+                sw_s = top_s - c
+                nxt_s, nxt_d = [], []
+                for i, x in enumerate(others):
+                    stay_s, stay_d = dp_s[i], dp_d[i]
+                    tol_x = lex_tol * (1.0 + max(abs(sw_s), abs(stay_s)))
+                    if sw_s > stay_s + tol_x or (abs(sw_s - stay_s) <= tol_x and top_d > stay_d):
+                        best_s, best_d, src = sw_s, top_d, top_i
+                    else:
+                        best_s, best_d, src = stay_s, stay_d, i
+                    s_back[idx][i] = src
+                    nxt_s.append(best_s + seq_emit(x, f))
+                    nxt_d.append(best_d + (e_null[x][f] if n_f[f] > 0 else 0.0))
+                dp_s, dp_d = nxt_s, nxt_d
+            max_end = max(dp_s)
+            tol_end = lex_tol * (1.0 + abs(max_end))
+            cur_s = max(
+                (i for i in range(ka) if dp_s[i] >= max_end - tol_end),
+                key=lambda i: (dp_d[i], -i),
+            )
+            z_s = [0] * len(seq_sites)
+            for idx in range(len(seq_sites) - 1, -1, -1):
+                z_s[idx] = others[cur_s]
+                if idx:
+                    cur_s = s_back[idx][cur_s]
+            z_on_cov = [z_s[idx] for idx, f in enumerate(seq_sites) if n_f[f] > 0]
+            g_seq = sum(e_r[f] - e_null[z_on_cov[c_i]][f] for c_i, f in enumerate(cov))
+            sw_seq = sum(step_c[c_i] for c_i in range(1, len(cov)) if z_on_cov[c_i] != z_on_cov[c_i - 1])
+            if g_seq < g_val or (g_seq == g_val and sw_seq < sw_val):
+                g_val, sw_val = g_seq, sw_seq
+
         out.append((g_val, sw_val))
     g_arr = np.asarray([pair[0] for pair in out], dtype=np.float64)
     sw_arr = np.asarray([pair[1] for pair in out], dtype=np.float64)
@@ -924,3 +989,287 @@ def test_refinement_and_publish_refinement_index_derivations_match():
     assert component_derivation("parent", comp, level=1, context=None, parameters=s_on) != component_derivation(
         "parent", comp, level=1, context=None, parameters=s_off
     )
+
+
+def test_z_seq_rejects_short_recombinant_tail_while_keeping_genuine_founders_at_k30():
+    """A short exact 1-switch recombinant tail (13 polymorphic sites, 20 carriers, low depth where mean
+    single-carrier gain < c while summed N_f * delta > C_K) collapses G_free to ~0 via z_seq, whereas
+    a genuine founder with scattered private SNPs and a genuine founder with an IBD block + distinct region
+    (famhsd-like) still clear C_K cleanly even at K = 30."""
+    rng = np.random.default_rng(44037)
+    founders, sites, samples, carriers = 6, 300, 60, 20
+    base = rng.integers(0, 2, size=(founders, sites)).astype(np.int8)
+    # Force exactly 13 polymorphic differences between base[0] and base[1] on the final 24 sites.
+    tail_start = sites - 24
+    base[1, tail_start:] = base[0, tail_start:]
+    base[1, tail_start : tail_start + 13] = 1 - base[0, tail_start : tail_start + 13]
+    rec_tail = np.concatenate([base[0, :tail_start], base[1, tail_start:]]).astype(np.int8)
+
+    haps_rec = np.vstack([base, rec_tail])
+    labels = rng.integers(0, founders, size=(samples, 2))
+    labels[:carriers, 0] = founders
+    # Choose non-identical partners so tail differences are HET vs HOM; depth 1.2 keeps mean single-carrier
+    # gain below the ~11-nat switch cost while 20 carriers sum to >> C_7 (~11 nats).
+    labels[:carriers, 1] = 2
+    ev_rec = genotype_evidence(haps_rec, labels, depth=1.2, rng=rng)
+    gate_rec = FounderGate([block_panel(posterior(haps_rec), spacing=2000)], MAP, ev_rec)
+    rows_rec = np.arange(founders + 1)[:, None]
+    g_rec, sw_rec = gate_rec._carrier_evidence_pair(rows_rec, founders)
+    assert g_rec <= 3.0
+    assert sw_rec > 5.0
+    assert not gate_rec.admits(rows_rec, founders, "join_death", 11.0)
+
+    # Genuine founder with scattered private SNPs at K = 30 (high carrier count): z_seq cannot overfit
+    # isolated private SNPs and G_free remains >> C_31.
+    k_large, sites_large, carriers_large = 30, 400, 25
+    base30 = rng.integers(0, 2, size=(k_large, sites_large)).astype(np.int8)
+    private_founder = base30[0].copy()
+    # 25 isolated private SNPs spaced 15 sites apart (each isolated flip << c_30 ~ 13 nats).
+    private_sites = np.arange(10, sites_large - 10, 15)
+    private_founder[private_sites] = 1 - base30[0, private_sites]
+    haps30 = np.vstack([base30, private_founder])
+    labels30 = rng.integers(0, k_large, size=(80, 2))
+    labels30[:carriers_large, 0] = k_large
+    labels30[:carriers_large, 1] = 1
+    ev30 = genotype_evidence(haps30, labels30, depth=4.0, rng=rng)
+    gate30 = FounderGate([block_panel(posterior(haps30), spacing=2000)], MAP, ev30)
+    rows30 = np.arange(k_large + 1)[:, None]
+    assert gate30.carrier_evidence(rows30, k_large) > 100.0
+    assert gate30.admits(rows30, k_large, "join_birth", 30.0)
+
+    # Genuine founder with an IBD block (first half == base30[0]) + genuinely distinct second half (famhsd-like).
+    ibd_founder = np.concatenate(
+        [base30[0, : sites_large // 2], rng.integers(0, 2, size=sites_large - sites_large // 2, dtype=np.int8)]
+    )
+    haps_ibd = np.vstack([base30, ibd_founder])
+    ev_ibd = genotype_evidence(haps_ibd, labels30, depth=4.0, rng=rng)
+    gate_ibd = FounderGate([block_panel(posterior(haps_ibd), spacing=2000)], MAP, ev_ibd)
+    assert gate_ibd.carrier_evidence(rows30, k_large) > 500.0
+    assert gate_ibd.admits(rows30, k_large, "join_birth", 30.0)
+
+
+def test_z_seq_is_ref_alt_swap_equivariant_and_chromosome_mirror_symmetric():
+    """With z_seq active on a short-recombinant tail (plus uncalled alleles), mosaic_evidence_components is
+    invariant under 0/1 REF/ALT swap and exact chromosome reversal."""
+    rng = np.random.default_rng(44038)
+    founders, sites, samples, carriers = 5, 160, 40, 16
+    base = rng.integers(0, 2, size=(founders, sites)).astype(np.int8)
+    tail_start = sites - 20
+    base[1, tail_start:] = base[0, tail_start:]
+    base[1, tail_start : tail_start + 12] = 1 - base[0, tail_start : tail_start + 12]
+    rec = np.concatenate([base[0, :tail_start], base[1, tail_start:]]).astype(np.int8)
+    haps = np.vstack([base, rec])
+
+    labels = rng.integers(0, founders, size=(samples, 2))
+    labels[:carriers, 0] = founders
+    labels[:carriers, 1] = 2
+    ev = genotype_evidence(haps, labels, depth=1.2, rng=rng)
+
+    coded = haps.astype(np.int16)
+    # Add some uncalled alleles to exercise _SEQ_UNKNOWN_PENALTY symmetrically.
+    coded[2, 30:36] = -3
+    coded[founders, 50:54] = -7
+    kept = np.ones(sites, dtype=np.bool_)
+    partial = np.any(coded < 0, axis=0)
+    cols = np.arange(sites, dtype=np.int64)
+    hazards = np.concatenate([[0.0], rng.uniform(1e-5, 2e-4, size=sites - 1)]).astype(np.float64)
+    tested = np.array([founders], dtype=np.int64)
+
+    g_orig, sw_orig = mosaic_evidence_components(ev, cols, kept, partial, hazards, coded, tested, coded, True, FLOOR, 4)
+    assert g_orig[0] <= 3.0 and sw_orig[0] > 5.0
+
+    # 1. 0/1 REF/ALT swap invariance
+    coded_swap = np.where(coded >= 0, 1 - coded, coded).astype(np.int16)
+    ev_swap = np.ascontiguousarray(ev[:, :, ::-1])
+    g_swap, sw_swap = mosaic_evidence_components(
+        ev_swap, cols, kept, partial, hazards, coded_swap, tested, coded_swap, True, FLOOR, 4
+    )
+    assert_allclose(g_swap, g_orig, rtol=RTOL, atol=ATOL)
+    assert_allclose(sw_swap, sw_orig, rtol=RTOL, atol=ATOL)
+
+    # 2. Chromosome-mirror symmetry
+    hazards_rev = np.concatenate([[0.0], hazards[1:][::-1]]).astype(np.float64)
+    coded_rev = np.ascontiguousarray(coded[:, ::-1])
+    ev_rev = np.ascontiguousarray(ev[:, ::-1, :])
+    partial_rev = np.ascontiguousarray(partial[::-1])
+    g_rev, sw_rev = mosaic_evidence_components(
+        ev_rev, cols, kept, partial_rev, hazards_rev, coded_rev, tested, coded_rev, True, FLOOR, 4
+    )
+    assert_allclose(g_rev, g_orig, rtol=RTOL, atol=ATOL)
+    assert_allclose(sw_rev, sw_orig, rtol=RTOL, atol=ATOL)
+
+
+def test_z_seq_lexicographic_tie_break_is_mirror_and_row_order_invariant():
+    """BLOCKER #1 regression: exact discrete sequence ties (interleaved SNPs with uniform hazards and
+    tied alternative rows) break strictly by cohort data score dp_data, preserving exact chromosome-mirror
+    symmetry and row-order permutation invariance."""
+    rng = np.random.default_rng(44039)
+    founders, sites, samples, carriers = 4, 120, 48, 20
+    base = rng.integers(0, 2, size=(founders, sites)).astype(np.int8)
+    # Build an interleaved tie zone in [48, 72) where row 0 and row 1 differ at every site and r alternates
+    # matching row 0 and row 1, so switching at multiple positions inside [48, 72) achieves the EXACT same
+    # discrete sequence score under uniform hazards while differing strongly in continuous cohort E_null.
+    base[1, 48:72] = 1 - base[0, 48:72]
+    r_row = np.concatenate([base[0, :48], base[0, 48:72].copy(), base[1, 72:]]).astype(np.int8)
+    r_row[49:72:2] = base[1, 49:72:2]
+    # Also ensure row 2 ties row 0 on total mismatches over the left segment when permuted.
+    base[2] = base[0].copy()
+    base[2, :48] = base[0, :48]
+    base[2, 72:] = base[1, 72:]
+    base[2, 48:72] = 1 - r_row[48:72]
+    # Construct asymmetric left/right tails so z_seq is strictly active over z_data.
+    haps = np.vstack([base, r_row])
+    labels = rng.integers(0, founders, size=(samples, 2))
+    labels[:carriers, 0] = founders
+    labels[:carriers, 1] = 3
+    ev = genotype_evidence(haps, labels, depth=1.0, rng=rng)
+
+    coded = haps.astype(np.int16)
+    cols = np.arange(sites, dtype=np.int64)
+    kept = np.ones(sites, dtype=np.bool_)
+    partial = np.zeros(sites, dtype=np.bool_)
+    # Uniform hazards across all sites -> exact discrete switch-position ties inside [48, 72)!
+    hazards = np.full(sites, 5e-5, dtype=np.float64)
+    hazards[0] = 0.0
+    tested = np.array([founders], dtype=np.int64)
+
+    g_fwd, sw_fwd = mosaic_evidence_components(ev, cols, kept, partial, hazards, coded, tested, coded, True, FLOOR, 4)
+
+    # 1. Exact chromosome-mirror symmetry despite exact discrete sequence ties.
+    g_rev, sw_rev = mosaic_evidence_components(
+        np.ascontiguousarray(ev[:, ::-1, :]),
+        cols,
+        kept,
+        partial,
+        hazards,
+        np.ascontiguousarray(coded[:, ::-1]),
+        tested,
+        np.ascontiguousarray(coded[:, ::-1]),
+        True,
+        FLOOR,
+        4,
+    )
+    assert abs(float(g_fwd[0] - g_rev[0])) < 1e-10
+    assert abs(float(sw_fwd[0] - sw_rev[0])) < 1e-10
+
+    # 2. Exact row-order permutation invariance (both exclude=True and explicit permuted alternative).
+    alt_orig = coded[:founders].copy()
+    g_alt1, sw_alt1 = mosaic_evidence_components(
+        ev, cols, kept, partial, hazards, coded, tested, alt_orig, False, FLOOR, 4
+    )
+    for perm in ([1, 0, 2, 3], [3, 2, 1, 0], [2, 1, 3, 0]):
+        alt_perm = np.ascontiguousarray(alt_orig[perm])
+        g_alt2, sw_alt2 = mosaic_evidence_components(
+            ev, cols, kept, partial, hazards, coded, tested, alt_perm, False, FLOOR, 4
+        )
+        assert abs(float(g_alt1[0] - g_alt2[0])) < 1e-10
+        assert abs(float(sw_alt1[0] - sw_alt2[0])) < 1e-10
+
+
+def test_z_seq_respects_kept_mask_and_projects_switches_onto_covered_sites():
+    """MAJOR #5 & MINOR #7 regressions: unkept sites (kept[f]=False with valid 0/1 coded alleles) never leak
+    into z_seq, and switches in zero-carrier uncovered prefixes/suffixes never inflate sw1."""
+    rng = np.random.default_rng(44040)
+    founders, sites, samples, carriers = 4, 150, 40, 16
+    base = rng.integers(0, 2, size=(founders, sites)).astype(np.int8)
+    # r matches base[0] everywhere on kept sites, except a 12-site tail copying base[1].
+    tail_start = sites - 16
+    base[1, tail_start:] = base[0, tail_start:]
+    base[1, tail_start : tail_start + 12] = 1 - base[0, tail_start : tail_start + 12]
+    r_row = np.concatenate([base[0, :tail_start], base[1, tail_start:]]).astype(np.int8)
+    haps = np.vstack([base, r_row])
+
+    labels = rng.integers(0, founders, size=(samples, 2))
+    labels[:carriers, 0] = founders
+    labels[:carriers, 1] = 2
+    ev = genotype_evidence(haps, labels, depth=1.2, rng=rng)
+
+    # Mark sites [20:60] as unkept (kept=False) while keeping valid 0/1 alleles in coded.
+    kept = np.ones(sites, dtype=np.bool_)
+    kept[20:60] = False
+    coded_a = haps.astype(np.int16)
+    coded_b = coded_a.copy()
+    # Flip r on unkept [20:60] to match base[3] (strong false pull if unkept sites leaked into z_seq!).
+    coded_b[founders, 20:60] = coded_b[3, 20:60]
+    cols = np.arange(sites, dtype=np.int64)
+    partial = np.zeros(sites, dtype=np.bool_)
+    hazards = np.full(sites, 5e-5, dtype=np.float64)
+    hazards[0] = 0.0
+    tested = np.array([founders], dtype=np.int64)
+
+    g_a, sw_a = mosaic_evidence_components(ev, cols, kept, partial, hazards, coded_a, tested, coded_a, True, FLOOR, 4)
+    g_b, sw_b = mosaic_evidence_components(ev, cols, kept, partial, hazards, coded_b, tested, coded_b, True, FLOOR, 4)
+    assert_allclose(g_a, g_b, rtol=RTOL, atol=ATOL)
+    assert_allclose(sw_a, sw_b, rtol=RTOL, atol=ATOL)
+
+    # MINOR #7: uncovered prefix [0:35] has N_f == 0 (uninformative GLs) where r copies base[1], while on the
+    # covered region [35:] r is an exact copy of base[0] -> sw1 must be 0.0 (no uncovered-prefix switch cost).
+    r_prefix = np.concatenate([base[1, :35], base[0, 35:]]).astype(np.int8)
+    haps_pref = np.vstack([base, r_prefix])
+    ev_pref = genotype_evidence(haps_pref, labels, depth=2.0, rng=rng)
+    ev_pref[:, :35, :] = 1.0  # uninformative on [0:35] -> N_f == 0 on prefix
+    coded_pref = haps_pref.astype(np.int16)
+    g_p, sw_p = mosaic_evidence_components(
+        ev_pref, cols, np.ones(sites, dtype=np.bool_), partial, hazards, coded_pref, tested, coded_pref, True, FLOOR, 4
+    )
+    assert g_p[0] <= 1e-9
+    assert sw_p[0] == 0.0  # exact: zero switches across covered sites
+
+
+def test_z_seq_calibrated_mismatch_rate_avoids_k30_interior_cluster_10_overfitting():
+    """MAJOR #6 regression: at SEQUENCE_MISMATCH_RATE = 0.12, K = 30 sparse genuine founders with a random
+    10-site interior SNP cluster (interior_cluster_10) are not falsely rejected by birthday-paradox partial
+    matching across 30 rows, while exact 10/10 interior recombinants are still caught cleanly."""
+    from haplotype_reconstruction.science.assembly.parameters import SEQUENCE_MISMATCH_RATE
+
+    assert SEQUENCE_MISMATCH_RATE == 0.12  # exact: calibrated mismatch rate
+    k_large, sites, carriers = 30, 200, 20
+    # Dense enough hazards in the interior so 2*c ~ 19.5 nats (sparse array scale ~ 10-12 sites/cM).
+    hazards = np.full(sites, 5e-4, dtype=np.float64)
+    hazards[0] = 0.0
+    cols = np.arange(sites, dtype=np.int64)
+    kept = np.ones(sites, dtype=np.bool_)
+    partial = np.zeros(sites, dtype=np.bool_)
+    tested = np.array([k_large], dtype=np.int64)
+
+    # Check across 12 random K = 30 seeds that a genuine founder copying row 0 except 10 random interior
+    # polymorphic differences (where birthday paradox across 29 other rows yields 7-8/10 chance matches)
+    # still clears G_free >> 30 nats.
+    for seed in range(12):
+        rng = np.random.default_rng(44100 + seed)
+        base30 = rng.integers(0, 2, size=(k_large, sites)).astype(np.int8)
+        genuine = base30[0].copy()
+        cluster = np.arange(95, 105)
+        genuine[cluster] = 1 - base30[0, cluster]
+        haps = np.vstack([base30, genuine])
+        labels = rng.integers(0, k_large, size=(60, 2))
+        labels[:carriers, 0] = k_large
+        labels[:carriers, 1] = 1
+        # Keep partner != genuine on cluster so carriers provide clear HET-vs-HOM evidence.
+        base30[1, cluster] = base30[0, cluster]
+        haps[1, cluster] = base30[0, cluster]
+        ev = genotype_evidence(haps, labels, depth=4.0, rng=rng)
+        coded = haps.astype(np.int16)
+        g_val, _ = mosaic_evidence_components(ev, cols, kept, partial, hazards, coded, tested, coded, True, FLOOR, 4)
+        assert float(g_val[0]) > 30.0, f"seed {seed}: genuine K=30 interior_cluster_10 overfitted to G_free={g_val[0]:.2f}"
+
+    # Contrast: an EXACT 10/10 interior recombinant (copying base30[2] on all 10 differing interior sites,
+    # with hazards ~ 2e-3 so 2*c < 10 * 1.9924) collapses to G_free ~ 0.
+    rng_rec = np.random.default_rng(44200)
+    base_rec = rng_rec.integers(0, 2, size=(k_large, sites)).astype(np.int8)
+    cluster = np.arange(95, 105)
+    base_rec[2, cluster] = 1 - base_rec[0, cluster]
+    base_rec[1, cluster] = base_rec[0, cluster]
+    exact_rec = base_rec[0].copy()
+    exact_rec[cluster] = base_rec[2, cluster]
+    haps_rec = np.vstack([base_rec, exact_rec])
+    labels_rec = rng_rec.integers(0, k_large, size=(60, 2))
+    labels_rec[:carriers, 0] = k_large
+    labels_rec[:carriers, 1] = 1
+    ev_rec = genotype_evidence(haps_rec, labels_rec, depth=1.2, rng=rng_rec)
+    hazards_rec = np.full(sites, 2e-3, dtype=np.float64)
+    hazards_rec[0] = 0.0
+    g_rec, sw_rec = mosaic_evidence_components(
+        ev_rec, cols, kept, partial, hazards_rec, haps_rec.astype(np.int16), tested, haps_rec.astype(np.int16), True, FLOOR, 4
+    )
+    assert float(g_rec[0]) <= 3.0 and float(sw_rec[0]) > 10.0

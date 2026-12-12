@@ -196,24 +196,63 @@ def cache_key(roots: Iterable[str], *, package_root: Path = PACKAGE_ROOT) -> str
     return digest.hexdigest()[:24]
 
 
+def package_cache_key(*, package_root: Path = PACKAGE_ROOT) -> str:
+    """Hash the full package source tree, its location and every code-generation input; no writes.
+
+    Every CLI subcommand and the test suite share this single host cache key so compiled Numba
+    kernels live in one per-host directory per code version and CPU target instead of per
+    subcommand import closure. Thread counts/layer/cache path are operational and do not affect
+    this key; every other NUMBA_* setting does.
+    """
+    root = Path(package_root).resolve()
+    code_digest = hashlib.sha256()
+    for pattern in ("*.py", "*.toml"):
+        for path in sorted(root.rglob(pattern), key=lambda item: item.relative_to(root).as_posix()):
+            rel_path = path.relative_to(root)
+            if not path.is_file() or "__pycache__" in rel_path.parts:
+                continue
+            rel = rel_path.as_posix().encode("utf-8", "surrogateescape")
+            code_digest.update(rel + b"\0" + path.read_bytes() + b"\0")
+    digest = hashlib.sha256()
+
+    def add(*values):
+        for value in values:
+            digest.update(str(value).encode("utf-8", "surrogateescape") + b"\0")
+
+    add(str(root), sys.version, sys.implementation.cache_tag, getattr(sys, "abiflags", ""))
+    for name in ("numpy", "numba", "llvmlite"):
+        add(name, metadata.version(name))
+    for name in sorted(os.environ):
+        if name.startswith("NUMBA_") and name not in {"NUMBA_CACHE_DIR", "NUMBA_NUM_THREADS", "NUMBA_THREADING_LAYER"}:
+            add(name, os.environ[name])
+    add(_host_cpu_model(), code_digest.hexdigest())
+    return digest.hexdigest()[:24]
+
+
 def cache_directory(key: str, base: str | Path | None = None) -> Path:
-    """This host's shared kernel cache for ``key`` (code closure and CPU target: cache_key), created at the explicit
-    runtime boundary and kept for later invocations on this host.
+    """This host's shared kernel cache for ``key`` (package source tree and CPU target: package_cache_key,
+    or a closure key from cache_key), created at the explicit runtime boundary and kept for later invocations
+    on this host.
 
     The cache is ``<base>/<host>/<key>`` under an explicit base (``[execution] scratch``/kernels or NUMBA_CACHE_DIR),
     else under this user's mode-0700 directory in Slurm job scratch, memory scratch or temporary storage, tried in that
-    order. Every invocation on this host with the same key reuses it, concurrent ones included: install_compile_lock
-    compiles each overload in one process and serializes each function's index saves, install_signature_guard makes a
-    wrong index entry a miss, and other code or another CPU target has another key, hence another directory. This
-    process holds the key's use lock for its lifetime; least recently used idle keys beyond KERNEL_CACHE_BYTES are
-    removed (_prune). Workers reuse the returned path supplied by their parent. Filesystem errors propagate so the
-    boundary can fall back to lazy, uncached compilation.
+    order. If ``base`` is already ``.../<host>/<key>``, it is reused idempotently without double-nesting. Every
+    invocation on this host with the same key reuses it, concurrent ones included: install_compile_lock compiles each
+    overload in one process and serializes each function's index saves, install_signature_guard makes a wrong index
+    entry a miss, and other code or another CPU target has another key, hence another directory. This process holds
+    the key's use lock for its lifetime; least recently used idle keys beyond KERNEL_CACHE_BYTES are removed (_prune).
+    Workers reuse the returned path supplied by their parent. Filesystem errors propagate so the boundary can fall
+    back to lazy, uncached compilation.
     """
     host = re.sub(r"[^A-Za-z0-9_.-]", "_", socket.gethostname())
     if base is None:
         root = _own_directory(_kernel_scratch() / f"haplotype-reconstruction-numba-{os.getuid()}") / host
     else:
-        root = Path(base) / host
+        base_path = Path(base)
+        if base_path.name == key and base_path.parent.name == host:
+            root = base_path.parent
+        else:
+            root = base_path / host
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     _hold(root / f"{key}.lock")
     directory = root / key
@@ -529,14 +568,14 @@ def plan_warm_up(
     except (OSError, tarfile.TarError) as error:
         _LOG.warning("kernel snapshot unavailable; using lazy compilation: %s", error)
         return state
-    # Snapshot this invocation's declarations before unpickling learned signatures: unpickling imports the
-    # modules that define their types, which this invocation's workers never import. Learned overloads are
-    # kept per cache key, so one command's learning never reaches another command's warm-up.
+    # Snapshot this invocation's declarations before unpickling learned signatures: unpickling may import
+    # modules defining custom types that this invocation's workers never import. Because commands share
+    # package_cache_key(), filter learned overloads to ``declared`` so foreign stages never enter warm-up.
     declared = {(d.module, d.function): set(d.overloads) for d in declarations()}
     learned, state.seconds = ({}, {}) if storage is None else _read_manifest(storage / state.key)
     # Never omit an imported declaration just because a caller supplied a partial request set.
     state.required = {name: set(sigs) for name, sigs in declared.items()}
-    state.union = {name: set(sigs) for name, sigs in learned.items()}
+    state.union = {name: set(sigs) for name, sigs in learned.items() if name in declared}
     for source in (requests, state.required):
         for name, signatures in source.items():
             state.union.setdefault(name, set()).update(signatures)

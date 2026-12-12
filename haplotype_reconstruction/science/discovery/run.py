@@ -61,9 +61,16 @@ class BlockEvidence:
         return bool(self.kept.any() and self.observed[:, self.kept].any())
 
 
-def block_evidence(evidence: ContigEvidence, block: int) -> BlockEvidence:
-    """Views (no copies) of ``evidence`` (a founder-view ``ContigEvidence``) on one block."""
-    start, stop = (int(value) for value in evidence.block_spans[block])
+def block_evidence(
+    evidence: ContigEvidence, block: int, span: tuple[int, int] | slice
+) -> BlockEvidence:
+    """Views (no copies) of ``evidence`` (a founder-view ``ContigEvidence``) on one block span ``(start, stop)``."""
+    if isinstance(span, slice):
+        start, stop, step = span.indices(evidence.n_sites)
+        if step != 1:
+            raise ValueError(f"block_evidence span slice must have step 1; got {span}")
+    else:
+        start, stop = (int(value) for value in span)
     return BlockEvidence(
         block=int(block),
         site_start=start,
@@ -88,7 +95,7 @@ def bin_reset(morgans, config: DiscoveryParameters) -> float:
     bins, in the bins the fixed-K model uses (fixed_k.workspace.bin_layout).
 
     morgans: float64[L] ascending map coordinates (Morgans, any origin) of the block's discovery sites."""
-    width, _ = bin_layout(len(morgans), int(config.model.snps_per_bin))
+    width, _ = bin_layout(len(morgans), int(config.model.pattern_chunk_sites))
     return reset_probability(typical_bin_gap([morgans], width))
 
 

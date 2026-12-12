@@ -89,7 +89,7 @@ def pilot_fit(
         background_likelihoods(likelihoods, evidence.cohort[:, kept]),
         observed,
         np.asarray(fitted.latent, np.int8),
-        snps_per_bin=discovery.model.snps_per_bin,
+        snps_per_bin=discovery.model.pattern_chunk_sites,
         # the unexplained copy's law: the cells' leave-one-out cohort genotype shares (science.shared.misfit)
         cohort=cohort_law(np.asarray(evidence.cohort[:, kept], dtype=np.float64), likelihoods.shape[:2]),
         # the unknown copy's prior odds against one of the fitted rows (no path divisor: the decode charges the
@@ -99,13 +99,17 @@ def pilot_fit(
         unknown_entry=math.log((1.0 - mass) / (rows * mass)),
         # The decode estimates a rate, it does not choose between panels: it charges the copying process's cost of a
         # change itself (a copy choosing among the fitted rows and the unknown copy), without the path divisor of
-        # discovery's fit. At the fit's cost the decode absorbs fewer discordant cells in a change of state and the
+        # discovery's fit. When ``intervals`` is supplied, decode_units uses Option 4B Morgan HMM bins and exact
+        # per-edge copying costs (edge_penalties / PATH_DIVISOR); otherwise it falls back to scalar switch_cost at
+        # bin_reset. At the fit's cost the decode absorbs fewer discordant cells in a change of state and the
         # estimate about doubles, away from the painting calibration's later estimates on known-truth designs
         # (lab429, release 4.29).
         switch_penalty=switch_cost(bin_reset, rows + 1),
+        intervals=intervals,
+        max_bin_morgans=discovery.model.max_bin_morgans,
         decode_rate=rate,
         allele_misread=observation.allele_misread,
         grid=grid,
     )
-    enough = cells >= observation.minimum_unit_cells
+    enough = cells >= observation.unit_cell_threshold(int(likelihoods.shape[1]))
     return PilotFit(evidence.block, units[enough], units.sum(axis=0), int(cells.sum()), rows)

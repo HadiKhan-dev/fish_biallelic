@@ -26,6 +26,7 @@ from numba import prange
 from haplotype_reconstruction.core.kernels import kernel
 
 from ..pairs import splice_column
+from .emissions import as_penalties
 from .kernels import overloads_for
 from .objective import _advance, _gather_states, _start, max_range, pair_lists, widest_block
 
@@ -62,12 +63,15 @@ def _junction_scores(prefix, suffix, first, second, index, output):
 
 
 @kernel(overloads=overloads_for(__name__, "score_splices"), cache=True, parallel=True, nogil=True)
-def score_splices(flat, block_start, block_haps, block_bins, rows, penalty, samples):
+def score_splices(flat, block_start, block_haps, block_bins, block_offsets, rows, penalties, samples):
     """Per-sample score of every suffix exchange: (S, B-1, K(K-1)/2).
 
     Boundary index b-1 exchanges rows on blocks b..B-1; pair columns follow
-    pair_column. Rows retain their slots, including duplicates during seed refits.
-    The caller performs the ordinary admissibility checks before using a move.
+    pair_column. ``penalties`` is float64[T] per-edge switch penalties
+    (``penalties[t]`` for edge ``(t - 1) -> t``); ``block_offsets`` is int64[B]
+    global first bin of each block. Rows retain their slots, including duplicates
+    during seed refits. The caller performs the ordinary admissibility checks
+    before using a move.
     """
     founders, blocks = rows.shape
     first, second = pair_lists(np.ones(founders, np.bool_))
@@ -89,9 +93,10 @@ def score_splices(flat, block_start, block_haps, block_bins, rows, penalty, samp
             haps, bins = block_haps[block], block_bins[block]
             base = block_start[block] + sample * (haps * (haps + 1) // 2) * bins
             _gather_states(flat, base, haps, bins, rows, first, second, block, gathered)
+            t0 = block_offsets[block]
             for marker in range(bins):
                 if started:
-                    best = _advance(current, states, gathered, marker, best - penalty)
+                    best = _advance(current, states, gathered, marker, best - penalties[t0 + marker])
                 else:
                     best = _start(current, states, gathered, marker)
                     started = True
@@ -101,19 +106,26 @@ def score_splices(flat, block_start, block_haps, block_bins, rows, penalty, samp
             haps, bins = block_haps[block], block_bins[block]
             base = block_start[block] + sample * (haps * (haps + 1) // 2) * bins
             _gather_states(flat, base, haps, bins, rows, first, second, block, gathered)
+            t0 = block_offsets[block]
             for marker in range(bins - 1, -1, -1):
                 for state in range(states):
                     suffix[state] += gathered[marker, state]
-                switch = max_range(suffix, 0, states, -np.inf) - penalty
-                for state in range(states):
-                    suffix[state] = max(suffix[state], switch)
+                t = t0 + marker
+                if t > 0:
+                    switch = max_range(suffix, 0, states, -np.inf) - penalties[t]
+                    for state in range(states):
+                        suffix[state] = max(suffix[state], switch)
             _junction_scores(prefixes[block - 1], suffix, first, second, index, output[sample, block - 1])
     return output
 
 
 def splice_scores(layout, rows, penalty):
     """All suffix-exchange scores for one panel; build lazily once per certification pass."""
-    return score_splices(*layout.arrays(), np.ascontiguousarray(rows, np.int64), float(penalty), int(layout.samples))
+    penalties = as_penalties(penalty, layout.total_bins)
+    offsets = np.ascontiguousarray(layout.offsets[:-1], dtype=np.int64)
+    return score_splices(
+        *layout.arrays(), offsets, np.ascontiguousarray(rows, np.int64), penalties, int(layout.samples)
+    )
 
 
 def workspace_bytes(samples: int, blocks: int, founders: int, widest: int, threads: int) -> int:

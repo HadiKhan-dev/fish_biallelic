@@ -67,8 +67,20 @@ def plan_level(
     """Choose common evidence domains before sampling each proxy for comparable branch scores."""
     choices, consumable, inherited = component_choices(components, release_alternatives)
     shared_sites, lost_sites = common_site_masks(choices, prepared) if consumable else ((), ())
+    proxy_kwargs = dict(
+        genetic_map=settings.genetic_map,
+        endpoint_anchors=settings.linker.endpoint_anchors,
+        coldspot_cap=settings.linker.coldspot_cap,
+    )
     masks = (
-        common_masks(choices, prepared, evidence.neutral, settings.linker.max_sites, usable_masks=shared_sites)
+        common_masks(
+            choices,
+            prepared,
+            evidence.neutral,
+            settings.linker.max_sites,
+            usable_masks=shared_sites,
+            **proxy_kwargs,
+        )
         if consumable
         else None
     )
@@ -80,6 +92,7 @@ def plan_level(
         min_informative=min_informative,
         max_sites=settings.linker.max_sites,
         masks=masks,
+        **proxy_kwargs,
     )
     tasks = {}
     retained = list(inherited)
@@ -106,7 +119,13 @@ def plan_level(
                     )
                     # NumPy 2.5's reduce stubs omit the plain allocating overload (np.ufunc: same object, generic type).
                     nominal_mask = cast(np.ufunc, np.logical_and).reduce(
-                        informative_masks(components[first:end], prepared, evidence.neutral, settings.linker.max_sites)
+                        informative_masks(
+                            components[first:end],
+                            prepared,
+                            evidence.neutral,
+                            settings.linker.max_sites,
+                            **proxy_kwargs,
+                        )
                     )
                     task = replace(
                         task,

@@ -5,6 +5,10 @@ The selected panel's hard rows are latent: they are what local selection fits fr
 that probability reaches ``ReleaseRuleParameters.min_call_probability`` with at least
 ``min_supporters`` informative carriers. The same rule releases the candidate bank's source
 endpoints in local selection (selection/bank.py), whose calls form the path-search start.
+
+Under Option 4B / H4, both allele release and unexplained-copy mass (D-proc) read per-bin
+RLE assignments (:class:`BinAssignments`) when present, weighting each sample's unknown copies
+by its observed site fraction across segments.
 """
 
 from __future__ import annotations
@@ -19,15 +23,24 @@ from ...contracts.discovery import DiscoveredBlock, DiscoveryOmission, Discovery
 from ...contracts.panels import unknown_copy_mass
 from ...core.kernels import kernel
 from ...core.ties import BlockQuanta, fixed_policy
-from .diagnostics import BlockDiagnostics
-from .panel import assignment_tie_mask, known_content_key, solution_tie_mask, state_layout, unknown_alleles
-from .panel import state_membership as _state_membership
 from ..shared.misfit import cohort_law
+from .diagnostics import BlockDiagnostics
+from .fixed_k.assign import pair_indices
+from .panel import (
+    BinAssignments,
+    assignment_tie_mask,
+    known_content_key,
+    solution_tie_mask,
+    state_layout,
+    unknown_alleles,
+)
+from .panel import state_membership as _state_membership
 from .parameters import DiscoveryParameters, ReleaseRuleParameters
 from .search import BlockSearch, SearchSummary
 
 # The symmetric cell band orders no states; name its fixed forward convention for policy audits.
 _CELL_BAND_REVERSE = False
+_LIKELIHOOD_FLOOR = 1e-300
 
 
 def release_alleles(
@@ -39,25 +52,51 @@ def release_alleles(
     rule: ReleaseRuleParameters,
     quanta: BlockQuanta | None = None,
     tie_mask: np.ndarray | None = None,
+    *,
+    bin_assignments: BinAssignments | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fixed-assignment founder/site evidence of a hard panel and its released alleles.
 
-    likelihoods: float64[N, L, 3] normalised GLs (unobserved cells are ignored); haplotypes:
-    int[K, L] binary rows; assignments: int[N, 2] sorted row pairs, K = unknown copy; observed:
-    bool[N, L]; cohort: float[N, L, 2] the cells' cohort homozygote shares (the unexplained copy's law,
-    science.shared.misfit; None = the uniform allele law). Costs follow the H step's buckets (homozygous carriers,
-    carriers with a known partner, carriers with an unknown partner), uncapped; a
-    carrier whose costs for allele 0 and 1 differ by more than the ``cell`` tie quantum
-    (quanta: the block's BlockQuanta; default the floors) is an informative supporter.
-    Tied states supplied by ``tie_mask`` share evidence uniformly. The cell band applies
-    before weighting and a sample counts at most once per founder/site. Returns
-    (alt_probability float64[K, L], supporters int64[K, L], calls int8[K, L]); log pseudo-odds
-    NLL(0) - NLL(1) > 0 favour ALT.
+    When ``bin_assignments`` is supplied, uses the exact bin-aware RLE segments (counting each
+    sample at most once per (founder, site), applying the cell tie band before uniform tie
+    weighting). Otherwise reads whole-block ``assignments`` and optional ``tie_mask``.
+    Returns (alt_probability float64[K, L], supporters int64[K, L], calls int8[K, L]);
+    log pseudo-odds NLL(0) - NLL(1) > 0 favour ALT.
     """
-    return _release(likelihoods, haplotypes, assignments, observed, cohort, rule, quanta, tie_mask)[:3]
+    return _release(
+        likelihoods,
+        haplotypes,
+        assignments,
+        observed,
+        cohort,
+        rule,
+        quanta,
+        tie_mask,
+        bin_assignments=bin_assignments,
+    )[:3]
 
 
-def _release(likelihoods, haplotypes, assignments, observed, cohort, rule, quanta=None, tie_mask=None):
+def _ro_view(array: np.ndarray, dtype) -> np.ndarray:
+    """Zero-copy C-contiguous read-only view so release kernels compile one overload for frozen/writable inputs."""
+    out = np.ascontiguousarray(array, dtype=dtype)
+    if out.flags.writeable:
+        out = out.view()
+        out.setflags(write=False)
+    return out
+
+
+def _release(
+    likelihoods,
+    haplotypes,
+    assignments,
+    observed,
+    cohort,
+    rule,
+    quanta=None,
+    tie_mask=None,
+    *,
+    bin_assignments: BinAssignments | None = None,
+):
     """release_alleles plus (contributions evaluated, contributions strictly inside the cell band)."""
     cell = fixed_policy(
         "discovery.release.cell",
@@ -65,15 +104,47 @@ def _release(likelihoods, haplotypes, assignments, observed, cohort, rule, quant
         reverse=_CELL_BAND_REVERSE,
     ).quantum()
     k = haplotypes.shape[0]
+    lik_ro = _ro_view(likelihoods, np.float64)
+    hap_ro = _ro_view(haplotypes, np.int64)
+    obs_ro = _ro_view(observed, np.bool_)
+    if bin_assignments is not None and tie_mask is None:
+        rle = bin_assignments
+        first, second = pair_indices(k)
+        carriers = _release_binned_carriers(
+            k,
+            rle.bin_starts,
+            rle.bin_stops,
+            rle.seg_offsets,
+            rle.seg_bstart,
+            rle.seg_bstop,
+            rle.seg_a,
+            rle.seg_b,
+            rle.tie_offsets,
+            rle.tie_states,
+            first,
+            second,
+        )
+        probability, supporters, calls, evaluated, banded = _release_binned_kernel(
+            lik_ro,
+            hap_ro,
+            obs_ro,
+            cohort_law(cohort, np.shape(likelihoods)[:2]),
+            int(rule.min_supporters),
+            float(rule.min_call_probability),
+            float(cell),
+            *carriers,
+        )
+        return probability, supporters, calls, int(evaluated.sum()), int(banded.sum())
+
     assignments = np.ascontiguousarray(assignments, dtype=np.int64)
     mask = assignment_tie_mask(assignments, k) if tie_mask is None else np.ascontiguousarray(tie_mask, dtype=np.uint8)
     kind, first, second = state_layout(k)
     offsets, members, first, second = _state_membership(assignments, k, mask, kind, first, second)
     carriers = _release_carriers(k, offsets, members, first, second)
     probability, supporters, calls, evaluated, banded = _release_kernel(
-        np.ascontiguousarray(likelihoods, dtype=np.float64),
-        np.ascontiguousarray(haplotypes, dtype=np.int64),
-        np.ascontiguousarray(observed, dtype=np.bool_),
+        lik_ro,
+        hap_ro,
+        obs_ro,
         cohort_law(cohort, np.shape(likelihoods)[:2]),
         int(rule.min_supporters),
         float(rule.min_call_probability),
@@ -129,28 +200,132 @@ def _release_carriers(k, offsets, members, first, second):
     return founder_offsets, samples, partners, weights
 
 
-_LIKELIHOOD_FLOOR = 1e-300
+@kernel(
+    overloads=(
+        (
+            numba.int64,
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 1, "C", readonly=True),
+            numba.types.Array(numba.int16, 1, "C", readonly=True),
+            numba.types.Array(numba.int16, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _release_binned_carriers(
+    k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, tie_offsets, tie_states, first, second
+):
+    """Founder-indexed weighted RLE segment terms, with each sample's terms adjacent in ascending sample order."""
+    n = len(seg_offsets) - 1
+    n_pairs = len(first)
+    counts = np.zeros(k, dtype=np.int64)
+    for s in range(n):
+        for seg in range(seg_offsets[s], seg_offsets[s + 1]):
+            t0 = tie_offsets[seg]
+            t1 = tie_offsets[seg + 1]
+            if t1 == t0:
+                a = int(seg_a[seg])
+                b = int(seg_b[seg])
+                if a < k:
+                    counts[a] += 1
+                if b < k and b != a:
+                    counts[b] += 1
+            else:
+                for ti in range(t0, t1):
+                    st = tie_states[ti]
+                    if st < n_pairs:
+                        a = first[st]
+                        b = second[st]
+                        counts[a] += 1
+                        if b != a:
+                            counts[b] += 1
+                    elif st < n_pairs + k:
+                        counts[st - n_pairs] += 1
+
+    founder_offsets = np.zeros(k + 1, dtype=np.int64)
+    for f in range(k):
+        founder_offsets[f + 1] = founder_offsets[f] + counts[f]
+    size = founder_offsets[k]
+    samples = np.empty(size, dtype=np.int64)
+    seg_lo = np.empty(size, dtype=np.int64)
+    seg_hi = np.empty(size, dtype=np.int64)
+    partners = np.empty(size, dtype=np.int64)
+    weights = np.empty(size, dtype=np.float64)
+    cursor = founder_offsets[:-1].copy()
+
+    for s in range(n):
+        for seg in range(seg_offsets[s], seg_offsets[s + 1]):
+            lo = bin_starts[seg_bstart[seg]]
+            hi = bin_stops[seg_bstop[seg] - 1]
+            t0 = tie_offsets[seg]
+            t1 = tie_offsets[seg + 1]
+            if t1 == t0:
+                a = int(seg_a[seg])
+                b = int(seg_b[seg])
+                if a < k:
+                    pos = cursor[a]
+                    samples[pos] = s
+                    seg_lo[pos] = lo
+                    seg_hi[pos] = hi
+                    partners[pos] = b
+                    weights[pos] = 1.0
+                    cursor[a] = pos + 1
+                if b < k and b != a:
+                    pos = cursor[b]
+                    samples[pos] = s
+                    seg_lo[pos] = lo
+                    seg_hi[pos] = hi
+                    partners[pos] = a
+                    weights[pos] = 1.0
+                    cursor[b] = pos + 1
+            else:
+                share = 1.0 / float(t1 - t0)
+                for ti in range(t0, t1):
+                    st = tie_states[ti]
+                    if st < n_pairs:
+                        a = first[st]
+                        b = second[st]
+                        pos = cursor[a]
+                        samples[pos] = s
+                        seg_lo[pos] = lo
+                        seg_hi[pos] = hi
+                        partners[pos] = b
+                        weights[pos] = share
+                        cursor[a] = pos + 1
+                        if b != a:
+                            pos = cursor[b]
+                            samples[pos] = s
+                            seg_lo[pos] = lo
+                            seg_hi[pos] = hi
+                            partners[pos] = a
+                            weights[pos] = share
+                            cursor[b] = pos + 1
+                    elif st < n_pairs + k:
+                        a = st - n_pairs
+                        pos = cursor[a]
+                        samples[pos] = s
+                        seg_lo[pos] = lo
+                        seg_hi[pos] = hi
+                        partners[pos] = k
+                        weights[pos] = share
+                        cursor[a] = pos + 1
+    return founder_offsets, samples, seg_lo, seg_hi, partners, weights
 
 
 @kernel(
     overloads=(
         (
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.boolean, 2, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.int64,
-            numba.float64,
-            numba.float64,
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 1, "C", readonly=False),
-        ),
-        (
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
+            numba.types.Array(numba.float64, 3, "C", readonly=True),
             numba.types.Array(numba.int64, 2, "C", readonly=True),
-            numba.types.Array(numba.boolean, 2, "C", readonly=False),
+            numba.types.Array(numba.boolean, 2, "C", readonly=True),
             numba.types.Array(numba.float64, 3, "C", readonly=False),
             numba.int64,
             numba.float64,
@@ -202,10 +377,9 @@ def _release_kernel(
                 g2 = g2 if g2 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
                 q0 = cohort[sample, site, 0]
                 q2 = cohort[sample, site, 1]
-                q1 = 1.0 - q0 - q2
-                if q1 < 0.0:
-                    q1 = 0.0
-                frequency = q2 + 0.5 * q1
+                half_q1 = 0.5 * max(0.0, 1.0 - (q0 + q2))
+                f_ref = q0 + half_q1
+                f_alt = q2 + half_q1
                 if partner == founder:
                     cost0 = -math.log(g0)
                     cost1 = -math.log(g2)
@@ -214,8 +388,115 @@ def _release_kernel(
                     cost0 = -math.log(g0 if partner_allele == 0 else g1)
                     cost1 = -math.log(g1 if partner_allele == 0 else g2)
                 else:
-                    cost0 = -math.log((1.0 - frequency) * g0 + frequency * g1)
-                    cost1 = -math.log((1.0 - frequency) * g1 + frequency * g2)
+                    v0 = f_ref * g0 + f_alt * g1
+                    v1 = f_ref * g1 + f_alt * g2
+                    cost0 = -math.log(v0 if v0 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR)
+                    cost1 = -math.log(v1 if v1 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR)
+                contribution = cost0 - cost1
+                evaluated[founder] += 1
+                if abs(contribution) > cell_tie:
+                    evidence += weights[member] * contribution
+                    if sample != last_supporter:
+                        support += 1
+                        last_supporter = sample
+                elif contribution != 0.0:
+                    banded[founder] += 1
+            supporters[founder, site] = support
+            if evidence >= 0.0:
+                value = 1.0 / (1.0 + math.exp(-evidence))
+            else:
+                exponential = math.exp(evidence)
+                value = exponential / (1.0 + exponential)
+            probability[founder, site] = value
+            if support >= min_supporters:
+                if value >= min_call_probability:
+                    calls[founder, site] = 1
+                elif 1.0 - value >= min_call_probability:
+                    calls[founder, site] = 0
+    return probability, supporters, calls, evaluated, banded
+
+
+@kernel(
+    overloads=(
+        (
+            numba.types.Array(numba.float64, 3, "C", readonly=True),
+            numba.types.Array(numba.int64, 2, "C", readonly=True),
+            numba.types.Array(numba.boolean, 2, "C", readonly=True),
+            numba.types.Array(numba.float64, 3, "C", readonly=False),
+            numba.int64,
+            numba.float64,
+            numba.float64,
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.float64, 1, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def _release_binned_kernel(
+    likelihoods,
+    haplotypes,
+    observed,
+    cohort,
+    min_supporters,
+    min_call_probability,
+    cell_tie,
+    offsets,
+    samples,
+    seg_lo,
+    seg_hi,
+    partners,
+    weights,
+):
+    """Bin-aware RLE allele release parallel over founders (symmetric under 0/1 exchange)."""
+    k, length = haplotypes.shape
+    probability = np.full((k, length), 0.5, dtype=np.float64)
+    supporters = np.zeros((k, length), dtype=np.int64)
+    calls = np.full((k, length), -1, dtype=np.int8)
+    evaluated = np.zeros(k, dtype=np.int64)
+    banded = np.zeros(k, dtype=np.int64)
+    for founder in prange(k):
+        f_start = offsets[founder]
+        f_stop = offsets[founder + 1]
+        for site in range(length):
+            support = 0
+            evidence = 0.0
+            last_supporter = -1
+            for member in range(f_start, f_stop):
+                if site < seg_lo[member] or site >= seg_hi[member]:
+                    continue
+                sample = samples[member]
+                if not observed[sample, site]:
+                    continue
+                partner = partners[member]
+                g0 = likelihoods[sample, site, 0]
+                g1 = likelihoods[sample, site, 1]
+                g2 = likelihoods[sample, site, 2]
+                g0 = g0 if g0 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
+                g1 = g1 if g1 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
+                g2 = g2 if g2 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
+                q0 = cohort[sample, site, 0]
+                q2 = cohort[sample, site, 1]
+                half_q1 = 0.5 * max(0.0, 1.0 - (q0 + q2))
+                f_ref = q0 + half_q1
+                f_alt = q2 + half_q1
+                if partner == founder:
+                    cost0 = -math.log(g0)
+                    cost1 = -math.log(g2)
+                elif partner < k:
+                    partner_allele = haplotypes[partner, site]
+                    cost0 = -math.log(g0 if partner_allele == 0 else g1)
+                    cost1 = -math.log(g1 if partner_allele == 0 else g2)
+                else:
+                    v0 = f_ref * g0 + f_alt * g1
+                    v1 = f_ref * g1 + f_alt * g2
+                    cost0 = -math.log(v0 if v0 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR)
+                    cost1 = -math.log(v1 if v1 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR)
                 contribution = cost0 - cost1
                 evaluated[founder] += 1
                 if abs(contribution) > cell_tie:
@@ -241,12 +522,7 @@ def _release_kernel(
 
 
 def _shared_alternative_calls(haplotypes, unknown, probability, support, calls, alternatives):
-    """Conservative calls for exact shared known rows; never choose a founder matching.
-
-    A row absent from any complete alternative is withheld. If several rows share its known
-    content, every one must support the same call. Probabilities and support use the least
-    confident matching row, so a representative cannot strengthen the released evidence.
-    """
+    """Conservative calls for exact shared known rows; never choose a founder matching."""
     rows = np.where(unknown, -1, haplotypes).astype(np.int8)
     for panel, panel_unknown, panel_probability, panel_support, panel_calls in alternatives:
         other_rows = np.where(panel_unknown, -1, panel).astype(np.int8)
@@ -312,18 +588,12 @@ def materialise(
     diagnostics: BlockDiagnostics | None = None,
     cohort: np.ndarray | None = None,
 ) -> DiscoveredBlock:
-    """The DiscoveredBlock of a searched block: the selected panel released by the raw rule.
-
-    likelihoods/observed: the block's founder-view evidence at all its sites (L); the release
-    uses the discovery sites only (unobserved cells are ignored by the release).
-    """
+    """The DiscoveredBlock of a searched block: the selected panel released by the raw rule."""
     solution = search.selected
     if diagnostics is not None:
         diagnostics.capture_search(search.summary)
     length = len(positions)
     if solution is None:
-        # A whole seed class was omitted before any incumbent existed.
-        # No fitted biological answer is available to release or pass as a start.
         return DiscoveredBlock(
             block=int(block),
             site_start=int(site_start),
@@ -342,16 +612,20 @@ def materialise(
         )
     k = solution.k
     observed_kept = np.ascontiguousarray(observed[:, kept])
-    mask = solution_tie_mask(solution)
+    likelihoods_kept = np.ascontiguousarray(likelihoods[:, kept])
+    cohort_kept = None if cohort is None else np.ascontiguousarray(cohort[:, kept])
+    sol_rle = solution.bin_assignments
+    mask = None if sol_rle is not None else solution_tie_mask(solution)
     probability_kept, supporters_kept, calls_kept, evaluated, banded = _release(
-        np.ascontiguousarray(likelihoods[:, kept]),
+        likelihoods_kept,
         solution.haplotypes,
         solution.assignments,
         observed_kept,
-        None if cohort is None else np.ascontiguousarray(cohort[:, kept]),
+        cohort_kept,
         config.release,
         solution.quanta,
         mask,
+        bin_assignments=sol_rle,
     )
     events = dict(search.summary.tie_events)
     events["discovery.release.cell_band"] = dict(decisions=evaluated, inside_tie=banded, wide=0, boundary=0)
@@ -364,13 +638,18 @@ def materialise(
     support[:, kept] = supporters_kept
     calls = np.full((k, length), -1, dtype=np.int8)
     calls[:, kept] = calls_kept
-    latent_unknown = unknown_alleles(solution.assignments, observed_kept, k, tie_mask=mask)
+    latent_unknown = unknown_alleles(
+        solution.assignments, observed_kept, k, tie_mask=mask, bin_assignments=sol_rle
+    )
     seen = {known_content_key(solution.haplotypes, latent_unknown)}
     tied, tied_nll, tied_unknown = [], [], []
     alternatives = []
     for panel in search.alternatives:
-        panel_mask = solution_tie_mask(panel)
-        unknown = unknown_alleles(panel.assignments, observed_kept, panel.k, tie_mask=panel_mask)
+        panel_rle = panel.bin_assignments
+        panel_mask = None if panel_rle is not None else solution_tie_mask(panel)
+        unknown = unknown_alleles(
+            panel.assignments, observed_kept, panel.k, tie_mask=panel_mask, bin_assignments=panel_rle
+        )
         key = known_content_key(panel.haplotypes, unknown)
         if key in seen:
             continue
@@ -379,14 +658,15 @@ def materialise(
         tied_nll.append(float(panel.nll))
         tied_unknown.append(np.ascontiguousarray(unknown, dtype=np.bool_))
         panel_probability, panel_support, panel_calls = release_alleles(
-            np.ascontiguousarray(likelihoods[:, kept]),
+            likelihoods_kept,
             panel.haplotypes,
             panel.assignments,
             observed_kept,
-            None if cohort is None else np.ascontiguousarray(cohort[:, kept]),
+            cohort_kept,
             config.release,
             panel.quanta,
             panel_mask,
+            bin_assignments=panel_rle,
         )
         alternatives.append((panel.haplotypes, unknown, panel_probability, panel_support, panel_calls))
     if alternatives:
@@ -396,6 +676,18 @@ def materialise(
         alt_probability[:, kept] = probability_kept
         support[:, kept] = supporters_kept
         calls[:, kept] = calls_kept
+
+    # D-proc: observed-site-weighted fractional unknown copies across active samples.
+    has_depth = observed_kept.any(axis=1)
+    copies = 2 * int(np.count_nonzero(has_depth))
+    if sol_rle is not None:
+        u_sum = math.fsum(np.asarray(sol_rle.unknown_float, dtype=np.float64)[has_depth].tolist())
+        u_mass = 1.0 if copies == 0 else u_sum / float(copies)
+        u_copies = min(copies, max(0, int(math.floor(u_sum + 0.5))))
+    else:
+        u_copies = int(np.asarray(solution.unknown_slots)[has_depth].sum())
+        u_mass = unknown_copy_mass(solution.unknown_slots, has_depth)
+
     return DiscoveredBlock(
         block=int(block),
         site_start=int(site_start),
@@ -405,9 +697,9 @@ def materialise(
         calls=calls,
         alt_probability=alt_probability,
         support=support,
-        unknown_mass=unknown_copy_mass(solution.unknown_slots, observed_kept.any(axis=1)),
-        unknown_copies=int(np.asarray(solution.unknown_slots)[observed_kept.any(axis=1)].sum()),
-        copies=2 * int(np.count_nonzero(observed_kept.any(axis=1))),
+        unknown_mass=u_mass,
+        unknown_copies=u_copies,
+        copies=copies,
         nll=float(solution.nll),
         search=summary,
         latent_unknown=np.ascontiguousarray(latent_unknown, dtype=np.bool_),

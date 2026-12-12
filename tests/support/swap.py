@@ -731,6 +731,16 @@ def _compare_csv(
                         continue
                 except ValueError:
                     pass
+            if name == "pedigree/exclusion_evidence.csv" and col in ("log_e", "log_e_lower", "log_e_upper"):
+                # Summed multi-thousand-site log-likelihoods (nats) inherit O(1e-7) absolute drift from O(1e-11)
+                # iterative robustness_epsilon solver tolerance; 1e-6 nats is ~1e7x below exclusion scale (AGENTS 2.6).
+                if ra[col] == rb[col]:
+                    continue
+                try:
+                    if math.isclose(float(ra[col]), float(rb[col]), rel_tol=RTOL, abs_tol=1e-6):
+                        continue
+                except ValueError:
+                    pass
             if not _cell_equal(ra[col], rb[col]):
                 out.append(f"{name} row {idx} col {col}: {ra[col]!r} != {rb[col]!r}")
                 if len(out) >= 5:

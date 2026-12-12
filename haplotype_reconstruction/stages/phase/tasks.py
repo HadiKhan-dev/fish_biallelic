@@ -193,6 +193,7 @@ def _build_read_matrices(
         evidence.likelihoods, evidence.observed, sites, samples, alt_probability,
         painted.states.background_frequency, bins.starts, bins.stops, parameters,
         robustness_epsilon=robustness_epsilon, site_correlation=painted.transitions.site_correlation,
+        window_index=bins.window_index,
     )
     return read
 

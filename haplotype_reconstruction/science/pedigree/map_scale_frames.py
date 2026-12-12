@@ -204,8 +204,7 @@ def packed_emissions(
         em = painting_hmm.binned_emissions(gl, observed, alt, states.background_frequency, bins.starts, bins.stops,
                                            log_floor=painting_parameters.emission_log_floor)
         em /= painting_hmm.design_effect(
-            gl, observed, bins.starts, site_correlation,
-            painting_parameters.reference_snps_per_bin // painting_parameters.snps_per_bin,
+            gl, observed, bins.starts, site_correlation, bins.window_index,
         )[:, None, :]
         full = em.reshape(1, S, S, -1)[0]
         out[k, pair[upper]] = full[upper]

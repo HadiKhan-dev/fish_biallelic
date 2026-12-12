@@ -24,11 +24,22 @@ class ExposureParameters:
             "provenance": "PD05; require at least 1 posterior-expected exposed painting bin for a parent pair.",
         },
     )
-    # Exposed bins / total painting bins of the fit's units.
+    # Exposed Morgan-weighted nominal bins / total Morgan-weighted nominal bins of the fit's units.
     minimum_exposed_fraction: float = field(
         default=0.1,
         metadata={
-            "provenance": "PD05; require an exposed-bin fraction of at least 0.1 across the fit's units.",
+            "provenance": "PD05/H13; require a Morgan-weighted exposed fraction of at least 0.1 across the fit's units.",
+        },
+    )
+    nominal_bin_morgans: float = field(
+        default=0.002,
+        metadata={
+            "units": "Morgan",
+            "provenance": (
+                "H13; genetic span (0.20 cM = 0.002 M, matching H12 reference_window_morgans) defining one nominal "
+                "exposure bin when Morgan-weighting painting bins in exposure.bin_morgan_weights, so ΔM = 0 coldspot "
+                "bins carry zero weight while normal 0.20 cM windows carry weight 1.0."
+            ),
         },
     )
     # Material units (MaterialParameters: 1-Morgan units of the working map) a fit's exposed units must number

@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 import multiprocessing
 import os
@@ -20,7 +19,6 @@ import socket
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from importlib import metadata
 from pathlib import Path
 from typing import Any
 
@@ -38,33 +36,13 @@ def apply_numerical_env() -> None:
     os.environ["OMP_WAIT_POLICY"] = "PASSIVE"
 
 
-def _host_cpu_model() -> str:
-    try:
-        from haplotype_reconstruction.engine.kernels import _host_cpu_model as pkg_cpu
-
-        return pkg_cpu()
-    except Exception:
-        return os.uname().machine
-
-
 def suite_cache_key() -> str:
     """Stable key for this package tree, Python/NumPy/Numba stack, numerical env, and host CPU."""
-    from .runs import code_digest
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from haplotype_reconstruction.engine.kernels import package_cache_key
 
-    digest = hashlib.sha256()
-
-    def add(*values):
-        for value in values:
-            digest.update(str(value).encode("utf-8", "surrogateescape") + b"\0")
-
-    add(str(PACKAGE.resolve()), code_digest(), sys.version, sys.implementation.cache_tag, getattr(sys, "abiflags", ""))
-    for name in ("numpy", "numba", "llvmlite"):
-        add(name, metadata.version(name))
-    for name in sorted(os.environ):
-        if name.startswith("NUMBA_") and name not in {"NUMBA_CACHE_DIR", "NUMBA_NUM_THREADS", "NUMBA_THREADING_LAYER"}:
-            add(name, os.environ[name])
-    add(_host_cpu_model())
-    return digest.hexdigest()[:24]
+    return package_cache_key()
 
 
 def cache_dir_for_host(key: str | None = None) -> Path:

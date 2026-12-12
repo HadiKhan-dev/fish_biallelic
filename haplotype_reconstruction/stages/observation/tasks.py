@@ -14,6 +14,8 @@ from time import perf_counter
 import numpy as np
 
 from ...contracts.contigs import AnalysisContigs
+from ...contracts.roles import require_schema
+from ...science.discovery.blocks import partition_blocks
 from ...science.discovery.run import block_bin_reset, block_evidence, block_intervals
 from ...science.observation.estimate import rate_grid, refined_maximum, two_level_rate
 from ...science.observation.pilot import pilot_block_indices
@@ -26,18 +28,40 @@ from . import records
 STAGES = ("observation_fits", "observation")
 
 
-def pilot_counts(store, manifest, observation) -> dict[str, int]:
-    """The pilot's block count of every analysed contig: its share of the contig's blocks, at least the contig
-    minimum, with the run's minimum and maximum spread over contigs in proportion to their blocks (every block when
-    a contig has fewer)."""
+def _contig_block_spans(store, manifest, contig: str, discovery, genetic_map) -> np.ndarray:
+    """Partition one contig's discovery blocks on ``genetic_map`` using selective evidence reads (no GL I/O)."""
     from ..evidence import records as evidence_records
 
+    request = evidence_records.expected(store, manifest, product="evidence", contig=contig)
+    saved = read_items(
+        store.contig(contig),
+        evidence_records.EVIDENCE,
+        request.identity,
+        ("schema", "positions", "discovery_sites", "site_information"),
+    )
+    if saved is None:
+        return np.empty((0, 2), dtype=np.int64)
+    require_schema(saved.payload, evidence_records.SCHEMA)
+    return partition_blocks(
+        saved.payload["positions"],
+        genetic_map,
+        saved.payload["site_information"],
+        saved.payload["discovery_sites"],
+        discovery.blocks,
+    )
+
+
+def pilot_counts(store, manifest, observation, maps, *, discovery=None) -> dict[str, int]:
+    """The pilot's block count of every analysed contig: its share of the contig's configured-map blocks, at least
+    the contig minimum, with the run's minimum and maximum spread over contigs in proportion to their blocks (every
+    block when a contig has fewer)."""
+    if discovery is None:
+        discovery, _ = records.parameters(manifest)
     contigs = tuple(AnalysisContigs.from_manifest(manifest).included)
-    blocks = {}
-    for c in contigs:
-        request = evidence_records.expected(store, manifest, product="evidence", contig=c)
-        saved = read_items(store.contig(c), evidence_records.EVIDENCE, request.identity, ("block_spans",))
-        blocks[c] = 0 if saved is None else int(np.asarray(saved.payload["block_spans"]).shape[0])
+    blocks = {
+        c: int(_contig_block_spans(store, manifest, c, discovery, maps.for_contig(c)).shape[0])
+        for c in contigs
+    }
     total = max(sum(blocks.values()), 1)
     counts = {}
     for c, n in blocks.items():
@@ -172,13 +196,20 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
     if resume(store.contig(contig), request.key, request.identity) is not None:
         return request.identity
     discovery, observation = records.parameters(manifest)
-    count = pilot_counts(store, manifest, observation)[contig]
-    # The pilot runs before relatedness: it prices a switch between bins on the configured map (with no map file,
-    # the fallback rate), whose digest its identities bind (records._identities). Discovery itself reads the working
-    # map; the cost depends on the rate through its logarithm.
+    count = pilot_counts(store, manifest, observation, maps, discovery=discovery)[contig]
+    # The pilot runs before relatedness: it partitions blocks and prices switches between bins on the configured map
+    # (with no map file, the fallback rate), whose digests its identities bind (records._identities). Discovery itself
+    # reads the working map after relatedness.
     genetic_map = maps.for_contig(contig)
     founder = required_product(reader, evidence_records, "evidence", contig).founder_view()
-    chosen = pilot_block_indices(contig, len(founder.block_spans), count)
+    block_spans = partition_blocks(
+        founder.positions,
+        genetic_map,
+        founder.site_information,
+        founder.discovery_sites,
+        discovery.blocks,
+    )
+    chosen = pilot_block_indices(contig, len(block_spans), count)
     tasks = tuple(
         Task(
             TaskKey("observation_fits", "fit", contig, f"{int(index):06d}"),
@@ -188,7 +219,17 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
             resources=ResourceRequest(1, max(1, cores)),
             thread_argument="threads",
         )
-        for index, block in ((index, block_evidence(founder, int(index))) for index in chosen)
+        for index, block in (
+            (
+                index,
+                block_evidence(
+                    founder,
+                    int(index),
+                    span=(int(block_spans[int(index), 0]), int(block_spans[int(index), 1])),
+                ),
+            )
+            for index in chosen
+        )
     )
     gather = Task(
         TaskKey("observation_fits", "gather", contig),

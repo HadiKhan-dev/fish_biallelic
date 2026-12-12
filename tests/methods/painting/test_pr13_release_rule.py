@@ -28,7 +28,8 @@ def _states():
     inference[4, 10:] = inference[0, 10:]
     states = build_states(np.arange(20) + 1, inference, np.ones(20, dtype=bool))
     assert states.classes == ((0,), (1, 2), (3,), (4,))
-    bins = build_bins(states.positions, 10, 20)
+    bins = build_bins(states.positions, B.genetic_map(),
+                      B.config(max_bin_sites=10, reference_window_max_sites=20, reference_window_min_sites=1))
     keys = local_allele_keys(states.named_alleles, bins)
     assert keys[1, 3] == 0 and keys[0, 3] == 3
     return states, keys
@@ -131,7 +132,8 @@ def test_member_sets():
 
 def test_direct_support_reference(rng):
     states, _ = _states()
-    bins = build_bins(states.positions, 10, 20)
+    bins = build_bins(states.positions, B.genetic_map(),
+                      B.config(max_bin_sites=10, reference_window_max_sites=20, reference_window_min_sites=1))
     paths = rng.integers(0, states.n_states, size=(4, 2, bins.n_bins)).astype(np.int32)
     informative = rng.random((4, states.n_sites)) < 0.3
     support = hmm.direct_support(paths, states.named_alleles, informative, bins.starts, bins.stops,
@@ -148,7 +150,8 @@ def test_released_component_keeps_the_rule_and_zeroes_ineligible_switches():
     case = B.simulated_component(31, n_founders=3, n_samples=6, n_sites=120, depth=2.0, switches=2)
     observed = case.observed.copy()
     observed[5] = False  # a sample without evidence
-    config = B.config(snps_per_bin=10, reference_snps_per_bin=20)
+    config = B.config(max_bin_morgans=0.005, max_bin_sites=10, reference_window_morgans=0.01,
+                      reference_window_max_sites=20, reference_window_min_sites=1)
     model = B.fitted_model(case, config, observed=observed)
     decoding = decode_component(case.panel, case.likelihoods, observed, case.evidence_sites, config, B.genetic_map(),
                                 model=model, robustness_epsilon=0.01, site_correlation=0.1, batch_samples=6,

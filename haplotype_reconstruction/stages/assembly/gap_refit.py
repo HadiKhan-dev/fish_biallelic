@@ -26,6 +26,7 @@ from haplotype_reconstruction.contracts.observations import PairArray, gather_ob
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel
 from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.engine.records import record_diagnostic
+from haplotype_reconstruction.science.assembly.alleles.cavity import endpoint_midpoint_intervals
 from haplotype_reconstruction.science.assembly.alleles.gap_refit import (
     component_multiplicity,
     gap_refit_component,
@@ -98,8 +99,8 @@ def open_gap_evidence(source: GapRefitSource) -> GapEvidence:
 
 def _component_arrays(
     component: FounderComponent, panels: Sequence[PreparedPanel]
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Assemble ``(h_inf, h_rel, kept, starts, stops, positions, centers)`` for one component."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Assemble ``(h_inf, h_rel, kept, starts, stops, positions)`` for one component."""
     rows = np.asarray(component.rows, dtype=np.int64)
     founders, blocks = rows.shape
     lengths = [int(panel.sites) for panel in panels]
@@ -116,19 +117,17 @@ def _component_arrays(
     h_rel = np.full((founders, total_sites), -1, dtype=np.int8)
     kept = np.zeros(total_sites, dtype=np.bool_)
     positions = np.empty(total_sites, dtype=np.int64)
-    centers = np.empty(blocks, dtype=np.float64)
     for b, panel in enumerate(panels):
         lo, hi = int(starts[b]), int(stops[b])
         pos = np.asarray(panel.positions, dtype=np.int64)
         positions[lo:hi] = pos
-        centers[b] = float(np.mean(pos))
         kept[lo:hi] = np.asarray(panel.kept, dtype=np.bool_)
         inf = np.asarray(panel.inference, dtype=np.int8)
         rel = np.asarray(panel.released, dtype=np.int8)
         col = rows[:, b]
         h_inf[:, lo:hi] = inf[col]
         h_rel[:, lo:hi] = rel[col]
-    return h_inf, h_rel, kept, starts, stops, positions, centers
+    return h_inf, h_rel, kept, starts, stops, positions
 
 
 def _row_multiset(panel: np.ndarray) -> list[bytes]:
@@ -541,7 +540,7 @@ def gap_refit_components(
             continue
 
         panels = current_prepared[component.start : component.stop]
-        h_inf, h_rel, kept, starts, stops, positions, centers = _component_arrays(component, panels)
+        h_inf, h_rel, kept, starts, stops, positions = _component_arrays(component, panels)
         cols = np.searchsorted(ev_pos, positions)
         if np.any(cols >= len(ev_pos)) or not np.array_equal(ev_pos[np.minimum(cols, len(ev_pos) - 1)], positions):
             raise InvariantError("gap refit component sites are missing from the founder evidence record")
@@ -572,7 +571,12 @@ def gap_refit_components(
         law = np.ascontiguousarray(cohort_law(raw_coh, gl.shape[:2]), dtype=np.float64)
         if gap_ev.outlier_rate > 0.0 or gap_ev.allele_misread > 0.0:
             gl = mix_likelihoods(gl, background_likelihoods(gl, law), gap_ev.outlier_rate, gap_ev.allele_misread)
-        intervals_morgans = np.asarray(genetic_map.interval_morgans(centers[:-1], centers[1:]), dtype=np.float64)
+        site_morgans = (
+            np.asarray(genetic_map.interval_morgans(positions[0], positions), dtype=np.float64)
+            if len(positions)
+            else np.empty(0, dtype=np.float64)
+        )
+        intervals_morgans = endpoint_midpoint_intervals(site_morgans, starts, stops)
 
         scope = nullcontext() if team is None else team.scope(max(1, min(int(team.cores), int(gl.shape[0]))))
         with scope:
@@ -591,6 +595,7 @@ def gap_refit_components(
                 parameters,
                 reverse=reverse,
                 search_alleles_reversed=gap_ev.search_alleles_reversed,
+                site_morgans=site_morgans,
             )
 
         n_unm = int(np.count_nonzero(result.unmasked))

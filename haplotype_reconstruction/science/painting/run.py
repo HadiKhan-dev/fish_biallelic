@@ -134,7 +134,9 @@ def _raw_batches(states, bins, likelihoods, observed, sites, config, size, emiss
                 bins.starts,
                 bins.stops,
                 config,
-                robustness_epsilon=robustness_epsilon, site_correlation=site_correlation,
+                robustness_epsilon=robustness_epsilon,
+                site_correlation=site_correlation,
+                window_index=bins.window_index,
             )
             eligible = np.any(informative, axis=1)
             yield raw, eligible, start, stop, informative, batch_observed
@@ -181,7 +183,7 @@ def component_model(
     ``fit_workspace_bytes`` limits the forward history when coalescing compiled actions."""
     n_samples = likelihoods.shape[0]
     states = build_states(panel.positions, panel.inference, panel.kept, panel.cohort_alt)
-    bins = build_bins(states.positions, config.snps_per_bin, config.reference_snps_per_bin)
+    bins = build_bins(states.positions, genetic_map, config)
     if bins.n_bins == 0:
         return None
     sites = evidence_sites[states.site_indices]
@@ -387,10 +389,10 @@ def _held_out_overrides(states, decoding, labels):
     return cells, rows, routes
 
 
-def decoding_grid(panel, config):
+def decoding_grid(panel, config, genetic_map, *, reference_only: bool | None = None):
     """Construct the component's state and bin axes before decoding."""
     states = build_states(panel.positions, panel.inference, panel.kept, panel.cohort_alt)
-    bins = build_bins(states.positions, config.snps_per_bin, config.reference_snps_per_bin)
+    bins = build_bins(states.positions, genetic_map, config, reference_only=reference_only)
     if states.n_states > MAXIMUM_MASK_STATES:
         raise InvariantError(f"painting interval masks require S <= {MAXIMUM_MASK_STATES}; got {states.n_states}")
     return states, bins
@@ -477,8 +479,7 @@ def decode_batch(raw, batch_eligible, batch_observed, informative, states, bins,
             from .read_inputs import design_weights
 
             mixed, seen = genotype_rows
-            group = max(1, int(config.reference_snps_per_bin) // int(config.snps_per_bin))
-            weight = design_weights(informative, bins.starts, float(chain_model.site_correlation), group)
+            weight = design_weights(informative, bins.starts, float(chain_model.site_correlation), bins.window_index)
             alt = np.vstack((states.alt_probability(), states.background_frequency[None, :]))
             request = request + ((alt, mixed, weight, np.asarray(seen, dtype=bool) & np.asarray(informative, dtype=bool),
                                   np.asarray(bins.starts, dtype=np.int64), np.asarray(bins.stops, dtype=np.int64)),)

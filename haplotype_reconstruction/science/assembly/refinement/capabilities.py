@@ -16,6 +16,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
+from haplotype_reconstruction.contracts.panels import PreparedPanel
 
 _T = TypeVar("_T")
 _R = TypeVar("_R")
@@ -86,6 +87,7 @@ class ComponentWorkspaceView(Protocol):
     and published under a lock. A window view has the evidence lease's lifetime.
     """
 
+    panels: Sequence[PreparedPanel]
     leaves: Sequence[NDArray[np.int16]]
     offsets: NDArray[np.int64]
     evidence: NDArray[np.float32]
@@ -93,6 +95,8 @@ class ComponentWorkspaceView(Protocol):
     partial: NDArray[np.bool_]
     hazards: NDArray[np.float64]
     emissions: Sequence[NDArray[np.float64]]
+    bin_counts: NDArray[np.int64]
+    bin_centers_morgans: NDArray[np.float64]
     count_samples: NDArray[np.int64] | None
     samples: int
     bin_size: int

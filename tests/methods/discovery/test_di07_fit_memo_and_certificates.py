@@ -30,7 +30,7 @@ def _usage_tie_data():
     strong2 = [0.001, 0.001, 0.998]
     gl = np.array([[weak1, strong0], [weak1, strong2], [strong1, strong1]], dtype=np.float64)
     obs = np.ones((3, 2), dtype=bool)
-    model = FixedKModelParameters(snps_per_bin=10)
+    model = FixedKModelParameters()
     h0 = np.array([[0, 0], [0, 1]], dtype=np.int64)
     return gl, obs, model, h0
 
@@ -40,7 +40,7 @@ def _usage_tie_data():
 def test_frontier_batching_matches_scalar_fits_in_fresh_workspaces(seed, schedule_reverse):
     rng = np.random.default_rng(50 + seed)
     likelihoods, observed = B.random_likelihoods(rng, 18, 15, missing=0.15)
-    model = FixedKModelParameters(snps_per_bin=5)
+    model = FixedKModelParameters(pattern_chunk_sites=5)
     starts = [B.distinct_rows(rng, 3, 15) for _ in range(10)]
 
     batched_ws = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET)
@@ -64,7 +64,7 @@ def test_frontier_batching_matches_scalar_fits_in_fresh_workspaces(seed, schedul
 
 def test_evicted_transitions_and_fits_recompute_identically(rng):
     likelihoods, observed = B.random_likelihoods(rng, 12, 10, missing=0.1)
-    model = FixedKModelParameters(snps_per_bin=4)
+    model = FixedKModelParameters(pattern_chunk_sites=4)
     starts = [B.distinct_rows(rng, 2, 10) for _ in range(6)]
 
     ws = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET)

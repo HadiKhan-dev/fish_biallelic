@@ -3,20 +3,19 @@
 Biological consumers fit complete families of the two consistent usage-tie schedules.
 The second schedule is run only if the first encounters a positive-usage tie. A(H) and
 untied H transitions are shared; tied H transitions, full fits and fixed-point proofs
-are schedule-specific. A scalar fit of an ordered panel H0 is the trajectory H0 -> H1 = H(A(H0)) -> ... of the A step
-(assign.py) and the H step (update.py). It stops at a fixed point (an H step that changes
-nothing: the fit's assignments are then A of the final panel), when the trajectory enters a
-cycle (it then returns the cycle's lowest-NLL state, unconverged) or after ``max_iterations``
-steps (the assignments are then recomputed for the last panel). A fit result is the tuple
-``(H, A, per_sample_cost, unknown_slots, iterations, nll, tie_offsets, tie_states)``.
-Arrays are read-only; the last two arrays compactly store multi-state evidence membership.
-An unconverged fit reports ``iterations = max_iterations``.
+are schedule-specific. A scalar fit of an ordered panel H0 is the trajectory H0 -> H1 = H(A(H0)) -> ...
+of the switch-aware Option 4B + H4 A step (assign.py) and RLE H step (update.py). It stops at a
+fixed point (an H step that changes nothing: the fit's assignments are then A of the final panel),
+when the trajectory enters a cycle (it then returns the cycle's lowest-NLL state, unconverged) or
+after ``max_iterations`` steps (the assignments are then recomputed for the last panel). A fit
+result is the tuple ``(H, A, per_sample_cost, unknown_slots, iterations, nll, tie_offsets,
+tie_states, bin_assignments)``. Arrays are read-only.
 
 The map is deterministic, so every state's transition A(H), H(A(H)) is memoised in the block's
 workspace and all starts of a batch advance together as a frontier: equal states are evaluated
-once, a frontier of several uncached states runs one batched kernel (emissions shared across
-the frontier's rows and row pairs, sample tiles in parallel), a single uncached state runs the
-internally parallel A and H steps. Results never depend on batch composition or threads.
+once, a frontier of several uncached states populates Option 4B chunk slots once and evaluates
+panels in parallel, and a single uncached state runs the internally parallel A and H steps.
+Results never depend on batch composition or threads.
 """
 
 from __future__ import annotations
@@ -33,10 +32,11 @@ from ....core.concurrency import ThreadSource
 from ....core.errors import InvariantError
 from ....core.kernels import kernel
 from ....core.ties import BlockQuanta
+from ...shared.misfit import start_copy_mass
 from ..panel import (
+    BinAssignments,
     FitResult,
     FixedKSolution,
-    assignment_tie_mask,
     canonical_solution,
     compact_ties,
     deduplicate,
@@ -44,27 +44,24 @@ from ..panel import (
     panel_key,
     unique_rows,
 )
-from ...shared.misfit import start_copy_mass
 from ..parameters import FixedKModelParameters
-from .assign import assign, haplotype_patterns, meet_pairs, pair_indices
-from .update import (
-    _fractional_usage_commutes,
-    _singleton_usage_commutes,
-    founder_buckets,
-    fractional_buckets,
-    fractional_sweep_one_thread,
-    sweep_one_thread,
-    update_founders,
-    usage_order,
+from .assign import (
+    _EMPTY_SLOTS,
+    _EMPTY_TABLE,
+    _assign_sample_rle,
+    _build_bin_assignments,
+    _compact_parallel_rle,
+    _emission_mode,
+    assign,
+    assign_from_slots,
+    chunk_patterns,
+    pair_indices,
 )
+from .update import rle_fractional_step, rle_singleton_step, update_founders
 from .workspace import FixedKWorkspace
 
-# Shared-emission workspace per numerical worker of the batched frontier kernel, and its
-# sample-tile width; a frontier whose tile would not fit is split (identical results).
-_FRONTIER_TILE_BYTES = 8 * 1024 * 1024
-_FRONTIER_TILE_SAMPLES = 16
-# Dense membership exists only during a transition; cached records keep sparse multi-state IDs.
-_FRONTIER_MEMBERSHIP_BYTES = 32 * 1024 * 1024
+# Transient frontier buffer ceiling; larger batches split cleanly with identical results.
+_FRONTIER_BUFFER_BYTES = 32 * 1024 * 1024
 
 
 def _readonly(*arrays):
@@ -72,24 +69,49 @@ def _readonly(*arrays):
         array.setflags(write=False)
 
 
-def _assignment_record(assignments, cost, unknown_slots, mask):
-    """Immutable A(H) record: (assignments, per-sample cost, unknown slots, total NLL)."""
+def _assignment_record(assignments, cost, unknown_slots, mask, bin_assignments: BinAssignments | None = None):
+    """Immutable A(H) record: (assignments, per-sample cost, unknown slots, total NLL, tie_offsets, tie_states, bin_assignments)."""
     _readonly(assignments, cost, unknown_slots)
-    # The exactly rounded total is independent of sample order and summation layout.
     offsets, states = compact_ties(mask)
-    return (assignments, cost, unknown_slots, math.fsum(cost.tolist()), offsets, states)
+    return (assignments, cost, unknown_slots, math.fsum(cost.tolist()), offsets, states, bin_assignments)
 
 
 def _fit_result(haplotypes, record, iterations):
-    """A fit result tuple from an ordered panel (taken over: made read-only) and its
-    assignment record."""
+    """A fit result tuple from an ordered panel (taken over: made read-only) and its assignment record."""
     haplotypes.setflags(write=False)
-    return (haplotypes, record[0], record[1], record[2], int(iterations), record[3], record[4], record[5])
+    return (
+        haplotypes,
+        record[0],
+        record[1],
+        record[2],
+        int(iterations),
+        record[3],
+        record[4],
+        record[5],
+        record[6],
+    )
+
+
+def _same_rle_assignments(current_record, previous_state) -> bool:
+    if previous_state is None:
+        return False
+    rle = current_record[6]
+    prev_rle = previous_state[1]
+    if rle is not None and prev_rle is not None:
+        return bool(
+            np.array_equal(rle.seg_offsets, prev_rle.seg_offsets)
+            and np.array_equal(rle.seg_bstop, prev_rle.seg_bstop)
+            and np.array_equal(rle.seg_a, prev_rle.seg_a)
+            and np.array_equal(rle.seg_b, prev_rle.seg_b)
+            and np.array_equal(rle.tie_offsets, prev_rle.tie_offsets)
+            and np.array_equal(rle.tie_states, prev_rle.tie_states)
+        )
+    return bool(np.array_equal(current_record[0], previous_state[0]))
 
 
 def _assignment_scalar(workspace, haplotypes, key):
     workspace.fit_schedule_counts["a_evaluations"] += 1
-    record = _assignment_record(*assign(workspace, haplotypes, with_ties=True))
+    record = _assignment_record(*assign(workspace, haplotypes, with_ties=True, with_bins=True))
     workspace.remember_assignment(key, record)
     return record
 
@@ -100,10 +122,15 @@ def _transition_scalar(workspace, haplotypes, key, schedule_reverse=False):
         record = _assignment_scalar(workspace, haplotypes, key)
     else:
         workspace.fit_schedule_counts["a_reuses_for_h"] += 1
-    mask = assignment_tie_mask(record[0], len(haplotypes), record[4], record[5])
     following = np.array(haplotypes, dtype=np.int64, order="C", copy=True)
     changes, tied, commuting = update_founders(
-        workspace, following, record[0], mask, schedule_reverse=schedule_reverse, with_transition_certificate=True
+        workspace,
+        following,
+        record[0],
+        None,
+        bin_assignments=record[6],
+        schedule_reverse=schedule_reverse,
+        with_transition_certificate=True,
     )
     workspace.fit_schedule_counts["h_sweeps"] += 1
     workspace.fit_schedule_counts["tied_h_sweeps"] += int(tied)
@@ -118,11 +145,7 @@ def _transition_scalar(workspace, haplotypes, key, schedule_reverse=False):
 # Batched transitions of a frontier of distinct ordered panels (same K).
 # ---------------------------------------------------------------------------------------------
 def _distinct_byte_rows(rows):
-    """(first index, inverse) of the distinct rows of a 2-D uint8 matrix, the distinct rows in
-    lexicographic byte order: ``np.unique`` of the rows viewed as one ``np.void`` each (stable:
-    first occurrence), by one stable lexsort. numpy 2.4 keeps memory for every void/structured
-    dtype instance it sorts (~10 KB per fresh ``np.dtype((np.void, n))``), which a per-call view
-    leaked in long-lived discovery workers."""
+    """(first index, inverse) of distinct rows of a 2-D uint8 matrix via one stable lexsort."""
     n, width = rows.shape
     if width == 0:
         return np.zeros(min(n, 1), dtype=np.intp), np.zeros(n, dtype=np.intp)
@@ -135,246 +158,251 @@ def _distinct_byte_rows(rows):
     return order[new], inverse
 
 
-def _frontier_layout(batch, first, second):
-    """Distinct rows of the batch, distinct (row, row) pairs, and per panel the shared index of
-    each of its row-pair states (row-major) and row-unknown states."""
-    b, k, length = batch.shape
+def _batch_chunk_slots(workspace: FixedKWorkspace, batch: np.ndarray, first: np.ndarray, second: np.ndarray):
+    """Populate Option 4B chunk tables once for a batch of panels and return per-panel slots."""
+    b_count, k, length = batch.shape
+    if workspace.all_unit:
+        empty = np.zeros((b_count, 1, 1), dtype=np.int32)
+        return empty, empty
     packed = np.packbits(batch, axis=2, bitorder="little")
-    row_first, row_inverse = _distinct_byte_rows(packed.reshape(b * k, -1))
-    row_inverse = row_inverse.reshape(b, k)
+    row_first, row_inverse = _distinct_byte_rows(packed.reshape(b_count * k, -1))
+    row_inverse = row_inverse.reshape(b_count, k)
+    distinct_rows = np.ascontiguousarray(batch.reshape(b_count * k, length)[row_first], dtype=np.int64)
+    empty_idx = np.zeros(0, dtype=np.int64)
+    row_pat_distinct, _ = chunk_patterns(
+        distinct_rows, empty_idx, empty_idx, workspace.chunk_starts, workspace.chunk_stops
+    )
+    tables = workspace.patterns
+    distinct_row_slots = tables.slots(row_pat_distinct)
+    all_row_slots = np.ascontiguousarray(distinct_row_slots[row_inverse], dtype=np.int32)
+
     n_rows = len(row_first)
     pair_keys = row_inverse[:, first] * n_rows + row_inverse[:, second]
     unique_pairs, pair_inverse = np.unique(pair_keys, return_inverse=True)
-    n_pairs = len(unique_pairs)
-    state_indices = np.empty((b, len(first) + k), dtype=np.int64)
-    state_indices[:, : len(first)] = pair_inverse.reshape(b, -1)
-    state_indices[:, len(first) :] = row_inverse + n_pairs
-    rows = np.ascontiguousarray(batch.reshape(b * k, length)[row_first])
-    return rows, unique_pairs // n_rows, unique_pairs % n_rows, state_indices
+    pair_i = unique_pairs // n_rows
+    pair_j = unique_pairs % n_rows
+    distinct_pair_pat = np.ascontiguousarray(row_pat_distinct[pair_i] & row_pat_distinct[pair_j], dtype=np.uint8)
+    distinct_pair_slots = tables.slots(distinct_pair_pat)
+    all_pair_slots = np.ascontiguousarray(
+        distinct_pair_slots[pair_inverse].reshape(b_count, len(first), workspace.n_chunks), dtype=np.int32
+    )
+    return all_row_slots, all_pair_slots
 
 
 @kernel(
-    overloads=(
+    overloads=tuple(
         (
+            numba.int64,
+            numba.types.Array(numba.float64, 3, "C", readonly=True),
+            numba.types.Array(numba.float64, 3, "C", readonly=True),
             numba.types.Array(numba.float64, 2, "C", readonly=True),
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
             numba.types.Array(numba.float64, 2, "C", readonly=True),
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
             numba.types.Array(numba.float64, 2, "C", readonly=True),
+            numba.types.Array(numba.float64, 2, "C", readonly=tab_ro),
+            numba.types.Array(numba.float64, 2, "C", readonly=tab_ro),
+            numba.types.Array(numba.float64, 2, "C", readonly=tab_ro),
+            numba.types.Array(numba.int32, 3, "C", readonly=False),
+            numba.types.Array(numba.int32, 3, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 3, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.types.Array(numba.float64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.float64,
             numba.float64,
             numba.int64,
-            numba.int64,
-            numba.int64,
             numba.float64,
-        ),
+            numba.types.Array(numba.boolean, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 2, "C", readonly=True),
+        )
+        for tab_ro in (False,)
     ),
     cache=True,
     parallel=True,
     nogil=True,
 )
-def _assign_frontier(
+def _assign_frontier_parallel(
+    em_mode,
+    log_probs,
+    unknown_cost_by_sample,
     c0b,
-    diff1_table,
-    w_table,
     kw_cb,
-    kw_diff_table,
-    ww_bin_emissions,
-    ww_total_cost,
-    row_slots,
-    pair_i,
-    pair_j,
-    pair_slots,
-    state_indices,
+    ww_b,
+    d_tab,
+    w_tab,
+    k_tab,
+    all_row_slots,
+    all_pair_slots,
+    bin_starts,
+    bin_stops,
+    bin_cstart,
+    bin_cstop,
+    batch,
     first,
     second,
-    penalty,
+    penalties,
     unknown_entry,
     k,
-    n_bins,
-    tile_width,
     tie,
+    uninformative,
+    obs_bin_counts,
 ):
-    """A step of every panel of a frontier, sharing the emissions of distinct rows and row
-    pairs within sample tiles; per panel the state order, argmin tie rule and Viterbi are those
-    of the single-panel A step (identical values)."""
+    """Panel-parallel Option 4B + H4 A-step (one scratch slab per panel, bit-identical to scalar)."""
+    b_count = batch.shape[0]
     n = c0b.shape[0]
-    b_count = state_indices.shape[0]
-    n_pairs = pair_i.shape[0]
-    n_rows = row_slots.shape[0]
-    n_shared = n_pairs + n_rows
-    n_rr = first.shape[0]
-    n_states = n_rr + k + 1
+    n_bins = c0b.shape[1]
+    n_pairs = len(first)
+    n_states = n_pairs + k + 1
+    b_alloc = max(1, n_bins)
+    k_alloc = max(1, k)
+
+    min_pen = np.inf
+    for e in range(len(penalties)):
+        if penalties[e] < min_pen:
+            min_pen = penalties[e]
+
     assignments = np.empty((b_count, n, 2), dtype=np.int64)
-    cost = np.empty((b_count, n), dtype=np.float64)
+    per_sample_cost = np.zeros((b_count, n), dtype=np.float64)
     unknown_slots = np.empty((b_count, n), dtype=np.int64)
-    mask = np.zeros((b_count, n, n_states), dtype=np.uint8)
-    for tile in prange((n + tile_width - 1) // tile_width):
-        start_sample = tile * tile_width
-        width = min(tile_width, n - start_sample)
-        emissions = np.empty((n_shared, n_bins, width), dtype=np.float64)
-        totals = np.zeros((n_shared, width), dtype=np.float64)
-        for p in range(n_pairs):
-            i = pair_i[p]
-            j = pair_j[p]
-            for b in range(n_bins):
-                si = row_slots[i, b]
-                sj = row_slots[j, b]
-                sij = pair_slots[p, b]
-                for t in range(width):
-                    s = start_sample + t
-                    e = c0b[s, b] + diff1_table[b, si, s] + diff1_table[b, sj, s] + w_table[b, sij, s]
-                    emissions[p, b, t] = e
-                    totals[p, t] += e
-        for row in range(n_rows):
-            state = n_pairs + row
-            for b in range(n_bins):
-                slot = row_slots[row, b]
-                for t in range(width):
-                    s = start_sample + t
-                    e = kw_cb[s, b] + kw_diff_table[b, slot, s]
-                    if b == 0:
-                        e -= unknown_entry  # the unknown copy's prior odds against a row, where the state begins
-                    emissions[state, b, t] = e
-                    totals[state, t] += e
-        alpha = np.empty((n_states, width), dtype=np.float64)
-        best_cost = np.empty(width, dtype=np.float64)
-        best_state = np.empty(width, dtype=np.int64)
-        best_previous = np.empty(width, dtype=np.float64)
-        # the previous bin's best score by the source's number of unknown copies (0, 1, 2): entering a state pays
-        # the odds of the unknown copies it holds beyond its source's (a continuing unknown copy pays nothing again)
-        best_group = np.empty((3, width), dtype=np.float64)
-        enter_group = np.empty((3, width), dtype=np.float64)
-        for panel in range(b_count):
-            for t in range(width):
-                best_cost[t] = np.inf
-                best_state[t] = 0
-                best_previous[t] = -np.inf
-            for state in range(n_states - 1):
-                shared = state_indices[panel, state]
-                for t in range(width):
-                    candidate = -totals[shared, t]
-                    if candidate < best_cost[t]:
-                        best_cost[t] = candidate
-                    value = emissions[shared, 0, t]
-                    alpha[state, t] = value
-                    if value > best_previous[t]:
-                        best_previous[t] = value
-            for t in range(width):
-                best_group[0, t] = -np.inf
-                best_group[1, t] = -np.inf
-                best_group[2, t] = -np.inf
-            for state in range(n_states - 1):
-                group = 0 if state < n_rr else 1
-                for t in range(width):
-                    if alpha[state, t] > best_group[group, t]:
-                        best_group[group, t] = alpha[state, t]
-            for t in range(width):
-                s = start_sample + t
-                if ww_total_cost[s] + 2.0 * unknown_entry < best_cost[t]:
-                    best_cost[t] = ww_total_cost[s] + 2.0 * unknown_entry
-                value = ww_bin_emissions[s, 0] - 2.0 * unknown_entry
-                alpha[n_states - 1, t] = value
-                best_group[2, t] = value
-                if value > best_previous[t]:
-                    best_previous[t] = value
-                threshold = best_cost[t] + tie
-                m0 = k
-                m1 = k
-                category_won = 2
-                for category in range(2):
-                    lo = 0 if category == 0 else n_rr
-                    hi = n_rr if category == 0 else n_states - 1
-                    tied = 0
-                    for st in range(lo, hi):
-                        if -totals[state_indices[panel, st], t] <= threshold:
-                            mask[panel, s, st] = 1
-                            if st < n_rr:
-                                c = first[st]
-                                d = second[st]
-                            else:
-                                c = st - n_rr
-                                d = k
-                            if tied == 0:
-                                m0 = c
-                                m1 = d
-                            else:
-                                m0, m1 = meet_pairs(m0, m1, c, d, k)
-                            tied += 1
-                    if tied > 0:
-                        category_won = category
-                        break
-                if category_won == 2:
-                    mask[panel, s, n_states - 1] = 1
-                assignments[panel, s, 0] = m0
-                assignments[panel, s, 1] = m1
-                unknown_slots[panel, s] = category_won
-            # Carry each bin's maximum as the alpha values are updated.
-            for b in range(1, n_bins):
-                for t in range(width):
-                    b0, b1, b2 = best_group[0, t], best_group[1, t], best_group[2, t]
-                    enter_group[0, t] = max(b0, max(b1, b2)) - penalty
-                    enter_group[1, t] = max(b0 - unknown_entry, max(b1, b2)) - penalty
-                    enter_group[2, t] = max(b0 - 2.0 * unknown_entry, max(b1 - unknown_entry, b2)) - penalty
-                    best_previous[t] = -np.inf
-                    best_group[0, t] = -np.inf
-                    best_group[1, t] = -np.inf
-                    best_group[2, t] = -np.inf
-                for state in range(n_states - 1):
-                    shared = state_indices[panel, state]
-                    group = 0 if state < n_rr else 1
-                    for t in range(width):
-                        stay = alpha[state, t]
-                        e = emissions[shared, b, t]
-                        enter = enter_group[group, t]
-                        if stay > enter:
-                            value = stay + e
-                        else:
-                            value = enter + e
-                        alpha[state, t] = value
-                        if value > best_group[group, t]:
-                            best_group[group, t] = value
-                        if value > best_previous[t]:
-                            best_previous[t] = value
-                for t in range(width):
-                    stay = alpha[n_states - 1, t]
-                    e = ww_bin_emissions[start_sample + t, b]
-                    enter = enter_group[2, t]
-                    if stay > enter:
-                        value = stay + e
-                    else:
-                        value = enter + e
-                    alpha[n_states - 1, t] = value
-                    best_group[2, t] = value
-                    if value > best_previous[t]:
-                        best_previous[t] = value
-            for t in range(width):
-                cost[panel, start_sample + t] = -best_previous[t]
-    return assignments, cost, unknown_slots, mask
+    unknown_float = np.zeros((b_count, n), dtype=np.float64)
+    summary_mask = np.zeros((b_count, n, n_states), dtype=np.uint8)
+
+    p_bstart = np.empty((b_count, n, b_alloc), dtype=np.int32)
+    p_bstop = np.empty((b_count, n, b_alloc), dtype=np.int32)
+    p_a = np.empty((b_count, n, b_alloc), dtype=np.int16)
+    p_b = np.empty((b_count, n, b_alloc), dtype=np.int16)
+    p_cat = np.empty((b_count, n, b_alloc), dtype=np.int8)
+    p_n_ties = np.empty((b_count, n, b_alloc), dtype=np.int32)
+    p_n_segs = np.empty((b_count, n), dtype=np.int32)
+    p_multi_tied = np.zeros((b_count, n), dtype=np.bool_)
+    p_thr = np.zeros((b_count, n), dtype=np.float64)
+    cert_hits = 0
+    active_cnt = 0
+
+    for panel in prange(b_count):
+        f_d1 = np.empty((k_alloc, b_alloc), dtype=np.float64)
+        em = np.empty((n_states, b_alloc), dtype=np.float64)
+        const_tot = np.empty(n_states, dtype=np.float64)
+        state_cost = np.empty(n_states, dtype=np.float64)
+        bin_cost = np.empty(n_states, dtype=np.float64)
+        alpha = np.empty((n_states, b_alloc), dtype=np.float64)
+        beta = np.empty((n_states, b_alloc), dtype=np.float64)
+        best_wk = np.empty(k_alloc, dtype=np.float64)
+        best_ku = np.empty(k_alloc, dtype=np.float64)
+        g_buf = np.empty(n_states, dtype=np.float64)
+        g_wk = np.empty(k_alloc, dtype=np.float64)
+        g_ku = np.empty(k_alloc, dtype=np.float64)
+        cur_ties = np.empty(n_states, dtype=np.int32)
+        prev_ties = np.empty(n_states, dtype=np.int32)
+        panel_hits = 0
+        panel_act = 0
+        for s in range(n):
+            n_segs, ch, act, multi_tied, thr = _assign_sample_rle(
+                s,
+                em_mode,
+                log_probs,
+                unknown_cost_by_sample,
+                c0b,
+                kw_cb,
+                ww_b,
+                d_tab,
+                w_tab,
+                k_tab,
+                all_row_slots[panel],
+                all_pair_slots[panel],
+                bin_starts,
+                bin_stops,
+                bin_cstart,
+                bin_cstop,
+                batch[panel],
+                first,
+                second,
+                penalties,
+                min_pen,
+                unknown_entry,
+                k,
+                tie,
+                uninformative,
+                obs_bin_counts,
+                f_d1,
+                em,
+                const_tot,
+                state_cost,
+                bin_cost,
+                alpha,
+                beta,
+                best_wk,
+                best_ku,
+                g_buf,
+                g_wk,
+                g_ku,
+                cur_ties,
+                prev_ties,
+                assignments[panel],
+                per_sample_cost[panel],
+                unknown_slots[panel],
+                unknown_float[panel],
+                summary_mask[panel],
+                p_bstart[panel, s],
+                p_bstop[panel, s],
+                p_a[panel, s],
+                p_b[panel, s],
+                p_cat[panel, s],
+                p_n_ties[panel, s],
+            )
+            p_n_segs[panel, s] = n_segs
+            p_multi_tied[panel, s] = multi_tied
+            p_thr[panel, s] = thr
+            panel_hits += ch
+            panel_act += act
+        cert_hits += panel_hits
+        active_cnt += panel_act
+
+    return (
+        assignments,
+        per_sample_cost,
+        unknown_slots,
+        summary_mask,
+        unknown_float,
+        p_bstart,
+        p_bstop,
+        p_a,
+        p_b,
+        p_cat,
+        p_n_ties,
+        p_n_segs,
+        p_multi_tied,
+        p_thr,
+        cert_hits,
+        active_cnt,
+    )
 
 
 @kernel(
     overloads=(
         (
             numba.types.Array(numba.int64, 3, "C", readonly=False),
-            numba.types.Array(numba.int64, 3, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.uint8, 3, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 2, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.int32, 1, "C", readonly=False),
+            numba.types.Array(numba.int32, 1, "C", readonly=False),
+            numba.types.Array(numba.int16, 1, "C", readonly=False),
+            numba.types.Array(numba.int16, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.int32, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.int32, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.types.Array(numba.boolean, 1, "C", readonly=True),
             numba.types.Array(numba.float64, 3, "C", readonly=True),
             numba.types.Array(numba.float64, 3, "C", readonly=True),
             numba.float64,
             numba.boolean,
-            numba.types.Array(numba.boolean, 1, "C", readonly=False),
             numba.float64,
         ),
     ),
@@ -382,218 +410,323 @@ def _assign_frontier(
     parallel=True,
     nogil=True,
 )
-def _update_frontier(
+def _update_frontier_rle(
     batch,
-    assignments,
-    unknown_slots,
-    mask,
+    bin_starts,
+    bin_stops,
+    all_seg_offsets,
+    panel_seg_off,
+    all_bstart,
+    all_bstop,
+    all_a,
+    all_b,
+    panel_tie_off_ptr,
+    all_tie_offsets,
+    panel_tie_st_ptr,
+    all_tie_states,
+    first,
+    second,
     uninformative,
     genotype_cost_by_sample,
     unknown_cost_by_sample,
     tie,
     reverse,
-    commuting=None,
-    cost_bound=np.inf,
+    cost_bound,
 ):
-    """Uninformative samples to (U, U), then every panel's one-thread H sweep (parallel over
-    panels)."""
+    """Panel-parallel RLE H sweep reusing the exact single-panel kernels."""
+    b_count = batch.shape[0]
     following = batch.copy()
-    changes = np.empty(batch.shape[0], dtype=np.int64)
-    usage_ties = np.zeros(batch.shape[0], dtype=np.bool_)
-    k = batch.shape[1]
-    for panel in prange(batch.shape[0]):
-        multiple = False
-        for sample in range(assignments.shape[1]):
-            if uninformative[sample]:
-                assignments[panel, sample, 0] = k
-                assignments[panel, sample, 1] = k
-                unknown_slots[panel, sample] = 2
-                mask[panel, sample, :] = 0
-                mask[panel, sample, -1] = 1
-            size = 0
-            for state in range(mask.shape[2]):
-                size += mask[panel, sample, state]
-            if size > 1:
-                multiple = True
-        if multiple:
-            buckets = fractional_buckets(mask[panel], k)
-            order = usage_order(buckets[-1], reverse)
-            for pos in range(1, len(order)):
-                if buckets[-1][order[pos]] == buckets[-1][order[pos - 1]]:
-                    usage_ties[panel] = True
-            if commuting is not None:
-                commuting[panel] = not usage_ties[panel] or _fractional_usage_commutes(
-                    buckets[-1], buckets[0], buckets[5], buckets[6]
-                )
-            changes[panel] = fractional_sweep_one_thread(
+    changes = np.empty(b_count, dtype=np.int64)
+    usage_ties = np.zeros(b_count, dtype=np.bool_)
+    commuting = np.zeros(b_count, dtype=np.bool_)
+    for panel in prange(b_count):
+        s0 = panel_seg_off[panel]
+        s1 = panel_seg_off[panel + 1]
+        ts0 = panel_tie_st_ptr[panel]
+        ts1 = panel_tie_st_ptr[panel + 1]
+        if ts1 == ts0:
+            ch, ut, cm = rle_singleton_step(
                 following[panel],
-                order,
-                buckets[0],
-                buckets[1],
-                buckets[2],
-                buckets[3],
-                buckets[4],
-                buckets[5],
-                buckets[6],
+                bin_starts,
+                bin_stops,
+                all_seg_offsets[panel],
+                all_bstart[s0:s1],
+                all_bstop[s0:s1],
+                all_a[s0:s1],
+                all_b[s0:s1],
+                uninformative,
                 genotype_cost_by_sample,
                 unknown_cost_by_sample,
                 tie,
+                reverse,
+            )
+        else:
+            to0 = panel_tie_off_ptr[panel]
+            to1 = panel_tie_off_ptr[panel + 1]
+            ch, ut, cm = rle_fractional_step(
+                following[panel],
+                bin_starts,
+                bin_stops,
+                all_seg_offsets[panel],
+                all_bstart[s0:s1],
+                all_bstop[s0:s1],
+                all_a[s0:s1],
+                all_b[s0:s1],
+                all_tie_offsets[to0:to1],
+                all_tie_states[ts0:ts1],
+                first,
+                second,
+                uninformative,
+                genotype_cost_by_sample,
+                unknown_cost_by_sample,
+                tie,
+                reverse,
                 cost_bound,
             )
-            continue
-        (homozygous, with_partner, with_unknown, partner, n_homozygous, n_with_partner, n_with_unknown, usage) = (
-            founder_buckets(assignments[panel], k)
-        )
-        order = usage_order(usage, reverse)
-        for pos in range(1, len(order)):
-            if usage[order[pos]] == usage[order[pos - 1]]:
-                usage_ties[panel] = True
-        if commuting is not None:
-            commuting[panel] = not usage_ties[panel] or _singleton_usage_commutes(usage, partner, n_with_partner)
-        changes[panel] = sweep_one_thread(
-            following[panel],
-            order,
-            homozygous,
-            with_partner,
-            with_unknown,
-            partner,
-            n_homozygous,
-            n_with_partner,
-            n_with_unknown,
-            genotype_cost_by_sample,
-            unknown_cost_by_sample,
-            tie,
-        )
-    return following, changes, usage_ties
+        changes[panel] = ch
+        usage_ties[panel] = ut
+        commuting[panel] = cm
+    return following, changes, usage_ties, commuting
 
 
-def _row_patterns(rows, snps_per_bin, n_bins):
-    first = np.zeros(0, dtype=np.int64)
-    patterns, _ = haplotype_patterns(rows, first, first, snps_per_bin, n_bins)
-    return patterns
+def _assignment_batch(workspace: FixedKWorkspace, matrices, keys):
+    """Cache exact A-only frontiers with shared chunk-table population."""
+    b_count = len(matrices)
+    k = matrices[0].shape[0]
+    n_states = k * (k + 1) // 2 + k + 1
+    est_bytes = b_count * workspace.samples * (max(1, workspace.n_bins) * 20 + n_states)
+    if b_count > 1 and est_bytes > _FRONTIER_BUFFER_BYTES:
+        half = b_count // 2
+        _assignment_batch(workspace, matrices[:half], keys[:half])
+        _assignment_batch(workspace, matrices[half:], keys[half:])
+        return
 
-
-def _batched_assignments(workspace, batch):
-    """Exact A(H) for a batch, sharing row/pair emissions without an H sweep."""
-    b, k, _ = batch.shape
+    batch = np.ascontiguousarray(np.stack(matrices), dtype=np.int64)
     first, second = pair_indices(k)
-    rows, pair_i, pair_j, state_indices = _frontier_layout(batch, first, second)
-    n_bins = workspace.n_bins
-    bytes_per_sample = 8 * ((len(pair_i) + len(rows)) * (n_bins + 1) + len(first) + k + 4)
-    tile_width = min(_FRONTIER_TILE_SAMPLES, _FRONTIER_TILE_BYTES // bytes_per_sample)
-    if b > 1 and tile_width < min(_FRONTIER_TILE_SAMPLES, workspace.samples):
-        # Preserve the sample-vector width before sharing another panel's emissions.
-        # Splitting partitions independent A(H) calls; no state or start is discarded.
-        half = b // 2
-        left = _batched_assignments(workspace, batch[:half])
-        right = _batched_assignments(workspace, batch[half:])
-        return tuple(np.concatenate((x, y)) for x, y in zip(left, right, strict=False))
-    tile_width = max(1, tile_width)
+    all_row_slots, all_pair_slots = _batch_chunk_slots(workspace, batch, first, second)
+    threads = workspace.refresh_threads()
+
+    if threads == 1 or b_count < threads:
+        use_parallel = threads > 1
+        for index, key in enumerate(keys):
+            workspace.fit_schedule_counts["a_evaluations"] += 1
+            res = assign_from_slots(
+                workspace,
+                batch[index],
+                all_row_slots[index],
+                all_pair_slots[index],
+                parallel=use_parallel,
+            )
+            workspace.remember_assignment(key, _assignment_record(*res))
+        return
+
+    workspace.fit_schedule_counts["a_evaluations"] += b_count
+    em_mode = _emission_mode(workspace)
     tables = workspace.patterns
-    patterns = _row_patterns(rows, workspace.snps_per_bin, n_bins)
-    row_slots = tables.slots(patterns)
-    pair_slots = tables.slots(patterns[pair_i] & patterns[pair_j])
-    # The batched kernels below run on the calling thread's team: bring it to the block's live share first,
-    # as the scalar A/H route does when it chooses its kernel.
-    workspace.refresh_threads()
-    assignments, cost, unknown_slots, mask = _assign_frontier(
+    d_tab = _EMPTY_TABLE if workspace.all_unit else tables.diff1_table
+    w_tab = _EMPTY_TABLE if workspace.all_unit else tables.w_table
+    k_tab = _EMPTY_TABLE if workspace.all_unit else tables.kw_diff_table
+    penalties = workspace.edge_penalties(k)
+    u_entry = workspace.unknown_entry(k)
+    tie = workspace.a_policy.quantum()
+
+    (
+        assignments,
+        cost,
+        unknown_slots,
+        mask,
+        unknown_float,
+        p_bstart,
+        p_bstop,
+        p_a,
+        p_b,
+        p_cat,
+        p_n_ties,
+        p_n_segs,
+        p_multi_tied,
+        p_thr,
+        cert_hits,
+        active_cnt,
+    ) = _assign_frontier_parallel(
+        em_mode,
+        workspace.log_probs,
+        workspace.unknown_cost_by_sample,
         workspace.c0b,
-        tables.diff1_table,
-        tables.w_table,
         workspace.kw_cb,
-        tables.kw_diff_table,
         workspace.ww_bin_emissions,
-        workspace.ww_total_cost,
-        row_slots,
-        pair_i,
-        pair_j,
-        pair_slots,
-        state_indices,
+        d_tab,
+        w_tab,
+        k_tab,
+        all_row_slots,
+        all_pair_slots,
+        workspace.bin_starts,
+        workspace.bin_stops,
+        workspace.bin_chunk_starts,
+        workspace.bin_chunk_stops,
+        batch,
         first,
         second,
-        workspace.switch_cost(k),
-        workspace.unknown_entry(k),
+        penalties,
+        u_entry,
         k,
-        n_bins,
-        tile_width,
-        workspace.a_policy.quantum(),
+        tie,
+        workspace.uninformative,
+        workspace.obs_bin_counts,
     )
-    # A-only results need the same neutral (U,U) membership as scalar assign.
-    inactive = workspace.uninformative
-    if np.any(inactive):
-        assignments[:, inactive, :] = k
-        unknown_slots[:, inactive] = 2
-        mask[:, inactive, :] = 0
-        mask[:, inactive, -1] = 1
-    return assignments, cost, unknown_slots, mask
+    workspace.fit_schedule_counts["cert_hits"] += int(cert_hits)
+    workspace.fit_schedule_counts["cert_total"] += int(active_cnt)
 
-
-def _assignment_batch(workspace, matrices, keys, *, with_dense=False):
-    """Cache exact A-only frontiers, with the same bounded dense membership workspace."""
-    k = matrices[0].shape[0]
-    membership_bytes = len(matrices) * workspace.samples * (k * (k + 1) // 2 + k + 1)
-    if len(matrices) > 1 and membership_bytes > _FRONTIER_MEMBERSHIP_BYTES:
-        half = len(matrices) // 2
-        left = _assignment_batch(workspace, matrices[:half], keys[:half], with_dense=with_dense)
-        right = _assignment_batch(workspace, matrices[half:], keys[half:], with_dense=with_dense)
-        if with_dense:
-            return tuple(np.concatenate((x, y)) for x, y in zip(left, right, strict=False))
-        return
-    workspace.fit_schedule_counts["a_evaluations"] += len(matrices)
-    batch = np.ascontiguousarray(np.stack(matrices), dtype=np.int64)
-    assignments, cost, unknown_slots, mask = _batched_assignments(workspace, batch)
     for index, key in enumerate(keys):
-        record = _assignment_record(assignments[index], cost[index], unknown_slots[index], mask[index])
+        (
+            seg_offsets,
+            seg_bstart,
+            seg_bstop,
+            seg_a,
+            seg_b,
+            seg_cat,
+            tie_offsets,
+            tie_states,
+        ) = _compact_parallel_rle(
+            em_mode,
+            workspace.log_probs,
+            workspace.unknown_cost_by_sample,
+            workspace.c0b,
+            workspace.kw_cb,
+            workspace.ww_bin_emissions,
+            d_tab,
+            w_tab,
+            k_tab,
+            all_row_slots[index],
+            all_pair_slots[index],
+            workspace.bin_starts,
+            workspace.bin_stops,
+            workspace.bin_chunk_starts,
+            workspace.bin_chunk_stops,
+            batch[index],
+            first,
+            second,
+            penalties,
+            u_entry,
+            k,
+            mask[index],
+            p_bstart[index],
+            p_bstop[index],
+            p_a[index],
+            p_b[index],
+            p_cat[index],
+            p_n_ties[index],
+            p_n_segs[index],
+            p_multi_tied[index],
+            p_thr[index],
+        )
+        bin_rle = _build_bin_assignments(
+            workspace,
+            k,
+            seg_offsets,
+            seg_bstart,
+            seg_bstop,
+            seg_a,
+            seg_b,
+            seg_cat,
+            tie_offsets,
+            tie_states,
+            unknown_float[index].copy(),
+        )
+        record = _assignment_record(
+            assignments[index].copy(),
+            cost[index].copy(),
+            unknown_slots[index].copy(),
+            mask[index],
+            bin_rle,
+        )
         workspace.remember_assignment(key, record)
-    if with_dense:
-        return assignments, cost, unknown_slots, mask
 
 
-def _transition_batch(workspace, matrices, keys, schedule_reverse=False):
-    """Share each exact A(H); only H transitions and certificates depend on schedule."""
+def _transition_batch(workspace: FixedKWorkspace, matrices, keys, schedule_reverse=False):
+    """Share each exact A(H); run RLE H sweeps serially or panel-parallel."""
+    b_count = len(matrices)
     k = matrices[0].shape[0]
-    membership_bytes = len(matrices) * workspace.samples * (k * (k + 1) // 2 + k + 1)
-    if len(matrices) > 1 and membership_bytes > _FRONTIER_MEMBERSHIP_BYTES:
-        half = len(matrices) // 2
-        _transition_batch(workspace, matrices[:half], keys[:half], schedule_reverse)
-        _transition_batch(workspace, matrices[half:], keys[half:], schedule_reverse)
-        return
     missing = [
         (matrix, key) for matrix, key in zip(matrices, keys, strict=False) if workspace.cached_assignment(key) is None
     ]
-    workspace.fit_schedule_counts["a_reuses_for_h"] += len(matrices) - len(missing)
-    dense = None
+    workspace.fit_schedule_counts["a_reuses_for_h"] += b_count - len(missing)
     if len(missing) == 1:
         _assignment_scalar(workspace, missing[0][0], missing[0][1])
     elif missing:
-        dense = _assignment_batch(
-            workspace,
-            [item[0] for item in missing],
-            [item[1] for item in missing],
-            with_dense=len(missing) == len(matrices),
-        )
+        _assignment_batch(workspace, [item[0] for item in missing], [item[1] for item in missing])
+
     records = [workspace.cached_assignment(key) for key in keys]
+    threads = workspace.refresh_threads()
+
+    if threads == 1 or b_count < threads:
+        for matrix, key, record in zip(matrices, keys, records, strict=False):
+            following = np.array(matrix, dtype=np.int64, order="C", copy=True)
+            changes, tied, commuting = update_founders(
+                workspace,
+                following,
+                record[0],
+                None,
+                bin_assignments=record[6],
+                schedule_reverse=schedule_reverse,
+                with_transition_certificate=True,
+            )
+            workspace.fit_schedule_counts["h_sweeps"] += 1
+            workspace.fit_schedule_counts["tied_h_sweeps"] += int(tied)
+            workspace.fit_schedule_counts["commuting_tied_h_sweeps"] += int(tied and commuting)
+            workspace.fit_schedule_counts["stationary_tied_h_sweeps"] += int(tied and not commuting and changes == 0)
+            workspace.remember_transition(
+                key, record, workspace.state_key(following), int(changes), schedule_reverse, bool(tied), bool(commuting)
+            )
+        return
+
+    # Pack RLE segments across panels and run panel-parallel RLE H sweeps.
     batch = np.ascontiguousarray(np.stack(matrices), dtype=np.int64)
-    if dense is not None:
-        assignments, _cost, unknown_slots, mask = dense
-        workspace.fit_schedule_counts["dense_a_h_reuses"] += len(matrices)
-    else:
-        assignments = np.stack([record[0] for record in records])
-        unknown_slots = np.stack([record[2] for record in records])
-        mask = np.stack([assignment_tie_mask(record[0], k, record[4], record[5]) for record in records])
-    commuting = np.empty(len(matrices), dtype=np.bool_)
-    workspace.refresh_threads()
-    following, changes, usage_ties = _update_frontier(
+    rles = [rec[6] for rec in records]
+    all_seg_offsets = np.ascontiguousarray(np.stack([r.seg_offsets for r in rles]), dtype=np.int32)
+    seg_lens = [len(r.seg_a) for r in rles]
+    panel_seg_off = np.zeros(b_count + 1, dtype=np.int64)
+    np.cumsum(seg_lens, out=panel_seg_off[1:])
+    all_bstart = np.concatenate([r.seg_bstart for r in rles]).astype(np.int32, copy=False) if panel_seg_off[-1] else np.zeros(0, dtype=np.int32)
+    all_bstop = np.concatenate([r.seg_bstop for r in rles]).astype(np.int32, copy=False) if panel_seg_off[-1] else np.zeros(0, dtype=np.int32)
+    all_a = np.concatenate([r.seg_a for r in rles]).astype(np.int16, copy=False) if panel_seg_off[-1] else np.zeros(0, dtype=np.int16)
+    all_b = np.concatenate([r.seg_b for r in rles]).astype(np.int16, copy=False) if panel_seg_off[-1] else np.zeros(0, dtype=np.int16)
+
+    tie_off_lens = [len(r.tie_offsets) for r in rles]
+    panel_tie_off_ptr = np.zeros(b_count + 1, dtype=np.int64)
+    np.cumsum(tie_off_lens, out=panel_tie_off_ptr[1:])
+    all_tie_offsets = np.concatenate([r.tie_offsets for r in rles]).astype(np.int32, copy=False)
+
+    tie_st_lens = [len(r.tie_states) for r in rles]
+    panel_tie_st_ptr = np.zeros(b_count + 1, dtype=np.int64)
+    np.cumsum(tie_st_lens, out=panel_tie_st_ptr[1:])
+    all_tie_states = (
+        np.concatenate([r.tie_states for r in rles]).astype(np.int32, copy=False)
+        if panel_tie_st_ptr[-1]
+        else np.zeros(0, dtype=np.int32)
+    )
+    first, second = pair_indices(k)
+
+    following, changes, usage_ties, commuting = _update_frontier_rle(
         batch,
-        assignments,
-        unknown_slots,
-        mask,
+        workspace.bin_starts,
+        workspace.bin_stops,
+        all_seg_offsets,
+        panel_seg_off,
+        all_bstart,
+        all_bstop,
+        all_a,
+        all_b,
+        panel_tie_off_ptr,
+        all_tie_offsets,
+        panel_tie_st_ptr,
+        all_tie_states,
+        first,
+        second,
         workspace.uninformative,
         workspace.genotype_cost_by_sample,
         workspace.unknown_cost_by_sample,
         workspace.h_policy.quantum(),
         bool(schedule_reverse),
-        commuting,
         workspace.h_term_bound,
     )
     workspace.fit_schedule_counts["h_sweeps"] += len(keys)
@@ -618,19 +751,11 @@ def _transition_batch(workspace, matrices, keys, schedule_reverse=False):
 # The frontier engine.
 # ---------------------------------------------------------------------------------------------
 def _best_cycle_state(workspace, cycle_keys):
-    """(key, assignment record) of the lowest-NLL state of a cycle of the coordinate map.
-
-    ``cycle_keys`` lists the cycle's states in the order the fit first visited them; NLLs within
-    the block's ``nll`` tie quantum of each other are ties, which keep that order. A cyclic fit returns this state
-    unconverged: it reports the iteration limit and is never certified a fixed point. (Base
-    returned the state the iteration-by-iteration loop would stop on after the limit, so the
-    endpoint depended on the limit's parity rather than on the objective: discovery B2.)
-    """
+    """(key, assignment record) of the lowest-NLL state of a cycle of the coordinate map."""
     best_key, best = None, None
     for key in cycle_keys:
         record = workspace.cached_assignment(key)
         if record is None:
-            # Evicted from the bounded cache: recompute (a pure function of the state).
             record = _assignment_scalar(workspace, workspace.state_from_key(key), key)
         if best is None or record[3] < best[3] - workspace.cycle_policy.quantum():
             best_key, best = key, record
@@ -685,8 +810,6 @@ def _frontier_fits(workspace, starts, max_iterations, with_initial, schedule_rev
 
     assignment_only = limit == 0
     while active:
-        # Every live trajectory has advanced the same number of sweeps. At the
-        # limit, only A(H) is consumed; another H sweep cannot change the endpoint.
         only_assignments = assignment_only or completed[active[0]] >= limit
         missing = {}
         for index in active:
@@ -706,7 +829,6 @@ def _frontier_fits(workspace, starts, max_iterations, with_initial, schedule_rev
                 else:
                     _assignment_batch(workspace, matrices, tuple(missing))
             elif len(matrices) == 1:
-                # A single state keeps the internally parallel A and H steps.
                 _transition_scalar(workspace, matrices[0], next(iter(missing)), schedule_reverse)
             else:
                 _transition_batch(workspace, matrices, tuple(missing), schedule_reverse)
@@ -728,20 +850,14 @@ def _frontier_fits(workspace, starts, max_iterations, with_initial, schedule_rev
             usage_ties[index] |= tied
             completed[index] += 1
             if changes == 0:
-                # A fixed point: the assignments are A of the final panel. A fit whose
-                # assignments still changed in this step reports one more iteration (the
-                # confirming step of the iteration-by-iteration loop) when within the limit.
                 reported = completed[index]
-                previous = previous_assignments[index]
-                if (previous is None or not np.array_equal(record[0], previous)) and completed[index] < limit:
+                if not _same_rle_assignments(record, previous_assignments[index]) and completed[index] < limit:
                     reported += 1
                 finish(index, _fit_result(workspace.state_from_key(key), record, reported), True)
                 continue
-            previous_assignments[index] = record[0]
+            previous_assignments[index] = (record[0], record[6])
             cycle_start = first_visits[index].get(next_key)
             if cycle_start is not None:
-                # The deterministic map entered a cycle (period >= 2: an H step that changes
-                # nothing is a fixed point), so no fixed point is reachable from this start.
                 endpoint_key, endpoint = _best_cycle_state(workspace, paths[index][int(cycle_start) :])
                 finish(index, _fit_result(workspace.state_from_key(endpoint_key), endpoint, limit), False)
                 continue
@@ -817,11 +933,7 @@ def fit_starts(
     quanta: BlockQuanta | None = None,
     schedule_reverse: bool = False,
 ) -> list[FitResult] | list[tuple[FitResult, FitResult]]:
-    """Explicit single-schedule fit primitive; max_iterations=0 computes exact A(H) without an H step.
-
-    Biological discovery and bank consumers use fit_families. The optional schedule default serves reference
-    callers; it never chooses a production family endpoint.
-    """
+    """Explicit single-schedule fit primitive; max_iterations=0 computes exact A(H) without an H step."""
     reverse = bool(schedule_reverse)
     return _scheduled_starts(workspace, starts, max_iterations, with_initial, quanta, reverse)[0]
 
@@ -867,11 +979,7 @@ def fit_families(
     with_initial: bool = False,
     quanta: BlockQuanta | None = None,
 ) -> list[tuple[FitResult, ...]] | list[tuple[FitResult, tuple[FitResult, ...]]]:
-    """Complete endpoints of both consistent usage-tie schedules, per canonical start.
-
-    No second trajectory is run when the first encounters no positive-usage tie. Exact A(H)
-    and untied H transitions are shared. Assignment-only calls have one unchanged endpoint.
-    """
+    """Complete endpoints of both consistent usage-tie schedules, per canonical start."""
     starts = [np.ascontiguousarray(start, dtype=np.int64) for start in starts]
     if max_iterations > 0:
         starts = [np.ascontiguousarray(start[lexicographic_row_order(start)]) for start in starts]
@@ -885,7 +993,6 @@ def fit_families(
             workspace, [starts[index] for index in branch], max_iterations, False, quanta, True
         )
         alternate = dict(zip(branch, records, strict=False))
-    # families, or (initial, family) pairs under with_initial: the overloads state each call's element type
     result: list[Any] = []
     for index, record in enumerate(primary):
         initial, final = record if with_initial else (None, record)
@@ -949,12 +1056,7 @@ def fit_panels(
     tuple[tuple[FixedKSolution, ...], tuple[FixedKSolution, ...]]
     | tuple[tuple[FixedKSolution, ...], tuple[FixedKSolution, ...], tuple[tuple[bytes, ...], ...]]
 ):
-    """Synchronized and refitted solutions, retaining both schedule endpoints per start.
-
-    Row collapse recurses at lower K. With ``with_families``, a third collection gives each
-    original start's complete canonical endpoint keys, including its synchronized endpoint
-    and all lower-K descendants. Bank score limits admit those families atomically.
-    """
+    """Synchronized and refitted solutions, retaining both schedule endpoints per start."""
     _check_quanta(workspace, quanta)
     quanta = workspace.quanta
     pending, roots, seen, certified_before = [], [], set(), {}
@@ -1036,19 +1138,25 @@ def prepare_workspace(
     quanta: BlockQuanta | None = None,
     *,
     bin_reset: float,
+    intervals: np.ndarray | None = None,
     cohort: np.ndarray | None = None,
     reverse: bool = False,
     threads: ThreadSource = 1,
     unknown_copy_mass: float | None = None,
 ) -> FixedKWorkspace:
-    """A block's fixed-K workspace with uniform winning-category tie evidence in every path. ``cohort``: the cells'
-    leave-one-out cohort homozygote shares float[N, L, 2] in the likelihoods' allele frame (the unexplained copy's law,
-    science.shared.misfit); None = the uniform allele law. ``unknown_copy_mass``: the unexplained copy's mass w; None =
-    discovery's start 1 / (2N) over the N rows of ``likelihoods`` (science.shared.misfit.start_copy_mass)."""
+    """A block's Option 4B + H4 fixed-K workspace with uniform winning-category tie evidence."""
     if unknown_copy_mass is None:
         unknown_copy_mass = start_copy_mass(likelihoods.shape[0])
     return FixedKWorkspace(
-        likelihoods, observed, model, quanta, bin_reset=bin_reset, cohort=cohort, reverse=reverse, threads=threads,
+        likelihoods,
+        observed,
+        model,
+        quanta,
+        bin_reset=bin_reset,
+        intervals=intervals,
+        cohort=cohort,
+        reverse=reverse,
+        threads=threads,
         unknown_copy_mass=unknown_copy_mass,
     )
 

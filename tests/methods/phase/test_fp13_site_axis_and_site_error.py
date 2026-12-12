@@ -123,7 +123,7 @@ def test_skipped_empty_component_retains_fallback_bin_geometry_and_chain_alignme
         None,
         0.005,
         -50.0,
-        1,
+        np.empty(0, dtype=np.int64),
         sample_ids=comp1.observations.sample_ids,
         panel_inference=panel0,
     )
@@ -198,7 +198,7 @@ def _minimal_painting_for_site_error(sample_ids, positions, panel_released, labe
     comp = ComponentPainting(
         panel=panel,
         states=PaintingStates(np.arange(L, dtype=np.int64), positions, panel_released, tuple((r,) for r in range(K)), np.full(L, 0.5)),
-        bins=PaintingBins(starts, stops, centers, edges),
+        bins=PaintingBins(starts, stops, centers, edges, np.arange(B, dtype=np.int64)),
         transitions=PaintingTransitions(S, np.zeros(max(0, B - 1)), np.zeros(max(0, B - 1)), np.zeros(max(0, B - 1))),
         local_keys=np.tile(np.arange(S, dtype=np.int32), (B, 1)),
         eligible=np.ones(N, dtype=bool),

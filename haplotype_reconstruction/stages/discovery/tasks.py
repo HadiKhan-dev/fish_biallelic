@@ -65,20 +65,23 @@ def block_task_bytes(evidence: BlockEvidence, parameters: DiscoveryParameters, *
         _TASK_BASE_BYTES
         + 48 * n * sites
         + 25 * n * kept
-        + search_bytes(n, kept, founders, parameters.model.snps_per_bin)
+        + search_bytes(n, kept, founders, parameters.model.pattern_chunk_sites)
         + 8 * (residual + seeds)
     )
 
 
-def publish_plan(file: CheckpointFile, identity: str, blocks: int) -> int:
-    """Publish or check the block count before any block task executes."""
+def publish_plan(file: CheckpointFile, identity: str, block_spans: np.ndarray) -> int:
+    """Publish or check the ordered working-map block spans before any block task executes."""
+    spans = np.asarray(block_spans, dtype=np.int64).reshape(-1, 2)
+    blocks = int(len(spans))
     adapter = PlanAdapter()
     existing = resume(file, PLAN, identity)
     if existing is not None:
-        if adapter.decode(existing.payload).blocks != blocks:
-            raise InvariantError("discovery plan block count differs from evidence")
+        plan = adapter.decode(existing.payload)
+        if plan.blocks != blocks or not np.array_equal(plan.block_spans, spans):
+            raise InvariantError("discovery plan block spans differ from partitioned blocks")
         return blocks
-    publish(file, PLAN, identity, adapter.encode(DiscoveryPlan(blocks=blocks)))
+    publish(file, PLAN, identity, adapter.encode(DiscoveryPlan(blocks=blocks, block_spans=spans)))
     return blocks
 
 
@@ -190,13 +193,17 @@ def discovery_tasks(
         raise InvariantError("discovery max_cores must be positive")
     if len(bin_resets) != len(blocks) or len(intervals) != len(blocks):
         raise InvariantError("discovery tasks require one bin reset and one interval array per block")
+    plan_spans = np.array(
+        [(int(block.site_start), int(block.site_start) + len(block.positions)) for block in blocks],
+        dtype=np.int64,
+    ).reshape(-1, 2)
     plan_identity = identities[PLAN]
     plan_key = TaskKey("discovery", "plan", contig)
     tasks = [
         Task(
             plan_key,
             publish_plan,
-            (file, plan_identity, len(blocks)),
+            (file, plan_identity, plan_spans),
             depends_on=dependencies,
             inputs=(RecordKey(contig, "evidence"),),
             outputs=(RecordKey(contig, PLAN),),
@@ -249,6 +256,7 @@ def run(
 ) -> Expansion:
     """Expand a contig into discovery's plan, independent block tasks and checked gather."""
     from ...engine.graph import Expansion
+    from ...science.discovery.blocks import partition_blocks
     from ...science.discovery.run import block_bin_reset, block_evidence, block_intervals
     from ..discovery.tasks import discovery_tasks
     from ..evidence import records
@@ -275,15 +283,25 @@ def run(
                 affinity=contig,
             ),
         )
+    # The working map (the configured one, or with an adopted rate the relatedness estimate as fallback rate)
+    # partitions discovery blocks (H1/H2) and prices switches between HMM bins (H3); discovery's identities bind it.
+    genetic_map = working_maps(store, reader.manifest, maps).for_contig(contig)
     evidence = required_product(reader, records, "evidence", contig)
     founder = evidence.founder_view()
-    blocks = tuple(block_evidence(founder, index) for index in range(len(founder.block_spans)))
+    block_spans = partition_blocks(
+        founder.positions,
+        genetic_map,
+        founder.site_information,
+        founder.discovery_sites,
+        resolved.parameters.discovery.blocks,
+    )
+    blocks = tuple(
+        block_evidence(founder, index, span=(int(start), int(stop)))
+        for index, (start, stop) in enumerate(block_spans)
+    )
     from ..observation import records as observation_records
 
     observed = observation_records.load(store, reader.manifest)
-    # The working map (the configured one, or with an adopted rate the relatedness estimate as fallback rate) prices
-    # each block's switch between bins; discovery's identities bind its digest (records.expected).
-    genetic_map = working_maps(store, reader.manifest, maps).for_contig(contig)
     tasks = discovery_tasks(
         contig,
         blocks,
@@ -292,7 +310,9 @@ def run(
         bin_resets=tuple(block_bin_reset(block, resolved.parameters.discovery, genetic_map) for block in blocks),
         intervals=tuple(block_intervals(block, genetic_map) for block in blocks),
         file=store.contig(contig),
-        identities=discovery_records.expected(store, reader.manifest, product="discovery", contig=contig).identities,
+        identities=discovery_records.expected(
+            store, reader.manifest, product="discovery", contig=contig, blocks=len(block_spans)
+        ).identities,
         ties=ties,
         max_cores=cores,
     )

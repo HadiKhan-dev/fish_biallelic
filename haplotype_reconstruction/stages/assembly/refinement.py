@@ -84,8 +84,8 @@ def refine_component(
         workspace = ComponentWorkspace(
             panels,
             evidence,
-            min_sites_per_bin=settings.min_sites_per_bin,
-            max_bins=settings.config.proposal_max_bins,
+            surrogate_one_bin_morgans=settings.config.surrogate_one_bin_morgans,
+            surrogate_max_bins_per_block=settings.config.surrogate_max_bins_per_block,
             genetic_map=settings.genetic_map,
             genotype_error=settings.config.genotype_error,
             reset_rate=settings.config.reset_rate,
@@ -174,7 +174,6 @@ def refine(
             session.inputs.evidence.samples,
             component.founders,
             config,
-            min_sites_per_bin=settings.min_sites_per_bin,
             context=context,
             cores=session.max_cores,
             incoming=incoming,

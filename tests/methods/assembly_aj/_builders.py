@@ -44,19 +44,25 @@ def random_layout(rng, samples, founders, bins, *, low=-3.0, high=0.5):
 
 def viterbi(layout, rows, penalty):
     """Reference join objective: per sample, the best sum of binned emissions over unordered pairs of panel paths
-    minus ``penalty`` per change of the pair (free start). Plain NumPy, vectorised over samples."""
+    minus ``penalties[t]`` per change of the pair across edge (t - 1) -> t (free start). Plain NumPy, vectorised
+    over samples; accepts a scalar, (B - 1)-edge vector, or B-bin penalty vector."""
+    from haplotype_reconstruction.science.assembly.join.emissions import as_penalties
+
     rows = np.asarray(rows, dtype=np.int64)
+    penalties = as_penalties(penalty, layout.total_bins)
     k, blocks = rows.shape
     states = [(a, c) for a in range(k) for c in range(a, k)]
     score = None
+    global_t = 0
     for j in range(blocks):
         emissions = layout.block(j)[:, [pair_index(rows[a, j], rows[c, j]) for a, c in states], :]
         for t in range(emissions.shape[2]):
             if score is None:
                 score = emissions[:, :, t].copy()
             else:
-                switch = score.max(axis=1, keepdims=True) - penalty
+                switch = score.max(axis=1, keepdims=True) - penalties[global_t]
                 score = np.maximum(score, switch) + emissions[:, :, t]
+            global_t += 1
     return score.max(axis=1)
 
 

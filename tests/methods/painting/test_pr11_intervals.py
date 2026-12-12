@@ -132,13 +132,14 @@ def test_canonical_order_is_a_function_of_unordered_masks(seed):
 
 def test_mask_width_is_enforced_at_the_decode_boundary():
     rng = np.random.default_rng(0)
-    config = B.config(snps_per_bin=10, reference_snps_per_bin=20)
+    config = B.config()
+    gmap = B.genetic_map()
     for n_rows, refused in ((MAXIMUM_MASK_STATES - 1, False), (MAXIMUM_MASK_STATES, True)):
         inference = rng.integers(0, 2, size=(n_rows, 40)).astype(np.int8)
         panel = B.make_panel(inference)
         if refused:  # S = rows + BACKGROUND = 64 > 63 bits
             with pytest.raises(InvariantError):
-                decoding_grid(panel, config)
+                decoding_grid(panel, config, gmap)
         else:
-            states, _ = decoding_grid(panel, config)
+            states, _ = decoding_grid(panel, config, gmap)
             assert states.n_states == MAXIMUM_MASK_STATES

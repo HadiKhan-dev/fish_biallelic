@@ -79,7 +79,11 @@ def test_selector_intervals_and_configured_chromosome_material_include_map_tails
     cohort = paint.flat_cohort(3, 6)
     source = paint.evidence(gl, observed, cohort)
     map_ = ChromosomeGeneticMap("c1", [250_000, 400_000], [0.0, 20.0], default_rate_cm_per_mb=5.0)
-    config = paint.config(snps_per_bin=2, reference_snps_per_bin=2, read_classes=1)
+    config = paint.config(
+        max_bin_sites=2, reference_window_max_sites=2, reference_window_min_sites=1,
+        max_bin_morgans=1.0, reference_window_morgans=1.0, reference_window_merge_max_morgans=1.0,
+        reference_window_max_bp=1_000_000, reference_window_min_bp=0, read_classes=1,
+    )
     painted = paint_chromosome(
         (paint.make_panel(inference, positions=positions),), source, config, map_,
         reverse=False, robustness_epsilon=0.001, site_correlation=0.0, batch_samples=3, copy_mass=paint.COPY_MASS,
@@ -87,7 +91,7 @@ def test_selector_intervals_and_configured_chromosome_material_include_map_tails
     evidence = ContigEvidence(
         payload_identity="", contig="c1", sample_ids=source.sample_ids, counts=None, positions=positions,
         likelihoods=gl, observed=observed, discovery_sites=np.ones(6, dtype=bool), founder_excluded=np.zeros(3, bool),
-        block_spans=np.array([[0, 6]]), loo_frequencies=cohort,
+        site_information=np.zeros(6, dtype=np.float64), loo_frequencies=cohort,
     )
     prep = prepare.prepare_chromosome(painted, evidence, map_, builders.parameters().preparation)
     component, = prep.components

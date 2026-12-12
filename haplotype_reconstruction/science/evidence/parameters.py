@@ -1,4 +1,4 @@
-"""Read-support, quality, calibration and blocking controls for evidence."""
+"""Read-support, quality and calibration controls for evidence."""
 
 from __future__ import annotations
 
@@ -35,18 +35,8 @@ class DiscoverySiteRule:
 
 @dataclass(frozen=True)
 class EvidenceParameters:
-    """Evidence stage: loader policy -> site/sample QC -> read model -> likelihoods -> blocks."""
+    """Evidence stage: loader policy -> site/sample QC -> read model -> likelihoods -> site information."""
 
-    # Discovery block width in sites (consecutive, non-overlapping windows of the site axis).
-    block_sites: int = field(
-        default=200,
-        metadata={
-            "provenance": (
-                "Consecutive kept sites per discovery block (sites); fixes the non-overlapping "
-                "discovery windows."
-            ),
-        },
-    )
     discovery_sites: DiscoverySiteRule = field(
         default_factory=DiscoverySiteRule,
         metadata={

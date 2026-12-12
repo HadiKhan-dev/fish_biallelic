@@ -10,13 +10,20 @@ The ordered block search uses one allele coding per contig, with the first disti
 
 
 <a id="di01"></a>
-## di01 Block inputs and preparation (informative test, neutral missing cells, canonical sample order, active samples, K ceiling)
+## di01 Block inputs and preparation (genetic-map block partition, informative test, neutral missing cells, canonical sample order, active samples, K ceiling)
 
-Restrict to the block’s informative evidence, neutralise unobserved cells, and use the canonical sample axis. Determine active samples and the founder-count ceiling before proposing panels. Blocks without informative evidence produce no inferred panel; sample labels supply no biological information.
+Partition each contig's kept sites dynamically on the working genetic map (or the configured genetic map in the observation pilot) into complete non-overlapping `[start, stop)` discovery-block spans covering `[0, L)` from `(positions, genetic_map, site_information, discovery_sites)` (`partition_blocks`):
 
-Implementation: [science/discovery/__init__.py](../../haplotype_reconstruction/science/discovery/__init__.py), [stages/discovery/tasks.py](../../haplotype_reconstruction/stages/discovery/tasks.py), [science/discovery/run.py](../../haplotype_reconstruction/science/discovery/run.py), [science/discovery/search.py](../../haplotype_reconstruction/science/discovery/search.py).
+1. **Hard-desert pre-split:** pre-split at any single inter-marker genetic gap wider than `hard_desert_morgans` (`0.05` M = `5.0` cM), absorbing any run shorter than `min_sites` (`4`) into whichever adjacent segment has the narrower bounding gap.
+2. **Greedy gap-aware accumulation:** inside each hard-desert-free segment, accumulate discovery sites with structural floor `min_sites` (`4`), execution coldspot cap `max_sites` (`800`), non-discovery desert safeguard `max_total_site_factor * max_sites` (`4 * 800` total contig sites spanned once cumulative information reaches `min_information_nats`), soft-desert break wider than `soft_desert_morgans` (`0.02` M = `2.0` cM) gated by `cum_info >= soft_desert_info_fraction * min_information_nats` (`0.5 * 25.0` nats per active sample, without creating an orphan tail), and gap-aware closure before crossing `target_morgans` (`0.0025` M = `0.25` cM) once cumulative empirical genotype mutual information reaches `min_information_nats` (`25.0` nats per active sample).
+3. **Under-powered tail balancing:** within each segment, an under-powered final block (never crossing a soft desert when it has at least `min_sites`) merges into its predecessor when combined discovery sites are at most `max_sites` and either combined span is at most `tail_merge_span_factor * target_morgans` (`1.5 * 0.25` cM) or combined information is at most `tail_merge_span_factor * min_information_nats`; otherwise the boundary is rebalanced to split cumulative information evenly.
+4. **Full-axis projection:** map discovery-site boundaries back to `[0, L)` by assigning intervening non-discovery sites to the nearer block by genetic midpoint (with sub-`1e-12` ULP snapping).
 
-Parameters: supplied typed inputs and the stage’s [parameter record](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md). This unit has no additional independent setting.
+Restrict each block to its informative evidence, neutralise unobserved cells, and use the canonical sample axis. Determine active samples and the founder-count ceiling before proposing panels. Blocks without informative evidence produce no inferred panel; sample labels supply no biological information.
+
+Implementation: [science/discovery/blocks.py](../../haplotype_reconstruction/science/discovery/blocks.py), [science/discovery/__init__.py](../../haplotype_reconstruction/science/discovery/__init__.py), [stages/discovery/tasks.py](../../haplotype_reconstruction/stages/discovery/tasks.py), [science/discovery/run.py](../../haplotype_reconstruction/science/discovery/run.py), [science/discovery/search.py](../../haplotype_reconstruction/science/discovery/search.py).
+
+Parameters by name: `target_morgans`, `min_information_nats`, `min_sites`, `max_sites`, `hard_desert_morgans`, `soft_desert_morgans`, `soft_desert_info_fraction`, `tail_merge_span_factor`, `max_total_site_factor`, `blocks`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above. The sample-oriented cost tables are retained for frontier and fractional sweeps. The equivalent site-oriented tables are allocated only if a site-parallel singleton sweep uses them; a one-thread block avoids an additional 40 N L bytes. This changes storage lifetime only, preserving every float64 cost and reduction.
 
@@ -32,33 +39,38 @@ Parameters by name: `WIDE_CLASS_QUANTA`. Values, units and current rationale are
 Cost and scope: O(N L); O(n log n). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="di03"></a>
-## di03 Fixed-K observation model and evidence-only tables
+## di03 Fixed-K observation model, decoupled Morgan HMM bins and evidence-only tables
 
-Enumerate unordered known-row pairs, a known row with one unknown copy, then two unknown copies. Known alleles use genotype likelihoods; an unknown copy's allele is drawn from the cohort ([the unexplained copy](observation.md#ux01)): a known allele h beside one unknown copy costs -log((1 - f) GL[h] + f GL[h + 1]) at the cell's cohort ALT frequency f, two unknown copies the cell under the cohort genotype law. Sum the terms into consecutive bins. Missing cells contribute zero. No cost is capped.
+Enumerate unordered known-row pairs, a known row with one unknown copy, then two unknown copies. Known alleles use genotype likelihoods; an unknown copy's allele is drawn from the cohort ([the unexplained copy](observation.md#ux01)): a known allele h beside one unknown copy costs -log((1 - f) GL[h] + f GL[h + 1]) at the cell's cohort ALT frequency f, two unknown copies the cell under the cohort genotype law. Missing cells contribute zero. No cost is capped.
 
-Implementation: [science/discovery/api.py](../../haplotype_reconstruction/science/discovery/api.py), [science/discovery/fixed_k/workspace.py](../../haplotype_reconstruction/science/discovery/fixed_k/workspace.py).
+Scientific switching resolution is decoupled from pattern-table storage (Option 4B):
 
-Parameters by name: `snps_per_bin`, `release`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+- **Scientific HMM bins (`hmm_bin_layout`):** group consecutive kept block sites sequentially while each bin's genetic span satisfies $\Delta M \le$ `max_bin_morgans` (`0.00025` M = `0.025` cM), omitting empty bins. Bin emissions sum site log-likelihood terms inside each HMM bin independently of marker density.
+- **Execution-only pattern chunks (`chunk_layout`):** split each HMM bin into contiguous chunks of width $1 \le w_c \le$ `pattern_chunk_sites` ($\le 8$ sites, default `8`), indexing flat-jagged `uint8` `PatternTables` (at most 256 lazily filled pattern slots per chunk, with zero-build `all_unit` and direct `one_chunk_per_bin` fast paths). Chunking changes storage and contraction work only and has zero scientific effect on emissions or switching costs.
+
+Implementation: [science/discovery/blocks.py](../../haplotype_reconstruction/science/discovery/blocks.py), [science/discovery/api.py](../../haplotype_reconstruction/science/discovery/api.py), [science/discovery/fixed_k/workspace.py](../../haplotype_reconstruction/science/discovery/fixed_k/workspace.py).
+
+Parameters by name: `max_bin_morgans`, `pattern_chunk_sites`, `release`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="di04"></a>
-## di04 A step (tie band, category preference, meet summary, membership, switching-Viterbi NLL)
+## di04 A step (switch-aware max-marginal Viterbi, tie band, category preference, meet summary, RLE membership)
 
-Find the minimum whole-block state cost and retain every state within the inclusive sample band. Apply the fixed category preference before forming the tied-state meet, membership and switching score. Category preference is a model rule and is not reversed with arbitrary content conventions.
+Compute each sample's switch-aware diploid state assignments over the block's Morgan HMM bins using exact $O(B K^2)$ forward-backward max-marginal Viterbi dynamic programming, retain every state whose per-bin max-marginal lies within the inclusive sample tie band $[V^* - \text{tie}, V^*]$, and apply the fixed fewest-unknown-copies category preference at each bin before forming the tied-state meet and run-length-encoded per-bin membership (`BinAssignments`). Category preference is a model rule and is not reversed with arbitrary content conventions.
 
-Implementation: [science/discovery/fixed_k/assign.py](../../haplotype_reconstruction/science/discovery/fixed_k/assign.py), [science/discovery/fixed_k/fit.py](../../haplotype_reconstruction/science/discovery/fixed_k/fit.py).
+Implementation: [science/discovery/fixed_k/assign.py](../../haplotype_reconstruction/science/discovery/fixed_k/assign.py), [science/discovery/fixed_k/fit.py](../../haplotype_reconstruction/science/discovery/fixed_k/fit.py), [science/discovery/blocks.py](../../haplotype_reconstruction/science/discovery/blocks.py).
 
-A change of a sample's diploid state between adjacent bins costs the [copying process](genetic_map.md#cp01)'s cost of a change across the block's typical gap between bins on the working map, a copy choosing among the K rows and the unknown copy, times the path divisor. One penalty is charged per change of the unordered pair, whether one copy changes or both, and the unknown copy counts as one more label: approximations of the per-homologue model. A state besides pays the prior odds of an unknown copy against one of the K rows, log((1 - w) / (K w)) at the copy's mass w, times the path divisor, for each unknown copy it holds at the first bin and, at a change, for each unknown copy beyond those of the state it comes from (an unknown copy that continues through a change of the other copy pays nothing again). This is a path penalty derived from w, not the stationary per-copy process: the diploid change is one charge. The odds are not clipped: once w > 1/(K + 1) the unknown copy is the likelier label and its odds are a credit, the same prior read the other way. Discovery runs before the contig's estimate of w exists ([ux01](observation.md#ux01)) and fits at its start, w = 1/(2N) for a cohort of N samples (one copy among its 2N homologues; below 1/(K + 1) whenever 2N > K + 1, so its odds stay a charge); its fits supply the estimate local selection and the painting read. Local selection's bank refits use these fits at that estimate, which can pass 1/(K + 1) at large K (1/31 = 0.032 at K = 30). The observation pilot, which runs before relatedness, prices its blocks on the configured map; its strict fits use these costs, and its decode, which estimates the outlier rate, charges the copying cost and the unknown copy's odds without the path divisor.
+Across each adjacent HMM bin edge $e = (b - 1, b)$ separated by bin-centre genetic distance $\Delta M_e$ on the working map, `edge_penalties` prices a 1-homologue switch at `penalties[e] = PATH_DIVISOR * switch_cost(reset_probability(Delta M_e, COPYING_RATE), K + 1)` under the [copying process](genetic_map.md#cp01) (a copy choosing among the $K$ rows and the unknown copy, times the path divisor), and a simultaneous 2-homologue switch at `2 * penalties[e]`. At bin 0, a state pays the prior odds of an unknown copy against one of the $K$ rows, `unknown_entry = PATH_DIVISOR * log((1 - w) / (K w))` at the copy's mass $w$, for each unknown copy it holds; at a change across edge $e$, it pays `unknown_entry` for each unknown copy beyond those of its source state (an unknown copy that continues through a change of the other copy pays nothing again). The odds are not clipped: once $w > 1/(K + 1)$ the unknown copy is the likelier label and its odds are a credit, and the $O(B K^2)$ forward-backward max-marginal recurrence $M[\mathrm{st}, b] = \alpha[\mathrm{st}, b] + \beta[\mathrm{st}, b]$ is exact for either sign of `unknown_entry`. When `unknown_entry >= 0` and $(\sum_b \max_{\mathrm{st}} e[\mathrm{st}, b] - \min_e c_1[e]) < V_{\text{const}} - \text{tie}$, a non-switching certificate proves that no switching path can enter the tie band and bypasses the forward-backward pass with identical results. Consecutive bins sharing the same winning-category meet pair and tied state set are run-length-encoded into `BinAssignments` (alongside each sample's observed-site-weighted `unknown_float` in $[0, 2]$). Discovery runs before the contig's estimate of $w$ exists ([ux01](observation.md#ux01)) and fits at its start, $w = 1/(2N)$ for a cohort of $N$ samples (one copy among its $2N$ homologues; below $1/(K + 1)$ whenever $2N > K + 1$, so its odds stay a charge); its fits supply the estimate local selection and the painting read. Local selection's bank refits use these fits at that estimate, which can pass $1/(K + 1)$ at large $K$ ($1/31 = 0.032$ at $K = 30$). The observation pilot, which runs before relatedness, partitions and prices its blocks on the configured map; its strict fits use these costs, and its decode, which estimates the outlier rate, charges per-edge copying costs (`edge_penalties / PATH_DIVISOR`) and the unknown copy's odds without the path divisor.
 
-Parameters by name: `snps_per_bin`, `COPYING_RATE`, `PATH_DIVISOR`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `max_bin_morgans`, `pattern_chunk_sites`, `COPYING_RATE`, `PATH_DIVISOR`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
-Cost and scope: O(N K² B) state comparisons on binned evidence; B is determined by the named binning parameter.
+Cost and scope: O(N K² B) exact forward-backward max-marginal Viterbi on Morgan HMM bins (or O(N K² + N B) when the non-switching certificate triggers); B is set by `max_bin_morgans` and the block's genetic span.
 
 <a id="di05"></a>
-## di05 H step (usage order, buckets, fractional evidence, h_step decision, certified sums)
+## di05 H step (usage order, buckets, RLE fractional evidence, h_step decision, certified sums)
 
-Choose singleton or fractional assignment evidence according to the complete tied-state set. Visit founders in usage order and samples in declared bucket order; update sites independently. Retain the current allele inside the allele-step band. When an ordinary sum cannot certify a decision, recompute with the exactly rounded expansion sum before testing.
+Choose singleton or fractional assignment evidence according to the complete per-bin tied-state set (`BinAssignments`). Visit founders in decreasing expected site-weighted copy-usage order and samples in declared bucket order; update sites independently. Single-segment untied panels take the vectorised whole-block sweep while switching or tied panels run an $O(N L)$ founder-indexed RLE sweep (1-thread or site-tile-parallel, preserving every decision). Retain the current allele inside the allele-step band. When an ordinary sum cannot certify a decision, recompute with the exactly rounded expansion sum before testing.
 
 Implementation: [science/discovery/fixed_k/update.py](../../haplotype_reconstruction/science/discovery/fixed_k/update.py), [science/discovery/fixed_k/fit.py](../../haplotype_reconstruction/science/discovery/fixed_k/fit.py).
 
@@ -268,7 +280,7 @@ Cost and scope: O(K); O(N L K^2); O(N L K^3). These terms describe the unit’s 
 
 Form chained score classes across represented founder counts, select the preferred count, and carry the winning panels of that count. A panel from another count can bridge a score class but is never emitted as a winning alternative. Record score margin and ambiguity before known-content deduplication.
 
-When a selected panel has at least two founders, a symmetric dropout-null screen checks every row with at least one active known-partner carrier against each of its nearest other rows in Hamming distance. Only known-partner carriers enter the statistic (unknown-partner states lack a fixed partner allele to separate homozygous-over-heterozygous from heterozygous-over-homozygous cells without introducing cohort-frequency bias). Across those carrier cells observed at differing sites, opposite-homozygous and heterozygous-over-homozygous cells contribute their log-likelihood difference ``ll_r - ll_x``, while homozygous-over-heterozygous cells contribute ``min(0, ll_r - ll_x)`` (the cell-wise profile log-likelihood ratio against symmetric allele loss on heterozygous genotypes). This statistic is strictly invariant under REF/ALT allele exchange. A row with non-positive score against a nearest partner whose reverse score is strictly positive is an asymmetric dropout shadow and proposes deleting that row; a mutual non-positive pair (or a partner without known-partner carriers) proposes deleting either row. Candidate reduced starts are refitted at fixed founder count with both usage schedules, scored by the panel score (outside the search's `exact_score_backstop` budget) and selected by the same score tie-class rule, repeating greedily while a shadow remains.
+When a selected panel has at least two founders, a symmetric dropout-null screen checks every row with at least one active known-partner carrier against each of its nearest other rows in Hamming distance. Only known-partner carriers enter the statistic (unknown-partner states lack a fixed partner allele to separate homozygous-over-heterozygous from heterozygous-over-homozygous cells without introducing cohort-frequency bias); over per-bin RLE segments (`BinAssignments`), known-partner segments are guarded strictly by `seg_b < k` (never `seg_cat == 0`, so tied category-0 meets whose meet pair is `(r, K)` never index out of bounds). Across those carrier cells observed at differing sites, opposite-homozygous and heterozygous-over-homozygous cells contribute their log-likelihood difference ``ll_r - ll_x``, while homozygous-over-heterozygous cells contribute ``min(0, ll_r - ll_x)`` (the cell-wise profile log-likelihood ratio against symmetric allele loss on heterozygous genotypes). This statistic is strictly invariant under REF/ALT allele exchange. A row with non-positive score against a nearest partner whose reverse score is strictly positive is an asymmetric dropout shadow and proposes deleting that row; a mutual non-positive pair (or a partner without known-partner carriers) proposes deleting either row. Candidate reduced starts are refitted at fixed founder count with both usage schedules, scored by the panel score (outside the search's `exact_score_backstop` budget) and selected by the same score tie-class rule, repeating greedily while a shadow remains.
 
 Implementation: [contracts/discovery.py](../../haplotype_reconstruction/contracts/discovery.py), [science/discovery/search.py](../../haplotype_reconstruction/science/discovery/search.py), [science/discovery/shadows.py](../../haplotype_reconstruction/science/discovery/shadows.py).
 
@@ -301,7 +313,7 @@ Cost and scope: Linear in accumulated search diagnostics; omission lists can gro
 <a id="di26"></a>
 ## di26 Raw allele release rule
 
-Evaluate raw allele evidence and informative carrier support in either direction, then apply the named pseudo-probability and minimum-support gates. Each sample counts at most once per founder/site when its absolute contribution (uncapped) exceeds the cell band, whether it favours REF or ALT; its signed contribution still enters the pseudo-odds. Selection’s favourable-carrier statistic is a separate rule. The zero-contribution boundary uses its declared tie band; the release probability gate remains its continuous comparison. Withheld alleles remain unknown rather than adopting the latent fit.
+Evaluate raw allele evidence and informative carrier support in either direction across per-bin RLE assignments (`BinAssignments` when present, else whole-block assignments), then apply the named pseudo-probability and minimum-support gates. Each sample counts at most once per founder/site when its absolute contribution (uncapped) exceeds the cell band, whether it favours REF or ALT (applying the cell tie band before uniform tie weighting); its signed contribution still enters the pseudo-odds. Selection’s favourable-carrier statistic is a separate rule. The zero-contribution boundary uses its declared tie band; the release probability gate remains its continuous comparison. Withheld alleles remain unknown rather than adopting the latent fit.
 
 Implementation: [science/discovery/api.py](../../haplotype_reconstruction/science/discovery/api.py), [science/discovery/release.py](../../haplotype_reconstruction/science/discovery/release.py).
 
@@ -312,7 +324,7 @@ Cost and scope: O(K L x memberships per founder); O(N L); O(N K L). These terms 
 <a id="di27"></a>
 ## di27 Block product: latent, latent_unknown, tied alternatives, shared calls, unknown_mass
 
-Keep the latent representative separately from released calls and unknown-copy mass. The block also stores its counts: the selected panel's unknown copies (the samples' MAP unknown-copy counts) among the 2 copies of every sample with an observed discovery site (0 and 0 for a block without a selected panel), beside the panel in its published record, so that the contig's estimate of the unexplained copy's mass ([ux01](observation.md#ux01)) is read without decoding the panels. Form shared calls across the winning same-count alternatives, retaining known-content alternatives only where distinct. A tied fit can therefore have no distinct released alternative while its search ambiguity flag remains true.
+Keep the latent representative separately from released calls and unknown-copy mass. The block also stores its counts: the selected panel's unknown copies (weighting each sample's MAP unknown-copy counts by its observed-site fraction across RLE segments) among the 2 copies of every sample with an observed discovery site (0 and 0 for a block without a selected panel), beside the panel in its published record, so that the contig's estimate of the unexplained copy's mass ([ux01](observation.md#ux01)) is read without decoding the panels. Form shared calls across the winning same-count alternatives, retaining known-content alternatives only where distinct. A tied fit can therefore have no distinct released alternative while its search ambiguity flag remains true.
 
 Implementation: [science/discovery/release.py](../../haplotype_reconstruction/science/discovery/release.py).
 
@@ -323,7 +335,7 @@ Cost and scope: One allele release per retained alternative plus intersection/de
 <a id="di28"></a>
 ## di28 Records, resume and stage execution
 
-Declare independent block tasks from checked evidence and parameters, publish each typed product under its derivation, and assemble results by block index. Reuse requires checked publications, not arrival order. Worker count and storage route change scheduling only. A block that runs for longer than `execution.progress_minutes` snapshots its search at expansion boundaries (`SearchState.snapshot`: the archive, score cache, soft-birth memo, expansion sets, completeness, offsets, limits, omissions, counters and tie counter), and a stopped run resumes it from the last snapshot with the same released block ([eng-08](execution.md#eng-08)). The evidence-only workspaces and their fit and clustering memos are rebuilt from the inputs instead of saved: the memos are exact, so the resumed block refits what they held with equal results; only the diagnostics' fit-schedule and endpoint-family counts then count those refits.
+Partition the contig on the working genetic map into `DiscoveryPlan` (`schema = 2`, carrying `blocks` and `block_spans: int64[B, 2]`), declare independent block tasks from checked evidence and parameters, publish each typed product under its derivation (binding the working map digest), and assemble results by block index. Reuse requires checked publications, not arrival order. Worker count and storage route change scheduling only. A block that runs for longer than `execution.progress_minutes` snapshots its search at expansion boundaries (`SearchState.snapshot`: the archive, score cache, soft-birth memo, expansion sets, completeness, offsets, limits, omissions, counters and tie counter), and a stopped run resumes it from the last snapshot with the same released block ([eng-08](execution.md#eng-08)). The evidence-only workspaces and their fit and clustering memos are rebuilt from the inputs instead of saved: the memos are exact, so the resumed block refits what they held with equal results; only the diagnostics' fit-schedule and endpoint-family counts then count those refits.
 
 Implementation: [stages/discovery/tasks.py](../../haplotype_reconstruction/stages/discovery/tasks.py), [science/discovery/run.py](../../haplotype_reconstruction/science/discovery/run.py), [stages/discovery/records.py](../../haplotype_reconstruction/stages/discovery/records.py), [contracts/discovery.py](../../haplotype_reconstruction/contracts/discovery.py).
 
@@ -359,28 +371,46 @@ stored product are unchanged; what the context refit reads changes only through 
 
 The calibration has two terms, fitted once per contig and round on the round's panels.
 
-- Held-out carriers (the confidence map). Each sample takes its best diploid state given the panel's MAP rows: a row
-  pair, a row and an unexplained copy (the cohort law, [ux01](observation.md#ux01)), or two unexplained copies, an
-  unexplained copy paying the entry cost `PATH_DIVISOR` x log((1 - w) / (K w)) (unclipped, as discovery's fit) for
-  the contig's estimated mass w; state-score near-ties within `BlockQuanta.floors().sample` resolve by state order.
-  Cells whose stored posterior is exactly 1/2 remain undetermined (`-1`) in the MAP rows and score as cohort draws in
-  both state assignment and partner conditioning. A carrier's ratio d = log L(ALT) - log L(REF) holds its partner's
-  allele fixed (an unexplained or undetermined partner draws from the cell's cohort frequency; a homozygous state
-  compares the two homozygotes); only carriers with both |d| and rest |E_-n| beyond the release kernel's cell tie count.
-  Each informative carrier is held out: with E_-n the rest of the cell's evidence and a = d sign(E_-n), the continuous
-  logit u = logit h in [0, `science.shared.parameters.CALIBRATION_LOGIT_MAX`] that maximises
-  sum [-logaddexp(0, u) + logaddexp(0, u + a)] over the carriers of each bin of |E_-n| (the two-point mixture whose
-  likelihood ratio between a right and a wrong rest is e^a) is found by bisection on its cancellation-free derivative.
-  The map is the exact continuous isotonic maximum-likelihood fit, non-decreasing in |E_-n|: adjacent bins that violate
-  the order are pooled and re-maximised on their summed log-likelihood profiles. Each profile is strictly concave in h,
-  so this is the exact constrained maximum, and a bin whose profile is flat (few or uninformative carriers) cannot move
-  its informative neighbours. A cell reads its bin from the symmetric tail magnitude |logit P| = log(1 - q) - log(q)
-  with q = min(P, 1 - P), taking that bin's h for its MAP allele.
+- Held-out carriers (the confidence map). Given the panel's MAP rows (cells whose stored posterior is exactly 1/2 remain
+  undetermined `-1` and score as cohort draws in both state assignment and partner conditioning), diploid states are
+  row pairs, a row paired with one unexplained copy (the cohort law, [ux01](observation.md#ux01)) paying the entry cost
+  `PATH_DIVISOR` x log((1 - w) / (K w)) (unclipped, as discovery's fit) for the contig's estimated mass w, or two
+  unexplained copies. When the block's genetic-map coordinates (`positions` + working `genetic_map`, or `morgans`,
+  supplied per contig by `stages/inputs/calibration.py`) span multiple Option 4B Morgan HMM bins (`_cal_hmm_bins`
+  grouping consecutive kept sites sequentially while $\Delta M \le 0.025$ cM, `0.00025` M), `assign_states` and
+  `block_terms` run exact $O(B K^2)$ switch-aware 1+2-homologue forward-backward max-marginal Viterbi
+  (`_cal_viterbi_12_fb`, `_cal_assign_binned_kernel`) with adjacent-bin midpoint edge penalties
+  `PATH_DIVISOR * switch_cost(reset_probability(Delta M_e), K + 1)` (charging $c_1$ for a 1-homologue switch, $2 c_1$
+  for a 2-homologue switch, plus `entry` per added unknown copy), so genuine within-block crossovers on wide discovery
+  blocks do not corrupt held-out carrier evidence or inflate failed-site LLR. Per sample and bin,
+  `_cal_assign_binned_kernel` decodes both a coherent forward Viterbi path `(a_bin, b_bin)` within `sample_tie`
+  (`BlockQuanta.floors().sample`, $2^{-13}$ nats) of $V^*$ and a symmetric fewest-unknown-copies tie-band `meet`
+  `(car_a, car_b)` (multiset intersection `_cal_meet_pairs` over all states in the fewest-unknown-copies category
+  achieving max-marginal $\alpha[\mathrm{st}, b] + \beta[\mathrm{st}, b] \ge \min(\mathrm{bin\_max}, V^* - \mathrm{sample\_tie})$,
+  setting unmatched slots to the unexplained copy $k$), which drives the per-bin held-out carrier histogram
+  (`_cal_heldout_binned_kernel`) strictly invariantly under row permutations and REF/ALT swaps. When map coordinates are
+  omitted or fall inside a single bin, whole-block assignment runs with the matching symmetric fewest-unknown-copies
+  tie-band `meet` over states within `sample_tie` of the whole-block maximum. A carrier's ratio
+  d = log L(ALT) - log L(REF) holds its partner's allele fixed (an unexplained or undetermined partner draws from the
+  cell's cohort frequency; a homozygous state compares the two homozygotes); only carriers with both |d| and rest |E_-n|
+  beyond the release kernel's cell tie count. Each informative carrier is held out: with E_-n the rest of the cell's
+  evidence and a = d sign(E_-n), the continuous logit u = logit h in
+  [0, `science.shared.parameters.CALIBRATION_LOGIT_MAX`] that maximises sum [-logaddexp(0, u) + logaddexp(0, u + a)]
+  over the carriers of each bin of |E_-n| (the two-point mixture whose likelihood ratio between a right and a wrong rest
+  is e^a) is found by bisection on its cancellation-free derivative. The map is the exact continuous isotonic
+  maximum-likelihood fit, non-decreasing in |E_-n|: adjacent bins that violate the order are pooled and re-maximised on
+  their summed log-likelihood profiles. Each profile is strictly concave in h, so this is the exact constrained maximum,
+  and a bin whose profile is flat (few or uninformative carriers) cannot move its informative neighbours. A cell reads
+  its bin from the symmetric tail magnitude |logit P| = log(1 - q) - log(q) with q = min(P, 1 - P), taking that bin's h
+  for its MAP allele.
 - Failed sites (the site term). At each kept site llr = log P(observed samples | cohort law) - log P(observed
-  samples | assigned states); the share s of sites outside the panel's model is the maximum-likelihood weight of a
-  two-class mixture over sites (EM), and phi = s e^llr / (s e^llr + 1 - s) is the site's failure posterior. At a
-  failed site a founder allele is drawn toward the site's cohort ALT frequency f, clipped to preserve allele polarity
-  and never increase confidence above P_map.
+  samples | assigned states), where each sample's panel log-likelihood `panel_ll` at the site's bin (or whole block on
+  single-bin calls) is the exact single-site log-likelihood of the unique winning-category state when untied, or the
+  uniform tied-state mixture `logmeanexp` over all tied states in that winning category when multiple states fall inside
+  the tie band (strictly row-permutation and REF/ALT-swap invariant); the share s of sites outside the panel's model is
+  the maximum-likelihood weight of a two-class mixture over sites (EM), and phi = s e^llr / (s e^llr + 1 - s) is the
+  site's failure posterior. At a failed site a founder allele is drawn toward the site's cohort ALT frequency f, clipped
+  to preserve allele polarity and never increase confidence above P_map.
 
 With `mixed = (1 - phi) P_map(ALT) + phi f`, `P_calibrated(ALT)` is `clip(mixed, 1/2, P_map)` when `P_map > 1/2`,
 `clip(mixed, P_map, 1/2)` when `P_map < 1/2`, and `1/2` when `P_map = 1/2`. Exchanging REF and ALT maps P to 1 - P and
@@ -419,8 +449,7 @@ Parameters: none independent. The bins of |E_-n| and of the aligned ratio and th
 move a released wrong share by at most 0.003 percentage points, less than the spread between replicate designs. The
 fit is recorded in each assembly role's completion summary (`calibration`: the map, s, the carriers and sites fitted).
 
-Cost and scope: O(N K^2 L) pair scores and O(N L) carrier ratios per block (a sample carries at most two rows), in
-parallel over blocks; one fit per contig and round.
+Cost and scope: O(N K^2 L) pair emissions, O(N B K^2) exact forward-backward max-marginal Viterbi over B Morgan HMM bins, and O(N L) carrier ratios per block (a sample carries at most two rows per bin), in parallel over blocks; one fit per contig and round.
 
 <!-- named mechanism anchors -->
 

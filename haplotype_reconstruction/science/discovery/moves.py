@@ -455,6 +455,37 @@ def assignment_graph(assignments, k):
 @kernel(
     overloads=(
         (
+            types.int64,
+            types.Array(types.int64, 1, "C", readonly=True),
+            types.Array(types.int64, 1, "C", readonly=True),
+            types.Array(types.int32, 1, "C", readonly=True),
+            types.Array(types.int32, 1, "C", readonly=True),
+            types.Array(types.int32, 1, "C", readonly=True),
+            types.Array(types.int16, 1, "C", readonly=True),
+            types.Array(types.int16, 1, "C", readonly=True),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _assignment_graph_binned(k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b):
+    """Symmetric site-weighted co-assignment counts across RLE segments (equals L * assignment_graph when 1 segment)."""
+    weights = np.zeros((k, k), dtype=np.int64)
+    n = len(seg_offsets) - 1
+    for s in range(n):
+        for seg in range(seg_offsets[s], seg_offsets[s + 1]):
+            a = int(seg_a[seg])
+            b = int(seg_b[seg])
+            if a < k and b < k and a != b:
+                w_sites = bin_stops[seg_bstop[seg] - 1] - bin_starts[seg_bstart[seg]]
+                weights[a, b] += w_sites
+                weights[b, a] += w_sites
+    return weights
+
+
+@kernel(
+    overloads=(
+        (
             _INT64_2C,
             _BOOLEAN_1C,
         ),
@@ -744,12 +775,39 @@ def _gauge_sites(haplotypes, side):
     return first_constant & second_constant & (first_anchor != second_anchor)
 
 
+def _bin_resolving_samples_at_site(rle, site: int, side: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(samples, first, second) whose RLE segment covering ``site`` has both founders on the same cut side."""
+    n = rle.n_samples
+    res_s = []
+    res_a = []
+    res_b = []
+    for s in range(n):
+        for seg in range(int(rle.seg_offsets[s]), int(rle.seg_offsets[s + 1])):
+            lo = int(rle.bin_starts[rle.seg_bstart[seg]])
+            hi = int(rle.bin_stops[rle.seg_bstop[seg] - 1])
+            if lo <= site < hi:
+                a = int(rle.seg_a[seg])
+                b = int(rle.seg_b[seg])
+                if a < k and b < k and bool(side[a]) == bool(side[b]):
+                    res_s.append(s)
+                    res_a.append(a)
+                    res_b.append(b)
+                break
+    return (
+        np.asarray(res_s, dtype=np.int64),
+        np.asarray(res_a, dtype=np.int64),
+        np.asarray(res_b, dtype=np.int64),
+    )
+
+
 def gauge_starts(solution, likelihoods, partitions, quantum):
     """Gauge-rewire starts of a fitted panel for the given cuts (sitewise, then opposite per
     cut), skipping panels already proposed or equal to the parent. A sitewise flip needs its
     resolving samples' NLL to fall by more than ``quantum`` (the block's ``nll`` quantum)."""
     haplotypes = solution.haplotypes
     assignments = solution.assignments
+    rle = solution.bin_assignments
+    use_rle = rle is not None and len(rle.seg_a) > rle.n_samples
     k = solution.k
     first = assignments[:, 0]
     second = assignments[:, 1]
@@ -762,26 +820,45 @@ def gauge_starts(solution, likelihoods, partitions, quantum):
         sites = _gauge_sites(haplotypes, side)
         if not np.any(sites):
             continue
-        same_side = real.copy()
-        same_side[real_indices] = side[first[real_indices]] == side[second[real_indices]]
-        resolving = np.flatnonzero(same_side)
         sitewise = haplotypes.copy()
-        for site in np.flatnonzero(sites):
-            if len(resolving) == 0:
-                continue
-            dosage = haplotypes[first[resolving], site] + haplotypes[second[resolving], site]
-            current = -math.fsum(
-                scalar_log_floored(
-                    np.ascontiguousarray(likelihoods[resolving, site, dosage], dtype=np.float64), _TINY
-                ).tolist()
-            )
-            opposite = -math.fsum(
-                scalar_log_floored(
-                    np.ascontiguousarray(likelihoods[resolving, site, 2 - dosage], dtype=np.float64), _TINY
-                ).tolist()
-            )
-            if opposite < current - quantum:
-                sitewise[:, site] = 1 - sitewise[:, site]
+        if not use_rle:
+            same_side = real.copy()
+            same_side[real_indices] = side[first[real_indices]] == side[second[real_indices]]
+            resolving = np.flatnonzero(same_side)
+            for site in np.flatnonzero(sites):
+                if len(resolving) == 0:
+                    continue
+                dosage = haplotypes[first[resolving], site] + haplotypes[second[resolving], site]
+                current = -math.fsum(
+                    scalar_log_floored(
+                        np.ascontiguousarray(likelihoods[resolving, site, dosage], dtype=np.float64), _TINY
+                    ).tolist()
+                )
+                opposite = -math.fsum(
+                    scalar_log_floored(
+                        np.ascontiguousarray(likelihoods[resolving, site, 2 - dosage], dtype=np.float64), _TINY
+                    ).tolist()
+                )
+                if opposite < current - quantum:
+                    sitewise[:, site] = 1 - sitewise[:, site]
+        else:
+            for site in np.flatnonzero(sites):
+                res_s, res_a, res_b = _bin_resolving_samples_at_site(rle, int(site), side, k)
+                if len(res_s) == 0:
+                    continue
+                dosage = haplotypes[res_a, site] + haplotypes[res_b, site]
+                current = -math.fsum(
+                    scalar_log_floored(
+                        np.ascontiguousarray(likelihoods[res_s, site, dosage], dtype=np.float64), _TINY
+                    ).tolist()
+                )
+                opposite = -math.fsum(
+                    scalar_log_floored(
+                        np.ascontiguousarray(likelihoods[res_s, site, 2 - dosage], dtype=np.float64), _TINY
+                    ).tolist()
+                )
+                if opposite < current - quantum:
+                    sitewise[:, site] = 1 - sitewise[:, site]
         key = panel_key(sitewise)
         if key not in seen:
             seen.add(key)
@@ -858,15 +935,70 @@ def growth_inputs(
     return GrowthInputs(oracle_nll, decisiveness, dosages, tuple(seed_rows), active, observed_sites)
 
 
-def _data_seed_keys(growth, sample, parent_rows):
-    """Union dosage, population-half and subtraction seeds before the whole-class budget.
+def _viterbi_partner_rows(parent_rows, bin_assignments, sample: int) -> list[np.ndarray]:
+    """Strand-continuous, founder-permutation-invariant Viterbi partner mosaics for a multi-segment sample."""
+    if bin_assignments is None:
+        return []
+    s0 = int(bin_assignments.seg_offsets[sample])
+    s1 = int(bin_assignments.seg_offsets[sample + 1])
+    if s1 - s0 <= 1:
+        return []
+    k, width = parent_rows.shape
+    if width == 0:
+        return []
+    # Require at least one known founder on every segment so subtraction is 0/1-swap equivariant.
+    seg_pairs: list[tuple[int, int, int, int]] = []
+    for seg in range(s0, s1):
+        a = int(bin_assignments.seg_a[seg])
+        b = int(bin_assignments.seg_b[seg])
+        if a >= k:
+            return []
+        lo = int(bin_assignments.bin_starts[bin_assignments.seg_bstart[seg]])
+        hi = int(bin_assignments.bin_stops[bin_assignments.seg_bstop[seg] - 1])
+        seg_pairs.append((lo, hi, a, b))
 
-    Missing-cell genotype ties matter to subtraction starts even when the direct
-    seed at that cell comes from the population hardening family.
-    """
-    # The same integer subtraction/clip for all parent rows in one array operation;
-    # retain dosage-then-parent order before the exact union.
+    # Stitch maximal-continuity unordered 2-strand trajectories across segments:
+    # - 1-homologue transition {A, C} -> {B, C} uniquely keeps C on the same strand ([C|C], [A|B]).
+    # - 2-homologue transition {A, B} -> {C, D} branches symmetrically into both pairings (capped at
+    #   4 stitchings so seed counts stay strictly bounded and permutation-invariant).
+    _, _, a0, b0 = seg_pairs[0]
+    stitchings: set[tuple[tuple[int, ...], tuple[int, ...]]] = {((a0,), (b0,))}
+    for _, _, p, q in seg_pairs[1:]:
+        next_stitchings: set[tuple[tuple[int, ...], tuple[int, ...]]] = set()
+        for s_one, s_two in stitchings:
+            u, v = s_one[-1], s_two[-1]
+            m1 = int(u == p) + int(v == q)
+            m2 = int(u == q) + int(v == p)
+            if m1 >= m2:
+                c1 = (s_one + (p,), s_two + (q,))
+                next_stitchings.add(c1 if c1[0] <= c1[1] else (c1[1], c1[0]))
+            if m2 >= m1:
+                c2 = (s_one + (q,), s_two + (p,))
+                next_stitchings.add(c2 if c2[0] <= c2[1] else (c2[1], c2[0]))
+        if len(next_stitchings) > 4:
+            return []
+        stitchings = next_stitchings
+
+    by_bytes: dict[bytes, np.ndarray] = {}
+    for s_one, s_two in stitchings:
+        for strand in (s_one, s_two):
+            if any(f >= k for f in strand):
+                continue
+            mosaic = np.empty(width, dtype=np.int64)
+            for (lo, hi, _, _), f in zip(seg_pairs, strand):
+                mosaic[lo:hi] = parent_rows[f, lo:hi]
+            by_bytes.setdefault(mosaic.astype(np.int8).tobytes(), mosaic)
+    return [by_bytes[key] for key in sorted(by_bytes)]
+
+
+def _data_seed_keys(growth, sample, parent_rows, bin_assignments=None):
+    """Union dosage, population-half, single-row subtraction and (on multi-segment samples)
+    Viterbi-partner-subtracted birth seeds before the whole-class budget."""
     seeds = [row for dosage in growth.dosages for row in np.clip(dosage[sample][None, :] - parent_rows, 0, 1)]
+    partner_mosaics = _viterbi_partner_rows(parent_rows, bin_assignments, sample)
+    if partner_mosaics:
+        mosaic_arr = np.stack(partner_mosaics)
+        seeds.extend(row for dosage in growth.dosages for row in np.clip(dosage[sample][None, :] - mosaic_arr, 0, 1))
     seeds.extend(rows[sample] for rows in growth.seed_rows)
     return sorted({np.asarray(row, dtype=np.int8).tobytes() for row in seeds})
 
@@ -1042,7 +1174,7 @@ def data_births(
     def seeds_of(pair):
         parent_index, sample = divmod(pair, len(growth.active))
         parent = parents[parent_index]
-        for key in _data_seed_keys(growth, sample, parent.haplotypes):
+        for key in _data_seed_keys(growth, sample, parent.haplotypes, parent.bin_assignments):
             if key in seen[parent_index]:
                 continue
             seen[parent_index].add(key)
@@ -1077,10 +1209,16 @@ def data_births(
                     for dosage in growth.dosages
                 ]
                 blocks.extend(np.asarray(seed[chunk], dtype=np.int8) for seed in growth.seed_rows)
-                # Row keys straight from the contiguous int8 buffer (no structured dtype per call: see
-                # local_selection.fit.unique_rows on numpy's per-dtype retention).
                 packed = np.ascontiguousarray(np.concatenate(blocks), dtype=np.int8).tobytes()
                 rows.update(packed[offset : offset + width] for offset in range(0, len(packed), width))
+                if parent.bin_assignments is not None and len(parent.bin_assignments.seg_a) > parent.bin_assignments.n_samples:
+                    for sample_id in chunk:
+                        mosaics = _viterbi_partner_rows(parent.haplotypes, parent.bin_assignments, int(sample_id))
+                        if mosaics:
+                            m_arr = np.stack(mosaics)
+                            for dosage in growth.dosages:
+                                for sub_row in np.clip(dosage[int(sample_id)][None, :] - m_arr, 0, 1):
+                                    rows.add(np.asarray(sub_row, dtype=np.int8).tobytes())
             for key in rows - own:
                 offset = bisect_left(parent_rows[parent_index], key) * width
                 full = base[:offset] + key + base[offset:]
@@ -1327,7 +1465,20 @@ def ordinary_moves(
     omissions: list[dict] = []
     if solution.k > 1:
         buckets[-1].extend(death_starts(solution))
-        weights = assignment_graph(solution.assignments, solution.k)
+        rle = solution.bin_assignments
+        if rle is not None and len(rle.seg_a) > rle.n_samples:
+            weights = _assignment_graph_binned(
+                solution.k,
+                rle.bin_starts,
+                rle.bin_stops,
+                rle.seg_offsets,
+                rle.seg_bstart,
+                rle.seg_bstop,
+                rle.seg_a,
+                rle.seg_b,
+            )
+        else:
+            weights = assignment_graph(solution.assignments, solution.k)
         # Retain the canonical prefix of the complete found cut family and report any truncation.
         cap = 4 * search.max_cut_ties
         partitions = gauge_cut_family(cuts, weights, solution.haplotypes, 2 * cap, omissions)

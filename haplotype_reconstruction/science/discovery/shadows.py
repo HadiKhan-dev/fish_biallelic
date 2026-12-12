@@ -16,23 +16,19 @@ For a candidate row ``r`` with at least one active known-partner carrier and a n
              + sum_{HET_over_HOM} (ll_r - ll_x)
              + sum_{HOM_over_HET} min(0, ll_r - ll_x)
 
-summed over active known-partner carriers of ``r`` and observed sites where ``H[r] != H[x]``.
-This is the exact cell-wise profile log-likelihood ratio of ``r`` against ``x`` with symmetric
-allele-loss rate ``m_{s,j} in [0, 1]`` on heterozygous cells, strictly invariant under REF/ALT
-(0/1) exchange (``H -> 1 - H``, ``ll -> ll[..., ::-1]``). When ``S(r | x) <= 0``:
-- If ``x`` has positive non-dropout support over ``r`` (``car_x >= 1`` and ``S(x | r) > 0``), ``r``
-  is an asymmetric dropout shadow of ``x`` and ``H \\ {r}`` is proposed.
-- Otherwise (a mutual dropout pair ``S(x | r) <= 0``, or ``car_x == 0``), both ``H \\ {r}`` and
-  ``H \\ {x}`` are proposed, refitted at fixed ``K - 1`` with both usage schedules, and compared by
-  discovery's panel score and tie-class rule.
+summed over active known-partner carriers (or known-partner RLE segments with ``seg_b < K``,
+NEVER ``seg_cat == 0``, so tied category-0 meets ``(r, K)`` never index out of bounds!) of ``r``
+and observed sites where ``H[r] != H[x]``.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 
+import numba
 import numpy as np
 
+from haplotype_reconstruction.core.kernels import kernel
 from haplotype_reconstruction.core.ties import (
     NOISE_MOTION,
     WIDE_CLASS_QUANTA,
@@ -45,11 +41,153 @@ from haplotype_reconstruction.core.ties import (
 from .fixed_k.fit import fit_panels
 from .fixed_k.workspace import FixedKWorkspace
 from .marginal import PanelScore, ScoreWorkspace, score_solutions
-from .panel import FixedKSolution
+from .panel import BinAssignments, FixedKSolution
 
 _LIKELIHOOD_FLOOR = 1e-300
 
 __all__ = ["dropout_null_evidence", "shadow_drop_candidates", "merge_dropout_shadows"]
+
+
+@kernel(
+    overloads=tuple(
+        (
+            numba.types.Array(numba.int64, 2, "C", readonly=h_ro),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 1, "C", readonly=True),
+            numba.types.Array(numba.int16, 1, "C", readonly=True),
+            numba.types.Array(numba.int16, 1, "C", readonly=True),
+            numba.types.Array(numba.boolean, 1, "C", readonly=False),
+            numba.types.Array(numba.float64, 3, "C", readonly=False),
+            numba.types.Array(numba.boolean, 2, "C", readonly=o_ro),
+            numba.int64,
+            numba.int64,
+        )
+        for h_ro in (False, True)
+        for o_ro in (False, True)
+    ),
+    cache=True,
+    nogil=True,
+)
+def _dropout_null_evidence_binned(
+    haplotypes,
+    bin_starts,
+    bin_stops,
+    seg_offsets,
+    seg_bstart,
+    seg_bstop,
+    seg_a,
+    seg_b,
+    active,
+    log_likelihoods,
+    observed,
+    r,
+    x,
+):
+    """Exact bit-for-bit 0/1-swap-invariant dropout-null evidence S(r | x) over RLE known-partner segments.
+
+    CRITICAL (Wave 0A Catch #4a): guards known-partner segments strictly on ``seg_b[seg] < k``,
+    never ``seg_cat == 0``, because a tied category-0 meet like ``{(r, 1), (r, 2)}`` produces
+    ``seg_cat == 0`` with ``seg_a == r, seg_b == k``.
+    """
+    k, length = haplotypes.shape
+    n = len(active)
+    any_diff = False
+    for l in range(length):
+        if haplotypes[r, l] != haplotypes[x, l]:
+            any_diff = True
+            break
+
+    if not any_diff:
+        n_car = 0
+        for s in range(n):
+            if not active[s]:
+                continue
+            for seg in range(seg_offsets[s], seg_offsets[s + 1]):
+                a = int(seg_a[seg])
+                b = int(seg_b[seg])
+                if b < k and (a == r or b == r):
+                    n_car += 1
+                    break
+        return 0.0, n_car
+
+    opp_hom = 0.0
+    het_over_hom = 0.0
+    hom_pen = 0.0
+    n_car = 0
+    for s in range(n):
+        if not active[s]:
+            continue
+        has_car = False
+        for seg in range(seg_offsets[s], seg_offsets[s + 1]):
+            a = int(seg_a[seg])
+            b = int(seg_b[seg])
+            if b >= k or (a != r and b != r):
+                continue
+            has_car = True
+            lo = bin_starts[seg_bstart[seg]]
+            hi = bin_stops[seg_bstop[seg] - 1]
+            if a == r and b == r:
+                for l in range(lo, hi):
+                    if observed[s, l] and haplotypes[r, l] != haplotypes[x, l]:
+                        gr = 2 * haplotypes[r, l]
+                        gx = 2 * haplotypes[x, l]
+                        opp_hom += log_likelihoods[s, l, gr] - log_likelihoods[s, l, gx]
+            else:
+                p = b if a == r else a
+                for l in range(lo, hi):
+                    if observed[s, l] and haplotypes[r, l] != haplotypes[x, l]:
+                        hr = haplotypes[r, l]
+                        hx = haplotypes[x, l]
+                        hp = haplotypes[p, l]
+                        delta = log_likelihoods[s, l, hr + hp] - log_likelihoods[s, l, hx + hp]
+                        if hr != hp:
+                            het_over_hom += delta
+                        elif delta < 0.0:
+                            hom_pen += delta
+        if has_car:
+            n_car += 1
+    if n_car == 0:
+        return 0.0, 0
+    return (het_over_hom + opp_hom) + hom_pen, n_car
+
+
+@kernel(
+    overloads=(
+        (
+            numba.int64,
+            numba.types.Array(numba.int32, 1, "C", readonly=True),
+            numba.types.Array(numba.int16, 1, "C", readonly=True),
+            numba.types.Array(numba.int16, 1, "C", readonly=True),
+            numba.types.Array(numba.boolean, 1, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _binned_known_carrier_counts(k, seg_offsets, seg_a, seg_b, active):
+    """Per-founder count of active samples with at least one known-partner segment (seg_b < k)."""
+    n = len(active)
+    counts = np.zeros(k, dtype=np.int64)
+    seen = np.empty(k, dtype=np.int32)
+    for f in range(k):
+        seen[f] = -1
+    for s in range(n):
+        if not active[s]:
+            continue
+        for seg in range(seg_offsets[s], seg_offsets[s + 1]):
+            a = int(seg_a[seg])
+            b = int(seg_b[seg])
+            if b < k:
+                if a < k and seen[a] != s:
+                    seen[a] = s
+                    counts[a] += 1
+                if seen[b] != s:
+                    seen[b] = s
+                    counts[b] += 1
+    return counts
 
 
 def dropout_null_evidence(
@@ -62,22 +200,37 @@ def dropout_null_evidence(
     x: int,
     *,
     carriers: np.ndarray | None = None,
+    bin_assignments: BinAssignments | None = None,
 ) -> tuple[float, int]:
     """Cell-wise symmetric dropout-null log-likelihood ratio ``S(r | x)`` and carrier count of ``r``.
 
-    ``haplotypes``: int[K, L] binary panel; ``assignments``: int[N, 2] sorted row pairs (``K`` =
-    unknown copy); ``active``: bool[N] samples with depth; ``log_likelihoods``: float64[N, L, 3]
-    floored mixed log-likelihoods (0 at unobserved cells); ``observed``: bool[N, L].
-
-    Only active known-partner carriers (``b < K``) enter the statistic: an unknown partner ``U``
-    has no fixed allele to separate ``HOM_over_HET`` from ``HET_over_HOM`` without introducing
-    cohort-frequency bias (matching the known-partner scope of the AJ37 allele-loss gate).
-    Rows without any active known-partner carrier return ``(0.0, 0)`` and are protected by the
-    carrier guard in ``shadow_drop_candidates``.
-
-    Every term and its summation order are bit-for-bit invariant under REF/ALT (0/1) exchange
-    (``haplotypes -> 1 - haplotypes``, ``log_likelihoods -> log_likelihoods[..., ::-1]``).
+    When ``bin_assignments`` is supplied, evaluates ``S(r | x)`` across every known-partner RLE
+    segment (guarded strictly on ``seg_b < K``, never ``seg_cat == 0``), bit-for-bit invariant
+    under REF/ALT (0/1) exchange.
     """
+    if bin_assignments is not None:
+        rle = bin_assignments
+        act_arr = np.array(active, dtype=np.bool_, order="C", copy=True)
+        ll_arr = np.ascontiguousarray(log_likelihoods, dtype=np.float64)
+        if not ll_arr.flags.writeable:
+            ll_arr = ll_arr.copy()
+        val, n_car = _dropout_null_evidence_binned(
+            np.ascontiguousarray(haplotypes, dtype=np.int64),
+            rle.bin_starts,
+            rle.bin_stops,
+            rle.seg_offsets,
+            rle.seg_bstart,
+            rle.seg_bstop,
+            rle.seg_a,
+            rle.seg_b,
+            act_arr,
+            ll_arr,
+            np.ascontiguousarray(observed, dtype=np.bool_),
+            int(r),
+            int(x),
+        )
+        return float(val), int(n_car)
+
     k = haplotypes.shape[0]
     a = assignments[:, 0]
     b = assignments[:, 1]
@@ -125,38 +278,85 @@ def shadow_drop_candidates(
     active: np.ndarray,
     log_likelihoods: np.ndarray,
     observed: np.ndarray,
+    *,
+    bin_assignments: BinAssignments | None = None,
 ) -> tuple[int, ...]:
-    """Row indices proposed for deletion by the symmetric dropout-null screen.
-
-    For each row ``r`` with at least one active known-partner carrier, every nearest other row
-    ``x != r`` in Hamming distance is evaluated (so tied nearest rows never depend on row order).
-    Asymmetric shadows (``S(r | x) <= 0 < S(x | r)`` with ``car_x >= 1``) propose dropping only
-    ``r``; mutual pairs (``S(r | x) <= 0`` and ``S(x | r) <= 0``, or ``car_x == 0``) propose
-    dropping both ``r`` and ``x`` so fixed-K refitting and the panel score decide symmetrically.
-    """
+    """Row indices proposed for deletion by the symmetric dropout-null screen."""
     k, length = haplotypes.shape
     if k < 2 or length == 0:
         return ()
+    ham = (haplotypes[:, None, :] != haplotypes[None, :, :]).sum(axis=2)
+    np.fill_diagonal(ham, length + 1)
+
+    if bin_assignments is not None:
+        rle = bin_assignments
+        h_arr = np.ascontiguousarray(haplotypes, dtype=np.int64)
+        act_arr = np.array(active, dtype=np.bool_, order="C", copy=True)
+        ll_arr = np.ascontiguousarray(log_likelihoods, dtype=np.float64)
+        if not ll_arr.flags.writeable:
+            ll_arr = ll_arr.copy()
+        obs_arr = np.ascontiguousarray(observed, dtype=np.bool_)
+        carrier_counts = _binned_known_carrier_counts(k, rle.seg_offsets, rle.seg_a, rle.seg_b, act_arr)
+        cache: dict[tuple[int, int], float] = {}
+
+        def stat_binned(row_a: int, row_b: int) -> float:
+            pair = (row_a, row_b)
+            value = cache.get(pair)
+            if value is None:
+                val, _ = _dropout_null_evidence_binned(
+                    h_arr,
+                    rle.bin_starts,
+                    rle.bin_stops,
+                    rle.seg_offsets,
+                    rle.seg_bstart,
+                    rle.seg_bstop,
+                    rle.seg_a,
+                    rle.seg_b,
+                    act_arr,
+                    ll_arr,
+                    obs_arr,
+                    row_a,
+                    row_b,
+                )
+                value = float(val)
+                cache[pair] = value
+            return value
+
+        drops: set[int] = set()
+        for r in range(k):
+            if carrier_counts[r] == 0:
+                continue
+            min_h = int(ham[r].min())
+            if min_h <= 0 or min_h > length:
+                continue
+            for x in np.flatnonzero(ham[r] == min_h):
+                xi = int(x)
+                if stat_binned(r, xi) <= 0.0:
+                    if carrier_counts[xi] > 0 and stat_binned(xi, r) > 0.0:
+                        drops.add(r)
+                    else:
+                        drops.add(r)
+                        drops.add(xi)
+        return tuple(sorted(drops))
+
     a = assignments[:, 0]
     b = assignments[:, 1]
     known = active & (b < k)
     carriers = [np.flatnonzero(known & ((a == r) | (b == r))) for r in range(k)]
-    ham = (haplotypes[:, None, :] != haplotypes[None, :, :]).sum(axis=2)
-    np.fill_diagonal(ham, length + 1)
 
-    cache: dict[tuple[int, int], float] = {}
+    cache_whole: dict[tuple[int, int], float] = {}
 
     def stat(row_a: int, row_b: int) -> float:
         pair = (row_a, row_b)
-        value = cache.get(pair)
+        value = cache_whole.get(pair)
         if value is None:
             value, _ = dropout_null_evidence(
                 haplotypes, assignments, active, log_likelihoods, observed, row_a, row_b, carriers=carriers[row_a]
             )
-            cache[pair] = value
+            cache_whole[pair] = value
         return value
 
-    drops: set[int] = set()
+    drops = set()
     for r in range(k):
         if carriers[r].size == 0:
             continue
@@ -214,17 +414,7 @@ def merge_dropout_shadows(
     reverse: bool,
     counter: TieCounter | None = None,
 ) -> tuple[tuple[PanelScore, ...], int, int, bool]:
-    """Greedily eliminate dropout-null shadow rows from the selected panel set.
-
-    Repeats at most ``K - 1`` times while any panel in the current winning set has a dropout shadow:
-    collects all candidate ``(K - 1)`` deletions (1 start per asymmetric shadow, both starts per
-    mutual pair), refits them via ``fit_panels`` (both usage schedules, recursive collapse), scores
-    uncached endpoints via ``score_solutions``, and chooses the winning shadow-free/reduced class
-    by discovery's score tie-class rule (recording each post-merge selection decision in
-    ``counter`` when provided).
-
-    Returns ``(winning_scores, exact_scores_added, cache_hits_added, merged_any)``.
-    """
+    """Greedily eliminate dropout-null shadow rows from the selected panel set."""
     if not winners or all(score.k < 2 for score in winners):
         return winners, 0, 0, False
 
@@ -241,7 +431,12 @@ def merge_dropout_shadows(
         dirty_any = False
         for score in frontier:
             drops = shadow_drop_candidates(
-                score.solution.haplotypes, score.solution.assignments, active, ll, observed
+                score.solution.haplotypes,
+                score.solution.assignments,
+                active,
+                ll,
+                observed,
+                bin_assignments=score.solution.bin_assignments,
             )
             if not drops:
                 clean.append(score)

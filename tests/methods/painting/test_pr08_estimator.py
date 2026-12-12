@@ -21,7 +21,10 @@ from tests.methods.painting import _builders as B
 
 pytestmark = pytest.mark.method_unit("pr08")
 
-CONFIG = B.config(snps_per_bin=10, reference_snps_per_bin=20)
+CONFIG = B.config(
+    max_bin_morgans=0.005, max_bin_sites=10, reference_window_morgans=0.01, reference_window_max_sites=20,
+    reference_window_min_sites=1,
+)
 
 
 def _fit(case, **options):

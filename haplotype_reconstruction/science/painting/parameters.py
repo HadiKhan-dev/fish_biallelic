@@ -78,7 +78,13 @@ READ_TABLE_CACHE_BYTES = 1 << 30
 # factors below it are logged directly, so bin aggregation never underflows.
 EMISSION_RESCALE_BELOW = 1e-150
 
-# Site correlation (dimensionless; divisor 1 + r (reference_snps_per_bin - 1) = 1) of the chain the label-error
+# Nominal informative-site count converting a full-window divisor into Kish's site correlation
+# r = (divisor - 1) / (NOMINAL_WINDOW_SITES - 1) (path_divisor = 4 -> r = 3/99, 33.0 asymptotic effective sites per
+# reference window; confidence_divisor = 8 -> r = 7/99, 14.1 effective sites per reference window). Applied to each
+# variable-size Morgan/physical reference window via D = 1 + max(n_w - 1, 0) * r.
+NOMINAL_WINDOW_SITES = 100
+
+# Site correlation (dimensionless; divisor 1 + r (NOMINAL_WINDOW_SITES - 1) = 1) of the chain the label-error
 # statistic h = (u, v_0, v_1) is read from (fidelity.label_errors; the pedigree's A9, A10 and PD29 allowances). h is
 # the posterior probability that a released label is wrong, so it is read from the untempered chain: the copying
 # model fitted at r = 0 (fidelity.estimate_chain) and its label-pair masses. The run's two strengths keep
@@ -553,7 +559,7 @@ class PaintingParameters:
         held-out score of the decoded label pairs and tempers the fit, the decoding and the pedigree's reading of
         the painting; the CONFIDENCE divisor maximises the held-out posterior predictive density and tempers the
         release posteriors and family phase. The correlation of a divisor is
-        (divisor - 1) / (reference_snps_per_bin - 1).
+        (divisor - 1) / (NOMINAL_WINDOW_SITES - 1).
     calibration_folds: without the read state, the number of held-out folds of the divisor_grid calibration; fold f
         hides the f-th of calibration_folds contiguous near-equal parts of every reference window's selected sites,
         so every window is predicted from the rest of its own data.
@@ -565,15 +571,39 @@ class PaintingParameters:
         deterministic estimator, not a convergence test; see docs/methods/painting.md for its sensitivity).
     estimate_grid: the estimates are rounded to this step in natural-log space (2^-6: about 1.6%), so
         genotype-likelihood noise far below it changes them only at a grid boundary.
-    observation_fit_folds: disjoint held-out parts per reference bin used for the joint observation fit.
+    observation_fit_folds: number of read-independent calibration folds for the joint observation fit; contiguous
+        physical blocks of width min(calibration_fold_max_bp, max(calibration_fold_min_bp, 2 * read_sharing_reach_bp)),
+        clamped to [>= calibration_fold_min_sites, <= calibration_fold_max_morgans] (genetic cap taking precedence),
+        cycled block_index % observation_fit_folds == fold.
     exclusion_epsilon_flag: upper likelihood-range cutoff that withholds an A11 certificate.
     The joint calibration fits the redraw rate of each sample and a shared allele-misread probability using
         predictive genotype laws at held-out sites. The reported common redraw rate maximises the pooled likelihood
         at the fitted allele-misread rate.
-    snps_per_bin: target selected sites per fine bin; split each near-equal reference window
-        into reference_snps_per_bin // snps_per_bin near-equal consecutive runs.
-    reference_snps_per_bin: selected-site reference window; snps_per_bin must divide it.
-        Consecutive groups of reference_snps_per_bin // snps_per_bin bins share one divisor.
+    max_bin_morgans: maximum genetic width (Morgans) of a fine painting bin inside its parent reference window
+        (0.025 cM: diploid within-bin switch probability 2 r l = 0.001 = RELEASE_ERROR).
+    max_bin_sites: execution site cap per fine painting bin (64 sites: bounds held_out_read_kernel quadratic work
+        O(sum m_b^2), OpenMP stragglers, and K = 30 coldspot scratch RAM ~11.4 MB/thread while resolving 20 kb
+        panel-error tracts inside Delta M = 0 coldspots).
+    min_bin_sites: minimum sites per fine painting bin when coalescing sparse bins symmetrically inside a parent
+        reference window (5 sites; guarded by fine_bin_merge_max_morgans and exact no-op on dense WGS).
+    fine_bin_merge_max_morgans: genetic-span ceiling (Morgans) guarding mirror-symmetric coalescing of sparse
+        fine painting bins inside a parent reference window (0.50 cM).
+    reference_window_morgans: maximum genetic width (Morgans) of a reference window (0.20 cM: keeps 30 kb long reads
+        inside windows and keeps pedigree class_transfer_cache well under 1 GiB at K = 30).
+    reference_window_max_bp: physical upper bound (bp) on dense reference windows (200 kb: protects map_scale under
+        5x-10x too-low fallback maps and subdivides Delta M = 0 coldspots).
+    reference_window_min_bp: physical lower bound (bp) on reference windows (25 kb: prevents 5x-high fallback maps
+        from shrinking windows to 8-14 kb, except when reference_window_max_sites or reference_window_merge_max_morgans
+        forces a split).
+    reference_window_max_sites: maximum selected sites per reference window (1024 sites: bounds dense WGS memory).
+    reference_window_min_sites: minimum selected sites per reference window (25 sites), coalesced symmetrically while
+        the combined window stays <= reference_window_merge_max_morgans and <= reference_window_max_sites.
+    reference_window_merge_max_morgans: hard genetic ceiling (Morgans) on coalescing under-populated or narrow
+        reference windows (2.0 cM).
+    reference_grid: when True, bins are the reference windows directly (B = W, window_index = 0..W-1) without fine
+        subdivision (used for painting/reference, painting/refit_reference and calibration).
+    calibration_fold_max_bp, calibration_fold_min_bp, calibration_fold_min_sites, calibration_fold_max_morgans:
+        bounds of the contiguous read-independent Job B fold blocks for the joint observation fit.
     emission_log_floor: lower bound of each site's log emission (nats).
     minimum_release_posterior: tau of the release rule; a track pair is released when the posterior probability
         that both tracks copy its unordered class pair faithfully (no panel error) is >= tau, or (stage 2) that of
@@ -588,6 +618,9 @@ class PaintingParameters:
         may be at most this fraction of the samples whose switches fall.
     label_continuity_check_budget: maximum charged candidate checks per search iteration, including tie peers.
         An undecided class withholds its repair and flags LabelContinuity.check_budget_reached.
+    label_continuity_direction_morgans: genetic flank width (Morgans) inspected on each side of a link point when
+        classifying winner switch directions (at least 2 bins, expanded to >= this Morgan span up to
+        reference_window_max_bp in coldspots).
     read_classes: read-state classes per sample (1 = no read state; 3, 5, 7, 9 = 2 minor + 3 for minor 0..3;
         science/shared/reads.py): the painting's emissions carry each sample's reads across neighbouring sites. A
         library that shows no read sharing is the zero-survival case of the same chain: nothing is carried between
@@ -692,7 +725,7 @@ class PaintingParameters:
             "units": "folds",
             "dtype": "int64",
             "stored": True,
-            "provenance": "Hide every kth selected-site reference window in one of k deterministic folds.",
+            "provenance": "Hide one deterministic part of each reference window in each of k folds when fitting the legacy genotype-likelihood divisor grid.",
         },
     )
     initial_switch_rate: float = field(
@@ -741,7 +774,13 @@ class PaintingParameters:
     observation_fit_folds: int = field(
         default=3,
         metadata={
-            "provenance": "The three disjoint held-out parts of each reference bin for the joint observation fit.",
+            "provenance": (
+                "Number of read-independent calibration folds (Job B contiguous physical blocks of width "
+                "min(calibration_fold_max_bp, max(calibration_fold_min_bp, 2 * read_sharing_reach_bp)), "
+                "clamped to [>= calibration_fold_min_sites, <= calibration_fold_max_morgans] with the genetic "
+                "cap taking precedence, cycled block_index % observation_fit_folds == fold) for the joint "
+                "observation fit."
+            ),
             "role": "state", "axes": (), "units": "folds", "dtype": "int64", "stored": True,
         },
     )
@@ -755,12 +794,27 @@ class PaintingParameters:
             "role": "state", "axes": (), "units": "probability", "dtype": "float64", "stored": True,
         },
     )
-    snps_per_bin: int = field(
-        default=25,
+    max_bin_morgans: float = field(
+        default=0.00025,
         metadata={
             "provenance": (
-                "Target selected sites per emission bin (sites); sets near-equal consecutive bins "
-                "for the copying chain."
+                "Maximum genetic width of a fine painting bin (0.025 cM): holds within-bin diploid switch "
+                "probability 2 r l = 0.001 = RELEASE_ERROR at COPYING_RATE = 2/M (Wave 0C H11)."
+            ),
+            "role": "state",
+            "axes": (),
+            "units": "Morgans",
+            "dtype": "float64",
+            "stored": True,
+        },
+    )
+    max_bin_sites: int = field(
+        default=64,
+        metadata={
+            "provenance": (
+                "Execution site cap per fine painting bin (Wave 0C H11): bounds held_out_read_kernel O(sum m_b^2) "
+                "work and OpenMP stragglers (1.87x-3.3x faster on dense/coldspot contigs) and caps K = 30 coldspot "
+                "scratch RAM at ~11.4 MB/thread while resolving 20 kb panel-error tracts inside Delta M = 0 coldspots."
             ),
             "role": "state",
             "axes": (),
@@ -769,14 +823,184 @@ class PaintingParameters:
             "stored": True,
         },
     )
-    reference_snps_per_bin: int = field(
-        default=100,
+    min_bin_sites: int = field(
+        default=5,
         metadata={
-            "provenance": "Selected-site reference window for evidence tempering and pedigree observation bins.",
+            "provenance": (
+                "Minimum sites per fine painting bin when coalescing sparse bins symmetrically inside each parent "
+                "reference window (H11 sparse guard; guarded by fine_bin_merge_max_morgans): cuts 1-SNP bin "
+                "explosion ~5x on sparse 10-12 sites/cM arrays while remaining an exact 100% no-op on dense WGS."
+            ),
             "role": "state",
             "axes": (),
             "units": "sites",
             "dtype": "int64",
+            "stored": True,
+        },
+    )
+    fine_bin_merge_max_morgans: float = field(
+        default=0.005,
+        metadata={
+            "provenance": (
+                "Genetic-span ceiling 0.50 cM (0.005 M; H11 sparse guard) bounding mirror-symmetric coalescing "
+                "of sparse fine painting bins (< min_bin_sites) inside their parent reference window."
+            ),
+            "role": "state",
+            "axes": (),
+            "units": "Morgans",
+            "dtype": "float64",
+            "stored": True,
+        },
+    )
+    reference_window_morgans: float = field(
+        default=0.002,
+        metadata={
+            "provenance": (
+                "Maximum genetic width of a reference window for evidence tempering and pedigree reference painting "
+                "(0.20 cM; Wave 0C H12: avoids 30 kb long-read leakage that doubled genotype errors at 0.10 cM)."
+            ),
+            "role": "state",
+            "axes": (),
+            "units": "Morgans",
+            "dtype": "float64",
+            "stored": True,
+        },
+    )
+    reference_window_max_bp: int = field(
+        default=200_000,
+        metadata={
+            "provenance": (
+                "Physical upper bound on dense reference windows (200 kb; Wave 0C H12): protects pedigree map_scale "
+                "under 5x-10x too-low fallback maps and subdivides Delta M = 0 coldspots."
+            ),
+            "role": "state",
+            "axes": (),
+            "units": "bp",
+            "dtype": "int64",
+            "stored": True,
+        },
+    )
+    reference_window_min_bp: int = field(
+        default=25_000,
+        metadata={
+            "provenance": (
+                "Physical lower bound on reference windows (25 kb; Wave 0C H12): prevents 5x-high fallback maps "
+                "(25 cM/Mb) from shrinking windows to 8-14 kb and inflating runtime 3x-6x, unless "
+                "reference_window_max_sites or reference_window_merge_max_morgans forces a split."
+            ),
+            "role": "state",
+            "axes": (),
+            "units": "bp",
+            "dtype": "int64",
+            "stored": True,
+        },
+    )
+    reference_window_max_sites: int = field(
+        default=1024,
+        metadata={
+            "provenance": "Maximum selected sites per reference window (Wave 0C H12): bounds dense WGS working memory.",
+            "role": "state",
+            "axes": (),
+            "units": "sites",
+            "dtype": "int64",
+            "stored": True,
+        },
+    )
+    reference_window_min_sites: int = field(
+        default=25,
+        metadata={
+            "provenance": (
+                "Minimum selected sites per reference window (Wave 0C H12): coalesces sparse windows symmetrically "
+                "while combined genetic span stays <= reference_window_merge_max_morgans and sites <= max_sites."
+            ),
+            "role": "state",
+            "axes": (),
+            "units": "sites",
+            "dtype": "int64",
+            "stored": True,
+        },
+    )
+    reference_window_merge_max_morgans: float = field(
+        default=0.02,
+        metadata={
+            "provenance": (
+                "Hard genetic ceiling (2.0 cM; Wave 0C H12) guarding reference_window_min_sites and "
+                "reference_window_min_bp coalescing on sparse and ultra-high-rate maps."
+            ),
+            "role": "state",
+            "axes": (),
+            "units": "Morgans",
+            "dtype": "float64",
+            "stored": True,
+        },
+    )
+    reference_grid: bool = field(
+        default=False,
+        metadata={
+            "provenance": (
+                "When True, build painting bins directly on the reference-window grid (B = W, window_index = 0..W-1) "
+                "with no fine subdivision (used for painting/reference, painting/refit_reference and calibration)."
+            ),
+            "role": "state",
+            "axes": (),
+            "units": "1",
+            "dtype": "bool",
+            "stored": True,
+        },
+    )
+    calibration_fold_max_bp: int = field(
+        default=100_000,
+        metadata={
+            "provenance": (
+                "Upper physical width cap (100 kb; Wave 0C H12 Job B) of contiguous read-independent calibration fold "
+                "blocks for the joint observation fit."
+            ),
+            "role": "state",
+            "axes": (),
+            "units": "bp",
+            "dtype": "int64",
+            "stored": True,
+        },
+    )
+    calibration_fold_min_bp: int = field(
+        default=10_000,
+        metadata={
+            "provenance": (
+                "Lower physical target width (10 kb; Wave 0C H12 Job B) of contiguous calibration fold blocks when "
+                "read_sharing_reach_bp is small or absent."
+            ),
+            "role": "state",
+            "axes": (),
+            "units": "bp",
+            "dtype": "int64",
+            "stored": True,
+        },
+    )
+    calibration_fold_min_sites: int = field(
+        default=15,
+        metadata={
+            "provenance": (
+                "Minimum sites per Job B calibration fold block (Wave 0C H12), subordinate to "
+                "calibration_fold_max_morgans on sparse arrays."
+            ),
+            "role": "state",
+            "axes": (),
+            "units": "sites",
+            "dtype": "int64",
+            "stored": True,
+        },
+    )
+    calibration_fold_max_morgans: float = field(
+        default=0.01,
+        metadata={
+            "provenance": (
+                "Hard genetic ceiling (1.0 cM; Wave 0C H12 Job B) on contiguous calibration fold blocks; takes "
+                "precedence over calibration_fold_min_sites on sparse maps."
+            ),
+            "role": "state",
+            "axes": (),
+            "units": "Morgans",
+            "dtype": "float64",
             "stored": True,
         },
     )
@@ -854,6 +1078,21 @@ class PaintingParameters:
             "stored": True,
         },
     )
+    label_continuity_direction_morgans: float = field(
+        default=0.0005,
+        metadata={
+            "provenance": (
+                "Minimum genetic flank distance (0.05 cM; H11) inspected on each side of a link point when "
+                "classifying winner switch directions, combined with at least 2 bins and bounded by "
+                "reference_window_max_bp in coldspots."
+            ),
+            "role": "state",
+            "axes": (),
+            "units": "Morgans",
+            "dtype": "float64",
+            "stored": True,
+        },
+    )
 
     viterbi_tie: float = field(
         default=VITERBI_TIE,
@@ -883,16 +1122,45 @@ class PaintingParameters:
             or self.calibration_folds < 2
         ):
             raise SettingsError("calibration_folds must be an integer >= 2")
-        if self.reference_snps_per_bin <= 1:
-            raise SettingsError("reference_snps_per_bin must exceed 1")
         if self.observation_fit_folds < 2 or not 0 <= self.exclusion_epsilon_flag <= 0.5:
             raise SettingsError("invalid joint observation calibration parameters")
         if self.estimation_iterations < 1:
             raise SettingsError("robustness estimation requires at least one EM update")
-        if self.snps_per_bin <= 0 or self.reference_snps_per_bin <= 0:
-            raise SettingsError("painting bin sizes must be positive")
-        if self.reference_snps_per_bin % self.snps_per_bin:
-            raise SettingsError("snps_per_bin must divide reference_snps_per_bin")
+        if not np.isfinite(self.max_bin_morgans) or self.max_bin_morgans <= 0.0:
+            raise SettingsError("max_bin_morgans must be finite and positive")
+        if self.max_bin_sites <= 0:
+            raise SettingsError("max_bin_sites must be positive")
+        if self.min_bin_sites < 1:
+            raise SettingsError("min_bin_sites must be >= 1")
+        if not np.isfinite(self.fine_bin_merge_max_morgans) or self.fine_bin_merge_max_morgans < 0.0:
+            raise SettingsError("fine_bin_merge_max_morgans must be finite and nonnegative")
+        if not np.isfinite(self.reference_window_morgans) or self.reference_window_morgans <= 0.0:
+            raise SettingsError("reference_window_morgans must be finite and positive")
+        if self.max_bin_morgans > self.reference_window_morgans * (1.0 + 1e-12):
+            raise SettingsError("max_bin_morgans must not exceed reference_window_morgans")
+        if self.reference_window_max_bp <= 0:
+            raise SettingsError("reference_window_max_bp must be positive")
+        if self.reference_window_min_bp < 0 or self.reference_window_min_bp > self.reference_window_max_bp:
+            raise SettingsError("reference_window_min_bp must be in [0, reference_window_max_bp]")
+        if self.reference_window_max_sites <= 0:
+            raise SettingsError("reference_window_max_sites must be positive")
+        if self.max_bin_sites > self.reference_window_max_sites:
+            raise SettingsError("max_bin_sites must not exceed reference_window_max_sites")
+        if self.reference_window_min_sites <= 0 or self.reference_window_min_sites > self.reference_window_max_sites:
+            raise SettingsError("reference_window_min_sites must be in [1, reference_window_max_sites]")
+        if (
+            not np.isfinite(self.reference_window_merge_max_morgans)
+            or self.reference_window_merge_max_morgans < self.reference_window_morgans * (1.0 - 1e-12)
+        ):
+            raise SettingsError("reference_window_merge_max_morgans must be >= reference_window_morgans")
+        if self.calibration_fold_min_bp <= 0 or self.calibration_fold_max_bp < self.calibration_fold_min_bp:
+            raise SettingsError("invalid calibration fold bp bounds")
+        if self.calibration_fold_min_sites <= 0:
+            raise SettingsError("calibration_fold_min_sites must be positive")
+        if not np.isfinite(self.calibration_fold_max_morgans) or self.calibration_fold_max_morgans <= 0.0:
+            raise SettingsError("calibration_fold_max_morgans must be finite and positive")
+        if not np.isfinite(self.label_continuity_direction_morgans) or self.label_continuity_direction_morgans < 0.0:
+            raise SettingsError("label_continuity_direction_morgans must be finite and nonnegative")
         if self.read_classes not in (1, 3, 5, 7, 9):
             raise SettingsError("read_classes must be 1, 3, 5, 7 or 9")
         if not 0.0 <= self.foreign_read_share < 1.0:
@@ -905,6 +1173,7 @@ class PaintingParameters:
 __all__ = [
     "PaintingParameters",
     "ReadStateParameters",
+    "NOMINAL_WINDOW_SITES",
     "EMISSION_RESCALE_BELOW",
     "RATE_BOUNDS",
     "SHARE_BOUNDS",

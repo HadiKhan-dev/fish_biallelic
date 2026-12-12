@@ -644,14 +644,24 @@ def parent_failure_chain(
     """Per-candidate 2-state parent painting-failure chain (z in {0: parent bridge, 1: detached null}):
     (failure_init [N], failure_enter [N, B-1], failure_exit [N, B-1]).
 
-    Uses the shared painting-failure process (``rate`` per Morgan, mean ``length`` Morgans) on the selector's Haldane
-    distances d_b = -log(1 - 2 tau_b) / 2, smoothly modulated by each candidate's raw BACKGROUND posterior
-    g = raw_background[p, b] in [0, 1] through q_bg = g / (1 + g) in [0, 1/2]:
-      - bin 0:         pf0 = 1 - (1 - pf)(1 - q_bg(0)) = pf + (1 - pf) q_bg(0)
-      - edge k -> k+1: p01 = 1 - (1 - p01_base)(1 - q_bg(k+1)) = p01_base + (1 - p01_base) q_bg(k+1)
-                       p10 = p10_base * (1 - g(k+1))
-    with pf = rate / (rate + 1/length), mx = 1 - exp(-(rate + 1/length) d_b), p01_base = pf * mx,
-    p10_base = (1 - pf) * mx. Strictly stochastic (probabilities in [0, 1]), threshold-free and 0/1 equivariant."""
+    Exact 2-state Markov projection of Z_k = F_k v B_k for two independent indicator chains on the selector's Haldane
+    distances d_b = -log(1 - 2 tau_b) / 2:
+      - F_k: stationary continuous-time failure process (``rate`` per Morgan, mean ``length`` Morgans), with
+        pf = rate / (rate + 1/length), mx = 1 - exp(-(rate + 1/length) d_b), p01_base = pf * mx,
+        p10_base = (1 - pf) * mx.
+      - B_k ~ Bern(q_k) from each candidate's raw BACKGROUND posterior g_k = raw_background[p, k] in [0, 1] via
+        q_k = g_k / (1 + g_k) in [0, 1/2], mixing the maximally coupled zero-distance transition (weight 1 - mx) with
+        an independent draw Bern(q_{k+1}) (weight mx):
+          q_enter_0 = max(0, q_{k+1} - q_k) / (1 - q_k),   q_exit_0 = max(0, q_k - q_{k+1}) / q_k,
+          q_enter_eff = mx * q_{k+1} + (1 - mx) * q_enter_0,
+          q_exit_eff  = mx * (1 - q_{k+1}) + (1 - mx) * q_exit_0.
+    The projected chain Z = F v B has exact marginals P(Z_k = 1) = pf + (1 - pf) * q_k at every bin:
+      - bin 0:         pf0 = pf + (1 - pf) * q_0
+      - edge k -> k+1: p01 = p01_base + (1 - p01_base) * q_enter_eff
+                       p10 = (1 - pf) * (p01_base * (1 - q_k) * (1 - q_enter_eff) + q_k * q_exit_eff) / P(Z_k = 1)
+                       (with continuous limit mx * (1 - q_{k+1}) when P(Z_k = 1) == 0).
+    Strictly stochastic (probabilities in [0, 1]), subdivision-invariant, time-reversible under chromosome mirror,
+    threshold-free, and 0/1 equivariant."""
     lam = float(rate)
     mean_len = float(length)
     if not (math.isfinite(lam) and lam >= 0.0 and math.isfinite(mean_len) and mean_len > 0.0):
@@ -660,22 +670,36 @@ def parent_failure_chain(
         )
     raw_bg = np.clip(np.asarray(raw_background, dtype=np.float64), 0.0, 1.0)
     rl = lam * mean_len
-    pf = rl / (1.0 + rl)
-    q0 = raw_bg[:, 0] / (1.0 + raw_bg[:, 0])
-    failure_init = np.ascontiguousarray(np.clip(pf + (1.0 - pf) * q0, 0.0, 1.0), dtype=np.float64)
+    pf = 1.0 if math.isinf(rl) else rl / (1.0 + rl)
+    q = raw_bg / (1.0 + raw_bg)
+    failure_init = np.ascontiguousarray(np.clip(pf + (1.0 - pf) * q[:, 0], 0.0, 1.0), dtype=np.float64)
     tau = np.minimum(np.asarray(selector, dtype=np.float64), 0.5)
     with np.errstate(divide="ignore", over="ignore"):  # tau = 1/2 -> distance = inf -> mx = 1
         distance = -0.5 * np.log1p(-2.0 * tau)
         exponent = np.where(distance > 0.0, (1.0 + rl) * (distance / mean_len), 0.0)
     mx = np.clip(-np.expm1(-exponent), 0.0, 1.0)
     p01_base = pf * mx
-    p10_base = (1.0 - pf) * mx
-    g_next = raw_bg[:, 1:]
-    q_next = g_next / (1.0 + g_next)
+    q_prev = q[:, :-1]
+    q_next = q[:, 1:]
+    # 1 - q_prev >= 0.5 always since q_prev <= 0.5; guard q_prev == 0 cleanly without zero-division warnings.
+    q_enter_0 = np.where(q_next > q_prev, (q_next - q_prev) / np.maximum(1.0 - q_prev, 1e-15), 0.0)
+    q_exit_0 = np.where(q_prev > q_next, (q_prev - q_next) / np.where(q_prev > 0.0, q_prev, 1.0), 0.0)
+    q_enter_eff = mx[None, :] * q_next + (1.0 - mx[None, :]) * q_enter_0
+    q_exit_eff = mx[None, :] * (1.0 - q_next) + (1.0 - mx[None, :]) * q_exit_0
     failure_enter = np.ascontiguousarray(
-        np.clip(p01_base[None, :] + (1.0 - p01_base[None, :]) * q_next, 0.0, 1.0), dtype=np.float64
+        np.clip(p01_base[None, :] + (1.0 - p01_base[None, :]) * q_enter_eff, 0.0, 1.0), dtype=np.float64
     )
-    failure_exit = np.ascontiguousarray(np.clip(p10_base[None, :] * (1.0 - g_next), 0.0, 1.0), dtype=np.float64)
+    p_z1_prev = pf + (1.0 - pf) * q_prev
+    p10_num = (1.0 - pf) * (p01_base[None, :] * (1.0 - q_prev) * (1.0 - q_enter_eff) + q_prev * q_exit_eff)
+    # Continuous limit as pf -> 0+ at q_prev == 0 is mx * (1 - q_next).
+    failure_exit = np.ascontiguousarray(
+        np.clip(
+            np.where(p_z1_prev > 0.0, p10_num / np.where(p_z1_prev > 0.0, p_z1_prev, 1.0), mx[None, :] * (1.0 - q_next)),
+            0.0,
+            1.0,
+        ),
+        dtype=np.float64,
+    )
     return failure_init, failure_enter, failure_exit
 
 

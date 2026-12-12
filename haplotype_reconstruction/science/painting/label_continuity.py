@@ -388,6 +388,38 @@ def _outcome(
     )
 
 
+def direction_flank_bins(
+    link_bin: int,
+    bin_morgans: np.ndarray,
+    bin_centers: np.ndarray,
+    direction_morgans: float,
+    direction_max_bp: float,
+) -> tuple[int, int]:
+    """(low, high) bin indices bracketing ``link_bin`` for winner direction checks.
+
+    Spans at least 2 bins on each side and expands until covering ``>= direction_morgans``,
+    capped by ``direction_max_bp`` so Delta M = 0 coldspots stay local.
+    """
+    n_bins = len(bin_morgans)
+    low = max(0, link_bin - 2)
+    high = min(n_bins - 1, link_bin + 2)
+    m_link = float(bin_morgans[link_bin])
+    c_link = float(bin_centers[link_bin])
+    while (
+        low > 0
+        and (m_link - float(bin_morgans[low])) < direction_morgans - 1e-12
+        and (c_link - float(bin_centers[low])) < direction_max_bp - 1e-6
+    ):
+        low -= 1
+    while (
+        high + 1 < n_bins
+        and (float(bin_morgans[high]) - m_link) < direction_morgans - 1e-12
+        and (float(bin_centers[high]) - c_link) < direction_max_bp - 1e-6
+    ):
+        high += 1
+    return low, high
+
+
 def relabel_component(
     panel: ComponentPanel,
     likelihoods: evidence_windows.ArraySource,
@@ -427,7 +459,7 @@ def relabel_component(
         if 0 < first < n_selected and first not in seen:
             seen.add(first)
             links.append((first, span))
-    bins = build_bins(states.positions, config.snps_per_bin, config.reference_snps_per_bin)
+    bins = build_bins(states.positions, genetic_map, config)
     n_bins = bins.n_bins
     counts = dict(link_points=len(links), movable_rows=len(movable))
     if len(movable) < 2 or not links or n_bins < 2:
@@ -479,6 +511,7 @@ class _SampleBatches:
         size,
         bin_starts,
         bin_stops,
+        window_index,
         part_bin,
         emission_builder,
         keep_bytes=0,
@@ -490,7 +523,7 @@ class _SampleBatches:
         # sites: ``sites`` index the copy, ``columns`` are the copy's contig columns (emissions.contig_columns).
         self.resident = resident
         self.states, self.part_start, self.part_stop, self.config = states, part_start, part_stop, config
-        self.bin_starts, self.bin_stops, self.part_bin = bin_starts, bin_stops, part_bin
+        self.bin_starts, self.bin_stops, self.window_index, self.part_bin = bin_starts, bin_stops, window_index, part_bin
         self.alt_probability = states.alt_probability()
         n_samples = likelihoods.shape[0]
         self.spans = [(start, min(start + size, n_samples)) for start in range(0, n_samples, size)]
@@ -541,6 +574,7 @@ class _SampleBatches:
             self.config,
             **self.columns(start, stop),
             parts=(self.part_start, self.part_stop, self.part_bin),
+            window_index=self.window_index,
         )
         value = raw, np.any(informative, axis=1)
         if start in self._keep_starts:
@@ -685,6 +719,7 @@ def _relabel_linked(
         size,
         bins.starts,
         bins.stops,
+        bins.window_index,
         part_bin,
         emission_builder,
         keep_bytes=keep_bytes,
@@ -738,11 +773,17 @@ def _relabel_linked(
         )
         return fidelity.painted_switches(emissions, model, capable, eligible[start + rows], tie=config.viterbi_tie)
 
+    bin_morgans = np.asarray(genetic_map.cumulative_morgans(bins.centers), dtype=np.float64)
+    bin_centers = np.asarray(bins.centers, dtype=np.float64)
+    direction_morgans = float(config.label_continuity_direction_morgans)
+    direction_max_bp = float(config.reference_window_max_bp)
+
     def winner_directions(winners, maps, first, second, link_bin):
         """(a -> b, b -> a): winners whose decoded path (the default convention, labels before the move) has a
-        track in state ``first`` left of the link and ``second`` right of it, or the reverse, within two bins of it."""
+        track in state ``first`` left of the link and ``second`` right of it, or the reverse, across flanks of
+        max(2 bins, >= label_continuity_direction_morgans) bounded by reference_window_max_bp in coldspots."""
         forward = reverse = 0
-        low, high = max(0, link_bin - 2), min(n_bins - 1, link_bin + 2)
+        low, high = direction_flank_bins(link_bin, bin_morgans, bin_centers, direction_morgans, direction_max_bp)
         for start, stop in spans:
             rows = winners[(winners >= start) & (winners < stop)] - start
             if not len(rows):
@@ -1101,6 +1142,7 @@ def _relabel_linked(
             bins.starts,
             bins.stops,
             config,
+            window_index=bins.window_index,
             **samples.columns(start, stop),
         )
         switches_after += int(

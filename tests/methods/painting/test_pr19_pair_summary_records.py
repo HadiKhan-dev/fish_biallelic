@@ -31,8 +31,11 @@ def _case(n_samples=20):
     np.put_along_axis(gl, dosage[..., None], 0.999, axis=2)
     seen = np.ones_like(dosage, dtype=bool)
     panel = pb.make_panel(scrambled, positions=100_000 * np.arange(1, 61), offsets=(0, 30))
-    return panel, pb.evidence(gl, seen, pb.flat_cohort(*dosage.shape)), pb.config(snps_per_bin=5,
-                                                                                   reference_snps_per_bin=10)
+    params = pb.config(
+        max_bin_morgans=1.0, max_bin_sites=5, reference_window_morgans=1.0, reference_window_max_bp=10_000_000,
+        reference_window_max_sites=10, reference_window_min_sites=1, reference_window_merge_max_morgans=2.0,
+    )
+    return panel, pb.evidence(gl, seen, pb.flat_cohort(*dosage.shape)), params
 
 
 def _paint(panel, source, params, **kwargs):
@@ -84,7 +87,8 @@ def test_pair_summary_survives_partial_restore_and_the_painting_records(tmp_path
     assert np.any(original.pair_states[..., 0] != original.pair_states[..., 1])     # two-class pairs occur
     records.write(file, "pair-summary-painting", resumed, summarise(resumed))
     loaded = records.load(file, "pair-summary-painting", emissions=False)
-    assert loaded is not None and loaded.schema == PAINTING_SCHEMA == 5
+    assert loaded is not None and loaded.schema == PAINTING_SCHEMA == 6
+    assert np.array_equal(loaded.components[0].bins.window_index, original.bins.window_index)
     for name in NEW_FIELDS:
         value = getattr(loaded.components[0], name)
         assert value.dtype == expected[name][0], name

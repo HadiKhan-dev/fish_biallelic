@@ -1,7 +1,7 @@
 """FP10: identity junction candidates and withheld joins (pin test).
 
 Tests distinct switching-sample counting, exclusion of copied-homologue switches, inclusion of not-a-copy switches,
-pinning flanks bounded by junction_pin_reference_bins * bins_per_reference_window and parental label changes,
+pinning flanks bounded by Morgan/site flank parameters and parental label changes,
 free-partner alternative max, inclusive junction_pin_nats threshold, unaffected-flank passing, non-pinning by
 children, and union across both solves."""
 
@@ -21,14 +21,29 @@ from haplotype_reconstruction.science.phase.parameters import PhaseParameters
 pytestmark = pytest.mark.method_unit("fp10")
 
 
-def _inputs(X, V, E, par, config=None, bins_per_ref=1):
+def _inputs(X, V, E, par, config=None, *, bin_dm=0.01, bin_bp=200_000.0, bin_sites=500):
+    X = np.asarray(X, dtype=np.int64)
+    B = X.shape[2]
+    dm = np.full(max(0, B - 1), bin_dm, dtype=np.float64) if np.ndim(bin_dm) == 0 else np.asarray(bin_dm, dtype=np.float64)
+    centers = (
+        np.arange(B, dtype=np.float64) * float(bin_bp)
+        if np.ndim(bin_bp) == 0
+        else np.asarray(bin_bp, dtype=np.float64)
+    )
+    sites = (
+        np.full(B, int(bin_sites), dtype=np.int64)
+        if np.ndim(bin_sites) == 0
+        else np.asarray(bin_sites, dtype=np.int64)
+    )
     return JunctionInputs(
-        np.asarray(X, dtype=np.int64),
+        X,
         np.asarray(V, dtype=np.int8),
         np.asarray(E, dtype=np.float64),
         np.asarray(par, dtype=np.int64),
         PhaseParameters() if config is None else config,
-        int(bins_per_ref),
+        dm,
+        centers,
+        sites,
     )
 
 
@@ -85,12 +100,12 @@ def test_withheld_joins_pinning_inclusive_threshold_and_free_partner():
     V = np.full((N, 2, B), -1, dtype=np.int8)
     V[1, 0, :] = 0
     cands = [(2, j, 0, 1)]
-    cfg = PhaseParameters(junction_pin_nats=6.0, junction_pin_reference_bins=2)
+    cfg = PhaseParameters(junction_pin_nats=6.0, junction_pin_morgans=0.01, junction_pin_min_sites=100)
 
-    # 2 bins per flank (bins 1,2 and 3,4); give parent 0 exact LLR = 3.0 per bin -> 6.0 per flank (inclusive -> pinned!).
+    # 2 bins per flank (bins 1,2 and 3,4 at 0.01 M/edge, 500 sites/bin): exact LLR = 3.0 per bin -> 6.0 per flank!
     E = np.full((N, S, S, B), -3.0)
     E[0, 0, 2, :] = E[0, 2, 0, :] = 0.0
-    state = _inputs(X, V, E, par, cfg, bins_per_ref=1)
+    state = _inputs(X, V, E, par, cfg, bin_dm=0.01, bin_sites=500)
     assert homologue_pinned(state, 0, 0, j, 0, 1) is True
     assert withheld_joins(state, cands) == {}
 
@@ -98,7 +113,7 @@ def test_withheld_joins_pinning_inclusive_threshold_and_free_partner():
     E_low = E.copy()
     E_low[0, 1, 2, 3] = -2.9  # flank [3, 4] has (0 - (-2.9)) + (0 - (-3.0)) = 5.9 < 6.0
     E_low[0, 2, 1, 3] = -2.9
-    state_low = _inputs(X, V, E_low, par, cfg, bins_per_ref=1)
+    state_low = _inputs(X, V, E_low, par, cfg, bin_dm=0.01, bin_sites=500)
     assert homologue_pinned(state_low, 0, 0, j, 0, 1) is False
     assert withheld_joins(state_low, cands) == {1: [j]}
 
@@ -106,14 +121,13 @@ def test_withheld_joins_pinning_inclusive_threshold_and_free_partner():
     E_free = E.copy()
     E_free[0, 1, 3, 4] = -0.5
     E_free[0, 3, 1, 4] = -0.5
-    state_free = _inputs(X, V, E_free, par, cfg, bins_per_ref=1)
+    state_free = _inputs(X, V, E_free, par, cfg, bin_dm=0.01, bin_sites=500)
     assert homologue_pinned(state_free, 0, 0, j, 0, 1) is False
     assert withheld_joins(state_free, cands) == {1: [j]}
 
 
-def test_pinning_flank_scales_by_bins_per_reference_window_and_stops_at_parental_label_change():
-    """Window spans junction_pin_reference_bins * bins_per_reference_window fine bins, stopping at any parental
-    label change on either homologue."""
+def test_pinning_flank_scales_by_morgans_and_stops_at_parental_label_change():
+    """Window spans junction_pin_morgans (and sparse site floor), stopping at any parental label change."""
     N, S, B = 2, 4, 8
     j = 4
     X = np.zeros((N, 2, B), dtype=np.int64)
@@ -128,19 +142,19 @@ def test_pinning_flank_scales_by_bins_per_reference_window_and_stops_at_parental
     # Each bin contributes 2.5 nats. Threshold is 8.0 -> needs 4 bins (10.0 nats), fails with 2 bins (5.0 nats).
     E = np.full((N, S, S, B), -2.5)
     E[0, 0, 2, :] = E[0, 2, 0, :] = 0.0
-    cfg = PhaseParameters(junction_pin_nats=8.0, junction_pin_reference_bins=2)
+    cfg = PhaseParameters(junction_pin_nats=8.0, junction_pin_morgans=0.015, junction_pin_min_sites=100)
 
-    # bins_per_ref=1 -> window=2 bins -> 5.0 < 8.0 (not pinned).
-    assert homologue_pinned(_inputs(X, V, E, par, cfg, bins_per_ref=1), 0, 0, j, 0, 1) is False
-    # bins_per_ref=2 -> window=4 bins -> 10.0 >= 8.0 (pinned).
-    assert homologue_pinned(_inputs(X, V, E, par, cfg, bins_per_ref=2), 0, 0, j, 0, 1) is True
+    # bin_dm=0.01 M/edge -> only 2 bins (step 0: 0 M, step 1: 0.01 M; step 2: 0.02 M > 0.015) -> 5.0 < 8.0 (not pinned).
+    assert homologue_pinned(_inputs(X, V, E, par, cfg, bin_dm=0.01, bin_sites=500), 0, 0, j, 0, 1) is False
+    # bin_dm=0.005 M/edge -> 4 bins (0, 0.005, 0.010, 0.015 M) -> 10.0 >= 8.0 (pinned).
+    assert homologue_pinned(_inputs(X, V, E, par, cfg, bin_dm=0.005, bin_sites=500), 0, 0, j, 0, 1) is True
 
     # Parental partner label changes at bin 6 (on right flank) -> only bins 4 and 5 count (5.0 < 8.0 -> not pinned).
     X_change = X.copy()
     X_change[0, 1, 6:] = 3
     E_change = E.copy()
     E_change[0, 0, 3, 6:] = E_change[0, 3, 0, 6:] = 0.0
-    assert homologue_pinned(_inputs(X_change, V, E_change, par, cfg, bins_per_ref=2), 0, 0, j, 0, 1) is False
+    assert homologue_pinned(_inputs(X_change, V, E_change, par, cfg, bin_dm=0.005, bin_sites=500), 0, 0, j, 0, 1) is False
 
 
 def test_parent_carrying_both_labels_unaffected_flank_crossover_and_children_cannot_pin():
@@ -150,7 +164,7 @@ def test_parent_carrying_both_labels_unaffected_flank_crossover_and_children_can
     j = 3
     par = np.array([[-1, -1], [0, -1], [0, -1]], dtype=np.int64)
     cands = [(2, j, 0, 1)]
-    cfg = PhaseParameters(junction_pin_nats=5.0, junction_pin_reference_bins=2)
+    cfg = PhaseParameters(junction_pin_nats=5.0, junction_pin_morgans=0.01, junction_pin_min_sites=100)
 
     # Case 1 & 4: unlinked parent 0 carries {0, 1} with huge emissions; children 1 & 2 copy it -> parent 0 is NOT
     # pinned by its children, and child 1 (carrying {0, 1}) is NOT pinned because parent 0 carries {0, 1}.

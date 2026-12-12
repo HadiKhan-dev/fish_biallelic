@@ -28,8 +28,9 @@ import numpy as np
 from numba import prange, types
 
 from ...core.kernels import kernel
-from ..discovery.api import bin_layout
+from ..discovery.api import bin_layout, edge_penalties, hmm_bin_layout
 from ..shared.emissions import pair_code, predictive_likelihood
+from ..shared.parameters import PATH_DIVISOR
 
 __all__ = ["pilot_block_indices", "decode_units"]
 
@@ -54,7 +55,7 @@ _F1 = types.Array(types.float64, 1, "C", readonly=True)
         (
             _F3, _F2, _B1, types.Array(types.int8, 2, "C", readonly=True),
             types.Array(types.int64, 1, "C", readonly=True), types.int64,
-            types.float64, _F3, types.float64, types.float64, types.float64, _F1,
+            types.float64, _F3, types.float64, _F1, types.float64, _F1,
             types.Array(types.float64, 2, "C"), types.Array(types.int64, 1, "C"),
         ),
     ),
@@ -64,13 +65,15 @@ _F1 = types.Array(types.float64, 1, "C", readonly=True)
 )
 def _decode(
     likelihoods, background_likelihoods, observed, alleles, bin_edges, unknown_row,
-    decode_rate, cohort, unknown_entry, switch_penalty, allele_misread, grid,
+    decode_rate, cohort, unknown_entry, switch_penalties, allele_misread, grid,
     unit_ll, unit_cells,
 ):
     n_samples, n_sites, _ = likelihoods.shape
     rows = alleles.shape[0]
     n_states = rows * (rows + 1) // 2
     n_bins = bin_edges.shape[0] - 1
+    if n_bins <= 0 or n_sites <= 0:
+        return
     first_row = np.empty(n_states, dtype=np.int64)
     second_row = np.empty(n_states, dtype=np.int64)
     unknown = np.empty(n_states, dtype=np.int64)
@@ -105,26 +108,28 @@ def _decode(
                     background = background_likelihoods[n, site]
                     q0 = cohort[n, site, 0]
                     q2 = cohort[n, site, 1]
-                    q1 = 1.0 - q0 - q2
+                    q1 = 1.0 - (q0 + q2)
                     if q1 < 0.0:
                         q1 = 0.0
                     if unknown[st] == 2:
                         # two unexplained copies: the genotype drawn from the cohort genotype law
-                        p = q0 * l0 + q1 * l1 + q2 * l2
+                        p = (q0 * l0 + q2 * l2) + q1 * l1
                     elif unknown[st] == 1:
                         # one unexplained copy beside a fitted row: its allele drawn from the cohort (ALT with
                         # f = q2 + q1 / 2); an uncalled allele of the row keeps the shared Bernoulli(1/2) of an
                         # unknown founder allele
                         h = alleles[a if b == unknown_row else b, site]
-                        f = q2 + 0.5 * q1
-                        with_ref = (1.0 - f) * l0 + f * l1
-                        with_alt = (1.0 - f) * l1 + f * l2
+                        half_q1 = 0.5 * q1
+                        f_alt = q2 + half_q1
+                        f_ref = q0 + half_q1
+                        with_ref = f_ref * l0 + f_alt * l1
+                        with_alt = f_ref * l1 + f_alt * l2
                         p = with_ref if h == 0 else (with_alt if h == 1 else 0.5 * (with_ref + with_alt))
                     else:
                         p = predictive_likelihood(l0, l1, l2, pair_code(alleles[a, site], alleles[b, site], same))
                     total += math.log((1.0 - decode_rate) * p + decode_rate * background)
                 emission[st, k] = total
-        # Viterbi with one switch cost between any two different states (ties keep the earlier state).
+        # Viterbi with one per-edge switch cost between any two different states (ties keep the earlier state).
         # A state pays the unknown copy's prior odds against a row for each unknown copy it holds where it begins:
         # at the first bin, and at a change for each unknown copy beyond its source's (a continuing unknown copy
         # pays nothing again; sources grouped by their number of unknown copies, the earliest best state of a group).
@@ -135,6 +140,7 @@ def _decode(
         group_best = np.empty(3, dtype=np.int64)
         group_score = np.empty(3)
         for k in range(1, n_bins):
+            pen = switch_penalties[k - 1]
             group_best[:] = -1
             for st in range(n_states):
                 g = unknown[st]
@@ -150,7 +156,7 @@ def _decode(
                     if src < 0:
                         continue
                     extra = unknown[st] - g
-                    value = group_score[g] - switch_penalty - unknown_entry * (extra if extra > 0 else 0)
+                    value = group_score[g] - pen - unknown_entry * (extra if extra > 0 else 0)
                     if value > enter or (value == enter and src < source):
                         enter = value
                         source = src
@@ -196,9 +202,11 @@ def decode_units(
     observed: np.ndarray,
     latent: np.ndarray,
     *,
-    snps_per_bin: int,
+    snps_per_bin: int | None = None,
     cohort: np.ndarray,
-    switch_penalty: float,
+    switch_penalty: float | None = None,
+    intervals: np.ndarray | None = None,
+    max_bin_morgans: float = 0.00025,
     unknown_entry: float = 0.0,
     decode_rate: float,
     allele_misread: float = 0.0,
@@ -208,16 +216,44 @@ def decode_units(
     ``likelihoods`` float64[N, L, 3] normalised genotype likelihoods at the block's kept sites, ``background`` float64[N, L]
     their leave-one-out redraw likelihoods, ``cohort`` float64[N, L, 2] the cells' leave-one-out cohort homozygote
     shares (q0, q2: the unexplained copy's law, science.shared.misfit), ``observed`` bool[N, L] the cells the paths read and score, ``latent``
-    int8[K, L] the fitted founders' alleles (-1 unknown). Bins are discovery's own
-    (science.discovery.fixed_k.workspace.bin_layout)."""
+    int8[K, L] the fitted founders' alleles (-1 unknown).
+
+    When ``intervals`` (float64[max(0, L - 1)] Morgans between adjacent kept sites) is supplied, bins follow
+    discovery's Option 4B Morgan HMM layout (``hmm_bin_layout`` at ``max_bin_morgans``) and adjacent bins pay exact
+    per-edge copying-process switch costs without discovery's path divisor (``edge_penalties / PATH_DIVISOR``).
+    When ``intervals`` is omitted (unit fixtures without a map), falls back to fixed-width ``bin_layout`` bins and
+    scalar ``switch_penalty``.
+    """
+    n = likelihoods.shape[0]
     n_sites = likelihoods.shape[1]
-    width, n_bins = bin_layout(n_sites, int(snps_per_bin))
-    edges = np.minimum(np.arange(n_bins + 1, dtype=np.int64) * width, n_sites)
+    unit_ll = np.zeros((n, len(grid)), dtype=np.float64)
+    unit_cells = np.zeros(n, dtype=np.int64)
+    if n_sites == 0:
+        return unit_ll, unit_cells
+    if intervals is not None:
+        iv = np.ascontiguousarray(intervals, dtype=np.float64)
+        expected_len = max(0, n_sites - 1)
+        if iv.ndim != 1 or len(iv) != expected_len:
+            raise ValueError(f"intervals must have shape ({expected_len},); got {iv.shape}")
+        morgans = np.zeros(n_sites, dtype=np.float64)
+        if n_sites > 1:
+            morgans[1:] = np.cumsum(np.maximum(iv, 0.0))
+        bin_starts, bin_stops = hmm_bin_layout(morgans, float(max_bin_morgans))
+        edges = np.empty(len(bin_starts) + 1, dtype=np.int64)
+        edges[0] = 0
+        edges[1:] = bin_stops
+        penalties = np.ascontiguousarray(
+            edge_penalties(morgans, bin_starts, bin_stops, int(latent.shape[0])) / PATH_DIVISOR,
+            dtype=np.float64,
+        )
+    else:
+        if snps_per_bin is None or switch_penalty is None:
+            raise ValueError("snps_per_bin and switch_penalty are required when intervals is omitted")
+        width, n_bins = bin_layout(n_sites, int(snps_per_bin))
+        edges = np.minimum(np.arange(n_bins + 1, dtype=np.int64) * width, n_sites)
+        penalties = np.full(max(0, n_bins - 1), float(switch_penalty), dtype=np.float64)
     rows = np.full((latent.shape[0] + 1, n_sites), -1, dtype=np.int8)
     rows[:-1] = latent
-    n = likelihoods.shape[0]
-    unit_ll = np.zeros((n, len(grid)))
-    unit_cells = np.zeros(n, dtype=np.int64)
 
     def frozen(array, dtype):
         out = np.ascontiguousarray(array, dtype=dtype)
@@ -229,7 +265,7 @@ def decode_units(
         frozen(likelihoods, np.float64), frozen(background, np.float64), frozen(observed, np.bool_),
         frozen(rows, np.int8), frozen(edges, np.int64), int(latent.shape[0]),
         float(decode_rate), frozen(cohort, np.float64), float(unknown_entry),
-        float(switch_penalty),
+        frozen(penalties, np.float64),
         float(allele_misread),
         frozen(grid, np.float64), unit_ll, unit_cells,
     )

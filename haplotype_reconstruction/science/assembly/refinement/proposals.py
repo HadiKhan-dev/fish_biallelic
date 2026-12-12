@@ -11,7 +11,8 @@ exhaustion discards the whole template, independently of its thread-map width.
 
 from __future__ import annotations
 
-from math import isqrt
+from dataclasses import dataclass
+from math import floor, isfinite, isqrt
 
 import numpy as np
 from numba import prange
@@ -30,16 +31,23 @@ from .parameters import (
     CANONICAL_SKIP_ABSOLUTE_MARGIN,
     CANONICAL_SKIP_RELATIVE_MARGIN,
     CANONICAL_TOL,
-    COARSE_STRIDE,
-    COARSE_WINDOW,
+    COARSE_WINDOW_MAX,
+    COARSE_WINDOW_MIN,
+    COARSE_WINDOW_MORGANS,
     DOMINANCE_ABSOLUTE_MARGIN,
     DOMINANCE_RELATIVE_MARGIN,
     DOMINANCE_TOLERANCE,
-    FINE_STRIDE,
-    FINE_WINDOW,
+    FINE_WINDOW_MAX,
+    FINE_WINDOW_MIN,
+    FINE_WINDOW_MORGANS,
     HYBRID_FRONTIER,
     INTERVAL_SEED_STARTS,
     LOCAL_ITERATIONS,
+    LONG_CORRECTION_MAX,
+    LONG_CORRECTION_MIN,
+    LONG_WINDOW_MAX,
+    LONG_WINDOW_MIN,
+    LONG_WINDOW_MORGANS,
     PROGRAMME_RELATIVE_MARGIN,
     SEED_STARTS,
 )
@@ -3018,21 +3026,121 @@ def gather_macro(emissions, groups, rows_by_group):
 
 
 # ------------------------------------------------------------------ Python level
-def window_templates(blocks, groups):
+_WINDOW_SNAP_REL = 1e-11
+
+
+@dataclass(frozen=True)
+class RefinementWindows:
+    """Morgan-clamped refinement window widths, strides and long-repair correction (H10)."""
+
+    fine_window: int
+    fine_stride: int
+    coarse_window: int
+    coarse_stride: int
+    long_window: int
+    long_stride: int
+    long_correction: int
+
+
+def _morgan_window_width(median_morgans: float, target_morgans: float, low: int, high: int) -> int:
+    """Deterministic Morgan-clamped window width in units; falls back to ``high`` on 0 cM coldspots."""
+    m = float(median_morgans)
+    if not isfinite(m) or m <= 0.0 or float(target_morgans) >= int(high) * m:
+        return int(high)
+    if float(target_morgans) <= int(low) * m:
+        return int(low)
+    ratio = float(target_morgans) / m
+    # Half-up with relative ULP snap so exact half-integers stay invariant under 500-1000 cM chromosome reversal.
+    width = int(floor(ratio + 0.5 + _WINDOW_SNAP_REL * max(1.0, ratio)))
+    return max(int(low), min(int(high), width))
+
+
+def refinement_windows(panels, groups, genetic_map) -> RefinementWindows:
+    """Derive Morgan-clamped fine, coarse and long-repair windows from median block / L1-span Morgan widths.
+
+    - Fine window: target 1.5 cM (0.015 M), clamped [4, 12] prepared blocks, stride max(1, w // 2).
+    - Coarse window (L2+ L1 spans): target 8.0 cM (0.08 M), clamped [2, 6] L1 spans, stride max(1, w // 2).
+    - Long polish window: target 12.0 cM (0.12 M), clamped [16, 64] prepared blocks, stride max(1, w // 4),
+      correction max(4, min(16, fine_window)).
+    Handles 0 cM coldspots and missing maps cleanly by falling back to the upper clamps without dividing by zero.
+    """
+    m_block = 0.0
+    if panels and genetic_map is not None:
+        block_spans = [
+            float(genetic_map.interval_morgans(int(panel.positions[0]), int(panel.positions[-1])))
+            if len(panel.positions) >= 2
+            else 0.0
+            for panel in panels
+        ]
+        if block_spans:
+            m_block = float(np.median(block_spans))
+    fine_window = _morgan_window_width(m_block, FINE_WINDOW_MORGANS, FINE_WINDOW_MIN, FINE_WINDOW_MAX)
+    fine_stride = max(1, fine_window // 2)
+    long_window = _morgan_window_width(m_block, LONG_WINDOW_MORGANS, LONG_WINDOW_MIN, LONG_WINDOW_MAX)
+    long_stride = max(1, long_window // 4)
+    long_correction = max(LONG_CORRECTION_MIN, min(LONG_CORRECTION_MAX, fine_window))
+
+    m_l1 = 0.0
+    if groups is not None and len(groups) > 0 and panels and genetic_map is not None:
+        l1_spans = [
+            float(genetic_map.interval_morgans(int(panels[a].positions[0]), int(panels[b - 1].positions[-1])))
+            if len(panels[a].positions) > 0
+            and len(panels[b - 1].positions) > 0
+            and int(panels[b - 1].positions[-1]) >= int(panels[a].positions[0])
+            else 0.0
+            for a, b in groups
+        ]
+        if l1_spans:
+            m_l1 = float(np.median(l1_spans))
+    coarse_window = _morgan_window_width(m_l1, COARSE_WINDOW_MORGANS, COARSE_WINDOW_MIN, COARSE_WINDOW_MAX)
+    coarse_stride = max(1, coarse_window // 2)
+    return RefinementWindows(
+        fine_window=fine_window,
+        fine_stride=fine_stride,
+        coarse_window=coarse_window,
+        coarse_stride=coarse_stride,
+        long_window=long_window,
+        long_stride=long_stride,
+        long_correction=long_correction,
+    )
+
+
+def window_templates(
+    blocks,
+    groups,
+    *,
+    windows: RefinementWindows | None = None,
+    fine_window: int | None = None,
+    fine_stride: int | None = None,
+    coarse_window: int | None = None,
+    coarse_stride: int | None = None,
+):
     """Fine windows over blocks and coarse windows over L1 spans: [(kind, first unit, end unit)]."""
+    fw = FINE_WINDOW_MAX if windows is None else int(windows.fine_window)
+    if fine_window is not None:
+        fw = int(fine_window)
+    fs = max(1, fw // 2) if (windows is None or fine_window is not None) else int(windows.fine_stride)
+    if fine_stride is not None:
+        fs = int(fine_stride)
+    cw = COARSE_WINDOW_MAX if windows is None else int(windows.coarse_window)
+    if coarse_window is not None:
+        cw = int(coarse_window)
+    cs = max(1, cw // 2) if (windows is None or coarse_window is not None) else int(windows.coarse_stride)
+    if coarse_stride is not None:
+        cs = int(coarse_stride)
     tasks = []
-    if FINE_WINDOW >= blocks:
+    if fw >= blocks:
         starts = [0]
     else:
-        starts = sorted(set(range(0, blocks - FINE_WINDOW + 1, FINE_STRIDE)) | {blocks - FINE_WINDOW})
-    tasks.extend(("fine", a, min(blocks, a + FINE_WINDOW)) for a in starts)
+        starts = sorted(set(range(0, blocks - fw + 1, fs)) | {blocks - fw})
+    tasks.extend(("fine", a, min(blocks, a + fw)) for a in starts)
     if groups is not None:
         units = len(groups)
-        if COARSE_WINDOW >= units:
+        if cw >= units:
             starts = [0]
         else:
-            starts = sorted(set(range(0, units - COARSE_WINDOW + 1, COARSE_STRIDE)) | {units - COARSE_WINDOW})
-        tasks.extend(("coarse", i, min(units, i + COARSE_WINDOW)) for i in starts)
+            starts = sorted(set(range(0, units - cw + 1, cs)) | {units - cw})
+        tasks.extend(("coarse", i, min(units, i + cw)) for i in starts)
     return tasks
 
 
@@ -3152,7 +3260,7 @@ class WindowSolver:
     uses a fixed frontier and dimension-derived seeded-search storage.
     """
 
-    def __init__(self, arrays, context, penalty, work_coefficient, source_start=0):
+    def __init__(self, arrays, context, penalty, work_coefficient, source_start=0, *, windows: RefinementWindows | None = None):
         if not isinstance(work_coefficient, (int, np.integer)) or work_coefficient <= 0:
             raise SettingsError("window_work_coefficient must be a positive integer")
         self.work_coefficient = int(work_coefficient)
@@ -3170,7 +3278,10 @@ class WindowSolver:
                 [tuple(int(x) for x in group) for group in groups],
                 [np.ascontiguousarray(path, np.int64) for path in paths],
             )
-        self.templates = window_templates(self.blocks, None if self.coarse is None else self.coarse[0])
+        self.windows = windows
+        self.templates = window_templates(
+            self.blocks, None if self.coarse is None else self.coarse[0], windows=self.windows
+        )
         # Block range [a, c) of every template (proposal caches hold flank messages there).
         self.spans = [
             (a, c) if kind == "fine" else (self.coarse[0][a][0], self.coarse[0][c - 1][1])
@@ -3615,6 +3726,8 @@ __all__ = [
     "solve_template_stage2",
     "slice_list",
     "gather_macro",
+    "RefinementWindows",
+    "refinement_windows",
     "window_templates",
     "focal_chunks",
     "merge_focal_chunks",

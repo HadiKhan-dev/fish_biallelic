@@ -243,7 +243,11 @@ class _Archive:
                 key = known_content_key(
                     solution.haplotypes,
                     unknown_alleles(
-                        solution.assignments, self.observed, solution.k, tie_mask=solution_tie_mask(solution)
+                        solution.assignments,
+                        self.observed,
+                        solution.k,
+                        tie_mask=None if solution.bin_assignments is not None else solution_tie_mask(solution),
+                        bin_assignments=solution.bin_assignments,
                     ),
                 )
             self.science[solution.key] = key
@@ -423,8 +427,16 @@ class SearchState:
         # (science.shared.misfit.start_copy_mass; N, the block's samples).
         self.unknown_copy_mass = start_copy_mass(likelihood.shape[0])
         self.workspace = prepare_workspace(
-            likelihood, observed, config.model, self.quanta, bin_reset=bin_reset, cohort=self.cohort, reverse=reverse,
-            threads=threads, unknown_copy_mass=self.unknown_copy_mass,
+            likelihood,
+            observed,
+            config.model,
+            self.quanta,
+            bin_reset=bin_reset,
+            intervals=intervals,
+            cohort=self.cohort,
+            reverse=reverse,
+            threads=threads,
+            unknown_copy_mass=self.unknown_copy_mass,
         )
         self.growth = growth_inputs(likelihood, observed, self.counter, reverse=reverse, keep=keep)
         self.residual_inputs = ResidualInputs(likelihood, observed, reverse=reverse, keep=keep, diagnostics=diagnostics)

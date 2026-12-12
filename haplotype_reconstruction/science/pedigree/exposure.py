@@ -23,6 +23,46 @@ from numba import prange
 
 from ...core.kernels import kernel
 from .kernels.decision import OVERLOADS
+from .numerical_parameters import SELECTOR_SWITCH_FLOOR
+
+# Default nominal genetic span (0.20 cM = 0.002 M, matching H12 reference_window_morgans) of one exposure bin.
+NOMINAL_EXPOSURE_BIN_MORGANS = 0.002
+_ZERO_SWITCH_THRESHOLD = SELECTOR_SWITCH_FLOOR * (1.0 + 1e-9)
+
+
+def bin_morgan_weights(
+    selector_switch_probability: np.ndarray,
+    nominal_morgans: float = NOMINAL_EXPOSURE_BIN_MORGANS,
+    *,
+    switch_clip: float = 0.499999,
+    fallback_uniform: bool = True,
+) -> np.ndarray:
+    """float64[B]: Morgan-weighted nominal bin weights of one component from its ``B - 1`` meiotic switch probabilities.
+
+    Each bin receives its midpoint genetic span divided by ``nominal_morgans``: endpoint bins take their single
+    adjacent edge distance, interior bins take ``0.5 * (d[b - 1] + d[b])``. Edges at or below the zero-recombination
+    floor ``SELECTOR_SWITCH_FLOOR`` contribute ``0.0`` Morgans so a ``ΔM = 0`` coldspot cannot hijack exposure.
+    Strictly mirror-symmetric under chromosome reversal. When total genetic length is zero (``B == 1`` or all
+    ``ΔM == 0``), returns equal unit weights if ``fallback_uniform`` is True, else zeros so a multi-component
+    caller can apply the uniform fallback at chromosome scope.
+    """
+    nom = float(nominal_morgans)
+    if not np.isfinite(nom) or nom <= 0.0:
+        raise ValueError(f"nominal_morgans must be finite and positive; got {nominal_morgans!r}")
+    switch = np.asarray(selector_switch_probability, dtype=np.float64)
+    n_bins = len(switch) + 1
+    if n_bins == 1:
+        return np.ones(1, dtype=np.float64) if fallback_uniform else np.zeros(1, dtype=np.float64)
+    effective = np.where(switch <= _ZERO_SWITCH_THRESHOLD, 0.0, np.minimum(switch, float(switch_clip)))
+    distances = -0.5 * np.log1p(-2.0 * effective)
+    weights = np.empty(n_bins, dtype=np.float64)
+    weights[0] = distances[0]
+    weights[-1] = distances[-1]
+    if n_bins > 2:
+        weights[1:-1] = 0.5 * (distances[:-1] + distances[1:])
+    if float(weights.sum()) <= 0.0:
+        return np.ones(n_bins, dtype=np.float64) if fallback_uniform else np.zeros(n_bins, dtype=np.float64)
+    return np.ascontiguousarray(weights / nom, dtype=np.float64)
 
 
 @kernel(overloads=OVERLOADS["exposure._unit"], cache=True, inline="always", nogil=True)
@@ -76,8 +116,9 @@ def _edges(
     both,
     any_presence,
     full_presence,
+    bin_weights,
 ):
-    """Symmetric matched and exposed bins [N, N] of the requested edges (diagonal: self coverage)."""
+    """Symmetric matched and exposed Morgan-weighted bins [N, N] of the requested edges (diagonal: self coverage)."""
     n_samples, n_bins = both.shape
     n_features = len(pair_first)
     matched = np.zeros((n_samples, n_samples), dtype=np.float64)
@@ -86,10 +127,13 @@ def _edges(
         if available[child] and diagonal_required[child]:
             diagonal = 0.0
             for block in range(n_bins):
+                weight = bin_weights[block]
+                if weight == 0.0:
+                    continue
                 present = 0.0
                 for feature in range(n_features):
                     present += masses[child, block, feature] * pair_has_anchor[feature]
-                diagonal += _unit(present)
+                diagonal += weight * _unit(present)
             matched[child, child] = diagonal
             exposed[child, child] = diagonal
     # One equal-sized parallel task per requested upper-triangle edge (no triangular tail).
@@ -99,6 +143,9 @@ def _edges(
         edge_match = 0.0
         edge_exposure = 0.0
         for block in range(n_bins):
+            weight = bin_weights[block]
+            if weight == 0.0:
+                continue
             block_match = 0.0
             full_nonmatch = 0.0
             for feature in range(n_features):
@@ -123,11 +170,11 @@ def _edges(
                 block_match += child_mass * match_probability
                 full_nonmatch += child_mass * full_nonmatch_probability
             block_match = _unit(block_match)
-            edge_match += block_match
+            edge_match += weight * block_match
             # A disjoint probability mass: inclusion-exclusion can cancel to a tiny negative value,
             # so keep its nonnegative bound and exposure never rounds below the match.
             block_exposure = _unit(block_match + max(0.0, full_nonmatch))
-            edge_exposure += block_exposure
+            edge_exposure += weight * block_exposure
         matched[child, parent] = edge_match
         matched[parent, child] = edge_match
         exposed[child, parent] = edge_exposure
@@ -146,8 +193,9 @@ def _pairs(
     both,
     any_presence,
     full_presence,
+    bin_weights,
 ):
-    """Explained and exposed bins [T] of the panel rows (as ``_edges``)."""
+    """Explained and exposed Morgan-weighted bins [T] of the panel rows (as ``_edges``)."""
     n_bins = both.shape[1]
     n_features = len(pair_first)
     explained = np.zeros(len(trios), dtype=np.float64)
@@ -159,6 +207,9 @@ def _pairs(
         if not available[child] or not available[parent1] or not available[parent2]:
             continue
         for block in range(n_bins):
+            weight = bin_weights[block]
+            if weight == 0.0:
+                continue
             block_explained = 0.0
             full_nonexplained = 0.0
             for feature in range(n_features):
@@ -192,9 +243,9 @@ def _pairs(
                     * (both[parent1, block] * both[parent2, block] - full_assignment)
                 )
             block_explained = _unit(block_explained)
-            explained[row] += block_explained
+            explained[row] += weight * block_explained
             block_exposure = _unit(block_explained + max(0.0, full_nonexplained))
-            exposed[row] += block_exposure
+            exposed[row] += weight * block_exposure
     return explained, exposed
 
 
@@ -205,14 +256,24 @@ def expected_structure(
     trios: np.ndarray,
     available: np.ndarray,
     claim_threads=lambda: None,
+    *,
+    bin_weights: np.ndarray | None = None,
 ):
     """(edge matched [N, N], edge exposed [N, N], pair explained [T], pair exposed [T]) in posterior-expected
-    painting bins: sums over the bins of ``masses``, so the values of a bin range add over its pieces.
+    weighted painting bins: weighted sums over the bins of ``masses``, so the values of a bin range add over its
+    pieces. ``bin_weights`` float64 [B] gives each bin's Morgan weight (default: equal unit weights 1.0 per bin).
 
     ``masses`` float64 [N, B, S (S + 1) / 2] unordered pair masses (``pair_masses``);
     ``required_edges`` bool [N, N] symmetric (edges to evaluate; the diagonal requests self
     coverage); ``available`` bool [N] gates evidence-free samples to zero.
     """
+    n_bins = masses.shape[1]
+    if bin_weights is None:
+        weights = np.ones(n_bins, dtype=np.float64)
+    else:
+        weights = np.array(bin_weights, dtype=np.float64, order="C", copy=True)
+        if weights.shape != (n_bins,):
+            raise ValueError(f"exposure bin_weights shape {weights.shape} differs from bin count {n_bins}")
     n_states = anchored_states.shape[0]
     pair_first, pair_second = np.triu_indices(n_states)
     feature_of = np.empty((n_states, n_states), dtype=np.int64)
@@ -240,6 +301,7 @@ def expected_structure(
         both,
         any_presence,
         full_presence,
+        weights,
     )
     claim_threads()
     explained, pair_exposed = _pairs(
@@ -252,5 +314,6 @@ def expected_structure(
         both,
         any_presence,
         full_presence,
+        weights,
     )
     return matched, exposed, explained, pair_exposed

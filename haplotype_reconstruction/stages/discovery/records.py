@@ -49,15 +49,15 @@ class BlockAdapter:
 
 
 class PlanAdapter:
-    """The ordered block domain, stored through its canonical contract."""
+    """The ordered block domain and working-map block spans, stored through its canonical contract."""
 
-    schema = 1
+    schema = 2
 
     def encode(self, product: DiscoveryPlan) -> dict:
-        from ...core.errors import InvariantError
-
         if type(product.blocks) is not int or product.blocks < 0:
             raise InvariantError("discovery block count must be a nonnegative integer")
+        if len(product.block_spans) != product.blocks:
+            raise InvariantError("discovery plan block_spans length differs from block count")
         return to_payload(product)
 
     def decode(self, payload: Mapping[str, Any]) -> DiscoveryPlan:
@@ -120,7 +120,9 @@ def identities(
     def derive(unit: tuple[str, int]) -> str:
         return hashlib.sha256((head + canonical_json(list(unit)) + tail).encode()).hexdigest()
 
-    result = {PLAN: derive(("plan", blocks)), **{block_key(i): derive(("block", i)) for i in range(blocks)}}
+    # The plan identity binds evidence, observation, working genetic map, discovery parameters (including
+    # BlockPartitionParameters), code, policy and ties — which uniquely determine block_spans and block count.
+    result = {PLAN: derive(("plan", 0)), **{block_key(i): derive(("block", i)) for i in range(blocks)}}
     _IDENTITIES[key] = result
     return dict(result)
 
@@ -149,8 +151,8 @@ class Reader:
     product: str
     blocks: int
     key: str = PLAN
-    schema: int = 1
-    items: tuple[str, ...] = ("schema", "blocks")
+    schema: int = PlanAdapter.schema
+    items: tuple[str, ...] = ("schema", "blocks", "block_spans")
 
     @property
     def identity(self) -> str:
@@ -158,7 +160,7 @@ class Reader:
 
     def decode(self, payload: Mapping[str, Any]) -> tuple:
         if PlanAdapter().decode(payload).blocks != self.blocks:
-            raise InvariantError("discovery plan block count differs from evidence")
+            raise InvariantError("discovery plan block count differs from expected")
         products = []
         with self.file.batch() as reader:  # one index snapshot and handle for every block record
             for index in range(self.blocks):
@@ -211,12 +213,15 @@ def expected(
     product: str,
     contig: str | None = None,
     stage: str | None = None,
+    blocks: int | None = None,
 ) -> Reader | None:
-    """Derive expected identities from the manifest and checked evidence publication.
+    """Derive expected identities from the manifest, checked evidence publication, and working map.
 
-    The evidence's small block-span array fixes the complete block domain. Every
-    block header is checked before returning a request, including None results.
-    Neither stored discovery identities nor a completion marker supply an input.
+    The plan identity binds evidence, observation, working map and discovery parameters (including
+    ``BlockPartitionParameters``), which uniquely determine ``DiscoveryPlan.block_spans`` and the
+    block count. Callers before plan publication (``stages.discovery.tasks.run``) supply ``blocks``
+    computed from ``partition_blocks``; downstream readers omit ``blocks`` and read the checked plan
+    count under that independently derived plan identity.
     """
     from ..evidence import records as evidence_records
     from ..observation import records as observation_records
@@ -232,23 +237,45 @@ def expected(
     request = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
     if request is None:
         raise InvariantError("discovery requires published evidence")
-    saved = read_items(file, request.key, request.identity, ("schema", "block_spans"))
+    saved = read_items(file, request.key, request.identity, ("schema",))
     if saved is None:
         raise InvariantError("discovery evidence publication is incomplete")
     require_schema(saved.payload, request.schema)
-    count = len(saved.payload["block_spans"])
-    expected = identities(
-        from_payload(DiscoveryParameters, manifest["parameters"]["discovery"]),
+    discovery_params = from_payload(DiscoveryParameters, manifest["parameters"]["discovery"])
+    observation_id = observation_records.bound_identity(store, manifest)
+    # The working map partitions blocks (H1/H2) and prices switches between HMM bins (H3).
+    working_map_id = map_identity(store, manifest, contig)
+    policy = NumericalPolicy(**manifest["numerical_policy"])
+    ties = TieSettings(reverse=bool(manifest["ties"]["reverse"]), keep=tuple(manifest["ties"]["keep"]))
+    if blocks is None:
+        plan_id = identities(
+            discovery_params,
+            contig=contig,
+            blocks=0,
+            evidence_identity=request.identity,
+            observation_identity=observation_id,
+            map_identity=working_map_id,
+            numerical_policy=policy,
+            ties=ties,
+        )[PLAN]
+        saved_plan = read_items(file, PLAN, plan_id, ("schema", "blocks"))
+        if saved_plan is None:
+            raise InvariantError("discovery plan is not published; supply blocks or run discovery")
+        require_schema(saved_plan.payload, PlanAdapter.schema)
+        count = int(saved_plan.payload["blocks"])
+    else:
+        count = int(blocks)
+    expected_ids = identities(
+        discovery_params,
         contig=contig,
         blocks=count,
         evidence_identity=request.identity,
-        observation_identity=observation_records.bound_identity(store, manifest),
-        # The working map prices a switch between bins (science.discovery.run.block_bin_reset).
-        map_identity=map_identity(store, manifest, contig),
-        numerical_policy=NumericalPolicy(**manifest["numerical_policy"]),
-        ties=TieSettings(reverse=bool(manifest["ties"]["reverse"]), keep=tuple(manifest["ties"]["keep"])),
+        observation_identity=observation_id,
+        map_identity=working_map_id,
+        numerical_policy=policy,
+        ties=ties,
     )
-    return Reader(file, expected, product, count)
+    return Reader(file, expected_ids, product, count)
 
 
 def result_reader(
@@ -274,7 +301,9 @@ def result_reader(
     # one handle (CheckpointFile.batch); per block, an index refresh and an open cost a network filesystem far more
     # than the small decode (chr3 at 0.5x: 7,533 blocks, read again by every process that checks the domain).
     with file.batch() as reader:
-        plan = read_items(file, PLAN, expected_identities[PLAN], ("schema", "blocks"), reader=reader)
+        plan = read_items(
+            file, PLAN, expected_identities[PLAN], ("schema", "blocks", "block_spans"), reader=reader
+        )
         blocks = [
             read_items(file, block_key(i), expected_identities[block_key(i)], ("schema", "block", "kind"), reader=reader)
             for i in range(count)
@@ -283,7 +312,7 @@ def result_reader(
     if plan is None or len(present) < count:
         return None
     if PlanAdapter().decode(plan.payload).blocks != count:
-        raise InvariantError("discovery plan block count differs from evidence")
+        raise InvariantError("discovery plan block count differs from expected")
     for index, block in enumerate(present):
         require_schema(block.payload, BlockAdapter.schema)
         if block.payload["block"] != index or block.payload["kind"] not in ("discovered", "uninformative"):

@@ -3,14 +3,14 @@
 For a panel of K founder paths (``rows[f, j]`` = the local row of block j that path f copies) and
 the binned emissions e of :class:`.emissions.EmissionLayout`, sample s scores
 
-    V_s(P) = max over state sequences z_1 .. z_T of sum_t e_s(z_t, t) - penalty x #{t: z_t != z_(t-1)},
+    V_s(P) = max over state sequences z_1 .. z_T of sum_t e_s(z_t, t) - sum_{t >= 2: z_t != z_(t-1)} penalties[t],
 
 a state being an unordered pair {a, c} of panel paths (its emission at bin t of block j is the
 layout's value for the local rows (rows[a, j], rows[c, j])). The recursion per bin is
 
-    S_t(z) = max(S_(t-1)(z), max_z' S_(t-1)(z') - penalty) + e(z, t),   V_s = max_z S_T(z).
+    S_t(z) = max(S_(t-1)(z), max_z' S_(t-1)(z') - penalties[t]) + e(z, t),   V_s = max_z S_T(z).
 
-Unphased emissions and a uniform penalty make the ordered states (a, c) and (c, a) carry equal
+Unphased emissions and state-independent per-edge penalties make the ordered states (a, c) and (c, a) carry equal
 scores at every bin, so the K(K + 1)/2 pairs a <= c (in the order (0, 0), (0, 1), .., (K-1, K-1))
 carry the programme. Tie rules (they define the painting traceback): the switch source is the
 first maximiser of S_(t-1) in pair order, and a state stays when stay >= switch.
@@ -39,7 +39,7 @@ from haplotype_reconstruction.core.kernels import kernel
 from haplotype_reconstruction.core.numerics import max_range
 
 from ..pairs import state_pairs
-from .emissions import pair_index
+from .emissions import as_penalties, pair_index
 from .kernels import overloads_for
 
 
@@ -160,7 +160,7 @@ def forward(
     rows,
     first,
     second,
-    penalty,
+    penalties,
     sample,
     out,
     singles,
@@ -172,6 +172,7 @@ def forward(
     """Forward maxima out[t] = max_z S_t(z) of one sample over the given unordered states.
 
     rows: int64[K, n] local rows of the panel paths; first, second: the states (pair_lists);
+    penalties: float64[T] per-edge switch penalties (penalties[t] for edge (t - 1) -> t, entry 0 unused);
     gathered: a (widest block bins, states) buffer. With ``record``, the single covers (and with
     ``record_pairs`` the disjoint pair covers) of every bin's maximiser set are marked in singles
     and pairs (record_covers). out[T - 1] = V_s.
@@ -198,7 +199,7 @@ def forward(
                 best = _start(scores, n, gathered, marker)
             else:
                 # best: the previous bin's maximum (the scores have not changed since)
-                best = _advance(scores, n, gathered, marker, best - penalty)
+                best = _advance(scores, n, gathered, marker, best - penalties[t])
             out[t] = best
             if record:
                 record_covers(scores, best, first, second, singles, pairs, record_pairs)
@@ -206,9 +207,9 @@ def forward(
 
 
 @kernel(overloads=overloads_for(__name__, "score_samples"), cache=True, parallel=True, nogil=True)
-def score_samples(flat, block_start, block_haps, block_bins, rows, penalty, sample_ids):
+def score_samples(flat, block_start, block_haps, block_bins, rows, penalties, sample_ids):
     """V_s of the panel ``rows`` (int64[K, n]) for the samples ``sample_ids`` (float64, in that
-    order; emissions: an EmissionLayout's arrays)."""
+    order; emissions: an EmissionLayout's arrays; penalties: float64[T] per-edge switch costs)."""
     k = rows.shape[0]
     first, second = pair_lists(np.ones(k, np.bool_))
     n = len(first)
@@ -237,14 +238,14 @@ def score_samples(flat, block_start, block_haps, block_bins, rows, penalty, samp
                 if t == 0:
                     best = _start(scores, n, gathered, marker)
                 else:
-                    best = _advance(scores, n, gathered, marker, best - penalty)
+                    best = _advance(scores, n, gathered, marker, best - penalties[t])
                 t += 1
         result[position] = best
     return result
 
 
 @kernel(overloads=overloads_for(__name__, "paint"), cache=True, parallel=True, nogil=True)
-def paint(flat, block_start, block_haps, block_bins, rows, penalty, start, stop, relative, reverse=False):
+def paint(flat, block_start, block_haps, block_bins, rows, penalties, start, stop, relative, reverse=False):
     """Viterbi paintings of samples start .. stop - 1: per bin the state a * K + c (a <= c) of the
     maximising sequence (the traceback of :func:`forward`'s recursion; same values). Tie rules within
     the band b = relative x max(1, |the bin's best score|) (relative 0 uses exact comparisons): the switch source
@@ -298,7 +299,7 @@ def paint(flat, block_start, block_haps, block_bins, rows, penalty, start, stop,
                         if current[z] >= best - band:
                             source = z
                             break
-                    switch_base = best - penalty
+                    switch_base = best - penalties[t]
                     for z in range(pairs):
                         emission = gathered[marker, z]
                         stay = current[z] + emission
@@ -343,7 +344,8 @@ def panel_scores(layout, rows, penalty, samples=None) -> np.ndarray:
     sample_ids = (
         np.arange(layout.samples, dtype=np.int64) if samples is None else np.ascontiguousarray(samples, dtype=np.int64)
     )
-    return score_samples(*layout.arrays(), np.ascontiguousarray(rows, dtype=np.int64), float(penalty), sample_ids)
+    penalties = as_penalties(penalty, layout.total_bins)
+    return score_samples(*layout.arrays(), np.ascontiguousarray(rows, dtype=np.int64), penalties, sample_ids)
 
 
 def painting(layout, rows, penalty, tensor_budget_mb, claim, reverse=False) -> np.ndarray:
@@ -355,6 +357,7 @@ def painting(layout, rows, penalty, tensor_budget_mb, claim, reverse=False) -> n
 
     relative = float(ASSEMBLY_QUANTA["paint"][1])
     rows = np.ascontiguousarray(rows, dtype=np.int64)
+    penalties = as_penalties(penalty, layout.total_bins)
     k = rows.shape[0]
     samples, bins = layout.samples, layout.total_bins
     bytes_per_sample = max(1, k * (k + 1) // 2 * bins * 4)
@@ -363,12 +366,12 @@ def painting(layout, rows, penalty, tensor_budget_mb, claim, reverse=False) -> n
     for start in range(0, samples, chunk):
         stop = min(samples, start + chunk)
         claim()
-        result[start:stop] = paint(*layout.arrays(), rows, float(penalty), start, stop, relative, bool(reverse))
+        result[start:stop] = paint(*layout.arrays(), rows, penalties, start, stop, relative, bool(reverse))
     return result
 
 
 @kernel(overloads=overloads_for(__name__, "minimum_switches"), cache=True, parallel=True, nogil=True)
-def minimum_switches(flat, block_start, block_haps, block_bins, rows, penalty, samples):
+def minimum_switches(flat, block_start, block_haps, block_bins, rows, penalties, samples):
     """Exact minimum state changes among score-optimal paths, per sample.
 
     The primary recurrence is the ordinary join score, without a traceback band. Counts
@@ -379,7 +382,7 @@ def minimum_switches(flat, block_start, block_haps, block_bins, rows, penalty, s
     for sample in prange(samples):
         values = np.zeros(len(first))
         counts = np.zeros(len(first), np.int64)
-        started = False
+        t = 0
         for block in range(len(block_start)):
             haps, bins = block_haps[block], block_bins[block]
             base = block_start[block] + sample * (haps * (haps + 1) // 2) * bins
@@ -391,15 +394,15 @@ def minimum_switches(flat, block_start, block_haps, block_bins, rows, penalty, s
                         best, fewest = values[state], counts[state]
                     elif values[state] == best:
                         fewest = min(fewest, counts[state])
+                switch = best - penalties[t] if t > 0 else -np.inf
                 for state in range(len(first)):
                     stay = values[state]
-                    switch = best - penalty
-                    if started and (switch > stay or (switch == stay and fewest + 1 < counts[state])):
+                    if t > 0 and (switch > stay or (switch == stay and fewest + 1 < counts[state])):
                         values[state] = switch
                         counts[state] = fewest + 1
                     at = base + pair_index(rows[first[state], block], rows[second[state], block]) * bins
                     values[state] += flat[at + marker]
-                started = True
+                t += 1
         best = np.max(values)
         minimum = np.iinfo(np.int64).max
         for state in range(len(first)):

@@ -118,7 +118,7 @@ def stack(
         pieces.extend(b.descriptors)
         piece_contig.extend([index] * len(nominal))
         piece_unit.extend(nominal.tolist())
-        piece_bins.extend(np.asarray(b.total_bins, dtype=np.int64).tolist())
+        piece_bins.extend(int(d.stop_bin - d.first_bin) for d in b.descriptors)
         piece_markers.extend(np.asarray(b.informative_markers, dtype=np.int64).tolist())
         contig_junctions.append(np.asarray(b.junctions).sum(axis=0))
         contig_callable.append(np.asarray(b.callable_bins).sum(axis=0))

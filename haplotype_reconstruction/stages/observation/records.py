@@ -72,6 +72,8 @@ def _identities(store, manifest) -> dict:
         if request is None:
             raise InvariantError("the observation pilot requires every analysed contig's evidence")
         inputs[c + "/evidence"] = request.identity
+        # pilot_counts partitions every analysed contig's blocks on its configured map before sharing out pilot counts.
+        inputs[c + "/genetic_map"] = manifest["map_identities"][c]
     discovery, observation = parameters(manifest)
     policy = NumericalPolicy(**manifest["numerical_policy"])
     code = code_dependency_identity(CODE_ROOTS)
@@ -89,9 +91,9 @@ def _identities(store, manifest) -> dict:
             tie_keep=tuple(manifest["ties"]["keep"]),
         ).identity
 
-    # A contig's fits price discovery's switch between bins on that contig's configured map (tasks.run); the pooled
-    # product binds every fit and so every map.
-    out = {("fits", c): identity("fits", c, upstream={c + "/genetic_map": manifest["map_identities"][c]}) for c in contigs}
+    # Each contig's fits bind every analysed contig's evidence and configured map (tasks.pilot_counts + tasks.run);
+    # the pooled product binds every fit.
+    out = {("fits", c): identity("fits", c) for c in contigs}
     out[(OBSERVATION, None)] = identity(OBSERVATION, upstream={f"{c}/fits": out[("fits", c)] for c in contigs})
     return out
 

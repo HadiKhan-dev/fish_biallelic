@@ -564,7 +564,13 @@ def test_execute_contig_sparse_pair_array_site_error_and_miss_exclusions(tmp_pat
     comp_paint = SimpleNamespace(
         panel=panel,
         states=inputs.painting.states,
-        bins=inputs.painting.bins,
+        bins=SimpleNamespace(
+            starts=inputs.painting.bins.starts,
+            stops=inputs.painting.bins.stops,
+            centers=inputs.painting.bins.centers,
+            edges=inputs.painting.bins.edges,
+            window_index=inputs.painting.window_index,
+        ),
         transitions=inputs.painting.transitions,
         local_keys=inputs.painting.local_keys,
         eligible=inputs.painting.eligible,
@@ -587,8 +593,6 @@ def test_execute_contig_sparse_pair_array_site_error_and_miss_exclusions(tmp_pat
         parameters=SimpleNamespace(
             read_classes=1,
             emission_log_floor=inputs.painting.emission_log_floor,
-            snps_per_bin=1,
-            reference_snps_per_bin=inputs.painting.bins_per_reference_window,
         ),
     )
     comp_refit = ComponentRefit(
@@ -712,7 +716,12 @@ def test_execute_contig_multicomponent_offset_and_all_excluded_yield(monkeypatch
 
     def _mk_comp(inp, pan, st, bn):
         return SimpleNamespace(
-            panel=pan, states=st, bins=bn, transitions=inp.painting.transitions,
+            panel=pan, states=st,
+            bins=SimpleNamespace(
+                starts=bn.starts, stops=bn.stops, centers=bn.centers, edges=bn.edges,
+                window_index=inp.painting.window_index,
+            ),
+            transitions=inp.painting.transitions,
             local_keys=inp.painting.local_keys, eligible=inp.painting.eligible,
             labels=inp.painting.labels, classes=inp.painting.classes, status=inp.painting.status,
             member_ids=inp.painting.member_ids, member_sets=inp.painting.member_sets,
@@ -732,7 +741,7 @@ def test_execute_contig_multicomponent_offset_and_all_excluded_yield(monkeypatch
             _mk_comp(inp1, panel1, st1, bins1),
         ),
         robustness_epsilon=0.01, allele_misread=0.002,
-        parameters=SimpleNamespace(read_classes=1, emission_log_floor=-50.0, snps_per_bin=1, reference_snps_per_bin=1),
+        parameters=SimpleNamespace(read_classes=1, emission_log_floor=-50.0),
     )
     # Component 0 has NO yields (None); component 1 has yield_sites on local panel columns!
     act1 = fix1["active_panel_cols"]

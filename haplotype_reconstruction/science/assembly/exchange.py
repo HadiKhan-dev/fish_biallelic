@@ -77,11 +77,14 @@ from haplotype_reconstruction.science.shared.emissions import (
 from .refinement.component_workspace import LEAF_ROW_CAPACITY, coded_leaf, frozen
 from .refinement.gains import exchange_pairs, pair_index
 from .refinement.objective import pair_code7, pair_dosages, transition, unordered_pairs
-from .refinement.parameters import ACCEPTANCE_GAIN_FLOOR
+from .refinement.parameters import ACCEPTANCE_GAIN_FLOOR, DEFAULT_RESET_RATE
 from .refinement.reductions import panel_objective
 from .refinement.window import gap_cost, informative_at
 
-SITE_EXCHANGE_STRIDE = 10  # Discovery's bin, in objective sites.
+# Morgan-capped coarse site-exchange grid (H10): max 0.025 cM (0.00025 M) and at most 25 objective sites per step.
+SITE_EXCHANGE_MAX_COARSE_MORGANS = 0.00025
+SITE_EXCHANGE_MAX_COARSE_SITES = 25
+_COARSE_SNAP_REL = 1e-10
 _SITE_GAIN_BATCH_BYTES = 256 << 20  # Per-sample trial gains awaiting reduction, in bytes.
 # Keep each pricing workspace below the multi-GiB resident scorer and leave room for its other arrays.
 _SITE_PRICE_CHUNK_BYTES = 1 << 30  # All workers' backward messages, and separately the refinement request arrays.
@@ -345,8 +348,98 @@ def _price_sample_batch(dosages, evidence, kept, hazards, cuts, offsets, trials,
 
 
 def offers_site_exchange(founders: int, objective_sites: int) -> bool:
-    """Whether a component reaches the first site-exchange grid cut."""
-    return founders >= 2 and objective_sites > SITE_EXCHANGE_STRIDE
+    """Whether a component has at least two founders and at least one interior objective-site cut."""
+    return int(founders) >= 2 and int(objective_sites) >= 2
+
+
+def site_exchange_coarse_grid(
+    kept: np.ndarray,
+    hazards: np.ndarray,
+    *,
+    max_coarse_morgans: float = SITE_EXCHANGE_MAX_COARSE_MORGANS,
+    max_coarse_sites: int = SITE_EXCHANGE_MAX_COARSE_SITES,
+    reset_rate: float = DEFAULT_RESET_RATE,
+) -> np.ndarray:
+    """Symmetric Morgan-capped coarse cut indices in objective-site coordinates {1, ..., M - 1} (H10).
+
+    Marches symmetrically inward from both ends of the objective sites so that every gap between
+    consecutive coarse cuts (and at both tails) spans at most ``max_coarse_morgans`` (0.025 cM)
+    AND at most ``max_coarse_sites`` (25) objective sites, falling back to single-site resolution
+    wherever adjacent objective sites are spaced further apart than ``max_coarse_morgans``.
+    Depends only on ``kept`` and ``hazards`` (100% 0/1 REF/ALT invariant and exact chromosome-mirror
+    symmetric: ``c in grid <==> (M - c) in grid_reversed``).
+    """
+    objective = np.flatnonzero(np.asarray(kept, dtype=np.bool_))
+    m_sites = len(objective)
+    if m_sites < 2:
+        return np.empty(0, dtype=np.int64)
+    max_sites = max(1, int(max_coarse_sites))
+    max_morgans = float(max_coarse_morgans)
+    rate = float(reset_rate)
+    haz = np.asarray(hazards, dtype=np.float64)
+    sub = haz[int(objective[0]) + 1 : int(objective[-1]) + 1]
+    rel_starts = objective[:-1] - objective[0]
+    edge_hazard = np.add.reduceat(sub, rel_starts)
+    edge_m = np.maximum(0.0, edge_hazard / rate) if rate > 0.0 else np.zeros(m_sites - 1, dtype=np.float64)
+
+    # Local Morgan step between adjacent cut midpoints: step_m[c] is the distance from cut c - 1 to cut c
+    # (with cut 0 at objective[0] and cut M at objective[M - 1]). Exact reversal of edge_m reverses step_m[1:].
+    step_m = np.zeros(m_sites + 1, dtype=np.float64)
+    step_m[1] = 0.5 * edge_m[0]
+    if m_sites > 2:
+        step_m[2:m_sites] = 0.5 * (edge_m[:-1] + edge_m[1:])
+    step_m[m_sites] = 0.5 * edge_m[-1]
+    steps = step_m.tolist()
+    tol_m = max_morgans * (1.0 + _COARSE_SNAP_REL)
+
+    left = 0
+    right = m_sites
+    left_cuts: list[int] = []
+    right_cuts: list[int] = []
+    while right - left > 1:
+        if right - left <= max_sites and sum(steps[left + 1 : right + 1]) <= tol_m:
+            break
+        hi_r = min(right - 1, left + max_sites)
+        acc = steps[left + 1]
+        next_left = left + 1
+        for v in range(left + 2, hi_r + 1):
+            nxt = acc + steps[v]
+            if nxt > tol_m:
+                break
+            acc = nxt
+            next_left = v
+
+        lo_l = max(left + 1, right - max_sites)
+        acc = steps[right]
+        next_right = right - 1
+        for w in range(right - 2, lo_l - 1, -1):
+            nxt = acc + steps[w + 1]
+            if nxt > tol_m:
+                break
+            acc = nxt
+            next_right = w
+
+        if next_left < next_right:
+            left_cuts.append(next_left)
+            right_cuts.append(next_right)
+            left, right = next_left, next_right
+        elif next_left == next_right:
+            left_cuts.append(next_left)
+            break
+        else:
+            # Every cut in [next_right, next_left] satisfies both caps on both sides; keep the exact center cut(s).
+            mid = (next_right + next_left) // 2
+            left_cuts.append(mid)
+            if (next_right + next_left) % 2 == 1:
+                left_cuts.append(mid + 1)
+            break
+
+    if not left_cuts and not right_cuts:
+        mid = m_sites // 2
+        left_cuts.append(mid)
+        if m_sites % 2 == 1 and mid + 1 < m_sites:
+            left_cuts.append(mid + 1)
+    return np.asarray([*left_cuts, *reversed(right_cuts)], dtype=np.int64)
 
 
 def _pricing_chunk_cuts(founders: int, samples: int) -> int:
@@ -385,30 +478,59 @@ def _price_requests(dosages, founders, evidence, kept, hazards, cuts, offsets, t
     return total, strongest
 
 
-def site_exchange_prices(haps, evidence, kept, hazards, stride):
-    """Cohort and strongest-sample max-path gains for the lexicographic row pairs at every strided cut.
+def site_exchange_prices(haps, evidence, kept, hazards, stride=None, *, cuts=None, reset_rate: float = DEFAULT_RESET_RATE):
+    """Cohort and strongest-sample max-path gains for the lexicographic row pairs at coarse cuts.
 
-    Cut c exchanges the suffix starting at objective site c * stride (zero-based); cut 0 is unused.
+    When ``cuts`` (1D objective-site indices in {1, ..., M - 1}) is given, prices ``objective[cuts]``
+    and returns arrays of shape ``(len(cuts), pairs)``. When ``stride`` is given (``cuts is None``),
+    prices ``objective[::stride]`` with row 0 unused (zeros), preserving uniform-stride callers.
+    When both are None, prices ``site_exchange_coarse_grid(kept, hazards, reset_rate=reset_rate)``.
+
     The inputs have the same meaning as in paint. With Q chunks, work per sample is
-    O(Q L K^2 + (L / stride) K^3). Each chunk takes one backward and one forward pass per sample,
+    O(Q L K^2 + G K^3). Each chunk takes one backward and one forward pass per sample,
     with the same recurrence at every cut. Chunking and gain batches preserve sample addition order.
     At K=30, L=330,000 and 76 threads an unchunked refinement call could use 86.9 GiB of backward
     messages. The joint limit is now 1 GiB (see _pricing_chunk_cuts).
     """
     founders = len(haps)
     pairs = founders * (founders - 1) // 2
-    grid = np.flatnonzero(kept)[::stride]
-    result = np.zeros((len(grid), pairs))
-    top = np.zeros_like(result)
-    if len(grid) <= 1 or not pairs:
+    objective = np.flatnonzero(kept)
+    if cuts is None and stride is not None:
+        grid = objective[:: int(stride)]
+        result = np.zeros((len(grid), pairs))
+        top = np.zeros_like(result)
+        if len(grid) <= 1 or not pairs:
+            return result, top
+        dosages = _pricing_dosages(haps)
+        chunk = _pricing_chunk_cuts(founders, len(evidence))
+        pair_numbers = np.arange(pairs, dtype=np.int64)
+        for lo in range(1, len(grid), chunk):
+            hi = min(lo + chunk, len(grid))
+            total, strongest = _price_requests(
+                dosages, founders, evidence, kept, hazards, np.ascontiguousarray(grid[lo:hi]),
+                np.arange(hi - lo + 1, dtype=np.int64) * pairs, np.tile(pair_numbers, hi - lo),
+            )
+            result[lo:hi] = total.reshape(hi - lo, pairs)
+            top[lo:hi] = strongest.reshape(hi - lo, pairs)
         return result, top
+
+    grid_obj = (
+        site_exchange_coarse_grid(kept, hazards, reset_rate=reset_rate)
+        if cuts is None
+        else np.asarray(cuts, dtype=np.int64)
+    )
+    result = np.zeros((len(grid_obj), pairs))
+    top = np.zeros_like(result)
+    if not len(grid_obj) or not pairs:
+        return result, top
+    physical = np.ascontiguousarray(objective[grid_obj], dtype=np.int64)
     dosages = _pricing_dosages(haps)
     chunk = _pricing_chunk_cuts(founders, len(evidence))
     pair_numbers = np.arange(pairs, dtype=np.int64)
-    for lo in range(1, len(grid), chunk):
-        hi = min(lo + chunk, len(grid))
+    for lo in range(0, len(physical), chunk):
+        hi = min(lo + chunk, len(physical))
         total, strongest = _price_requests(
-            dosages, founders, evidence, kept, hazards, np.ascontiguousarray(grid[lo:hi]),
+            dosages, founders, evidence, kept, hazards, physical[lo:hi],
             np.arange(hi - lo + 1, dtype=np.int64) * pairs, np.tile(pair_numbers, hi - lo),
         )
         result[lo:hi] = total.reshape(hi - lo, pairs)
@@ -861,11 +983,12 @@ def exchange_pass(
     return rows, panels, latent, entries_out, report
 
 
-def _refine_site_groups(haps, evidence, kept, hazards, objective, allowed, runs, centres, pair_numbers):
-    """Price the union of the eligible windows in consecutive chunks, keeping one best site per group."""
+def _refine_site_groups(
+    haps, evidence, kept, hazards, objective, allowed, runs, centres, brackets_lo, brackets_hi, pair_numbers
+):
+    """Price the union of each group's exact coarse-grid bracket [prev_coarse, next_coarse] in bounded chunks."""
     founders = len(haps)
     pairs = founders * (founders - 1) // 2
-    stride = SITE_EXCHANGE_STRIDE
     floor = float(ACCEPTANCE_GAIN_FLOOR)
     chunk = _pricing_chunk_cuts(founders, len(evidence))
     dosages = _pricing_dosages(haps)
@@ -873,20 +996,26 @@ def _refine_site_groups(haps, evidence, kept, hazards, objective, allowed, runs,
     best_deletion = np.empty(len(centres))
     best_cut = np.empty(len(centres), np.int64)
 
-    def window_parts(lo, hi):
-        # At a given shift, each (cut, pair) is requested by at most one group.
-        for shift in range(-stride, stride + 1):
-            left, right = np.searchsorted(centres, (lo - shift, hi - shift))
-            cuts = centres[left:right] + shift
-            inside = allowed[cuts] & (runs[cuts] == runs[centres[left:right]])
-            groups = left + np.flatnonzero(inside)
-            yield groups, cuts[inside] - lo, pair_numbers[groups]
-
-    for lo in range(max(1, centres[0] - stride), min(len(objective), centres[-1] + stride + 1), chunk):
-        hi = min(lo + chunk, len(objective))
+    span_start = max(1, int(brackets_lo.min()))
+    span_stop = min(len(objective), int(brackets_hi.max()) + 1)
+    for lo in range(span_start, span_stop, chunk):
+        hi = min(lo + chunk, span_stop)
+        active = np.flatnonzero((brackets_lo < hi) & (brackets_hi >= lo))
+        if not len(active):
+            continue
         requested = np.zeros((hi - lo, pairs), dtype=bool)
-        for _, cuts, pair in window_parts(lo, hi):
-            requested[cuts, pair] = True
+        group_cuts = []
+        for g in active:
+            a = max(lo, int(brackets_lo[g]))
+            b = min(hi, int(brackets_hi[g]) + 1)
+            rel = np.arange(a, b, dtype=np.int64)
+            inside = allowed[rel] & (runs[rel] == runs[centres[g]])
+            valid = rel[inside]
+            if len(valid):
+                rel_idx = valid - lo
+                p = int(pair_numbers[g])
+                requested[rel_idx, p] = True
+                group_cuts.append((int(g), rel_idx, p))
         counts = np.count_nonzero(requested, axis=1)
         cuts = objective[lo:hi][counts > 0]
         if not len(cuts):
@@ -900,13 +1029,15 @@ def _refine_site_groups(haps, evidence, kept, hazards, objective, allowed, runs,
         gain_grid[requested] = np.where((total > floor) & (deletion > floor), total, -np.inf)
         deletion_grid = np.empty(requested.shape)
         deletion_grid[requested] = deletion
-        for groups, cuts, pair in window_parts(lo, hi):
-            gains = gain_grid[cuts, pair]
-            better = gains > best_gain[groups]  # Chunks and shifts visit each group's sites in ascending order.
-            group, cut, pair = groups[better], cuts[better], pair[better]
-            best_gain[group] = gains[better]
-            best_deletion[group] = deletion_grid[cut, pair]
-            best_cut[group] = cut + lo
+        for g, rel_idx, p in group_cuts:
+            gains = gain_grid[rel_idx, p]
+            # Chunks and rel_idx visit each group's sites in ascending order; strict '>' preserves earliest tie.
+            pos = int(np.argmax(gains))
+            val = float(gains[pos])
+            if val > best_gain[g]:
+                best_gain[g] = val
+                best_deletion[g] = float(deletion_grid[rel_idx[pos], p])
+                best_cut[g] = int(rel_idx[pos] + lo)
 
     pa, pb = exchange_pairs(founders)
     return nsmallest(
@@ -921,38 +1052,57 @@ def _refine_site_groups(haps, evidence, kept, hazards, objective, allowed, runs,
     )
 
 
-def _priced_site_candidates(haps, evidence, kept, hazards, family_allowed, capacity_allowed):
-    """Shortlist the best refined sites from eligible runs of passing coarse cuts."""
-    stride = SITE_EXCHANGE_STRIDE
+def _priced_site_candidates(
+    haps, evidence, kept, hazards, family_allowed, capacity_allowed, *, reset_rate: float = DEFAULT_RESET_RATE
+):
+    """Shortlist the best refined sites from eligible runs of passing Morgan-capped coarse cuts."""
     objective = np.flatnonzero(kept)
-    total, strongest = site_exchange_prices(haps, evidence, kept, hazards, stride)
+    m_sites = len(objective)
+    coarse_obj = site_exchange_coarse_grid(kept, hazards, reset_rate=reset_rate)
+    if not len(coarse_obj) or len(haps) < 2:
+        return [], 0, 0
+    total, strongest = site_exchange_prices(haps, evidence, kept, hazards, cuts=coarse_obj, reset_rate=reset_rate)
     floor = float(ACCEPTANCE_GAIN_FLOOR)
     passing = (total > floor) & (total - strongest > floor)
-    family_allowed, capacity_allowed = family_allowed[objective], capacity_allowed[objective]
-    skipped_family = int(np.count_nonzero(passing[~family_allowed[::stride]]))
-    skipped_capacity = int(np.count_nonzero(passing[~capacity_allowed[::stride]]))
-    allowed = family_allowed & capacity_allowed
-    passing &= allowed[::stride, None]
+    family_obj, capacity_obj = family_allowed[objective], capacity_allowed[objective]
+    skipped_family = int(np.count_nonzero(passing[~family_obj[coarse_obj]]))
+    skipped_capacity = int(np.count_nonzero(passing[~capacity_obj[coarse_obj]]))
+    allowed = family_obj & capacity_obj
+    passing &= allowed[coarse_obj, None]
 
     # Run IDs split even at ineligible sites between two passing grid cuts.
     runs = np.cumsum(~allowed)
-    separated = np.diff(runs[::stride]) != 0
+    separated = np.diff(runs[coarse_obj]) != 0
     pairs = total.shape[1]
-    centres = []
+    n_coarse = len(coarse_obj)
+    # Exact adjacent coarse-grid bracket [prev_coarse, next_coarse] (inclusive) for each coarse cut.
+    bracket_lo = np.empty(n_coarse, dtype=np.int64)
+    bracket_hi = np.empty(n_coarse, dtype=np.int64)
+    bracket_lo[0] = 1
+    if n_coarse > 1:
+        bracket_lo[1:] = coarse_obj[:-1]
+        bracket_hi[:-1] = coarse_obj[1:]
+    bracket_hi[-1] = m_sites - 1
+
+    groups_list = []
     for pair in range(pairs):
         good = passing[:, pair]
         starts = np.flatnonzero(good & np.r_[True, separated | ~good[:-1]])
         stops = np.flatnonzero(good & np.r_[separated | ~good[1:], True]) + 1
         for left, right in zip(starts, stops, strict=True):
-            cut = left + np.argmax(total[left:right, pair])
-            centres.append((cut * stride) * pairs + pair)
-    if not centres:
+            peak = int(left + np.argmax(total[left:right, pair]))
+            groups_list.append((int(coarse_obj[peak]), int(bracket_lo[peak]), int(bracket_hi[peak]), pair))
+    if not groups_list:
         return [], skipped_family, skipped_capacity
 
-    groups = np.sort(np.asarray(centres, np.int64))
-    del centres, total, strongest, passing
+    groups_list.sort(key=lambda item: (item[0], item[3]))
+    centres = np.asarray([g[0] for g in groups_list], dtype=np.int64)
+    lo_bounds = np.asarray([g[1] for g in groups_list], dtype=np.int64)
+    hi_bounds = np.asarray([g[2] for g in groups_list], dtype=np.int64)
+    pair_numbers = np.asarray([g[3] for g in groups_list], dtype=np.int64)
+    del groups_list, total, strongest, passing
     offered = _refine_site_groups(
-        haps, evidence, kept, hazards, objective, allowed, runs, groups // pairs, groups % pairs,
+        haps, evidence, kept, hazards, objective, allowed, runs, centres, lo_bounds, hi_bounds, pair_numbers,
     )
     return offered, skipped_family, skipped_capacity
 
@@ -989,6 +1139,7 @@ def site_exchange_pass(
     team: Any,
     *,
     row_capacity: int = LEAF_ROW_CAPACITY,
+    reset_rate: float = DEFAULT_RESET_RATE,
 ) -> tuple[np.ndarray, list[PreparedPanel], list[np.ndarray | None], list[tuple], dict[str, Any]]:
     """Offer up to 2K priced cuts per round and commit the best supported gain under the exact objective.
 
@@ -1014,7 +1165,7 @@ def site_exchange_pass(
             if panel.rows + 2 > row_capacity:
                 capacity_allowed[offsets[block] + 1 : offsets[block + 1]] = False
         offered, skipped_family, skipped_capacity = _priced_site_candidates(
-            haps, evidence, kept, hazards, eligible, capacity_allowed
+            haps, evidence, kept, hazards, eligible, capacity_allowed, reset_rate=reset_rate
         )
         record: dict[str, Any] = dict(
             offered=len(offered), scored=0, passing=0,
@@ -1077,6 +1228,8 @@ def site_exchange_pass(
 
 
 __all__ = [
+    "SITE_EXCHANGE_MAX_COARSE_MORGANS",
+    "SITE_EXCHANGE_MAX_COARSE_SITES",
     "candidates",
     "coded_alleles",
     "released_alleles",
@@ -1088,6 +1241,7 @@ __all__ = [
     "offers_site_exchange",
     "paint",
     "pair_tables",
+    "site_exchange_coarse_grid",
     "site_exchange_pass",
     "site_exchange_prices",
     "spliced_identity",

@@ -145,7 +145,7 @@ def test_flagged_samples_keep_a_working_score_without_certification():
     evidence = ContigEvidence(payload_identity="ps20", contig="c1", sample_ids=tuple("abcde"),
                               positions=positions, counts=None, likelihoods=gl, observed=observed,
                               discovery_sites=np.ones(len(positions), bool), founder_excluded=np.zeros(5, bool),
-                              block_spans=np.array([[0, len(positions)]]), loo_frequencies=law)
+                              site_information=np.zeros(len(positions), dtype=np.float64), loo_frequencies=law)
     dyads = np.array([[0, 1], [2, 3], [4, 0]])
     sharing = (False, True, False, False, False)  # sample b
     top = (False, False, False, False, True)  # sample e

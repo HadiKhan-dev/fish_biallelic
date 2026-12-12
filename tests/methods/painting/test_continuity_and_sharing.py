@@ -31,7 +31,10 @@ def _exchange(cut=30, *, fixed_homologue=False):
     seen = np.ones_like(dosage, dtype=bool)
     cohort = pb.flat_cohort(*dosage.shape)
     panel = pb.make_panel(scrambled, positions=100_000 * np.arange(1, 61), offsets=(0, cut))
-    parameters = pb.config(snps_per_bin=5, reference_snps_per_bin=10)
+    parameters = pb.config(
+        max_bin_morgans=1.0, max_bin_sites=5, reference_window_morgans=1.0, reference_window_max_bp=10_000_000,
+        reference_window_max_sites=10, reference_window_min_sites=1, reference_window_merge_max_morgans=2.0,
+    )
     # 11 bin edges at change probability 0.08 (uniform destination law), panel-error entry 0.001 and exit 0.5
     model = pb.chain_model(np.full(11, 0.08), 0.001, 0.5, alleles.shape[0] + 1, rate=4.0)
     return panel, pb.evidence(gl, seen, cohort), alleles, parameters, model
@@ -164,7 +167,7 @@ def test_reference_painting_uses_fine_row_maps_and_its_own_binning_model():
     fine_models, reference_models = [], []
     fine = _paint(panel, source, parameters, batch_samples=8, model_sink=lambda _, model: fine_models.append(model))
     reference = _paint(
-        panel, source, replace(parameters, snps_per_bin=parameters.reference_snps_per_bin),
+        panel, source, replace(parameters, reference_grid=True),
         batch_samples=8, label_continuity=fine.label_continuity,
         model_sink=lambda _, model: reference_models.append(model),
     )

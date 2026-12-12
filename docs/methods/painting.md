@@ -16,13 +16,19 @@ Parameters: supplied typed inputs and the stage’s [parameter record](../refere
 Cost and scope: O(K L). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="pr02"></a>
-## pr02 Painting bins: layout, centres, bp edges
+## pr02 Painting bins: reference windows, fine Morgan bins, centres, bp edges
 
-First split selected sites into max(1, L // reference_snps_per_bin) near-equal reference windows. Split each full reference window into reference_snps_per_bin // snps_per_bin near-equal fine bins; a component shorter than one reference target uses max(1, L // snps_per_bin) fine bins. Consecutive fine-bin groups therefore exactly match the reference decode, including unequal site counts. Compute centres and half-open bp edges from the declared coordinates. Binning is deterministic and does not follow task windows or sample batches.
+First partition selected sites into `W` mirror-symmetric reference windows (`build_reference_windows`):
 
-Implementation: [science/painting/states.py](../../haplotype_reconstruction/science/painting/states.py).
+1. **Equal-Morgan split:** partition selected sites symmetrically into equal-Morgan intervals of width at most `reference_window_morgans` (`0.002` M = `0.20` cM), omitting empty intervals.
+2. **Physical and site caps:** split dense windows exceeding `reference_window_max_bp` (`200_000` bp = `200` kb) symmetrically by physical span (when site count reaches at least `max(2, 2 * reference_window_min_sites)` or exceeds `reference_window_max_sites`), then apply a palindromic site-cap split at `reference_window_max_sites` (`1024` sites).
+3. **Mirror-symmetric coalescing:** merge windows below `reference_window_min_sites` (`25` sites) or `reference_window_min_bp` (`25_000` bp = `25` kb) in symmetric local-best rounds while keeping combined genetic span at most `reference_window_merge_max_morgans` (`0.02` M = `2.0` cM), site count at most `reference_window_max_sites`, and (for bp-only merges) physical span at most `reference_window_max_bp`.
 
-Parameters by name: `snps_per_bin`, `reference_snps_per_bin`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+When `reference_grid` is `True` (used for `painting/reference`, `painting/refit_reference` and calibration), each reference window is emitted directly as one bin (`B = W`, `window_index = 0..W-1`). Otherwise (`reference_grid = False`), each reference window is subdivided symmetrically into fine bins satisfying $\Delta M \le$ `max_bin_morgans` (`0.00025` M = `0.025` cM, holding within-bin diploid switch probability $2 r \ell = 0.001 =$ `RELEASE_ERROR` at `COPYING_RATE = 2/M`) and site count $\le$ `max_bin_sites` (`64` sites, palindromic split), omitting empty intervals. Inside each parent reference window holding multiple fine bins, a mirror-symmetric sparse fine-bin coalescing pass (`_symmetric_coalesce_spans`) merges adjacent fine bins whenever either holds fewer than `min(min_bin_sites, max_bin_sites)` sites (`min_bin_sites = 5`) while keeping combined site count at most `max_bin_sites` and combined genetic span at most `fine_bin_merge_max_morgans` (`0.005` M = `0.50` cM, with no physical bp bounds); this prevents 1-SNP bin proliferation on sparse arrays while remaining an exact no-op on dense WGS and never crossing reference-window boundaries. Every fine bin lies strictly inside one reference window and stores its parent index in `PaintingBins.window_index: int64[B]` (non-decreasing contiguous `0..W-1`), so consecutive fine-bin groups nest exactly inside the reference decode. Compute centres (exact integer site-position sums divided by bin site count) and half-open bp edges from the declared coordinates. Binning is deterministic, chromosome-mirror symmetric, and independent of task windows or sample batches.
+
+Implementation: [science/painting/states.py](../../haplotype_reconstruction/science/painting/states.py), [contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py).
+
+Parameters by name: `max_bin_morgans`, `max_bin_sites`, `min_bin_sites`, `fine_bin_merge_max_morgans`, `reference_window_morgans`, `reference_window_max_bp`, `reference_window_min_bp`, `reference_window_max_sites`, `reference_window_min_sites`, `reference_window_merge_max_morgans`, `reference_grid`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(L_s). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -40,11 +46,11 @@ Cost and scope: O(C L_s); O(B S). These terms describe the unit’s work/storage
 <a id="pr04"></a>
 ## pr04 Tempered binned emissions (robust site emission, informative sites and eligibility, design effect, windowed construction, packing)
 
-For each sample/pair/bin, sum robust centred site logs in site order and divide by 1 + max(n_w - 1, 0) r, where n_w is that sample’s informative-site count over the whole reference window. A reference window consists of g = reference_snps_per_bin / snps_per_bin consecutive fine bins, starting at the component’s first bin; the final group may be shorter. The fine target must divide the reference target. Whole-reference storage windows and sample tiles preserve the values, including label-continuity parts of bins. Defaults are 25 selected sites per fine bin and 100 per reference window. Informative-site counts accumulate in int64. NumPy’s internal int64 input conversion belongs to the sample/window workspace and is bounded by that window. The run-calibrated divisor d gives r = (d - 1) / (reference_snps_per_bin - 1).
+For each sample/pair/bin, sum robust centred site logs in site order and divide by `1 + max(n_w - 1, 0) r`, where `n_w` is that sample’s informative-site count over the bin's whole parent reference window identified by `PaintingBins.window_index`. Whole-reference storage windows and sample tiles preserve the values, including label-continuity parts of bins. Informative-site counts accumulate in int64. NumPy’s internal int64 input conversion belongs to the sample/window workspace and is bounded by that window. The run-calibrated or fixed divisor `d` converts to Kish's site correlation `r = (d - 1) / (NOMINAL_WINDOW_SITES - 1)` using `NOMINAL_WINDOW_SITES = 100`.
 
 Implementation: [science/painting/emissions.py](../../haplotype_reconstruction/science/painting/emissions.py), [science/painting/hmm.py](../../haplotype_reconstruction/science/painting/hmm.py), [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py).
 
-Parameters by name: `observation_fit_folds`, `reference_snps_per_bin`, `emission_log_floor`, `divisor_grid`, `calibration_folds`, `INFORMATIVE_SPREAD`, `WINDOW_BYTES`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `NOMINAL_WINDOW_SITES`, `observation_fit_folds`, `emission_log_floor`, `divisor_grid`, `calibration_folds`, `INFORMATIVE_SPREAD`, `WINDOW_BYTES`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L_s S(S + 1)/2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -236,18 +242,18 @@ Cost and scope: With J links, Q <= J K(K-1)/2 candidates per iteration. Tie-peer
 <a id="pr18"></a>
 ## pr18 Label continuity verification, row maps, outcome record, winner directions
 
-Verify the accepted row maps preserve class/capability structure and strictly improve the required painted-switch total. Record winner directions and identity status. A repair whose verification fails cannot be accepted solely because its screen looked favourable.
+Verify the accepted row maps preserve class/capability structure and strictly improve the required painted-switch total. Record winner directions and identity status; winner switch directions (`direction_flank_bins`) inspect flanks bracketing each link point of at least 2 bins on each side, expanded to cover at least `label_continuity_direction_morgans` (`0.0005` M = `0.05` cM) and capped by `reference_window_max_bp` (`200` kb) so $\Delta M = 0$ coldspots stay local. A repair whose verification fails cannot be accepted solely because its screen looked favourable.
 
 Implementation: [science/painting/label_continuity.py](../../haplotype_reconstruction/science/painting/label_continuity.py), [contracts/panels.py](../../haplotype_reconstruction/contracts/panels.py).
 
-Parameters: supplied typed inputs and the stage’s [parameter record](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md). This unit has no additional independent setting.
+Parameters by name: `label_continuity_direction_morgans`, `reference_window_max_bp`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N B S'^2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="pr19"></a>
 ## pr19 Painting stage order, product, records and views
 
-The stage orchestrates model fitting, label continuity, decoding and release, in that order. It owns checkpoint progress and cache budgets; science computes models and batch results. Publish typed painting and model diagnostics with declared source identities. When the fine and reference targets differ, publish a second painting at reference_snps_per_bin under painting/reference, bound to the fine painting’s derivation. Apply exactly the fine painting’s label-continuity row maps, then fit the reference resolution’s own copying chain at the same estimated genotype-outlier mass and decode it. Pedigree preparation, map-scale estimation and projections read this reference painting; its per-bin rules retain their reference units. When the targets coincide, both readers use the fine product with no extra decode or publication. Founder refit, family phase, recombination, exports and evaluation use the fine painting; refit does not feed back into pedigree scoring. Besides the released tracks, every component keeps its decoded pair path (`ComponentPainting.paths`: each track's Viterbi state in the run's convention and canonical track order, -1 for ineligible samples; family phase reads it inside guarded abstention gaps, [fp11](phase.md#fp11)) and the release chain's top faithful pair masses ([pr12](#pr12)); full posteriors are not stored. It also keeps the published calls beside the evidence release ([pr13](#pr13)). Product schema 5 (4.36).
+The stage orchestrates model fitting, label continuity, decoding and release, in that order. It owns checkpoint progress and cache budgets; science computes models and batch results. Publish typed painting and model diagnostics with declared source identities. When `reference_grid` is `False` (fine painting), publish a second painting on the reference-window grid (`reference_grid = True`, `B = W`) under `painting/reference`, bound to the fine painting’s derivation. Apply exactly the fine painting’s label-continuity row maps, then fit the reference resolution’s own copying chain at the same estimated genotype-outlier mass and decode it. Pedigree preparation, map-scale estimation and projections read this reference painting; its per-bin rules retain their reference units. When `reference_grid` is `True`, both readers use the single product with no extra decode or publication. Founder refit, family phase, recombination, exports and evaluation use the fine painting; refit does not feed back into pedigree scoring. Besides the released tracks, every component keeps its decoded pair path (`ComponentPainting.paths`: each track's Viterbi state in the run's convention and canonical track order, -1 for ineligible samples; family phase reads it inside guarded abstention gaps, [fp11](phase.md#fp11)) and the release chain's top faithful pair masses ([pr12](#pr12)); full posteriors are not stored. It also keeps the published calls beside the evidence release ([pr13](#pr13)). Product schema 6 (`PAINTING_SCHEMA = 6`, carrying `PaintingBins.window_index`).
 
 Implementation: [contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py), [science/painting/diagnostics.py](../../haplotype_reconstruction/science/painting/diagnostics.py), [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py), [science/painting/run.py](../../haplotype_reconstruction/science/painting/run.py), [stages/painting/records.py](../../haplotype_reconstruction/stages/painting/records.py).
 
@@ -270,12 +276,17 @@ Cost and scope: O(N² B) per contig in NumPy row passes over pairs, O(P + N B) m
 
 ## Run-level painting calibration
 
-Once all analysed contigs have final assemblies, each contig fits three reference folds with
-one third of the selected markers in each reference window hidden per fold. The reference fits
-use the same confidence divisor as the painting, the pilot outlier rate, zero allele-misread
-rate and the exact evidence leave-one-out law. The confidence divisor is set by the read-state
-configuration or selected on the scalar route before the reference folds run. The predictions
-from the three folds cover every selected marker.
+Once all analysed contigs have final assemblies, each contig fits `observation_fit_folds` (`3`) read-independent
+calibration folds on the reference-window grid (`reference_grid = True`). Each component's selected sites are
+partitioned into mirror-symmetric contiguous physical fold blocks (`build_calibration_fold_blocks`): target physical
+width `min(calibration_fold_max_bp, max(calibration_fold_min_bp, 2 * read_sharing_reach_bp))` (`10` kb–`100` kb),
+clamped to `[>= calibration_fold_min_sites, <= calibration_fold_max_morgans]` (`>= 15` sites, `<= 1.0` cM) with
+`<= calibration_fold_max_morgans` (`1.0` cM) strictly taking precedence over `>= calibration_fold_min_sites` on sparse
+arrays (and tiny single-block components split symmetrically into `min(folds, n_sites)` parts). Fold `f` hides blocks
+with `k % observation_fit_folds == f` (`k % 3 == f`). The reference fits use the same confidence divisor as the
+painting, the pilot outlier rate, zero allele-misread rate and the exact evidence leave-one-out law. The confidence
+divisor is set by the read-state configuration or selected on the scalar route before the reference folds run. The
+predictions from the three folds cover every selected marker.
 Each prediction averages the genotype laws of the founder label pairs over their held-out
 posterior masses, including the background label for error tracks. A pair's genotype law is the one its site emission
 uses: the two homologues of one class share one allele, also where the class is uncalled.
@@ -304,8 +315,9 @@ and for dyads with a sample likelihood range reaching `exclusion_epsilon_flag`. 
 contains the rates in [0, 0.5] with `2 × ΔNLL ≤ 2.70554` from the fit at fixed misread and
 other sample rates. This nominal likelihood criterion uses the independent-cell model.
 
-For interior rates the 95% sandwich intervals cluster by genomic block within each contig,
-summing all libraries' influences within each 100- or 1,000-marker block before squaring.
+For interior rates the 95% sandwich intervals cluster by physical genomic block within each contig,
+summing all libraries' influences within each block of `SANDWICH_WINDOWS_BP` (`50` kb and `500` kb,
+using each observed cell's physical bp coordinate aligned per contig) before squaring.
 This allows shared site errors and shared reads within a block. The calculation conditions on
 the reference predictions and uses blocks as sampling units. It does not measure systematic
 errors in the reference predictions or dependence between blocks. The shared-rate standard
@@ -646,9 +658,7 @@ bootstrap fraction fell from 0.709 to 0.671, crossing the 0.70 cutoff. The true 
 leave-one-block-out passed with 14 of 15 replicates. The prototype that corrected only the visible matrices also
 withheld the edge at confidence divisor 1, establishing the correction as the trigger.
 
-Single-value grids skip their corresponding calibration fits. The setting
-divisor_grid=(10.9,) and both bin sizes 100 gives r=0.1 for both
-strengths and reproduces the 4.19 painting.
+Single-value grids skip their corresponding calibration fits. Setting `divisor_grid=(10.9,)` with `reference_grid=True` gives `r = (10.9 - 1) / (NOMINAL_WINDOW_SITES - 1) = 0.1` for both strengths.
 Every fine and reference painting depends on the final run calibration identity and
 uses the same estimates; the reference painting has its own copying-chain fit after
 the fine painting's label-continuity outcome. After the founder refit, the reference

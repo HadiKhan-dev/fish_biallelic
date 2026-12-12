@@ -52,7 +52,7 @@ def _cyclic_evidence(bg_offsets=(0.5, 0.5, 0.5)):
         ]
     )
     observed = np.ones((4, 3), dtype=bool)
-    model = FixedKModelParameters(snps_per_bin=10)
+    model = FixedKModelParameters()
     return gl, observed, model
 
 
@@ -88,7 +88,7 @@ def _usage_tie_fixture():
         dtype=np.float64,
     )
     observed = np.ones((3, 2), dtype=bool)
-    model = FixedKModelParameters(snps_per_bin=10)
+    model = FixedKModelParameters()
     h0 = np.array([[0, 0], [0, 1]], dtype=np.int64)
     return gl, observed, model, h0
 
@@ -99,7 +99,7 @@ def _usage_tie_fixture():
 def test_fit_starts_matches_reference_trajectory(seed, k, schedule_reverse):
     rng = np.random.default_rng(100 * seed + k)
     likelihoods, observed = B.random_likelihoods(rng, 10, 12, missing=0.15)
-    model = FixedKModelParameters(snps_per_bin=4)
+    model = FixedKModelParameters(pattern_chunk_sites=4)
     workspace = prepare_workspace(likelihoods, observed, model, bin_reset=B.BIN_RESET)
     starts = [B.distinct_rows(rng, k, 12) for _ in range(4)]
 
@@ -149,7 +149,7 @@ def _slow_start():
     checks it)."""
     rng = np.random.default_rng(TRAJECTORY_SEED)
     likelihoods, observed = B.random_likelihoods(rng, 12, 16, missing=0.15)
-    return likelihoods, observed, FixedKModelParameters(snps_per_bin=4), B.distinct_rows(rng, 3, 16)
+    return likelihoods, observed, FixedKModelParameters(pattern_chunk_sites=4), B.distinct_rows(rng, 3, 16)
 
 
 def test_trajectory_cap_stops_at_max_iterations_without_certifying():

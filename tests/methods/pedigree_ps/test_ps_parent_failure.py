@@ -83,17 +83,27 @@ def test_parent_failure_transitions_are_strictly_stochastic_and_match_kernel(see
     # Tolerance 1e-10 sits well above float64 ULP/FMA/reduction-order drift and far below any meaningful probability scale.
     prob_atol = 1e-10
 
-    # Boundary behavior of parent_failure_chain at g in {0, 0.5, 1} and tau in {0, 0.01, 0.5}.
+    # Boundary behavior of parent_failure_chain (exact Z = F v B projection) at g in {0, 0.5, 1} and tau in {0, 0.01, 0.5}.
     raw_bg = np.array([[0.0, 0.0, 0.5, 1.0], [0.5, 1.0, 0.0, 0.5]], dtype=np.float64)
     sel = np.array([0.0, 0.01, 0.5], dtype=np.float64)
     fi, fe, fx = projection.parent_failure_chain(raw_bg, sel, 0.2, 0.0025)
     pf = 0.2 / (0.2 + 400.0)
     np.testing.assert_allclose(fi[0], pf, rtol=0, atol=prob_atol)
     np.testing.assert_allclose(fi[1], pf + (1.0 - pf) * (1.0 / 3.0), rtol=0, atol=prob_atol)
-    np.testing.assert_allclose(fe[0, 0], 0.0, rtol=0, atol=prob_atol)  # tau=0, g=0 -> p01=0
-    np.testing.assert_allclose(fx[0, 2], 0.0, rtol=0, atol=prob_atol)  # g=1 -> p10=0
+    np.testing.assert_allclose(fe[0, 0], 0.0, rtol=0, atol=prob_atol)  # tau=0, g: 0 -> 0 => p01=0
+    np.testing.assert_allclose(fx[0, 0], 0.0, rtol=0, atol=prob_atol)  # tau=0, g: 0 -> 0 => p10=0
+    # tau=0.5 (mx=1.0), g: 0.5 -> 1.0 (q_next=0.5) => independent redraw: p10 = (1 - pf) * (1 - q_next) = 0.5 * (1 - pf)
+    np.testing.assert_allclose(fx[0, 2], 0.5 * (1.0 - pf), rtol=0, atol=prob_atol)
     mx_01 = -np.expm1(-(0.2 + 400.0) * (-0.5 * np.log1p(-0.02)))
-    np.testing.assert_allclose(fx[1, 1], (1.0 - pf) * mx_01, rtol=0, atol=prob_atol)  # tau=0.01, g=0 -> p10_base
+    # tau=0.01, g: 1.0 -> 0.0 (q: 0.5 -> 0.0): exact Z = F v B exit probability
+    expected_fx_11 = (1.0 - pf) * (pf * mx_01 * 0.5 + 0.5) / (pf + (1.0 - pf) * 0.5)
+    np.testing.assert_allclose(fx[1, 1], expected_fx_11, rtol=0, atol=prob_atol)
+    # Pure g = 0 -> 0 edge at tau = 0.01 matches the base continuous-time failure chain identically.
+    _, fe_zero, fx_zero = projection.parent_failure_chain(
+        np.zeros((1, 2), dtype=np.float64), np.array([0.01], dtype=np.float64), 0.2, 0.0025
+    )
+    np.testing.assert_allclose(fe_zero[0, 0], pf * mx_01, rtol=0, atol=prob_atol)
+    np.testing.assert_allclose(fx_zero[0, 0], (1.0 - pf) * mx_01, rtol=0, atol=prob_atol)
 
     # Full 2S x 2S matrix row stochasticity and exact match with advance_parent_slot on both axes.
     rng = np.random.default_rng(seed + 500)
@@ -971,3 +981,94 @@ def test_read_m2_regular_rejects_malformed_and_dynamic_range_and_cross_bin_under
     full_b, _ = read_m2.component_scores(pb, tb, trios, axis, 1, claim)
     ref_b = read_score.component_m2(pb, tb, trios)
     np.testing.assert_allclose(full_b, ref_b, rtol=0, atol=1e-9)
+
+
+def _failure_chain_marginals(fi: np.ndarray, fe: np.ndarray, fx: np.ndarray) -> np.ndarray:
+    """Propagate 2-state marginal P(Z_k = 1) along bins k = 0 .. B - 1 for one candidate row."""
+    n_bins = fe.shape[0] + 1
+    p1 = np.empty(n_bins, dtype=np.float64)
+    p1[0] = float(fi)
+    for k in range(n_bins - 1):
+        p1[k + 1] = (1.0 - p1[k]) * float(fe[k]) + p1[k] * (1.0 - float(fx[k]))
+    return p1
+
+
+def test_parent_failure_chain_subdivision_invariance_spike_recovery_and_mirror_reversibility():
+    """Exact Z = F v B projection is invariant to zero-distance and finite-distance bin subdivision,
+    recovers cleanly after a zero-distance BG spike, and is exactly time-reversible under chromosome mirror."""
+    rate, length = 0.2, 0.0025
+    pf = (rate * length) / (1.0 + rate * length)
+
+    # 1. Zero-distance (Delta M = 0) subdivision invariance: g = 0.01 across B = 1, 100, 1000 bins.
+    g_const = 0.01
+    q_const = g_const / (1.0 + g_const)
+    expected_p1 = pf + (1.0 - pf) * q_const
+    for n_bins in (1, 100, 1000):
+        raw_bg = np.full((1, n_bins), g_const, dtype=np.float64)
+        sel = np.zeros(n_bins - 1, dtype=np.float64)
+        fi, fe, fx = projection.parent_failure_chain(raw_bg, sel, rate, length)
+        marg = _failure_chain_marginals(fi[0], fe[0], fx[0])
+        # Tolerance 1e-10 sits well above 1000-step float64 accumulation drift and far below 63%->1% inflation.
+        np.testing.assert_allclose(marg, expected_p1, rtol=1e-9, atol=1e-10)
+
+    # 2. Finite-distance (Delta M = 1 cM = 0.01 M) subdivision invariance: B = 2 vs 1000 at g in {0.01, 0.5}.
+    total_m = 0.01
+    for g_val in (0.01, 0.5):
+        q_val = g_val / (1.0 + g_val)
+        exp_val = pf + (1.0 - pf) * q_val
+        for n_bins in (2, 1000):
+            d_step = total_m / (n_bins - 1)
+            tau_step = 0.5 * (-np.expm1(-2.0 * d_step))
+            raw_bg = np.full((1, n_bins), g_val, dtype=np.float64)
+            sel = np.full(n_bins - 1, tau_step, dtype=np.float64)
+            fi, fe, fx = projection.parent_failure_chain(raw_bg, sel, rate, length)
+            marg = _failure_chain_marginals(fi[0], fe[0], fx[0])
+            np.testing.assert_allclose(marg, exp_val, rtol=1e-9, atol=1e-10)
+
+    # 3. Zero-distance BG spike [0, 0.5, 0] recovers immediately back to exact pf (no permanent detachment trap).
+    spike_bg = np.array([[0.0, 0.5, 0.0]], dtype=np.float64)
+    fi_s, fe_s, fx_s = projection.parent_failure_chain(spike_bg, np.zeros(2, dtype=np.float64), rate, length)
+    marg_s = _failure_chain_marginals(fi_s[0], fe_s[0], fx_s[0])
+    np.testing.assert_allclose(marg_s, [pf, pf + (1.0 - pf) * (1.0 / 3.0), pf], rtol=1e-9, atol=1e-10)
+
+    # 4. Continuous limit at rate = 0, q_prev = 0 -> failure_exit = mx * (1 - q_next), finite and in [0, 1].
+    bg_lim = np.array([[0.0, 0.0, 0.5, 1.0]], dtype=np.float64)
+    sel_lim = np.array([0.0, 0.01, 0.5], dtype=np.float64)
+    fi_0, fe_0, fx_0 = projection.parent_failure_chain(bg_lim, sel_lim, 0.0, length)
+    mx_01 = -np.expm1(-(1.0 / length) * (-0.5 * np.log1p(-0.02)))
+    np.testing.assert_allclose(fi_0[0], 0.0, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(fx_0[0, 0], 0.0, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(fx_0[0, 1], mx_01 * (1.0 - 1.0 / 3.0), rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(fx_0[0, 2], 0.5, rtol=1e-9, atol=1e-10)
+
+    # 5. Exact chromosome-mirror reversibility across all 2^B joint paths (< 1e-12).
+    bg_fwd = np.array([[0.0, 0.5, 1.0, 0.2, 0.8, 0.0]], dtype=np.float64)
+    sel_fwd = np.array([0.0, 0.005, 0.02, 0.0, 0.5], dtype=np.float64)
+    fi_f, fe_f, fx_f = projection.parent_failure_chain(bg_fwd, sel_fwd, rate, length)
+    fi_r, fe_r, fx_r = projection.parent_failure_chain(bg_fwd[:, ::-1], sel_fwd[::-1], rate, length)
+
+    def _joint_path_probs(fi_1, fe_1, fx_1):
+        n_b = len(fe_1) + 1
+        probs = np.empty(1 << n_b, dtype=np.float64)
+        for mask in range(1 << n_b):
+            z_prev = (mask >> 0) & 1
+            p = float(fi_1) if z_prev else 1.0 - float(fi_1)
+            for k in range(n_b - 1):
+                z_next = (mask >> (k + 1)) & 1
+                if z_prev == 0:
+                    p *= float(fe_1[k]) if z_next else 1.0 - float(fe_1[k])
+                else:
+                    p *= (1.0 - float(fx_1[k])) if z_next else float(fx_1[k])
+                z_prev = z_next
+            probs[mask] = p
+        return probs
+
+    n_b = bg_fwd.shape[1]
+    fwd_joint = _joint_path_probs(fi_f[0], fe_f[0], fx_f[0])
+    rev_joint = _joint_path_probs(fi_r[0], fe_r[0], fx_r[0])
+    # Bit-reverse path index so mask_rev corresponds to the reversed trajectory (z_{B-1}, ..., z_0).
+    rev_idx = np.array([int(f"{m:0{n_b}b}"[::-1], 2) for m in range(1 << n_b)], dtype=np.int64)
+    # Exact detailed balance on 6-bin products: max diff is ~1e-16, so 1e-12 is ~4500x above ULP and proves exact reversibility.
+    assert np.max(np.abs(fwd_joint - rev_joint[rev_idx])) < 1e-12
+    np.testing.assert_allclose(fwd_joint.sum(), 1.0, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(rev_joint.sum(), 1.0, rtol=1e-9, atol=1e-10)

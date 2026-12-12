@@ -6,12 +6,14 @@ closure, so a bounded replay does not silently omit join or polish kernels.
 The engine owns parallel compilation, cache publication and admission.
 """
 
+from ..shared import calibration
 from . import exchange, pairs, tail_exchange
 from .alleles import cavity, gap_refit
 from .count_rule import founder_gate
 from .join import certify, emissions, objective, pair_segments, proposals, splice
 from .linker import emissions as linker_emissions
 from .linker import kernels as linker_kernels
+from .linker import proxies as linker_proxies
 from .linker import scan as linker_scan
 from .refinement import acceptance, beam, checkpoints, component_workspace, count, gains, guard, messages, window
 from .refinement import objective as refinement_objective
@@ -34,6 +36,7 @@ MODULES = (
     splice,
     linker_emissions,
     linker_kernels,
+    linker_proxies,
     linker_scan,
     acceptance,
     beam,
@@ -46,6 +49,7 @@ MODULES = (
     refinement_objective,
     refinement_proposals,
     window,
+    calibration,
 )
 
 __all__ = ["MODULES"]

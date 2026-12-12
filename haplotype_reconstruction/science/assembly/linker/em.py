@@ -147,10 +147,23 @@ class _BlockData:
     founders: int
 
 
-def _block_data(inputs: JoinInputs, config: LinkerParameters, index: int) -> _BlockData:
+def _block_data(
+    inputs: JoinInputs,
+    genetic_map: ChromosomeGeneticMap | None,
+    config: LinkerParameters,
+    index: int,
+) -> _BlockData:
     """Emission data of block ``index``: proxy sites kept and called by some founder (pre-fill calls)."""
     block = inputs.blocks[index]
-    proxy = proxy_indices(block.inference, block.kept, config.max_sites)
+    proxy = proxy_indices(
+        block.inference,
+        block.kept,
+        config.max_sites,
+        positions=block.positions,
+        genetic_map=genetic_map,
+        endpoint_anchors=config.endpoint_anchors,
+        coldspot_cap=config.coldspot_cap,
+    )
     called = block.inference[:, proxy] >= 0
     sites = proxy[block.kept[proxy] & np.any(called, axis=0)]
     alleles = np.ascontiguousarray(block.inference[:, sites])
@@ -324,7 +337,7 @@ def fit_transitions(
     n = len(inputs.blocks)
     last_gap = n - 1 if max_gap is None else min(n - 1, int(max_gap))
     founders = [int(block.founders) for block in inputs.blocks]
-    operation = partial(_block_data, inputs, config)
+    operation = partial(_block_data, inputs, genetic_map, config)
     blocks = tuple(
         map(operation, range(n)) if workspace.map_tasks is None else workspace.map_tasks(operation, tuple(range(n)))
     )

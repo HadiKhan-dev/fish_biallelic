@@ -15,7 +15,10 @@ from numba import prange
 
 from ...core.kernels import kernel
 from .kernels.decision import OVERLOADS
+from .numerical_parameters import SELECTOR_SWITCH_FLOOR
 from .relationship_parameters import RelationshipParameters
+
+_ZERO_DISTANCE_FLOOR = 2.0 * SELECTOR_SWITCH_FLOOR
 
 
 @kernel(overloads=OVERLOADS["relationship._pair_chance"], cache=True, parallel=True, nogil=True)
@@ -103,18 +106,23 @@ def _trio_sequence(classes, known, trios):
 
 
 @kernel(overloads=OVERLOADS["relationship._pair_persistence"], cache=True, parallel=True, nogil=True)
-def _pair_persistence(classes, known):
-    """All unordered pairs; integer event counts reduced in sample order."""
+def _pair_persistence(classes, known, active):
+    """All unordered pairs; chromosome-mirror-symmetric transition counts over active (ΔM > 0) adjacent bins."""
     numerator = np.zeros(len(classes), np.int64)
     denominator = np.zeros(len(classes), np.int64)
+    n_bins = classes.shape[1]
     for a in prange(len(classes)):
         for b in range(a):
             previous = -1
-            for t in range(classes.shape[1]):
+            for t in range(n_bins):
                 value = _pair_value(classes, known, np.int64(a), np.int64(b), t)
-                if previous == 1 and value >= 0:
-                    denominator[a] += 1
-                    numerator[a] += int(value == 1)
+                if active[t] and previous >= 0 and value >= 0:
+                    if previous == 1:
+                        denominator[a] += 1
+                        numerator[a] += int(value == 1)
+                    if value == 1:
+                        denominator[a] += 1
+                        numerator[a] += int(previous == 1)
                 previous = value
     den = denominator.sum()
     return numerator.sum() / den if den else 0.5
@@ -195,18 +203,48 @@ def trio_sequence(classes, known, trios):
     )
 
 
-def pair_persistence(classes, known):
-    """P(1|previous 1), over all pairs and adjacent bins of ONE component."""
-    return float(np.clip(_pair_persistence(*_inputs(classes, known)), 0.01, 0.99))
+def _active_edges(n_bins: int, distances: np.ndarray | None) -> np.ndarray:
+    """bool[B]: active[t] marks adjacent-bin transitions (t - 1, t) with strictly positive genetic distance ΔM > 0.
+
+    Excludes ΔM = 0 coldspot transitions (including edges clipped to SELECTOR_SWITCH_FLOOR) so a zero-recombination
+    plateau cannot inflate persistence s. Falls back to all adjacent transitions when ``distances`` is omitted or
+    every edge in the component has zero genetic distance.
+    """
+    active = np.zeros(n_bins, dtype=np.bool_)
+    if n_bins <= 1:
+        return active
+    if distances is None:
+        active[1:] = True
+        return active
+    dist = np.asarray(distances, dtype=np.float64)
+    if dist.shape != (n_bins,):
+        raise ValueError(f"relationship distances shape {dist.shape} differs from bin count {n_bins}")
+    active[1:] = dist[1:] > _ZERO_DISTANCE_FLOOR
+    if not np.any(active[1:]):
+        active[1:] = True
+    return np.ascontiguousarray(active, dtype=np.bool_)
 
 
-def trio_reference(classes, known, triples):
-    """Chance q and persistence s of the supplied reference triples, one component."""
+def pair_persistence(classes, known, distances=None):
+    """Mirror-symmetric P(1|adjacent 1), over all pairs and active (ΔM > 0) adjacent bins of ONE component."""
+    cls, kn = _inputs(classes, known)
+    active = _active_edges(cls.shape[1], distances)
+    return float(np.clip(_pair_persistence(cls, kn, active), 0.01, 0.99))
+
+
+def trio_reference(classes, known, triples, distances=None):
+    """Chance q and mirror-symmetric persistence s of the supplied reference triples over active (ΔM > 0) edges."""
     x = trio_sequence(classes, known, triples)
     phi = (x == 1).sum(axis=0) / np.maximum((x >= 0).sum(axis=0), 1)
-    events = (x[:, :-1] == 1) & (x[:, 1:] >= 0)
-    denominator = int(events.sum())
-    s = float(((x[:, 1:] == 1) & events).sum() / denominator) if denominator else 0.5
+    active = _active_edges(x.shape[1], distances)[1:]
+    left = x[:, :-1]
+    right = x[:, 1:]
+    both_known = (left >= 0) & (right >= 0) & active[None, :]
+    n11 = int(((left == 1) & (right == 1) & both_known).sum())
+    n10 = int(((left == 1) & (right == 0) & both_known).sum())
+    n01 = int(((left == 0) & (right == 1) & both_known).sum())
+    denominator = 2 * n11 + n10 + n01
+    s = float((2 * n11) / denominator) if denominator else 0.5
     return np.clip(1.0 - phi, 1e-3, 1.0 - 1e-3), float(np.clip(s, 0.01, 0.99))
 
 

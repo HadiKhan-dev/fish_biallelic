@@ -254,6 +254,7 @@ def component(
     pedigree=DEFAULT_PEDIGREE,
     truth=None,
     bins_per_reference_window=1,
+    window_index=None,
     epsilon=0.005,
     spacing=1000,
     contig="chrT",
@@ -303,6 +304,11 @@ def component(
     local_keys = np.tile(np.r_[np.arange(K), K].astype(np.int32), (M, 1))
     labels = truth.astype(np.int32)
     member_sets = tuple((r,) for r in range(K)) + ((),)
+    win_idx = (
+        np.arange(M, dtype=np.int64) // int(bins_per_reference_window)
+        if window_index is None
+        else np.asarray(window_index, dtype=np.int64)
+    )
     painting = PhasePainting(
         states,
         PhaseBins(starts, stops, centers, edges),
@@ -317,7 +323,7 @@ def component(
         packed,
         epsilon,
         -50.0,
-        bins_per_reference_window,
+        win_idx,
         allele_misread=0.0,
         sample_ids=tuple(f"s{i}" for i in range(N)),
         panel_inference=panel.copy(),

@@ -10,13 +10,20 @@ Method: docs/methods/selection.md#ls27 and docs/methods/assembly.md.
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
+
 import numpy as np
 from numba import get_num_threads, prange, types
 
 from ....core.kernels import kernel
+from ..parameters import GAP_REFIT_CAVITY_MAX_BIN_MORGANS
 from .parameters import TINY_LIKELIHOOD
 
 __all__ = [
+    "CavitySubbins",
+    "build_cavity_subbins",
+    "endpoint_midpoint_intervals",
     "_emission_grid",
     "_emission_grid_with_code2",
     "_emission_grid_blocks",
@@ -34,6 +41,189 @@ __all__ = [
 # within-block recombination mixture log Bayes factor inside _cavity_block_stats.
 _MIN_BLOCK_RECOMB = 1e-6
 _MAX_BLOCK_RECOMB = 0.5
+_SNAP_TOL = 1e-11
+# Smallest positive normal float64 (sys.float_info.min); guards linear-space normalization in
+# _carrier_weights_lanes before switching that sample to the exact log-space fallback.
+_MIN_NORMAL = 2.2250738585072014e-308
+# Minimum per-homologue redraw floor r * min_pos_pi required for the linear forward-backward pass;
+# when every edge meets this floor, every reachable state satisfies predicted >= 1e-100 and
+# beta >= 1e-100 / s^2 so no competitive state can silently underflow to 0.0 before total <= _MIN_NORMAL.
+_MIN_EDGE_FLOOR = 1e-50
+
+
+def _ceil_snap(value: float, tol: float = _SNAP_TOL) -> int:
+    """``math.ceil(value)`` snapped to an exact integer when within ``tol`` relative rounding."""
+    if value <= 0.0:
+        return 0
+    nearest = round(value)
+    if nearest > 0 and abs(value - nearest) <= tol * max(1.0, abs(nearest)):
+        return int(nearest)
+    return math.ceil(value)
+
+
+def endpoint_midpoint_intervals(site_morgans: np.ndarray, starts: np.ndarray, stops: np.ndarray) -> np.ndarray:
+    """float64[max(0, B - 1)]: Morgan gaps between adjacent bin endpoint midpoints ``0.5 * (M[start] + M[stop - 1])``.
+
+    Evaluated as ``0.5 * ((M[start_{b+1}] - M[start_b]) + (M[stop_{b+1} - 1] - M[stop_b - 1]))`` so it is
+    strictly chromosome-mirror symmetric, immune to skewed SNP density within bins, and cancellation-free
+    under large coordinate offsets.
+    """
+    starts_a = np.asarray(starts, dtype=np.int64)
+    stops_a = np.asarray(stops, dtype=np.int64)
+    if len(starts_a) != len(stops_a):
+        raise ValueError("starts and stops must have matching lengths")
+    count = int(len(starts_a))
+    if count == 0:
+        return np.empty(0, dtype=np.float64)
+    m = np.asarray(site_morgans, dtype=np.float64)
+    if np.any(stops_a <= starts_a) or np.any(starts_a < 0) or np.any(stops_a > len(m)):
+        raise ValueError("bin bounds must satisfy 0 <= start < stop <= len(site_morgans)")
+    if count == 1:
+        return np.empty(0, dtype=np.float64)
+    left_diff = m[starts_a[1:]] - m[starts_a[:-1]]
+    right_diff = m[stops_a[1:] - 1] - m[stops_a[:-1] - 1]
+    return np.ascontiguousarray(np.maximum(0.5 * (left_diff + right_diff), 0.0), dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class CavitySubbins:
+    """Symmetric equal-Morgan cavity sub-bin layout for a component's prepared or local blocks.
+
+    Any block ``b`` whose own Morgan span ``M[stops[b] - 1] - M[starts[b]]`` exceeds ``max_bin_morgans``
+    is partitioned symmetrically into equal-Morgan intervals (with an explicit mirror-symmetric midpoint
+    slot for exact-midpoint sites when ``s_b`` is even, omitting empty intervals). Blocks with
+    ``span_b <= max_bin_morgans`` keep ``s_b == 1`` identically (100% no-op on dense WGS).
+    """
+
+    starts: np.ndarray
+    stops: np.ndarray
+    sub_to_block: np.ndarray
+    block_sub_starts: np.ndarray
+    block_sub_stops: np.ndarray
+    intervals_morgans: np.ndarray
+    spans_morgans: np.ndarray
+    block_intervals_morgans: np.ndarray
+
+
+def build_cavity_subbins(
+    starts: np.ndarray,
+    stops: np.ndarray,
+    site_morgans: np.ndarray,
+    *,
+    max_bin_morgans: float = GAP_REFIT_CAVITY_MAX_BIN_MORGANS,
+) -> CavitySubbins:
+    """Build mirror-symmetric equal-Morgan cavity sub-bins capped at ``max_bin_morgans`` (default 0.005 M).
+
+    Parameters
+    ----------
+    starts, stops:
+        int64[B] inclusive/exclusive site index bounds of the component's blocks (each non-empty).
+    site_morgans:
+        float64[L] non-decreasing cumulative genetic coordinates (Morgans) for every component site.
+    max_bin_morgans:
+        Maximum own Morgan span per cavity sub-bin (default 0.005 M = 0.50 cM). Non-positive disables splitting.
+    """
+    starts_a = np.ascontiguousarray(starts, dtype=np.int64)
+    stops_a = np.ascontiguousarray(stops, dtype=np.int64)
+    if len(starts_a) != len(stops_a):
+        raise ValueError("starts and stops must have matching lengths")
+    m = np.asarray(site_morgans, dtype=np.float64)
+    n_blk = int(len(starts_a))
+    l_cav = float(max_bin_morgans)
+
+    if n_blk == 0:
+        empty_i = np.empty(0, dtype=np.int64)
+        empty_f = np.empty(0, dtype=np.float64)
+        return CavitySubbins(empty_i, empty_i, empty_i, empty_i, empty_i, empty_f, empty_f, empty_f)
+
+    if np.any(stops_a <= starts_a) or np.any(starts_a < 0) or np.any(stops_a > len(m)):
+        raise ValueError("block bounds must satisfy 0 <= start < stop <= len(site_morgans)")
+
+    sub_starts_list: list[int] = []
+    sub_stops_list: list[int] = []
+    sub_to_block_list: list[int] = []
+    blk_sub_starts = np.empty(n_blk, dtype=np.int64)
+    blk_sub_stops = np.empty(n_blk, dtype=np.int64)
+
+    for b in range(n_blk):
+        lo, hi = int(starts_a[b]), int(stops_a[b])
+        length_b = hi - lo
+        blk_sub_starts[b] = len(sub_starts_list)
+        m_b = m[lo:hi]
+        m0 = float(m_b[0])
+        m1 = float(m_b[-1])
+        span_b = max(0.0, m1 - m0)
+        if length_b == 1 or l_cav <= 0.0 or span_b <= 0.0:
+            s_b = 1
+        else:
+            s_b = max(1, _ceil_snap(span_b / l_cav))
+
+        if s_b == 1:
+            sub_starts_list.append(lo)
+            sub_stops_list.append(hi)
+            sub_to_block_list.append(b)
+        else:
+            d_left = m_b - m0
+            d_right = m1 - m_b
+            eps = _SNAP_TOL * span_b
+            half = s_b // 2
+            is_even = (s_b % 2) == 0
+            left_cap = (half - 1) if is_even else half
+            right_lo = (half + 1) if is_even else half
+            right_top = s_b if is_even else (s_b - 1)
+
+            x_left = (s_b * d_left) / span_b
+            n_left = np.rint(x_left)
+            idx_left = np.where(
+                np.abs(x_left - n_left) <= _SNAP_TOL * np.maximum(1.0, np.abs(x_left)),
+                n_left,
+                np.floor(x_left),
+            ).astype(np.int64)
+            idx_left = np.clip(idx_left, 0, left_cap)
+
+            x_right = (s_b * d_right) / span_b
+            n_right = np.rint(x_right)
+            idx_right = np.where(
+                np.abs(x_right - n_right) <= _SNAP_TOL * np.maximum(1.0, np.abs(x_right)),
+                n_right,
+                np.floor(x_right),
+            ).astype(np.int64)
+            idx_right = np.clip(right_top - idx_right, right_lo, right_top)
+
+            bin_id = np.where(
+                d_left < d_right - eps,
+                idx_left,
+                np.where(d_right < d_left - eps, idx_right, half),
+            )
+            cuts = np.flatnonzero(bin_id[1:] != bin_id[:-1]) + 1
+            prev = 0
+            for cut in cuts:
+                c = int(cut)
+                sub_starts_list.append(lo + prev)
+                sub_stops_list.append(lo + c)
+                sub_to_block_list.append(b)
+                prev = c
+            sub_starts_list.append(lo + prev)
+            sub_stops_list.append(hi)
+            sub_to_block_list.append(b)
+        blk_sub_stops[b] = len(sub_starts_list)
+
+    sub_starts = np.asarray(sub_starts_list, dtype=np.int64)
+    sub_stops = np.asarray(sub_stops_list, dtype=np.int64)
+    sub_to_block = np.asarray(sub_to_block_list, dtype=np.int64)
+    sub_intervals = endpoint_midpoint_intervals(m, sub_starts, sub_stops)
+    sub_spans = np.ascontiguousarray(np.maximum(m[sub_stops - 1] - m[sub_starts], 0.0), dtype=np.float64)
+    blk_intervals = endpoint_midpoint_intervals(m, starts_a, stops_a)
+    return CavitySubbins(
+        starts=sub_starts,
+        stops=sub_stops,
+        sub_to_block=sub_to_block,
+        block_sub_starts=blk_sub_starts,
+        block_sub_stops=blk_sub_stops,
+        intervals_morgans=sub_intervals,
+        spans_morgans=sub_spans,
+        block_intervals_morgans=blk_intervals,
+    )
 
 # Per site, a copy state's allele probability is 0 or 1 (a called founder), the site's panel-call frequency (an
 # uncalled founder) or the cell's cohort ALT frequency (the background state, a copy no founder explains: the
@@ -110,14 +300,15 @@ def _fill_site_terms(e, q0, q2, uncalled, tiny, out):
 @kernel(
     overloads=tuple(
         (
-            types.Array(types.int8, 2, "C", readonly=frozen),
+            types.Array(types.int8, 2, "C", readonly=h_frozen),
             types.Array(types.float64, 3, "C", readonly=False),
             types.Array(types.boolean, 2, "C", readonly=False),
             types.Array(types.float64, 3, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=frozen),
-            types.Array(types.int64, 1, "C", readonly=frozen),
+            types.Array(types.int64, 1, "C", readonly=bounds_frozen),
+            types.Array(types.int64, 1, "C", readonly=bounds_frozen),
         )
-        for frozen in (False, True)
+        for h_frozen in (False, True)
+        for bounds_frozen in (False, True)
     ),
     cache=True,
     parallel=True,
@@ -189,14 +380,15 @@ def _emission_grid(h, gl, observed, cohort, starts, stops):
 @kernel(
     overloads=tuple(
         (
-            types.Array(types.int8, 2, "C", readonly=frozen),
+            types.Array(types.int8, 2, "C", readonly=h_frozen),
             types.Array(types.float64, 3, "C", readonly=False),
             types.Array(types.boolean, 2, "C", readonly=False),
             types.Array(types.float64, 3, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=frozen),
-            types.Array(types.int64, 1, "C", readonly=frozen),
+            types.Array(types.int64, 1, "C", readonly=bounds_frozen),
+            types.Array(types.int64, 1, "C", readonly=bounds_frozen),
         )
-        for frozen in (False, True)
+        for h_frozen in (False, True)
+        for bounds_frozen in (False, True)
     ),
     cache=True,
     parallel=True,
@@ -441,6 +633,202 @@ def _redraw_backward(x, pi, r):
 
 
 @kernel(
+    overloads=((types.float64, types.float64, types.float64, types.float64),),
+    cache=True,
+    inline="always",
+    nogil=True,
+)
+def _lse4_sym(t0, t1, t2, t3):
+    """Exact 4-term logsumexp, commutative in (t1, t2) for bit-exact (i, j) symmetry."""
+    m = t0
+    if t1 > m:
+        m = t1
+    if t2 > m:
+        m = t2
+    if t3 > m:
+        m = t3
+    if m == -np.inf:
+        return -np.inf
+    return m + math.log((math.exp(t0 - m) + math.exp(t3 - m)) + (math.exp(t1 - m) + math.exp(t2 - m)))
+
+
+@kernel(
+    overloads=((types.Array(types.float64, 2, "C", readonly=False),),),
+    cache=True,
+    nogil=True,
+)
+def _lse_2d(a):
+    """Exact 2D logsumexp returning -inf when every entry is -inf."""
+    rows, cols = a.shape
+    m = -np.inf
+    for i in range(rows):
+        for j in range(cols):
+            v = a[i, j]
+            if v > m:
+                m = v
+    if m == -np.inf:
+        return -np.inf
+    total = 0.0
+    for i in range(rows):
+        for j in range(cols):
+            total += math.exp(a[i, j] - m)
+    return m + math.log(total)
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.float64,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _redraw_forward_log(log_x, log_pi, u):
+    """Exact log-space forward redraw transition for scaled genetic distance ``u = rate * dm``."""
+    s = len(log_pi)
+    if u <= 0.0:
+        return log_x.copy()
+    r = -math.expm1(-u)
+    if r <= 0.0:
+        return log_x.copy()
+    log_stay = -u
+    log_r = math.log(r)
+    two_log_stay = 2.0 * log_stay
+    log_r_stay = log_r + log_stay
+    two_log_r = 2.0 * log_r
+
+    log_row = np.empty(s, dtype=np.float64)
+    log_col = np.empty(s, dtype=np.float64)
+    for i in range(s):
+        m = -np.inf
+        for j in range(s):
+            v = log_x[i, j]
+            if v > m:
+                m = v
+        if m == -np.inf:
+            log_row[i] = -np.inf
+        else:
+            acc = 0.0
+            for j in range(s):
+                acc += math.exp(log_x[i, j] - m)
+            log_row[i] = m + math.log(acc)
+    for j in range(s):
+        m = -np.inf
+        for i in range(s):
+            v = log_x[i, j]
+            if v > m:
+                m = v
+        if m == -np.inf:
+            log_col[j] = -np.inf
+        else:
+            acc = 0.0
+            for i in range(s):
+                acc += math.exp(log_x[i, j] - m)
+            log_col[j] = m + math.log(acc)
+    m_tot = -np.inf
+    for i in range(s):
+        if log_row[i] > m_tot:
+            m_tot = log_row[i]
+    if m_tot == -np.inf:
+        log_tot = -np.inf
+    else:
+        acc = 0.0
+        for i in range(s):
+            acc += math.exp(log_row[i] - m_tot)
+        log_tot = m_tot + math.log(acc)
+
+    out = np.empty_like(log_x)
+    for i in range(s):
+        for j in range(s):
+            t0 = two_log_stay + log_x[i, j]
+            t1 = (log_r_stay + log_row[i]) + log_pi[j]
+            t2 = (log_r_stay + log_col[j]) + log_pi[i]
+            t3 = (two_log_r + log_tot) + (log_pi[i] + log_pi[j])
+            out[i, j] = _lse4_sym(t0, t1, t2, t3)
+    return out
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.float64,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _redraw_backward_log(log_y, log_pi, u):
+    """Exact log-space backward redraw transition for scaled genetic distance ``u = rate * dm``."""
+    s = len(log_pi)
+    if u <= 0.0:
+        return log_y.copy()
+    r = -math.expm1(-u)
+    if r <= 0.0:
+        return log_y.copy()
+    log_stay = -u
+    log_r = math.log(r)
+    two_log_stay = 2.0 * log_stay
+    log_r_stay = log_r + log_stay
+    two_log_r = 2.0 * log_r
+
+    log_row = np.empty(s, dtype=np.float64)
+    log_col = np.empty(s, dtype=np.float64)
+    for i in range(s):
+        m = -np.inf
+        for k in range(s):
+            v = log_y[i, k] + log_pi[k]
+            if v > m:
+                m = v
+        if m == -np.inf:
+            log_row[i] = -np.inf
+        else:
+            acc = 0.0
+            for k in range(s):
+                acc += math.exp((log_y[i, k] + log_pi[k]) - m)
+            log_row[i] = m + math.log(acc)
+    for j in range(s):
+        m = -np.inf
+        for k in range(s):
+            v = log_y[k, j] + log_pi[k]
+            if v > m:
+                m = v
+        if m == -np.inf:
+            log_col[j] = -np.inf
+        else:
+            acc = 0.0
+            for k in range(s):
+                acc += math.exp((log_y[k, j] + log_pi[k]) - m)
+            log_col[j] = m + math.log(acc)
+    m_tot = -np.inf
+    for i in range(s):
+        v = log_pi[i] + log_row[i]
+        if v > m_tot:
+            m_tot = v
+    if m_tot == -np.inf:
+        log_tot = -np.inf
+    else:
+        acc = 0.0
+        for i in range(s):
+            acc += math.exp((log_pi[i] + log_row[i]) - m_tot)
+        log_tot = m_tot + math.log(acc)
+
+    out = np.empty_like(log_y)
+    for i in range(s):
+        for j in range(s):
+            t0 = two_log_stay + log_y[i, j]
+            t1 = log_r_stay + log_row[i]
+            t2 = log_r_stay + log_col[j]
+            t3 = two_log_r + log_tot
+            out[i, j] = _lse4_sym(t0, t1, t2, t3)
+    return out
+
+
+@kernel(
     overloads=tuple(
         (
             types.Array(types.float64, 4, "C", readonly=False),
@@ -459,53 +847,196 @@ def _redraw_backward(x, pi, r):
 def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes):
     """Per sample and bin, the normalised cavity weights (bin emission excluded) of the ordered
     state pairs (forward-backward over bins, each step normalised), written over ``weights``,
-    which holds the summed log emissions on entry (a sample's are read before its cavity weights
-    replace them, so one (N, B, S, S) array serves both). Returns per sample and bin the MAP
-    number of background copies (0, 1, 2): the smallest count among state pairs whose posterior
-    weight is within ``count_band`` times the largest weight (the conservative side)."""
+    which holds the summed log emissions on entry (a sample's raw log emissions remain untouched
+    during the linear pass so any forward or backward underflow falls back cleanly to exact
+    log-space without extra workspace memory). Returns per sample and bin the MAP number of
+    background copies (0, 1, 2): the smallest count among state pairs whose posterior weight is
+    within ``count_band`` times the largest weight (the conservative side)."""
     n, bins, s, _ = weights.shape
     pi = np.full(s, (1 - background_mass) / (s - 1))
     pi[-1] = background_mass
     slots = np.empty((n, bins), dtype=np.int8)
+    min_pos_pi = 1.0
+    has_pos_pi = False
+    for i in range(s):
+        if pi[i] > 0.0:
+            if not has_pos_pi or pi[i] < min_pos_pi:
+                min_pos_pi = pi[i]
+                has_pos_pi = True
+    if not has_pos_pi:
+        min_pos_pi = 0.0
+    has_tiny_edge = False
+    for b in range(1, bins):
+        u = rate * intervals_morgans[b - 1]
+        if not (u > 0.0 and -math.expm1(-u) * min_pos_pi >= _MIN_EDGE_FLOOR):
+            has_tiny_edge = True
+            break
     active = min(n, max(1, lanes))
     for lane in prange(active):
         predicted = np.empty((bins, s, s))
         e_b = np.empty((s, s))
         for sample in range(lane, n, active):
-            x = np.outer(pi, pi)
-            for b in range(bins):
-                if b:
-                    x = _redraw_forward(x, pi, -np.expm1(-(rate * intervals_morgans[b - 1])))
-                predicted[b] = x
-                e_b[:, :] = np.exp(weights[sample, b] - np.max(weights[sample, b]))
-                weights[sample, b] = e_b
-                x = x * e_b
-                x /= x.sum()
-            beta = np.ones((s, s))
-            for b in range(bins - 1, -1, -1):
-                e_b[:, :] = weights[sample, b]
-                w = predicted[b] * beta
-                w /= w.sum()
-                weights[sample, b] = w
-                w = w * e_b
-                w /= w.sum()
-                best = w[0, 0]
+            ok = not has_tiny_edge
+            if ok:
+                x = np.outer(pi, pi)
+                for b in range(bins):
+                    if b:
+                        x = _redraw_forward(x, pi, -np.expm1(-(rate * intervals_morgans[b - 1])))
+                    predicted[b] = x
+                    e_b[:, :] = np.exp(weights[sample, b] - np.max(weights[sample, b]))
+                    x = x * e_b
+                    total = x.sum()
+                    if not (total > _MIN_NORMAL and math.isfinite(total)):
+                        ok = False
+                        break
+                    x /= total
+            if ok:
+                beta = np.ones((s, s))
+                for b in range(bins - 1, -1, -1):
+                    e_b[:, :] = np.exp(weights[sample, b] - np.max(weights[sample, b]))
+                    w = predicted[b] * beta
+                    total = w.sum()
+                    if not (total > _MIN_NORMAL and math.isfinite(total)):
+                        ok = False
+                        break
+                    w /= total
+                    predicted[b] = w
+                    post = w * e_b
+                    total = post.sum()
+                    if not (total > _MIN_NORMAL and math.isfinite(total)):
+                        ok = False
+                        break
+                    post /= total
+                    best = post[0, 0]
+                    for i in range(s):
+                        for j in range(s):
+                            if post[i, j] > best:
+                                best = post[i, j]
+                    floor = best - count_band * best
+                    count = 2
+                    for i in range(s):
+                        for j in range(s):
+                            if post[i, j] >= floor:
+                                value = (1 if i == s - 1 else 0) + (1 if j == s - 1 else 0)
+                                if value < count:
+                                    count = value
+                    slots[sample, b] = count
+                    if b:
+                        beta = _redraw_backward(beta * e_b, pi, -np.expm1(-(rate * intervals_morgans[b - 1])))
+                        total = beta.sum()
+                        if not (total > _MIN_NORMAL and math.isfinite(total)):
+                            ok = False
+                            break
+                        beta /= total
+            if ok:
+                weights[sample] = predicted
+            else:
+                log_pi = np.empty(s, dtype=np.float64)
+                for i in range(s):
+                    log_pi[i] = math.log(pi[i]) if pi[i] > 0.0 else -np.inf
+                log_x = np.empty((s, s), dtype=np.float64)
                 for i in range(s):
                     for j in range(s):
-                        if w[i, j] > best:
-                            best = w[i, j]
-                floor = best - count_band * best
-                count = 2
-                for i in range(s):
-                    for j in range(s):
-                        if w[i, j] >= floor:
-                            value = (1 if i == s - 1 else 0) + (1 if j == s - 1 else 0)
-                            if value < count:
-                                count = value
-                slots[sample, b] = count
-                if b:
-                    beta = _redraw_backward(beta * e_b, pi, -np.expm1(-(rate * intervals_morgans[b - 1])))
-                    beta /= beta.sum()
+                        log_x[i, j] = log_pi[i] + log_pi[j]
+                log_e = np.empty((s, s), dtype=np.float64)
+                for b in range(bins):
+                    if b:
+                        log_x = _redraw_forward_log(log_x, log_pi, rate * intervals_morgans[b - 1])
+                    predicted[b] = log_x
+                    m_e = -np.inf
+                    for i in range(s):
+                        for j in range(s):
+                            v = weights[sample, b, i, j]
+                            if v > m_e:
+                                m_e = v
+                    if math.isfinite(m_e):
+                        for i in range(s):
+                            for j in range(s):
+                                log_e[i, j] = weights[sample, b, i, j] - m_e
+                    else:
+                        for i in range(s):
+                            for j in range(s):
+                                log_e[i, j] = 0.0
+                    for i in range(s):
+                        for j in range(s):
+                            log_x[i, j] = log_x[i, j] + log_e[i, j]
+                    lse_x = _lse_2d(log_x)
+                    if math.isfinite(lse_x):
+                        for i in range(s):
+                            for j in range(s):
+                                log_x[i, j] -= lse_x
+                    else:
+                        for i in range(s):
+                            for j in range(s):
+                                log_x[i, j] = log_pi[i] + log_pi[j]
+                log_beta = np.zeros((s, s), dtype=np.float64)
+                log_w = np.empty((s, s), dtype=np.float64)
+                log_post = np.empty((s, s), dtype=np.float64)
+                for b in range(bins - 1, -1, -1):
+                    m_e = -np.inf
+                    for i in range(s):
+                        for j in range(s):
+                            v = weights[sample, b, i, j]
+                            if v > m_e:
+                                m_e = v
+                    if math.isfinite(m_e):
+                        for i in range(s):
+                            for j in range(s):
+                                log_e[i, j] = weights[sample, b, i, j] - m_e
+                    else:
+                        for i in range(s):
+                            for j in range(s):
+                                log_e[i, j] = 0.0
+                    for i in range(s):
+                        for j in range(s):
+                            log_w[i, j] = predicted[b, i, j] + log_beta[i, j]
+                    lse_w = _lse_2d(log_w)
+                    if math.isfinite(lse_w):
+                        for i in range(s):
+                            for j in range(s):
+                                weights[sample, b, i, j] = math.exp(log_w[i, j] - lse_w)
+                    else:
+                        inv_ss = 1.0 / (s * s)
+                        for i in range(s):
+                            for j in range(s):
+                                weights[sample, b, i, j] = inv_ss
+                    for i in range(s):
+                        for j in range(s):
+                            log_post[i, j] = log_w[i, j] + log_e[i, j]
+                    lse_post = _lse_2d(log_post)
+                    if math.isfinite(lse_post):
+                        best = -1.0
+                        for i in range(s):
+                            for j in range(s):
+                                v = math.exp(log_post[i, j] - lse_post)
+                                e_b[i, j] = v
+                                if v > best:
+                                    best = v
+                        floor = best - count_band * best
+                        count = 2
+                        for i in range(s):
+                            for j in range(s):
+                                if e_b[i, j] >= floor:
+                                    value = (1 if i == s - 1 else 0) + (1 if j == s - 1 else 0)
+                                    if value < count:
+                                        count = value
+                        slots[sample, b] = count
+                    else:
+                        slots[sample, b] = 0
+                    if b:
+                        for i in range(s):
+                            for j in range(s):
+                                log_post[i, j] = log_beta[i, j] + log_e[i, j]
+                        log_beta = _redraw_backward_log(log_post, log_pi, rate * intervals_morgans[b - 1])
+                        lse_b = _lse_2d(log_beta)
+                        if math.isfinite(lse_b):
+                            for i in range(s):
+                                for j in range(s):
+                                    log_beta[i, j] -= lse_b
+                        else:
+                            for i in range(s):
+                                for j in range(s):
+                                    log_beta[i, j] = 0.0
     return slots
 
 
@@ -514,21 +1045,35 @@ def _carrier_weights(weights, intervals_morgans, rate, background_mass, count_ba
     return _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes)
 
 
-def block_recombination_probability(intervals_morgans: np.ndarray, rate: float, bins: int) -> np.ndarray:
+def block_recombination_probability(
+    intervals_morgans: np.ndarray,
+    rate: float,
+    bins: int,
+    *,
+    spans_morgans: np.ndarray | None = None,
+) -> np.ndarray:
     """float64[bins]: per-bin within-block recombination probability from the HMM genetic map.
 
-    Each bin's genetic span is the mean of its flanking center-to-center intervals (or the sole
-    adjacent interval at chromosome ends), mapped through ``1 - exp(-rate * span)`` and bounded
-    between ``_MIN_BLOCK_RECOMB`` (log-floor at zero span) and ``_MAX_BLOCK_RECOMB`` (Haldane 1/2).
+    When ``spans_morgans`` (float64[bins], each bin's own Morgan span ``M[stop - 1] - M[start]``) is
+    provided, maps each bin's own span directly through ``1 - exp(-rate * span_b)`` so flanking genetic
+    gaps never distort ``rho_b``. Otherwise falls back to the mean of flanking center-to-center intervals
+    (or sole adjacent interval at chromosome ends) for callers without site-level Morgan coordinates.
+    Bounded between ``_MIN_BLOCK_RECOMB`` (log-floor at zero span) and ``_MAX_BLOCK_RECOMB`` (Haldane 1/2).
     """
     count = int(bins)
-    span = np.zeros(count, dtype=np.float64)
-    if count >= 2 and len(intervals_morgans) >= count - 1:
-        iv = np.maximum(np.asarray(intervals_morgans[: count - 1], dtype=np.float64), 0.0)
-        span[0] = iv[0]
-        span[-1] = iv[-1]
-        if count > 2:
-            span[1:-1] = 0.5 * (iv[:-1] + iv[1:])
+    if spans_morgans is not None:
+        span_arr = np.asarray(spans_morgans, dtype=np.float64)
+        if len(span_arr) < count:
+            raise ValueError(f"spans_morgans length {len(span_arr)} is smaller than bins {count}")
+        span = np.maximum(span_arr[:count], 0.0)
+    else:
+        span = np.zeros(count, dtype=np.float64)
+        if count >= 2 and len(intervals_morgans) >= count - 1:
+            iv = np.maximum(np.asarray(intervals_morgans[: count - 1], dtype=np.float64), 0.0)
+            span[0] = iv[0]
+            span[-1] = iv[-1]
+            if count > 2:
+                span[1:-1] = 0.5 * (iv[:-1] + iv[1:])
     r = max(0.0, float(rate))
     rho = -np.expm1(-(r * span))
     return np.ascontiguousarray(np.clip(rho, _MIN_BLOCK_RECOMB, _MAX_BLOCK_RECOMB), dtype=np.float64)

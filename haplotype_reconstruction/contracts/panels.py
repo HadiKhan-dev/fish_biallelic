@@ -58,7 +58,7 @@ def _readonly(array: np.ndarray) -> np.ndarray:
 class PreparedPanel:
     """One block's local founder panel as assembly starts from it (immutable; R local rows; science.assembly.prepared).
 
-    block: index of the block in the contig's evidence block spans (``ContigEvidence.blocks``).
+    block: index of the block in the contig's discovery blocks (``DiscoveryPlan.block_spans``).
     site_start: contig site index of the block's first site; the panel covers the contig sites
         ``site_start .. site_start + L - 1``.
     positions: int64[L] genomic positions, strictly increasing.
@@ -367,9 +367,9 @@ def relabel_rows(panel: ComponentPanel, row_maps: ArrayLike) -> ComponentPanel:
 class LocalPanel:
     """The selected founder panel of one discovery block (exactly what assembly reads).
 
-    block: index of the block in the contig's discovery blocks (``ContigEvidence.block_spans``).
+    block: index of the block in the contig's discovery blocks (``DiscoveryPlan.block_spans``).
     site_start: contig site index of the block's first site; the panel covers the contig sites
-        ``site_start .. site_start + L - 1`` (``block_spans[block]``).
+        ``site_start .. site_start + L - 1`` (``DiscoveryPlan.block_spans[block]``).
     positions: int64[L] positions of all sites of the block.
     kept: bool[L] discovery sites (``ContigEvidence.discovery_sites`` on the block); the panel was
         fitted on these sites only.

@@ -924,8 +924,10 @@ See [read sharing in evidence](../methods/evidence.md#read-sharing-diagnostic).
 (`sample_rates` in `sample_ids` order), and the shared misread rate (`allele_misread`). The
 observed-information correlation (`eps_d_correlation`), the two starts and their rate-space scores,
 and the between-start agreement describe the joint fit. `sandwich` reports conditional sampling
-intervals and standard errors with all libraries clustered together by genomic block within each contig.
-`allele_misread_se` repeats the misread standard error at the 1,000-marker scale.
+intervals and standard errors with all libraries clustered together by physical genomic block (`50` kb and `500` kb,
+`SANDWICH_WINDOWS_BP`) within each contig.
+`allele_misread_se` repeats the misread standard error at the physical `500` kb (`500,000` bp,
+`SANDWICH_WINDOWS_BP[-1]`) block scale.
 `allele_misread_at_bound` and `epsilon_at_bound` flag active bounds. A boundary rate has no sandwich
 standard error. Its nominal one-sided 95% interval under the independent-cell likelihood appears
 under `boundary_profile`, with `d` for misread and `epsilon` for the common outlier rate. The endpoint

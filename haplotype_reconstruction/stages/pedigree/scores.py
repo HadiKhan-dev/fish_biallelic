@@ -67,6 +67,7 @@ def derivation(
         code_dependency_identity((__name__,)),
         dict(
             scoring=parameters.scoring,
+            exposure_nominal_bin_morgans=parameters.exposure.nominal_bin_morgans,
             transmission_failure=transmission_settings(parameters),
             direction_mismatch_probability=parameters.direction.mismatch_probability,
             direction_mismatch_grid=DIRECTION_MISMATCH_GRID,

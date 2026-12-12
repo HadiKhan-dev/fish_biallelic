@@ -147,7 +147,7 @@ def run(
             from .read_state import effective_painting
 
             base = effective_painting(resolved.parameters.painting, calibration)
-            parameters = replace(base, snps_per_bin=base.reference_snps_per_bin)
+            parameters = replace(base, reference_grid=True)
             genetic_map = working_maps(store, reader.manifest, maps).for_contig(contig)
             continuity = tuple(replace(outcome, accepted=False, row_maps=None) for outcome in painted.label_continuity)
             panels = refit.panels

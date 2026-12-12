@@ -12,7 +12,7 @@ from tests.methods.relatedness import _builders as B
 
 pytestmark = pytest.mark.method_unit("rl02")
 
-EVERY_SITE = FamilyParameters(minor_allele_frequency=0.0, minimum_observed=0.0, family_site_step=1)
+EVERY_SITE = FamilyParameters(minor_allele_frequency=0.0, minimum_observed=0.0, coldspot_plateau_cap=10_000)
 
 
 def _terms(evidence, outlier_rate=0.0):

@@ -289,16 +289,16 @@ def start(
     )
     from ..store.identity import code_dependency_identity, fix_installed_sources
     from .kernels import cache_directory as make_cache_directory
-    from .kernels import cache_key
+    from .kernels import package_cache_key
 
     # From here this process runs one code snapshot (its forkserver keeps the modules imported now): its identities,
     # this closure first, are computed once.
     fix_installed_sources()
     closure = code_dependency_identity(package_roots, pinned=False) if package_roots else None
-    if cache_directory is None and _RUN is not None and (_RUN.code_roots == package_roots):
+    if cache_directory is None and _RUN is not None and _RUN.cache_directory is not None:
         cache_directory = _RUN.cache_directory
     if cache_directory is None and package_roots:
-        key = cache_key(package_roots)
+        key = package_cache_key()
         base = os.environ.get("NUMBA_CACHE_DIR")
         try:
             cache_directory = make_cache_directory(key, base=base)
@@ -456,10 +456,10 @@ def warm_kernels(requests: Any = None, *, store: str | Path | None = None, defer
     """
     if _RUN is None:
         raise SettingsError("start the runtime before warming kernels")
-    from .kernels import cache_key, plan_warm_up, warm_up
+    from .kernels import package_cache_key, plan_warm_up, warm_up
 
     assert _RUN.cache_directory is not None
-    cache, key = Path(_RUN.cache_directory), cache_key(_RUN.code_roots)
+    cache, key = Path(_RUN.cache_directory), package_cache_key()
     seeds = None if store is None else Path(store)
     requests = {} if requests is None else requests
     if defer:

@@ -49,16 +49,17 @@ def _reference_component_emissions(inputs):
 
     spread = mixed.max(axis=-1) - mixed.min(axis=-1)
     informative = seen & (spread > 16.0 * np.finfo(np.float64).eps)
-    group = int(painted.bins_per_reference_window)
+    win_idx = np.asarray(painted.window_index, dtype=np.int64)
     r = float(painted.transitions.site_correlation)
     log_floor = float(painted.emission_log_floor)
     floor_p = math.exp(log_floor)
     uniform_log = max(math.log(1.0 / 3.0), log_floor)
 
     out = np.zeros((N, S, S, B), dtype=np.float64)
+    w_ends = np.r_[0, np.flatnonzero(win_idx[1:] != win_idx[:-1]) + 1, B]
     for n in range(N):
-        for w0 in range(0, B, group):
-            w1 = min(w0 + group, B)
+        for wi in range(len(w_ends) - 1):
+            w0, w1 = int(w_ends[wi]), int(w_ends[wi + 1])
             s0 = int(painted.bins.starts[w0])
             s1 = int(painted.bins.stops[w1 - 1])
             n_inf = int(informative[n, s0:s1].sum())
@@ -253,7 +254,7 @@ def test_component_emissions_scales_cleanly_with_K(K):
         None,
         0.005,
         -50.0,
-        1,
+        np.arange(B, dtype=np.int64),
         sample_ids=sample_ids,
         panel_inference=panel,
     )

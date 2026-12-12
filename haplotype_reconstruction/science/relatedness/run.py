@@ -8,6 +8,7 @@ The site axis and every reduction follow the supplied contig order.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Protocol
 
 import numpy as np
@@ -30,6 +31,10 @@ _DEFAULT_FAMILY = FamilyParameters()
 __all__ = [
     "ContigTerms",
     "FamilyTerms",
+    "spaced_sites",
+    "symmetric_stride",
+    "cap_coldspot_plateaus",
+    "select_family_sites",
     "contig_terms",
     "concatenate_terms",
     "with_sources",
@@ -142,6 +147,137 @@ def spaced_sites(sites: np.ndarray, positions: np.ndarray, reach_bp: int) -> np.
     return sites[keep]
 
 
+def _ceil_snap(value: float) -> int:
+    """``math.ceil(value)`` snapped to an exact integer when ``value`` sits within ``1e-12`` relative rounding of it."""
+    if value <= 0.0:
+        return 0
+    nearest = round(value)
+    if nearest > 0 and abs(value - nearest) <= 1e-12 * max(1.0, abs(value)):
+        return int(nearest)
+    return math.ceil(value)
+
+
+def symmetric_stride(indices: np.ndarray, target: int) -> np.ndarray:
+    """Select ``target`` elements from ``indices`` (ascending) by uniform chromosome-mirror-symmetric spacing.
+
+    For ``target >= 2`` and ``len(indices) >= target``, keeps both endpoints and places paired picks at ``idx`` and
+    ``(len(indices) - 1) - idx``, so every even ``target`` (and every ``target`` when ``len(indices)`` is odd) is
+    exact under chromosome reversal. ``target == 1`` picks ``(len(indices) - 1) // 2`` to match all other odd targets.
+    """
+    n = len(indices)
+    if target <= 0 or n == 0:
+        return indices[:0]
+    if target >= n:
+        return indices
+    if target == 1:
+        mid = (n - 1) // 2
+        return indices[mid : mid + 1]
+    out = np.empty(target, dtype=np.int64)
+    half = target // 2
+    denom = target - 1
+    span = n - 1
+    k = np.arange(half, dtype=np.int64)
+    idx = (k * span + denom // 2) // denom
+    out[:half] = idx
+    out[target - half :] = (span - idx)[::-1]
+    if target % 2 == 1:
+        out[half] = span // 2
+    return indices[out]
+
+
+def cap_coldspot_plateaus(sites: np.ndarray, coordinates: np.ndarray, cap: int) -> np.ndarray:
+    """Cap every contiguous zero-Morgan plateau (``ΔM == 0``, length >= 2) in ``coordinates`` to at most ``cap`` sites symmetrically."""
+    n = len(sites)
+    if n < 2 or (cap > 0 and n <= cap):
+        return sites
+    diffs = np.diff(coordinates)
+    if np.all(diffs > 0.0):
+        return sites
+    breaks = np.flatnonzero(diffs > 0.0) + 1
+    starts = np.concatenate(([0], breaks))
+    stops = np.concatenate((breaks, [n]))
+    lengths = stops - starts
+    oversized = np.flatnonzero((lengths >= 2) & (lengths > cap))
+    if len(oversized) == 0:
+        return sites
+    chunks: list[np.ndarray] = []
+    cursor = 0
+    for idx in oversized.tolist():
+        s = int(starts[idx])
+        e = int(stops[idx])
+        if s > cursor:
+            chunks.append(sites[cursor:s])
+        if cap > 0:
+            chunks.append(symmetric_stride(sites[s:e], cap))
+        cursor = e
+    if cursor < n:
+        chunks.append(sites[cursor:n])
+    return np.concatenate(chunks) if chunks else sites[:0]
+
+
+def select_family_sites(
+    keep: np.ndarray,
+    positions: np.ndarray,
+    genetic_map: ChromosomeGeneticMap,
+    read_sharing_range: int,
+    parameters: FamilyParameters = _DEFAULT_FAMILY,
+) -> np.ndarray:
+    """Select independent, map-budgeted family sites on one contig (rl03, B3).
+
+    1. Physical independence first: enforce ``read_sharing_range`` across all gate-passing sites.
+    2. Contiguous ``ΔM = 0`` plateau cap: on a contig with a supplied genetic map (``genetic_map.has_map``), cap
+       every contiguous zero-Morgan plateau within the map's knot span ``[knots[0], knots[-1]]`` to at most
+       ``coldspot_plateau_cap`` symmetrically spaced sites (unmapped zero-rate fallback tails are not map-file
+       coldspots).
+    3. Target budget: ``M_target = min(max_contig_sites, max(coldspot_plateau_cap, ceil(sites_per_morgan * L_M),
+       map_free_floor))``, where ``L_M = genetic_map.interval_morgans(p_first, p_last)`` and ``map_free_floor =
+       ceil(fallback_bp / map_free_bp_step)`` over the physical span measured by the fallback rate (all of a map-free
+       contig, any tail outside a partial map's knots, and 0 inside a map's knots), snapping sub-``1e-12`` floating
+       overshoot before ``ceil`` for exact chromosome-mirror symmetry.
+    4. Symmetric thinning: keep all surviving sites when ``E <= M_target``, else thin via ``symmetric_stride``.
+    """
+    candidates = np.flatnonzero(keep)
+    if len(candidates) == 0:
+        return candidates
+    indep = spaced_sites(candidates, positions, int(read_sharing_range))
+    if len(indep) == 0:
+        return indep
+    cap = int(parameters.coldspot_plateau_cap)
+    if genetic_map.has_map and len(indep) >= 2 and (cap <= 0 or len(indep) > cap):
+        pos_indep = np.asarray(positions[indep], dtype=np.float64)
+        knots = genetic_map.positions_bp
+        lo = int(np.searchsorted(pos_indep, knots[0], side="left"))
+        hi = int(np.searchsorted(pos_indep, knots[-1], side="right"))
+        if hi - lo >= 2 and (cap <= 0 or (hi - lo) > cap):
+            mid_coords = np.asarray(genetic_map.cumulative_morgans(pos_indep[lo:hi]), dtype=np.float64).reshape(-1)
+            capped_mid = cap_coldspot_plateaus(indep[lo:hi], mid_coords, cap)
+            if len(capped_mid) != hi - lo:
+                if lo == 0 and hi == len(indep):
+                    indep = capped_mid
+                else:
+                    indep = np.concatenate((indep[:lo], capped_mid, indep[hi:]))
+        if len(indep) == 0:
+            return indep
+    if len(indep) >= 2:
+        first_bp = float(positions[indep[0]])
+        last_bp = float(positions[indep[-1]])
+        span_morgans = float(genetic_map.interval_morgans(first_bp, last_bp))
+        fallback_bp = float(genetic_map.fallback_bp(first_bp, last_bp))
+    else:
+        span_morgans = 0.0
+        fallback_bp = 0.0
+    m_morgan = _ceil_snap(float(parameters.sites_per_morgan) * span_morgans) if span_morgans > 0.0 else 0
+    m_mapfree = (
+        _ceil_snap(fallback_bp / float(parameters.map_free_bp_step))
+        if (fallback_bp > 0.0 and parameters.map_free_bp_step > 0.0)
+        else 0
+    )
+    target = min(int(parameters.max_contig_sites), max(cap, m_morgan, m_mapfree))
+    if len(indep) <= target:
+        return indep
+    return symmetric_stride(indep, target)
+
+
 def contig_terms(
     evidence: Evidence,
     genetic_map: ChromosomeGeneticMap,
@@ -178,11 +314,10 @@ def contig_terms(
     keep = (np.minimum(p, 1 - p) >= family_parameters.minor_allele_frequency) & (
         observed.mean(axis=0) >= family_parameters.minimum_observed
     )
-    # The stride is a compute budget, not a dependence estimate (a named exception). Kept sites closer than the contig's
-    # resolved read-sharing range would share reads, so of two such sites the later is dropped (4.21, B3); an
-    # unresolved range arrives as 0 and the stride stays alone (ADVICE2 14.1 item 4).
-    sites = spaced_sites(np.flatnonzero(keep)[:: family_parameters.family_site_step], positions,
-                         int(evidence.read_sharing_range))
+    # B3 site selection (rl03): enforce the resolved read-sharing range across all gate-passing sites first, cap
+    # contiguous zero-Morgan plateaus on mapped contigs, then apply the Morgan / map-free symmetric thinning budget.
+    # An unresolved range arrives as 0 so spacing is a no-op and the symmetric budget acts alone.
+    sites = select_family_sites(keep, positions, genetic_map, int(evidence.read_sharing_range), family_parameters)
     site_likelihoods = gather_likelihoods(gl, sites)
     background = background_likelihoods(site_likelihoods, evidence.loo_frequencies[:, sites])
     if reflect:

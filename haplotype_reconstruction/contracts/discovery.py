@@ -14,7 +14,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from ..core.errors import InvariantError
-from .roles import freeze_record_arrays, record_field, schema_field
+from .roles import freeze_record_arrays, frozen_array, record_field, schema_field
 
 # Version of a block's published result: 2 since the panel score became the marginal likelihood (no mean-field
 # failure counts); 3 since it carries its unknown-copy counts (the contig's estimate of the unexplained copy's mass).
@@ -28,10 +28,27 @@ __all__ = [
 
 @dataclass(frozen=True)
 class DiscoveryPlan:
-    """State of a contig's ordered blocks: indices are exactly range(blocks)."""
+    """State of a contig's ordered blocks: indices are exactly range(blocks).
 
-    schema: int = schema_field(1)
+    block_spans: int64[B, 2] complete non-overlapping ``[start, stop)`` site-axis spans covering the
+        contig under the working genetic map and ``DiscoveryParameters.blocks`` (H1/H2).
+    """
+
+    schema: int = schema_field(2)
     blocks: int = record_field("state", units="block", dtype="int")
+    block_spans: NDArray[np.int64] = record_field("state", axes=("B", "2"), units="site", dtype="int64")
+
+    def __post_init__(self) -> None:
+        if type(self.blocks) is not int or self.blocks < 0:
+            raise InvariantError("discovery block count must be a nonnegative integer")
+        spans = np.asarray(self.block_spans, np.int64)
+        if spans.size == 0 and (spans.ndim == 1 or (spans.ndim == 2 and spans.shape[1] == 2)):
+            spans = spans.reshape(0, 2)
+        elif spans.ndim != 2 or spans.shape[1] != 2:
+            raise InvariantError(f"discovery plan block_spans must have shape (B, 2); got {spans.shape}")
+        if len(spans) != self.blocks:
+            raise InvariantError(f"discovery plan block_spans length {len(spans)} != blocks {self.blocks}")
+        object.__setattr__(self, "block_spans", frozen_array(spans, np.int64))
 
 
 @dataclass(frozen=True)

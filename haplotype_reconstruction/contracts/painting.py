@@ -163,27 +163,50 @@ class PaintingStates:
 
 @dataclass(frozen=True)
 class PaintingBins:
-    """Consecutive runs of selected sites (B bins, B >= 1 when L_s >= 1).
+    """Consecutive runs of selected sites (B bins, B >= 1 when L_s >= 1), nested inside W reference windows.
 
-    starts, stops: int64[B] half-open ranges into the selected sites; the
-        selected sites are split into max(1, L_s // snps_per_bin) near-equal
-        runs (``np.array_split`` sizes: the first L_s mod B runs are one longer).
+    starts, stops: int64[B] half-open ranges into the selected sites; every bin lies strictly within one reference
+        window and satisfies the Morgan span and site-cap bounds (empty intervals omitted).
     centers: float64[B] mean bp position of each bin's sites (transition distances).
     edges: int64[B + 1] bp boundaries: bin b owns [edges[b], edges[b + 1]);
         edges[0] = first site, edges[B] = last site + 1, and an inner edge is
         floor((last site of b - 1 + first site of b + 1) / 2).
+    window_index: int64[B] non-decreasing contiguous 0..W-1 parent reference window index of every fine bin
+        (empty int64[0] when B == 0; 0..W-1 when built directly on the reference-window grid).
     """
 
     starts: NDArray[np.int64] = record_field("state", axes=("B",), units="site", dtype="int64")
     stops: NDArray[np.int64] = record_field("state", axes=("B",), units="site", dtype="int64")
     centers: NDArray[np.float64] = record_field("state", axes=("B",), units="bp", dtype="float64")
     edges: NDArray[np.int64] = record_field("state", axes=("B+1",), units="bp", dtype="int64")
+    window_index: NDArray[np.int64] = record_field("state", axes=("B",), units="window", dtype="int64")
 
     @property
     def n_bins(self) -> int:
         return len(self.starts)
 
+    @property
+    def n_windows(self) -> int:
+        return int(self.window_index[-1]) + 1 if len(self.window_index) else 0
+
     def __post_init__(self) -> None:
+        win = np.asarray(self.window_index, dtype=np.int64)
+        n_bins = len(self.starts)
+        if win.ndim != 1 or len(win) != n_bins:
+            raise InvariantError(f"PaintingBins.window_index must have shape ({n_bins},); got {win.shape}")
+        if n_bins > 0:
+            if int(win[0]) != 0:
+                raise InvariantError(f"PaintingBins.window_index must start at 0; got {int(win[0])}")
+            if n_bins > 1:
+                diffs = np.diff(win)
+                if np.any((diffs < 0) | (diffs > 1)):
+                    raise InvariantError("PaintingBins.window_index must be non-decreasing contiguous 0..W-1")
+        if (
+            not isinstance(self.window_index, np.ndarray)
+            or self.window_index.dtype != np.int64
+            or not self.window_index.flags.c_contiguous
+        ):
+            object.__setattr__(self, "window_index", np.ascontiguousarray(win, dtype=np.int64))
         freeze_record_arrays(self)
 
 
@@ -524,7 +547,8 @@ class LabelContinuity:
 # Painting 3 (4.34): the decoded pair path and the top faithful pair masses of every component.
 # Painting 4 (4.34): adds held_out_cells, held_out_rows and held_out_routes (leave-one-site-out carriers).
 # Painting 5 (4.36): adds published_status and published_member_ids (the calls at the shared release posterior).
-PAINTING_SCHEMA = 5
+# Painting 6 (4.40): adds PaintingBins.window_index mapping every fine bin to its parent Morgan/physical reference window.
+PAINTING_SCHEMA = 6
 _STAGE_ONE_STATUSES = np.asarray(
     [TrackStatus.SINGLETON_NAMED, TrackStatus.POOLED_EQUIVALENCE, TrackStatus.BACKGROUND,
      TrackStatus.UNANCHORED_TRAJECTORY], dtype=np.uint8,

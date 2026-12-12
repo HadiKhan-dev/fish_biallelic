@@ -1655,10 +1655,9 @@ def _start_runtime(prepared: PreparedRun, *, preload: tuple[str, ...] = ()) -> N
     roots = tuple(dict.fromkeys(("haplotype_reconstruction.interface.run", *preload)))
     cache = None
     if prepared.settings.execution.scratch is not None:
-        from ..engine.kernels import cache_directory, cache_key
+        from ..engine.kernels import cache_directory, package_cache_key
 
-        closure = tuple(dict.fromkeys(("haplotype_reconstruction.engine.workers", *roots)))
-        cache = cache_directory(cache_key(closure), base=prepared.settings.execution.scratch / "kernels")
+        cache = cache_directory(package_cache_key(), base=prepared.settings.execution.scratch / "kernels")
     reused = _REUSED.get(str(prepared.paths.checkpoints), ())
     start_run(
         prepared.cores,

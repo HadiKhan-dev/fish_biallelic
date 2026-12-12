@@ -200,6 +200,88 @@ def test_kernel_namespace_separates_codegen_targets_and_plans_only_missing_overl
     assert all(task.resources.min_cores == task.resources.max_cores == 1 for task in tasks)
 
 
+@pytest.mark.method_unit("eng-27")
+def test_package_cache_key_matches_suite_and_tracks_package_and_codegen_env(tmp_path, monkeypatch):
+    from tests.support.kernel_cache import suite_cache_key
+
+    key = kernels.package_cache_key()
+    assert key == kernels.package_cache_key()
+    assert key == suite_cache_key()
+    monkeypatch.setenv("NUMBA_NUM_THREADS", "7")
+    monkeypatch.setenv("NUMBA_THREADING_LAYER", "tbb")
+    monkeypatch.setenv("NUMBA_CACHE_DIR", str(tmp_path / "ignored"))
+    assert kernels.package_cache_key() == key
+    assert suite_cache_key() == key
+
+    # Synthetic package tree: changes to .py or .toml or codegen NUMBA_* env vars must invalidate the key.
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("VALUE = 1\n")
+    (pkg / "preset.toml").write_text("x = 1\n")
+    base = kernels.package_cache_key(package_root=pkg)
+    assert base == kernels.package_cache_key(package_root=pkg)
+
+    (pkg / "__init__.py").write_text("VALUE = 2\n")
+    after_py = kernels.package_cache_key(package_root=pkg)
+    assert after_py != base
+
+    (pkg / "preset.toml").write_text("x = 2\n")
+    after_toml = kernels.package_cache_key(package_root=pkg)
+    assert after_toml != after_py
+
+    monkeypatch.setenv("NUMBA_CPU_NAME", "generic" if os.environ.get("NUMBA_CPU_NAME") != "generic" else "native")
+    assert kernels.package_cache_key(package_root=pkg) != after_toml
+
+    # MINOR #8: __pycache__ entries and non-file paths matching *.py/*.toml are ignored.
+    pycache = pkg / "__pycache__"
+    pycache.mkdir()
+    (pycache / "shadow.py").write_text("X = 99\n")
+    (pkg / "dir.toml").mkdir()
+    assert kernels.package_cache_key(package_root=pkg) == kernels.package_cache_key(package_root=pkg)
+    monkeypatch.delenv("NUMBA_CPU_NAME")
+    assert kernels.package_cache_key(package_root=pkg) == after_toml
+
+
+@pytest.mark.method_unit("eng-27")
+def test_cache_directory_is_idempotent_and_plan_warm_up_ignores_foreign_manifest_entries(tmp_path):
+    """MAJOR #3 & MAJOR #4 regressions: cache_directory(key, base=cache_directory(key, ...)) does not
+    double-nest <host>/<key>, and plan_warm_up filters shared manifest.pkl to imported declarations."""
+    key = kernels.package_cache_key()
+    first = kernels.cache_directory(key, base=tmp_path / "kernels")
+    second = kernels.cache_directory(key, base=first)
+    assert second == first
+
+    code = """
+        import json, pickle
+        from pathlib import Path
+        from numba.core.serialize import dumps
+        from haplotype_reconstruction.engine import kernels
+        from haplotype_reconstruction.evaluation import metrics
+
+        root = Path.cwd()
+        cache_dir = root / "cache"
+        store_dir = root / "store"
+        key = kernels.package_cache_key()
+        (store_dir / key).mkdir(parents=True, exist_ok=True)
+        own = (metrics.__name__, "_sample_phase")
+        foreign = ("haplotype_reconstruction.science.foreign_stage", "_foreign_kernel")
+        own_sigs = tuple(metrics._sample_phase.kernel_declaration.overloads)[:1]
+        manifest = dict(
+            overloads={own: own_sigs, foreign: own_sigs},
+            seconds={own: 0.5, foreign: 9.9},
+        )
+        (store_dir / key / kernels._MANIFEST).write_bytes(dumps(manifest))
+        state = kernels.plan_warm_up((metrics.__name__,), {}, cache=cache_dir, store=store_dir, key=key)
+        print("RESULT " + json.dumps({
+            "own_in_union": own in state.union,
+            "foreign_in_union": foreign in state.union,
+            "foreign_in_missing": foreign in state.missing,
+        }))
+    """
+    outcome = result_of(fresh_python(code, tmp_path, timeout=20))
+    assert outcome == {"own_in_union": True, "foreign_in_union": False, "foreign_in_missing": False}
+
+
 @pytest.mark.method_unit("eng-28")
 def test_kernel_catalogue_round_trips_the_declared_overloads(tmp_path):
     code = """

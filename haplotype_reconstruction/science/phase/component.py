@@ -136,6 +136,49 @@ from ..shared.cohort import CohortColumns, dosage_frequencies, gather_laws
 from ..shared.observation import background_likelihoods
 
 
+def _window_chunks(
+    window_index: np.ndarray, starts: np.ndarray, stops: np.ndarray, site_window: int
+) -> list[tuple[int, int, np.ndarray]]:
+    """Partition fine bins into runs of complete reference windows spanning at most ``site_window`` sites.
+
+    A single reference window spanning more than ``site_window`` sites is emitted whole so every bin's
+    reference-window design effect matches the full-component calculation identically.
+    """
+    n_bins = len(starts)
+    win = np.asarray(window_index, dtype=np.int64)
+    if win.ndim != 1 or len(win) != n_bins:
+        from ...core.errors import InvariantError
+
+        raise InvariantError(f"window_index must have shape ({n_bins},); got {win.shape}")
+    if n_bins == 0:
+        return []
+    if n_bins > 1 and np.any(np.diff(win) < 0):
+        from ...core.errors import InvariantError
+
+        raise InvariantError("window_index must be non-decreasing")
+    w_ends = np.r_[np.flatnonzero(win[1:] != win[:-1]) + 1, n_bins]
+    chunks: list[tuple[int, int, np.ndarray]] = []
+    wi = 0
+    first = 0
+    while wi < len(w_ends):
+        last = int(w_ends[wi])
+        wi += 1
+        while wi < len(w_ends):
+            candidate = int(w_ends[wi])
+            if int(stops[candidate - 1]) - int(starts[first]) > site_window:
+                break
+            last = candidate
+            wi += 1
+        slice_win = win[first:last]
+        local_win = np.empty(last - first, dtype=np.int64)
+        local_win[0] = 0
+        if last - first > 1:
+            np.cumsum(slice_win[1:] != slice_win[:-1], out=local_win[1:])
+        chunks.append((first, last, local_win))
+        first = last
+    return chunks
+
+
 def component_bin_design_effect(
     inputs: PhaseComponentInputs, *, windowed: bool = False, map_work=None
 ) -> np.ndarray:
@@ -155,18 +198,11 @@ def component_bin_design_effect(
     selected = np.searchsorted(inputs.observations.positions, painted.states.positions)
     if len(selected) == 0:
         return np.ones((samples, bins), dtype=np.float64)
-    group = painted.bins_per_reference_window
+    chunks = _window_chunks(painted.window_index, starts, stops, SITE_WINDOW)
     out = np.empty((samples, bins), dtype=np.float64)
 
     def fill(n: int) -> None:
-        first = 0
-        while first < bins:
-            last = min(first + group, bins)
-            while last < bins:
-                candidate = min(last + group, bins)
-                if stops[candidate - 1] - starts[first] > SITE_WINDOW:
-                    break
-                last = candidate
+        for first, last, local_win in chunks:
             left, right = int(starts[first]), int(stops[last - 1])
             gl, observed = gather_sites(
                 inputs.observations.likelihoods, inputs.observations.observed, selected[left:right], slice(n, n + 1)
@@ -175,8 +211,7 @@ def component_bin_design_effect(
                 gl, gather_laws(inputs.observations.loo_frequencies, selected[left:right], slice(n, n + 1))
             )
             gl = mix_window(gl, redraw, painted.robustness_epsilon, painted.allele_misread)
-            out[n : n + 1, first:last] = design_effect(gl, observed, starts[first:last] - left, corr, group)
-            first = last
+            out[n : n + 1, first:last] = design_effect(gl, observed, starts[first:last] - left, corr, local_win)
 
     for _ in (map_work or map)(fill, range(samples)):
         pass
@@ -226,7 +261,11 @@ def component_emissions(
         log_floor=painted.emission_log_floor,
     )
     emissions /= design_effect(
-        gl, observed, painted.bins.starts, painted.transitions.site_correlation, painted.bins_per_reference_window
+        gl,
+        observed,
+        painted.bins.starts,
+        painted.transitions.site_correlation,
+        np.asarray(painted.window_index, dtype=np.int64),
     )[:, None, :]
     return emissions.reshape(samples, states, states, -1)
 
@@ -239,16 +278,10 @@ def _fill_windowed_emissions(
     painted = inputs.painting
     starts, stops = painted.bins.starts, painted.bins.stops
     background = painted.states.background_frequency
-    group = painted.bins_per_reference_window
+    chunks = _window_chunks(painted.window_index, starts, stops, SITE_WINDOW)
+
     def fill(n):
-        first = 0
-        while first < len(starts):
-            last = min(first + group, len(starts))
-            while last < len(starts):
-                candidate = min(last + group, len(starts))
-                if stops[candidate - 1] - starts[first] > SITE_WINDOW:
-                    break
-                last = candidate
+        for first, last, local_win in chunks:
             left, right = int(starts[first]), int(stops[last - 1])
             gl, observed = gather_sites(
                 inputs.observations.likelihoods, inputs.observations.observed, selected[left:right], slice(n, n + 1)
@@ -267,12 +300,11 @@ def _fill_windowed_emissions(
                 log_floor=painted.emission_log_floor,
             )
             raw /= design_effect(
-                gl, observed, starts[first:last] - left, painted.transitions.site_correlation, group
+                gl, observed, starts[first:last] - left, painted.transitions.site_correlation, local_win
             )[
                 :, None, :
             ]
             emissions[n : n + 1, :, first:last] = raw
-            first = last
 
     for _ in (map_work or map)(fill, rows):
         pass
@@ -317,7 +349,14 @@ def _solve_models(inputs, parameters, emissions, rates, map_work=None, concurren
 def _forced_breaks(inputs, models, parents, bin_edges, painting_ties):
     """Union junctions, parental-pairing ambiguity and painting ties; only isolated ties may bridge (FP10-FP12)."""
     model, mirror = models
-    final = [JunctionInputs(m.X, m.V, m.E, m.par, m.config, inputs.painting.bins_per_reference_window) for m in models]
+    bins = inputs.painting.bins
+    bin_dm = np.asarray(inputs.genetic_map.distance_morgans, dtype=np.float64)
+    bin_centers = np.asarray(bins.centers, dtype=np.float64)
+    bin_sites = np.asarray(bins.stops - bins.starts, dtype=np.int64)
+    final = [
+        JunctionInputs(m.X, m.V, m.E, m.par, m.config, bin_dm, bin_centers, bin_sites)
+        for m in models
+    ]
     junctions = [junction_candidates(state) for state in final]
     withheld = withheld_joins(final[0], junctions[0])
     for sample, bins in withheld_joins(final[1], junctions[1]).items():
@@ -453,7 +492,13 @@ def _sample_releases(
     if workspace.calibration_reference is not None and saved_eps > CAL_REF_RATE_FLOOR and len(inputs.observations.positions) > 0:
         cal_ref = _resolve_calibration_reference(workspace.calibration_reference)
         if cal_ref is not None:
-            interior = interior_bin_mask(solves[0].X, solves[1].X)
+            bin_sites = np.asarray(inputs.painting.bins.stops - inputs.painting.bins.starts, dtype=np.int64)
+            interior = interior_bin_mask(
+                solves[0].X,
+                solves[1].X,
+                bin_distance_morgans=inputs.genetic_map.distance_morgans,
+                bin_site_counts=bin_sites,
+            )
             obs_bins = np.searchsorted(bin_edges, inputs.observations.positions, side="right") - 1
             obs_bins = np.where((obs_bins >= 0) & (obs_bins < solves[0].B), obs_bins, -1).astype(np.int64)
             abs_idx = np.asarray(inputs.observations.absolute_site_indices, dtype=np.int64)

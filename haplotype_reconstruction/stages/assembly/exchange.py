@@ -86,8 +86,8 @@ def _workspace(panels, latent, evidence, settings: RefinementSettings) -> Compon
     return ComponentWorkspace(
         tuple(panels),
         evidence,
-        min_sites_per_bin=settings.min_sites_per_bin,
-        max_bins=config.proposal_max_bins,
+        surrogate_one_bin_morgans=config.surrogate_one_bin_morgans,
+        surrogate_max_bins_per_block=config.surrogate_max_bins_per_block,
         genetic_map=settings.genetic_map,
         genotype_error=config.genotype_error,
         reset_rate=config.reset_rate,
@@ -260,7 +260,7 @@ def exchange_component(
             entries.extend(added)
             rows, panels, latent, added, site_outcome = site_exchange_pass(
                 rows, panels, latent, evidence, kept, hazards, _site_eligible(active_families, component, offsets),
-                build, team,
+                build, team, reset_rate=config.reset_rate,
             )
             for round_ in site_outcome["rounds"]:
                 for trial in round_["pricing_disagreements"]:

@@ -1,11 +1,7 @@
-"""Partition kept sites into the fixed discovery blocks."""
+"""Retired fixed-site evidence block slicing.
 
-import numpy as np
-
-
-def _block_spans(n_sites: int, width: int) -> np.ndarray:
-    starts = np.arange(0, n_sites, width, dtype=np.int64)
-    return np.column_stack((starts, np.minimum(starts + width, n_sites)))
-
+Discovery blocks are partitioned downstream from ``ContigEvidence.site_information`` and the
+genetic map by :func:`haplotype_reconstruction.science.discovery.blocks.partition_blocks` (H1/H2).
+"""
 
 __all__ = []

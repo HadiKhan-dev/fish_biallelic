@@ -50,7 +50,39 @@ def state_layout(k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return kind, first, second
 
 
-FitResult = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, float, np.ndarray | None, np.ndarray | None]
+@dataclass(frozen=True)
+class BinAssignments:
+    """Compact run-length-encoded per-bin A-step assignments and ties for one panel.
+
+    For sample ``s``, segments ``seg in range(seg_offsets[s], seg_offsets[s + 1])`` partition
+    HMM bins ``0 .. n_bins - 1`` into consecutive ranges ``[seg_bstart[seg], seg_bstop[seg])``,
+    covering sites ``[bin_starts[seg_bstart[seg]], bin_stops[seg_bstop[seg] - 1])``.
+    ``seg_a[seg] <= seg_b[seg]`` (``k`` = unknown copy) hold the winning-category ``band_meet``
+    pair; ``seg_cat[seg]`` is the winning category in ``{0, 1, 2}``. When
+    ``tie_offsets[seg + 1] > tie_offsets[seg]``, ``tie_states[tie_offsets[seg]:tie_offsets[seg + 1]]``
+    lists all winning-category tied state indices of that segment in ascending order; an empty
+    slice denotes a singleton state encoded directly by ``(seg_a[seg], seg_b[seg])``.
+    ``unknown_float[s]`` is the observed-site-weighted unknown-copy count in ``[0, 2]`` (0.0 for
+    uninformative samples).
+    """
+
+    k: int = record_field("state", dtype="int")
+    n_samples: int = record_field("state", dtype="int")
+    n_bins: int = record_field("state", dtype="int")
+    bin_starts: np.ndarray = record_field("state", axes=("B",), dtype="int64")
+    bin_stops: np.ndarray = record_field("state", axes=("B",), dtype="int64")
+    seg_offsets: np.ndarray = record_field("state", axes=("N+1",), dtype="int32")
+    seg_bstart: np.ndarray = record_field("state", axes=("E",), dtype="int32")
+    seg_bstop: np.ndarray = record_field("state", axes=("E",), dtype="int32")
+    seg_a: np.ndarray = record_field("state", axes=("E",), dtype="int16")
+    seg_b: np.ndarray = record_field("state", axes=("E",), dtype="int16")
+    seg_cat: np.ndarray = record_field("state", axes=("E",), dtype="int8")
+    tie_offsets: np.ndarray = record_field("state", axes=("E+1",), dtype="int32")
+    tie_states: np.ndarray = record_field("state", axes=("T",), dtype="int32")
+    unknown_float: np.ndarray = record_field("state", axes=("N",), dtype="float64")
+
+
+FitResult = tuple[object, ...]
 _T = TypeVar("_T")
 
 # NLL comparisons use the block's ``nll`` tie quantum (BlockQuanta.nll). Duplicates keep the first fit seen
@@ -91,6 +123,9 @@ class FixedKSolution:
     )
     tie_states: np.ndarray | None = record_field(
         "state", axes=("M",), dtype="int32|None", default=None, compare=False, repr=False
+    )
+    bin_assignments: BinAssignments | None = record_field(
+        "state", dtype="BinAssignments|None", default=None, compare=False, repr=False
     )
 
     @property
@@ -257,6 +292,184 @@ def _remap_tie_states(offsets, states, inverse, first, second, k):
     return remapped
 
 
+@kernel(
+    overloads=tuple(
+        (
+            numba.types.Array(numba.int16, 1, "C", readonly=ro),
+            numba.types.Array(numba.int16, 1, "C", readonly=ro),
+            numba.types.Array(numba.int32, 1, "C", readonly=ro),
+            numba.types.Array(numba.int32, 1, "C", readonly=ro),
+            numba.types.Array(numba.int64, 1, "C", readonly=inv_ro),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.int64,
+        )
+        for ro in (False, True)
+        for inv_ro in (False, True)
+    ),
+    cache=True,
+    nogil=True,
+)
+def _remap_bin_assignments_kernel(seg_a, seg_b, tie_offsets, tie_states, inverse, first, second, k):
+    """Relabel RLE segment pairs and tied state indices by the canonical founder permutation."""
+    n_segs = len(seg_a)
+    new_a = np.empty(n_segs, dtype=np.int16)
+    new_b = np.empty(n_segs, dtype=np.int16)
+    for seg in range(n_segs):
+        a = int(seg_a[seg])
+        b = int(seg_b[seg])
+        a = int(inverse[a]) if a < k else k
+        b = int(inverse[b]) if b < k else k
+        if b < a:
+            a, b = b, a
+        new_a[seg] = np.int16(a)
+        new_b[seg] = np.int16(b)
+    n_pairs = k * (k + 1) // 2
+    n_ties = len(tie_states)
+    new_ties = np.empty(n_ties, dtype=np.int32)
+    for idx in range(n_ties):
+        st = tie_states[idx]
+        a = int(first[st])
+        b = int(second[st])
+        a = int(inverse[a]) if a < k else k
+        b = int(inverse[b]) if b < k else k
+        if b < a:
+            a, b = b, a
+        if b < k:
+            new_ties[idx] = np.int32(a * k - a * (a - 1) // 2 + b - a)
+        elif a < k:
+            new_ties[idx] = np.int32(n_pairs + a)
+        else:
+            new_ties[idx] = np.int32(n_pairs + k)
+    for seg in range(n_segs):
+        t0 = tie_offsets[seg]
+        t1 = tie_offsets[seg + 1]
+        if t1 - t0 > 1:
+            new_ties[t0:t1].sort()
+    return new_a, new_b, new_ties
+
+
+def remap_bin_assignments(rle: BinAssignments, inverse: np.ndarray) -> BinAssignments:
+    """Remap ``rle`` founder labels through ``inverse[old] = new`` (canonical row order)."""
+    k = rle.k
+    state_first, state_second = _state_pairs(k)
+    new_a, new_b, new_ties = _remap_bin_assignments_kernel(
+        rle.seg_a, rle.seg_b, rle.tie_offsets, rle.tie_states, inverse, state_first, state_second, k
+    )
+    return BinAssignments(
+        k=rle.k,
+        n_samples=rle.n_samples,
+        n_bins=rle.n_bins,
+        bin_starts=rle.bin_starts,
+        bin_stops=rle.bin_stops,
+        seg_offsets=rle.seg_offsets,
+        seg_bstart=rle.seg_bstart,
+        seg_bstop=rle.seg_bstop,
+        seg_a=_readonly(new_a),
+        seg_b=_readonly(new_b),
+        seg_cat=rle.seg_cat,
+        tie_offsets=rle.tie_offsets,
+        tie_states=_readonly(new_ties),
+        unknown_float=rle.unknown_float,
+    )
+
+
+@kernel(
+    overloads=tuple(
+        (
+            numba.types.Array(numba.int32, 1, "C", readonly=ro),
+            numba.types.Array(numba.int32, 1, "C", readonly=ro),
+            numba.types.Array(numba.int32, 1, "C", readonly=ro),
+            numba.types.Array(numba.int16, 1, "C", readonly=ro),
+            numba.types.Array(numba.int16, 1, "C", readonly=ro),
+            numba.types.Array(numba.int8, 1, "C", readonly=ro),
+            numba.types.Array(numba.int32, 1, "C", readonly=ro),
+            numba.types.Array(numba.int32, 1, "C", readonly=ro),
+            numba.types.Array(numba.int64, 1, "C", readonly=s_ro),
+        )
+        for ro in (False, True)
+        for s_ro in (False, True)
+    ),
+    cache=True,
+    nogil=True,
+)
+def _subset_bin_assignments_kernel(
+    seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, seg_cat, tie_offsets, tie_states, samples
+):
+    m = len(samples)
+    new_seg_off = np.zeros(m + 1, dtype=np.int32)
+    total_segs = 0
+    total_ties = 0
+    for i in range(m):
+        s = samples[i]
+        s0 = seg_offsets[s]
+        s1 = seg_offsets[s + 1]
+        total_segs += s1 - s0
+        new_seg_off[i + 1] = total_segs
+        if s1 > s0:
+            total_ties += tie_offsets[s1] - tie_offsets[s0]
+    new_bstart = np.empty(total_segs, dtype=np.int32)
+    new_bstop = np.empty(total_segs, dtype=np.int32)
+    new_a = np.empty(total_segs, dtype=np.int16)
+    new_b = np.empty(total_segs, dtype=np.int16)
+    new_cat = np.empty(total_segs, dtype=np.int8)
+    new_tie_off = np.zeros(total_segs + 1, dtype=np.int32)
+    new_ties = np.empty(total_ties, dtype=np.int32)
+    seg_pos = 0
+    tie_pos = 0
+    for i in range(m):
+        s = samples[i]
+        for seg in range(seg_offsets[s], seg_offsets[s + 1]):
+            new_bstart[seg_pos] = seg_bstart[seg]
+            new_bstop[seg_pos] = seg_bstop[seg]
+            new_a[seg_pos] = seg_a[seg]
+            new_b[seg_pos] = seg_b[seg]
+            new_cat[seg_pos] = seg_cat[seg]
+            t0 = tie_offsets[seg]
+            t1 = tie_offsets[seg + 1]
+            for ti in range(t0, t1):
+                new_ties[tie_pos] = tie_states[ti]
+                tie_pos += 1
+            seg_pos += 1
+            new_tie_off[seg_pos] = tie_pos
+    return new_seg_off, new_bstart, new_bstop, new_a, new_b, new_cat, new_tie_off, new_ties
+
+
+def subset_bin_assignments(rle: BinAssignments, samples: np.ndarray) -> BinAssignments:
+    """Restrict or permute ``rle`` along the sample axis by ``samples``."""
+    idx = np.ascontiguousarray(samples, dtype=np.int64)
+    (
+        seg_off, seg_bs, seg_be, seg_a, seg_b, seg_cat, tie_off, tie_st
+    ) = _subset_bin_assignments_kernel(
+        rle.seg_offsets,
+        rle.seg_bstart,
+        rle.seg_bstop,
+        rle.seg_a,
+        rle.seg_b,
+        rle.seg_cat,
+        rle.tie_offsets,
+        rle.tie_states,
+        idx,
+    )
+    unk = np.ascontiguousarray(rle.unknown_float[idx], dtype=np.float64)
+    return BinAssignments(
+        k=rle.k,
+        n_samples=len(idx),
+        n_bins=rle.n_bins,
+        bin_starts=rle.bin_starts,
+        bin_stops=rle.bin_stops,
+        seg_offsets=_readonly(seg_off),
+        seg_bstart=_readonly(seg_bs),
+        seg_bstop=_readonly(seg_be),
+        seg_a=_readonly(seg_a),
+        seg_b=_readonly(seg_b),
+        seg_cat=_readonly(seg_cat),
+        tie_offsets=_readonly(tie_off),
+        tie_states=_readonly(tie_st),
+        unknown_float=_readonly(unk),
+    )
+
+
 def canonical_solution(
     fit: FitResult, workspace: FixedKWorkspace | None, quanta: BlockQuanta | None = None
 ) -> FixedKSolution:
@@ -276,6 +489,9 @@ def canonical_solution(
         k = len(haplotypes)
         state_first, state_second = _state_pairs(k)
         states = _readonly(_remap_tie_states(offsets, states, inverse, state_first, state_second, k))
+    bin_rle = fit[8] if len(fit) > 8 else None
+    if bin_rle is not None:
+        bin_rle = remap_bin_assignments(bin_rle, inverse)
     certified = bool(workspace is not None and workspace.certifies_fixed_point(haplotypes))
     return FixedKSolution(
         haplotypes=_readonly(haplotypes),
@@ -289,6 +505,7 @@ def canonical_solution(
         quanta=quanta,
         tie_offsets=offsets,
         tie_states=states,
+        bin_assignments=bin_rle,
     )
 
 
@@ -296,6 +513,7 @@ def restricted(solution: FixedKSolution, samples: np.ndarray) -> FixedKSolution:
     """The same panel with only the ``samples`` rows of the sample arrays (nll re-summed)."""
     cost = solution.per_sample_cost[samples]
     offsets, states = subset_ties(solution, samples)
+    bin_rle = None if solution.bin_assignments is None else subset_bin_assignments(solution.bin_assignments, samples)
     return FixedKSolution(
         haplotypes=solution.haplotypes,
         assignments=_readonly(solution.assignments[samples]),
@@ -308,6 +526,7 @@ def restricted(solution: FixedKSolution, samples: np.ndarray) -> FixedKSolution:
         quanta=solution.quanta,
         tie_offsets=offsets,
         tie_states=states,
+        bin_assignments=bin_rle,
     )
 
 
@@ -517,13 +736,100 @@ def _unknown_alleles_from_membership(observed, k, mask):
     return ~known
 
 
+@kernel(
+    overloads=tuple(
+        (
+            numba.int64,
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 1, "C", readonly=True),
+            numba.types.Array(numba.int16, 1, "C", readonly=True),
+            numba.types.Array(numba.int16, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 1, "C", readonly=True),
+            numba.types.Array(numba.int32, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.boolean, 2, "C", readonly=o_ro),
+        )
+        for o_ro in (False, True)
+    ),
+    cache=True,
+    nogil=True,
+)
+def _unknown_alleles_binned(
+    k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, tie_offsets, tie_states, first, second, observed
+):
+    n, length = observed.shape
+    seen = np.zeros((k, length), dtype=np.bool_)
+    if k == 0 or len(bin_starts) == 0:
+        return ~seen
+    for s in range(n):
+        for seg in range(seg_offsets[s], seg_offsets[s + 1]):
+            lo = bin_starts[seg_bstart[seg]]
+            hi = bin_stops[seg_bstop[seg] - 1]
+            t0 = tie_offsets[seg]
+            t1 = tie_offsets[seg + 1]
+            if t1 == t0:
+                a = int(seg_a[seg])
+                b = int(seg_b[seg])
+                if a < k and b < k and a != b:
+                    for l in range(lo, hi):
+                        if observed[s, l]:
+                            seen[a, l] = True
+                            seen[b, l] = True
+                elif a < k:
+                    for l in range(lo, hi):
+                        if observed[s, l]:
+                            seen[a, l] = True
+            else:
+                for ti in range(t0, t1):
+                    st = tie_states[ti]
+                    a = int(first[st])
+                    b = int(second[st])
+                    if a < k and b < k and a != b:
+                        for l in range(lo, hi):
+                            if observed[s, l]:
+                                seen[a, l] = True
+                                seen[b, l] = True
+                    elif a < k:
+                        for l in range(lo, hi):
+                            if observed[s, l]:
+                                seen[a, l] = True
+    return ~seen
+
+
 def unknown_alleles(
-    assignments: np.ndarray, observed: np.ndarray, k: int, tie_mask: np.ndarray | None = None
+    assignments: np.ndarray,
+    observed: np.ndarray,
+    k: int,
+    tie_mask: np.ndarray | None = None,
+    *,
+    bin_assignments: BinAssignments | None = None,
 ) -> np.ndarray:
     """bool[K, L]: True where no sample assigned to the founder (either copy; K = unknown copy) observes the site
-    (exact integer counts): the founder's allele there is unknown."""
+    (exact integer counts): the founder's allele there is unknown. When ``bin_assignments`` is supplied, uses exact
+    per-bin RLE carrier membership."""
+    observed = np.ascontiguousarray(observed, dtype=np.bool_)
+    if bin_assignments is not None:
+        state_first, state_second = _state_pairs(int(k))
+        return _unknown_alleles_binned(
+            int(k),
+            bin_assignments.bin_starts,
+            bin_assignments.bin_stops,
+            bin_assignments.seg_offsets,
+            bin_assignments.seg_bstart,
+            bin_assignments.seg_bstop,
+            bin_assignments.seg_a,
+            bin_assignments.seg_b,
+            bin_assignments.tie_offsets,
+            bin_assignments.tie_states,
+            state_first,
+            state_second,
+            observed,
+        )
     assignments = np.asarray(assignments, dtype=np.int64)
-    observed = np.asarray(observed, dtype=np.bool_)
     if tie_mask is not None:
         return _unknown_alleles_from_membership(observed, k, tie_mask)
     known = np.zeros((k, observed.shape[1]), dtype=np.bool_)
@@ -749,7 +1055,10 @@ def state_membership(assignments, k, tie_mask, state_kind, state_first, state_se
 
 
 __all__ = [
+    "BinAssignments",
     "FixedKSolution",
+    "remap_bin_assignments",
+    "subset_bin_assignments",
     "canonical_solution",
     "restricted",
     "compact_ties",

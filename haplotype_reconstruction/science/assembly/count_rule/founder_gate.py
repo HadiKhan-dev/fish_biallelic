@@ -18,7 +18,7 @@ bound, which may prove a round's keep only if every row of the panel is a founde
 (:meth:`FounderGate.admits`, :meth:`FounderGate.bound_skips`).
 
 The founder-novelty statistic (:meth:`FounderGate.carrier_evidence`; :func:`mosaic_evidence`), over the span's
-evidence (data only, no arbitrary constants):
+evidence:
 
 1. pi+_s, each sample s's maximum-path diplotype under X+ by founder refinement's own recurrence (objective F of
    :mod:`..refinement.objective`, over the unordered row pairs, at s's informative sites, with the map's switch costs;
@@ -34,19 +34,26 @@ evidence (data only, no arbitrary constants):
      opposite homozygotes, agreed sites and uncalled sites), e_null(s, f, x) = e_s(x, x if p == r else p).
 3. Shared copying-model mosaic z = (z_1, ..., z_L) in A^L: at every covered site f (N_f > 0 carriers of r in pi+),
    accumulate E_r[f] = sum_s e_s(r, p) and E_null[x, f] = sum_s e_null(s, f, x) in deterministic ascending sample
-   order. Fit ONE shared row-level mosaic z across all carriers of r by 1-D Viterbi on the per-carrier mean emissions
-   M_null[x, f] = E_null[x, f] / N_f using assembly's own genetic-map switch cost c(rho_f, K_a) (so z freely tracks
-   1-switch and multi-switch recombinants of A without overfitting scattered SNPs even at K = 30 and large S).
+   order. Fit two S-invariant shared row-level mosaics with assembly's own genetic-map switch cost c(rho_f, K_a):
+   - ``z_data``: 1-D Viterbi on the per-carrier mean emissions M_null[x, f] = E_null[x, f] / N_f over covered sites.
+   - ``z_seq``: single-copy haplotype-sequence copying mosaic matching ``coded[r, f]`` against ``alternative[x, f]``
+     over kept called or covered sites (mismatch penalty ``ln((1 - e) / e)``, unknown penalty ``ln(2 (1 - e))`` at
+     ``e = SEQUENCE_MISMATCH_RATE = 0.12``), solved over the lexicographic additive pair ``(dp_seq, dp_data)`` where
+     ``dp_data`` accumulates ``E_null[x, f]`` on covered sites so discrete sequence ties resolve symmetrically and
+     independently of row order. This catches short exact recombinant tails whose per-carrier mean contrast sits below
+     ``c(rho_f, K_a)`` without overfitting isolated or small clustered private SNPs at K = 30.
+   Both mosaics are evaluated on the actual cohort data over covered sites (with ``sw1`` measured on covered-to-covered
+   state transitions), and the mosaic yielding smaller ``G_free`` (breaking exact ties by smaller ``sw1``) is reported.
 4. Residual non-dropout sequence evidence and mosaic switch cost:
-   - ``G_free = sum_{f: N_f > 0} [E_r[f] - E_null[z_f, f]]``: any exact 1-switch or multi-switch recombinant of A whose
-     segments exceed the genetic-map switch cost has ``G_free = 0`` (and even short segments below the switch cost pay
-     at most their single-segment switch threshold, far below C_K); any hemizygous-deletion / allelic-dropout shadow of
+   - ``G_free = sum_{f: N_f > 0} [E_r[f] - E_null[z_f, f]]``: any exact 1-switch or multi-switch recombinant of A
+     (including short tail recombinants) has ``G_free ~ 0 << C_K``; any hemizygous-deletion / allelic-dropout shadow of
      a row of A has ``G_free <= 0``; a genuine biological founder produces HET-over-HOM and opposite-HOM evidence across
      its carriers so ``G_free >> C_K``.
-   - ``sw1 = sum_{switches j of z} c(rho_j, K_a)``: the shared 1-D mosaic's own genetic-map switch cost (counted once
-     for the shared mosaic, independent of carrier count N_f). In refinement against a re-linked refit panel Y
-     (``len(absent) >= 2``) whose larger panel X+ passes the self-gate against its own siblings, ``G_free + sw1``
-     separates low-switch untangling of a tangled split from high-frequency multi-founder chimeric compression.
+   - ``sw1 = sum_{covered switches j of z} c(rho_j, K_a)``: the shared 1-D mosaic's own genetic-map switch cost
+     projected onto covered sites (counted once for the shared mosaic, independent of carrier count N_f). In refinement
+     against a re-linked refit panel Y (``len(absent) >= 2``) whose larger panel X+ passes the self-gate against its
+     own siblings, ``G_free + sw1`` separates low-switch untangling of a tangled split from high-frequency multi-founder
+     chimeric compression.
 
 The rule: against an unrefitted subset A = X+ without r (joins and the refinement self-gate), r is a founder iff
 ``G_free > C_K`` (strictly). Refinement against a refit smaller panel Y aggregates positive residuals across absent rows
@@ -54,9 +61,9 @@ and restores ``sw1`` (or preserves intermediate L1 panels feeding L2) only on re
 the self-gate (:func:`..refinement.count._gate_admits`).
 
 REF/ALT symmetric: swapping alleles maps p0 <-> p2 and called allele a -> 1 - a; pair codes map symmetrically,
-r_f == p_f and r_f != x_f are invariant, every e_r and e_null is unchanged, so z, G_free and sw1 are invariant. No
-declared constant: the robust emission and its floor, the map's reset rate and floor and the path code are the run's
-own.
+r_f == p_f and r_f != x_f are invariant, every e_r, e_null and sequence match/mismatch emission is unchanged, so
+z_data, z_seq, G_free and sw1 are invariant. Aside from ``SEQUENCE_MISMATCH_RATE`` (:mod:`..parameters`), the robust
+emission and its floor, the map's reset rate and floor and the path code are the run's own.
 
 Owns: the founder gate's statistics and its decisions.
 Must not: read files, environment, live memory or clocks, or emit logs/warnings.
@@ -76,6 +83,7 @@ from numba import types
 from haplotype_reconstruction.core.kernels import kernel
 from haplotype_reconstruction.science.shared.emissions import CENTRED_FLOOR
 
+from ..parameters import SEQUENCE_MISMATCH_RATE
 from ..refinement.component_workspace import coded_leaf, map_hazards
 from ..refinement.objective import pair_code7
 from ..refinement.parameters import DEFAULT_RESET_RATE, MAP_PROBABILITY_FLOOR
@@ -91,6 +99,13 @@ CHECKPOINT_STEP = 256
 SAMPLE_BATCH = 16
 _BATCH_BUF_BUDGET = 64 << 20
 _ACCUM_BUDGET_BYTES = 256 << 20
+
+# Single-copy haplotype-sequence copying mosaic penalties (nats; calibrated via SEQUENCE_MISMATCH_RATE = 0.12
+# in science/assembly/parameters.py): strictly 0/1 REF/ALT symmetric and S-invariant.
+_SEQ_MISMATCH_PENALTY = math.log((1.0 - SEQUENCE_MISMATCH_RATE) / SEQUENCE_MISMATCH_RATE)
+_SEQ_UNKNOWN_PENALTY = math.log(2.0 * (1.0 - SEQUENCE_MISMATCH_RATE))
+# Relative/absolute tie tolerance on cumulative sequence DP scores when breaking discrete ties by cohort data.
+_SEQ_TIE_TOL = 1e-11
 
 _VECTOR = types.Array(types.float64, 1, "C")
 _INDEX = types.Array(types.int64, 1, "C")
@@ -460,15 +475,24 @@ def mosaic_evidence_components(evidence, columns, kept, partial, hazards, coded,
             r = tested[t0 + ti]
             cov = np.empty(length, np.int64)
             n_cov = 0
+            n_seq = 0
+            has_called_seq = False
             for f in range(length):
-                if N_f[ti, f] > 0:
+                covered = N_f[ti, f] > 0
+                called_r = kept[f] and coded[r, f] >= 0
+                if covered:
                     cov[n_cov] = f
                     n_cov += 1
+                if covered or called_r:
+                    n_seq += 1
+                if called_r:
+                    has_called_seq = True
             if n_cov == 0:
                 out_g[t0 + ti] = 0.0
                 out_sw[t0 + ti] = 0.0
                 continue
-            back = np.empty((n_cov, alternatives), np.int16)
+            alloc_n = n_seq if has_called_seq else n_cov
+            back = np.empty((alloc_n, alternatives), np.int16)
             dp = np.full(alternatives, -np.inf, np.float64)
             step_c = np.zeros(n_cov, np.float64)
             prev_f = cov[0]
@@ -519,19 +543,150 @@ def mosaic_evidence_components(evidence, columns, kept, partial, hazards, coded,
                 if dp[x] > best_end:
                     best_end = dp[x]
                     cur = x
-            # Traceback z from n_cov - 1 down to 0, summing E_r[f] - E_null[z_f, f] and z's own switch costs
+            # Traceback z_data from n_cov - 1 down to 0, summing E_r[f] - E_null[z_f, f] and z's own switch costs
             # in ascending site order via buffer.
-            z_seq = np.empty(n_cov, np.int16)
+            z_buf = np.empty(alloc_n, np.int16)
             for idx in range(n_cov - 1, -1, -1):
-                z_seq[idx] = cur
+                z_buf[idx] = cur
                 cur = int(back[idx, cur])
             total_g = 0.0
             total_sw = 0.0
             for idx in range(n_cov):
                 f = cov[idx]
-                total_g += E_r[ti, f] - E_null[ti, int(z_seq[idx]), f]
-                if idx > 0 and z_seq[idx] != z_seq[idx - 1]:
+                total_g += E_r[ti, f] - E_null[ti, int(z_buf[idx]), f]
+                if idx > 0 and z_buf[idx] != z_buf[idx - 1]:
                     total_sw += step_c[idx]
+
+            # Also fit a single-copy haplotype-sequence copying mosaic z_seq (S-invariant, 0/1 symmetric) over all
+            # covered or kept-called sites using the lexicographic additive pair (dp_seq, dp_data): discrete ties in
+            # sequence score break strictly by higher cohort data score E_null, preserving exact chromosome-mirror
+            # symmetry and alternative row-order invariance. Covered-to-covered step_c[:n_cov] stays intact so
+            # total_sw_seq is measured on covered transitions only.
+            if has_called_seq:
+                seq_pos = 0
+                for f in range(length):
+                    if N_f[ti, f] > 0 or (kept[f] and coded[r, f] >= 0):
+                        cov[seq_pos] = f
+                        seq_pos += 1
+                dp_data = np.full(alternatives, -np.inf, np.float64)
+                for x in range(alternatives):
+                    dp[x] = -np.inf
+                prev_f = cov[0]
+                has_cov0 = N_f[ti, prev_f] > 0
+                ra0 = coded[r, prev_f] if kept[prev_f] else -1
+                for x in range(alternatives):
+                    if exclude and x == r:
+                        continue
+                    if ra0 < 0:
+                        em = 0.0
+                    else:
+                        xa = alternative[x, prev_f]
+                        if xa == ra0:
+                            em = 0.0
+                        elif xa >= 0:
+                            em = -_SEQ_MISMATCH_PENALTY
+                        else:
+                            em = -_SEQ_UNKNOWN_PENALTY
+                    dp[x] = em
+                    dp_data[x] = E_null[ti, x, prev_f] if has_cov0 else 0.0
+                    back[0, x] = x
+                for idx in range(1, n_seq):
+                    f = cov[idx]
+                    mass = 0.0
+                    for g in range(prev_f + 1, f + 1):
+                        mass += hazards[g]
+                    prev_f = f
+                    rho = -math.expm1(-mass)
+                    if rho < floor:
+                        rho = floor
+                    if rho >= 1.0:
+                        c = 0.0
+                    else:
+                        c = math.log1p(-rho * (1.0 - 1.0 / ka)) - math.log(rho) + math.log(ka)
+                    # Two-pass row-order-invariant lexicographic maximum of (dp[x], dp_data[x]).
+                    max_seq = -np.inf
+                    for x in range(alternatives):
+                        if exclude and x == r:
+                            continue
+                        if dp[x] > max_seq:
+                            max_seq = dp[x]
+                    tol_prev = _SEQ_TIE_TOL * (1.0 + abs(max_seq))
+                    best_prev_seq = -np.inf
+                    best_prev_data = -np.inf
+                    best_x = 0
+                    for x in range(alternatives):
+                        if exclude and x == r:
+                            continue
+                        if dp[x] >= max_seq - tol_prev and dp_data[x] > best_prev_data:
+                            best_prev_seq = dp[x]
+                            best_prev_data = dp_data[x]
+                            best_x = x
+                    sw_seq = best_prev_seq - c
+                    has_cov = N_f[ti, f] > 0
+                    ra = coded[r, f] if kept[f] else -1
+                    for x in range(alternatives):
+                        if exclude and x == r:
+                            continue
+                        if ra < 0:
+                            em = 0.0
+                        else:
+                            xa = alternative[x, f]
+                            if xa == ra:
+                                em = 0.0
+                            elif xa >= 0:
+                                em = -_SEQ_MISMATCH_PENALTY
+                            else:
+                                em = -_SEQ_UNKNOWN_PENALTY
+                        ed = E_null[ti, x, f] if has_cov else 0.0
+                        stay_seq = dp[x]
+                        stay_data = dp_data[x]
+                        scale_x = abs(sw_seq) if abs(sw_seq) >= abs(stay_seq) else abs(stay_seq)
+                        tol_x = _SEQ_TIE_TOL * (1.0 + scale_x)
+                        if sw_seq > stay_seq + tol_x or (
+                            abs(sw_seq - stay_seq) <= tol_x and best_prev_data > stay_data
+                        ):
+                            dp[x] = sw_seq + em
+                            dp_data[x] = best_prev_data + ed
+                            back[idx, x] = best_x
+                        else:
+                            dp[x] = stay_seq + em
+                            dp_data[x] = stay_data + ed
+                            back[idx, x] = x
+                max_end_seq = -np.inf
+                for x in range(alternatives):
+                    if exclude and x == r:
+                        continue
+                    if dp[x] > max_end_seq:
+                        max_end_seq = dp[x]
+                tol_end = _SEQ_TIE_TOL * (1.0 + abs(max_end_seq))
+                best_end_data = -np.inf
+                cur = 0
+                for x in range(alternatives):
+                    if exclude and x == r:
+                        continue
+                    if dp[x] >= max_end_seq - tol_end and dp_data[x] > best_end_data:
+                        best_end_data = dp_data[x]
+                        cur = x
+                for idx in range(n_seq - 1, -1, -1):
+                    z_buf[idx] = cur
+                    cur = int(back[idx, cur])
+                total_g_seq = 0.0
+                total_sw_seq = 0.0
+                c_idx = 0
+                prev_z = -1
+                for idx in range(n_seq):
+                    f = cov[idx]
+                    if N_f[ti, f] > 0:
+                        cur_z = int(z_buf[idx])
+                        total_g_seq += E_r[ti, f] - E_null[ti, cur_z, f]
+                        if c_idx > 0 and cur_z != prev_z:
+                            total_sw_seq += step_c[c_idx]
+                        prev_z = cur_z
+                        c_idx += 1
+                if total_g_seq < total_g or (total_g_seq == total_g and total_sw_seq < total_sw):
+                    total_g = total_g_seq
+                    total_sw = total_sw_seq
+
             out_g[t0 + ti] = total_g
             out_sw[t0 + ti] = total_sw
 

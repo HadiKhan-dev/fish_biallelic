@@ -13,11 +13,23 @@ from dataclasses import replace
 import numpy as np
 
 
-def calibrated_panels(store, manifest, contig: str, panels, founder_view, *, threads: int = 1, label: str = ""):
+def calibrated_panels(
+    store,
+    manifest,
+    contig: str,
+    panels,
+    founder_view,
+    *,
+    genetic_map=None,
+    threads: int = 1,
+    label: str = "",
+):
     """(panels with calibrated alt_probability, CalibrationFit) for one contig's LocalPanels.
 
-    founder_view: the contig's founder-view ContigEvidence (ContigEvidence.founder_view()); threads: the CPUs the
-    caller may use for the blocks' terms. Each panel's positions must be its block's (raises otherwise)."""
+    founder_view: the contig's founder-view ContigEvidence (ContigEvidence.founder_view()); genetic_map: the contig's
+    working ChromosomeGeneticMap so wide blocks run Option 4B switch-aware calibration; threads: the CPUs the
+    caller may use for the blocks' terms. Each panel's positions must match its slice of founder_view (raises
+    otherwise)."""
     from ...contracts.likelihoods import gather_likelihoods
     from ...contracts.observations import dense_observed
     from ...core.errors import InvariantError
@@ -37,7 +49,8 @@ def calibrated_panels(store, manifest, contig: str, panels, founder_view, *, thr
     panels = tuple(panels)
 
     def terms(panel):
-        evidence = block_evidence(founder_view, int(panel.block))
+        start = int(panel.site_start)
+        evidence = block_evidence(founder_view, int(panel.block), span=(start, start + len(panel.positions)))
         if not np.array_equal(np.asarray(evidence.positions), np.asarray(panel.positions)):
             raise InvariantError(f"{contig}: block {panel.block}: the panel's sites are not its block's")
         kept = np.asarray(panel.kept, dtype=bool)
@@ -50,7 +63,16 @@ def calibrated_panels(store, manifest, contig: str, panels, founder_view, *, thr
                             observed.shape)
         if epsilon > 0.0 or misread > 0.0:
             likelihoods = mix_likelihoods(likelihoods, background_likelihoods(likelihoods, cohort), epsilon, misread)
-        return block_terms(likelihoods, observed, cohort, np.asarray(panel.alt_probability)[:, kept], mass, tie)
+        return block_terms(
+            likelihoods,
+            observed,
+            cohort,
+            np.asarray(panel.alt_probability)[:, kept],
+            mass,
+            tie,
+            positions=np.asarray(panel.positions, dtype=np.int64)[kept],
+            genetic_map=genetic_map,
+        )
 
     blocks = CpuBudget.fixed(max(1, int(threads))).thread_map(terms, panels, label=f"calibration{label}")
     fit = fit_calibration(*pooled_terms(blocks))

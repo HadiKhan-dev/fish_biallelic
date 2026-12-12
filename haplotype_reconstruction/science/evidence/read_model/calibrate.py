@@ -1,12 +1,18 @@
 """Held-out read-model calibration of one contig and the application of the selected model.
 
 Every kept site enters per-sample histograms of (depth, ALT count) cells with depth 1..``maximum_fit_depth``,
-split into four physical folds by ``fold_window_bp`` windows: folds 0/1 train, folds 2/3 are held out. The nested
+split into four physical folds by ``fold_window_bp`` windows: folds 0/1 train, folds 2/3 are held out. When those
+fixed physical cycles place every site on one side (contigs shorter than two fold windows, e.g. ``< 2 Mb`` at the
+1 Mb default), the contig's physical span is split symmetrically into outer held-out quarters and inner training
+quarters (``H | T | T | H``: two physically separated held-out stretches of equal span and one central training half,
+invariant under chromosome mirroring and ``0/1`` REF/ALT exchange; if an interior physical gap leaves that middle
+half empty across at least three sites, the same palindromic quarter rule applies to site order rank). The nested
 candidates of ``fit.py`` are fitted on the training folds. Each more complex candidate in turn replaces the currently
 accepted one when its held-out log-likelihood gain over it is positive (the held-out gain is an unbiased estimate of
 the predictive difference; a model choice, not a release, so the error budget of a released call does not apply). The
-standard error of the gain over the held-out stretches with admitted cells (the folds 2/3 of each four-window cycle;
-sites linked through ancestry or sharing reads are not independent observations) is reported as a diagnostic. A fit that fails with an error cannot displace the
+standard error of the gain over the held-out stretches with admitted cells (the folds 2/3 of each four-window cycle,
+or the two outer held-out quarters on short contigs; sites linked through ancestry or sharing reads are not
+independent observations) is reported as a diagnostic. A fit that fails with an error cannot displace the
 shared model; successful simpler candidates remain eligible after a more complex fit raises.
 Optimiser convergence flags are diagnostics and decide nothing. The selected fit is applied to every
 cell of the contig without genotype-mixture priors. When calibration is disabled, the training or held-out folds are
@@ -38,6 +44,51 @@ from .parameters import (
 )
 from .parameters import ReadModelParameters
 
+def _fold_assignment(positions, config: ReadModelParameters) -> tuple[np.ndarray, np.ndarray]:
+    """(training_mask bool[L], held_stretch int64[L]) for one contig's kept sites.
+
+    Uses fixed four-window physical cycles ``(pos // fold_window_bp) % 4 < 2`` whenever both training and
+    held-out halves are non-empty. When standard cycles place every site on one side (e.g. a ``< 2 Mb`` contig
+    under the 1 Mb default), splits the contig's physical span ``[p_lo, p_hi]`` into palindromic quarters
+    ``H | T | T | H``: outer quarters ``4 * (pos - p_lo) < span`` (stretch 0) and ``4 * (p_hi - pos) < span``
+    (stretch 1) are held out, and the central half trains. If an interior gap leaves the middle half empty over a
+    positive span with at least 3 sites, applies the same palindromic quarter rule to site-order rank. Both
+    fallback splits are exact under chromosome mirroring (``p -> P - p``) and ``0/1`` REF/ALT exchange.
+    """
+    pos = np.asarray(positions, dtype=np.int64)
+    n = len(pos)
+    if n == 0:
+        return np.zeros(0, dtype=bool), np.zeros(0, dtype=np.int64)
+    window = int(config.fold_window_bp)
+    training = (pos // window) % 4 < _TRAIN_FOLDS
+    if training.any() and (~training).any():
+        stretch = np.where(training, -1, pos // (4 * window)).astype(np.int64, copy=False)
+        return training, stretch
+    p_lo = int(pos.min())
+    p_hi = int(pos.max())
+    span = p_hi - p_lo
+    if span <= 0:
+        return training, np.where(training, -1, 0).astype(np.int64, copy=False)
+    held_left = 4 * (pos - p_lo) < span
+    held_right = 4 * (p_hi - pos) < span
+    fallback_train = ~(held_left | held_right)
+    if fallback_train.any() and (held_left | held_right).any():
+        stretch = np.where(held_left, 0, np.where(held_right, 1, -1)).astype(np.int64, copy=False)
+        return fallback_train, stretch
+    if n >= 3:
+        order = np.argsort(pos, kind="mergesort")
+        rank = np.empty(n, dtype=np.int64)
+        rank[order] = np.arange(n, dtype=np.int64)
+        span_r = n - 1
+        held_left = 4 * rank < span_r
+        held_right = 4 * (span_r - rank) < span_r
+        fallback_train = ~(held_left | held_right)
+        if fallback_train.any() and (held_left | held_right).any():
+            stretch = np.where(held_left, 0, np.where(held_right, 1, -1)).astype(np.int64, copy=False)
+            return fallback_train, stretch
+    return training, np.where(training, -1, 0).astype(np.int64, copy=False)
+
+
 def histograms(counts, positions, config: ReadModelParameters):
     """Per-sample histograms over the observed (depth, ALT) cells of every kept site, built one sample at a time.
 
@@ -45,7 +96,7 @@ def histograms(counts, positions, config: ReadModelParameters):
     observations_used, high_depth_excluded); C = cells with depth 1..maximum_fit_depth seen anywhere.
     """
     width = config.maximum_fit_depth + 1
-    training_sites = (np.asarray(positions) // config.fold_window_bp) % 4 < _TRAIN_FOLDS
+    training_sites, _ = _fold_assignment(positions, config)
     result = np.zeros((2, len(counts), width * width), np.float64)
     used = high = 0
     for sample in range(len(counts)):
@@ -63,13 +114,14 @@ def histograms(counts, positions, config: ReadModelParameters):
 
 def block_scores(counts, positions, config: ReadModelParameters, depth, alt, models):
     """(float64[B, len(models)], int64[B]): held-out log likelihood of each held-out stretch (folds 2/3 of one
-    four-window cycle) under each model, and the stretch's admitted held-out cells (its exposure; 0 for a stretch whose
-    sites have no admitted cell); rows in position order. Built one sample at a time from per-cell tables."""
-    positions = np.asarray(positions)
-    held = np.flatnonzero((positions // config.fold_window_bp) % 4 >= _TRAIN_FOLDS)
+    four-window cycle, or the two outer held-out quarters on short contigs) under each model, and the stretch's
+    admitted held-out cells (its exposure; 0 for a stretch whose sites have no admitted cell); rows in position order.
+    Built one sample at a time from per-cell tables."""
+    training_sites, stretch = _fold_assignment(positions, config)
+    held = np.flatnonzero(~training_sites)
     if not len(held):
         return np.zeros((0, len(models))), np.zeros(0, np.int64)
-    _, block = np.unique(positions[held] // (4 * config.fold_window_bp), return_inverse=True)
+    _, block = np.unique(stretch[held], return_inverse=True)
     blocks = int(block.max(axis=0)) + 1
     width = config.maximum_fit_depth + 1
     lookup = np.full(width * width, -1, np.int64)

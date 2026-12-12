@@ -68,15 +68,12 @@ from .parameters import (
     EXACT_GAIN_ABSOLUTE,
     EXACT_GAIN_RELATIVE,
     LONG_BEAM_WIDTH,
-    LONG_CORRECTION,
     LONG_DONORS,
-    LONG_STRIDE,
-    LONG_WINDOW,
     PAIR_TABLE_BYTES,
     RefinementParameters,
 )
 from .polish_cache import GainBook, PolishShare, PolishStores, search_store_bytes
-from .proposals import WindowSolver
+from .proposals import WindowSolver, refinement_windows
 from .reductions import panel_objective
 from .work_limit import WindowWorkState
 from .workspace import sample_ranges, sample_threads
@@ -357,12 +354,18 @@ class SweepEngine:
         self.census_prefix = census_prefix
         self.census = census
         self.config = config
+        self.refinement_windows = refinement_windows(
+            getattr(workspace, "panels", None),
+            None if context is None else context[0],
+            workspace.genetic_map,
+        )
         self.windows = WindowSolver(
             workspace.emissions,
             context,
             workspace.penalty,
             work_coefficient=config.window_work_coefficient,
             source_start=source_start,
+            windows=self.refinement_windows,
         )
         self.penalty = float(workspace.penalty)
         self.blocks = workspace.blocks
@@ -371,7 +374,12 @@ class SweepEngine:
         self.beam = None
         if getattr(config, "polish", False):
             self.beam = WindowBeam(
-                workspace, context, workspace.genetic_map, workspace.reset_rate, workspace.map_probability_floor
+                workspace,
+                context,
+                workspace.genetic_map,
+                workspace.reset_rate,
+                workspace.map_probability_floor,
+                windows=self.refinement_windows,
             )
         # The shared-junction guard applies to coarse moves, which exist with an L1 context.
         self.guarded = context is not None
@@ -559,7 +567,15 @@ class SweepEngine:
         """Declared message/acceptance working set of one search; cost only."""
         size = costs.fit_bytes(self.workspace, founders, self.guarded, self.cached_boundaries, polish)
         if polish:
-            size += search_store_bytes(founders, self.blocks, self.beam.templates)
+            rw = self.refinement_windows
+            size += search_store_bytes(
+                founders,
+                self.blocks,
+                self.beam.templates,
+                long_window=rw.long_window,
+                long_stride=rw.long_stride,
+                long_correction=rw.long_correction,
+            )
         # The search's two standing-offer gain tables (one per pass orientation).
         size += 2 * gain_cache_bytes(self._gain_slots(), self.workspace.samples)
         return size
@@ -965,9 +981,10 @@ class SweepEngine:
     def long_repair(self, X, F, budget, convention, stores=None):
         """Polish only: long one-founder moves at an ordinary fixed point.
 
-        WindowBeam offers on LONG_WINDOW-block windows (stride LONG_STRIDE; the window's best path that differs from
-        the incumbent per founder, offered when its surrogate gain exceeds the tie quantum). Each offer, and every
-        variant of it whose rows on one LONG_CORRECTION-block window inside its changed span are replaced by one of
+        WindowBeam offers on Morgan-clamped long windows (target 12 cM in [16, 64] blocks, stride max(1, w // 4);
+        the window's best path that differs from the incumbent per founder, offered when its surrogate gain exceeds
+        the tie quantum). Each offer, and every variant of it whose rows on one private correction window
+        (max(4, min(16, fine_window)) blocks) inside its changed span are replaced by one of
         LONG_DONORS screened founders' rows or the incumbent's (one private correction: a long surrogate optimum is
         often exact-F negative only through a short stretch), is a one-founder content candidate on the offer's
         window, scored exactly from the panel's messages (gains.candidate_gains). Per offer the best candidate
@@ -977,8 +994,10 @@ class SweepEngine:
         O(window), each O(S L_w Q). Returns (panel or None, its per-sample scores, exact gain, record)."""
         founders, blocks = X.shape
         X = np.ascontiguousarray(X, np.int64)
-        starts = sorted(set(range(0, max(1, blocks - LONG_WINDOW + 1), LONG_STRIDE)) | {max(0, blocks - LONG_WINDOW)})
-        templates = [("fine", a, min(blocks, a + LONG_WINDOW)) for a in starts]
+        rw = self.refinement_windows
+        long_window, long_stride, long_correction = rw.long_window, rw.long_stride, rw.long_correction
+        starts = sorted(set(range(0, max(1, blocks - long_window + 1), long_stride)) | {max(0, blocks - long_window)})
+        templates = [("fine", a, min(blocks, a + long_window)) for a in starts]
         offers, beam_stats = self.beam.generate(
             X, budget, convention, templates=templates, width=LONG_BEAM_WIDTH, stores=stores
         )
@@ -1005,8 +1024,8 @@ class SweepEngine:
             ]
             donors = [k] + [d for _, d in sorted(agree)[:LONG_DONORS]]
             variants = {tuple(base.tolist()): base}
-            for u in range(c0, max(c0 + 1, c1 - LONG_CORRECTION + 1), max(1, LONG_CORRECTION // 2)):
-                v = min(c, u + LONG_CORRECTION)
+            for u in range(c0, max(c0 + 1, c1 - long_correction + 1), max(1, long_correction // 2)):
+                v = min(c, u + long_correction)
                 for d in donors:
                     r = base.copy()
                     r[u - a : v - a] = X[d, u:v]

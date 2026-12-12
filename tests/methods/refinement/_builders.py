@@ -272,11 +272,23 @@ def reference_normalisers(panels, evidence, genetic_map, founders, reset_rate=CO
 
 
 # ---------------------------------------------------------------------------------------------- package glue
-def workspace(synthetic, *, resident=True, capacity=None, message_step=None, min_sites_per_bin=1, max_bins=100,
-              corrected=False):
+def workspace(
+    synthetic,
+    *,
+    resident=True,
+    capacity=None,
+    message_step=None,
+    surrogate_one_bin_morgans=None,
+    surrogate_max_bins_per_block=None,
+    corrected=False,
+):
     """The package's ComponentWorkspace over a synthetic component (the stage's construction, explicit storage).
     ``corrected``: the evidence is said to carry the read-sharing correction (the surrogate's path strength)."""
     from haplotype_reconstruction.science.assembly.refinement.component_workspace import ComponentWorkspace
+    from haplotype_reconstruction.science.assembly.refinement.parameters import (
+        DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK,
+        DEFAULT_SURROGATE_ONE_BIN_MORGANS,
+    )
     from haplotype_reconstruction.stages.assembly.storage import Windows
 
     sites = synthetic.evidence.shape[1]
@@ -287,8 +299,14 @@ def workspace(synthetic, *, resident=True, capacity=None, message_step=None, min
     return ComponentWorkspace(
         synthetic.panels,
         synthetic.evidence,
-        min_sites_per_bin=min_sites_per_bin,
-        max_bins=max_bins,
+        surrogate_one_bin_morgans=(
+            DEFAULT_SURROGATE_ONE_BIN_MORGANS if surrogate_one_bin_morgans is None else surrogate_one_bin_morgans
+        ),
+        surrogate_max_bins_per_block=(
+            DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK
+            if surrogate_max_bins_per_block is None
+            else surrogate_max_bins_per_block
+        ),
         genetic_map=synthetic.genetic_map,
         windows_factory=factory,
         message_step=message_step,
@@ -297,14 +315,14 @@ def workspace(synthetic, *, resident=True, capacity=None, message_step=None, min
 
 
 def settings(synthetic, *, polish=False, reverse=False, level=3, sweep_limit=100, work=None, branches=16):
-    """RefinementSettings of a final-level component (level 3: the minimum bin applies)."""
+    """RefinementSettings of a final-level component."""
     from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
     from haplotype_reconstruction.science.assembly.refinement.parameters import RefinementParameters
     from haplotype_reconstruction.science.assembly.refinement.run import RefinementSettings
 
     extra = {} if work is None else dict(window_work_coefficient=work)
     config = RefinementParameters(
-        proposal_min_sites_per_bin=1, polish=polish, sweep_limit=sweep_limit, alternative_branches=branches, **extra
+        polish=polish, sweep_limit=sweep_limit, alternative_branches=branches, **extra
     )
     return RefinementSettings(
         config,
@@ -365,7 +383,7 @@ def engine(ws, *, context=None, polish=False, reverse=False, records=None, sweep
     from haplotype_reconstruction.science.assembly.refinement.parameters import RefinementParameters
 
     extra = {} if work is None else dict(window_work_coefficient=work)
-    config = RefinementParameters(proposal_min_sites_per_bin=1, polish=polish, sweep_limit=sweep_limit, **extra)
+    config = RefinementParameters(polish=polish, sweep_limit=sweep_limit, **extra)
     return SweepEngine(ws, context, config, records, reverse=reverse)
 
 

@@ -78,7 +78,8 @@ def test_edge_distances_use_bin_centres_on_the_map():
 def test_fitting_and_decoding_use_the_same_expression(rng):
     inference = rng.integers(0, 2, size=(4, 60)).astype(np.int8)
     states = build_states(np.arange(60) * 5000 + 1, inference, np.ones(60, dtype=bool))
-    bins = build_bins(states.positions, 10, 20)
+    bins = build_bins(states.positions, B.genetic_map(),
+                      B.config(max_bin_sites=10, reference_window_max_sites=20, reference_window_min_sites=1))
     genetic_map = B.genetic_map()
     morgans = edge_morgans(bins.centers, genetic_map)
     model = fidelity.model_for(morgans, states.n_states, 2.5, 0.01, 1e-4, 0.1, edge_bp=np.diff(bins.centers),

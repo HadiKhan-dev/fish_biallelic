@@ -128,20 +128,43 @@ def _require_solves(painted, solves):
 
 
 def guarded_gaps(painted, sample, solves):
-    """bool[B]: the bins of ``sample`` where the tie scan reads the decoded classes (FP11, 4.34).
+    """bool[B]: the bins of ``sample`` where the tie scan reads the decoded classes (FP11, 4.34 / H14).
 
-    A gap is a maximal run of bins where both tracks abstain at low posterior (LOW_POSTERIOR_ABSTENTION). Its
-    decoded classes replace the abstention only when the gap's cross-gap orientation is supported: it is inside the
-    component (a released bin on each side); both tracks of both flank bins are released with candidate rows and the
-    two tracks of each flank share no row (the copies are distinguishable); the flank-to-flank ordered continuation is
-    strict (the direct track pairing keeps a different number of candidate-row continuities than the swapped one); and
-    every phase solve in ``solves`` (default and mirror label paths X int [N, 2, B]; for linked samples their family
-    chains) continues the flank tracks in that same orientation, its homologue labels carrying the flank tracks' rows
-    one way and not the other. Every other gap keeps its released abstention, so its boundaries are scanned as before.
+    A gap is a maximal run of bins where either track is locally unresolved or in a switch interval
+    (LOW_POSTERIOR_ABSTENTION, LOCAL_ALLELE_EQUIVALENCE, or SWITCH_INTERVAL) and neither track is BACKGROUND,
+    UNANCHORED_TRAJECTORY, or INELIGIBLE_NO_EVIDENCE (homozygous SINGLETON_NAMED bins are also never included). Its decoded classes replace the released ambiguity only when the gap's cross-gap orientation
+    is strictly supported: it is inside the component (a non-gap bin on each side); both tracks of both flank bins
+    are released with candidate rows and the two tracks of each flank share no row (the copies are distinguishable);
+    the flank-to-flank ordered continuation is strict (the direct track pairing keeps a different number of
+    candidate-row continuities than the swapped one); and every phase solve in ``solves`` (default and mirror label
+    paths X int [N, 2, B]; for linked samples their family chains) continues the flank tracks in that same
+    orientation, its homologue labels carrying the flank tracks' rows one way and not the other. Every other gap
+    keeps its released tracks, so its boundaries are scanned as before. Even inside a bridged gap, replacing the
+    run with ``painted.paths`` still passes through ``coalesce_chunks`` and ``tie_boundaries``, so any genuine
+    switch or homozygous tie inside the decoded path still emits a forced break.
     """
     _require_solves(painted, solves)
     status = np.asarray(painted.status[sample])
-    low = (status[0] == TrackStatus.LOW_POSTERIOR_ABSTENTION) & (status[1] == TrackStatus.LOW_POSTERIOR_ABSTENTION)
+    unresolved0 = (
+        (status[0] == TrackStatus.LOW_POSTERIOR_ABSTENTION)
+        | (status[0] == TrackStatus.LOCAL_ALLELE_EQUIVALENCE)
+        | (status[0] == TrackStatus.SWITCH_INTERVAL)
+    )
+    unresolved1 = (
+        (status[1] == TrackStatus.LOW_POSTERIOR_ABSTENTION)
+        | (status[1] == TrackStatus.LOCAL_ALLELE_EQUIVALENCE)
+        | (status[1] == TrackStatus.SWITCH_INTERVAL)
+    )
+    # Never bridge over bins carrying BACKGROUND, UNANCHORED_TRAJECTORY, or INELIGIBLE_NO_EVIDENCE on either track.
+    blocked = (
+        (status[0] == TrackStatus.BACKGROUND)
+        | (status[1] == TrackStatus.BACKGROUND)
+        | (status[0] == TrackStatus.UNANCHORED_TRAJECTORY)
+        | (status[1] == TrackStatus.UNANCHORED_TRAJECTORY)
+        | (status[0] == TrackStatus.INELIGIBLE_NO_EVIDENCE)
+        | (status[1] == TrackStatus.INELIGIBLE_NO_EVIDENCE)
+    )
+    low = (unresolved0 | unresolved1) & ~blocked
     n_bins = len(low)
     fill = np.zeros(n_bins, dtype=bool)
     if not low.any() or not painted.eligible[sample]:

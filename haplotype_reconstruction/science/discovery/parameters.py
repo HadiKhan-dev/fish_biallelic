@@ -19,28 +19,152 @@ from ...core.ties import tie_quantum
 
 
 @dataclass(frozen=True)
+class BlockPartitionParameters:
+    """Genetic-map and observable-information partitioning of contig discovery sites into blocks (H2).
+
+    target_morgans: target genetic span L_target = 0.0025 M (0.25 cM = 10 * l_max), giving diploid
+        within-block switching p_2 = 1 - exp(-2 * COPYING_RATE * L_target) = 1.00%.
+    min_information_nats: minimum cumulative per-active-sample empirical genotype mutual information
+        sum_j I_j (nats) needed to distinguish up to K = 30 founders across depths.
+    min_sites: hard structural lower bound on discovery sites per block.
+    max_sites: hard execution upper bound on discovery sites per block (splits 0 cM/Mb coldspots
+        and inversions cleanly with zero statistical penalty).
+    hard_desert_morgans: pre-split any single inter-marker genetic gap wider than this (5.0 cM),
+        absorbing < min_sites orphans into whichever adjacent segment has the narrower gap.
+    soft_desert_morgans: break before a single inter-marker gap wider than this (2.0 cM) once the
+        accumulated block holds at least soft_desert_info_fraction * min_information_nats.
+    soft_desert_info_fraction: minimum fraction of min_information_nats required before a soft
+        desert break triggers (prevents tiny fragments on sparse Poisson maps).
+    tail_merge_span_factor: merge an under-powered final block into its predecessor when combined
+        count <= max_sites and span <= factor * target_morgans (or info <= factor * min_information_nats).
+    max_total_site_factor: safeguard capping total contig sites spanned by one block to
+        factor * max_sites once min_information_nats is satisfied (guards non-discovery deserts).
+    """
+
+    target_morgans: float = field(
+        default=0.0025,
+        metadata={
+            "units": "Morgans",
+            "provenance": (
+                "Target genetic span per discovery block (0.25 cM = 10 * l_max; Morgans); keeps "
+                "diploid within-block switching <= 1% under COPYING_RATE = 2.0/M."
+            ),
+        },
+    )
+    min_information_nats: float = field(
+        default=25.0,
+        metadata={
+            "units": "nats per active sample",
+            "provenance": (
+                "Minimum cumulative per-active-sample empirical genotype mutual information "
+                "(nats); calibrated for zero unrelated collision up to K = 30 across depths."
+            ),
+        },
+    )
+    min_sites: int = field(
+        default=4,
+        metadata={
+            "units": "discovery sites",
+            "provenance": (
+                "Hard structural lower bound on discovery sites per block (sites); prevents "
+                "degenerate tiny blocks."
+            ),
+        },
+    )
+    max_sites: int = field(
+        default=800,
+        metadata={
+            "units": "discovery sites",
+            "provenance": (
+                "Hard execution upper cap on discovery sites per block (sites); bounds per-block "
+                "memory and splits 0 cM/Mb coldspots with zero statistical penalty."
+            ),
+        },
+    )
+    hard_desert_morgans: float = field(
+        default=0.05,
+        metadata={
+            "units": "Morgans",
+            "provenance": (
+                "Hard inter-marker genetic desert pre-split threshold (5.0 cM; Morgans); prevents "
+                "short orphan runs from pulling multi-cM deserts inside a block."
+            ),
+        },
+    )
+    soft_desert_morgans: float = field(
+        default=0.02,
+        metadata={
+            "units": "Morgans",
+            "provenance": (
+                "Soft inter-marker genetic desert break threshold (2.0 cM; Morgans); active once "
+                "the current block reaches soft_desert_info_fraction * min_information_nats."
+            ),
+        },
+    )
+    soft_desert_info_fraction: float = field(
+        default=0.5,
+        metadata={
+            "units": "fraction",
+            "provenance": (
+                "Fraction of min_information_nats required before breaking at a soft desert "
+                "(dimensionless); avoids tiny crumbs on sparse Poisson marker spacing."
+            ),
+        },
+    )
+    tail_merge_span_factor: float = field(
+        default=1.5,
+        metadata={
+            "units": "multiplier",
+            "provenance": (
+                "Tail-balancing merge span/information multiplier (dimensionless); merges a small "
+                "final block into its predecessor when within this multiple of target/floor."
+            ),
+        },
+    )
+    max_total_site_factor: int = field(
+        default=4,
+        metadata={
+            "units": "multiplier",
+            "provenance": (
+                "Total-site span cap multiple of max_sites once min_information_nats is reached "
+                "(dimensionless); safeguards against long deserts of non-discovery sites."
+            ),
+        },
+    )
+
+
+@dataclass(frozen=True)
 class FixedKModelParameters:
-    """The hard fixed-K factorisation H (K binary rows) x A (each sample's unordered row pair).
+    """The hard fixed-K factorisation H (K binary rows) x A (per-bin unordered row pair).
 
     The unexplained copy's mass w (a state pays PATH_DIVISOR x log((1 - w) / (K w)) per unknown copy where it begins)
     is no setting: discovery runs before the contig's estimate exists and starts from 1 / (2N) for a cohort of N
     samples (science.shared.misfit.start_copy_mass), one copy among the cohort's 2N homologues; its fits supply the
-    estimate the later stages read (contracts.discovery.UnexplainedCopyEstimate). The MAP unknown share a fit returns
-    moves by at most 40 % over w from 0.001 to 0.02 (lab436 d_proc), so the start does not decide the estimate.
-    snps_per_bin: sites per bin of the switching Viterbi cost (one bin per site when a block has
-        at most this many discovery sites).
-    A switch of a sample's diploid state between adjacent bins costs the copying process's cost of a change at the
-    block's bin reset (science.shared.copying; fixed_k.workspace.FixedKWorkspace.switch_cost): no setting.
+    estimate the later stages read (contracts.discovery.UnexplainedCopyEstimate).
+    max_bin_morgans: Option 4B scientific HMM bin ceiling (0.00025 M = 0.025 cM = l_max); adjacent bins
+        pay exact per-edge 1- and 2-homologue copying switch penalties (PATH_DIVISOR * switch_cost(rho_e, K + 1)).
+    pattern_chunk_sites: execution-only byte-chunk width (<= 8 sites, <= 256 jagged pattern slots) inside
+        each HMM bin; zero scientific effect on emissions or switching costs.
     max_iterations: coordinate-descent iterations (A step + H step) per fit.
     """
 
-    snps_per_bin: int = field(
-        default=10,
+    max_bin_morgans: float = field(
+        default=0.00025,
         metadata={
-            "units": "sites per bin",
+            "units": "Morgans per HMM bin",
             "provenance": (
-                "Target sites per switching-cost bin (sites); uses one bin per site for short "
-                "blocks."
+                "Maximum genetic span of one discovery switching-HMM bin (0.025 cM = l_max; "
+                "Morgans); decouples scientific switching resolution from marker density."
+            ),
+        },
+    )
+    pattern_chunk_sites: int = field(
+        default=8,
+        metadata={
+            "units": "sites per pattern chunk",
+            "provenance": (
+                "Execution-only byte-chunk width inside each HMM bin (sites, <= 8); bounds jagged "
+                "uint8 pattern tables to <= 256 slots with zero scientific effect."
             ),
         },
     )
@@ -54,6 +178,19 @@ class FixedKModelParameters:
             ),
         },
     )
+
+    def __post_init__(self) -> None:
+        if not (1 <= int(self.pattern_chunk_sites) <= 8):
+            raise ValueError(f"pattern_chunk_sites must lie in [1, 8]; got {self.pattern_chunk_sites}")
+        if not (math.isfinite(float(self.max_bin_morgans)) and float(self.max_bin_morgans) >= 0.0):
+            raise ValueError(f"max_bin_morgans must be finite and >= 0.0; got {self.max_bin_morgans}")
+        if int(self.max_iterations) < 0:
+            raise ValueError(f"max_iterations must be >= 0; got {self.max_iterations}")
+
+    @property
+    def snps_per_bin(self) -> int:
+        """Compatibility alias returning the execution chunk width for legacy callers awaiting H1 wiring."""
+        return int(self.pattern_chunk_sites)
 
 
 @dataclass(frozen=True)
@@ -494,6 +631,15 @@ class SearchParameters:
 class DiscoveryParameters:
     """All raw-discovery settings (one record identity)."""
 
+    blocks: BlockPartitionParameters = field(
+        default_factory=BlockPartitionParameters,
+        metadata={
+            "provenance": (
+                "Genetic-map and observable-information block-partition controls (parameter group); "
+                "partitions contig discovery sites into balanced Morgan blocks."
+            ),
+        },
+    )
     model: FixedKModelParameters = field(
         default_factory=FixedKModelParameters,
         metadata={
@@ -560,6 +706,7 @@ __all__ = [
     "MAX_CUT_CACHE_ENTRIES",
     "COUNT_CHUNK",
     "PREDICTIVE_CHUNK_BYTES",
+    "BlockPartitionParameters",
     "DiscoveryParameters",
     "FixedKModelParameters",
     "ResidualBirthParameters",

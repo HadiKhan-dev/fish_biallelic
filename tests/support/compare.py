@@ -21,6 +21,10 @@ RTOL = 1e-6
 ATOL = 1e-9
 
 
+# Execution-only diagnostic metadata (depends on --cores / wall clock, never on scientific outputs).
+_EXECUTION_DIAGNOSTIC_FIELDS = frozenset({"worker_count", "elapsed_seconds", "wall_seconds", "cpu_seconds"})
+
+
 def differences(left, right, path="", *, rtol=RTOL, atol=ATOL, limit=20):
     """List of human-readable differences between two product values (empty when equivalent)."""
     out = []
@@ -36,6 +40,8 @@ def _walk(left, right, path, out, rtol, atol, limit):
             out.append(f"{path}: type {type(left).__name__} != {type(right).__name__}")
             return
         for field in dataclasses.fields(left):
+            if field.metadata.get("role") == "diagnostic" and field.name in _EXECUTION_DIAGNOSTIC_FIELDS:
+                continue
             _walk(getattr(left, field.name), getattr(right, field.name), f"{path}.{field.name}", out, rtol, atol,
                   limit)
         return

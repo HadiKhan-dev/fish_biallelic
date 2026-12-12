@@ -1,4 +1,4 @@
-"""Calibration of a local panel's search posterior against held-out carriers and failed sites (releases 4.36, 4.38).
+"""Calibration of a local panel's search posterior against held-out carriers and failed sites (releases 4.36, 4.38, 4.40).
 
 The posterior P(ALT) that discovery and local selection store for a founder allele is the release kernel's evidence
 sum E over the allele's informative carriers, read as log odds (science.discovery.release). Two things make it
@@ -8,43 +8,11 @@ independent evidence about the allele, and a whole site can be outside the panel
 error, an unexplained founder), where no carrier count makes a call right. This module estimates both from the data
 of the panel itself, without truth, and maps the stored posterior through them.
 
-Held-out carriers (the confidence map). For every informative carrier n of a cell the rest of the cell's evidence is
-E_-n = E - d_n, and d_n is that carrier's log-likelihood ratio (ALT against REF); carriers with |d_n| <= cell_tie or
-|E_-n| <= cell_tie (guarding floating-point cancellation) are excluded. If the evidence were calibrated, the
-probability h that the allele is the one E_-n favours would satisfy P(d_n | h) = h L(d_n | right) +
-(1 - h) L(d_n | wrong), i.e. the aligned ratio a_n = d_n sign(E_-n) has the law with likelihood ratio e^a between the
-two cases. In each bin of |E_-n| the maximum-likelihood logit u = logit h in [0, CALIBRATION_LOGIT_MAX] maximises
-    sum_n [-logaddexp(0, u) + logaddexp(0, u + a_n)]
-(the marginal of a_n under the two-point mixture, up to the a_n-only factor), read from a weighted histogram of
-(|E_-n|, a_n). The map from |E| to logit h is the exact continuous isotonic maximum-likelihood fit (pool-adjacent-
-violators): adjacent bins that violate monotonicity are pooled and their summed log-likelihood profile is re-maximised
-by bisection on its cancellation-free scaled derivative (strictly concave in h, so this is the exact constrained
-maximum, without discrete logit-grid rounding, and a flat bin carries almost no weight in its block). A cell reads
-its bin from the swap-symmetric tail magnitude |logit P| = log(1 - q) - log(q) with q = min(P, 1 - P).
-
-Failed sites (the site term). At every kept site the panel's assignments explain the observed samples with
-log-likelihood log P(D | panel); the cohort law (each sample a random cohort member, science.shared.misfit) explains
-them with log P(D | cohort). llr = log P(D | cohort) - log P(D | panel). A two-class mixture over sites, a share s of
-sites outside the panel's model whose data follow the cohort law, gives the posterior that a site failed,
-phi = s e^llr / (s e^llr + 1 - s), with s its maximum-likelihood value by EM. At a failed site a founder allele is
-drawn toward the site's cohort ALT frequency f, clipped to preserve allele polarity and never inflate confidence
-above P_map (nor invent calls from f when P_map = 1/2):
-
-    mixed = (1 - phi) P_map(ALT) + phi f,
-    P_calibrated(ALT) = clip(mixed, 1/2, P_map)  if P_map > 1/2,
-                        clip(mixed, P_map, 1/2)  if P_map < 1/2,
-                        1/2                      if P_map = 1/2.
-
-Swap equivariance. Exchanging REF and ALT maps P to 1 - P, f to 1 - f, leaves undetermined P = 1/2 cells at -1
-(scored as cohort draws, eliminating the P = f = 1/2 asymmetry), keeps all state-score and carrier sums bitwise
-symmetric, breaks state-assignment near-ties within BlockQuanta.floors().sample (2^-13 nats), guards |E_-n| against
-cancellation at cell_tie, and leaves llr and aligned ratios invariant, so the calibrated posterior is strictly
-0/1-swap-equivariant. Every term is linear in K (the assignments take O(K^2) pair scores per sample, below O(K^3)).
-
-The assignments are each sample's best diploid state given the panel's MAP rows: a row pair, one row and one
-unexplained copy, or two unexplained copies (the unexplained copy's law of science.shared.misfit), an unexplained copy
-paying discovery's entry cost PATH_DIVISOR x log((1 - w) / (K w)) for the contig's estimated mass w. No switching
-inside a block: within a block the evidence is read per state, as the release kernel reads it.
+When block genetic-map coordinates (``morgans``, or ``positions`` + ``genetic_map``) span multiple Option 4B Morgan
+HMM bins (Delta M > 0.025 cM), ``assign_states`` and ``block_terms`` run exact O(B * K^2) 1+2-homologue switch-aware
+max-marginal Viterbi over those bins so genuine within-block crossovers on wide discovery blocks do not corrupt
+held-out carrier evidence or inflate failed-site LLR. When map coordinates are omitted (or fall in a single bin),
+whole-block assignment runs unchanged.
 
 Owns no I/O, scheduling or storage; stages.inputs.calibration applies it to the panels assembly reads.
 """
@@ -55,10 +23,13 @@ import math
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+import numba
 import numpy as np
 from numpy.typing import NDArray
 
+from ...core.kernels import kernel
 from ...core.ties import BlockQuanta
+from .copying import reset_probability, switch_cost
 from .parameters import (
     CALIBRATION_EVIDENCE_EDGES,
     CALIBRATION_LOGIT_MAX,
@@ -67,8 +38,16 @@ from .parameters import (
 )
 
 __all__ = [
-    "BlockTerms", "CalibrationFit", "unknown_entry_cost", "map_rows", "assign_states", "block_terms", "pooled_terms",
-    "fit_calibration", "calibrate", "calibrate_rows",
+    "BlockTerms",
+    "CalibrationFit",
+    "unknown_entry_cost",
+    "map_rows",
+    "assign_states",
+    "block_terms",
+    "pooled_terms",
+    "fit_calibration",
+    "calibrate",
+    "calibrate_rows",
 ]
 
 _FLOOR = 1e-300  # the smallest likelihood a logarithm reads (an unobserved or impossible cell), numerical only
@@ -78,6 +57,7 @@ _FAILURE_TOLERANCE = 1e-14
 _FAILURE_BOUNDS = (1e-12, 0.5)  # s stays a proper minority share; 1e-12 only keeps log s finite
 _SAMPLE_TIE = float(BlockQuanta.floors().sample)  # 2^-13 nats: state-assignment tie quantum in assign_states
 _PAVA_BISECTION_STEPS = 52  # CALIBRATION_LOGIT_MAX / 2^52 ~ 6.7e-15 nats (< 1e-12 target)
+_DEFAULT_MAX_BIN_MORGANS = 0.00025  # 0.025 cM Option 4B HMM bin resolution
 
 _TERM_CENTRES = np.concatenate([
     [CALIBRATION_TERM_EDGES[1] - 0.5 * (CALIBRATION_TERM_EDGES[2] - CALIBRATION_TERM_EDGES[1])],
@@ -93,12 +73,7 @@ del _arr
 
 @dataclass(frozen=True)
 class BlockTerms:
-    """One block's calibration statistics, from its panel's MAP rows and the block's evidence.
-
-    heldout: float64[nE, nD] counts of informative carriers by (|E_-n| bin, aligned d_n bin) over the bins
-    CALIBRATION_EVIDENCE_EDGES x CALIBRATION_TERM_EDGES (shared parameters); site_llr: float64[L_kept] per kept site,
-    log P(observed samples | cohort law) - log P(observed samples | assigned states) (nats; 0 where no sample is
-    observed); site_frequency: float64[L_kept] the site's cohort ALT frequency (mean over samples of q2 + q1 / 2)."""
+    """One block's calibration statistics, from its panel's MAP rows and the block's evidence."""
 
     heldout: NDArray[np.float64]
     site_llr: NDArray[np.float64]
@@ -107,13 +82,7 @@ class BlockTerms:
 
 @dataclass(frozen=True)
 class CalibrationFit:
-    """The fitted calibration of one set of panels (a contig's selected panels of one round).
-
-    map_logit: float64[nE] continuous isotonic MLE of logit P(MAP allele right) in [0, CALIBRATION_LOGIT_MAX] for a
-    stored |logit P(ALT)| in each bin of CALIBRATION_EVIDENCE_EDGES, non-decreasing; empty when no carrier was held
-    out (then the stored posterior is kept and only the site term acts). failure_rate: s, the maximum-likelihood share
-    of failed sites (0 without sites). carriers: the held-out carriers the map was fitted on; sites: the kept sites s
-    was fitted on."""
+    """The fitted calibration of one set of panels (a contig's selected panels of one round)."""
 
     map_logit: NDArray[np.float64]
     failure_rate: float
@@ -125,7 +94,9 @@ class CalibrationFit:
         """A JSON-safe record of the fit (a run summary's diagnostic)."""
         return dict(
             map_logit=[round(float(value), 6) for value in self.map_logit],
-            failure_rate=float(self.failure_rate), carriers=float(self.carriers), sites=int(self.sites),
+            failure_rate=float(self.failure_rate),
+            carriers=float(self.carriers),
+            sites=int(self.sites),
             fitted_bins=int(self.bins),
         )
 
@@ -138,9 +109,7 @@ def _allele_frequencies(cohort: NDArray[np.float64]) -> tuple[NDArray[np.float64
 
 
 def unknown_entry_cost(k: int, unknown_mass: float) -> float:
-    """Nats an unexplained copy pays against a panel row: discovery's entry cost PATH_DIVISOR x
-    log((1 - w) / (K w)) for K rows and the contig's unexplained-copy mass w in (0, 1), unclipped as
-    FixedKWorkspace.unknown_entry (a credit once the unexplained copy is the likelier label, w > 1 / (K + 1))."""
+    """Nats an unexplained copy pays against a panel row: PATH_DIVISOR x log((1 - w) / (K w))."""
     w = float(unknown_mass)
     if not 0.0 < w < 1.0:
         raise ValueError("the unexplained copy's mass lies in (0, 1)")
@@ -150,18 +119,725 @@ def unknown_entry_cost(k: int, unknown_mass: float) -> float:
 def map_rows(
     alt_probability: NDArray, frequency: NDArray | None = None
 ) -> tuple[NDArray[np.int64], NDArray[np.bool_]]:
-    """The panel's MAP rows at its kept sites and which rows carry any allele.
-
-    alt_probability: float[K, L_kept] stored P(ALT); frequency: unused, retained optional for caller compatibility. A
-    cell is ALT (1) when P > 1/2, REF (0) when P < 1/2, and undetermined (-1) when P == 1/2 (an allele the search left
-    undetermined), so exchanging REF and ALT maps 0 <-> 1 and leaves -1 unchanged at every site frequency (including
-    f = 1/2). Returns rows int64[K, L_kept] in {-1, 0, 1} and informative bool[K]: False for a row whose every cell
-    is undetermined, which takes no sample's copy."""
+    """The panel's MAP rows at its kept sites and which rows carry any allele."""
     del frequency
     p = np.asarray(alt_probability, dtype=np.float64)
     rows = np.where(p > 0.5, 1, np.where(p < 0.5, 0, -1)).astype(np.int64)
     informative = (rows >= 0).any(axis=1) if p.shape[1] else np.zeros(p.shape[0], dtype=bool)
     return rows, informative
+
+
+# ---------------------------------------------------------------------------------------------
+# Self-contained Option 4B Morgan binning & exact O(B * K^2) 1+2-homologue Viterbi (shared layer)
+# ---------------------------------------------------------------------------------------------
+def _resolve_morgans(
+    length: int,
+    positions: NDArray | None = None,
+    genetic_map=None,
+    morgans: NDArray | None = None,
+) -> NDArray[np.float64] | None:
+    if morgans is not None:
+        m = np.ascontiguousarray(morgans, dtype=np.float64)
+        if m.ndim != 1 or len(m) != length:
+            raise ValueError(f"morgans must have shape ({length},); got {m.shape}")
+        return m
+    if positions is not None and genetic_map is not None:
+        pos = np.asarray(positions, dtype=np.int64)
+        if pos.ndim != 1 or len(pos) != length:
+            raise ValueError(f"positions must have shape ({length},); got {pos.shape}")
+        return np.ascontiguousarray(genetic_map.cumulative_morgans(pos), dtype=np.float64)
+    return None
+
+
+def _ro_view(array: NDArray, dtype) -> NDArray:
+    """Zero-copy C-contiguous read-only view so Numba kernels compile one overload for frozen/writable inputs."""
+    out = np.ascontiguousarray(array, dtype=dtype)
+    if out.flags.writeable:
+        out = out.view()
+        out.setflags(write=False)
+    return out
+
+
+def _cal_hmm_bins(morgans: NDArray[np.float64], max_bin_morgans: float) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    length = len(morgans)
+    if length == 0:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    limit = max(0.0, float(max_bin_morgans))
+    eps = 1e-11 * max(1.0, float(morgans[-1] - morgans[0]), abs(float(morgans[0])), abs(float(morgans[-1])))
+    starts: list[int] = []
+    stops: list[int] = []
+    i = 0
+    while i < length:
+        j = i
+        while j + 1 < length and (float(morgans[j + 1]) - float(morgans[i])) <= limit + eps:
+            j += 1
+        starts.append(i)
+        stops.append(j + 1)
+        i = j + 1
+    return np.ascontiguousarray(starts, dtype=np.int64), np.ascontiguousarray(stops, dtype=np.int64)
+
+
+def _cal_edge_penalties(
+    morgans: NDArray[np.float64], bin_starts: NDArray[np.int64], bin_stops: NDArray[np.int64], k: int
+) -> NDArray[np.float64]:
+    n_bins = len(bin_starts)
+    if n_bins <= 1:
+        return np.zeros(0, dtype=np.float64)
+    mid = 0.5 * (morgans[bin_starts] + morgans[bin_stops - 1])
+    dm = np.maximum(np.diff(mid), 0.0)
+    states = max(int(k), 1) + 1
+    out = np.empty(n_bins - 1, dtype=np.float64)
+    for e in range(n_bins - 1):
+        out[e] = PATH_DIVISOR * switch_cost(reset_probability(float(dm[e])), states)
+    return out
+
+
+@kernel(
+    overloads=(
+        (
+            numba.types.Array(numba.float64, 2, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.float64, 1, "C", readonly=False),
+            numba.float64,
+            numba.int64,
+            numba.types.Array(numba.float64, 2, "C", readonly=False),
+            numba.types.Array(numba.float64, 2, "C", readonly=False),
+            numba.types.Array(numba.float64, 1, "C", readonly=False),
+            numba.types.Array(numba.float64, 1, "C", readonly=False),
+            numba.types.Array(numba.float64, 1, "C", readonly=False),
+            numba.types.Array(numba.float64, 1, "C", readonly=False),
+            numba.types.Array(numba.float64, 1, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _cal_viterbi_12_fb(emissions, first, second, penalties, entry, k, alpha, beta, best_wk, best_ku, g, g_wk, g_ku):
+    """Exact O(B * K^2) 1+2-homologue forward-backward max-marginal Viterbi for switch-aware calibration."""
+    n_states, n_bins = emissions.shape
+    n_pairs = len(first)
+    for p in range(n_pairs):
+        alpha[p, 0] = emissions[p, 0]
+    for r in range(k):
+        alpha[n_pairs + r, 0] = emissions[n_pairs + r, 0] - entry
+    alpha[n_pairs + k, 0] = emissions[n_pairs + k, 0] - 2.0 * entry
+
+    for b in range(1, n_bins):
+        c1 = penalties[b - 1]
+        c2 = 2.0 * c1
+        for r in range(k):
+            best_wk[r] = -np.inf
+        best0 = -np.inf
+        for p in range(n_pairs):
+            v = alpha[p, b - 1]
+            if v > best0:
+                best0 = v
+            i = first[p]
+            j = second[p]
+            if v > best_wk[i]:
+                best_wk[i] = v
+            if v > best_wk[j]:
+                best_wk[j] = v
+        best1 = -np.inf
+        for r in range(k):
+            v = alpha[n_pairs + r, b - 1]
+            best_ku[r] = v
+            if v > best1:
+                best1 = v
+        best2 = alpha[n_pairs + k, b - 1]
+        all_best = best0
+        if best1 > all_best:
+            all_best = best1
+        if best2 > all_best:
+            all_best = best2
+
+        for p in range(n_pairs):
+            i = first[p]
+            j = second[p]
+            s1 = best_wk[i]
+            if best_wk[j] > s1:
+                s1 = best_wk[j]
+            if best_ku[i] > s1:
+                s1 = best_ku[i]
+            if best_ku[j] > s1:
+                s1 = best_ku[j]
+            m = alpha[p, b - 1]
+            v1 = s1 - c1
+            if v1 > m:
+                m = v1
+            v2 = all_best - c2
+            if v2 > m:
+                m = v2
+            alpha[p, b] = emissions[p, b] + m
+
+        b12 = best1 if best1 > best2 else best2
+        for r in range(k):
+            m = alpha[n_pairs + r, b - 1]
+            v1 = best_wk[r] - c1 - entry
+            if v1 > m:
+                m = v1
+            v2 = b12 - c1
+            if v2 > m:
+                m = v2
+            v3 = best0 - c2 - entry
+            if v3 > m:
+                m = v3
+            alpha[n_pairs + r, b] = emissions[n_pairs + r, b] + m
+
+        m = alpha[n_pairs + k, b - 1]
+        v1 = best1 - c1 - entry
+        if v1 > m:
+            m = v1
+        v2 = best0 - c2 - 2.0 * entry
+        if v2 > m:
+            m = v2
+        alpha[n_pairs + k, b] = emissions[n_pairs + k, b] + m
+
+    v_star = -np.inf
+    last = n_bins - 1
+    for st in range(n_states):
+        beta[st, last] = 0.0
+        if alpha[st, last] > v_star:
+            v_star = alpha[st, last]
+
+    for b in range(n_bins - 2, -1, -1):
+        c1 = penalties[b]
+        c2 = 2.0 * c1
+        for st in range(n_states):
+            g[st] = beta[st, b + 1] + emissions[st, b + 1]
+        for r in range(k):
+            g_wk[r] = -np.inf
+        g0 = -np.inf
+        for p in range(n_pairs):
+            v = g[p]
+            if v > g0:
+                g0 = v
+            i = first[p]
+            j = second[p]
+            if v > g_wk[i]:
+                g_wk[i] = v
+            if v > g_wk[j]:
+                g_wk[j] = v
+        g1 = -np.inf
+        for r in range(k):
+            v = g[n_pairs + r]
+            g_ku[r] = v
+            if v > g1:
+                g1 = v
+        g2 = g[n_pairs + k]
+
+        d2_pair = g0 - c2
+        v_tmp = g1 - c2 - entry
+        if v_tmp > d2_pair:
+            d2_pair = v_tmp
+        v_tmp = g2 - c2 - 2.0 * entry
+        if v_tmp > d2_pair:
+            d2_pair = v_tmp
+        for p in range(n_pairs):
+            i = first[p]
+            j = second[p]
+            m = g[p]
+            w_ij = g_wk[i] if g_wk[i] > g_wk[j] else g_wk[j]
+            v1 = w_ij - c1
+            if v1 > m:
+                m = v1
+            ku_ij = g_ku[i] if g_ku[i] > g_ku[j] else g_ku[j]
+            v2 = ku_ij - c1 - entry
+            if v2 > m:
+                m = v2
+            if d2_pair > m:
+                m = d2_pair
+            beta[p, b] = m
+
+        tail_ku = g1 - c1
+        v_tmp = g2 - c1 - entry
+        if v_tmp > tail_ku:
+            tail_ku = v_tmp
+        v_tmp = g0 - c2
+        if v_tmp > tail_ku:
+            tail_ku = v_tmp
+        for r in range(k):
+            m = g[n_pairs + r]
+            v1 = g_wk[r] - c1
+            if v1 > m:
+                m = v1
+            if tail_ku > m:
+                m = tail_ku
+            beta[n_pairs + r, b] = m
+
+        m = g[n_pairs + k]
+        v1 = g1 - c1
+        if v1 > m:
+            m = v1
+        v2 = g0 - c2
+        if v2 > m:
+            m = v2
+        beta[n_pairs + k, b] = m
+
+    return v_star
+
+
+@kernel(
+    overloads=((numba.int64, numba.int64, numba.int64, numba.int64, numba.int64, numba.float64, numba.float64),),
+    cache=True,
+    inline="always",
+    nogil=True,
+)
+def _cal_transition_cost(ua, ub, va, vb, k, c1, entry):
+    """Exact 1+2-homologue transition penalty matching _cal_viterbi_12_fb across all state-class pairs."""
+    if ua == va and ub == vb:
+        return 0.0
+    d = 1.0 if (ua == va or ua == vb or ub == va or ub == vb) else 2.0
+    unk_u = (1 if ua == k else 0) + (1 if ub == k else 0)
+    unk_v = (1 if va == k else 0) + (1 if vb == k else 0)
+    add_unk = unk_v - unk_u
+    if add_unk > 0:
+        return d * c1 + float(add_unk) * entry
+    return d * c1
+
+
+@kernel(
+    overloads=((numba.int64, numba.int64, numba.int64, numba.int64, numba.int64),),
+    cache=True,
+    inline="always",
+    nogil=True,
+)
+def _cal_meet_pairs(m0, m1, c, d, k):
+    """Multiset intersection of sorted founder pairs (m0, m1) and (c, d) (k = unknown copy)."""
+    y0 = c
+    y1 = d
+    out0 = k
+    out1 = k
+    shared = 0
+    if m0 < k:
+        if y0 == m0:
+            y0 = -1
+            out0 = m0
+            shared = 1
+        elif y1 == m0:
+            y1 = -1
+            out0 = m0
+            shared = 1
+    if m1 < k:
+        matched = False
+        if y0 == m1:
+            y0 = -1
+            matched = True
+        elif y1 == m1:
+            y1 = -1
+            matched = True
+        if matched:
+            if shared == 0:
+                out0 = m1
+            else:
+                out1 = m1
+    if out1 < out0:
+        out0, out1 = out1, out0
+    return out0, out1
+
+
+@kernel(
+    overloads=(
+        (
+            numba.int64,
+            numba.int64,
+            numba.int64,
+            numba.int64,
+            numba.int64,
+            numba.types.Array(numba.int64, 2, "C", readonly=True),
+            numba.types.Array(numba.float64, 3, "C", readonly=True),
+            numba.types.Array(numba.float64, 2, "C", readonly=False),
+            numba.types.Array(numba.float64, 2, "C", readonly=False),
+            numba.types.Array(numba.float64, 2, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    inline="always",
+    nogil=True,
+)
+def _cal_site_em(aa, bb, s, l, k, rows, logl, one_ref, one_alt, cohort_ll):
+    """Exact single-site log-likelihood of diploid state (aa, bb) (aa <= bb, k = unknown copy)."""
+    if aa < k and bb < k:
+        ha = rows[aa, l]
+        hb = rows[bb, l]
+        if ha >= 0 and hb >= 0:
+            return logl[s, l, ha + hb]
+        if ha >= 0:
+            return one_ref[s, l] if ha == 0 else one_alt[s, l]
+        if hb >= 0:
+            return one_ref[s, l] if hb == 0 else one_alt[s, l]
+        return cohort_ll[s, l]
+    if aa < k:
+        ha = rows[aa, l]
+        if ha >= 0:
+            return one_ref[s, l] if ha == 0 else one_alt[s, l]
+        return cohort_ll[s, l]
+    return cohort_ll[s, l]
+
+
+@kernel(
+    overloads=(
+        (
+            numba.types.Array(numba.float64, 3, "C", readonly=True),
+            numba.types.Array(numba.float64, 2, "C", readonly=False),
+            numba.types.Array(numba.float64, 2, "C", readonly=False),
+            numba.types.Array(numba.float64, 2, "C", readonly=False),
+            numba.types.Array(numba.int64, 2, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.float64, 1, "C", readonly=False),
+            numba.float64,
+            numba.float64,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _cal_assign_binned_kernel(
+    logl, cohort_ll, one_ref, one_alt, rows, bin_starts, bin_stops, first_idx, second_idx, penalties, entry, sample_tie
+):
+    """Per-bin switch-aware coherent Viterbi path, symmetric tie-band carrier meet, and per-site panel log-likelihood
+    (strictly row-permutation invariant and 0/1-swap invariant)."""
+    n, length, _ = logl.shape
+    k = rows.shape[0]
+    n_bins = len(bin_starts)
+    n_pairs = len(first_idx)
+    n_states = n_pairs + k + 1
+
+    a_bin = np.empty((n, n_bins), dtype=np.int64)
+    b_bin = np.empty((n, n_bins), dtype=np.int64)
+    car_a = np.empty((n, n_bins), dtype=np.int64)
+    car_b = np.empty((n, n_bins), dtype=np.int64)
+    panel_ll = np.empty((n, length), dtype=np.float64)
+    dom_first = np.empty(n, dtype=np.int64)
+    dom_second = np.empty(n, dtype=np.int64)
+
+    k_alloc = max(1, k)
+    em = np.empty((n_states, n_bins), dtype=np.float64)
+    alpha = np.empty((n_states, n_bins), dtype=np.float64)
+    beta = np.empty((n_states, n_bins), dtype=np.float64)
+    best_wk = np.empty(k_alloc, dtype=np.float64)
+    best_ku = np.empty(k_alloc, dtype=np.float64)
+    g_buf = np.empty(n_states, dtype=np.float64)
+    g_wk = np.empty(k_alloc, dtype=np.float64)
+    g_ku = np.empty(k_alloc, dtype=np.float64)
+    state_sites = np.empty(n_states, dtype=np.int64)
+    cand = np.empty(n_states, dtype=np.float64)
+    tied_buf = np.empty(n_states, dtype=np.int64)
+    site_vals = np.empty(n_states, dtype=np.float64)
+
+    for s in range(n):
+        for bi in range(n_bins):
+            lo = bin_starts[bi]
+            hi = bin_stops[bi]
+            for p in range(n_pairs):
+                ia = first_idx[p]
+                ib = second_idx[p]
+                val = 0.0
+                for l in range(lo, hi):
+                    ha = rows[ia, l]
+                    hb = rows[ib, l]
+                    if ha >= 0 and hb >= 0:
+                        val += logl[s, l, ha + hb]
+                    elif ha >= 0:
+                        val += one_ref[s, l] if ha == 0 else one_alt[s, l]
+                    elif hb >= 0:
+                        val += one_ref[s, l] if hb == 0 else one_alt[s, l]
+                    else:
+                        val += cohort_ll[s, l]
+                em[p, bi] = val
+            for r in range(k):
+                val = 0.0
+                for l in range(lo, hi):
+                    hr = rows[r, l]
+                    if hr >= 0:
+                        val += one_ref[s, l] if hr == 0 else one_alt[s, l]
+                    else:
+                        val += cohort_ll[s, l]
+                em[n_pairs + r, bi] = val
+            val = 0.0
+            for l in range(lo, hi):
+                val += cohort_ll[s, l]
+            em[n_pairs + k, bi] = val
+
+        v_star = _cal_viterbi_12_fb(
+            em, first_idx, second_idx, penalties, entry, k, alpha, beta, best_wk, best_ku, g_buf, g_wk, g_ku
+        )
+        thr = v_star - sample_tie
+        for st in range(n_states):
+            state_sites[st] = 0
+
+        prev_st = 0
+        ua = 0
+        ub = 0
+        prefix_score = 0.0
+
+        for bi in range(n_bins):
+            # 1. Coherent forward Viterbi decoding (exact prefix_score >= v_star - sample_tie).
+            if bi == 0:
+                for st in range(n_states):
+                    cand[st] = alpha[st, 0] + beta[st, 0]
+                best_st = -1
+                if sample_tie > 0.0:
+                    for st in range(n_states):
+                        if cand[st] >= thr:
+                            best_st = st
+                            break
+                if best_st < 0:
+                    best_st = 0
+                    best_v = cand[0]
+                    for st in range(1, n_states):
+                        if cand[st] > best_v:
+                            best_v = cand[st]
+                            best_st = st
+                prefix_score = alpha[best_st, 0]
+                prev_st = best_st
+                if best_st < n_pairs:
+                    ua = first_idx[best_st]
+                    ub = second_idx[best_st]
+                elif best_st < n_pairs + k:
+                    ua = best_st - n_pairs
+                    ub = k
+                else:
+                    ua = k
+                    ub = k
+            else:
+                c1 = penalties[bi - 1]
+                for st in range(n_states):
+                    if st < n_pairs:
+                        va = first_idx[st]
+                        vb = second_idx[st]
+                    elif st < n_pairs + k:
+                        va = st - n_pairs
+                        vb = k
+                    else:
+                        va = k
+                        vb = k
+                    tc = _cal_transition_cost(ua, ub, va, vb, k, c1, entry)
+                    cand[st] = prefix_score - tc + em[st, bi] + beta[st, bi]
+                best_st = -1
+                if sample_tie > 0.0:
+                    if cand[prev_st] >= thr:
+                        best_st = prev_st
+                    else:
+                        for st in range(n_states):
+                            if cand[st] >= thr:
+                                best_st = st
+                                break
+                if best_st < 0:
+                    best_st = prev_st
+                    best_v = cand[prev_st]
+                    for st in range(n_states):
+                        if cand[st] > best_v:
+                            best_v = cand[st]
+                            best_st = st
+                if best_st < n_pairs:
+                    va = first_idx[best_st]
+                    vb = second_idx[best_st]
+                elif best_st < n_pairs + k:
+                    va = best_st - n_pairs
+                    vb = k
+                else:
+                    va = k
+                    vb = k
+                tc = _cal_transition_cost(ua, ub, va, vb, k, c1, entry)
+                prefix_score = prefix_score - tc + em[best_st, bi]
+                prev_st = best_st
+                ua = va
+                ub = vb
+            a_bin[s, bi] = ua
+            b_bin[s, bi] = ub
+
+            # 2. Symmetric fewest-unknown-copies tie-band meet & uniform-mixture panel_ll.
+            bin_max = alpha[0, bi] + beta[0, bi]
+            for st in range(1, n_states):
+                v = alpha[st, bi] + beta[st, bi]
+                if v > bin_max:
+                    bin_max = v
+            bin_thr = thr if bin_max >= thr else bin_max
+
+            n_tied = 0
+            m0 = k
+            m1 = k
+            for cat in range(3):
+                c_lo = 0 if cat == 0 else (n_pairs if cat == 1 else n_pairs + k)
+                c_hi = n_pairs if cat == 0 else (n_pairs + k if cat == 1 else n_states)
+                for st in range(c_lo, c_hi):
+                    if alpha[st, bi] + beta[st, bi] >= bin_thr:
+                        tied_buf[n_tied] = st
+                        if st < n_pairs:
+                            ca = first_idx[st]
+                            cb = second_idx[st]
+                        elif st < n_pairs + k:
+                            ca = st - n_pairs
+                            cb = k
+                        else:
+                            ca = k
+                            cb = k
+                        if n_tied == 0:
+                            m0 = ca
+                            m1 = cb
+                        else:
+                            m0, m1 = _cal_meet_pairs(m0, m1, ca, cb, k)
+                        n_tied += 1
+                if n_tied > 0:
+                    break
+            car_a[s, bi] = m0
+            car_b[s, bi] = m1
+
+            lo = bin_starts[bi]
+            hi = bin_stops[bi]
+            if m0 < k and m1 < k:
+                car_st = m0 * k - (m0 * (m0 - 1)) // 2 + (m1 - m0)
+            elif m0 < k:
+                car_st = n_pairs + m0
+            else:
+                car_st = n_pairs + k
+            state_sites[car_st] += hi - lo
+
+            if n_tied == 1:
+                for l in range(lo, hi):
+                    panel_ll[s, l] = _cal_site_em(m0, m1, s, l, k, rows, logl, one_ref, one_alt, cohort_ll)
+            else:
+                log_inv_t = -math.log(float(n_tied))
+                for l in range(lo, hi):
+                    max_v = -np.inf
+                    for ti in range(n_tied):
+                        st = tied_buf[ti]
+                        if st < n_pairs:
+                            ta = first_idx[st]
+                            tb = second_idx[st]
+                        elif st < n_pairs + k:
+                            ta = st - n_pairs
+                            tb = k
+                        else:
+                            ta = k
+                            tb = k
+                        v = _cal_site_em(ta, tb, s, l, k, rows, logl, one_ref, one_alt, cohort_ll)
+                        site_vals[ti] = v
+                        if v > max_v:
+                            max_v = v
+                    if max_v == -np.inf:
+                        panel_ll[s, l] = -np.inf
+                    else:
+                        acc = 0.0
+                        for ti in range(n_tied):
+                            acc += math.exp(site_vals[ti] - max_v)
+                        panel_ll[s, l] = max_v + math.log(acc) + log_inv_t
+
+        dom_cnt = state_sites[0]
+        for st in range(1, n_states):
+            if state_sites[st] > dom_cnt:
+                dom_cnt = state_sites[st]
+        d0 = k
+        d1 = k
+        d_tied = 0
+        for st in range(n_states):
+            if state_sites[st] == dom_cnt:
+                if st < n_pairs:
+                    ca = first_idx[st]
+                    cb = second_idx[st]
+                elif st < n_pairs + k:
+                    ca = st - n_pairs
+                    cb = k
+                else:
+                    ca = k
+                    cb = k
+                if d_tied == 0:
+                    d0 = ca
+                    d1 = cb
+                else:
+                    d0, d1 = _cal_meet_pairs(d0, d1, ca, cb, k)
+                d_tied += 1
+        dom_first[s] = d0
+        dom_second[s] = d1
+
+    return dom_first, dom_second, panel_ll, a_bin, b_bin, car_a, car_b
+
+
+@kernel(
+    overloads=(
+        (
+            numba.types.Array(numba.float64, 3, "C", readonly=False),
+            numba.types.Array(numba.boolean, 2, "C", readonly=True),
+            numba.types.Array(numba.float64, 2, "C", readonly=False),
+            numba.types.Array(numba.float64, 2, "C", readonly=False),
+            numba.types.Array(numba.int64, 2, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 2, "C", readonly=False),
+            numba.types.Array(numba.int64, 2, "C", readonly=False),
+            numba.float64,
+            numba.types.Array(numba.float64, 1, "C", readonly=True),
+            numba.types.Array(numba.float64, 1, "C", readonly=True),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _cal_heldout_binned_kernel(
+    logl, observed, one_ref, one_alt, rows, bin_starts, bin_stops, a_bin, b_bin, cell_tie, ev_edges, tm_edges
+):
+    """Exact swap-symmetric held-out carrier histogram from per-bin assignments."""
+    n = logl.shape[0]
+    k = rows.shape[0]
+    n_bins = len(bin_starts)
+    n_e = len(ev_edges) - 1
+    n_d = len(tm_edges) - 1
+    heldout = np.zeros((n_e, n_d), dtype=np.float64)
+    if k == 0 or n_bins == 0:
+        return heldout
+
+    ds = np.empty(n, dtype=np.float64)
+    for bi in range(n_bins):
+        lo = bin_starts[bi]
+        hi = bin_stops[bi]
+        for l in range(lo, hi):
+            for r in range(k):
+                cnt = 0
+                tot_e = 0.0
+                for s in range(n):
+                    if not observed[s, l]:
+                        continue
+                    aa = a_bin[s, bi]
+                    bb = b_bin[s, bi]
+                    if aa == r and bb == r:
+                        d = logl[s, l, 2] - logl[s, l, 0]
+                    elif aa == r and bb < k:
+                        hb = rows[bb, l]
+                        d = (one_alt[s, l] - one_ref[s, l]) if hb < 0 else (logl[s, l, hb + 1] - logl[s, l, hb])
+                    elif bb == r and aa < k:
+                        ha = rows[aa, l]
+                        d = (one_alt[s, l] - one_ref[s, l]) if ha < 0 else (logl[s, l, ha + 1] - logl[s, l, ha])
+                    elif aa == r and bb == k:
+                        d = one_alt[s, l] - one_ref[s, l]
+                    else:
+                        continue
+                    if abs(d) > cell_tie:
+                        ds[cnt] = d
+                        tot_e += d
+                        cnt += 1
+                if cnt < 2:
+                    continue
+                for ci in range(cnt):
+                    d_n = ds[ci]
+                    e_rest = tot_e - d_n
+                    mag = abs(e_rest)
+                    if mag <= cell_tie:
+                        continue
+                    aligned = d_n if e_rest > 0.0 else -d_n
+                    # Right-search bin index matching _bin(edges, value)
+                    eb = 0
+                    while eb + 1 < n_e and mag >= ev_edges[eb + 1]:
+                        eb += 1
+                    db = 0
+                    while db + 1 < n_d and aligned >= tm_edges[db + 1]:
+                        db += 1
+                    heldout[eb, db] += 1.0
+    return heldout
 
 
 def assign_states(
@@ -170,35 +846,58 @@ def assign_states(
     rows: NDArray[np.int64],
     entry: float,
     sample_tie: float = _SAMPLE_TIE,
+    *,
+    positions: NDArray | None = None,
+    genetic_map=None,
+    morgans: NDArray | None = None,
+    max_bin_morgans: float = _DEFAULT_MAX_BIN_MORGANS,
 ) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]]:
-    """Each sample's best diploid state given the MAP rows, and the per-site log-likelihoods the site term reads.
+    """Each sample's best diploid state given the MAP rows, and per-site log-likelihoods for the site term.
 
-    log_likelihoods: finite float64[N, L, 3] log genotype likelihoods (unobserved cells log 1/3); cohort: float64[N, L, 2]
-    homozygote shares (q0, q2) of each cell's cohort law; rows: int[K, L] in {-1, 0, 1} (-1 undetermined, scored as an
-    unexplained/cohort-draw allele); entry: unknown_entry_cost; sample_tie: tie quantum (default
-    BlockQuanta.floors().sample = 2^-13 nats). Scores: a row pair a <= b sums per-site log L(h_a + h_b) where both
-    alleles are known, log((1 - f) L(a) + f L(a + 1)) where one allele a is known and the other is -1, and the cohort
-    law where both are -1; a row a and an unexplained copy sums per-site one-known / cohort log-likelihoods minus
-    entry; two unexplained copies sum cohort log-likelihoods minus 2 entry. All sums are arranged symmetrically in REF
-    and ALT, and the first state within sample_tie of each sample's maximum score wins. Returns first, second
-    int64[N] with first <= second and K for an unexplained copy, panel float64[N, L] the chosen state's per-site
-    log-likelihood, cohort_ll float64[N, L] the cohort law's."""
-    logl = np.asarray(log_likelihoods, dtype=np.float64)
-    cohort = np.asarray(cohort, dtype=np.float64)
+    When ``morgans`` (or ``positions`` + ``genetic_map``) spans multiple Option 4B Morgan HMM bins,
+    uses exact O(B * K^2) switch-aware 1+2-homologue max-marginal Viterbi over those bins; ``panel``
+    holds each site's bin-assigned log-likelihood and ``(first, second)`` hold the dominant state.
+    When map coordinates are omitted (or span a single bin), runs whole-block assignment unchanged.
+    """
+    logl = np.ascontiguousarray(log_likelihoods, dtype=np.float64)
+    cohort = np.ascontiguousarray(cohort, dtype=np.float64)
     n, length, _ = logl.shape
-    h = np.asarray(rows, dtype=np.int64)
+    h = np.ascontiguousarray(rows, dtype=np.int64)
     k = h.shape[0]
     q0, q2 = cohort[..., 0], cohort[..., 1]
     q1 = np.clip(1.0 - (q0 + q2), 0.0, 1.0)
     e0, e1, e2 = np.exp(logl[..., 0]), np.exp(logl[..., 1]), np.exp(logl[..., 2])
-    cohort_ll = np.log(np.clip((q0 * e0 + q2 * e2) + q1 * e1, _FLOOR, None))
+    cohort_ll = np.ascontiguousarray(np.log(np.clip((q0 * e0 + q2 * e2) + q1 * e1, _FLOOR, None)), dtype=np.float64)
     f, not_f = _allele_frequencies(cohort)
     log_f = np.log(np.clip(f, _FLOOR, 1.0))
     log_not_f = np.log(np.clip(not_f, _FLOOR, 1.0))
-    # one known allele (0 or 1) paired with a cohort draw: (1 - f) L(a) + f L(a + 1)
-    one_ref = np.logaddexp(log_not_f + logl[..., 0], log_f + logl[..., 1])
-    one_alt = np.logaddexp(log_not_f + logl[..., 1], log_f + logl[..., 2])
+    one_ref = np.ascontiguousarray(np.logaddexp(log_not_f + logl[..., 0], log_f + logl[..., 1]), dtype=np.float64)
+    one_alt = np.ascontiguousarray(np.logaddexp(log_not_f + logl[..., 1], log_f + logl[..., 2]), dtype=np.float64)
     first_index, second_index = np.triu_indices(k)
+    first_index = np.ascontiguousarray(first_index, dtype=np.int64)
+    second_index = np.ascontiguousarray(second_index, dtype=np.int64)
+
+    resolved_morgans = _resolve_morgans(length, positions, genetic_map, morgans)
+    if resolved_morgans is not None and length > 1:
+        bin_starts, bin_stops = _cal_hmm_bins(resolved_morgans, max_bin_morgans)
+        if len(bin_starts) > 1:
+            penalties = _cal_edge_penalties(resolved_morgans, bin_starts, bin_stops, k)
+            first, second, panel, _, _, _, _ = _cal_assign_binned_kernel(
+                _ro_view(logl, np.float64),
+                cohort_ll,
+                one_ref,
+                one_alt,
+                _ro_view(h, np.int64),
+                bin_starts,
+                bin_stops,
+                first_index,
+                second_index,
+                penalties,
+                float(entry),
+                float(sample_tie),
+            )
+            return first, second, panel, cohort_ll
+
     scores = [np.empty((n, 0))]
     has_undet = bool((h < 0).any()) if k else False
     if k:
@@ -230,17 +929,26 @@ def assign_states(
         scores = [pair, single - entry]
     scores.append((cohort_ll.sum(axis=1) - 2.0 * entry)[:, None])
     all_scores = np.concatenate(scores, axis=1)
-    tie = float(sample_tie)
-    if tie > 0.0:
-        best = np.argmax(all_scores >= all_scores.max(axis=1, keepdims=True) - tie, axis=1)
-    else:
-        best = np.argmax(all_scores, axis=1)
+    tie = max(0.0, float(sample_tie))
     pairs = len(first_index)
+    in_band = all_scores >= all_scores.max(axis=1, keepdims=True) - tie
+    has_pair = in_band[:, :pairs].any(axis=1) if pairs else np.zeros(n, dtype=bool)
+    has_single = (~has_pair) & (in_band[:, pairs : pairs + k].any(axis=1) if k else np.zeros(n, dtype=bool))
+    has_uu = (~has_pair) & (~has_single)
+    mask_cat = np.zeros_like(in_band)
+    if pairs:
+        mask_cat[:, :pairs] = in_band[:, :pairs] & has_pair[:, None]
+    if k:
+        mask_cat[:, pairs : pairs + k] = in_band[:, pairs : pairs + k] & has_single[:, None]
+    mask_cat[:, pairs + k] = has_uu
+    n_tied = mask_cat.sum(axis=1)
+    best = np.argmax(mask_cat, axis=1)
+    untied = n_tied == 1
     first = np.full(n, k, dtype=np.int64)
     second = np.full(n, k, dtype=np.int64)
-    is_pair = best < pairs
+    is_pair = untied & (best < pairs)
     first[is_pair], second[is_pair] = first_index[best[is_pair]], second_index[best[is_pair]]
-    is_single = (best >= pairs) & (best < pairs + k)
+    is_single = untied & (best >= pairs) & (best < pairs + k)
     first[is_single] = best[is_single] - pairs
     extended = np.vstack([h, np.full((1, length), -1, dtype=np.int64)])
     panel = cohort_ll.copy()
@@ -266,13 +974,51 @@ def assign_states(
         panel[is_single] = np.where(
             allele == 0, one_ref[is_single], np.where(allele == 1, one_alt[is_single], cohort_ll[is_single])
         )
+    tied_samples = np.flatnonzero(n_tied > 1)
+    if len(tied_samples):
+        sites_idx = np.arange(length)[None, :]
+        for s in tied_samples:
+            t_states = np.flatnonzero(mask_cat[s])
+            if t_states[0] < pairs:
+                ia = first_index[t_states]
+                ib = second_index[t_states]
+                m0 = int(ia[0])
+                m1 = int(ib[0])
+                for idx in range(1, len(t_states)):
+                    m0, m1 = _cal_meet_pairs(m0, m1, int(ia[idx]), int(ib[idx]), k)
+                ha_t, hb_t = h[ia], h[ib]
+                if not has_undet:
+                    em_t = logl[s][sites_idx, ha_t + hb_t]
+                else:
+                    both_k = (ha_t >= 0) & (hb_t >= 0)
+                    one_k = (ha_t >= 0) ^ (hb_t >= 0)
+                    em_t = np.broadcast_to(cohort_ll[s], (len(t_states), length)).copy()
+                    if both_k.any():
+                        vals = logl[s][sites_idx, np.where(both_k, ha_t + hb_t, 0)]
+                        em_t = np.where(both_k, vals, em_t)
+                    if one_k.any():
+                        ka = np.where(ha_t >= 0, ha_t, hb_t)
+                        em_t = np.where(one_k, np.where(ka == 0, one_ref[s][None, :], one_alt[s][None, :]), em_t)
+            else:
+                r_idx = t_states - pairs
+                m0 = int(r_idx[0])
+                m1 = k
+                for idx in range(1, len(t_states)):
+                    m0, m1 = _cal_meet_pairs(m0, m1, int(r_idx[idx]), k, k)
+                hr_t = h[r_idx]
+                em_t = np.where(
+                    hr_t == 0, one_ref[s][None, :], np.where(hr_t == 1, one_alt[s][None, :], cohort_ll[s][None, :])
+                )
+            first[s] = m0
+            second[s] = m1
+            if length:
+                m_t = em_t.max(axis=0)
+                panel[s] = m_t + np.log(np.exp(em_t - m_t[None, :]).mean(axis=0))
     return first, second, panel, cohort_ll
 
 
 def _carriers(first: NDArray[np.int64], second: NDArray[np.int64], k: int):
-    """(founder, sample, partner) int64 arrays of every carrier of a panel row, founder-major: a homozygous state
-    a = b < K is one carrier with partner a, a heterozygous pair two carriers, a row with an unexplained copy one
-    carrier with partner K."""
+    """(founder, sample, partner) int64 arrays of every carrier of a panel row, founder-major."""
     samples = np.arange(len(first), dtype=np.int64)
     known_first = first < k
     known_second = (second < k) & (second != first)
@@ -296,31 +1042,88 @@ def block_terms(
     unknown_mass: float,
     cell_tie: float,
     sample_tie: float = _SAMPLE_TIE,
+    *,
+    positions: NDArray | None = None,
+    genetic_map=None,
+    morgans: NDArray | None = None,
+    max_bin_morgans: float = _DEFAULT_MAX_BIN_MORGANS,
 ) -> BlockTerms:
     """One block's held-out carrier histogram, site log-likelihood ratios and site frequencies.
 
-    likelihoods: float64[N, L, 3] genotype likelihoods at the panel's kept sites, as discovery reads them (mixed with
-    the run's outlier rate and allele misread); observed: bool[N, L]; cohort: float64[N, L, 2] each cell's
-    leave-one-out cohort homozygote shares; alt_probability: float[K, L] the panel's stored P(ALT) at its kept sites;
-    unknown_mass: the contig's unexplained-copy mass; cell_tie: the release kernel's cell tie (a carrier with |d| or
-    rest |E_-n| at most this is uninformative, core.ties.BlockQuanta.cell); sample_tie: state-assignment tie quantum
-    (default BlockQuanta.floors().sample). A carrier's ratio d = log L(ALT) - log L(REF) holds the partner's allele
-    fixed (a homozygous state compares the two homozygotes; an unexplained or undetermined partner draws its allele
-    from the cell's cohort frequency), as the release kernel's carrier contributions do; each carrier counts once."""
+    When ``morgans`` (or ``positions`` + ``genetic_map``) spans multiple Option 4B Morgan HMM bins,
+    uses switch-aware per-bin Viterbi assignments so wide blocks with internal crossovers do not
+    corrupt held-out carrier calibration. Otherwise runs whole-block assignment unchanged.
+    """
     lik = np.array(likelihoods, dtype=np.float64)
-    observed = np.asarray(observed, dtype=bool)
-    cohort = np.asarray(cohort, dtype=np.float64)
+    observed = np.ascontiguousarray(observed, dtype=bool)
+    cohort = np.ascontiguousarray(cohort, dtype=np.float64)
     lik[~observed] = 1.0 / 3.0
     f_all, not_f_all = _allele_frequencies(cohort)
     frequency = np.ascontiguousarray(np.mean(f_all, axis=0))
     n_e, n_d = len(CALIBRATION_EVIDENCE_EDGES) - 1, len(CALIBRATION_TERM_EDGES) - 1
     rows, informative = map_rows(alt_probability)
-    rows = rows[informative]
+    rows = np.ascontiguousarray(rows[informative], dtype=np.int64)
     k = rows.shape[0]
-    logl = np.log(np.clip(lik, _FLOOR, None))
-    first, second, panel, cohort_ll = assign_states(
-        logl, cohort, rows, unknown_entry_cost(k, unknown_mass), sample_tie=sample_tie
-    )
+    length = lik.shape[1]
+    logl = np.ascontiguousarray(np.log(np.clip(lik, _FLOOR, None)), dtype=np.float64)
+    entry = unknown_entry_cost(k, unknown_mass)
+
+    resolved_morgans = _resolve_morgans(length, positions, genetic_map, morgans)
+    if resolved_morgans is not None and length > 1:
+        bin_starts, bin_stops = _cal_hmm_bins(resolved_morgans, max_bin_morgans)
+        if len(bin_starts) > 1:
+            q0, q2 = cohort[..., 0], cohort[..., 1]
+            q1 = np.clip(1.0 - (q0 + q2), 0.0, 1.0)
+            e0, e1, e2 = np.exp(logl[..., 0]), np.exp(logl[..., 1]), np.exp(logl[..., 2])
+            cohort_ll = np.ascontiguousarray(
+                np.log(np.clip((q0 * e0 + q2 * e2) + q1 * e1, _FLOOR, None)), dtype=np.float64
+            )
+            log_f = np.log(np.clip(f_all, _FLOOR, 1.0))
+            log_not_f = np.log(np.clip(not_f_all, _FLOOR, 1.0))
+            one_ref = np.ascontiguousarray(
+                np.logaddexp(log_not_f + logl[..., 0], log_f + logl[..., 1]), dtype=np.float64
+            )
+            one_alt = np.ascontiguousarray(
+                np.logaddexp(log_not_f + logl[..., 1], log_f + logl[..., 2]), dtype=np.float64
+            )
+            first_idx, second_idx = np.triu_indices(k)
+            first_idx = np.ascontiguousarray(first_idx, dtype=np.int64)
+            second_idx = np.ascontiguousarray(second_idx, dtype=np.int64)
+            penalties = _cal_edge_penalties(resolved_morgans, bin_starts, bin_stops, k)
+            _, _, panel, _, _, car_a, car_b = _cal_assign_binned_kernel(
+                _ro_view(logl, np.float64),
+                cohort_ll,
+                one_ref,
+                one_alt,
+                _ro_view(rows, np.int64),
+                bin_starts,
+                bin_stops,
+                first_idx,
+                second_idx,
+                penalties,
+                float(entry),
+                float(sample_tie),
+            )
+            site_llr = np.where(observed, cohort_ll - panel, 0.0).sum(axis=0)
+            ev_edges = _ro_view(CALIBRATION_EVIDENCE_EDGES, np.float64)
+            tm_edges = _ro_view(CALIBRATION_TERM_EDGES, np.float64)
+            heldout = _cal_heldout_binned_kernel(
+                logl,
+                _ro_view(observed, np.bool_),
+                one_ref,
+                one_alt,
+                rows,
+                bin_starts,
+                bin_stops,
+                car_a,
+                car_b,
+                float(cell_tie),
+                ev_edges,
+                tm_edges,
+            )
+            return BlockTerms(heldout, np.ascontiguousarray(site_llr), frequency)
+
+    first, second, panel, cohort_ll = assign_states(logl, cohort, rows, entry, sample_tie=sample_tie)
     site_llr = np.where(observed, cohort_ll - panel, 0.0).sum(axis=0)
     heldout = np.zeros((n_e, n_d))
     founder, sample, partner = _carriers(first, second, k)
@@ -331,7 +1134,6 @@ def block_terms(
         own = partner == founder
         partner_allele = np.vstack([rows, np.full((1, rows.shape[1]), -1, dtype=np.int64)])[partner]  # m x L
         unknown_partner = (~own[:, None]) & ((partner >= k)[:, None] | (partner_allele < 0))
-        # REF and ALT likelihoods of the carrier's founder allele, the partner's allele fixed
         ref = np.where(partner_allele == 0, g[..., 0], g[..., 1])
         alt = np.where(partner_allele == 0, g[..., 1], g[..., 2])
         ref = np.where(unknown_partner, not_f * g[..., 0] + f * g[..., 1], ref)
@@ -352,8 +1154,7 @@ def block_terms(
 
 
 def pooled_terms(terms: Iterable[BlockTerms]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """(heldout float64[nE, nD] summed, site_llr float64[sum L] concatenated) over blocks: what fit_calibration
-    reads for a set of panels."""
+    """(heldout float64[nE, nD] summed, site_llr float64[sum L] concatenated) over blocks."""
     n_e, n_d = len(CALIBRATION_EVIDENCE_EDGES) - 1, len(CALIBRATION_TERM_EDGES) - 1
     heldout = np.zeros((n_e, n_d))
     llr = []
@@ -381,12 +1182,7 @@ def _failure_rate(site_llr: NDArray[np.float64]) -> float:
 
 
 def _solve_profile_mle(counts_row: NDArray[np.float64], u_hi: float = CALIBRATION_LOGIT_MAX) -> float:
-    """Exact continuous maximiser u in [0, u_hi] of sum_j c_j [-logaddexp(0, u) + logaddexp(0, u + a_j)].
-
-    The profile is strictly concave in h = 1 / (1 + e^-u), so the scaled derivative
-    g(u) = (1 + e^u) L'(u) = h dL/dh = sum_j c_j expm1(a_j) / (e^(a_j) + e^-u) is cancellation-free across the term
-    bin centres and shares the exact sign of dL/dh everywhere (positive below the unique optimum, negative above it).
-    Bisection converges to within u_hi / 2^_PAVA_BISECTION_STEPS (< 1e-14 nats)."""
+    """Exact continuous maximiser u in [0, u_hi] of sum_j c_j [-logaddexp(0, u) + logaddexp(0, u + a_j)]."""
     nz = counts_row > 0.0
     if not nz.any():
         return 0.0
@@ -408,18 +1204,13 @@ def _solve_profile_mle(counts_row: NDArray[np.float64], u_hi: float = CALIBRATIO
 
 
 def fit_calibration(heldout: NDArray[np.float64], site_llr: NDArray[np.float64]) -> CalibrationFit:
-    """The confidence map from a held-out carrier histogram and the failed-site share from site log-likelihood
-    ratios (module docstring). Each |E_-n| bin with carriers has the log-likelihood profile sum count [-logaddexp(0, u)
-    + logaddexp(0, u + a)] over continuous logit h = u in [0, CALIBRATION_LOGIT_MAX], at the aligned bins' centres; the
-    map is the exact continuous isotonic maximum-likelihood fit (pool-adjacent-violators re-maximising each pooled
-    block's summed profile by bisection on its derivative), and an empty bin takes the value of the nearest fitted bin
-    below it (above it for bins below the first fitted one)."""
+    """The confidence map from a held-out carrier histogram and the failed-site share from site log-likelihood ratios."""
     counts = np.asarray(heldout, dtype=np.float64)
     weights = counts.sum(axis=1)
     fitted = weights > 0
     if not fitted.any():
         return CalibrationFit(np.zeros(0), _failure_rate(site_llr), 0.0, int(np.size(site_llr)), 0)
-    blocks: list[tuple[NDArray[np.float64], float, int]] = []  # (summed counts, exact logit MLE, bins)
+    blocks: list[tuple[NDArray[np.float64], float, int]] = []
     for row in counts[fitted]:
         blocks.append((row, _solve_profile_mle(row), 1))
         while len(blocks) > 1 and blocks[-2][1] > blocks[-1][1]:
@@ -433,21 +1224,15 @@ def fit_calibration(heldout: NDArray[np.float64], site_llr: NDArray[np.float64])
         if np.isnan(values[index]):
             values[index] = last
         last = values[index]
-    return CalibrationFit(values, _failure_rate(site_llr), float(weights.sum()), int(np.size(site_llr)),
-                          int(fitted.sum()))
+    return CalibrationFit(
+        values, _failure_rate(site_llr), float(weights.sum()), int(np.size(site_llr)), int(fitted.sum())
+    )
 
 
 def calibrate(
     alt_probability: NDArray, site_llr: NDArray, site_frequency: NDArray, fit: CalibrationFit
 ) -> NDArray[np.float64]:
-    """float64[K, L_kept]: the calibrated P(ALT) of a panel's kept cells.
-
-    alt_probability: float[K, L_kept] stored P(ALT); site_llr, site_frequency: float64[L_kept] from block_terms;
-    fit: the panels' CalibrationFit. P_map = the bin's h for the MAP allele (P > 1/2: h; P < 1/2: 1 - h; P = 1/2 stays
-    1/2), read at the swap-symmetric tail magnitude |logit P| = log(1 - q) - log(q) with q = min(P, 1 - P), or the
-    stored P without a map. With failed-site posterior phi, the cohort mixture mixed = (1 - phi) P_map + phi f is
-    clipped to [1/2, P_map] when P_map > 1/2, [P_map, 1/2] when P_map < 1/2, and 1/2 when P_map = 1/2, eliminating
-    polarity flips and failed-site confidence inflation while remaining strictly REF/ALT swap-equivariant."""
+    """float64[K, L_kept]: the calibrated P(ALT) of a panel's kept cells."""
     p = np.asarray(alt_probability, dtype=np.float64)
     if fit.map_logit.size:
         q = np.clip(np.minimum(p, 1.0 - p), 0.0, 0.5)
@@ -476,8 +1261,7 @@ def calibrate(
 
 
 def calibrate_rows(alt_probability: NDArray, kept: NDArray, terms: BlockTerms, fit: CalibrationFit) -> NDArray:
-    """float64[K, L]: a panel's P(ALT) on its full block axis with the kept cells calibrated (``calibrate``) and the
-    other cells unchanged. alt_probability float[K, L]; kept bool[L]; terms the block's BlockTerms."""
+    """float64[K, L]: a panel's P(ALT) on its full block axis with the kept cells calibrated."""
     result = np.array(alt_probability, dtype=np.float64)
     kept = np.asarray(kept, dtype=bool)
     if result.shape[0] and kept.any():

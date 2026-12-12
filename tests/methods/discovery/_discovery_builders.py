@@ -173,22 +173,65 @@ def unknown_copies(k):
     return np.array([(a == k) + (b == k) for a, b in states(k)], dtype=float)
 
 
+def _k_from_n_states(n_states: int) -> int:
+    k = 0
+    while k * (k + 1) // 2 + k + 1 < n_states:
+        k += 1
+    assert k * (k + 1) // 2 + k + 1 == n_states
+    return k
+
+
+def _transition_cost_matrix(k: int, switch_penalty: float, unknown_entry_val: float) -> np.ndarray:
+    """Exact O(S^2) 1+2-homologue transition penalty matrix T[from, to] = d(u, v) * c1 + u * max(0, unk(v) - unk(u))."""
+    every = states(k)
+    n_s = len(every)
+    unk = np.array([(a == k) + (b == k) for a, b in every], dtype=np.int64)
+    cost = np.empty((n_s, n_s), dtype=np.float64)
+    for u, (a0, a1) in enumerate(every):
+        for v, (b0, b1) in enumerate(every):
+            if a0 == b0 and a1 == b1:
+                dist = 0
+            elif a0 == b0 or a0 == b1 or a1 == b0 or a1 == b1:
+                dist = 1
+            else:
+                dist = 2
+            add_unk = max(0, int(unk[v] - unk[u]))
+            cost[u, v] = dist * float(switch_penalty) + float(unknown_entry_val) * add_unk
+    return cost
+
+
+def switching_viterbi_fb(binned_emissions, switch_penalty, unknown_entry_val=0.0):
+    """Exact brute-force O(N * B * S^2) forward-backward max-marginal Viterbi for 1+2-homologue switches.
+
+    Returns ``(marginals float64[N, S, B], best_cost float64[N])``.
+    """
+    n, n_s, n_bins = binned_emissions.shape
+    k = _k_from_n_states(n_s)
+    unk = unknown_copies(k)
+    trans = _transition_cost_matrix(k, switch_penalty, unknown_entry_val)
+    alpha = np.empty((n, n_s, n_bins), dtype=np.float64)
+    alpha[:, :, 0] = binned_emissions[:, :, 0] - (float(unknown_entry_val) * unk)[None, :]
+    for b in range(1, n_bins):
+        alpha[:, :, b] = (alpha[:, :, b - 1, None] - trans[None, :, :]).max(axis=1) + binned_emissions[:, :, b]
+    beta = np.zeros((n, n_s, n_bins), dtype=np.float64)
+    for b in range(n_bins - 2, -1, -1):
+        g = beta[:, :, b + 1] + binned_emissions[:, :, b + 1]
+        beta[:, :, b] = (g[:, None, :] - trans[None, :, :]).max(axis=2)
+    marginals = alpha + beta
+    return marginals, -alpha[:, :, -1].max(axis=1)
+
+
 def switching_viterbi_cost(binned_emissions, switch_penalty, entry=None):
-    """float64[N]: minus the best path log likelihood over bins, a state switch costing switch_penalty. ``entry``
-    float64[S]: what a state pays besides, where it begins (the first bin or a switch into it): the prior odds of its
-    unknown copies against rows (e u for u unknown copies at odds e per copy); None = nothing. At a switch a state
-    pays only the entry of the unknown copies it holds beyond its source's (an unknown copy that continues through a
-    change of the other copy pays nothing again): e max(0, u[to] - u[from]), by a plain maximum over every source
-    state; a credit when e < 0 (w > 1 / (k + 1))."""
-    entry = np.zeros(binned_emissions.shape[1]) if entry is None else np.asarray(entry, dtype=float)
-    alpha = binned_emissions[:, :, 0] - entry[None, :]
-    step = entry[None, :] - entry[:, None]  # [from, to]: e (u[to] - u[from])
-    # e max(0, u[to] - u[from]): the positive part of the step at e >= 0, its negative part at e < 0
-    extra = np.maximum(step, 0.0) if entry.min() >= 0.0 else np.minimum(step, 0.0)
-    for b in range(1, binned_emissions.shape[2]):
-        enter = (alpha[:, :, None] - extra[None, :, :]).max(axis=1) - switch_penalty
-        alpha = np.maximum(alpha, enter) + binned_emissions[:, :, b]
-    return -alpha.max(axis=1)
+    """float64[N]: minus the best 1+2-homologue switching path log likelihood over bins."""
+    n_s = binned_emissions.shape[1]
+    k = _k_from_n_states(n_s)
+    if entry is None:
+        u_val = 0.0
+    else:
+        arr = np.asarray(entry, dtype=float)
+        u_val = float(arr[-1]) / 2.0 if arr.ndim == 1 else float(arr)
+    _, cost = switching_viterbi_fb(binned_emissions, switch_penalty, u_val)
+    return cost
 
 
 def multiset_meet(pairs, k):
@@ -202,32 +245,61 @@ def multiset_meet(pairs, k):
     return tuple(sorted(copies + [k] * (2 - len(copies))))
 
 
-def ref_assign(likelihoods, observed, haplotypes, cohort, snps_per_bin, switch_penalty, tie, unknown_entry=0.0):
-    """(assignments int64[N,2], per-sample cost float64[N], unknown slots int64[N], mask uint8[N,S], state cost).
-    ``unknown_entry``: nats a state pays per unknown copy where it begins (FixedKWorkspace.unknown_entry)."""
+def ref_assign(
+    likelihoods, observed, haplotypes, cohort, snps_per_bin, switch_penalty, tie, unknown_entry=0.0, *, with_bins=False
+):
+    """Switch-aware brute-force reference A-step matching exact 1+2-homologue max-marginal Viterbi."""
     k = len(haplotypes)
     every = states(k)
     n_pairs = k * (k + 1) // 2
     emissions = site_log_emissions(likelihoods, observed, haplotypes, cohort)
+    edges = bins_of(emissions.shape[-1], snps_per_bin)
+    per_bin = np.stack([emissions[..., start:stop].sum(axis=-1) for start, stop in edges], axis=-1)
+    marginals, per_sample = switching_viterbi_fb(per_bin, switch_penalty, unknown_entry)
+    n = len(likelihoods)
+    n_bins = len(edges)
     entry = float(unknown_entry) * unknown_copies(k)
     state_cost = -emissions.sum(axis=2) + entry[None, :]
-    per_sample = switching_viterbi_cost(binned(emissions, snps_per_bin), switch_penalty, entry)
-    n = len(likelihoods)
     assignments = np.full((n, 2), k, dtype=np.int64)
     slots = np.full(n, 2, dtype=np.int64)
     mask = np.zeros((n, len(every)), dtype=np.uint8)
+    bin_masks = np.zeros((n, n_bins, len(every)), dtype=np.uint8)
     for s in range(n):
         if not observed[s].any():
+            per_sample[s] = 0.0
             mask[s, -1] = 1
+            bin_masks[s, :, -1] = 1
             continue
-        threshold = state_cost[s].min() + tie
-        for category, (lo, hi) in enumerate(((0, n_pairs), (n_pairs, n_pairs + k), (n_pairs + k, len(every)))):
-            members = [index for index in range(lo, hi) if state_cost[s, index] <= threshold]
-            if members:
-                assignments[s] = multiset_meet([every[index] for index in members], k)
-                slots[s] = category
-                mask[s, members] = 1
-                break
+        thr = per_sample[s] + tie
+        obs_tot = 0
+        obs_unk = 0.0
+        seg_list = []  # (bstart, bstop, a0, a1, cat, members_tuple)
+        for b, (lo_site, hi_site) in enumerate(edges):
+            bin_cost = -marginals[s, :, b]
+            nb_obs = int(observed[s, lo_site:hi_site].sum())
+            obs_tot += nb_obs
+            for category, (lo, hi) in enumerate(((0, n_pairs), (n_pairs, n_pairs + k), (n_pairs + k, len(every)))):
+                members = tuple(index for index in range(lo, hi) if bin_cost[index] <= thr)
+                if members:
+                    a0, a1 = multiset_meet([every[index] for index in members], k)
+                    bin_masks[s, b, list(members)] = 1
+                    obs_unk += float(nb_obs) * float(category)
+                    if seg_list and seg_list[-1][2:] == (a0, a1, category, members):
+                        prev = seg_list[-1]
+                        seg_list[-1] = (prev[0], b + 1, a0, a1, category, members)
+                    else:
+                        seg_list.append((b, b + 1, a0, a1, category, members))
+                    break
+        best_seg = max(
+            seg_list,
+            key=lambda seg: sum(int(observed[s, edges[bb][0] : edges[bb][1]].sum()) for bb in range(seg[0], seg[1])),
+        )
+        assignments[s] = (best_seg[2], best_seg[3])
+        mask[s, list(best_seg[5])] = 1
+        u_f = obs_unk / float(obs_tot) if obs_tot > 0 else 0.0
+        slots[s] = int(math.floor(u_f + 0.5))
+    if with_bins:
+        return assignments, per_sample, slots, mask, state_cost, edges, bin_masks
     return assignments, per_sample, slots, mask, state_cost
 
 
@@ -289,24 +361,78 @@ def ref_update(likelihoods, observed, haplotypes, mask, cohort, tie, schedule_re
     return rows, changes
 
 
+def ref_update_binned(likelihoods, observed, haplotypes, edges, bin_masks, cohort, tie, schedule_reverse=False):
+    """One bin-aware Gauss-Seidel H sweep matching H4 site-weighted usage and per-bin tie masks."""
+    k, length = haplotypes.shape
+    every = states(k)
+    genotype, unknown = update_costs(likelihoods, observed, cohort)
+    rows = haplotypes.copy()
+    n = len(likelihoods)
+    usage = [0.0] * k
+    for f in range(k):
+        u_terms = []
+        for s in range(n):
+            if not observed[s].any():
+                continue
+            for b, (lo, hi) in enumerate(edges):
+                members = [every[idx] for idx in np.flatnonzero(bin_masks[s, b])]
+                w_sites = hi - lo
+                copies = sum((a == f) + (c == f) for a, c in members)
+                if copies:
+                    u_terms.append(float(copies * w_sites) / float(len(members)))
+        usage[f] = math.fsum(u_terms)
+    order = sorted((f for f in range(k) if usage[f] > 0), key=lambda f: (-usage[f], -f if schedule_reverse else f))
+    changes = 0
+    for founder in order:
+        for b, (lo, hi) in enumerate(edges):
+            for site in range(lo, hi):
+                terms0, terms1 = [], []
+                for s in range(n):
+                    if not observed[s].any():
+                        continue
+                    members = [every[idx] for idx in np.flatnonzero(bin_masks[s, b])]
+                    touching = [pair for pair in members if founder in pair]
+                    if not touching:
+                        continue
+                    h = sum(a == c == founder for a, c in touching)
+                    u = sum(c == k for a, c in touching)
+                    partners = [c if a == founder else a for a, c in touching if a != c and c != k]
+                    c1 = sum(int(rows[j, site]) for j in partners)
+                    c0 = len(partners) - c1
+                    g0, g1, g2 = genotype[s, site]
+                    u0, u1 = unknown[s, site]
+                    terms0.append(((h + c0) * g0 + c1 * g1 + u * u0) / len(members))
+                    terms1.append((c0 * g1 + (h + c1) * g2 + u * u1) / len(members))
+                nll0, nll1 = math.fsum(terms0), math.fsum(terms1)
+                current = rows[founder, site]
+                value = current if abs(nll0 - nll1) < tie else int(nll1 < nll0)
+                changes += int(value != current)
+                rows[founder, site] = value
+    return rows, changes
+
+
 def ref_fit(likelihoods, observed, start, model, quanta, limit, schedule_reverse=False, mass=None):
-    """The fixed-K trajectory H0 -> H(A(H0)) -> ... : stop at a fixed point, at a repeated state (returning the
-    cycle's lowest-NLL state, earlier visits winning NLL ties within the nll quantum) or after ``limit`` H steps.
-    ``mass``: the unexplained copy's mass (None: discovery's start 1 / (2N), as prepare_workspace).
-    Returns (rows, assignments, per-sample cost, unknown slots, nll, status in {"fixed_point", "cycle", "limit"})."""
+    """The fixed-K trajectory H0 -> H(A(H0)) -> ... using exact bin-aware H4 reference A and H steps."""
     rows = np.array(start, dtype=np.int64)
     mass = start_copy_mass(len(likelihoods)) if mass is None else float(mass)
     visited, history = {}, []
     completed = 0
     while True:
-        assignments, cost, slots, mask, _ = ref_assign(
-            likelihoods, observed, rows, None, model.snps_per_bin,
-            PATH_DIVISOR * switch_cost(BIN_RESET, len(rows) + 1), quanta.sample, unknown_entry(mass, len(rows)),
+        assignments, cost, slots, mask, _, edges, bin_masks = ref_assign(
+            likelihoods,
+            observed,
+            rows,
+            None,
+            model.snps_per_bin,
+            PATH_DIVISOR * switch_cost(BIN_RESET, len(rows) + 1),
+            quanta.sample,
+            unknown_entry(mass, len(rows)),
+            with_bins=True,
         )
         nll = math.fsum(cost.tolist())
         key = rows.tobytes()
         if key in visited:
-            cycle = history[visited[key]:]
+            cycle = history[visited[key] :]
             best = cycle[0]
             for candidate in cycle[1:]:
                 if candidate[4] < best[4] - quanta.nll:
@@ -316,8 +442,8 @@ def ref_fit(likelihoods, observed, start, model, quanta, limit, schedule_reverse
         history.append((rows.copy(), assignments, cost, slots, nll))
         if completed >= limit:
             return rows, assignments, cost, slots, nll, "limit"
-        following, changes = ref_update(
-            likelihoods, observed, rows, mask, None, quanta.h_step, schedule_reverse
+        following, changes = ref_update_binned(
+            likelihoods, observed, rows, edges, bin_masks, None, quanta.h_step, schedule_reverse
         )
         completed += 1
         if changes == 0:

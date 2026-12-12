@@ -5,9 +5,15 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
-from haplotype_reconstruction.science.evidence.read_model.calibrate import block_scores, histograms
+from haplotype_reconstruction.science.evidence.read_model.calibrate import (
+    _fold_assignment,
+    block_scores,
+    calibrate,
+    histograms,
+)
 from haplotype_reconstruction.science.evidence.read_model.fit import fixed_model, log_predictive
 from haplotype_reconstruction.science.evidence.read_model.parameters import ReadModelParameters
+from tests.methods.evidence import _builders as eb
 
 pytestmark = pytest.mark.method_unit("ec17")
 
@@ -93,3 +99,87 @@ def test_held_out_stretch_scores_sum_the_predictive_table(rng):
     # sums of a few hundred log-probabilities: 1e-10 relative is far above reordering error
     assert_allclose(scores[:, 0], expected, rtol=1e-10)
     assert_array_equal(exposure, cells)
+
+
+def test_short_contig_under_two_fold_windows_splits_symmetrically_and_calibrates():
+    """A < 2 Mb contig at default fold_window_bp = 1 Mb splits into palindromic H | T | T | H quarters
+    instead of falling back silently to fixed_error = 0.02, preserves chromosome-mirror and translation
+    symmetry, and recovers the planted read error cleanly."""
+    rng = np.random.default_rng(44017)
+    n_samples, n_sites = 8, 1_200
+    # Strictly inside [100_000, 1_600_000] (< 2 Mb): standard (pos // 1_000_000) % 4 is in {0, 1} only.
+    _, counts, _ = eb.simulate_counts(rng, n_samples, n_sites, depth=12.0, error=0.008, balance=0.47)
+    positions = np.linspace(100_000, 1_600_000, n_sites, dtype=np.int64)
+    config = ReadModelParameters()  # default fold_window_bp = 1_000_000
+
+    train_mask, stretch = _fold_assignment(positions, config)
+    assert train_mask.any() and (~train_mask).any()
+    assert set(np.unique(stretch[~train_mask]).tolist()) == {0, 1}
+    # Equal-span outer held-out quarters [0, 1/4) and (3/4, 1], central training half [1/4, 3/4].
+    assert abs(int(train_mask.sum()) - n_sites // 2) <= 2
+
+    # Full calibration succeeds (does not fall back to 0.02) and recovers planted error ~0.008.
+    model, decision = calibrate(counts, positions, config)
+    assert model is not None and decision.applied and decision.fallback_reason is None
+    assert decision.fold_observations[0] > 0 and decision.fold_observations[1] > 0
+    err, het = model.error_and_heterozygote()
+    assert_allclose(np.mean(err), 0.008, rtol=0.0, atol=0.002)
+    assert_allclose(np.mean(het), 0.47, rtol=0.0, atol=0.02)
+    # Two physically separated held-out stretches give a finite standard error in comparisons.
+    assert decision.comparisons and all(step.blocks == 2 for step in decision.comparisons)
+
+    # Shifting the whole < 2 Mb contig into folds 2/3 ([2.1 Mb, 3.6 Mb]) yields identical folds and fit.
+    shifted = positions + 2_000_000
+    train_sh, stretch_sh = _fold_assignment(shifted, config)
+    assert_array_equal(train_sh, train_mask)
+    assert_array_equal(stretch_sh, stretch)
+    h_orig = histograms(counts, positions, config)
+    h_sh = histograms(counts, shifted, config)
+    assert_array_equal(h_sh[0], h_orig[0])
+    assert_array_equal(h_sh[1], h_orig[1])
+
+    # Exact chromosome-mirror symmetry: p' = P - p, counts' = counts[:, ::-1, :].
+    mirror_p = 2_000_000 - positions[::-1]
+    mirror_counts = np.ascontiguousarray(counts[:, ::-1, :])
+    train_m, stretch_m = _fold_assignment(mirror_p, config)
+    assert_array_equal(train_m, train_mask[::-1])
+    # Stretch 0 and stretch 1 swap cleanly under mirroring.
+    assert_array_equal(stretch_m[~train_m], 1 - stretch[~train_mask][::-1])
+    h_m = histograms(mirror_counts, mirror_p, config)
+    assert_array_equal(h_m[0], h_orig[0])
+    assert_array_equal(h_m[1], h_orig[1])
+    model_m, dec_m = calibrate(mirror_counts, mirror_p, config)
+    assert model_m is not None and dec_m.applied and dec_m.selected == decision.selected
+    assert dec_m.fold_observations == decision.fold_observations
+    assert_allclose(model_m.error_logit, model.error_logit, rtol=1e-9, atol=1e-10)
+    assert_allclose(model_m.balance_logit, model.balance_logit, rtol=1e-9, atol=1e-10)
+
+    # Exact 0/1 REF/ALT swap invariance on the short contig.
+    swapped_counts = np.ascontiguousarray(counts[..., ::-1])
+    model_sw, dec_sw = calibrate(swapped_counts, positions, config, search_alleles_reversed=True)
+    assert model_sw is not None and dec_sw.applied and dec_sw.selected == decision.selected
+    assert dec_sw.fold_observations == decision.fold_observations
+    assert_allclose(model_sw.error_logit, model.error_logit, rtol=1e-9, atol=1e-10)
+    assert_allclose(model_sw.balance_logit, -model.balance_logit, rtol=1e-9, atol=1e-10)
+
+
+def test_short_contig_interior_gap_uses_symmetric_rank_quarters():
+    """When an interior physical gap leaves the central half empty on a short contig, symmetric rank
+    quarters still yield non-empty train and two held-out stretches while keeping mirror symmetry."""
+    config = ReadModelParameters(fold_window_bp=1_000_000)
+    # 8 sites clustered near the two ends of a 1 Mb contig (empty [250 kb, 750 kb] middle).
+    positions = np.array([10_000, 20_000, 30_000, 40_000, 960_000, 970_000, 980_000, 990_000], dtype=np.int64)
+    train_mask, stretch = _fold_assignment(positions, config)
+    assert_array_equal(train_mask, [False, False, True, True, True, True, False, False])
+    assert_array_equal(stretch[~train_mask], [0, 0, 1, 1])
+
+    mirror = 1_000_000 - positions[::-1]
+    train_m, stretch_m = _fold_assignment(mirror, config)
+    assert_array_equal(train_m, train_mask[::-1])
+    assert_array_equal(stretch_m[~train_m], 1 - stretch[~train_mask][::-1])
+
+    # Standard mode is preserved verbatim whenever standard folds already span both train and held-out.
+    straddle = np.array([1_500_000, 1_800_000, 2_100_000, 2_400_000], dtype=np.int64)
+    train_s, stretch_s = _fold_assignment(straddle, config)
+    assert_array_equal(train_s, [True, True, False, False])
+    assert_array_equal(stretch_s, [-1, -1, 0, 0])

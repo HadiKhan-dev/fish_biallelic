@@ -227,33 +227,46 @@ def painting_mixed(gl, selected, laws, observed, epsilon, allele_misread, bin_st
                            _frozen(bin_starts, np.int64))
 
 
-def _divisors(counts, correlation, bins_per_reference_window):
-    """float64[N, B]: 1 + (n - 1) r with n each bin's reference-window total of the informative counts [N, B]."""
-    group = int(bins_per_reference_window)
-    window = np.add.reduceat(counts, np.arange(0, counts.shape[1], group), axis=1)
-    counts = np.repeat(window, group, axis=1)[:, : counts.shape[1]]
-    return 1.0 + np.maximum(counts - 1, 0) * float(correlation)
+def _divisors(counts, correlation, window_index):
+    """float64[N, B]: 1 + (n - 1) r with n each bin's reference-window total of the informative counts [N, B]
+    grouped by ``window_index`` int64[B]."""
+    n_bins = counts.shape[1]
+    if n_bins == 0:
+        return np.ones((counts.shape[0], 0), dtype=np.float64)
+    w_idx = np.asarray(window_index, dtype=np.int64)
+    if w_idx.ndim != 1 or len(w_idx) != n_bins:
+        raise ValueError(f"window_index must have shape ({n_bins},); got {w_idx.shape}")
+    if n_bins > 1 and np.any(w_idx[1:] < w_idx[:-1]):
+        raise ValueError("window_index must be non-decreasing")
+    w_starts = np.r_[0, np.flatnonzero(w_idx[1:] != w_idx[:-1]) + 1]
+    window = np.add.reduceat(counts, w_starts, axis=1)
+    lengths = np.diff(np.r_[w_starts, n_bins])
+    local_w = np.repeat(np.arange(len(w_starts), dtype=np.int64), lengths)
+    return 1.0 + np.maximum(window[:, local_w] - 1, 0) * float(correlation)
 
 
-def design_effects(mixed, observed, bin_starts, correlation, bins_per_reference_window):
+def design_effects(mixed, observed, bin_starts, correlation, window_index):
     """float64[N, B]: 1 + (n - 1) r per sample and bin, n the informative selected sites (observed, mixed-likelihood
-    spread above INFORMATIVE_SPREAD) of the bin's reference window (painting.emissions.design_effect)."""
+    spread above INFORMATIVE_SPREAD) of the bin's reference window (``window_index`` int64[B];
+    painting.emissions.design_effect)."""
+    starts = np.asarray(bin_starts, dtype=np.int64)
+    if len(starts) == 0:
+        return np.ones((mixed.shape[0], 0), dtype=np.float64)
     spread = mixed.max(axis=2) - mixed.min(axis=2)
     informative = np.asarray(observed, dtype=bool) & (spread > INFORMATIVE_SPREAD)
-    counts = np.add.reduceat(informative.astype(np.int64), np.asarray(bin_starts, dtype=np.int64), axis=1)
-    return _divisors(counts, correlation, bins_per_reference_window)
+    counts = np.add.reduceat(informative.astype(np.int64), starts, axis=1)
+    return _divisors(counts, correlation, window_index)
 
 
 def held_out_pair_masses(component, pair_states, pair_masses, mixed, observed, released, *, emission_log_floor,
-                         bins_per_reference_window, divisor=None):
+                         divisor=None):
     """float64[n, L_s]: the held-out mass of the pair ``released`` (held_out_masses' first plane)."""
     return held_out_masses(component, pair_states, pair_masses, mixed, observed, released,
-                           emission_log_floor=emission_log_floor, bins_per_reference_window=bins_per_reference_window,
-                           divisor=divisor)[:, :, 0]
+                           emission_log_floor=emission_log_floor, divisor=divisor)[:, :, 0]
 
 
 def held_out_masses(component, pair_states, pair_masses, mixed, observed, released, *, emission_log_floor,
-                    bins_per_reference_window, divisor=None):
+                    divisor=None):
     """float64[n, L_s, 3]: the held-out masses of ``released`` int64 [n, B, 2] (each sample's carrier class pair per
     bin in track order; -1 none): of the pair and of each track's class (_held_out_kernel), at every selected site of
     ``component`` (its states, bins and release-chain strength
@@ -266,7 +279,7 @@ def held_out_masses(component, pair_states, pair_masses, mixed, observed, releas
     mixed = np.ascontiguousarray(mixed, dtype=np.float64)
     if divisor is None:
         divisor = design_effects(mixed, observed, bins.starts, component.transitions.site_correlation,
-                                 bins_per_reference_window)
+                                 bins.window_index)
     alt = np.vstack((state_alt_probabilities(states.named_alleles), np.asarray(states.background_frequency)[None, :]))
     return _held_out_kernel(
         _frozen(mixed, np.float64),
@@ -348,7 +361,6 @@ def carrier_masses(painting, component, panel, gl, observed, sites, emission_coh
     selected = np.asarray(component.states.site_indices, dtype=np.int64)
     columns = np.asarray(sites, dtype=np.int64)[selected]
     gl_route = painting.parameters.read_classes == 1
-    group = painting.parameters.reference_snps_per_bin // painting.parameters.snps_per_bin
     # Sample blocks bound every temporary of the masses: per sample the bin row of the full masses and the panel-site
     # row of the masses (24 (B + L) bytes) and, on the genotype-likelihood route, the mixed likelihoods, redraw laws,
     # held-out masses and observation flags at the selected sites (24 + 16 + 24 + 1 bytes each).
@@ -374,8 +386,8 @@ def carrier_masses(painting, component, panel, gl, observed, sites, emission_coh
         masses[start:stop, selected, :] = held_out_masses(
             component, component.pair_states[start:stop], component.pair_masses[start:stop], mixed,
             np.asarray(observed[start:stop])[:, selected], carriers[start:stop],
-            emission_log_floor=painting.parameters.emission_log_floor, bins_per_reference_window=group,
-            divisor=_divisors(counts, component.transitions.site_correlation, group),
+            emission_log_floor=painting.parameters.emission_log_floor,
+            divisor=_divisors(counts, component.transitions.site_correlation, bins.window_index),
         )
         del mixed, counts
     return masses

@@ -7,22 +7,34 @@ through contracts.painting; no storage, environment or execution state enters he
 
 from .emissions import (
     binned_emissions,
+    confidence_scale,
     design_effect,
     gather_sites,
-    mix_window,
     informative_sites,
+    mix_window,
     state_alt_probabilities,
     unpack_emissions,
+    window_bin_starts,
+    window_design_effect,
 )
 from .fidelity import fidelity_table
 from .read_factor import configuration_weights, donor_ratio, swap_classes
 from .read_inputs import design_weights
 from .read_operator import apply_bin, donor_arrival_weights
-from .states import background_alt_frequency, build_bins, build_states
+from .states import (
+    background_alt_frequency,
+    build_bins,
+    build_calibration_fold_blocks,
+    build_reference_windows,
+    build_states,
+)
 
 __all__ = [
     "binned_emissions",
+    "confidence_scale",
     "design_effect",
+    "window_bin_starts",
+    "window_design_effect",
     "gather_sites",
     "mix_window",
     "informative_sites",
@@ -31,6 +43,8 @@ __all__ = [
     "background_alt_frequency",
     "build_states",
     "build_bins",
+    "build_reference_windows",
+    "build_calibration_fold_blocks",
     "swap_classes",
     "configuration_weights",
     "donor_ratio",

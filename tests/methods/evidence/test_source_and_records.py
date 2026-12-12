@@ -89,7 +89,7 @@ def test_canonical_order_permutes_counts_and_fallback_calls_together(tmp_path, r
 
 def _parameters():
     return EvidenceParameters(
-        block_sites=3, read_model=ReadModelParameters(enabled=False), site_quality=SiteQualityParameters(enabled=False)
+        read_model=ReadModelParameters(enabled=False), site_quality=SiteQualityParameters(enabled=False)
     )
 
 
@@ -101,13 +101,21 @@ def _evidence():
 
 
 @pytest.mark.method_unit("ec24")
-def test_read_support_is_inclusive_and_blocks_follow_sites_instead_of_spacing():
+def test_read_support_is_inclusive_and_evidence_is_map_free_with_site_information():
     reads = _evidence()
     evidence = prepare_contig(reads, _parameters()).evidence
+    assert evidence.schema == 4
+    assert not hasattr(evidence, "block_spans")
+    assert not hasattr(evidence, "n_blocks")
+    assert not hasattr(evidence, "block")
     assert_array_equal(evidence.positions, reads.positions)
     assert_array_equal(evidence.discovery_sites, [False, True, True, True, True, False, False, True])
-    assert_array_equal(evidence.block_spans, [[0, 3], [3, 6], [6, 8]])
-    assert evidence.block(1) == slice(3, 6)
+    assert evidence.site_information.shape == (len(reads.positions),)
+    assert evidence.site_information.dtype == np.float64
+    assert not evidence.site_information.flags.writeable
+    # Non-discovery sites receive exact zero site information; all entries are finite and nonnegative.
+    assert_array_equal(evidence.site_information[~evidence.discovery_sites], np.zeros(3, dtype=np.float64))
+    assert np.all(np.isfinite(evidence.site_information)) and np.all(evidence.site_information >= 0.0)
 
 
 def _compact_evidence():
@@ -139,7 +147,7 @@ def test_founder_view_masks_one_library_without_removing_its_downstream_observat
     assert founder.likelihoods is evidence.likelihoods
     assert founder.sample_ids == evidence.sample_ids
     assert_array_equal(founder.discovery_sites, evidence.discovery_sites)
-    assert_array_equal(founder.block_spans, evidence.block_spans)
+    assert_array_equal(founder.site_information, evidence.site_information)
 
 
 @pytest.mark.method_unit("ec26")
@@ -161,7 +169,11 @@ def test_evidence_publication_reads_only_bound_records_and_projects_into_destina
     with pytest.raises(CheckpointMismatch):
         records.complete(file, other)
     loaded = records.load(file, expected_identity=identity)
+    assert loaded.schema == 4
     assert loaded.counts is None and loaded.payload_identity == "consumed-source"
+    assert_array_equal(loaded.site_information, evidence.site_information)  # stored array round trip
+    meta = records.load_arrays(file, ("positions", "discovery_sites", "site_information"), expected_identity=identity)
+    assert_array_equal(meta["site_information"], evidence.site_information)
     destination = np.empty_like(counts)
     arrays = records.load_arrays(file, ("counts", "observed"), expected_identity=identity, out={"counts": destination})
     assert arrays["counts"] is destination

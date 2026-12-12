@@ -31,12 +31,11 @@ from haplotype_reconstruction.core.kernels import kernel
 from ...shared.alleles import complement_calls
 from .. import orders as tie_rules
 from ..pairs import emission_pair_index as pair
-from .component_workspace import map_hazards
 from .objective import row_max, unordered_pairs
 from .overloads import overloads_for
 from .parameters import POLISH_BEAM_WIDTH as BEAM_WIDTH
 from .parameters import PROGRAMME_RELATIVE_MARGIN
-from .proposals import window_templates
+from .proposals import refinement_windows, window_templates
 from .window import switch_cost
 
 
@@ -470,7 +469,7 @@ def _leaf_content_keys(leaves, search_alleles_reversed):
 class WindowBeam:
     """The component's beam proposer (fixed binned inputs, templates and coarse context)."""
 
-    def __init__(self, workspace, context, genetic_map, reset_rate, probability_floor):
+    def __init__(self, workspace, context, genetic_map, reset_rate, probability_floor, *, windows=None):
         self.ws = workspace
         self.leaf_content_keys = _leaf_content_keys(workspace.leaves, workspace.search_alleles_reversed)
         self.blocks = workspace.blocks
@@ -479,20 +478,25 @@ class WindowBeam:
         self.bin_offsets = np.r_[0, np.cumsum(self.bin_counts)].astype(np.int64)
         max_pairs = max(e.shape[1] for e in emissions)
         self.logs = rank_table(List(emissions), self.bin_offsets, max_pairs)
-        size = workspace.bin_size
-        midpoints = []
-        for panel in workspace.panels:
-            for lo in range(0, panel.sites, size):
-                hi = min(panel.sites, lo + size)
-                midpoints.append((int(panel.positions[lo]) + int(panel.positions[hi - 1])) // 2)
-        hazards = map_hazards(np.asarray(midpoints, np.int64), genetic_map, reset_rate, probability_floor)
+        centers = np.asarray(workspace.bin_centers_morgans, np.float64)
+        hazards = np.zeros(len(centers), np.float64)
+        if len(centers) > 1:
+            floor_hazard = -math.log1p(-float(probability_floor))
+            hazards[1:] = np.maximum(float(reset_rate) * np.maximum(np.diff(centers), 0.0), floor_hazard)
         self.rho = compose_bin_resets(np.ascontiguousarray(self.logs[:, :, 0] != 0.0), hazards)
         self.coarse = (
             None
             if context is None
             else ([tuple(int(x) for x in g) for g in context[0]], [np.asarray(p, np.int64) for p in context[1]])
         )
-        self.templates = window_templates(self.blocks, None if self.coarse is None else self.coarse[0])
+        self.windows = (
+            refinement_windows(getattr(workspace, "panels", None), None if self.coarse is None else self.coarse[0], genetic_map)
+            if windows is None
+            else windows
+        )
+        self.templates = window_templates(
+            self.blocks, None if self.coarse is None else self.coarse[0], windows=self.windows
+        )
 
     def nbytes(self):
         keys = sum(len(key) for block in self.leaf_content_keys for key in block)

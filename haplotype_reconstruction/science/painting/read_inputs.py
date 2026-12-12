@@ -30,7 +30,7 @@ from numba import prange, types
 from ...core.concurrency import threaded_each
 from ...core.kernels import bounded_team, kernel
 from ..shared import reads
-from .emissions import contig_columns, gather_sites, mix_window
+from .emissions import contig_columns, gather_sites, mix_window, window_design_effect
 from .parameters import READ_STATE_BATCH_BYTES, READ_STATE_CACHE_BYTES, READ_TABLE_CACHE_BYTES
 from .read_decode import ReadEmissions
 from ..shared.cohort import gather_laws
@@ -81,13 +81,14 @@ def split_minor(read_classes: int) -> int:
     return (int(read_classes) - 3) // 2
 
 
-def design_weights(informative, bin_starts, correlation, group):
+def design_weights(informative, bin_starts, correlation, window_index):
     """float64[n, B]: 1 / (1 + (n_w - 1) r) per sample and bin, n_w the informative sites of the bin's reference window
-    (the stage's design effect; emissions.SharedEmissions)."""
-    counts = np.add.reduceat(informative.astype(np.int64), np.asarray(bin_starts, dtype=np.int64), axis=1)
-    window = np.add.reduceat(counts, np.arange(0, counts.shape[1], group), axis=1)
-    extra = np.maximum(np.repeat(window, group, axis=1)[:, : counts.shape[1]] - 1, 0)
-    return 1.0 / (1.0 + extra * float(correlation))
+    (grouped by ``window_index`` int64[B]; emissions.SharedEmissions)."""
+    starts = np.asarray(bin_starts, dtype=np.int64)
+    if len(starts) == 0:
+        return np.ones((informative.shape[0], 0), dtype=np.float64)
+    counts = np.add.reduceat(informative.astype(np.int64), starts, axis=1)
+    return 1.0 / window_design_effect(counts, window_index, correlation)
 
 
 class ReadEmissionBuilder:
@@ -239,12 +240,19 @@ class ReadEmissionBuilder:
         return max(1, min(int(requested), int(budget) // self.sample_bytes(sites, n_labels, n_bins, confidence)))
 
     def __call__(self, likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts,
-                 bin_stops, config, *, robustness_epsilon, site_correlation, parts=None, columns=None):
+                 bin_stops, config, *, robustness_epsilon, site_correlation, parts=None, columns=None,
+                 window_index=None):
         # ``columns``: a resident copy's contig columns (emissions.contig_columns): ``sites`` then index the copy (the
         # GL gather), and the contig-wide counts, positions and cohort are read at contig_columns(sites, columns)
+        w_idx = (
+            np.arange(len(bin_starts), dtype=np.int64)
+            if window_index is None
+            else np.asarray(window_index, dtype=np.int64)
+        )
         raw, flags, informative = self.base(
             likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts, bin_stops,
             config, robustness_epsilon=robustness_epsilon, site_correlation=site_correlation, parts=parts,
+            window_index=w_idx,
             **({} if columns is None else {"columns": columns}),
         )
         if parts is not None or len(sites) == 0:
@@ -258,14 +266,13 @@ class ReadEmissionBuilder:
             n_pairs = n_labels * (n_labels + 1) // 2
             read, read_log, initial = _unit_read_state(len(rows), n_pairs, len(bin_starts))
             bypass = np.ones(len(rows), dtype=np.bool_)
-            group = max(1, int(config.reference_snps_per_bin) // int(config.snps_per_bin))
             correlations = {"path": float(site_correlation), "confidence": self.confidence_correlation,
                             "label": self.label_correlation}
 
             def unit_held_out_at(strength):
                 correlation = correlations[strength]
                 weights = design_weights(informative, bin_starts, site_correlation if correlation is None else correlation,
-                                         group)
+                                         w_idx)
                 gl_u, seen_u = gather_sites(likelihoods, observed, sites, samples)
                 seen_u = seen_u & flags
                 alt_u = np.ascontiguousarray(
@@ -293,8 +300,7 @@ class ReadEmissionBuilder:
 
             return ReadEmissions(raw, read, read_log, initial, UNIT_MINOR, bypass=bypass,
                                  held_out_at=unit_held_out_at), flags, informative
-        group = max(1, int(config.reference_snps_per_bin) // int(config.snps_per_bin))
-        weight = design_weights(informative, bin_starts, site_correlation, group)
+        weight = design_weights(informative, bin_starts, site_correlation, w_idx)
         gl, seen = gather_sites(likelihoods, observed, sites, samples)
         miss, homozygote_factor = miss_rates(likelihoods, sites)  # the allele-loss channel's rates (gl is already L_m)
         seen = seen & flags
@@ -310,14 +316,14 @@ class ReadEmissionBuilder:
         if self.confidence_correlation is not None and float(self.confidence_correlation) != float(site_correlation):
             # deferred: built when the decode asks (ReadEmissions.at_confidence), from this batch's same inputs
             confidence = partial(build,
-                                 design_weights(informative, bin_starts, self.confidence_correlation, group))
+                                 design_weights(informative, bin_starts, self.confidence_correlation, w_idx))
         label = None
         if self.label_correlation is not None and float(self.label_correlation) != float(site_correlation) and (
             self.confidence_correlation is None or float(self.label_correlation) != float(self.confidence_correlation)
         ):
             # deferred as the confidence matrices: built when the reference decode asks (ReadEmissions.at_label)
             label = partial(build,
-                            design_weights(informative, bin_starts, self.label_correlation, group))
+                            design_weights(informative, bin_starts, self.label_correlation, w_idx))
         correlations = {"path": float(site_correlation), "confidence": self.confidence_correlation,
                         "label": self.label_correlation}
 
@@ -327,7 +333,7 @@ class ReadEmissionBuilder:
             candidate cells (observed, with reads or an informative likelihood)."""
             correlation = correlations[strength]
             weights = weight if strength == "path" or correlation is None else design_weights(
-                informative, bin_starts, correlation, group)
+                informative, bin_starts, correlation, w_idx)
             background = background_likelihoods(gl, gather_laws(self.cohort, contig, rows))
             mixed = mix_window(gl, background, robustness_epsilon, self.allele_misread)
             depth = np.asarray(self.counts[start:stop][:, contig]).sum(axis=2)
@@ -340,7 +346,7 @@ class ReadEmissionBuilder:
         return emissions, flags, informative
 
     def build_at(self, likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts,
-                 bin_stops, config, *, robustness_epsilon, site_correlation, bins, columns=None):
+                 bin_stops, config, *, robustness_epsilon, site_correlation, bins, columns=None, window_index=None):
         """The batch of a build (__call__) at the bins ``bins`` only (int64 indices into ``bin_starts``, ascending,
         unique): (ReadEmissions whose raw, read and read_log hold those bins in that order (axis 2: position k is bin
         bins[k]), flags, informative of every bin). Each read matrix is built from its bin's sites and tempering
@@ -349,9 +355,15 @@ class ReadEmissionBuilder:
         They match the full build bit for bit. The cached label-independent parts (the class operators and laws
         returned by site_parts) still cover every selected site. No deferred confidence matrices (a consumer at
         the path strength)."""
+        w_idx = (
+            np.arange(len(bin_starts), dtype=np.int64)
+            if window_index is None
+            else np.asarray(window_index, dtype=np.int64)
+        )
         raw, flags, informative = self.base(
             likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts, bin_stops,
             config, robustness_epsilon=robustness_epsilon, site_correlation=site_correlation,
+            window_index=w_idx,
             **({} if columns is None else {"columns": columns}),
         )
         bins = np.asarray(bins, dtype=np.int64)
@@ -368,8 +380,7 @@ class ReadEmissionBuilder:
             n_pairs = (len(alt_probability) + 1) * (len(alt_probability) + 2) // 2
             read, read_log, initial = _unit_read_state(len(rows), n_pairs, len(bins))
             return ReadEmissions(raw, read, read_log, initial, UNIT_MINOR), flags, informative
-        group = max(1, int(config.reference_snps_per_bin) // int(config.snps_per_bin))
-        full_weight = design_weights(informative, bin_starts, site_correlation, group)
+        full_weight = design_weights(informative, bin_starts, site_correlation, w_idx)
         gl, seen = gather_sites(likelihoods, observed, sites, samples)
         miss, homozygote_factor = miss_rates(likelihoods, sites)  # the allele-loss channel's rates (gl is already L_m)
         seen = seen & flags

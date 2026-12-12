@@ -97,9 +97,8 @@ def _read(store: CheckpointStore, item: EvidenceInput, sample_ids: tuple[str, ..
     if sharing is None:
         raise InputError(f"relatedness needs the read-sharing record of {item.contig}")
     # B3's spacing uses the estimated range when it is resolved (none detected: 0; resolved within the measured lags:
-    # r_phi).
-    # An unresolved range is read as unresolved, as by every consumer: the stride of every 20th site stays alone, a
-    # named compute exception (ADVICE2 14.1 item 4, which amends 11.10); the evidence record carries the status.
+    # r_phi). An unresolved range arrives as 0 so read-sharing spacing is a no-op and the Morgan / map-free symmetric
+    # thinning budget in science.relatedness.run.select_family_sites acts alone; the evidence record carries the status.
     return EvidenceArrays(
         names, record.payload["positions"], gl, observed, np.asarray(record.payload["cohort_frequencies"]),
         np.asarray(record.payload["loo_frequencies"]), int(sharing.range_bp) if sharing.resolved() else 0,

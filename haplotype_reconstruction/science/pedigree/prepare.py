@@ -17,7 +17,11 @@ import numba
 import numpy as np
 from numba import prange
 
-from haplotype_reconstruction.science.painting.parameters import READ_STATE_BATCH_BYTES, PaintingParameters
+from haplotype_reconstruction.science.painting.parameters import (
+    NOMINAL_WINDOW_SITES,
+    READ_STATE_BATCH_BYTES,
+    PaintingParameters,
+)
 
 from ...contracts.evidence import ContigEvidence
 from ...contracts.genetic_map import ChromosomeGeneticMap
@@ -100,13 +104,13 @@ def _evidence_sites(evidence_positions: np.ndarray, positions: np.ndarray, *, co
 
 
 def path_correlation(painting: Painting) -> float:
-    """r of the painting's PATH strength, (path_divisor - 1) / (reference_snps_per_bin - 1), the strength at which the
+    """r of the painting's PATH strength, (path_divisor - 1) / (NOMINAL_WINDOW_SITES - 1), the strength at which the
     pedigree reads the painting's evidence (painting.calibration.correlation). The pedigree asks which painted labels
     a sample shares with a candidate relative, a question about the decoded path; the confidence strength (the
     published site_correlation) weighs the painting's release posteriors and family phase. Read at the confidence
     strength (up to 128 on crosses without sequenced parents), the evidence that tells a full sib from a parent is
     divided away: the release matrix of 4.20 released two full sibs as parent and child."""
-    return (float(painting.path_divisor) - 1.0) / (int(painting.parameters.reference_snps_per_bin) - 1)
+    return (float(painting.path_divisor) - 1.0) / (NOMINAL_WINDOW_SITES - 1)
 
 
 def scalar_emissions(
@@ -126,6 +130,7 @@ def scalar_emissions(
     site_correlation: float,
     parts=None,
     columns=None,
+    window_index: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The source chain's tempered label emissions of one sample batch, an emission builder (painting.emissions.
     EmissionBuilder; ``cohort`` float64 [L, 3] the contig's cohort genotype law, bound by the caller): the painting's
@@ -140,9 +145,12 @@ def scalar_emissions(
     emissions = painting_hmm.binned_emissions(
         values, seen, alt_probability, background_frequency, bin_starts, bin_stops, log_floor=config.emission_log_floor
     )
-    emissions /= painting_hmm.design_effect(
-        values, seen, bin_starts, site_correlation, config.reference_snps_per_bin // config.snps_per_bin
-    )[:, None, :]
+    w_idx = (
+        np.arange(len(bin_starts), dtype=np.int64)
+        if window_index is None
+        else np.asarray(window_index, dtype=np.int64)
+    )
+    emissions /= painting_hmm.design_effect(values, seen, bin_starts, site_correlation, w_idx)[:, None, :]
     return emissions, seen, painting_hmm.informative_sites(values, seen)
 
 
@@ -158,13 +166,12 @@ def _site_parts(
     gl, seen = painting_hmm.gather_sites(evidence.likelihoods, evidence.observed, sites, samples)
     miss, homozygote_factor = miss_rates(evidence.likelihoods, sites)  # gl is L_m (science.shared.observation)
     states, bins = painted.states, painted.bins
-    group = max(1, int(painting_config.reference_snps_per_bin) // int(painting_config.snps_per_bin))
     alt = np.vstack([states.alt_probability(), np.asarray(states.background_frequency)[None, :]])
     return read_sources.SiteParts(
         deep=deep, composed=composed, laws=laws, class_lik=class_lik, gl=gl, seen=seen & flags,
         cohort=background_likelihoods(gl, gather_laws(read_builder.cohort, sites, samples)),
         alt=alt,
-        weight=painting_hmm.design_weights(informative, bins.starts, site_correlation, group),
+        weight=painting_hmm.design_weights(informative, bins.starts, site_correlation, bins.window_index),
         site_start=np.asarray(bins.starts, dtype=np.int64), site_stop=np.asarray(bins.stops, dtype=np.int64),
         epsilon=float(robustness_epsilon),
         allele_misread=allele_misread,
@@ -232,12 +239,13 @@ def _source_laws(
                 evidence.likelihoods, evidence.observed, sites, batch, alt_probability, states.background_frequency,
                 bins.starts, bins.stops, painting_config, cohort=cohort,
                 robustness_epsilon=robustness_epsilon, allele_misread=allele_misread, site_correlation=site_correlation,
+                window_index=bins.window_index,
             )[0]
         else:
             built, flags, informative = read_builder(
                 evidence.likelihoods, evidence.observed, sites, batch, alt_probability, states.background_frequency,
                 bins.starts, bins.stops, painting_config, robustness_epsilon=robustness_epsilon,
-                site_correlation=site_correlation,
+                site_correlation=site_correlation, window_index=bins.window_index,
             )
             emissions = built.raw
             # the builder's table maps can leave this thread on a narrower team: re-read the task's share before the

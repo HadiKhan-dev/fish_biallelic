@@ -7,8 +7,10 @@ Method: docs/methods/assembly.md.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
+from haplotype_reconstruction.core.errors import SettingsError
 from haplotype_reconstruction.core.ties import WIDE_CLASS_QUANTA as WIDE_CLASS_QUANTA
 
 from ..shared.parameters import PATH_DIVISOR, RELEASE_LOG_ODDS, TRACT_LENGTH_BP, TRACT_SHARE
@@ -20,8 +22,13 @@ from .refinement.parameters import RefinementParameters
 class LinkerParameters:
     """The distance-aware sum-product linker that fits dense haploid transitions between blocks.
 
-    max_sites: linking proxies keep at most this many sites per input component (a stride over
-        its usable sites); emissions marginalise unknown alleles at partial sites.
+    max_sites: linking proxies keep at most this many usable sites per input component (endpoint
+        anchors plus Morgan-stratified interior proxies); emissions marginalise unknown alleles at
+        partial sites.
+    endpoint_anchors: usable sites anchored at each component boundary before allocating the
+        remaining proxy budget across interior Morgan strata.
+    coldspot_cap: maximum interior proxy sites kept on any zero-recombination (Delta M = 0)
+        plateau so dense coldspots cannot crowd out recombining arms.
     max_iterations: maximum updates per gap fit (convergence may stop earlier).
     Genotype emissions: the centred view (the run's outlier rate against the cohort law; science.shared.emissions).
     error_fraction, error_tract_bp: the within-block error-tract model of the micro HMM (a
@@ -44,6 +51,29 @@ class LinkerParameters:
             "provenance": "At most 2000 usable proxy sites per component, bounding each gap fit scan.",
         },
     )
+    endpoint_anchors: int = field(
+        default=200,
+        metadata={
+            "role": "state", "axes": (), "dtype": "int64", "stored": True,
+            "units": "sites/endpoint",
+            "provenance": (
+                "Anchor up to 200 usable proxy sites at each component boundary before Morgan-stratified "
+                "interior allocation (Wave 0B H7: protects boundary linkage across 20 Mb zero-recombination "
+                "coldspots while matching 4.39.0 top-1 accuracy 100.00% across L1-L4)."
+            ),
+        },
+    )
+    coldspot_cap: int = field(
+        default=64,
+        metadata={
+            "role": "state", "axes": (), "dtype": "int64", "stored": True,
+            "units": "sites/plateau",
+            "provenance": (
+                "Cap interior proxy sites per zero-recombination (Delta M = 0) plateau at 64 so dense "
+                "coldspots cannot crowd out recombining arms (Wave 0B H7)."
+            ),
+        },
+    )
     max_iterations: int = field(
         default=50,
         metadata={
@@ -57,7 +87,7 @@ class LinkerParameters:
         metadata={
             "role": "state", "axes": (), "dtype": "float64", "stored": True,
             "units": "probability",
-            "provenance": "Stationary error-tract copying fraction 0.01 in the within-block model.",
+            "provenance": "Stationary error-tract copying fraction TRACT_SHARE (0.001) in the within-block model.",
         },
     )
     error_tract_bp: float = field(
@@ -129,7 +159,18 @@ class JoinParameters:
         pool-saturation ladder doubles it up to quota 256, and up to 1024 once a move was
         accepted at the 256 rung.
     full_scores_per_kind: exact scores per proposal kind per tier-1 sweep.
-    max_bins: the join's binned emissions have at most this many bins per batch.
+    max_bin_morgans: maximum genetic width (Morgans) of each equal-Morgan emission bin inside an
+        input component (empty bins omitted; 0 cM components collapse to 1 bin).
+    min_bin_sites: minimum sites per equal-Morgan join bin when coalescing sparse bins symmetrically
+        within an input component (no-op on dense WGS where bins already hold >= min_bin_sites).
+    bin_merge_max_morgans: genetic-span guard (Morgans) when coalescing sparse join bins within an
+        input component (0.50 cM).
+    length_reference_morgans: reference batch genetic span (Morgans) of the continuous Morgan
+        batch-length factor max(1, sqrt(min(span_morgans / length_reference_morgans,
+        total_sites / length_reference_sites))).
+    length_reference_sites: sparse-array site reference matching the legacy physical scale so
+        sparse arrays with < length_reference_sites sites do not suffer Morgan penalty explosion
+        while dense WGS and zero-recombination coldspots remain governed by length_reference_morgans.
     tensor_budget_mb: memory of one chunk of painting back pointers (MiB).
     """
 
@@ -149,12 +190,66 @@ class JoinParameters:
             "provenance": "Exactly score the top 16 proposals per kind in a tier-one sweep.",
         },
     )
-    max_bins: int = field(
+    max_bin_morgans: float = field(
+        default=0.0005,
+        metadata={
+            "role": "state", "axes": (), "dtype": "float64", "stored": True,
+            "units": "Morgans/bin",
+            "provenance": (
+                "Target at most 0.05 cM (0.0005 M) per equal-Morgan emission bin inside each input "
+                "component, omitting empty bins and dropping the legacy 2000-bin coarsening cap "
+                "(Wave 0B H8: 100.00% identical to 0.025 cM across all 16 simulated contig-levels "
+                "while 2-3x faster and 2.58 GB peak HWM at K = 30, S = 200, 1.5 M)."
+            ),
+        },
+    )
+    min_bin_sites: int = field(
+        default=5,
+        metadata={
+            "role": "state", "axes": (), "dtype": "int64", "stored": True,
+            "units": "sites/bin",
+            "provenance": (
+                "Minimum sites per equal-Morgan join bin when coalescing sparse bins symmetrically "
+                "within an input component (guarded by bin_merge_max_morgans); prevents 1-SNP bin "
+                "explosion on sparse 10-12 sites/cM arrays while remaining an exact no-op on dense WGS."
+            ),
+        },
+    )
+    bin_merge_max_morgans: float = field(
+        default=0.005,
+        metadata={
+            "role": "state", "axes": (), "dtype": "float64", "stored": True,
+            "units": "Morgans",
+            "provenance": (
+                "Genetic-span ceiling 0.50 cM (0.005 M) guarding mirror-symmetric coalescing of "
+                "sparse join bins with fewer than min_bin_sites sites within an input component."
+            ),
+        },
+    )
+    length_reference_morgans: float = field(
+        default=0.015,
+        metadata={
+            "role": "state", "axes": (), "dtype": "float64", "stored": True,
+            "units": "Morgans",
+            "provenance": (
+                "Reference span 1.5 cM (0.015 M) of the continuous Morgan batch-length factor "
+                "max(1, sqrt(min(L_M / 0.015, total_sites / length_reference_sites))), replacing "
+                "the discontinuous site-counted 5000-site cliff (Wave 0B H9: zero regressions across "
+                "22 contig-levels and -34.6% L3 errors on 2x depth)."
+            ),
+        },
+    )
+    length_reference_sites: int = field(
         default=2000,
         metadata={
             "role": "state", "axes": (), "dtype": "int64", "stored": True,
-            "units": "bins/batch",
-            "provenance": "Target at most 2000 emission bins per batch when choosing the bin width.",
+            "units": "sites",
+            "provenance": (
+                "Sparse-array site reference (2000 sites) matching the legacy 4.39 physical scale so "
+                "sparse 10-12 sites/cM arrays with < 2000 sites do not suffer 9-10x Morgan penalty "
+                "explosion while dense WGS and 20 Mb zero-recombination coldspots remain governed "
+                "purely by length_reference_morgans = 0.015."
+            ),
         },
     )
     tensor_budget_mb: int = field(
@@ -168,6 +263,24 @@ class JoinParameters:
             'provenance': 'Painting back-pointer chunks have a 256 MiB memory allowance.',
         },
     )
+
+    def __post_init__(self) -> None:
+        if self.paths_per_endpoint < 1:
+            raise SettingsError("paths_per_endpoint must be >= 1")
+        if self.full_scores_per_kind < 1:
+            raise SettingsError("full_scores_per_kind must be >= 1")
+        if not math.isfinite(self.max_bin_morgans) or self.max_bin_morgans <= 0.0:
+            raise SettingsError("max_bin_morgans must be finite and positive")
+        if self.min_bin_sites < 1:
+            raise SettingsError("min_bin_sites must be >= 1")
+        if not math.isfinite(self.bin_merge_max_morgans) or self.bin_merge_max_morgans <= 0.0:
+            raise SettingsError("bin_merge_max_morgans must be finite and positive")
+        if not math.isfinite(self.length_reference_morgans) or self.length_reference_morgans <= 0.0:
+            raise SettingsError("length_reference_morgans must be finite and positive")
+        if self.length_reference_sites < 1:
+            raise SettingsError("length_reference_sites must be >= 1")
+        if self.tensor_budget_mb < 1:
+            raise SettingsError("tensor_budget_mb must be >= 1")
 
 
 @dataclass(frozen=True)
@@ -274,9 +387,10 @@ class AssemblyParameters:
 
 
 # The path strength of assembly's binned objectives where their evidence carries the read-sharing correction
-# (release 4.35): the multiplier of the copying process's cost of a change in the join's penalty (join/emissions.py
-# base_switch_penalty) and in the refinement proposal surrogate's (refinement/component_workspace.py). Until 4.34
-# both read the shared PATH_DIVISOR (4), which stands for the dependence of summed site evidence on shared reads.
+# (release 4.35): the multiplier of the copying process's cost of a change in the join's per-edge penalties
+# (join/emissions.py base_switch_penalties) and in the refinement proposal surrogate's
+# (refinement/component_workspace.py). Until 4.34 both read the shared PATH_DIVISOR (4), which stands for the
+# dependence of summed site evidence on shared reads.
 # The scoring view now removes the repeated heterozygote penalty that reads spanning sites cause
 # (science/assembly/evidence.py), and on known truth the best path on the true panel is then nearest the true path
 # at the copying model's own cost (lab435, agents/d2_objective: wrong founder pair on long reads 5.2 % at 4 c
@@ -288,7 +402,7 @@ ASSEMBLY_PATH_DIVISOR = 1.0
 
 
 def path_strength(corrected: bool) -> float:
-    """The multiplier of the copying process's cost of a change in assembly's binned objectives (the join's penalty
+    """The multiplier of the copying process's cost of a change in assembly's binned objectives (the join's penalties
     and the refinement proposal surrogate's), decided here for both: ASSEMBLY_PATH_DIVISOR where the evidence they
     read carries the read-sharing correction (``corrected``: AssemblyEvidence.corrected, the role's scoring view has
     corrected cells), the shared PATH_DIVISOR where it does not ([assembly] read_classes = 1, or a contig all of
@@ -297,25 +411,14 @@ def path_strength(corrected: bool) -> float:
     return ASSEMBLY_PATH_DIVISOR if corrected else PATH_DIVISOR
 
 # Join search settings (docs/methods/assembly.md#aj12 through #aj29).
-# Batch-length factor of the join's switch penalty (docs/methods/assembly.md#aj02): 1 while the batch's output (mean
-# block length x blocks) has at most LENGTH_FLAT_SITES sites, else sqrt(output sites / LENGTH_REFERENCE_SITES). It is
-# not part of the copying model: it limits the influence of evidence accumulated over a long batch on the choice of
-# links. An inherited empirical threshold (before 4.29 it multiplied a flat 20 nats), with the step from 1 to 1.58
-# at LENGTH_FLAT_SITES; without it founder allele errors of a design with 16 founder haplotypes at 2x rose by 36 %
-# against release 4.28, with it by 4 % (lab429). What it stands for has not been measured; its principled form
-# belongs with the dependence of summed site evidence (model audit, section B).
-LENGTH_FLAT_SITES = 5000
-LENGTH_REFERENCE_SITES = 2000
-# The exploratory painting runs at this fraction of the join's base switch penalty (before the batch-length factor)
-# to reveal coordinated switches; it generates proposals only, whose acceptance uses the ordinary join penalty.
+# The exploratory painting runs at this fraction of the join's per-edge base switch penalties (before the
+# continuous Morgan batch-length factor) to reveal coordinated switches; it generates proposals only, whose
+# acceptance uses the ordinary join penalties.
 EXPLORATORY_PENALTY_FRACTION = 0.5
 POOL_QUOTA_DOUBLINGS = 4
 POOL_EXTENDED_DOUBLINGS = 6
 SWEEP_BACKSTOP_BASE = 100
 SWEEP_BACKSTOP_PER_ROW = 20
-BINS_PER_BLOCK = 20
-MIN_SITES_PER_BIN = 10
-MAX_SITES_PER_BIN = 100
 MAX_BRANCHES = 4
 IMPROVEMENT_ABSOLUTE = 1e-8
 IMPROVEMENT_RELATIVE = 1e-9
@@ -330,11 +433,19 @@ SEGMENT_WINDOW = 8
 # Complete joint input continuations (docs/methods/assembly.md#u13), separate from endpoint beam quotas.
 BRANCH_LIMIT = 16
 
-# Linker probability floors and log-range bounds (docs/methods/assembly.md#aj07).
-LINKER_THETA_CAP = 0.5
-LINKER_THETA_FLOOR = 1e-15
+# Single-copy haplotype-sequence copying mismatch rate (probability per site) of the founder gate's
+# sequence mosaic z_seq (science/assembly/count_rule/founder_gate.py): calibrated to 0.12
+# (mismatch penalty ln(0.88 / 0.12) = 1.9924 nats, unknown penalty ln(2 * 0.88) = 0.5653 nats) so
+# K = 30 sparse interior-cluster founders never overfit via birthday-paradox partial matching
+# (0/20 false rejections vs 16/20 at 0.05) while exact >= 10-site interior recombinants and >= 4-site
+# short tail recombinants (e.g. core chr6 blk 27, 13 sites -> 25.9 >> 7.24 nats) are rejected cleanly.
+SEQUENCE_MISMATCH_RATE = 0.12
+
+# Linker probability floors, log-range bounds, and proxy stratification resolution (docs/methods/assembly.md#aj05, #aj07).
 LINKER_MIN_SCALED_MASS = 1e-250
 LINKER_MAX_LOG_RANGE = 500.0
+# Target equal-Morgan stratum width (0.025 cM) for interior linking-proxy stratification (Wave 0B H7).
+LINKER_TARGET_SPACING_MORGANS = 0.00025
 # Cost/route only: existing execution lanes and block-product routing.
 LINKER_LANE_WIDTH = 32
 LINKER_MIN_ROUND_CELLS = 50000
@@ -356,8 +467,14 @@ GAP_REFIT_ESTABLISHED_CARRIERS = 1.8
 # Maximum expected cavity carrier mass below which a duplicated block (multiplicity >= 2) of an established founder
 # is unmasked as a zero-carrier placeholder even when delta_own is near zero.
 GAP_REFIT_ZERO_CARRIER_MASS = 0.25
-# Maximum frontier-expansion cavity iterations per component (exact mask-digest cycle breaking stops earlier).
-GAP_REFIT_MAX_ITERATIONS = 20
+# Maximum own Morgan span per cavity HMM sub-bin (0.50 cM = 0.005 M; release 4.40 H5): dense WGS blocks
+# (<= 0.50 cM) keep 1 sub-bin identically (100% no-op), while wide sparse blocks (4-10 cM) subdivide symmetrically.
+GAP_REFIT_CAVITY_MAX_BIN_MORGANS = 0.005
+# Target genetic reach (5.0 cM = 0.05 M) and prepared-block bounds [10, 40] for cavity-zipper frontier expansion
+# (release 4.40 H5); replaces the legacy fixed 20-block cap while keeping 0 cM coldspots bounded at 40 iterations.
+GAP_REFIT_ZIPPER_REACH_MORGANS = 0.05
+GAP_REFIT_ZIPPER_MIN_ITERATIONS = 10
+GAP_REFIT_ZIPPER_MAX_ITERATIONS = 40
 # Carrier-mass window [min, max] and dominant-carrier posterior weight floor certifying that an unmasked block is
 # genuinely single-carrier dominated; 0-carrier and multi-carrier unmasked blocks stay safely uncalled (-1).
 GAP_REFIT_SINGLE_CARRIER_MIN_MASS = 0.5
@@ -417,11 +534,58 @@ class GapRefitParameters:
             ),
         },
     )
-    max_iterations: int = field(
-        default=GAP_REFIT_MAX_ITERATIONS,
+    cavity_max_bin_morgans: float = field(
+        default=GAP_REFIT_CAVITY_MAX_BIN_MORGANS,
+        metadata={
+            "units": "Morgans",
+            "provenance": (
+                "Maximum own Morgan span per cavity HMM sub-bin (0.50 cM = 0.005 M; Wave 0A H5): dense WGS blocks "
+                "stay at 1 sub-bin (exact 4,224 == 4,224 ctx_refit errors and 54 == 54 unmasked cells on rc2_famhsd "
+                "chr2) while wide sparse blocks subdivide cleanly (suite_structure chr1 ctx_refit 5 -> 0 errors, chr2 "
+                "gap_refit 383 -> 282 errors)."
+            ),
+        },
+    )
+    zipper_reach_morgans: float = field(
+        default=GAP_REFIT_ZIPPER_REACH_MORGANS,
+        metadata={
+            "units": "Morgans",
+            "provenance": (
+                "Target genetic reach (5.0 cM = 0.05 M; Wave 0A H5) for cavity-zipper frontier expansion: sets the "
+                "iteration budget to ceil(reach / median_block_morgans) clamped to [zipper_min_iterations, "
+                "zipper_max_iterations]."
+            ),
+        },
+    )
+    zipper_min_iterations: int = field(
+        default=GAP_REFIT_ZIPPER_MIN_ITERATIONS,
         metadata={
             "units": "iterations",
-            "provenance": "Bound iterative frontier-expansion cavity passes at 20; exact cycle breaking stops earlier.",
+            "provenance": (
+                "Lower clamp (10 iterations; Wave 0A H5) on the Morgan-scaled cavity-zipper iteration budget so "
+                "sparse wide blocks still allow multi-block frontier unzipping."
+            ),
+        },
+    )
+    zipper_max_iterations: int = field(
+        default=GAP_REFIT_ZIPPER_MAX_ITERATIONS,
+        metadata={
+            "units": "iterations",
+            "provenance": (
+                "Upper clamp (40 iterations; Wave 0A H5) on the Morgan-scaled cavity-zipper iteration budget and "
+                "safe fallback on 0 cM coldspots (median_block_morgans <= 0)."
+            ),
+        },
+    )
+    max_iterations: int | None = field(
+        default=None,
+        metadata={
+            "units": "iterations",
+            "provenance": (
+                "Optional explicit hard cap on frontier-expansion cavity passes (None uses the Morgan-scaled "
+                "zipper reach clamped to [zipper_min_iterations, zipper_max_iterations]; an integer >= 0 overrides "
+                "the budget directly; exact cycle breaking stops earlier)."
+            ),
         },
     )
     single_carrier_min_mass: float = field(

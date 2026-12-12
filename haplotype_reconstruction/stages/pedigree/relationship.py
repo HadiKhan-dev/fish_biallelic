@@ -119,6 +119,9 @@ def score_schedules(
     for pos, (part, theta, index) in enumerate(zip(components, thetas, component_indices, strict=True)):
         if part.classes.shape[0] != len(sample_ids):
             raise InputError("relationship schedules differ from requested sample axis")
+        distances = science.haldane_distances(theta)
+        if len(distances) != part.classes.shape[1]:
+            raise InputError("relationship theta and scheduled bin axes differ")
         claim_threads()
         if reusable is not None:
             cached = reusable[pos]
@@ -134,11 +137,8 @@ def score_schedules(
             )
             references = reference_triples(sample_ids, parameters.relationship.reference_triples, rng)
             q = science.pair_chance(part.classes, part.known)
-            s = science.pair_persistence(part.classes, part.known)
-            qt, st = science.trio_reference(part.classes, part.known, references)
-        distances = science.haldane_distances(theta)
-        if len(distances) != part.classes.shape[1]:
-            raise InputError("relationship theta and scheduled bin axes differ")
+            s = science.pair_persistence(part.classes, part.known, distances=distances)
+            qt, st = science.trio_reference(part.classes, part.known, references, distances=distances)
         # The floor of a unit's isolated error: the run's own pair allowance for the pair units when the request
         # carries it (4.35, science.pedigree.allowances); the declared value for the trio units and otherwise.
         declared = parameters.relationship.isolated_error

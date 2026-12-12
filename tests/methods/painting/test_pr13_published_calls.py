@@ -13,6 +13,7 @@ from haplotype_reconstruction.science.painting.run import _published_release
 from haplotype_reconstruction.science.painting.states import build_bins
 from haplotype_reconstruction.science.painting.transitions import PaintingTransitions
 from haplotype_reconstruction.science.shared.parameters import RELEASE_POSTERIOR
+from tests.methods.painting import _builders as B
 from tests.methods.painting.test_pr13_release_rule import _states
 
 pytestmark = pytest.mark.method_unit("pr13")
@@ -49,7 +50,8 @@ def _release(states, decoding, tau):
 def _component(states, decoding):
     labels, classes, status, ids, sets = _release(states, decoding, EVIDENCE)
     published, published_ids, merged = _published_release(states, decoding, sets)
-    bins = build_bins(states.positions, 10, 20)
+    bins = build_bins(states.positions, B.genetic_map(),
+                      B.config(max_bin_sites=10, reference_window_max_sites=20, reference_window_min_sites=1))
     return ComponentPainting(
         states=states, bins=bins,
         transitions=PaintingTransitions(states.n_states, np.full(1, 0.1), np.full(states.n_states, 0.2),

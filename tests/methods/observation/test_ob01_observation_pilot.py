@@ -22,13 +22,14 @@ import pytest
 
 from haplotype_reconstruction.contracts.evidence import ContigEvidence
 from haplotype_reconstruction.core.errors import SettingsError
-from haplotype_reconstruction.science.discovery.api import bin_layout
+from haplotype_reconstruction.science.discovery.api import bin_layout, edge_penalties, hmm_bin_layout
 from haplotype_reconstruction.science.discovery.parameters import DiscoveryParameters
 from haplotype_reconstruction.science.discovery.run import block_evidence
 from haplotype_reconstruction.science.observation.estimate import rate_grid, two_level_rate
 from haplotype_reconstruction.science.observation.parameters import ObservationParameters
 from haplotype_reconstruction.science.observation.pilot import decode_units, pilot_block_indices
 from haplotype_reconstruction.science.observation.run import pilot_fit
+from haplotype_reconstruction.science.shared.parameters import PATH_DIVISOR
 from haplotype_reconstruction.science.shared.observation import (
     background_likelihoods,
     centred_log_likelihood,
@@ -56,6 +57,22 @@ def test_ob01_observation_parameters_misread_validation():
     for bad in (-0.01, 0.5, 0.75, float("nan"), float("inf")):
         with pytest.raises(SettingsError):
             ObservationParameters(allele_misread=bad)
+    for bad_cells in (0, -5):
+        with pytest.raises(SettingsError):
+            ObservationParameters(minimum_unit_cells=bad_cells)
+        with pytest.raises(SettingsError):
+            ObservationParameters(minimum_unit_cells_floor=bad_cells)
+
+    # Adaptive per-block threshold: min(minimum_unit_cells, max(minimum_unit_cells_floor, block_sites // 2)).
+    default = ObservationParameters()
+    assert default.minimum_unit_cells == 50
+    assert default.minimum_unit_cells_floor == 16
+    assert default.unit_cell_threshold(200) == 50
+    assert default.unit_cell_threshold(100) == 50
+    assert default.unit_cell_threshold(42) == 21
+    assert default.unit_cell_threshold(30) == 16
+    assert default.unit_cell_threshold(10) == 16
+    assert ObservationParameters(minimum_unit_cells=12).unit_cell_threshold(42) == 12
 
 
 def test_ob01_misread_channels_and_mixed_likelihoods(rng):
@@ -178,10 +195,12 @@ def _reference_decode_units(
     observed: np.ndarray,
     latent: np.ndarray,
     *,
-    snps_per_bin: int,
+    snps_per_bin: int | None = None,
     cohort: np.ndarray,
     unknown_entry: float,
-    switch_penalty: float,
+    switch_penalty: float | None = None,
+    intervals: np.ndarray | None = None,
+    max_bin_morgans: float = 0.00025,
     decode_rate: float,
     allele_misread: float,
     grid: np.ndarray,
@@ -193,8 +212,21 @@ def _reference_decode_units(
     rows[:-1] = latent
     unknown_row = k_founders
 
-    width, n_bins = bin_layout(n_sites, snps_per_bin)
-    edges = np.minimum(np.arange(n_bins + 1, dtype=np.int64) * width, n_sites)
+    if intervals is not None:
+        morgans = np.zeros(n_sites, dtype=np.float64)
+        if n_sites > 1:
+            morgans[1:] = np.cumsum(np.maximum(np.asarray(intervals, dtype=np.float64), 0.0))
+        bin_starts, bin_stops = hmm_bin_layout(morgans, float(max_bin_morgans))
+        n_bins = len(bin_starts)
+        edges = np.empty(n_bins + 1, dtype=np.int64)
+        edges[0] = 0
+        edges[1:] = bin_stops
+        penalties = np.asarray(edge_penalties(morgans, bin_starts, bin_stops, k_founders) / PATH_DIVISOR, dtype=np.float64)
+    else:
+        assert snps_per_bin is not None and switch_penalty is not None
+        width, n_bins = bin_layout(n_sites, snps_per_bin)
+        edges = np.minimum(np.arange(n_bins + 1, dtype=np.int64) * width, n_sites)
+        penalties = np.full(max(0, n_bins - 1), float(switch_penalty), dtype=np.float64)
     states = [(a, b) for a in range(k_founders + 1) for b in range(a, k_founders + 1)]
     n_states = len(states)
     n_unknown = np.array([int(a == unknown_row) + int(b == unknown_row) for a, b in states], dtype=np.int64)
@@ -260,9 +292,10 @@ def _reference_decode_units(
         score = emission[:, 0] - unknown_entry * n_unknown
         back = np.zeros((n_bins, n_states), dtype=np.int64)
         for b_idx in range(1, n_bins):
+            pen = float(penalties[b_idx - 1])
             new_score = np.empty(n_states, dtype=np.float64)
             for st in range(n_states):
-                values = score - switch_penalty - unknown_entry * np.maximum(n_unknown[st] - n_unknown, 0)
+                values = score - pen - unknown_entry * np.maximum(n_unknown[st] - n_unknown, 0)
                 source = int(np.argmax(values))
                 enter = values[source]
                 if score[st] >= enter:
@@ -472,14 +505,151 @@ def test_ob01_pilot_fit_uninformative_returns_empty():
         observed=np.zeros((n_samples, n_sites), dtype=bool),
         discovery_sites=np.zeros(n_sites, dtype=bool),
         founder_excluded=np.zeros(n_samples, dtype=bool),
-        block_spans=np.array([[0, n_sites]], dtype=np.int64),
+        site_information=np.zeros(n_sites, dtype=np.float64),
         cohort_frequencies=None,
         loo_frequencies=None,
     )
     obs = ObservationParameters(grid_points=9)
-    fit = pilot_fit(block_evidence(ce, 0), DiscoveryParameters(), obs, bin_reset=1e-4)
+    fit = pilot_fit(block_evidence(ce, 0, span=(0, n_sites)), DiscoveryParameters(), obs, bin_reset=1e-4)
     assert fit.block == 0
     assert fit.cells == 0
     assert fit.rows == 0
     assert fit.units.shape == (0, 9)
     assert np.array_equal(fit.grid, np.zeros(9))
+
+
+def test_ob01_decode_units_option4b_morgan_bins_and_per_edge_penalties(rng):
+    """Option 4B Morgan HMM bins + per-edge copying costs (without PATH_DIVISOR) match the independent
+    reference across coldspots, dense blocks, and heterogeneous sparse blocks, and stay 0/1-swap invariant."""
+    n_samples, n_sites, k_founders = 10, 48, 4
+    latent = rng.integers(0, 2, size=(k_founders, n_sites), dtype=np.int8)
+    # Give samples a clean crossover right after site 23 so heterogeneous gaps test per-edge switching.
+    likelihoods = np.empty((n_samples, n_sites, 3), dtype=np.float64)
+    for n in range(n_samples):
+        fa, fb = int(n % k_founders), int((n + 1) % k_founders)
+        fc = int((n + 2) % k_founders)
+        for s in range(n_sites):
+            b_row = fb if (s < 24 or n % 2 == 0) else fc
+            g = int(latent[fa, s]) + int(latent[b_row, s])
+            probs = np.full(3, 0.01)
+            probs[g] = 0.98
+            likelihoods[n, s] = probs
+    observed = rng.random((n_samples, n_sites)) > 0.1
+    q = rng.dirichlet([2.0, 2.0, 2.0], size=(n_samples, n_sites))
+    cohort = np.ascontiguousarray(np.stack((q[..., 0], q[..., 2]), axis=-1))
+    bg = background_likelihoods(likelihoods, cohort)
+    grid = rate_grid(1e-6, 0.25, 11)
+
+    # Three distinct Morgan maps: (1) 0 cM coldspot -> 1 bin; (2) dense 0.25 cM -> ~10 bins;
+    # (3) sparse heterogeneous ~5 cM block with a wide 1.2 cM jump at the crossover boundary.
+    sparse_iv = np.full(n_sites - 1, 0.0008, dtype=np.float64)
+    sparse_iv[23] = 0.012  # wide gap where switching is cheaper than inside tight clusters
+    maps = [
+        np.zeros(n_sites - 1, dtype=np.float64),
+        np.full(n_sites - 1, 0.0025 / (n_sites - 1), dtype=np.float64),
+        sparse_iv,
+    ]
+    for intervals in maps:
+        kwargs = dict(
+            cohort=cohort,
+            intervals=intervals,
+            max_bin_morgans=0.00025,
+            unknown_entry=2.5,
+            decode_rate=1e-6,
+            allele_misread=0.0,
+            grid=grid,
+        )
+        ll, cells = decode_units(likelihoods, bg, observed, latent, **kwargs)
+        ref_ll, ref_cells = _reference_decode_units(likelihoods, bg, observed, latent, **kwargs)
+        assert np.array_equal(cells, ref_cells)
+        np.testing.assert_allclose(ll, ref_ll, rtol=1e-9, atol=1e-10)
+
+        # 0/1 REF/ALT swap invariance under Option 4B decoding.
+        ll_sw, cells_sw = decode_units(
+            np.ascontiguousarray(likelihoods[..., ::-1]),
+            bg,
+            observed,
+            (1 - latent).astype(np.int8),
+            cohort=np.ascontiguousarray(cohort[..., ::-1]),
+            intervals=intervals,
+            max_bin_morgans=0.00025,
+            unknown_entry=2.5,
+            decode_rate=1e-6,
+            allele_misread=0.0,
+            grid=grid,
+        )
+        assert np.array_equal(cells_sw, cells)
+        np.testing.assert_allclose(ll_sw, ll, rtol=1e-9, atol=1e-10)
+
+    # On the 0 cM coldspot (single bin), a switching sample cannot switch inside the block so the decoder
+    # pushes it into an unexplained-copy state (0 known-state cells); on the heterogeneous sparse map, the
+    # 1.2 cM edge permits the crossover and recovers all observed cells cleanly at near-zero discordance.
+    _, cells_cold = decode_units(
+        likelihoods, bg, observed, latent,
+        cohort=cohort, intervals=maps[0], max_bin_morgans=0.00025, unknown_entry=2.5, decode_rate=1e-6, grid=grid,
+    )
+    ll_sparse, cells_sparse = decode_units(
+        likelihoods, bg, observed, latent,
+        cohort=cohort, intervals=maps[2], max_bin_morgans=0.00025, unknown_entry=2.5, decode_rate=1e-6, grid=grid,
+    )
+    assert np.all(cells_cold[1::2] == 0)
+    assert np.array_equal(cells_sparse[1::2], observed[1::2].sum(axis=1))
+    assert np.all(ll_sparse[1::2, 0] / cells_sparse[1::2] > -0.05)
+
+
+def test_ob01_pilot_fit_adaptive_unit_threshold_on_42_site_sparse_block():
+    """Wave 0A Catch #2: a 42-site H2 sparse block has at most 42 observed cells/sample, which fixed
+    minimum_unit_cells = 50 discarded completely (0 units). Adaptive min(50, max(16, 42 // 2)) = 21 restores
+    full survival on well-observed samples while excluding samples with < 21 observed cells."""
+    rng = np.random.default_rng(44002)
+    n_samples, n_sites, k_founders = 18, 42, 3
+    truth = rng.integers(0, 2, size=(k_founders, n_sites), dtype=np.int8)
+    # Ensure founder rows are well separated so discovery recovers K = 3 cleanly.
+    for s in range(0, n_sites, 3):
+        truth[0, s] = 0
+        truth[1, s] = 1
+        truth[2, s] = (s // 3) % 2
+    likelihoods = np.empty((n_samples, n_sites, 3), dtype=np.float64)
+    for n in range(n_samples):
+        fa, fb = int(n % k_founders), int((n + 1) % k_founders)
+        g = truth[fa].astype(np.int64) + truth[fb].astype(np.int64)
+        for s in range(n_sites):
+            p = np.full(3, 0.002)
+            p[g[s]] = 0.996
+            likelihoods[n, s] = p
+    observed = np.ones((n_samples, n_sites), dtype=bool)
+    # Two samples have only 15 observed cells (< adaptive threshold 21); remaining 16 have >= 35 cells (>= 21, < 50).
+    observed[0, 15:] = False
+    observed[1, 15:] = False
+    observed[2:, ::10] = False  # 37 observed cells each (< 50, >= 21)
+    cohort = np.full((n_samples, n_sites, 2), 0.25, dtype=np.float32)
+    positions = np.arange(1, n_sites + 1, dtype=np.int64) * 20_000  # 820 kb
+    ce = ContigEvidence(
+        payload_identity="test-sparse-42",
+        contig="c1",
+        sample_ids=tuple(f"s{i:02d}" for i in range(n_samples)),
+        positions=positions,
+        counts=np.zeros((n_samples, n_sites, 2), dtype=np.int32),
+        likelihoods=likelihoods,
+        observed=observed,
+        discovery_sites=np.ones(n_sites, dtype=bool),
+        founder_excluded=np.zeros(n_samples, dtype=bool),
+        site_information=np.ones(n_sites, dtype=np.float64),
+        cohort_frequencies=np.full((n_sites, 3), [0.25, 0.5, 0.25], dtype=np.float64),
+        loo_frequencies=cohort,
+    )
+    obs = ObservationParameters(grid_points=9)
+    assert obs.unit_cell_threshold(n_sites) == 21
+    # ~4.1 cM sparse block (0.001 M per adjacent site gap).
+    intervals = np.full(n_sites - 1, 0.001, dtype=np.float64)
+    fit = pilot_fit(
+        block_evidence(ce, 0, span=(0, n_sites)),
+        DiscoveryParameters(),
+        obs,
+        bin_reset=0.002,
+        intervals=intervals,
+    )
+    assert fit.rows >= 2
+    assert fit.cells > 0
+    # Exactly the 16 samples with >= 21 observed cells survive (under fixed 50 this was 0!).
+    assert fit.units.shape == (16, 9)

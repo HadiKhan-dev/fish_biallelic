@@ -138,8 +138,9 @@ def build_graph(
     piloted = tuple(c for c in order if c in analysis.included)
     evidence_keys = tuple(_key("evidence", e) for e in piloted)
     for c in piloted:
-        # The pilot prices discovery's switch between bins on the configured map (it runs before relatedness).
-        nodes.append(Node(_key("observation_fits", c), evidence_keys, (f"map:{c}",)))
+        # The pilot partitions blocks and prices switches between bins on every analysed contig's configured map
+        # (runs before relatedness).
+        nodes.append(Node(_key("observation_fits", c), evidence_keys, ("maps",)))
     observation = _key("observation")
     nodes.append(Node(observation, tuple(_key("observation_fits", c) for c in piloted)))
     relatedness = _key("relatedness")
@@ -152,8 +153,8 @@ def build_graph(
         maps = (f"map:{c}",)
         nodes.extend(
             (
-                # Discovery prices a switch between bins on the working map (science.discovery.run.block_bin_reset): it is
-                # the first map consumer of the contig's chain.
+                # Discovery partitions blocks (H1/H2) and prices switches between bins (H3) on the working map:
+                # it is the first working-map consumer of the contig's chain.
                 Node(discovery, (ev, observation, relatedness) if adopt_rate else (ev, observation), maps),
                 Node(initial, (discovery, ev, relatedness) if adopt_rate else (discovery, ev), maps),
                 Node(context1, (initial, ev), maps),
@@ -566,10 +567,9 @@ def stage_modules(task):
 def step_preloads(step: str) -> tuple[str, ...]:
     """The stage implementations of every stage of a workflow step, whether or not a cut selects their tasks.
 
-    A step's compiled kernels are cached under a key of the code the step can run (engine.kernels.cache_key). Before
-    the run calibration a reconstruction stops at the final assembly: keyed by its selected tasks alone, the same
-    command after the calibration (painting and refit added) had another key and compiled every kernel of the step a
-    second time (about 2,200 CPU-seconds on a small example). Keyed by the whole step, the first pass compiles once."""
+    Compiled kernels share one host cache keyed by the full package tree (engine.kernels.package_cache_key),
+    while preloading every stage of a step keeps one stable forkserver import closure across pre- and
+    post-calibration invocations of that step."""
     modules: list[str] = []
     for name, spec in STAGES.items():
         if step in spec.steps:

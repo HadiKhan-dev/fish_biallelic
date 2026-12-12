@@ -277,7 +277,14 @@ def _bank_search(
     if ties is not None:
         ties.note("ls.bank.completion.overflow", inside_tie=overflow > 0)
     workspace = prepare_workspace(
-        likelihood, observed, model, bin_reset=bin_reset, cohort=cohort, reverse=reverse, threads=threads,
+        likelihood,
+        observed,
+        model,
+        bin_reset=bin_reset,
+        intervals=intervals,
+        cohort=cohort,
+        reverse=reverse,
+        threads=threads,
         unknown_copy_mass=unknown_mass,
     )
     quanta = workspace.quanta
@@ -458,6 +465,30 @@ def _bank_search(
         if score is None:
             return None
         solution = score.solution
+        rle = solution.bin_assignments
+        if rle is not None:
+            key = (
+                solution.key,
+                rle.seg_offsets.tobytes(),
+                rle.seg_bstop.tobytes(),
+                rle.seg_a.tobytes(),
+                rle.seg_b.tobytes(),
+                rle.tie_offsets.tobytes(),
+                rle.tie_states.tobytes(),
+            )
+            if key not in releases:
+                _, _, calls = release_alleles(
+                    likelihood,
+                    solution.haplotypes,
+                    solution.assignments,
+                    observed,
+                    cohort,
+                    discovery_config.release,
+                    quanta,
+                    bin_assignments=rle,
+                )
+                releases[key] = calls
+            return releases[key], solution.haplotypes
         tie_mask = solution_tie_mask(solution)
         key = (solution.key, tie_mask.tobytes())
         if key not in releases:

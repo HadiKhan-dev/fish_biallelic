@@ -47,12 +47,14 @@ class ContigEvidence:
     founder_excluded: bool[N] samples flagged by the contamination QC on this contig (all False
         when the QC is off or did not apply). Founder construction sees them unobserved
         (:meth:`founder_view`); painting and later stages use every sample's evidence.
-    block_spans: int64[B, 2] discovery blocks as [start, stop) indices into the site axis:
-        consecutive non-overlapping windows of ``EvidenceConfig.block_sites`` sites (200; the last
-        block may be shorter).
+    site_information: float64[L] empirical genotype mutual information per active founder-view
+        sample (nats) at every site (exact 0 on monomorphs, fixed-het paralogs, unobserved or
+        uniform-GL sites, and non-discovery sites; bitwise 0/1 REF/ALT swap invariant). Discovery
+        blocks are partitioned downstream from ``(positions, genetic_map, site_information,
+        discovery_sites)`` rather than stored on evidence.
     """
 
-    schema: int = schema_field(3)
+    schema: int = schema_field(4)
     payload_identity: str = record_field("obs", dtype="str", kw_only=True)
     contig: str = record_field("obs", axes=(), units="1", dtype="str")
     sample_ids: tuple[str, ...] = record_field("obs", axes=("N",), units="1", dtype="str")
@@ -66,7 +68,7 @@ class ContigEvidence:
     observed: NDArray[np.bool_] | PairArray = record_field("evidence", axes=("N", "L"), units="1", dtype="bool")
     discovery_sites: NDArray[np.bool_] = record_field("state", axes=("L",), units="1", dtype="bool")
     founder_excluded: NDArray[np.bool_] = record_field("state", axes=("N",), units="1", dtype="bool")
-    block_spans: NDArray[np.int64] = record_field("state", axes=("B", "2"), units="site", dtype="int64")
+    site_information: NDArray[np.float64] = record_field("evidence", axes=("L",), units="nats", dtype="float64")
     cohort_frequencies: NDArray[np.float64] | None = record_field(
         "state", axes=("L", "3"), units="probability", dtype="float64", default=None, kw_only=True
     )
@@ -92,10 +94,10 @@ class ContigEvidence:
             object.__setattr__(self, "observed", frozen_array(self.observed, np.bool_))
         object.__setattr__(self, "discovery_sites", frozen_array(self.discovery_sites, np.bool_))
         object.__setattr__(self, "founder_excluded", frozen_array(self.founder_excluded, np.bool_))
-        spans = np.asarray(self.block_spans, np.int64)
-        if spans.ndim != 2 or spans.shape[1] != 2:
-            spans = spans.reshape(-1, 2)
-        object.__setattr__(self, "block_spans", frozen_array(spans, np.int64))
+        info = np.asarray(self.site_information, np.float64)
+        if info.shape != (len(self.positions),):
+            raise ValueError(f"site_information must have shape ({len(self.positions)},); got {info.shape}")
+        object.__setattr__(self, "site_information", frozen_array(info, np.float64))
         if self.cohort_frequencies is not None:
             object.__setattr__(self, "cohort_frequencies", frozen_array(self.cohort_frequencies, np.float64))
         if self.loo_frequencies is not None:
@@ -109,22 +111,13 @@ class ContigEvidence:
     def n_sites(self) -> int:
         return len(self.positions)
 
-    @property
-    def n_blocks(self) -> int:
-        return len(self.block_spans)
-
-    def block(self, index: int) -> slice:
-        """Site-axis slice of discovery block ``index``."""
-        start, stop = self.block_spans[index]
-        return slice(int(start), int(stop))
-
     def founder_view(self) -> ContigEvidence:
         """Founder construction's missing-data view (discovery through founder refit).
 
         Excluded rows have no observations. Immutable counts and likelihoods are shared:
         consumers must mask unobserved cells before reading them, or materialise their
         neutral values (zero counts, likelihoods 1/3) in the block/view they already copy.
-        Site axis, discovery sites and blocks are unchanged. No exclusions returns self.
+        Site axis, discovery sites and site_information are unchanged. No exclusions returns self.
         """
         if not self.founder_excluded.any():
             return self

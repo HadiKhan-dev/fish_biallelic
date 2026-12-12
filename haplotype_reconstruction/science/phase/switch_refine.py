@@ -39,17 +39,29 @@ from .parameters import (
     CAL_REF_RATE_FLOOR,
     CAL_REF_RATE_LIMIT,
     IMPOSSIBLE_LOG_WEIGHT,
+    INTERIOR_MARGIN_MAX_SITES,
+    INTERIOR_MARGIN_MIN_SITES,
+    INTERIOR_MARGIN_MORGANS,
     INTERIOR_SWITCH_DISTANCE,
     MEIOSIS_SWITCH_MINIMUM,
+    NOT_COPY_TRANSITION_MINIMUM,
     SWITCH_ZONE_ACTIVE_MASS,
     SWITCH_ZONE_MAX_STATES,
     SWITCH_ZONE_PAD_BINS,
+    SWITCH_ZONE_PAD_MAX_SITES,
+    SWITCH_ZONE_PAD_MIN_SITES,
+    SWITCH_ZONE_PAD_MORGANS,
     SWITCH_ZONE_READ_CUTOFF_MULTIPLIER,
     SWITCH_ZONE_TV_THRESHOLD,
 )
 
 NEG = IMPOSSIBLE_LOG_WEIGHT
 _NEG_GUARD = -1e290
+_LOG_HALF = math.log(0.5)
+_ONE_MINUS_EPS = float(np.nextafter(1.0, 0.0))
+# Relative tie band across SWITCH_ZONE_MAX_STATES: ~10^6x above ULP/swap drift and far below real posterior gaps,
+# ensuring truncation never splits a tie/near-tie tier by arbitrary state-index order.
+_ACTIVE_PAIR_TIE_REL = 1e-6
 
 _F = types.float64
 _I = types.int64
@@ -139,10 +151,13 @@ _OVERLOADS = {
     "read_sharing_temper": ((_I1, _F32_2, _F, _F),),
     "_log_label_pair_message": ((_F2, _I1, _I1, _I),),
     "_boundary_step_log": ((_F1, _I1, _I1, _F, _I, _I),),
+    "_linked_slot_log_trans": ((_I, _I, _I, _F, _F, _F, _F, _F, _F, _F, _F, _F1),),
+    "_boundary_step_log_linked": ((_F1, _I1, _I1, _F, _F, _I, _I, _F, _F, _F1, _B),),
     "_site_pair_loglik": ((_I8, _I8, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F),),
     "_build_zone_emissions": ((_I1, _I1, _I8_2, _F2, _I2, _F2, _F32_2, _F2, _F1, _F, _F),),
     "_build_meiosis_zone_emissions": ((_I1, _I1, _I2, _I2, _I8_2, _F2, _I2, _F2, _F32_2, _F2, _F1, _F, _F),),
     "_site_zone_fb_em": ((_F2, _I1, _I1, _F1, _F1, _F1, _F1, _I, _I),),
+    "_site_zone_fb_em_linked": ((_F2, _I1, _I1, _F1, _F1, _F1, _F1, _I, _I, _F, _F, _F1),),
     "_scatter_zone_posteriors": ((_I1, _I1, _F2, _I),),
 }
 
@@ -277,15 +292,99 @@ def component_site_morgans(
     return np.ascontiguousarray(out, dtype=np.float64)
 
 
+def padded_switch_zone(
+    sw_edges: np.ndarray,
+    n_bins: int,
+    bin_distance_morgans: np.ndarray | None,
+    bin_site_counts: np.ndarray | None,
+    *,
+    min_bins: int = SWITCH_ZONE_PAD_BINS,
+    min_morgans: float = SWITCH_ZONE_PAD_MORGANS,
+    min_sites: int = SWITCH_ZONE_PAD_MIN_SITES,
+    max_sites: int = SWITCH_ZONE_PAD_MAX_SITES,
+) -> np.ndarray:
+    """bool[B]: symmetric padded zone around each switch edge e (between bins e - 1 and e).
+
+    Each flank starts with ``min_bins`` bins (``l .. e - 1`` on the left, ``e .. r`` on the right) and expands
+    outward until both ``span_m >= min_morgans`` and ``sites >= min_sites`` are met, stopping once
+    ``sites >= max_sites`` so Delta M = 0 coldspots cannot expand past a bounded site cap. Genetic distance is
+    accumulated outward from the edge midpoint ``0.5 * dm[e - 1]`` for exact chromosome-mirror symmetry.
+    """
+    in_zone = np.zeros(n_bins, dtype=np.bool_)
+    if len(sw_edges) == 0 or n_bins <= 0 or min_bins <= 0:
+        return in_zone
+    use_geom = (
+        bin_distance_morgans is not None
+        and bin_site_counts is not None
+        and len(bin_distance_morgans) == max(0, n_bins - 1)
+        and len(bin_site_counts) == n_bins
+    )
+    dm = np.asarray(bin_distance_morgans, dtype=np.float64) if use_geom else None
+    counts = np.asarray(bin_site_counts, dtype=np.int64) if use_geom else None
+    # Cushion above float64 interval-subtraction ULP drift at 500-1000 cM (~2e-15 M/edge) and far below 0.05 cM.
+    m_target = max(0.0, float(min_morgans) - max(1e-11, float(min_morgans) * 1e-9))
+    for e_raw in sw_edges:
+        e = int(e_raw)
+        if not use_geom:
+            in_zone[max(0, e - min_bins) : min(n_bins, e + min_bins)] = True
+            continue
+        # Left flank: bins l .. e - 1
+        if 0 < e <= n_bins:
+            l = max(0, e - min_bins)
+            span_m = 0.5 * float(dm[e - 1]) if e < n_bins else 0.0
+            for k in range(e - 2, l - 1, -1):
+                span_m += float(dm[k])
+            sites = 0
+            for k in range(e - 1, l - 1, -1):
+                sites += int(counts[k])
+            while l > 0:
+                if span_m >= m_target and sites >= min_sites:
+                    break
+                if sites >= max_sites:
+                    break
+                l -= 1
+                span_m += float(dm[l])
+                sites += int(counts[l])
+            in_zone[l:e] = True
+        # Right flank: bins e .. r
+        if 0 <= e < n_bins:
+            r = min(n_bins - 1, e + min_bins - 1)
+            span_m = 0.5 * float(dm[e - 1]) if e > 0 else 0.0
+            for k in range(e, r):
+                span_m += float(dm[k])
+            sites = 0
+            for k in range(e, r + 1):
+                sites += int(counts[k])
+            while r + 1 < n_bins:
+                if span_m >= m_target and sites >= min_sites:
+                    break
+                if sites >= max_sites:
+                    break
+                r += 1
+                span_m += float(dm[r - 1])
+                sites += int(counts[r])
+            in_zone[e : r + 1] = True
+    return in_zone
+
+
 def interior_bin_mask(
     x_default: np.ndarray,
     x_mirror: np.ndarray,
     min_distance: int = INTERIOR_SWITCH_DISTANCE,
+    *,
+    bin_distance_morgans: np.ndarray | None = None,
+    bin_site_counts: np.ndarray | None = None,
+    min_morgans: float = INTERIOR_MARGIN_MORGANS,
+    min_sites: int = INTERIOR_MARGIN_MIN_SITES,
+    max_sites: int = INTERIOR_MARGIN_MAX_SITES,
 ) -> np.ndarray:
-    """bool[N, B]: True at bins at least ``min_distance`` bins from every unordered MAP pair switch edge in either solve.
+    """bool[N, B]: True at bins safely interior to every unordered MAP pair switch edge in either solve.
 
-    A switch edge e (between bins e and e + 1) has distance 0 on bins e and e + 1, distance 1 on bins e - 1 and e + 2,
-    and distance >= 2 outside [e - 1, e + 2]. Strictly symmetric in both solves and under 0/1 allele swap.
+    When ``bin_distance_morgans`` and ``bin_site_counts`` are supplied (H14), excludes a symmetric flank around
+    each switch edge covering at least ``min_distance`` bins AND (``min_morgans`` Morgans AND ``min_sites`` sites),
+    capped at ``max_sites`` per flank on Delta M = 0 coldspots. Without bin geometry (unit-test fallback), excludes
+    ``min_distance`` bins on each side. Strictly symmetric in both solves, under chromosome reversal, and under 0/1
+    allele swap.
     """
     n_samples, _, n_bins = x_default.shape
     interior = np.ones((n_samples, n_bins), dtype=np.bool_)
@@ -296,6 +395,23 @@ def interior_bin_mask(
         u0 = np.minimum(track[:, 0], track[:, 1])
         u1 = np.maximum(track[:, 0], track[:, 1])
         sw_edge |= (u0[:, 1:] != u0[:, :-1]) | (u1[:, 1:] != u1[:, :-1])
+    if bin_distance_morgans is not None and bin_site_counts is not None:
+        for n in range(n_samples):
+            edges = np.flatnonzero(sw_edge[n]) + 1
+            if len(edges) == 0:
+                continue
+            excl = padded_switch_zone(
+                edges,
+                n_bins,
+                bin_distance_morgans,
+                bin_site_counts,
+                min_bins=min_distance,
+                min_morgans=min_morgans,
+                min_sites=min_sites,
+                max_sites=max_sites,
+            )
+            interior[n] &= ~excl
+        return np.ascontiguousarray(interior, dtype=np.bool_)
     for offset in range(1 - min_distance, min_distance + 1):
         if offset < 0:
             k = -offset
@@ -750,6 +866,116 @@ def _boundary_step_log(raw_log, px, py, r_edge, n_dest0, n_dest1):
     return out
 
 
+@kernel(overloads=_OVERLOADS["_linked_slot_log_trans"], cache=True, inline="always", nogil=True)
+def _linked_slot_log_trans(kind, s, t, r_edge, mstay, mmove, lr_free, ain, astay, bout, bstay, ldest):
+    """Exact log P(source s -> t) for one homologue slot.
+
+    For a linked slot (``kind == 1``), matches ``kernels.slot_log_transition`` (at ``reset = r_edge`` with destination
+    law ``ldest``). For the free slot of a half-linked sample (``kind == 0``), uses uniform ``r_edge / (S - 1)``
+    off-diagonal transitions (consistent with unlinked ``_site_zone_fb_em``) rather than ``ldest``-weighted free
+    transitions.
+    """
+    if kind == 0:
+        return mstay if s == t else lr_free
+    if s < 2:
+        if t < 2:
+            return astay + (mstay if s == t else mmove)
+        lt = ldest[t - 2]
+        return ain + lt if (ain > _NEG_GUARD and lt > _NEG_GUARD) else NEG
+    if t >= 2:
+        if bstay <= _NEG_GUARD:
+            return NEG
+        lt = ldest[t - 2]
+        if s == t:
+            pi_t = math.exp(lt) if lt > _NEG_GUARD else 0.0
+            return bstay + math.log1p(-r_edge * (1.0 - pi_t))
+        return bstay + mmove + lt if lt > _NEG_GUARD else NEG
+    return bout + _LOG_HALF if bout > _NEG_GUARD else NEG
+
+
+@kernel(overloads=_OVERLOADS["_boundary_step_log_linked"], cache=True, nogil=True)
+def _boundary_step_log_linked(
+    raw_log, px, py, r_edge, d_edge, kind0, kind1, failure_rate, failure_length, ldest, backward
+):
+    """Single-edge log-transition step for linked/half-linked boundary messages using the exact non-copy failure law.
+
+    When ``backward`` is False (left boundary), advances ``raw_log`` forward:
+        out[b] = logsumexp_a (raw_log[a] + log P(a -> b)).
+    When ``backward`` is True (right boundary), advances ``raw_log`` backward:
+        out[a] = logsumexp_b (log P(a -> b) + raw_log[b]).
+    """
+    M = len(px)
+    S = len(ldest)
+    out = np.full(M, NEG, dtype=np.float64)
+    mstay = math.log1p(-r_edge)
+    mmove = math.log(r_edge)
+    lr_free = mmove - math.log(max(1.0, float(S - 1)))
+    lam = failure_rate
+    mu = 1.0 / failure_length
+    rate_sum = lam + mu
+    share = lam / rate_sum
+    z = -math.expm1(-rate_sum * d_edge)
+    if z < NOT_COPY_TRANSITION_MINIMUM:
+        z = NOT_COPY_TRANSITION_MINIMUM
+    alpha = share * z
+    if alpha >= _ONE_MINUS_EPS:
+        alpha = _ONE_MINUS_EPS
+    beta = (1.0 - share) * z
+    if beta >= _ONE_MINUS_EPS:
+        beta = _ONE_MINUS_EPS
+    ain = math.log(alpha) if alpha > 0.0 else NEG
+    astay = math.log1p(-alpha) if alpha > 0.0 else 0.0
+    bout = math.log(beta) if beta > 0.0 else NEG
+    bstay = math.log1p(-beta) if beta > 0.0 else 0.0
+    if not backward:
+        for b_i in range(M):
+            acc = NEG
+            bx = px[b_i]
+            by = py[b_i]
+            for a_i in range(M):
+                rv = raw_log[a_i]
+                if rv <= _NEG_GUARD:
+                    continue
+                tr0 = _linked_slot_log_trans(
+                    kind0, px[a_i], bx, r_edge, mstay, mmove, lr_free, ain, astay, bout, bstay, ldest
+                )
+                tr1 = _linked_slot_log_trans(
+                    kind1, py[a_i], by, r_edge, mstay, mmove, lr_free, ain, astay, bout, bstay, ldest
+                )
+                if tr0 <= _NEG_GUARD or tr1 <= _NEG_GUARD:
+                    continue
+                v = rv + tr0 + tr1
+                if v > acc:
+                    acc = v + math.log1p(math.exp(acc - v)) if acc > _NEG_GUARD else v
+                elif v > _NEG_GUARD:
+                    acc = acc + math.log1p(math.exp(v - acc))
+            out[b_i] = acc
+    else:
+        for a_i in range(M):
+            acc = NEG
+            ax = px[a_i]
+            ay = py[a_i]
+            for b_i in range(M):
+                rv = raw_log[b_i]
+                if rv <= _NEG_GUARD:
+                    continue
+                tr0 = _linked_slot_log_trans(
+                    kind0, ax, px[b_i], r_edge, mstay, mmove, lr_free, ain, astay, bout, bstay, ldest
+                )
+                tr1 = _linked_slot_log_trans(
+                    kind1, ay, py[b_i], r_edge, mstay, mmove, lr_free, ain, astay, bout, bstay, ldest
+                )
+                if tr0 <= _NEG_GUARD or tr1 <= _NEG_GUARD:
+                    continue
+                v = tr0 + tr1 + rv
+                if v > acc:
+                    acc = v + math.log1p(math.exp(acc - v)) if acc > _NEG_GUARD else v
+                elif v > _NEG_GUARD:
+                    acc = acc + math.log1p(math.exp(v - acc))
+            out[a_i] = acc
+    return out
+
+
 @kernel(overloads=_OVERLOADS["_site_pair_loglik"], cache=True, inline="always", nogil=True)
 def _site_pair_loglik(
     ax, ay, dx, dy, g0, g1, g2, t0, t1, t2, pi0, pi1, bg, a_keep, e_dep, allele_misread
@@ -1027,6 +1253,150 @@ def _site_zone_fb_em(em, pair_x, pair_y, init_log, end_log, log_r_site, log_stay
     return post_loso, log_z_loso
 
 
+@kernel(overloads=_OVERLOADS["_site_zone_fb_em_linked"], cache=True, nogil=True)
+def _site_zone_fb_em_linked(
+    em, pair_x, pair_y, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest
+):
+    """Exact site-level forward-backward for linked/half-linked samples with exact non-copy failure transitions."""
+    W, M = em.shape
+    S = len(ldest)
+    post_loso = np.zeros((W, M), dtype=np.float64)
+    log_z_loso = np.full(W, NEG, dtype=np.float64)
+    if W == 0 or M == 0:
+        return post_loso, log_z_loso
+
+    alpha_pred = np.full((W, M), NEG, dtype=np.float64)
+    alpha = np.full((W, M), NEG, dtype=np.float64)
+    for m_idx in range(M):
+        iv = init_log[m_idx]
+        if iv > _NEG_GUARD:
+            alpha_pred[0, m_idx] = iv
+            alpha[0, m_idx] = iv + em[0, m_idx]
+
+    log_s_pen = math.log(max(1.0, float(S - 1)))
+    lam = failure_rate
+    mu = 1.0 / failure_length
+    rate_sum = lam + mu
+    share = lam / rate_sum
+
+    for i in range(1, W):
+        r_e = r_site[i - 1]
+        d_e = d_site[i - 1]
+        mstay = math.log1p(-r_e)
+        mmove = math.log(r_e)
+        lr_free = mmove - log_s_pen
+        z = -math.expm1(-rate_sum * d_e)
+        if z < NOT_COPY_TRANSITION_MINIMUM:
+            z = NOT_COPY_TRANSITION_MINIMUM
+        alpha_e = share * z
+        if alpha_e >= _ONE_MINUS_EPS:
+            alpha_e = _ONE_MINUS_EPS
+        beta_e = (1.0 - share) * z
+        if beta_e >= _ONE_MINUS_EPS:
+            beta_e = _ONE_MINUS_EPS
+        ain = math.log(alpha_e) if alpha_e > 0.0 else NEG
+        astay = math.log1p(-alpha_e) if alpha_e > 0.0 else 0.0
+        bout = math.log(beta_e) if beta_e > 0.0 else NEG
+        bstay = math.log1p(-beta_e) if beta_e > 0.0 else 0.0
+        for b in range(M):
+            acc = NEG
+            bx = pair_x[b]
+            by = pair_y[b]
+            for a in range(M):
+                av = alpha[i - 1, a]
+                if av <= _NEG_GUARD:
+                    continue
+                tr0 = _linked_slot_log_trans(
+                    kind0, pair_x[a], bx, r_e, mstay, mmove, lr_free, ain, astay, bout, bstay, ldest
+                )
+                tr1 = _linked_slot_log_trans(
+                    kind1, pair_y[a], by, r_e, mstay, mmove, lr_free, ain, astay, bout, bstay, ldest
+                )
+                if tr0 <= _NEG_GUARD or tr1 <= _NEG_GUARD:
+                    continue
+                v = av + tr0 + tr1
+                if v > acc:
+                    acc = v + math.log1p(math.exp(acc - v)) if acc > _NEG_GUARD else v
+                elif v > _NEG_GUARD:
+                    acc = acc + math.log1p(math.exp(v - acc))
+            alpha_pred[i, b] = acc
+            if acc > _NEG_GUARD:
+                alpha[i, b] = acc + em[i, b]
+
+    beta = np.full((W, M), NEG, dtype=np.float64)
+    for m_idx in range(M):
+        beta[W - 1, m_idx] = end_log[m_idx]
+    for i in range(W - 2, -1, -1):
+        r_e = r_site[i]
+        d_e = d_site[i]
+        mstay = math.log1p(-r_e)
+        mmove = math.log(r_e)
+        lr_free = mmove - log_s_pen
+        z = -math.expm1(-rate_sum * d_e)
+        if z < NOT_COPY_TRANSITION_MINIMUM:
+            z = NOT_COPY_TRANSITION_MINIMUM
+        alpha_e = share * z
+        if alpha_e >= _ONE_MINUS_EPS:
+            alpha_e = _ONE_MINUS_EPS
+        beta_e = (1.0 - share) * z
+        if beta_e >= _ONE_MINUS_EPS:
+            beta_e = _ONE_MINUS_EPS
+        ain = math.log(alpha_e) if alpha_e > 0.0 else NEG
+        astay = math.log1p(-alpha_e) if alpha_e > 0.0 else 0.0
+        bout = math.log(beta_e) if beta_e > 0.0 else NEG
+        bstay = math.log1p(-beta_e) if beta_e > 0.0 else 0.0
+        for a in range(M):
+            acc = NEG
+            ax = pair_x[a]
+            ay = pair_y[a]
+            for b in range(M):
+                bv = beta[i + 1, b]
+                if bv <= _NEG_GUARD:
+                    continue
+                tr0 = _linked_slot_log_trans(
+                    kind0, ax, pair_x[b], r_e, mstay, mmove, lr_free, ain, astay, bout, bstay, ldest
+                )
+                tr1 = _linked_slot_log_trans(
+                    kind1, ay, pair_y[b], r_e, mstay, mmove, lr_free, ain, astay, bout, bstay, ldest
+                )
+                if tr0 <= _NEG_GUARD or tr1 <= _NEG_GUARD:
+                    continue
+                v = tr0 + tr1 + em[i + 1, b] + bv
+                if v > acc:
+                    acc = v + math.log1p(math.exp(acc - v)) if acc > _NEG_GUARD else v
+                elif v > _NEG_GUARD:
+                    acc = acc + math.log1p(math.exp(v - acc))
+            beta[i, a] = acc
+
+    for i in range(W):
+        top = NEG
+        for m_idx in range(M):
+            ap = alpha_pred[i, m_idx]
+            bp = beta[i, m_idx]
+            if ap <= _NEG_GUARD or bp <= _NEG_GUARD:
+                continue
+            vl = ap + bp
+            if vl > top:
+                top = vl
+        if top <= _NEG_GUARD:
+            continue
+        z_acc = 0.0
+        for m_idx in range(M):
+            ap = alpha_pred[i, m_idx]
+            bp = beta[i, m_idx]
+            if ap <= _NEG_GUARD or bp <= _NEG_GUARD:
+                continue
+            wl = math.exp((ap + bp) - top)
+            post_loso[i, m_idx] = wl
+            z_acc += wl
+        if z_acc > 0.0:
+            log_z_loso[i] = top + math.log(z_acc)
+            inv_z = 1.0 / z_acc
+            for m_idx in range(M):
+                post_loso[i, m_idx] *= inv_z
+    return post_loso, log_z_loso
+
+
 @kernel(overloads=_OVERLOADS["_scatter_zone_posteriors"], cache=True, nogil=True)
 def _scatter_zone_posteriors(px, py, post_loso, S):
     """Scatter post_loso[W, M] onto dense label-pair posterior z_gp[W, S, S]."""
@@ -1068,8 +1438,10 @@ def _select_active_pairs(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Deterministic, 0/1-swap-invariant top <= SWITCH_ZONE_MAX_STATES state pairs in canonical (p0, p1) order.
 
-    When ``pair_symmetric=True`` (unlinked/gauge samples), mirror pairs ``(u, v)`` and ``(v, u)`` are ranked and
-    admitted together so truncation at ``SWITCH_ZONE_MAX_STATES`` never splits a mirror pair in half.
+    Prioritises MAP states ahead of posterior mass in both modes and never splits a tie/near-tie tier across
+    ``SWITCH_ZONE_MAX_STATES`` (dropping the whole split tier so truncation is 0/1-swap and founder-permutation
+    invariant). When ``pair_symmetric=True`` (unlinked/gauge samples), mirror pairs ``(u, v)`` and ``(v, u)`` are
+    ranked, admitted, and dropped together so truncation never splits a mirror pair in half.
     """
     if pair_symmetric:
         S = max_p.shape[0]
@@ -1081,14 +1453,31 @@ def _select_active_pairs(
             active_u[u, v] = True
             is_map_u[u, v] = True
         us, vs = np.nonzero(active_u)
-        order = np.lexsort((vs, us, -sym_max[us, vs], (~is_map_u[us, vs]).astype(np.int8)))
-        px_list: list[int] = []
-        py_list: list[int] = []
+        scores_u = sym_max[us, vs]
+        map_u = is_map_u[us, vs]
+        order = np.lexsort((vs, us, -scores_u, (~map_u).astype(np.int8)))
+        kept: list[tuple[int, int, float, bool]] = []
+        n_states = 0
+        cut_score: float | None = None
+        cut_is_map = False
         for idx_o in order.tolist():
             u, v = int(us[idx_o]), int(vs[idx_o])
             cost = 1 if u == v else 2
-            if len(px_list) + cost > SWITCH_ZONE_MAX_STATES:
-                continue
+            if n_states + cost > SWITCH_ZONE_MAX_STATES:
+                cut_score = float(scores_u[idx_o])
+                cut_is_map = bool(map_u[idx_o])
+                break
+            kept.append((u, v, float(scores_u[idx_o]), bool(map_u[idx_o])))
+            n_states += cost
+        if cut_score is not None:
+            thr = cut_score * (1.0 + _ACTIVE_PAIR_TIE_REL) if cut_score > 0.0 else 0.0
+            if not cut_is_map:
+                kept = [item for item in kept if item[3] or item[2] > thr]
+            else:
+                kept = [item for item in kept if item[2] > thr]
+        px_list: list[int] = []
+        py_list: list[int] = []
+        for u, v, _, _ in kept:
             px_list.append(u)
             py_list.append(v)
             if u != v:
@@ -1102,12 +1491,32 @@ def _select_active_pairs(
         return np.ascontiguousarray(px, dtype=np.int64), np.ascontiguousarray(py, dtype=np.int64)
 
     active = max_p >= SWITCH_ZONE_ACTIVE_MASS
+    is_map = np.zeros(max_p.shape, dtype=np.bool_)
     for a, b in zip(map0_slice.tolist(), map1_slice.tolist(), strict=True):
-        active[int(a), int(b)] = True
+        ai, bi = int(a), int(b)
+        active[ai, bi] = True
+        is_map[ai, bi] = True
     px, py = np.nonzero(active)
     if len(px) > SWITCH_ZONE_MAX_STATES:
-        order = np.lexsort((py, px, -max_p[px, py]))[:SWITCH_ZONE_MAX_STATES]
+        scores = max_p[px, py]
+        map_flags = is_map[px, py]
+        order = np.lexsort((py, px, -scores, (~map_flags).astype(np.int8)))
         px, py = px[order], py[order]
+        scores = scores[order]
+        map_flags = map_flags[order]
+        cut_is_map = bool(map_flags[SWITCH_ZONE_MAX_STATES])
+        cut_score = float(scores[SWITCH_ZONE_MAX_STATES])
+        px = px[:SWITCH_ZONE_MAX_STATES]
+        py = py[:SWITCH_ZONE_MAX_STATES]
+        scores = scores[:SWITCH_ZONE_MAX_STATES]
+        map_flags = map_flags[:SWITCH_ZONE_MAX_STATES]
+        thr = cut_score * (1.0 + _ACTIVE_PAIR_TIE_REL) if cut_score > 0.0 else 0.0
+        if not cut_is_map:
+            keep = map_flags | (scores > thr)
+        else:
+            keep = scores > thr
+        px, py = px[keep], py[keep]
+    if len(px) > 1:
         canon = np.lexsort((py, px))
         px, py = px[canon], py[canon]
     return np.ascontiguousarray(px, dtype=np.int64), np.ascontiguousarray(py, dtype=np.int64)
@@ -1186,12 +1595,16 @@ def _zone_sector_boundaries(
     S: int,
     refine: SwitchRefineContext,
     init_prior: np.ndarray | None = None,
+    *,
+    linked_transition: tuple[int, int, float, float, np.ndarray] | None = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     """Compute exact per-left-gauge-sector boundary messages ``[(init_log, end_log), ...]`` for zone [lo_b, hi_b].
 
     When ``G == 2`` (sample has children), couples left gauge ``g_L`` at ``max(0, lo_b - 1)`` to right gauge ``g_R``
     at ``min(B - 1, hi_b + 1)`` through the exact log-space matrix product ``TG_zone = prod TG[b]``, applying one
-    common scalar shift across active sectors so relative sector log-partition weights remain exact.
+    common scalar shift across active sectors so relative sector log-partition weights remain exact. When
+    ``linked_transition`` is supplied (linked/half-linked sample), advances boundaries using the exact non-copy
+    transition law (forward at the left boundary, backward at the right boundary).
     """
     M = len(px)
     G = alpha.shape[3]
@@ -1199,16 +1612,18 @@ def _zone_sector_boundaries(
     tg_zone = _gauge_zone_transition(tg, lo_b, hi_b, B) if G == 2 else None
 
     r_l = 0.0
+    d_l = 0.0
     labs0_l = labs1_l = None
     if lo_b > 0:
         if labels0 is not None and labels1 is not None:
             labs0_l = np.require(labels0[lo_b - 1], dtype=np.int64, requirements=("C", "W"))
             labs1_l = np.require(labels1[lo_b - 1], dtype=np.int64, requirements=("C", "W"))
         if s_lo > 0:
+            d_l = max(0.0, float(refine.site_cum_morgans[s_lo] - refine.site_cum_morgans[s_lo - 1]))
             r_l = _interval_recomb(
                 float(refine.site_pos[s_lo - 1]),
                 float(refine.site_pos[s_lo]),
-                float(refine.site_cum_morgans[s_lo] - refine.site_cum_morgans[s_lo - 1]),
+                d_l,
                 refine.protected,
             )
         else:
@@ -1216,9 +1631,11 @@ def _zone_sector_boundaries(
                 l_bp, r_bp = float(refine.bin_centers[lo_b - 1]), float(refine.bin_centers[lo_b])
             else:
                 l_bp = r_bp = float(refine.site_pos[0])
-            r_l = _interval_recomb(l_bp, r_bp, float(refine.bin_distance_morgans[lo_b - 1]), refine.protected)
+            d_l = max(0.0, float(refine.bin_distance_morgans[lo_b - 1]))
+            r_l = _interval_recomb(l_bp, r_bp, d_l, refine.protected)
 
     r_r = 0.0
+    d_r = 0.0
     r_tot = None
     labs0_r = labs1_r = None
     if hi_b + 1 < B:
@@ -1227,10 +1644,11 @@ def _zone_sector_boundaries(
             labs0_r = np.require(labels0[hi_b + 1], dtype=np.int64, requirements=("C", "W"))
             labs1_r = np.require(labels1[hi_b + 1], dtype=np.int64, requirements=("C", "W"))
         if s_hi < m:
+            d_r = max(0.0, float(refine.site_cum_morgans[s_hi] - refine.site_cum_morgans[s_hi - 1]))
             r_r = _interval_recomb(
                 float(refine.site_pos[s_hi - 1]),
                 float(refine.site_pos[s_hi]),
-                float(refine.site_cum_morgans[s_hi] - refine.site_cum_morgans[s_hi - 1]),
+                d_r,
                 refine.protected,
             )
         else:
@@ -1238,7 +1656,8 @@ def _zone_sector_boundaries(
                 l_bp, r_bp = float(refine.bin_centers[hi_b]), float(refine.bin_centers[hi_b + 1])
             else:
                 l_bp = r_bp = float(refine.site_pos[m - 1])
-            r_r = _interval_recomb(l_bp, r_bp, float(refine.bin_distance_morgans[hi_b]), refine.protected)
+            d_r = max(0.0, float(refine.bin_distance_morgans[hi_b]))
+            r_r = _interval_recomb(l_bp, r_bp, d_r, refine.protected)
 
     live: list[tuple[np.ndarray, np.ndarray]] = []
     for g_L in active_g:
@@ -1249,7 +1668,13 @@ def _zone_sector_boundaries(
                 init_raw = np.ascontiguousarray(l_msg[px, py], dtype=np.float64)
             else:
                 init_raw = np.ascontiguousarray(a_slice[px, py], dtype=np.float64)
-            init_g = _boundary_step_log(init_raw, px, py, r_l, n_dest0, n_dest1)
+            if linked_transition is not None:
+                k0, k1, f_rate, f_len, ldest = linked_transition
+                init_g = _boundary_step_log_linked(
+                    init_raw, px, py, r_l, d_l, k0, k1, f_rate, f_len, ldest, False
+                )
+            else:
+                init_g = _boundary_step_log(init_raw, px, py, r_l, n_dest0, n_dest1)
         else:
             init_g = np.zeros(M, dtype=np.float64) if init_prior is None else init_prior.copy()
 
@@ -1275,7 +1700,13 @@ def _zone_sector_boundaries(
                 end_raw = np.ascontiguousarray(r_msg[px, py], dtype=np.float64)
             else:
                 end_raw = np.ascontiguousarray(r_slice[px, py], dtype=np.float64)
-            end_g = _boundary_step_log(end_raw, px, py, r_r, n_dest0, n_dest1)
+            if linked_transition is not None:
+                k0, k1, f_rate, f_len, ldest = linked_transition
+                end_g = _boundary_step_log_linked(
+                    end_raw, px, py, r_r, d_r, k0, k1, f_rate, f_len, ldest, True
+                )
+            else:
+                end_g = _boundary_step_log(end_raw, px, py, r_r, n_dest0, n_dest1)
         else:
             if G == 2:
                 assert tg_zone is not None
@@ -1310,19 +1741,26 @@ def _run_zone_fb(
     log_stay_site: np.ndarray,
     n_dest0: int,
     n_dest1: int,
+    *,
+    linked_transition: tuple[int, int, float, float, np.ndarray] | None = None,
+    r_site: np.ndarray | None = None,
+    d_site: np.ndarray | None = None,
 ) -> np.ndarray:
     """Run exact site-level leave-one-site-out forward-backward across gauge sectors and mix by exact log_z_loso."""
+    def _call_one(init_log: np.ndarray, end_log: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if linked_transition is not None:
+            assert r_site is not None and d_site is not None
+            k0, k1, f_rate, f_len, ldest = linked_transition
+            return _site_zone_fb_em_linked(
+                em, px, py, init_log, end_log, r_site, d_site, k0, k1, f_rate, f_len, ldest
+            )
+        return _site_zone_fb_em(em, px, py, init_log, end_log, log_r_site, log_stay_site, n_dest0, n_dest1)
+
     if len(sectors) == 1:
-        post_loso, _ = _site_zone_fb_em(
-            em, px, py, sectors[0][0], sectors[0][1], log_r_site, log_stay_site, n_dest0, n_dest1
-        )
+        post_loso, _ = _call_one(sectors[0][0], sectors[0][1])
         return post_loso
-    post0, lz0 = _site_zone_fb_em(
-        em, px, py, sectors[0][0], sectors[0][1], log_r_site, log_stay_site, n_dest0, n_dest1
-    )
-    post1, lz1 = _site_zone_fb_em(
-        em, px, py, sectors[1][0], sectors[1][1], log_r_site, log_stay_site, n_dest0, n_dest1
-    )
+    post0, lz0 = _call_one(sectors[0][0], sectors[0][1])
+    post1, lz1 = _call_one(sectors[1][0], sectors[1][1])
     top = np.maximum(lz0, lz1)
     valid = top > _NEG_GUARD
     w0 = np.where(valid & (lz0 > _NEG_GUARD), np.exp(np.clip(lz0 - top, -700.0, 0.0)), 0.0)
@@ -1456,6 +1894,7 @@ def refine_sample_posteriors(
         return prop_bin, zones, parent_out
 
     bin_first, bin_last = refine.bin_first, refine.bin_last
+    bin_site_counts = (bin_last - bin_first).astype(np.int64)
     flips_all, own_state_n, own_flip_n = flips
     pad = SWITCH_ZONE_PAD_BINS
     tv_thresh = SWITCH_ZONE_TV_THRESHOLD
@@ -1471,9 +1910,16 @@ def refine_sample_posteriors(
         u1 = np.maximum(map_x[0], map_x[1])
         map_sw = (u0[1:] != u0[:-1]) | (u1[1:] != u1[:-1])
         sw_edges = np.flatnonzero(map_sw | (tv > tv_thresh)) + 1
-        in_zone = np.zeros(B, dtype=np.bool_)
-        for e in sw_edges:
-            in_zone[max(0, int(e) - pad) : min(B - 1, int(e) + pad - 1) + 1] = True
+        in_zone = padded_switch_zone(
+            sw_edges,
+            B,
+            refine.bin_distance_morgans,
+            bin_site_counts,
+            min_bins=pad,
+            min_morgans=SWITCH_ZONE_PAD_MORGANS,
+            min_sites=SWITCH_ZONE_PAD_MIN_SITES,
+            max_sites=SWITCH_ZONE_PAD_MAX_SITES,
+        )
         if in_zone.any():
             for lo_b, hi_b_excl in _contiguous_runs(in_zone):
                 hi_b = hi_b_excl - 1
@@ -1509,7 +1955,23 @@ def refine_sample_posteriors(
                 post_loso = _run_zone_fb(
                     em, px, py, sectors, np.log(r_site), np.log1p(-r_site), n_dest0, n_dest1
                 )
+                # Law-of-Total-Probability residual mass conservation: retain omitted bin posterior mass verbatim
+                # so active-set truncation (SWITCH_ZONE_MAX_STATES / SWITCH_ZONE_ACTIVE_MASS) never inflates calls.
+                omitted_bins: list[tuple[int, int, np.ndarray]] = []
+                for b in range(lo_b, hi_b + 1):
+                    b_lo_i = int(bin_first[b]) - s_lo
+                    b_hi_i = int(bin_last[b]) - s_lo
+                    if b_hi_i <= b_lo_i:
+                        continue
+                    omitted_b = gposts[b].copy()
+                    omitted_b[px, py] = 0.0
+                    om_sum = float(omitted_b.sum())
+                    if om_sum > 0.0:
+                        post_loso[b_lo_i:b_hi_i] *= max(0.0, 1.0 - om_sum)
+                        omitted_bins.append((b_lo_i, b_hi_i, omitted_b))
                 z_gp = _scatter_zone_posteriors(px, py, post_loso, S)
+                for b_lo_i, b_hi_i, omitted_b in omitted_bins:
+                    z_gp[b_lo_i:b_hi_i] += omitted_b[None, :, :]
                 zones.append((s_lo, s_hi, z_gp))
                 if refine.return_parent_state:
                     h0, h1 = align_parent_homologues(z_gp, model.X[n, 0, sb_z], model.X[n, 1, sb_z])
@@ -1531,9 +1993,16 @@ def refine_sample_posteriors(
     own_sw = (cur0[1:] != cur0[:-1]) | (cur1[1:] != cur1[:-1])
     tv_state = 0.5 * np.abs(post_bin[1:] - post_bin[:-1]).sum(axis=(1, 2))
     sw_edges = np.flatnonzero(own_sw | (tv_state > tv_thresh)) + 1
-    own_zone = np.zeros(B, dtype=np.bool_)
-    for e in sw_edges:
-        own_zone[max(0, int(e) - pad) : min(B - 1, int(e) + pad - 1) + 1] = True
+    own_zone = padded_switch_zone(
+        sw_edges,
+        B,
+        refine.bin_distance_morgans,
+        bin_site_counts,
+        min_bins=pad,
+        min_morgans=SWITCH_ZONE_PAD_MORGANS,
+        min_sites=SWITCH_ZONE_PAD_MIN_SITES,
+        max_sites=SWITCH_ZONE_PAD_MAX_SITES,
+    )
 
     par_zone = np.zeros(B, dtype=np.bool_)
     if kind0 == 1:
@@ -1547,8 +2016,10 @@ def refine_sample_posteriors(
         parent_out = ParentHomologues(my_bin_h0, my_bin_h1, my_site_hom) if refine.return_parent_state else None
         return prop_bin, zones, parent_out
 
-    own_post_by_bin: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    own_post_by_bin: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]] = {}
     if own_zone.any():
+        ldest_w = np.require(model.ldest, dtype=np.float64, requirements=("C", "W"))
+        linked_tr = (kind0, kind1, float(model.config.failure_rate), float(model.config.failure_length), ldest_w)
         for lo_b, hi_b_excl in _contiguous_runs(own_zone):
             hi_b = hi_b_excl - 1
             s_lo, s_hi = int(bin_first[lo_b]), int(bin_last[hi_b])
@@ -1564,8 +2035,8 @@ def refine_sample_posteriors(
             if lo_b == 0:
                 init_prior = np.array(
                     [
-                        slot_init(kind0, int(s0), model.init_copy, model.init_bottom, model.ldest)
-                        + slot_init(kind1, int(s1), model.init_copy, model.init_bottom, model.ldest)
+                        slot_init(kind0, int(s0), model.init_copy, model.init_bottom, ldest_w)
+                        + slot_init(kind1, int(s1), model.init_copy, model.init_bottom, ldest_w)
                         for s0, s1 in zip(ps0.tolist(), ps1.tolist(), strict=True)
                     ],
                     dtype=np.float64,
@@ -1573,7 +2044,7 @@ def refine_sample_posteriors(
             sectors = _zone_sector_boundaries(
                 lo_b, hi_b, s_lo, s_hi, B, m, ps0, ps1, alpha, beta,
                 tables.emissions, tables.gauge_transition, None, None,
-                n_dest0, n_dest1, S, refine, init_prior=init_prior,
+                n_dest0, n_dest1, S, refine, init_prior=init_prior, linked_transition=linked_tr,
             )
             pos_z = np.require(refine.site_pos[s_lo:s_hi], dtype=np.int64, requirements=("C", "W"))
             gl_z = np.require(site_gl[s_lo:s_hi], dtype=np.float32, requirements=("C", "W"))
@@ -1607,15 +2078,29 @@ def refine_sample_posteriors(
                 ps0, ps1, lab0_site, lab1_site, al_z, fl_z, os_z, of_z, gl_z, coh_z, temper_z,
                 float(eps_em), float(allele_misread),
             )
-            r_site = _site_recomb_vector(pos_z, refine.site_cum_morgans[s_lo:s_hi], refine.protected)
+            cum_m_z = refine.site_cum_morgans[s_lo:s_hi]
+            r_site = _site_recomb_vector(pos_z, cum_m_z, refine.protected)
+            d_site = np.ascontiguousarray(np.maximum(0.0, np.diff(cum_m_z)), dtype=np.float64)
             post_s_loso = _run_zone_fb(
-                em, ps0, ps1, sectors, np.log(r_site), np.log1p(-r_site), n_dest0, n_dest1
+                em, ps0, ps1, sectors, np.log(r_site), np.log1p(-r_site), n_dest0, n_dest1,
+                linked_transition=linked_tr, r_site=r_site, d_site=d_site,
             )
             for b in range(lo_b, hi_b + 1):
                 b_lo_i = int(bin_first[b]) - s_lo
                 b_hi_i = int(bin_last[b]) - s_lo
                 if b_hi_i > b_lo_i:
-                    own_post_by_bin[b] = (ps0, ps1, np.ascontiguousarray(post_s_loso[b_lo_i:b_hi_i]))
+                    omitted_b = post_bin[b].copy()
+                    omitted_b[ps0, ps1] = 0.0
+                    om_sum = float(omitted_b.sum())
+                    if om_sum > 0.0:
+                        post_w = np.ascontiguousarray(
+                            post_s_loso[b_lo_i:b_hi_i] * max(0.0, 1.0 - om_sum), dtype=np.float64
+                        )
+                        own_post_by_bin[b] = (ps0, ps1, post_w, np.ascontiguousarray(omitted_b, dtype=np.float64))
+                    else:
+                        own_post_by_bin[b] = (
+                            ps0, ps1, np.ascontiguousarray(post_s_loso[b_lo_i:b_hi_i], dtype=np.float64), None
+                        )
 
     for lo_b, hi_b_excl in _contiguous_runs(comb_zone):
         hi_b = hi_b_excl - 1
@@ -1653,7 +2138,14 @@ def refine_sample_posteriors(
                 q1_h0, q1_h1, q1_site = _EMPTY_F2, _EMPTY_F2, False
 
             if b in own_post_by_bin:
-                ps0_b, ps1_b, post_w = own_post_by_bin[b]
+                ps0_b, ps1_b, post_w, omitted_b = own_post_by_bin[b]
+                # Order matters: contract_site_zone_bin_const overwrites z_gp ('='), whereas
+                # contract_site_zone_meiosis accumulates ('+=').
+                if omitted_b is not None:
+                    contract_site_zone_bin_const(
+                        z_gp, b_lo_i, omitted_b, kind0, kind1,
+                        q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, wb, S,
+                    )
                 contract_site_zone_meiosis(
                     z_gp, b_lo_i, ps0_b, ps1_b, post_w, kind0, kind1,
                     q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
@@ -1693,6 +2185,7 @@ __all__ = [
     "interior_bin_mask",
     "interior_release_epsilon",
     "orient_zone_slice_from_posts",
+    "padded_switch_zone",
     "read_sharing_temper",
     "refine_sample_posteriors",
     "topological_waves",

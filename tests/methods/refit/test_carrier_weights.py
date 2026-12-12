@@ -30,15 +30,17 @@ LOG_FLOOR = -30.0
 # a label probability.
 
 
-def _divisors_reference(mixed, observed, starts, correlation, group):
+def _divisors_reference(mixed, observed, starts, correlation, window_index):
     """Test-local design effects: 1 + (n - 1) r with n the informative observed sites of each reference window."""
     n_samples, n_sites, _ = mixed.shape
     bounds = list(starts) + [n_sites]
+    window_index = np.asarray(window_index, dtype=np.int64)
     out = np.empty((n_samples, len(starts)))
     for sample in range(n_samples):
         for b in range(len(starts)):
-            first = (b // group) * group
-            last = min(first + group, len(starts))
+            w = int(window_index[b])
+            members = np.flatnonzero(window_index == w)
+            first, last = int(members[0]), int(members[-1]) + 1
             n = sum(
                 1
                 for site in range(bounds[first], bounds[last])
@@ -59,10 +61,11 @@ def _chain(seed, *, capable):
     states = PaintingStates(np.arange(n_sites, dtype=np.int64), np.arange(n_sites, dtype=np.int64) * 100, named,
                             tuple((k,) for k in range(n_classes)), rng.uniform(0.1, 0.9, size=n_sites))
     starts = np.array([0, 3, 6, 9])
-    bins = PaintingBins(starts, starts + 3, (starts + 1) * 100.0, np.r_[starts * 100, 1200])
+    window_index = np.array([0, 0, 1, 1], dtype=np.int64)
+    bins = PaintingBins(starts, starts + 3, (starts + 1) * 100.0, np.r_[starts * 100, 1200], window_index)
     mixed = rng.dirichlet(np.ones(3) * 0.6, size=(n_samples, n_sites)) * 0.98 + 0.02 / 3
     observed = rng.random((n_samples, n_sites)) < 0.85
-    divisor = _divisors_reference(mixed, observed, starts, 0.3, 2)
+    divisor = _divisors_reference(mixed, observed, starts, 0.3, window_index)
     alt = states.alt_probability()
     n_states = n_classes + 1
     model = B.chain_model(rng.uniform(0.05, 0.3, size=3), 0.04, 0.3, n_states)
@@ -92,7 +95,12 @@ def _mass(pair_states, pair_masses, sample, b, pair):
 def test_design_effects_match_the_test_reference():
     """The production design effects equal the test-local count of informative sites per reference window."""
     component, mixed, observed, divisor, _ = _chain(4, capable=np.zeros(4, dtype=np.int64))
-    np.testing.assert_allclose(design_effects(mixed, observed, component.bins.starts, 0.3, 2), divisor,
+    np.testing.assert_allclose(design_effects(mixed, observed, component.bins.starts, 0.3, component.bins.window_index),
+                               divisor, rtol=1e-9, atol=1e-10)
+    # Uneven reference windows (1 fine bin + 3 fine bins) use window_index directly.
+    uneven = np.array([0, 1, 1, 1], dtype=np.int64)
+    np.testing.assert_allclose(design_effects(mixed, observed, component.bins.starts, 0.3, uneven),
+                               _divisors_reference(mixed, observed, component.bins.starts, 0.3, uneven),
                                rtol=1e-9, atol=1e-10)
 
 
@@ -105,7 +113,7 @@ def test_division_gives_the_decode_with_the_focal_site_removed(seed):
     released = np.transpose(paths, (0, 2, 1)).astype(np.int64)          # the Viterbi pair as the released pair
     released[1, 2] = (0, 2)                                                # and one pair the decode does not choose
     held = held_out_pair_masses(component, pair_states, pair_masses, mixed, observed, released,
-                                emission_log_floor=LOG_FLOOR, bins_per_reference_window=2, divisor=divisor)
+                                emission_log_floor=LOG_FLOOR, divisor=divisor)
     site_bin = np.repeat(np.arange(4), 3)
     for sample in range(3):
         for site in range(12):
@@ -128,7 +136,7 @@ def test_hand_computed_remainder_and_unstored_pairs():
     states = PaintingStates(np.array([0]), np.array([100]), np.array([[0], [1]], dtype=np.int8), ((0,), (1,)),
                             np.array([0.4]))
     component = SimpleNamespace(states=states, bins=PaintingBins(np.array([0]), np.array([1]), np.array([100.0]),
-                                                                 np.array([100, 101])),
+                                                                 np.array([100, 101]), np.array([0], dtype=np.int64)),
                                 transitions=SimpleNamespace(site_correlation=0.0))
     pair_states = np.array([[[[0, 1], [0, 0]]]], dtype=np.uint8)
     pair_masses = np.array([[[0.6, 0.3]]], dtype=np.float32)
@@ -140,23 +148,23 @@ def test_hand_computed_remainder_and_unstored_pairs():
     for pair, expected in (((1, 0), (m01 / 0.5) / total), ((0, 0), (m00 / 0.2) / total)):
         held = held_out_pair_masses(component, pair_states, pair_masses, mixed, seen,
                                     np.array([[pair]], dtype=np.int64), emission_log_floor=LOG_FLOOR,
-                                    bins_per_reference_window=1, divisor=np.ones((1, 1)))
+                                    divisor=np.ones((1, 1)))
         np.testing.assert_allclose(held[0, 0], expected, rtol=1e-9, atol=1e-10)
     held = held_out_pair_masses(component, pair_states, pair_masses, mixed, seen, np.array([[[1, 1]]]),
-                                emission_log_floor=LOG_FLOOR, bins_per_reference_window=1, divisor=np.ones((1, 1)))
+                                emission_log_floor=LOG_FLOOR, divisor=np.ones((1, 1)))
     assert held[0, 0] == 0.0                                 # exact by rule: the pair is not stored
     # Row masses (4.36): a row's held-out mass sums the stored pairs that contain its class. Carrier pair (1, 0) in
     # track order: track 0 names class 1 (only in (0, 1)), track 1 class 0 (in (0, 1) and (0, 0)).
     masses = held_out_masses(component, pair_states, pair_masses, mixed, seen, np.array([[[1, 0]]], dtype=np.int64),
-                             emission_log_floor=LOG_FLOOR, bins_per_reference_window=1, divisor=np.ones((1, 1)))
+                             emission_log_floor=LOG_FLOOR, divisor=np.ones((1, 1)))
     np.testing.assert_allclose(masses[0, 0], [(m01 / 0.5) / total, (m01 / 0.5) / total,
                                               (m01 / 0.5 + m00 / 0.2) / total], rtol=1e-9, atol=1e-10)
     # (1, 1) is not stored: no pair mass, but class 1 keeps the mass of the stored pair naming it
     masses = held_out_masses(component, pair_states, pair_masses, mixed, seen, np.array([[[1, 1]]], dtype=np.int64),
-                             emission_log_floor=LOG_FLOOR, bins_per_reference_window=1, divisor=np.ones((1, 1)))
+                             emission_log_floor=LOG_FLOOR, divisor=np.ones((1, 1)))
     np.testing.assert_allclose(masses[0, 0], [0.0, (m01 / 0.5) / total, (m01 / 0.5) / total], rtol=1e-9, atol=1e-10)
     unseen = held_out_masses(component, pair_states, pair_masses, mixed, ~seen, np.array([[[1, 0]]], dtype=np.int64),
-                             emission_log_floor=LOG_FLOOR, bins_per_reference_window=1, divisor=np.ones((1, 1)))
+                             emission_log_floor=LOG_FLOOR, divisor=np.ones((1, 1)))
     np.testing.assert_allclose(unseen[0, 0], [m01, m01, m01 + m00], rtol=1e-9, atol=1e-10)   # nothing to hold out
 
 
@@ -167,7 +175,8 @@ def test_carriers_are_the_decoded_pair_path_without_a_release_gate():
     named = np.array([[0, 1], [1, 0], [-1, -1], [1, 1]], dtype=np.int8)       # class 2 unanchored; class 3 pooled
     states = PaintingStates(np.array([0, 1]), np.array([100, 200]), named, ((0,), (1,), (2,), (3, 4)),
                             np.array([0.5, 0.5]))
-    bins = PaintingBins(np.array([0, 1]), np.array([1, 2]), np.array([100.0, 200.0]), np.array([100, 150, 201]))
+    bins = PaintingBins(np.array([0, 1]), np.array([1, 2]), np.array([100.0, 200.0]), np.array([100, 150, 201]),
+                        np.array([0, 1], dtype=np.int64))
     paths = np.array([[[0, 1], [1, 4]],          # sample 0: bin 0 (0, 1); bin 1 (1, BACKGROUND)
                       [[2, 0], [0, 0]],          # sample 1: bin 0 (unanchored, 0); bin 1 (0, 0)
                       [[3, 0], [1, 1]]],         # sample 2 (ineligible)
@@ -228,8 +237,7 @@ def _record_component(seed, read_classes):
     assert not record.pair_states.flags.writeable and not record.states.site_indices.flags.writeable
     painting = SimpleNamespace(
         components=(record,), robustness_epsilon=0.01, allele_misread=0.0,
-        parameters=SimpleNamespace(read_classes=read_classes, reference_snps_per_bin=6, snps_per_bin=3,
-                                   emission_log_floor=LOG_FLOOR),
+        parameters=SimpleNamespace(read_classes=read_classes, emission_log_floor=LOG_FLOOR),
     )
     gl = mixed.copy()
     gl.flags.writeable = False
@@ -299,7 +307,8 @@ def test_production_refit_input_mixes_each_carrier_cell_by_its_weight(read_class
         w = np.repeat(full, 3, axis=1)
     else:
         w = _division_reference(record, plain, observed,
-                                _divisors_reference(plain, observed, record.bins.starts, 0.3, 2))
+                                _divisors_reference(plain, observed, record.bins.starts, 0.3,
+                                                    record.bins.window_index))
     expected = w[:, :, None] * plain + ((1.0 - w) * background)[:, :, None]
     np.testing.assert_allclose(likelihoods[carrier], expected[carrier], rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(masses[:, :, 0][carrier], w[carrier], rtol=1e-9, atol=1e-10)

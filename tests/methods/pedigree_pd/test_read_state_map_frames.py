@@ -36,8 +36,11 @@ def test_frame_cache_reuses_permuted_labels_and_gives_a_library_without_sharing_
         cohort, 0, params, library=np.array([0, 0, 1]), survivals=[survival, no_survival(params)],
         foreign_read_share=0.08 if foreign else 0.0, corrected_rows=(1,),
     )
-    bins = FrameSites(0, positions, allele, background, np.array([0, 3, 6]), np.array([3, 6, 9]), 5)
-    config = builders.config(snps_per_bin=3, reference_snps_per_bin=6, read_classes=3)
+    bins = FrameSites(
+        0, positions, allele, background, np.array([0, 3, 6]), np.array([3, 6, 9]), 5,
+        window_index=np.array([0, 0, 1], dtype=np.int64),
+    )
+    config = builders.config(read_classes=3)
     evidence = SimpleNamespace(positions=positions, likelihoods=gl, observed=np.ones(gl.shape[:2], dtype=bool))
     loaded = []
 

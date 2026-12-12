@@ -163,8 +163,8 @@ _OVERLOADS["_pair_bin_score"] = tuple(
 _OVERLOADS["_tempered_into"] = (
     (
         *_window_inputs(True),
-        *(types.Array(types.int64, 1, "C", readonly=True, aligned=True),) * 4,
-        *(types.int64,) * 6,
+        *(types.Array(types.int64, 1, "C", readonly=True, aligned=True),) * 5,
+        *(types.int64,) * 5,
         types.float64,
         types.float64,
         types.Array(types.float64, 3, "C", readonly=False, aligned=True),
@@ -204,38 +204,81 @@ def _gather_kernel(likelihoods, observed, sites):
     return values, flags
 
 
+def window_bin_starts(window_index: np.ndarray) -> np.ndarray:
+    """int64[W]: first fine-bin index of each contiguous reference window in ``window_index``."""
+    w_idx = np.asarray(window_index, dtype=np.int64)
+    if w_idx.ndim != 1:
+        raise ValueError(f"window_index must be 1D; got shape {w_idx.shape}")
+    if len(w_idx) == 0:
+        return np.zeros(0, dtype=np.int64)
+    if len(w_idx) > 1 and np.any(w_idx[1:] < w_idx[:-1]):
+        raise ValueError("window_index must be non-decreasing")
+    return np.r_[0, np.flatnonzero(w_idx[1:] != w_idx[:-1]) + 1].astype(np.int64)
+
+
+def _window_extra_sites(bin_counts: np.ndarray, window_index: np.ndarray) -> np.ndarray:
+    """int64[N, B]: max(n_w - 1, 0) where n_w is the sample's informative-site count summed across each fine bin's
+    parent reference window (``window_index`` non-decreasing int64[B])."""
+    n_bins = bin_counts.shape[1]
+    if n_bins == 0:
+        return np.zeros((bin_counts.shape[0], 0), dtype=np.int64)
+    w_idx = np.asarray(window_index, dtype=np.int64)
+    if w_idx.ndim != 1 or len(w_idx) != n_bins:
+        raise ValueError(f"window_index must have shape ({n_bins},); got {w_idx.shape}")
+    w_starts = window_bin_starts(w_idx)
+    w_counts = np.add.reduceat(bin_counts, w_starts, axis=1)
+    lengths = np.diff(np.r_[w_starts, n_bins])
+    local_w = np.repeat(np.arange(len(w_starts), dtype=np.int64), lengths)
+    return np.maximum(w_counts[:, local_w] - 1, 0)
+
+
+def window_design_effect(bin_counts: np.ndarray, window_index: np.ndarray, correlation: float) -> np.ndarray:
+    """float64[N, B]: 1 + max(n_w - 1, 0) * correlation from per-bin informative counts ``bin_counts`` int64[N, B]
+    and parent window indices ``window_index`` int64[B]."""
+    if bin_counts.shape[1] == 0:
+        return np.ones((bin_counts.shape[0], 0), dtype=np.float64)
+    extra = _window_extra_sites(bin_counts, window_index)
+    return 1.0 + extra * float(correlation)
+
+
 class SharedEmissions:
     """An EmissionBuilder that serves every evidence strength from one build per request.
 
     The kernel divides each bin's (or part's) summed site logs by its reference window's design effect
     1 + (n - 1) r as its last operation, so a build at r = 0 holds the sums themselves and the emissions at any r are
     those sums divided by the same design effect: the same values, bit for bit, as a direct build at r. Requests are
-    matched on the sample range, the label alleles, the bin and part layout and the outlier rate; the evidence source
-    (likelihoods, observed flags, sites) must be the one this instance was made for. ``max_bytes`` bounds the kept
-    sums; a request that does not fit is built directly at its own strength.
+    matched on the sample range, the label alleles, the bin, window and part layout and the outlier rate; the evidence
+    source (likelihoods, observed flags, sites) must be the one this instance was made for. ``max_bytes`` bounds the
+    kept sums; a request that does not fit is built directly at its own strength.
     """
 
-    def __init__(self, builder: "EmissionBuilder", bins_per_reference_window: int, max_bytes: int) -> None:
+    def __init__(self, builder: "EmissionBuilder", max_bytes: int) -> None:
         self.builder = builder
-        self.group = int(bins_per_reference_window)
         self.remaining = int(max_bytes)
         self.kept: list[tuple] = []
         self.builds = 0
         self.served = 0
 
     def __call__(self, likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts,
-                 bin_stops, config, *, robustness_epsilon, site_correlation, parts=None, columns=None):
+                 bin_stops, config, *, robustness_epsilon, site_correlation, parts=None, columns=None,
+                 window_index=None):
         # ``columns``: a resident copy's contig columns (contig_columns), forwarded to the builder; a sample range is
         # always built from the same source, so the range in the key identifies it.
         source_columns = {} if columns is None else {"columns": columns}
+        w_idx = (
+            np.arange(len(bin_starts), dtype=np.int64)
+            if window_index is None
+            else np.asarray(window_index, dtype=np.int64)
+        )
         for entry in self.kept:
-            (e_samples, e_epsilon, e_alt, e_starts, e_stops, e_parts, sums, flags, informative, extra) = entry
+            (e_samples, e_epsilon, e_alt, e_starts, e_stops, e_widx, e_parts, sums, flags, informative, extra) = entry
             if (
                 e_samples == (samples.start, samples.stop)
                 and e_epsilon == float(robustness_epsilon)
                 and (e_parts is None) == (parts is None)
                 and np.array_equal(e_starts, bin_starts)
                 and np.array_equal(e_stops, bin_stops)
+                and np.array_equal(e_widx, w_idx)
                 and (parts is None or all(np.array_equal(a, b) for a, b in zip(e_parts, parts, strict=True)))
                 and np.array_equal(e_alt, alt_probability)
             ):
@@ -243,12 +286,15 @@ class SharedEmissions:
         else:
             sums, flags, informative = self.builder(
                 likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts, bin_stops,
-                config, robustness_epsilon=robustness_epsilon, site_correlation=0.0, parts=parts, **source_columns,
+                config, robustness_epsilon=robustness_epsilon, site_correlation=0.0, parts=parts,
+                window_index=w_idx, **source_columns,
             )
             self.builds += 1
-            counts = np.add.reduceat(informative.astype(np.int64), np.asarray(bin_starts, dtype=np.int64), axis=1)
-            window = np.add.reduceat(counts, np.arange(0, counts.shape[1], self.group), axis=1)
-            extra = np.maximum(np.repeat(window, self.group, axis=1)[:, : counts.shape[1]] - 1, 0)
+            if len(bin_starts):
+                counts = np.add.reduceat(informative.astype(np.int64), np.asarray(bin_starts, dtype=np.int64), axis=1)
+                extra = _window_extra_sites(counts, w_idx)
+            else:
+                extra = np.zeros((informative.shape[0], 0), dtype=np.int64)
             if parts is not None:
                 extra = extra[:, np.asarray(parts[2], dtype=np.int64)]
             if sums.nbytes <= self.remaining:
@@ -256,6 +302,7 @@ class SharedEmissions:
                 self.kept.append((
                     (samples.start, samples.stop), float(robustness_epsilon), np.array(alt_probability, copy=True),
                     np.array(bin_starts, copy=True), np.array(bin_stops, copy=True),
+                    np.array(w_idx, copy=True),
                     None if parts is None else tuple(np.array(a, copy=True) for a in parts),
                     sums, flags, informative, extra,
                 ))
@@ -269,16 +316,18 @@ def confidence_scale(
     bin_starts: np.ndarray,
     path_correlation: float,
     confidence_correlation: float,
-    bins_per_reference_window: int,
+    window_index: np.ndarray,
 ) -> np.ndarray:
     """float64[N, B]: (1 + (n - 1) r_path) / (1 + (n - 1) r_confidence), n the sample's informative sites of the
-    bin's reference window (``informative`` bool[N, L_s] over the component's selected sites, as the emission builder
-    returns it). Bin log emissions tempered at the path strength times this factor are the emissions tempered at the
-    confidence strength: the site floor is applied before tempering, so the ratio is exact up to rounding."""
-    counts = np.add.reduceat(informative.astype(np.int64), np.asarray(bin_starts, dtype=np.int64), axis=1)
-    group = int(bins_per_reference_window)
-    window = np.add.reduceat(counts, np.arange(0, counts.shape[1], group), axis=1)
-    extra = np.maximum(np.repeat(window, group, axis=1)[:, : counts.shape[1]] - 1, 0)
+    bin's reference window (``informative`` bool[N, L_s] over the component's selected sites, ``window_index``
+    int64[B] assigning each fine bin to its parent reference window). Bin log emissions tempered at the path strength
+    times this factor are the emissions tempered at the confidence strength: the site floor is applied before
+    tempering, so the ratio is exact up to rounding."""
+    starts = np.asarray(bin_starts, dtype=np.int64)
+    if len(starts) == 0:
+        return np.ones((informative.shape[0], 0), dtype=np.float64)
+    counts = np.add.reduceat(informative.astype(np.int64), starts, axis=1)
+    extra = _window_extra_sites(counts, window_index)
     return (1.0 + extra * float(path_correlation)) / (1.0 + extra * float(confidence_correlation))
 
 
@@ -287,24 +336,25 @@ def design_effect(
     observed: np.ndarray,
     bin_starts: np.ndarray,
     correlation: float,
-    bins_per_reference_window: int,
+    window_index: np.ndarray,
 ) -> np.ndarray:
-    """float64[N, B]: 1 + (n - 1) r for the n informative sites (informative_sites) of each sample in each reference window (1 when
-    n <= 1), r = ``correlation``; ``likelihoods``/``observed`` are gathered at the component's selected sites and
-    ``bin_starts`` are the bins' first selected sites. The variance inflation of a sum of n
-    equal-variance terms with common correlation r (Kish's design effect), used as a tuned working weight of a bin's
-    log emission: under that assumption the bin counts as n / (1 + (n - 1) r) variance-equivalent sites. Not an
-    estimated dependence correction; the weight tends to 1 as n -> 1, and a bin without informative sites has 1."""
+    """float64[N, B]: 1 + (n - 1) r for the n informative sites (informative_sites) of each sample in each reference
+    window (1 when n <= 1), r = ``correlation``; ``likelihoods``/``observed`` are gathered at the component's selected
+    sites, ``bin_starts`` are the bins' first selected sites, and ``window_index`` int64[B] maps each fine bin to its
+    parent reference window. The variance inflation of a sum of n equal-variance terms with common correlation r
+    (Kish's design effect), used as a tuned working weight of a bin's log emission: under that assumption the bin
+    counts as n / (1 + (n - 1) r) variance-equivalent sites. Not an estimated dependence correction; the weight tends
+    to 1 as n -> 1, and a bin without informative sites has 1."""
+    starts = np.asarray(bin_starts, dtype=np.int64)
+    if len(starts) == 0:
+        return np.ones((likelihoods.shape[0], 0), dtype=np.float64)
     counts = np.add.reduceat(
         informative_sites(likelihoods, observed),
-        np.asarray(bin_starts, dtype=np.int64),
+        starts,
         axis=1,
         dtype=np.int64,
     )
-    group = int(bins_per_reference_window)
-    window_counts = np.add.reduceat(counts, np.arange(0, counts.shape[1], group), axis=1)
-    counts = np.repeat(window_counts, group, axis=1)[:, : counts.shape[1]]
-    return 1.0 + np.maximum(counts - 1, 0) * float(correlation)
+    return window_design_effect(counts, window_index, correlation)
 
 
 def gather_sites(
@@ -452,12 +502,12 @@ def _tempered_into(
     part_stops,
     part_bins,
     bin_starts,
+    window_index,
     first_part,
     last_part,
     first_bin,
     last_bin,
     left,
-    bins_per_reference_window,
     log_floor,
     correlation,
     raw,
@@ -469,9 +519,10 @@ def _tempered_into(
 
     ``values``/``seen`` hold the window's GL rows and flags, site s being the batch's selected site ``left`` + s.
     Parts [first_part, last_part) and whole bins [first_bin, last_bin) carry the batch's indices; a part's emission is
-    divided by the design effect of its whole reference window (part_bins), the last whole bin running to the window's end (as
-    np.add.reduceat). Writes raw[sample_offset + n, :, part] and flags/informative[sample_offset + n, left + s]. The
-    same values as binned_emissions, design_effect and the division in tempered_window."""
+    divided by the design effect of its whole reference window (grouped by ``window_index[first_bin:last_bin]``), the
+    last whole bin running to the window's end (as np.add.reduceat). Writes raw[sample_offset + n, :, part] and
+    flags/informative[sample_offset + n, left + s]. The same values as binned_emissions, design_effect and the
+    division in tempered_window."""
     n_samples, n_sites, _ = values.shape
     n_classes = alt_probability.shape[0]
     n_states = n_classes + 1
@@ -487,15 +538,21 @@ def _tempered_into(
             flags[target, left + site] = seen[sample, site]
             informative[target, left + site] = seen[sample, site] and max(a, b, c) - min(a, b, c) > INFORMATIVE_SPREAD
         # Storage windows start on a reference-window boundary and contain complete windows.
-        for first in range(0, n_whole, bins_per_reference_window):
-            last = min(first + bins_per_reference_window, n_whole)
+        first = 0
+        while first < n_whole:
+            win = window_index[first_bin + first]
+            last = first + 1
+            while last < n_whole and window_index[first_bin + last] == win:
+                last += 1
             low = bin_starts[first_bin + first] - left
             high = bin_starts[first_bin + last] - left if last < n_whole else n_sites
             count = 0
             for site in range(low, high):
                 count += informative[target, left + site]
+            d_val = 1.0 + max(count - 1, 0) * correlation
             for whole in range(first, last):
-                design[sample, whole] = 1.0 + max(count - 1, 0) * correlation
+                design[sample, whole] = d_val
+            first = last
     uniform_log = max(math.log(1.0 / 3.0), log_floor)
     floor_probability = math.exp(log_floor)
     for task in prange(n_samples * n_pairs):
@@ -538,6 +595,7 @@ def tempered_into(
     part_stops: np.ndarray,
     part_bins: np.ndarray,
     bin_starts: np.ndarray,
+    window_index: np.ndarray,
     parts: tuple[int, int],
     bins: tuple[int, int],
     left: int,
@@ -560,12 +618,12 @@ def tempered_into(
         readonly(part_stops, np.int64),
         readonly(part_bins, np.int64),
         readonly(bin_starts, np.int64),
+        readonly(window_index, np.int64),
         int(parts[0]),
         int(parts[1]),
         int(bins[0]),
         int(bins[1]),
         int(left),
-        int(config.reference_snps_per_bin // config.snps_per_bin),
         float(config.emission_log_floor),
         float(site_correlation),
         raw,
@@ -649,6 +707,9 @@ def unpack_emissions(packed, n_states):
 __all__ = [
     "informative_sites",
     "design_effect",
+    "confidence_scale",
+    "window_bin_starts",
+    "window_design_effect",
     "gather_sites",
     "binned_emissions",
     "pack_emissions",
@@ -689,11 +750,13 @@ class EmissionBuilder(Protocol):
         site_correlation: float,
         parts: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
         columns: np.ndarray | None = None,
+        window_index: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """``robustness_epsilon``: the outlier rate at which the builder mixes each gathered window of likelihoods
         against the cohort genotype frequencies it was built with (mix_window); the kernels score the mixed
         likelihoods as they are. ``columns``: when ``likelihoods`` and ``observed`` are a resident copy, the contig
-        column of each of its columns; contig-wide per-site arrays are read at contig_columns(sites, columns)."""
+        column of each of its columns; contig-wide per-site arrays are read at contig_columns(sites, columns).
+        ``window_index``: int64[B] parent reference window index per bin (defaults to 0..B-1 when omitted)."""
         ...
 
 
@@ -714,6 +777,7 @@ def tempered_window(
     *,
     site_correlation: float,
     part_bins: np.ndarray | None = None,
+    window_index: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Temper complete bins or parts by the whole reference window's design effect, in site order. ``values`` are the
     window's mixed likelihoods (mix_window).
@@ -725,6 +789,11 @@ def tempered_window(
     n_states = alt_probability.shape[0] + 1
     raw = np.empty((n_samples, n_states * n_states, len(starts)), dtype=np.float64)
     informative = np.empty((n_samples, n_sites), dtype=np.bool_)
+    w_idx = (
+        np.arange(len(whole_bin_starts), dtype=np.int64)
+        if window_index is None
+        else np.asarray(window_index, dtype=np.int64)
+    )
     tempered_into(
         values,
         flags,
@@ -734,6 +803,7 @@ def tempered_window(
         stops,
         np.arange(len(starts), dtype=np.int64) if part_bins is None else part_bins,
         whole_bin_starts,
+        w_idx,
         (0, len(starts)),
         (0, len(whole_bin_starts)),
         0,
@@ -772,6 +842,7 @@ def tempered_emissions(
     site_correlation: float,
     parts: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     columns: np.ndarray | None = None,
+    window_index: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Resident-array emissions, observed and informative masks for a contiguous sample batch.
 
@@ -780,7 +851,7 @@ def tempered_emissions(
     reference window's design effect. No storage or live resource access; a stage can provide an equivalent
     EmissionBuilder over physical windows. ``columns`` (contig_columns): when ``likelihoods`` and ``observed`` are a
     resident copy of some contig columns, the contig column of each of the copy's columns; None when ``sites`` are
-    contig columns.
+    contig columns. ``window_index``: int64[B] parent reference window index per bin (defaults to 0..B-1).
     """
     values, flags = gather_sites(cast(np.ndarray, likelihoods), cast(np.ndarray, observed), sites, samples)
     background = background_likelihoods(values, gather_laws(cohort, contig_columns(sites, columns), samples))
@@ -797,5 +868,6 @@ def tempered_emissions(
         config,
         site_correlation=site_correlation,
         part_bins=None if parts is None else parts[2],
+        window_index=window_index,
     )
     return raw, flags, informative

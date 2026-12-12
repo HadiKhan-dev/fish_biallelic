@@ -17,6 +17,7 @@ import numpy as np
 from haplotype_reconstruction.contracts.assembly import ReleaseFamily
 from haplotype_reconstruction.core import ties
 
+from .linker.proxies import DEFAULT_COLDSPOT_CAP, DEFAULT_ENDPOINT_ANCHORS
 from .orders import panel_key
 from .parameters import BRANCH_LIMIT, WIDE_CLASS_QUANTA
 
@@ -86,7 +87,17 @@ def common_site_masks(choices, prepared):
     return tuple(shared), tuple(lost)
 
 
-def common_masks(choices, prepared, neutral, max_sites, *, usable_masks=None):
+def common_masks(
+    choices,
+    prepared,
+    neutral,
+    max_sites,
+    *,
+    usable_masks=None,
+    genetic_map=None,
+    endpoint_anchors: int = DEFAULT_ENDPOINT_ANCHORS,
+    coldspot_cap: int = DEFAULT_COLDSPOT_CAP,
+):
     """One informative cohort from the shared usable-site proxy of each component.
 
     Intersecting cohorts chosen on different site sets is insufficient: branch
@@ -98,12 +109,27 @@ def common_masks(choices, prepared, neutral, max_sites, *, usable_masks=None):
     if usable_masks is None:
         usable_masks, _ = common_site_masks(choices, prepared)
     shared = informative_masks(
-        tuple(values[0] for values in choices), prepared, neutral, max_sites, usable_masks=usable_masks
+        tuple(values[0] for values in choices),
+        prepared,
+        neutral,
+        max_sites,
+        usable_masks=usable_masks,
+        genetic_map=genetic_map,
+        endpoint_anchors=endpoint_anchors,
+        coldspot_cap=coldspot_cap,
     )
     # Restriding the shared site set can expose a sample absent from an original
     # proxy cohort. Preserve eligibility under every original alternative too.
     flat = tuple(component for values in choices for component in values)
-    original = informative_masks(flat, prepared, neutral, max_sites)
+    original = informative_masks(
+        flat,
+        prepared,
+        neutral,
+        max_sites,
+        genetic_map=genetic_map,
+        endpoint_anchors=endpoint_anchors,
+        coldspot_cap=coldspot_cap,
+    )
     cursor = 0
     for index, values in enumerate(choices):
         shared[index] &= np.logical_and.reduce(original[cursor : cursor + len(values)])

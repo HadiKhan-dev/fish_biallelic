@@ -14,7 +14,7 @@ from collections import OrderedDict
 
 import numpy as np
 
-from .parameters import LONG_CORRECTION, LONG_STRIDE, LONG_WINDOW
+from .parameters import LONG_CORRECTION_MIN, LONG_WINDOW_MAX
 
 
 def digest(*parts) -> bytes:
@@ -46,12 +46,12 @@ def label_frame(rows):
     return order, position, states
 
 
-def store_bytes(founders, beam_spans, long_spans, bridge_spans):
+def store_bytes(founders, beam_spans, long_spans, bridge_spans, *, long_correction=LONG_CORRECTION_MIN):
     """Dimension-only residence bound (bytes); see PolishStores for the formula."""
     k = int(founders)
     beam = sum(512 + k * (640 + 8 * w) for w in beam_spans)
     gains = 0
-    step = max(1, LONG_CORRECTION // 2)
+    step = max(1, int(long_correction) // 2)
     # At most one long beam offer per focal; across relabellings all K donors
     # can enter its corrections. One more offer per focal covers bridge gains.
     for w in long_spans:
@@ -62,12 +62,26 @@ def store_bytes(founders, beam_spans, long_spans, bridge_spans):
     return int(beam + gains + bridge + 512)
 
 
-def search_store_bytes(founders, blocks, templates):
+def search_store_bytes(
+    founders,
+    blocks,
+    templates,
+    *,
+    long_window=LONG_WINDOW_MAX,
+    long_stride=None,
+    long_correction=LONG_CORRECTION_MIN,
+):
     """Store residence for the component's fixed beam templates and long windows."""
-    starts = sorted(set(range(0, max(1, blocks - LONG_WINDOW + 1), LONG_STRIDE)) | {max(0, blocks - LONG_WINDOW)})
-    long = [min(blocks, a + LONG_WINDOW) - a for a in starts]
+    lw = int(long_window)
+    ls = max(1, lw // 4) if long_stride is None else max(1, int(long_stride))
+    starts = sorted(set(range(0, max(1, blocks - lw + 1), ls)) | {max(0, blocks - lw)})
+    long = [min(blocks, a + lw) - a for a in starts]
     return store_bytes(
-        founders, [c - a for _, a, c in templates] + long, long, [c - a for kind, a, c in templates if kind == "fine"]
+        founders,
+        [c - a for _, a, c in templates] + long,
+        long,
+        [c - a for kind, a, c in templates if kind == "fine"],
+        long_correction=long_correction,
     )
 
 

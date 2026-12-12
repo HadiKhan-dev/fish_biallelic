@@ -19,6 +19,7 @@ from haplotype_reconstruction.science.assembly.hierarchy.batches import (
     partition,
     symmetric_ranges,
 )
+from haplotype_reconstruction.science.assembly.linker.proxies import proxy_from_usable
 from tests.methods.assembly_u._builders import identity_components, prepared_chain
 
 pytestmark = pytest.mark.method_unit("u11")
@@ -115,11 +116,7 @@ def reference_informative(components, prepared, neutral, max_sites):
         sites = np.concatenate([np.arange(p.site_start, p.site_start + p.sites) for p in panels])
         usable = np.concatenate([p.kept & (p.inference[component.rows[:, b]] >= 0).any(axis=0)
                                  for b, p in enumerate(panels)])
-        if len(sites) <= max_sites:
-            proxy = np.arange(len(sites))
-        else:
-            candidates = np.flatnonzero(usable)
-            proxy = candidates[::max(1, math.ceil(len(candidates) / max_sites))] if len(candidates) else np.arange(len(sites))
+        proxy = proxy_from_usable(usable, max_sites)
         chosen = sites[proxy[usable[proxy]]]
         values = neutral[:, chosen]
         informative = (values.sum(axis=2) > 0) & ~((values[..., 0] == values[..., 1]) & (values[..., 1] == values[..., 2]))

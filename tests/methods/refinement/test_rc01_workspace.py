@@ -90,7 +90,7 @@ def test_a_map_is_required():
 
     syn = B.make_component(16, founders=2, blocks=2, sites=3, samples=3)
     with pytest.raises(ValueError, match="genetic map"):
-        ComponentWorkspace(syn.panels, syn.evidence, min_sites_per_bin=1, max_bins=10, genetic_map=None)
+        ComponentWorkspace(syn.panels, syn.evidence, genetic_map=None)
 
 
 def test_robust_emission_error_is_fixed():
@@ -98,33 +98,27 @@ def test_robust_emission_error_is_fixed():
 
     syn = B.make_component(17, founders=2, blocks=2, sites=3, samples=3)
     with pytest.raises(ValueError, match="0.01"):
-        ComponentWorkspace(
-            syn.panels, syn.evidence, min_sites_per_bin=1, max_bins=10, genetic_map=syn.genetic_map, genotype_error=0.02
-        )
+        ComponentWorkspace(syn.panels, syn.evidence, genetic_map=syn.genetic_map, genotype_error=0.02)
 
 
 def test_surrogate_penalty_is_the_path_strength_of_the_view_times_the_copying_cost_at_the_bin_gap():
     """The binned surrogate's switch penalty: assembly's path strength x c(rho, largest row count) across the median
-    map distance between the centres of adjacent bins of the component's sites, at the workspace's reset rate. The
-    strength is the copying cost alone where the evidence carries the read-sharing correction and the shared path
-    divisor where it does not (the default of a workspace: science.assembly.parameters.path_strength)."""
+    Morgan distance between adjacent surrogate bin centres, at the workspace's reset rate. The strength is the copying
+    cost alone where the evidence carries the read-sharing correction and the shared path divisor where it does not
+    (the default of a workspace: science.assembly.parameters.path_strength)."""
     from haplotype_reconstruction.science.assembly.parameters import ASSEMBLY_PATH_DIVISOR
     from haplotype_reconstruction.science.shared.parameters import COPYING_RATE, PATH_DIVISOR
 
     syn = B.make_component(5, founders=4, blocks=3, sites=8, samples=4)
-    for min_sites_per_bin in (1, 4):
-        ws = B.workspace(syn, min_sites_per_bin=min_sites_per_bin)
-        centres = []  # bins start anew in every block; a bin's centre is its middle site
-        for panel in syn.panels:
-            positions = np.asarray(panel.positions)
-            for start in range(0, len(positions), ws.bin_size):
-                centres.append(positions[(start + min(start + ws.bin_size, len(positions)) - 1) // 2])
-        morgans = float(np.median([syn.genetic_map.interval_morgans(a, b) for a, b in zip(centres[:-1], centres[1:])]))
+    # Each block spans 7 * 20 kb * 1 cM/Mb = 0.0014 M: 0.0025 M keeps m_b = 1; 0.0005 M splits into m_b = 3.
+    for threshold in (0.0025, 0.0005):
+        ws = B.workspace(syn, surrogate_one_bin_morgans=threshold)
+        morgans = float(np.median(np.diff(ws.bin_centers_morgans)))
         rho = -math.expm1(-COPYING_RATE * morgans)
         rows = max(panel.rows for panel in syn.panels)
         cost = math.log1p(-rho * (1.0 - 1.0 / rows)) - math.log(rho / rows)
         # 1e-9 relative: closed-form logs of float64 values, far above rounding.
         np.testing.assert_allclose(ws.penalty, PATH_DIVISOR * cost, rtol=1e-9, atol=1e-10)
-        corrected = B.workspace(syn, min_sites_per_bin=min_sites_per_bin, corrected=True)
-        assert corrected.bin_size == ws.bin_size
+        corrected = B.workspace(syn, surrogate_one_bin_morgans=threshold, corrected=True)
+        assert np.array_equal(corrected.bin_counts, ws.bin_counts)
         np.testing.assert_allclose(corrected.penalty, ASSEMBLY_PATH_DIVISOR * cost, rtol=1e-9, atol=1e-10)

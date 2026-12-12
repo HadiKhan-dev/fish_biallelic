@@ -42,7 +42,7 @@ from numba import prange
 from haplotype_reconstruction.core.kernels import bounded_team, kernel
 
 from ..parameters import SPARSE_ABSOLUTE, SPARSE_RELATIVE
-from .emissions import pair_index
+from .emissions import as_penalties, pair_index
 from .kernels import overloads_for
 from .objective import column_sums, forward, max_range, pair_lists, score_samples, widest_block
 from .pair_segments import choose_segments
@@ -55,7 +55,7 @@ _REPLACE_CHUNK_BYTES = 1 << 26
 
 
 @kernel(overloads=overloads_for(__name__, "forward_covers"), cache=True, parallel=True, nogil=True)
-def forward_covers(flat, block_start, block_haps, block_bins, rows, penalty, total_bins, samples):
+def forward_covers(flat, block_start, block_haps, block_bins, rows, penalties, total_bins, samples):
     """G[s, t] and the per-sample single covers and disjoint pair covers."""
     k = rows.shape[0]
     forward_values = np.empty((samples, total_bins))
@@ -73,7 +73,7 @@ def forward_covers(flat, block_start, block_haps, block_bins, rows, penalty, tot
             rows,
             first,
             second,
-            penalty,
+            penalties,
             sample,
             forward_values[sample],
             singles[sample],
@@ -86,7 +86,7 @@ def forward_covers(flat, block_start, block_haps, block_bins, rows, penalty, tot
 
 
 @kernel(overloads=overloads_for(__name__, "single_exclusions"), cache=True, parallel=True, nogil=True)
-def single_exclusions(flat, block_start, block_haps, block_bins, rows, penalty, total_bins, index, slots):
+def single_exclusions(flat, block_start, block_haps, block_bins, rows, penalties, total_bins, index, slots):
     """G^{-f} for every (sample, f) with index >= 0, and the single covers of
     each such forward (second[s, f, j]: j covers a maximiser set of P \\ f)."""
     k = rows.shape[0]
@@ -112,7 +112,7 @@ def single_exclusions(flat, block_start, block_haps, block_bins, rows, penalty, 
                 rows,
                 first,
                 other,
-                penalty,
+                penalties,
                 sample,
                 excluded[slot],
                 second[sample, founder],
@@ -191,7 +191,7 @@ def _two_region(
     block_haps,
     block_bins,
     rows,
-    penalty,
+    penalties,
     sample,
     region,
     has_region,
@@ -234,7 +234,7 @@ def _two_region(
                 best = max_range(values_buffer, 0, count, a_value)
                 if has_region:
                     a_value = best + (region[t] - region[t - 1])
-                switch = best - penalty
+                switch = best - penalties[t]
                 for z in range(count):
                     value = values_buffer[z]
                     values_buffer[z] = (value if value > switch else switch) + gathered[marker, z]
@@ -249,7 +249,7 @@ def move_bounds(
     block_haps,
     block_bins,
     rows,
-    penalty,
+    penalties,
     total_bins,
     forward_values,
     index,
@@ -293,7 +293,7 @@ def move_bounds(
                 rows,
                 first,
                 other,
-                penalty,
+                penalties,
                 sample,
                 region,
                 np.zeros(1, np.bool_),
@@ -310,7 +310,7 @@ def move_bounds(
             block_haps,
             block_bins,
             rows,
-            penalty,
+            penalties,
             sample,
             region,
             source != 3,
@@ -341,7 +341,7 @@ def _advance_block(
     region,
     has_region,
     t0,
-    penalty,
+    penalties,
     state,
     count,
     gathered,
@@ -361,7 +361,7 @@ def _advance_block(
             best = max_range(state, 1, count + 1, state[0])
             if has_region:
                 state[0] = best + (region[t] - region[t - 1])
-            switch = best - penalty
+            switch = best - penalties[t]
             for z in range(count):
                 value = state[1 + z]
                 state[1 + z] = (value if value > switch else switch) + gathered[marker, z]
@@ -383,7 +383,7 @@ def _retreat_block(
     region,
     has_region,
     t0,
-    penalty,
+    penalties,
     beta,
     count,
     gathered,
@@ -394,7 +394,7 @@ def _retreat_block(
     The two-region DP is max-plus linear in its state v, so the value over the remaining bins
     is max_j v[j] + beta[j]. On entry beta applies to the state after the block's last bin, on
     exit to the state before its first bin: beta'[0] = c, beta'[z] = max(c, e_z + beta[z]) with
-    c = max(region increment + beta[0], max_z (e_z + beta[z]) - penalty)."""
+    c = max(region increment + beta[0], max_z (e_z + beta[z]) - penalties[t])."""
     _gather_move(flat, base, haps, bins, r1, r2, pair, rows, block, removed_a, removed_b, gathered)
     for marker in range(bins - 1, -1, -1):
         t = t0 + marker
@@ -402,7 +402,7 @@ def _retreat_block(
             break
         for z in range(count):
             work[z] = gathered[marker, z] + beta[1 + z]
-        carry = max_range(work, 0, count, -np.inf) - penalty
+        carry = max_range(work, 0, count, -np.inf) - penalties[t]
         if has_region:
             value = (region[t] - region[t - 1]) + beta[0]
             if value > carry:
@@ -431,7 +431,7 @@ def structural_bounds(
     block_haps,
     block_bins,
     rows,
-    penalty,
+    penalties,
     total_bins,
     forward_values,
     index,
@@ -515,7 +515,7 @@ def structural_bounds(
                     region,
                     has_single,
                     offsets[block],
-                    penalty,
+                    penalties,
                     state,
                     k,
                     gathered,
@@ -544,7 +544,7 @@ def structural_bounds(
                     region,
                     has_single,
                     offsets[block],
-                    penalty,
+                    penalties,
                     beta,
                     k,
                     gathered,
@@ -577,7 +577,7 @@ def structural_bounds(
                 region,
                 has_single,
                 offsets[block],
-                penalty,
+                penalties,
                 state,
                 k,
                 gathered,
@@ -609,7 +609,7 @@ def structural_bounds(
                         region,
                         has_single,
                         offsets[block],
-                        penalty,
+                        penalties,
                         beta,
                         k,
                         gathered,
@@ -638,7 +638,7 @@ def structural_bounds(
                     at = pair_slots[f, g]
                     if at >= 0:
                         qa[at], qb[at] = f, g
-            segment_values = segment_regions(flat, block_start, block_haps, block_bins, rows, penalty, sample, qa, qb)
+            segment_values = segment_regions(flat, block_start, block_haps, block_bins, rows, penalties, sample, qa, qb)
         count = 2 * (k - 2) + 3
         for f in range(k):
             for g in range(f + 1, k):
@@ -662,7 +662,7 @@ def structural_bounds(
                         rows,
                         first,
                         other,
-                        penalty,
+                        penalties,
                         sample,
                         pair_region,
                         unused_singles,
@@ -692,7 +692,7 @@ def structural_bounds(
                         region,
                         has_pair,
                         offsets[block],
-                        penalty,
+                        penalties,
                         state,
                         count,
                         gathered,
@@ -719,7 +719,7 @@ def structural_bounds(
                         region,
                         has_pair,
                         offsets[block],
-                        penalty,
+                        penalties,
                         beta,
                         count,
                         gathered,
@@ -732,7 +732,7 @@ def structural_bounds(
 
 
 @kernel(overloads=overloads_for(__name__, "_region_block"), cache=True, nogil=True)
-def _region_block(gathered, bins, removed, has_region, region, t0, penalty, a_value, state):
+def _region_block(gathered, bins, removed, has_region, region, t0, penalties, a_value, state):
     """Advance one single-path two-region DP over the bins of one block.
 
     The operations are _two_region's, in the same order. state[x]: the new state of the path
@@ -750,7 +750,7 @@ def _region_block(gathered, bins, removed, has_region, region, t0, penalty, a_va
             best = max_range(state, 0, width, a_value)
             if has_region:
                 a_value = best + (region[t] - region[t - 1])
-            switch = best - penalty
+            switch = best - penalties[t]
             for z in range(width):
                 value = state[z]
                 state[z] = (value if value > switch else switch) + gathered[marker, z]
@@ -776,7 +776,7 @@ def _gather_flat(flat, base, haps, bins, r1, rows, block, gathered):
 
 @kernel(overloads=overloads_for(__name__, "birth_bounds"), cache=True, parallel=True, nogil=True)
 def birth_bounds(
-    flat, block_start, block_haps, block_bins, rows, penalty, forward_values, paths, common, offsets, start, stop, parts
+    flat, block_start, block_haps, block_bins, rows, penalties, forward_values, paths, common, offsets, start, stop, parts
 ):
     """Per-sample upper bounds on V_s(P + c) (the two-region bound of birth(c), F empty) for the
     sorted paths start..stop-1 (emissions: an EmissionLayout's arrays).
@@ -823,7 +823,7 @@ def birth_bounds(
                     a_value = prefix_a[block]
                     for z in range(k + 1):
                         buffer[z] = prefix_v[block, z]
-                a_value = _region_block(gathered, bins, -1, True, region, offsets[block], penalty, a_value, buffer)
+                a_value = _region_block(gathered, bins, -1, True, region, offsets[block], penalties, a_value, buffer)
                 prefix_a[block + 1] = a_value
                 for z in range(k + 1):
                     prefix_v[block + 1, z] = buffer[z]
@@ -832,7 +832,7 @@ def birth_bounds(
 
 
 @kernel(overloads=overloads_for(__name__, "_region_retreat"), cache=True, nogil=True)
-def _region_retreat(gathered, bins, removed, has_region, region, t0, penalty, beta, work):
+def _region_retreat(gathered, bins, removed, has_region, region, t0, penalties, beta, work):
     """Carry the backward vector of _region_block's DP over one block, last bin first: on entry
     beta[0] (retained states) and beta[1:] (the new states, _region_block's layout) apply to the
     state after the block's last bin, on exit to the state before its first bin (see
@@ -846,7 +846,7 @@ def _region_retreat(gathered, bins, removed, has_region, region, t0, penalty, be
             work[z] = gathered[marker, z] + beta[1 + z]
         if removed >= 0:
             work[removed] = -np.inf
-        carry = max_range(work, 0, width, -np.inf) - penalty
+        carry = max_range(work, 0, width, -np.inf) - penalties[t]
         if has_region:
             value = (region[t] - region[t - 1]) + beta[0]
             if value > carry:
@@ -864,7 +864,7 @@ def replace_bounds(
     block_haps,
     block_bins,
     rows,
-    penalty,
+    penalties,
     index,
     excluded,
     offsets,
@@ -944,7 +944,7 @@ def replace_bounds(
                         for z in range(k + 1):
                             buffer[z] = stack[block, rg, 1 + z]
                     a_value = _region_block(
-                        gathered, bins, regions[rg], has_region, region, offsets[block], penalty, a_value, buffer
+                        gathered, bins, regions[rg], has_region, region, offsets[block], penalties, a_value, buffer
                     )
                     stack[block + 1, rg, 0] = a_value
                     for z in range(k + 1):
@@ -977,7 +977,7 @@ def replace_bounds(
                     for z in range(size):
                         buffer[z] = after[block - split + 1, rg, z]
                     _region_retreat(
-                        gathered, bins, regions[rg], has_region, region, offsets[block], penalty, buffer, work
+                        gathered, bins, regions[rg], has_region, region, offsets[block], penalties, buffer, work
                     )
                     for z in range(size):
                         after[block - split, rg, z] = buffer[z]
@@ -1078,8 +1078,8 @@ class PanelForwards:
     def __init__(self, layout, rows, penalty, total_bins):
         self.layout = layout
         self.rows = np.ascontiguousarray(rows, dtype=np.int64)
-        self.penalty = float(penalty)
         self.total_bins = int(total_bins)
+        self.penalty = as_penalties(penalty, self.total_bins)
         self.forward, singles, self.pairs = forward_covers(
             *layout.arrays(), self.rows, self.penalty, self.total_bins, layout.samples
         )

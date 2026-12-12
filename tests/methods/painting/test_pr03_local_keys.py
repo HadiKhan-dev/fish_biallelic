@@ -9,8 +9,14 @@ from haplotype_reconstruction.science.painting.states import (
     local_allele_keys,
     multi_member_local_states,
 )
+from tests.methods.painting import _builders as B
 
 pytestmark = pytest.mark.method_unit("pr03")
+
+
+def _site_bins(positions, fine, reference):
+    params = B.config(max_bin_sites=fine, reference_window_max_sites=reference, reference_window_min_sites=1)
+    return build_bins(positions, B.genetic_map(), params)
 
 
 def _reference_keys(named, starts, stops):
@@ -54,7 +60,7 @@ def _named(rng, n_classes, n_sites):
 def test_keys_match_reference(n_classes, seed):
     rng = np.random.default_rng(seed)
     named = _named(rng, n_classes, 60)
-    bins = build_bins(np.arange(60, dtype=np.int64) * 10 + 1, 10, 20)
+    bins = _site_bins(np.arange(60, dtype=np.int64) * 10 + 1, 10, 20)
     keys = local_allele_keys(named, bins)
     np.testing.assert_array_equal(keys, _reference_keys(named, bins.starts, bins.stops))
     # Two classes are indistinguishable in a bin iff they share a key below C.
@@ -77,7 +83,7 @@ def test_local_equality_is_per_bin():
         ],
         dtype=np.int8,
     )
-    bins = build_bins(np.arange(6, dtype=np.int64) + 1, 3, 3)
+    bins = _site_bins(np.arange(6, dtype=np.int64) + 1, 3, 3)
     keys = local_allele_keys(named, bins)
     np.testing.assert_array_equal(keys[0], [0, 0, 2, 4, 4])
     np.testing.assert_array_equal(keys[1], [0, 1, 1, 4, 4])
@@ -90,7 +96,7 @@ def test_uncalled_vectors_are_not_pooled():
     # Two anchored classes both uncalled throughout bin 1 have equal (-1) vectors there but no local evidence:
     # each keeps its own key.
     named = np.array([[0, 1, -1, -1], [1, 1, -1, -1], [0, 0, 1, 1]], dtype=np.int8)
-    bins = build_bins(np.arange(4, dtype=np.int64) + 1, 2, 2)
+    bins = _site_bins(np.arange(4, dtype=np.int64) + 1, 2, 2)
     keys = local_allele_keys(named, bins)
     np.testing.assert_array_equal(keys[1], [0, 1, 2, 3])
 
@@ -100,7 +106,7 @@ def test_states_from_a_panel_feed_the_keys(rng):
     inference = rng.integers(0, 2, size=(5, 40)).astype(np.int8)
     inference[3] = inference[1]
     states = build_states(np.arange(40) + 1, inference, np.ones(40, dtype=bool))
-    bins = build_bins(states.positions, 10, 20)
+    bins = _site_bins(states.positions, 10, 20)
     keys = local_allele_keys(states.named_alleles, bins)
     assert keys.shape == (bins.n_bins, states.n_states)
     np.testing.assert_array_equal(keys, _reference_keys(states.named_alleles, bins.starts, bins.stops))

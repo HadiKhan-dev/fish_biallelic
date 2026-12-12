@@ -82,7 +82,10 @@ def test_identity_binds_contig_order_samples_parameters_reversal_and_upstream():
     changed = [
         families_records.identity(_inputs("zyx"), samples, parameters, "obs"),
         families_records.identity(_inputs("xyz"), ("b", "a", "c"), parameters, "obs"),
-        families_records.identity(_inputs("xyz"), samples, FamilyParameters(family_site_step=10), "obs"),
+        families_records.identity(_inputs("xyz"), samples, FamilyParameters(sites_per_morgan=1000.0), "obs"),
+        families_records.identity(_inputs("xyz"), samples, FamilyParameters(coldspot_plateau_cap=8), "obs"),
+        families_records.identity(_inputs("xyz"), samples, FamilyParameters(max_contig_sites=5000), "obs"),
+        families_records.identity(_inputs("xyz"), samples, FamilyParameters(map_free_bp_step=5000.0), "obs"),
         families_records.identity(_inputs("xyz"), samples, parameters, "obs", reverse=True),
         families_records.identity(_inputs("xyz"), samples, parameters, "another-observation"),
         families_records.identity(

@@ -8,16 +8,23 @@ including the fixed exact frontier and the seeded search's dimension-derived arr
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 
 from . import checkpoints
 from .parameters import (
+    COARSE_WINDOW_MAX,
+    COARSE_WINDOW_MIN,
     COUNT_FANOUT_BYTES,
+    DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK,
     FAMILY_BYTES,
+    FINE_WINDOW_MAX,
+    FINE_WINDOW_MIN,
     HYBRID_FRONTIER,
     INTERVAL_SEED_STARTS,
+    LONG_CORRECTION_MIN,
+    LONG_WINDOW_MAX,
+    LONG_WINDOW_MIN,
+    POLISH_BEAM_WIDTH,
     POLISH_SHARE_MAX_BYTES,
     POLISH_SHARE_MIN_BYTES,
     POLISH_SHARE_TEMPLATE_BYTES,
@@ -76,7 +83,18 @@ def seeded_search_bytes(samples, units, bins, rows, founders):
     return emissions + flanks + restrictions + covectors + endpoints
 
 
-def component_bytes(panels, samples, *, min_sites_per_bin, max_bins) -> int:
+def _max_block_subbins(surrogate_max_bins_per_block: int) -> int:
+    """Upper bound on surrogate bins per block, accounting for the dedicated midpoint slot on even caps."""
+    cap = max(1, int(surrogate_max_bins_per_block))
+    return cap + (1 if cap % 2 == 0 else 0)
+
+
+def component_bytes(
+    panels,
+    samples,
+    *,
+    surrogate_max_bins_per_block=DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK,
+) -> int:
     """Peak bytes of one component's workspace for the stage memory reservation: its log
     evidence and switch costs (window.py: the resident tables of a small component, 24 S L float64 codes 0-2, the
     partial sites' codes 3-6 and up to COST_ARRAYS float32 cost arrays; for a streaming component one window of the
@@ -86,10 +104,10 @@ def component_bytes(panels, samples, *, min_sites_per_bin, max_bins) -> int:
     orientation), plus COMPONENT_BASE_BYTES. The fits' message arrays, the window solves and the score tables
     reserve their own bytes (additive estimates); the estimates depend only on component dimensions."""
     sites = sum(panel.sites for panel in panels)
-    bin_size = max(int(min_sites_per_bin), math.ceil(sites / max_bins))
+    max_subbins = _max_block_subbins(surrogate_max_bins_per_block)
+    block_bins = [min(max(1, panel.sites), max_subbins) for panel in panels]
     emissions = sum(
-        8 * samples * (panel.rows * (panel.rows + 1) // 2) * ((panel.sites + bin_size - 1) // bin_size)
-        for panel in panels
+        8 * samples * (panel.rows * (panel.rows + 1) // 2) * b for panel, b in zip(panels, block_bins, strict=True)
     )
     # The original and reversed coded leaves plus the polish beam's canonical byte keys.
     leaves = sum(panel.rows * (6 * panel.sites + 64) for panel in panels)
@@ -97,7 +115,7 @@ def component_bytes(panels, samples, *, min_sites_per_bin, max_bins) -> int:
     # replacement is built.
     # The polish beam's resident per-bin table (8 S J (3 + Rmax(Rmax + 1)/2), beam.rank_table)
     # and its bin resets (8 S J).
-    bins = sum((panel.sites + bin_size - 1) // bin_size for panel in panels)
+    bins = sum(block_bins)
     rmax = max(panel.rows for panel in panels)
     beam_table = 8 * samples * bins * (4 + rmax * (rmax + 1) // 2)
     partials = sum(int(np.count_nonzero(np.any(panel.inference < 0, axis=0))) for panel in panels)
@@ -165,7 +183,9 @@ def traceback_bytes(samples: int, sites: int, founders: int, threads: int) -> in
     return int((373 * samples + 200) * sites + active * sites * (states + 2 * founders + 16) + 64 * samples * states)
 
 
-def component_task_bytes(panels, samples, founders, config, *, min_sites_per_bin, context, cores, incoming=()) -> int:
+def component_task_bytes(
+    panels, samples, founders, config, *, context, cores, incoming=()
+) -> int:
     """Parent estimate including simultaneously live child work, from dimensions.
 
     The count pass only deletes founders, so no panel exceeds the largest root K:
@@ -182,8 +202,8 @@ def component_task_bytes(panels, samples, founders, config, *, min_sites_per_bin
         roots.extend(len(panel) for panel in family.get("panels", ()) if len(panel))
     maximum_k = max(roots)
     q = maximum_k * (maximum_k + 1) // 2
-    bin_size = max(int(min_sites_per_bin), math.ceil(sites / config.proposal_max_bins))
-    bins = [(panel.sites + bin_size - 1) // bin_size for panel in panels]
+    max_subbins = _max_block_subbins(config.surrogate_max_bins_per_block)
+    bins = [min(max(1, panel.sites), max_subbins) for panel in panels]
     guarded = context is not None
     step = checkpoints.stride(maximum_k, blocks, samples, guarded)
     checks = len(checkpoints.boundaries(blocks, step))
@@ -200,9 +220,9 @@ def component_task_bytes(panels, samples, founders, config, *, min_sites_per_bin
     if guarded:
         stored += 2 * ((blocks - 1) // 16 + 1)
     search = 8 * stored * samples * q + 8 * samples * q * (9 * maximum_k + 128) + (32 << 20)
-    fine_bins = [sum(bins[a : min(blocks, a + 8)]) for a in range(blocks)]
+    fine_bins = [sum(bins[a : min(blocks, a + FINE_WINDOW_MAX)]) for a in range(blocks)]
     maximum_bin = max(bins)
-    maximum_units = min(8, blocks)
+    maximum_units = min(FINE_WINDOW_MAX, blocks)
     maximum_total_bins = max(fine_bins)
     coarse = 0
     maximum_rows = max(panel.rows for panel in panels)
@@ -210,7 +230,9 @@ def component_task_bytes(panels, samples, founders, config, *, min_sites_per_bin
         groups, paths = context
         coarse_bins = [sum(bins[a:c]) for a, c in groups]
         maximum_bin = max(maximum_bin, max(coarse_bins))
-        maximum_total_bins = max(maximum_total_bins, max(sum(coarse_bins[a : a + 4]) for a in range(len(groups))))
+        maximum_total_bins = max(
+            maximum_total_bins, max(sum(coarse_bins[a : a + COARSE_WINDOW_MAX]) for a in range(len(groups)))
+        )
         widths = [maximum_k + len(rows) for rows in paths]
         maximum_rows = max(maximum_rows, max(widths))
         coarse = sum(
@@ -220,7 +242,7 @@ def component_task_bytes(panels, samples, founders, config, *, min_sites_per_bin
                     for r, b in zip(widths, coarse_bins, strict=True)
                 ),
                 reverse=True,
-            )[:4]
+            )[:COARSE_WINDOW_MAX]
         )
     proposal = (
         8 * samples * q * (4 * maximum_total_bins + 2 * maximum_units + 1)
@@ -231,17 +253,35 @@ def component_task_bytes(panels, samples, founders, config, *, min_sites_per_bin
     width = min(sites, window_sites(samples))
     window = samples * width * (28 + PARTIAL_SITE_BYTES)
     guard = traceback_bytes(samples, sites, maximum_k, 1) if guarded else 0
-    # Beam long repairs may span 64 blocks; coarse spans can be larger.
-    beam_bins = max(maximum_total_bins, max(sum(bins[a : a + 64]) for a in range(blocks)))
-    beam = 8 * samples * q * (6 * 64 + 12 + beam_bins) + 8 * samples * beam_bins * beam_bins
+    # Beam long repairs may span up to LONG_WINDOW_MAX blocks; coarse spans can be larger.
+    beam_bins = max(maximum_total_bins, max(sum(bins[a : a + LONG_WINDOW_MAX]) for a in range(blocks)))
+    beam = 8 * samples * q * (6 * POLISH_BEAM_WIDTH + 12 + beam_bins) + 8 * samples * beam_bins * beam_bins
     score = 2 * maximum_k * sites + min(sites * q, 1 << 31) + 8 * samples
     # Import at call time: proposals itself imports seeded_search_bytes above.
     # Admission owns only dimensions; it never creates a proposer or a store.
     from .acceptance import gain_cache_bytes, gain_cache_slots
     from .proposals import window_templates
 
-    templates = window_templates(blocks, None if context is None else context[0])
-    polish_stores = search_store_bytes(maximum_k, blocks, templates) if config.polish else 0
+    templates = window_templates(
+        blocks,
+        None if context is None else context[0],
+        fine_window=FINE_WINDOW_MIN,
+        coarse_window=COARSE_WINDOW_MIN,
+    )
+    polish_stores = (
+        max(
+            search_store_bytes(
+                maximum_k,
+                blocks,
+                templates,
+                long_window=lw,
+                long_correction=LONG_CORRECTION_MIN,
+            )
+            for lw in range(LONG_WINDOW_MIN, LONG_WINDOW_MAX + 1)
+        )
+        if config.polish
+        else 0
+    )
     # Every search keeps a standing-offer gain table per pass orientation (acceptance.gain_cache).
     gains = 2 * gain_cache_bytes(gain_cache_slots(len(templates)), samples)
     child = search + window + max(proposal, guard, beam, score) + polish_stores + gains
@@ -269,7 +309,7 @@ def component_task_bytes(panels, samples, founders, config, *, min_sites_per_bin
 
     gate = gate_bytes(sites, maximum_k, cores)
     return (
-        component_bytes(panels, samples, min_sites_per_bin=min_sites_per_bin, max_bins=config.proposal_max_bins)
+        component_bytes(panels, samples, surrogate_max_bins_per_block=config.surrogate_max_bins_per_block)
         + max(1, cores) * child
         + families
         + gate

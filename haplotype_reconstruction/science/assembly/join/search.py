@@ -298,8 +298,9 @@ _UNSAVED = frozenset(
         "blocks",
         "samples",
         "initial_family",
+        "binning",
+        "base_penalty",
         "penalty",
-        "sites_per_bin",
         "code",
         "layout",
         "total_bins",
@@ -450,16 +451,30 @@ class PanelSearch:
             candidates = _paths(beam)
         if not candidates:
             raise ValueError("a join needs at least one beam path")
-        site_counts = [len(block.positions) for block in inputs.blocks]
-        self.sites_per_bin = emissions.sites_per_bin(site_counts, config.max_bins)
-        # The copying process's switch cost at the path strength, across this batch's bins (the base penalty), times
-        # the batch-length factor (emissions.switch_penalty).
-        self.base_penalty = emissions.base_switch_penalty(inputs.blocks, self.sites_per_bin, genetic_map, corrected)
-        self.penalty = self.base_penalty * emissions.length_factor(site_counts)
+        self.binning = emissions.morgan_join_bins(
+            inputs.blocks,
+            genetic_map,
+            config.max_bin_morgans,
+            min_bin_sites=config.min_bin_sites,
+            max_merge_morgans=config.bin_merge_max_morgans,
+        )
+        # Per-edge copying-model switch penalties at the path strength (base_penalty), scaled by the
+        # continuous Morgan batch-length factor (emissions.switch_penalties).
+        self.base_penalty = emissions.base_switch_penalties(inputs.blocks, self.binning.bin_morgans, corrected)
+        self.penalty = np.ascontiguousarray(
+            self.base_penalty
+            * emissions.length_factor(
+                self.binning.span_morgans,
+                config.length_reference_morgans,
+                n_sites=self.binning.total_sites,
+                reference_sites=config.length_reference_sites,
+            ),
+            dtype=np.float64,
+        )
         # The founder path code of this batch's span (count_criterion.founder_code over its prepared rows).
         self.code = founder_code
         self.layout = (
-            emissions.binned_emissions(inputs, self.sites_per_bin, self.claim)
+            emissions.binned_emissions(inputs, self.binning, self.claim)
             if shared_layout is None
             else shared_layout
         )
@@ -1716,8 +1731,9 @@ def search_panel(
         paths of local rows (one per input component). beam_runner(quota, overrides): the
         batch's endpoint beam re-run with a base quota and per-endpoint quotas
         ({(block, row): quota}), same format (pool extension and saturation rungs).
-    genetic_map: the contig's working map (ChromosomeGeneticMap): the switch penalty is the copying process's cost
-        across this batch's bins at the path strength, times the batch-length factor (emissions.switch_penalty).
+    genetic_map: the contig's working map (ChromosomeGeneticMap): the per-edge switch penalties are the copying
+        process's costs across consecutive bin centres at the path strength, times the continuous Morgan
+        batch-length factor (emissions.switch_penalties).
     config: JoinParameters; count_rule: CountRuleParameters; founder_code: the founder path code of the batch's
         span over its prepared rows (count_criterion.founder_code); founder_gate: the count rule's founder gate of
         the batch's prepared panels (count_rule.founder_gate; None: the path-code test alone or not applied).
@@ -1803,14 +1819,25 @@ def search_panel(
             return last_search.minimum_switch_count(panel)
         if claim_threads is not None:
             claim_threads()
-        site_counts = [len(block.positions) for block in inputs.blocks]
+        binning = emissions.morgan_join_bins(
+            inputs.blocks,
+            genetic_map,
+            config.max_bin_morgans,
+            min_bin_sites=config.min_bin_sites,
+            max_merge_morgans=config.bin_merge_max_morgans,
+        )
+        penalties = emissions.switch_penalties(
+            inputs.blocks,
+            binning,
+            corrected,
+            reference_morgans=config.length_reference_morgans,
+            reference_sites=config.length_reference_sites,
+        )
         return int(
             objective.minimum_switches(
                 *shared_layout.arrays(),
                 np.ascontiguousarray(panel, dtype=np.int64),
-                emissions.switch_penalty(
-                    inputs.blocks, emissions.sites_per_bin(site_counts, config.max_bins), genetic_map, corrected
-                ),
+                penalties,
                 int(inputs.sample_count),
             ).sum()
         )

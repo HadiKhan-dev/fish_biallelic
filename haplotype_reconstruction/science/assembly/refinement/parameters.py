@@ -66,12 +66,28 @@ RELEVANCE_MARGIN = 1e-9
 # Maximum improving single-unit ascent sweeps per start (iterations). Bounds work
 # even when a discrete row path has a long sequence of small improvements.
 LOCAL_ITERATIONS = 32
-# Fine templates cover prepared blocks; coarse templates cover L1 spans.
+# Morgan-clamped proposal window targets (Morgans) and unit-count bounds (H10).
+# Fine templates cover prepared blocks; coarse templates cover L1 spans; long polish
+# templates cover prepared blocks with a fine-scaled private correction window.
 # The final window is also included when its end falls between regular strides.
-FINE_WINDOW = 8
-FINE_STRIDE = 4
-COARSE_WINDOW = 4
-COARSE_STRIDE = 2
+FINE_WINDOW_MORGANS = 0.015
+FINE_WINDOW_MIN = 4
+FINE_WINDOW_MAX = 12
+COARSE_WINDOW_MORGANS = 0.08
+COARSE_WINDOW_MIN = 2
+COARSE_WINDOW_MAX = 6
+LONG_WINDOW_MORGANS = 0.12
+LONG_WINDOW_MIN = 16
+LONG_WINDOW_MAX = 64
+LONG_CORRECTION_MIN = 4
+LONG_CORRECTION_MAX = 16
+
+# Surrogate block sub-binning defaults (H10): blocks spanning at most 0.25 cM
+# (matching discovery H2 L_target) stay a single surrogate bin (preserving the
+# _parent_one_bin / _dominance_one_bin fast path on dense WGS and coldspots);
+# wider blocks split symmetrically into up to 4 equal-Morgan sub-bins.
+DEFAULT_SURROGATE_ONE_BIN_MORGANS = 0.0025
+DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK = 4
 
 
 # Fixed robust-emission mixture weight (probability), recorded for model validation.
@@ -86,12 +102,14 @@ MAP_PROBABILITY_FLOOR = 1e-15
 class RefinementParameters:
     """Founder refinement settings.
 
-    proposal_max_bins: surrogate bin-count target per component; bin size is at
-        least ceil(component sites / proposal_max_bins).
-    proposal_min_sites_per_bin: smallest surrogate bin in sites. Levels 1 and 2
-        share chromosome resolution, max(this, ceil(chromosome sites / proposal_max_bins)),
-        so small early components do not each receive a chromosome's bin budget.
-        The surrogate proposes moves; acceptance scores every site exactly.
+    surrogate_one_bin_morgans: maximum prepared-block genetic span (Morgans) kept
+        as one surrogate bin (0.25 cM, matching discovery H2 L_target). Blocks
+        within this threshold stay m_b = 1 so the one-bin fast paths remain active
+        on dense WGS and coldspots; wider blocks split symmetrically into equal
+        Morgan sub-bins up to surrogate_max_bins_per_block. The surrogate proposes
+        moves; acceptance scores every site exactly.
+    surrogate_max_bins_per_block: upper bound on surrogate sub-bins per prepared
+        block (bins).
     sweep_limit: sweeps per fixed-K search; reaching it records nonconvergence.
     window_work_coefficient: positive dimensionless C in the per-template charged-work
         bound C * N * W * b^2 * max(K, R)^3. N is full sample count, W template unit
@@ -115,18 +133,26 @@ class RefinementParameters:
     polish: after count selection, refit the decided panel and its same-K equal-F
         alternatives by one forward-first search. At every ordinary fixed point,
         offer beam escapes (beam.WindowBeam), long one-founder moves with one private
-        correction (LONG_WINDOW), and fine-window/suffix bridges. Count-pass fits use
+        correction (LONG_WINDOW_MORGANS clamped to [LONG_WINDOW_MIN, LONG_WINDOW_MAX]),
+        and fine-window/suffix bridges. Count-pass fits use
         the ordinary window programmes. Polish never changes K or re-evaluates count
         decisions. Work exhaustion keeps the count panel unpolished and is recorded.
     """
 
-    proposal_max_bins: int = field(
-        default=2000,
-        metadata={"provenance": "Surrogate bin-count target per component (bins); sets proposal resolution."},
+    surrogate_one_bin_morgans: float = field(
+        default=DEFAULT_SURROGATE_ONE_BIN_MORGANS,
+        metadata={
+            "provenance": (
+                "Maximum prepared-block genetic span (Morgans) kept as a single surrogate bin (0.25 cM, "
+                "matching discovery H2 L_target); wider blocks split symmetrically into equal-Morgan sub-bins."
+            )
+        },
     )
-    proposal_min_sites_per_bin: int = field(
-        default=200,
-        metadata={"provenance": "Minimum surrogate bin width (sites); bounds proposal resolution."},
+    surrogate_max_bins_per_block: int = field(
+        default=DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK,
+        metadata={
+            "provenance": "Maximum surrogate sub-bins per prepared block (bins); bounds per-block surrogate work."
+        },
     )
     sweep_limit: int = field(
         default=100,
@@ -172,11 +198,14 @@ class RefinementParameters:
         },
     )
 
+    def __post_init__(self) -> None:
+        if not (self.surrogate_one_bin_morgans > 0.0 and self.surrogate_one_bin_morgans < float("inf")):
+            raise ValueError("surrogate_one_bin_morgans must be finite and positive")
+        if int(self.surrogate_max_bins_per_block) < 1:
+            raise ValueError("surrogate_max_bins_per_block must be at least 1")
 
-# Long-repair window/stride/correction widths in prepared blocks; donor/beam widths in paths.
-LONG_WINDOW = 64
-LONG_STRIDE = 16
-LONG_CORRECTION = 8
+
+# Long-repair donor/beam widths in paths.
 LONG_DONORS = 2
 LONG_BEAM_WIDTH = 16
 POLISH_BEAM_WIDTH = 64
@@ -238,13 +267,21 @@ PARAMETER_PROVENANCE = {
     "DEFAULT_WINDOW_WORK_COEFFICIENT": (
         "Dimensionless per-template work coefficient, above twice the measured normalized-charge maximum."
     ),
-    "FINE_WINDOW": "Fine proposal window width (prepared blocks).",
-    "FINE_STRIDE": "Fine proposal window stride (prepared blocks).",
-    "COARSE_WINDOW": "Coarse proposal window width (L1 spans).",
-    "COARSE_STRIDE": "Coarse proposal window stride (L1 spans).",
-    "LONG_WINDOW": "Long-repair proposal window width (prepared blocks).",
-    "LONG_STRIDE": "Long-repair window stride (prepared blocks).",
-    "LONG_CORRECTION": "Private correction width for a long offer (prepared blocks).",
+    "DEFAULT_SURROGATE_ONE_BIN_MORGANS": (
+        "Maximum prepared-block span (Morgans) kept as a single surrogate bin (0.25 cM, matching H2 L_target)."
+    ),
+    "DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK": "Maximum surrogate sub-bins per prepared block (bins).",
+    "FINE_WINDOW_MORGANS": "Fine proposal window target width (Morgans; 1.5 cM).",
+    "FINE_WINDOW_MIN": "Lower clamp of fine proposal window width (prepared blocks).",
+    "FINE_WINDOW_MAX": "Upper clamp of fine proposal window width (prepared blocks).",
+    "COARSE_WINDOW_MORGANS": "Coarse proposal window target width (Morgans; 8.0 cM).",
+    "COARSE_WINDOW_MIN": "Lower clamp of coarse proposal window width (L1 spans).",
+    "COARSE_WINDOW_MAX": "Upper clamp of coarse proposal window width (L1 spans).",
+    "LONG_WINDOW_MORGANS": "Long-repair proposal window target width (Morgans; 12.0 cM).",
+    "LONG_WINDOW_MIN": "Lower clamp of long-repair proposal window width (prepared blocks).",
+    "LONG_WINDOW_MAX": "Upper clamp of long-repair proposal window width (prepared blocks).",
+    "LONG_CORRECTION_MIN": "Lower clamp of private correction width for a long offer (prepared blocks).",
+    "LONG_CORRECTION_MAX": "Upper clamp of private correction width for a long offer (prepared blocks).",
     "LONG_DONORS": "Screened correction donors per long offer (founder paths).",
     "LONG_BEAM_WIDTH": "Retained partial paths in the long-window beam (paths).",
     "POLISH_BEAM_WIDTH": "Retained partial paths in the polish escape beam (paths).",
