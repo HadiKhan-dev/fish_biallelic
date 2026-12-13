@@ -197,16 +197,32 @@ def test_the_start_is_one_copy_among_the_cohorts_homologues():
 
 
 def test_the_contig_estimate_is_the_jeffreys_share_of_unknown_copies_and_round_trips():
-    """(x + 1/2) / (n + 1) over the blocks' unknown copies x of their copies with depth n; uninformative blocks (None)
-    count nothing; the record round-trips through its payload."""
+    """(x + 1/2) / (n + 1) over the blocks' fractional unknown copies x of their copies with depth n; uninformative
+    blocks (None) count nothing; the record round-trips through its payload and rejects invalid bounds."""
     from types import SimpleNamespace
 
     blocks = [SimpleNamespace(unknown_copies=3, copies=100), None, SimpleNamespace(unknown_copies=1, copies=60)]
     estimate = UnexplainedCopyEstimate.of(blocks)
-    assert (estimate.unknown_copies, estimate.copies) == (4, 160)  # exact: integer sums
+    assert estimate.copies == 160
+    assert_allclose(estimate.unknown_copies, 4.0, rtol=RTOL, atol=ATOL)
     assert_allclose(estimate.mass, 4.5 / 161.0, rtol=RTOL, atol=ATOL)
-    assert_allclose(copy_mass_estimate(4, 160), estimate.mass, rtol=RTOL, atol=ATOL)
-    assert UnexplainedCopyEstimate(0, 0).mass == 0.5  # exact: no copies, the prior's centre
+    assert_allclose(copy_mass_estimate(4.0, 160), estimate.mass, rtol=RTOL, atol=ATOL)
+    assert UnexplainedCopyEstimate(0.0, 0).mass == 0.5  # exact: no copies, the prior's centre
     assert from_payload(UnexplainedCopyEstimate, to_payload(estimate)) == estimate
-    with pytest.raises(InvariantError):
-        UnexplainedCopyEstimate(5, 4)
+
+    # Fractional numerators are preserved with math.fsum rather than rounded per block.
+    frac_blocks = [
+        SimpleNamespace(unknown_copies=0.4, copies=20),
+        None,
+        SimpleNamespace(unknown_copies=0.4, copies=20),
+    ]
+    frac = UnexplainedCopyEstimate.of(frac_blocks)
+    assert frac.copies == 40
+    assert_allclose(frac.unknown_copies, 0.8, rtol=RTOL, atol=ATOL)
+    assert_allclose(frac.mass, 1.3 / 41.0, rtol=RTOL, atol=ATOL)
+    assert_allclose(copy_mass_estimate(0.8, 40), 1.3 / 41.0, rtol=RTOL, atol=ATOL)
+    assert from_payload(UnexplainedCopyEstimate, to_payload(frac)) == frac
+
+    for bad_u, bad_c in ((5.0, 4), (-1e-9, 4), (float("nan"), 4), (float("inf"), 4), (0.0, -1)):
+        with pytest.raises(InvariantError):
+            UnexplainedCopyEstimate(bad_u, bad_c)

@@ -58,11 +58,13 @@ def derivation(
     numerical_policy: NumericalPolicy | None = None,
 ) -> str:
     """Bind what scoring reads: the scoring parameters, the partition rule and this contig's placement on the
-    genome axis (offset, last unit and cut list), the fixed screen and the canonical panel rows. The regime and the
-    release thresholds are not bound (a change of cut-off re-scores nothing). The cut list depends on every earlier
-    informative contig's layout; the screen identity binds every informative contig's preparation and order."""
+    genome axis (offset, last unit, cut list and genome-wide uniform-fallback flag), the fixed screen and the
+    canonical panel rows. The regime and the release thresholds are not bound (a change of cut-off re-scores
+    nothing). The cut list depends on every earlier informative contig's layout; the screen identity binds every
+    informative contig's preparation and order."""
     reverse = parameters.reverse_conventions if reverse is None else reverse
     material = parameters.material
+    allow_uniform_fallback = bool(getattr(placement, "allow_uniform_fallback", True))
     return Derivation(
         code_dependency_identity((__name__,)),
         dict(
@@ -76,7 +78,8 @@ def derivation(
             partition=(material.unit_morgans, material.tail_morgans, material.switch_clip,
                        "genome-axis-pieces-of-material-units"),
             placement=dict(offset=float(placement.offset), last=int(placement.last),
-                           cuts=array_digest(placement.cuts)),
+                           cuts=array_digest(placement.cuts),
+                           allow_uniform_fallback=allow_uniform_fallback),
         ),
         numerical_policy or NumericalPolicy.current(),
         dict(prepared=prepared_identity, screen=screen_identity, trios=array_digest(panel.trios)),
@@ -99,7 +102,7 @@ def run(
     file: CheckpointFile | None = None,
     identity: str | None = None,
 ) -> ChromosomeScores:
-    """Score this contig's pieces of the genome units from its placement (offset, last unit, cut list)."""
+    """Score this contig's pieces of the genome units from its placement (offset, last unit, cut list, uniform-fallback flag)."""
     if (file is None) != (identity is None):
         raise InputError("publication requires both file and identity")
     adapter = ScoresAdapter()
@@ -111,8 +114,10 @@ def run(
     with thread_team(default=threads):
         # claim_threads: the science's kernel boundaries re-read this task's share (it grows as peers finish).
         reuse = ranked.for_panel(panel.trios, placement.cuts) if ranked is not None else None
+        allow_uniform_fallback = bool(getattr(placement, "allow_uniform_fallback", True))
         product = score(prepared, compact, chromosome, panel, eligibility, parameters, placement.offset,
-                        placement.last, claim_threads, reverse=reverse, cuts=placement.cuts, ranked_pieces=reuse)
+                        placement.last, claim_threads, reverse=reverse, cuts=placement.cuts, ranked_pieces=reuse,
+                        allow_uniform_fallback=allow_uniform_fallback)
     if file is not None:
         assert identity is not None
         publish_product(file, KEY, identity, product, adapter)

@@ -8,7 +8,7 @@ import numpy as np
 
 from ...contracts.evidence import ContigEvidence
 from ...contracts.likelihoods import LikelihoodSlice, gather_likelihoods, slice_likelihoods
-from ...contracts.observations import PairArray, dense_observed, slice_observed
+from ...contracts.observations import PairArray, gather_observed, slice_observed
 from ...contracts.roles import record_field
 from ...core.concurrency import ThreadSource
 from ...core.errors import InvariantError
@@ -208,34 +208,38 @@ def discover_block(
     ``intervals``: float64[L - 1] Morgans between the block's adjacent discovery sites (block_intervals), the panel
     score's copying model; None: evenly spaced at the bin gap.
     """
-    if not evidence.informative:
+    kept = np.asarray(evidence.kept, dtype=np.bool_)
+    if not kept.any():
         return None
-    likelihoods = (
-        evidence.likelihoods
-        if isinstance(evidence.likelihoods, np.ndarray)
-        else gather_likelihoods(evidence.likelihoods, slice(None))
-    )
+    kept_idx = np.flatnonzero(kept)
+    observed_kept = gather_observed(evidence.observed, kept_idx)
+    if not observed_kept.any():
+        return None
+    likelihoods_kept = gather_likelihoods(evidence.likelihoods, kept_idx)
+    cohort_kept = None if evidence.cohort is None else np.ascontiguousarray(evidence.cohort[:, kept_idx], dtype=np.float64)
     if outlier_rate > 0.0 or allele_misread > 0.0:
-        if evidence.cohort is None:
+        if cohort_kept is None:
             raise InvariantError("a block scored with outliers needs its sites' cohort genotype frequencies")
-        likelihoods = mix_likelihoods(likelihoods, background_likelihoods(likelihoods, evidence.cohort), outlier_rate, allele_misread)
+        likelihoods_kept = mix_likelihoods(
+            likelihoods_kept,
+            background_likelihoods(likelihoods_kept, cohort_kept),
+            outlier_rate,
+            allele_misread,
+        )
     # Use one source-independent allele frame for all discovery keys, including
     # ordering and exact identity of different panels. Reverse only the allele axis.
     if evidence.search_alleles_reversed:
-        likelihoods = likelihoods[..., ::-1]
-    kept = evidence.kept
-    observed = dense_observed(evidence.observed)
-    # The unexplained copy's law in the search's allele frame (homozygote shares swap with the alleles).
-    cohort = None if evidence.cohort is None else np.asarray(evidence.cohort, dtype=np.float64)
-    if cohort is not None and evidence.search_alleles_reversed:
-        cohort = cohort[..., ::-1]
+        likelihoods_kept = np.ascontiguousarray(likelihoods_kept[..., ::-1])
+        # The unexplained copy's law in the search's allele frame (homozygote shares swap with the alleles).
+        if cohort_kept is not None:
+            cohort_kept = np.ascontiguousarray(cohort_kept[..., ::-1])
     result = search_block(
-        np.ascontiguousarray(likelihoods[:, kept]),
-        np.ascontiguousarray(observed[:, kept]),
+        likelihoods_kept,
+        observed_kept,
         config,
         bin_reset=bin_reset,
         intervals=intervals,
-        cohort=None if cohort is None else np.ascontiguousarray(cohort[:, kept]),
+        cohort=cohort_kept,
         sample_ids=evidence.sample_ids,
         reverse=reverse,
         keep=keep,
@@ -249,12 +253,13 @@ def discover_block(
         evidence.site_start,
         evidence.positions,
         kept,
-        likelihoods,
-        observed,
+        likelihoods_kept,
+        observed_kept,
         result,
         config,
         diagnostics,
-        cohort,
+        cohort_kept,
+        kept_only=True,
     )
     if evidence.search_alleles_reversed:
         product = replace(

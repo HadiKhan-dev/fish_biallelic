@@ -514,6 +514,7 @@ def test_no_nonzero_signed_check_prices_each_witness_by_the_rule_of_succession_o
     np.testing.assert_allclose(vote.score, -1.0 - math.log(UNITS + 1.0) + 2.0, rtol=1e-9, atol=1e-10)
 
 
+@pytest.mark.method_unit("pd29")
 @pytest.mark.parametrize("support, units, call", [
     (0.9, 42, "withheld"), (1.0, 15, "withheld"), (0.9, 15, "kept"), (0.4, 42, "kept"),
 ])
@@ -574,6 +575,7 @@ def test_strict_family_check_keeps_a_witness_exactly_at_a_positive_price():
     np.testing.assert_allclose(vote.score, -7.5 + price, rtol=1e-9, atol=1e-10)
 
 
+@pytest.mark.method_unit("pd29")
 def test_transmission_vote_keeps_a_zero_price_witness_whose_checks_are_signed_zeros():
     """At price 0 (a block share at most 1/2) a witness whose ring trios are exact signed zeros (d_fam = 0) is counted
     as set aside by the guard (both hypothesis margins at or below -0) but stays a PD29 witness: the transmission
@@ -632,6 +634,7 @@ def test_sibship_prior_pools_partners_per_pair_and_ignores_edge_order():
     assert expected[0] < expected[1]
 
 
+@pytest.mark.method_unit("pd29")
 def test_zero_price_sets_aside_only_witnesses_with_evidence_against_them():
     """When the run's share is at most 1/2 the price is 0: a witness whose family check shows no evidence against it
     stays a transmission witness, one with evidence against it is set aside (the check is strict, d_fam < -c_w)."""
@@ -668,6 +671,7 @@ def test_zero_price_sets_aside_only_witnesses_with_evidence_against_them():
 # --- PD29: the transmission vote's per-segment role prior ----------------------------------------------------------
 
 
+@pytest.mark.method_unit("pd29")
 def test_role_prior_is_the_segment_failure_probability_over_five():
     """rho_u = eps(L_u) / 5 at the relationship's failure process: 0.0363 for 1 Morgan, increasing with length and
     below 1/5 (the child role keeps 1 - eps); the log weights are ln rho and ln(1 - eps)."""
@@ -685,6 +689,7 @@ def test_role_prior_is_the_segment_failure_probability_over_five():
     assert np.all(np.diff(rho) > 0.0) and np.all((rho > 0.0) & (rho < 0.2))
 
 
+@pytest.mark.method_unit("pd29")
 def test_role_log_weights_stay_finite_where_the_failure_probability_rounds_to_0_or_1():
     """In log space the weights stay finite at the failure law's ends: a rate of 100 per Morgan makes eps(1 M) round to
     1 (ln rho -> -ln 5, ln(1 - eps) = -(ln 1.25 + 100)); a rate of 1e-12 makes eps tiny (ln rho near ln(rate (L + l)) -
@@ -711,6 +716,7 @@ def test_role_log_weights_stay_finite_where_the_failure_probability_rounds_to_0_
             replace(rp, failure_region_rate=rate, failure_region_length=length)
 
 
+@pytest.mark.method_unit("pd29")
 def test_segment_fit_receives_its_own_role_prior(monkeypatch):
     """segment_unit passes each segment the log role priors of its own length to the family models, finite also where
     the failure probability rounds to 1."""

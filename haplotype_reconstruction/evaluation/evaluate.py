@@ -370,16 +370,13 @@ def phase_scores(
         raise InputError(f"{contig}: incompatible true/final allele axes")
     if not np.array_equal(final_positions, positions):
         raise InputError(f"{contig}: final positions differ from truth")
+    absent = None
     absent_cells = None
     if truth.structure is not None:
-        # A haplotype inside a deletion it carries has no allele there: such cells are scored as uncalled.
+        # A haplotype inside a deletion it carries has no allele there: such cells are scored as uncalled,
+        # while truth-free released phase sets and spans continue to read the unmodified released calls.
         absent = truth.structure.absent(positions).any(axis=2)
         absent_cells = int(absent.sum())
-        if absent_cells:
-            mask = np.zeros(absent.shape, dtype=bool)
-            mask[order] = absent
-            calls = calls.copy()
-            calls[mask] = -1
     undetermined = product.get("frame_undetermined")
     breaks, offsets = product.get("phase_breaks"), product.get("phase_break_offsets")
     sample_breaks = (
@@ -396,8 +393,13 @@ def phase_scores(
         sample_breaks,
         sample_order=order,
         undetermined_bit=2,
+        absent=absent if absent_cells else None,
     )
     total_alleles, called_alleles = int(calls.size), int(np.count_nonzero(calls >= 0))
+    if absent_cells:
+        assert absent is not None
+        for sample in np.flatnonzero(absent.any(axis=1)):
+            called_alleles -= int(np.count_nonzero(calls[int(order[sample]), absent[sample]] >= 0))
     columns: MetricRow = dict(total_alleles=total_alleles, called_alleles=called_alleles)
     if removed_sites:
         columns["site_qc_removed_sites"] = removed_sites

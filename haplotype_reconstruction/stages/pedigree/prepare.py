@@ -24,6 +24,7 @@ from ...core.digest import json_digest
 from ...core.errors import InputError
 from ...engine.cpu import TASK_THREADS, claim_threads, thread_team
 from ...engine.graph import Expansion, ResultRef
+from ...science.pedigree import exposure
 from ...science.pedigree import prepare as science
 from ...science.pedigree.blocks import ScorePlacement, cut_list
 from ...science.pedigree.parameters import PedigreeParameters
@@ -298,8 +299,18 @@ def _bound_stored(
 def placements(layouts: tuple[Layout, ...], axis: Any, parameters: PedigreeParameters) -> tuple[ScorePlacement, ...]:
     """Every informative contig's placement from the prepared layouts (the barrier and the bound-input reader)."""
     last = axis.units - 1
+    allow_uniform_fallback = not exposure.genome_has_positive_exposure(
+        (selector for layout in layouts for selector in layout.selectors),
+        parameters.exposure.nominal_bin_morgans,
+        switch_clip=parameters.material.switch_clip,
+    )
     return tuple(
-        ScorePlacement(offset, last, cut_list(layout.selectors, offset, last, parameters.material))
+        ScorePlacement(
+            offset,
+            last,
+            cut_list(layout.selectors, offset, last, parameters.material),
+            allow_uniform_fallback=allow_uniform_fallback,
+        )
         for layout, offset in zip(layouts, axis.offsets, strict=True)
     )
 

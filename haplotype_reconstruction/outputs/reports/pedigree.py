@@ -510,7 +510,8 @@ EXCLUSION_SUMMARY_FIELDS = (
 
 _PAINTED_JUNCTION_DEFINITION = (
     "Minimum painted founder switches summed over scored chromosomes, divided by twice the callable painted "
-    "working-map length: sum(junctions) / (2 * sum(working_morgans * callable_bins / (2 * total_bins))). "
+    "working-map length: sum(junctions) / (2 * sum(working_morgans * callable_bins / (2 * total_bins))) "
+    "(zero per contig/unit when total_bins is zero). "
     "Junctions per homologue per Morgan of the configured map; NaN at zero denominator. "
     "Reported only, never used in a gate or decision; scales inversely with configured map length."
 )
@@ -521,12 +522,19 @@ def _painted_junction_rates(scores: records.GenomeScores) -> np.ndarray:
     pieces (a unit may straddle contigs)."""
     if getattr(scores, "contig_working_morgans", None) is not None:
         assert scores.contig_callable_bins is not None and scores.contig_total_bins is not None
-        length, bins = scores.contig_working_morgans, scores.contig_total_bins
-        callable_morgans = np.sum(length[:, None] * scores.contig_callable_bins / (2 * bins[:, None]), axis=0)
+        length = np.asarray(scores.contig_working_morgans, dtype=np.float64)
+        callable_bins = np.asarray(scores.contig_callable_bins, dtype=np.float64)
+        bins = np.asarray(scores.contig_total_bins, dtype=np.float64)
     else:
-        callable_morgans = np.sum(
-            scores.working_morgans[:, None] * scores.callable_bins / (2.0 * scores.total_bins[:, None]), axis=0
-        )
+        length = np.asarray(scores.working_morgans, dtype=np.float64)
+        callable_bins = np.asarray(scores.callable_bins, dtype=np.float64)
+        bins = np.asarray(scores.total_bins, dtype=np.float64)
+    numerator = length[:, None] * callable_bins
+    denominator = 2.0 * bins[:, None]
+    callable_morgans = np.sum(
+        np.divide(numerator, denominator, out=np.zeros_like(numerator, dtype=np.float64), where=denominator > 0.0),
+        axis=0,
+    )
     return np.divide(
         scores.junctions.sum(axis=0), 2.0 * callable_morgans,
         out=np.full(len(scores.sample_ids), np.nan), where=callable_morgans > 0,

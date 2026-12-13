@@ -63,8 +63,8 @@ def block_task_bytes(evidence: BlockEvidence, parameters: DiscoveryParameters, *
     seeds = 5 * n * b + 5 * b * b if b and n > b else 3 * n * n
     return (
         _TASK_BASE_BYTES
-        + 48 * n * sites
-        + 25 * n * kept
+        + 73 * n * kept
+        + (13 * founders + 9) * sites
         + search_bytes(n, kept, founders, parameters.model.pattern_chunk_sites)
         + 8 * (residual + seeds)
     )

@@ -26,20 +26,31 @@ def start_copy_mass(samples: int) -> float:
     return 1.0 / (2.0 * max(int(samples), 1))
 
 
-def copy_mass_estimate(unknown_copies: int, copies: int) -> float:
+def copy_mass_estimate(unknown_copies: float, copies: int) -> float:
     """The contig's estimate of the unexplained copy's mass w: (x + 1/2) / (n + 1) over the x unknown copies among the
     n copies with depth of its discovered blocks (the Jeffreys estimate of a binomial share; 1/2 without copies). It
     depends on neither K nor the allele coding: a copy is unknown when no panel row explains it."""
     from ...contracts.discovery import UnexplainedCopyEstimate
 
-    return UnexplainedCopyEstimate(int(unknown_copies), int(copies)).mass
+    return UnexplainedCopyEstimate(float(unknown_copies), int(copies)).mass
 
 
-def cohort_law(cohort: np.ndarray | None, shape: tuple[int, int]) -> np.ndarray:
+def cohort_law(cohort: np.ndarray | None, shape: tuple[int, int], *, copy: bool = True) -> np.ndarray:
     """float64[N, L, 2] C-contiguous, writable: the cells' cohort homozygote shares (q0, q2). ``cohort`` float[N, L, 2]
-    or None (the uniform allele law at every cell)."""
+    or None (the uniform allele law at every cell). With ``copy=False`` an existing C-contiguous writable float64 array
+    of the expected shape is validated and returned directly."""
     if cohort is None:
         return np.full((*shape, 2), UNIFORM_HOMOZYGOTE, dtype=np.float64)
+    if (
+        not copy
+        and isinstance(cohort, np.ndarray)
+        and cohort.dtype == np.float64
+        and cohort.flags.c_contiguous
+        and cohort.flags.writeable
+    ):
+        if cohort.shape != (*shape, 2):
+            raise ValueError(f"cohort law has shape {cohort.shape}, expected {(*shape, 2)}")
+        return cohort
     out = np.array(cohort, dtype=np.float64, order="C", copy=True)
     if out.shape != (*shape, 2):
         raise ValueError(f"cohort law has shape {out.shape}, expected {(*shape, 2)}")

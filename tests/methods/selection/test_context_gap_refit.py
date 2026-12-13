@@ -333,3 +333,117 @@ def test_context_refit_retains_single_carrier_witnessing_across_rounds_and_rejec
         fx_for["intervals"], COPYING_RATE, cfg, 0.01, cohort=fx_for["cohort"], reverse=False,
     )
     assert not np.any(rel_f[3])
+
+
+def test_p3_context_refit_defers_cavity_copy_and_reuses_cohort_law(monkeypatch):
+    """P3: context_refit passes copy=False to cohort_law and skips contiguous cavity slice copies
+    on blocks with neither unmasked nor intact_1c rows (both single-bin and sub-binned)."""
+    cfg = ContextRefitParameters(posterior_threshold=0.99, min_support=2.0)
+
+    # 1. Clean multi-carrier component (every founder >= 4 carriers in every block, mult == 1):
+    #    zero unmasked and zero intact_1c blocks -> ZERO cavity contiguous copies!
+    fx_clean = _build_stretch_fixture(seed=44110, mode="ibd")
+    # Make block 4..5 distinct so mult == 1 everywhere too (still >= 4 carriers per founder per block).
+    rng = np.random.default_rng(44111)
+    h_clean = fx_clean["h_true"].copy()
+    lo4, hi5 = int(fx_clean["starts"][4]), int(fx_clean["stops"][5])
+    h_clean[3, lo4:hi5] = 1 - h_clean[2, lo4:hi5]
+    coh_clean = np.ascontiguousarray(fx_clean["cohort"], dtype=np.float64)
+    n_samples = fx_clean["gl"].shape[0]
+    k_rows = h_clean.shape[0]
+    s_states = k_rows + 1
+
+    orig_ascontig = np.ascontiguousarray
+    orig_cohort_law = context_refit.cohort_law
+    cavity_copy_shapes: list[tuple[int, ...]] = []
+    cohort_calls: list[tuple[bool, bool]] = []
+
+    def spy_ascontig(a, dtype=None):
+        arr = np.asarray(a)
+        if (arr.ndim == 3 and arr.shape == (n_samples, s_states, s_states)) or (
+            arr.ndim == 4 and arr.shape[0] == n_samples and arr.shape[2:] == (s_states, s_states)
+        ):
+            cavity_copy_shapes.append(arr.shape)
+        return orig_ascontig(a, dtype=dtype)
+
+    def spy_cohort_law(cohort, shape, *, copy=True):
+        out = orig_cohort_law(cohort, shape, copy=copy)
+        cohort_calls.append((copy, out is cohort))
+        return out
+
+    monkeypatch.setattr(context_refit.np, "ascontiguousarray", spy_ascontig)
+    monkeypatch.setattr(context_refit, "cohort_law", spy_cohort_law)
+
+    # Test both single-bin (site_morgans=None) and sub-binned (wide site_morgans) clean components.
+    site_morgans = np.linspace(0.0, 0.12, h_clean.shape[1], dtype=np.float64)
+    for sm in (None, site_morgans):
+        cavity_copy_shapes.clear()
+        cohort_calls.clear()
+        context_refit.refit_component(
+            h_clean, fx_clean["gl"], fx_clean["obs"], fx_clean["starts"], fx_clean["stops"],
+            fx_clean["intervals"], COPYING_RATE, cfg, 0.01, cohort=coh_clean, reverse=False,
+            site_morgans=sm,
+        )
+        assert cavity_copy_shapes == []
+        assert cohort_calls == [(False, True)]
+
+    # 2. Component with active single-carrier blocks copies ONLY active blocks, not all 10 blocks.
+    fx_act = _build_stretch_fixture(seed=44112, mode="single_carrier")
+    cavity_copy_shapes.clear()
+    context_refit.refit_component(
+        fx_act["h_inf"], fx_act["gl"], fx_act["obs"], fx_act["starts"], fx_act["stops"],
+        fx_act["intervals"], COPYING_RATE, cfg, 0.01, cohort=fx_act["cohort"], reverse=False,
+    )
+    assert 1 <= len(cavity_copy_shapes) < len(fx_act["starts"])
+
+
+def test_c14a_context_refit_zero_call_pass_and_multi_founder_same_block():
+    """C14a: context_refit distinguishes unmasked/nondrop_passed/recovered cells vs blocks and
+    reports exact gap_refit_called_alleles (requiring cell_called > 0 for recovered)."""
+    from tests.methods.assembly_u.test_gap_refit import _build_two_founder_same_block_fixture
+
+    # 1. Zero-call nondrop pass: strict posterior_threshold yields nondrop_passed > 0, called == 0, recovered == 0.
+    fx1 = _build_stretch_fixture(seed=44113, mode="single_carrier")
+    strict_cfg = ContextRefitParameters(posterior_threshold=0.999999999, min_support=2.0)
+    _res1, _q1, _sup1, _sl1, rep1, _rel1 = context_refit.refit_component(
+        fx1["h_inf"], fx1["gl"], fx1["obs"], fx1["starts"], fx1["stops"],
+        fx1["intervals"], COPYING_RATE, strict_cfg, 0.01, cohort=fx1["cohort"], reverse=False,
+    )
+    assert rep1["gap_refit_unmasked_cells"] == 2
+    assert rep1["gap_refit_unmasked_blocks"] == 2
+    assert rep1["gap_refit_nondrop_passed_cells"] == 2
+    assert rep1["gap_refit_nondrop_passed_blocks"] == 2
+    assert rep1["gap_refit_recovered_cells"] == 0
+    assert rep1["gap_refit_recovered_blocks"] == 0
+    assert rep1["gap_refit_called_alleles"] == 0
+
+    # 2. Multi-founder same block: founders 3 and 4 both unmasked & recovered in block 4 -> cells=2, blocks=1.
+    fx2 = _build_two_founder_same_block_fixture(seed=44114)
+    task2 = _task_from_fixture(fx2)
+    outputs2 = context_refit.refit_component(
+        task2.h, fx2["gl"], fx2["obs"], task2.starts, task2.stops, task2.intervals_morgans,
+        task2.rate, task2.config, task2.unknown_mass, cohort=fx2["cohort"], reverse=False,
+    )
+    _res2, _q2, _sup2, _sl2, rep2, rel2 = outputs2
+    assert rep2["gap_refit_unmasked_cells"] == 2
+    assert rep2["gap_refit_unmasked_blocks"] == 1
+    assert rep2["gap_refit_nondrop_passed_cells"] == 2
+    assert rep2["gap_refit_nondrop_passed_blocks"] == 1
+    assert rep2["gap_refit_recovered_cells"] == 2
+    assert rep2["gap_refit_recovered_blocks"] == 1
+    lo4, hi4 = int(fx2["starts"][4]), int(fx2["stops"][4])
+    expected_calls = int(rel2[3, lo4:hi4].sum() + rel2[4, lo4:hi4].sum())
+    assert rep2["gap_refit_called_alleles"] == expected_calls > 0
+
+    *_, clean_rep2 = context_refit.finish_component(task2, outputs2, fx2["obs"])
+    assert "_gap_refit_unmasked" not in clean_rep2
+    for key in (
+        "gap_refit_unmasked_cells",
+        "gap_refit_unmasked_blocks",
+        "gap_refit_nondrop_passed_cells",
+        "gap_refit_nondrop_passed_blocks",
+        "gap_refit_recovered_cells",
+        "gap_refit_recovered_blocks",
+        "gap_refit_called_alleles",
+    ):
+        assert clean_rep2[key] == rep2[key]

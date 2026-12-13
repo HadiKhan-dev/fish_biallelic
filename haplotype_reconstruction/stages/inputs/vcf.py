@@ -43,14 +43,19 @@ def inspect(path: str | Path) -> VcfHeader:
     """Read the header of an indexed VCF/BCF."""
     reader = VCF(str(path))
     try:
-        from ...store.releases import CURRENT_RELEASE, unsupported_release
+        from ...store.releases import is_compatible_release, unsupported_release
 
         lines = reader.raw_header.splitlines()
         if any(line.startswith("##source=haplotype-reconstruction") for line in lines):
             prefix = "##haplotype_reconstruction_release="
             releases = [line[len(prefix) :] for line in lines if line.startswith(prefix)]
-            if releases != [CURRENT_RELEASE]:
-                raise unsupported_release(path, releases[0] if releases else None)
+            if len(releases) != 1 or not is_compatible_release(releases[0]):
+                found: str | None = (
+                    f"multiple release headers ({', '.join(releases)})"
+                    if len(releases) > 1
+                    else (releases[0] if releases else None)
+                )
+                raise unsupported_release(path, found)
         try:
             # cyvcf2 returns -1 for an unspecified length when another contig has a length.
             lengths = {

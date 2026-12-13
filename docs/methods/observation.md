@@ -117,7 +117,8 @@ How a copy comes to be unexplained is a separate process in each of three forms 
 
 - an absent haplotype, a label of the [copying process](genetic_map.md#cp01) with stationary mass w per copy, a
   sample's two copies independent. w is not declared: it is estimated per contig from discovery's own fits, the
-  Jeffreys share $\hat w = (x + 1/2)/(n + 1)$ of the x unknown copies (each selected panel's MAP unknown-copy counts)
+  Jeffreys share $\hat w = (x + 1/2)/(n + 1)$ of the x unknown copies (each selected panel's observed-site-weighted
+  fractional MAP unknown copies summed with exact `math.fsum`)
   among the n copies of samples with depth over the contig's discovered blocks (`UnexplainedCopyEstimate`, read
   from discovery's block records without decoding the panels). Discovery and the observation pilot, which run before
   any estimate exists, start from $1/(2N)$, one copy among the cohort's 2N homologues; the MAP share a fit returns
@@ -179,9 +180,10 @@ The sections below identify semantic units, not separately configurable pipeline
 ## ob01 Strict fits and the one-rate estimate
 
 Fit every pilot block with all cells at the strict outlier rate, decode each sample's Viterbi path under discovery's
-decoupled Morgan HMM bin layout (`hmm_bin_layout` at `max_bin_morgans`, charging exact per-edge [copying process](genetic_map.md#cp01)
-switch costs `edge_penalties / PATH_DIVISOR` without the fit's path divisor; an unknown copy under [the unexplained copy](#ux01)'s
-law, two of them the cohort genotype law, and its prior odds against a row where it enters), and on the decoded
+decoupled Morgan HMM bin layout (`hmm_bin_layout` at `max_bin_morgans`, charging exact per-edge 1-copy and 2-copy
+[copying process](genetic_map.md#cp01) switch costs `d_edit * edge_penalties / PATH_DIVISOR` in $O(B K^2)$ without the
+fit's path divisor; an unknown copy under [the unexplained copy](#ux01)'s law, two of them the cohort genotype law, and
+its prior odds against a row where it enters), and on the decoded
 known-state cells of each sample block sum log[(1 - e) P + e B] over the rate grid (P the decoded state's likelihood
 against the misread projection of the raw GLs, B the raw cohort likelihood), one unit per sample block. A `(sample,
 block)` unit enters the two-level diagnostic when its observed known-state cell count meets the adaptive per-block

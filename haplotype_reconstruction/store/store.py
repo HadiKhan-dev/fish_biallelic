@@ -20,7 +20,7 @@ from . import codec
 from .container import CheckpointFile, CheckpointMismatch, RecordInfo
 from .namespace import NamespacedFile, StoreLocation
 from .identity import jsonable
-from .releases import CURRENT_RELEASE, unsupported_release
+from .releases import CHECKPOINT_LAYOUT, unsupported_release
 
 CONTIG_DIRECTORY = "contigs"
 # The record-reuse ledger and the remembered package sources of a run folder (interface.reuse).
@@ -29,7 +29,7 @@ MARKER_DIRECTORY = "markers"
 RUN_FILE = "run.ckpt"
 CONTIG_SUFFIX = ".ckpt"
 LAYOUT_KEY = "layout"  # run.ckpt record marking this release's checkpoint layout
-LAYOUT = {"release": CURRENT_RELEASE}  # Scientific products require this layout marker.
+LAYOUT = {"release": CHECKPOINT_LAYOUT}  # Scientific products require this layout marker.
 
 
 def _path_token(value, name) -> str:
@@ -103,10 +103,10 @@ class CheckpointStore:
         return store
 
     def check_layout(self) -> None:
-        """Refuse (CheckpointMismatch) a directory this release did not create; reads only, writes nothing.
+        """Refuse (CheckpointMismatch) a directory with an incompatible checkpoint layout; reads only, writes nothing.
 
-        run.ckpt carries this release's ``layout`` marker from a run's first write on. A run.ckpt or contig file that
-        holds records without it may use incompatible record schemas under the same keys,
+        run.ckpt carries the compatible checkpoint ``layout`` marker from a run's first write on. A run.ckpt or contig
+        file that holds records without it may use incompatible record schemas under the same keys,
         as may a run.ckpt with another marker; directories of older layouts are refused by the constructor.
         """
         run = self.run

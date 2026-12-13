@@ -303,24 +303,35 @@ def _obs_bin_counts(observed, bin_starts, bin_stops):
     nogil=True,
 )
 def _assign_jagged_slots(patterns, slot_offsets, slot_of, n_used):
-    """Assign flat 2D global slots into slot_of using chunk base offset slot_offsets[c]."""
+    """Assign flat 2D global slots into slot_of using chunk base offset slot_offsets[c], bounding scratch to remaining slots."""
     n_rows, n_chunks = patterns.shape
-    new_c = np.empty(n_rows * n_chunks, dtype=np.int64)
-    new_p = np.empty(n_rows * n_chunks, dtype=np.int64)
-    new_s = np.empty(n_rows * n_chunks, dtype=np.int64)
-    cnt = 0
     next_sl = int(n_used[0])
-    for row in range(n_rows):
-        for c in range(n_chunks):
-            pat = int(patterns[row, c])
-            idx = slot_offsets[c] + pat
-            if slot_of[idx] < 0:
-                slot_of[idx] = np.int32(next_sl)
-                new_c[cnt] = c
-                new_p[cnt] = pat
-                new_s[cnt] = next_sl
-                next_sl += 1
-                cnt += 1
+    max_total = 1 + int(slot_offsets[n_chunks]) - n_chunks if n_chunks > 0 else 1
+    remaining = max_total - next_sl
+    if remaining < 0:
+        remaining = 0
+    total_cells = n_rows * n_chunks
+    cap = total_cells if total_cells < remaining else remaining
+    new_c = np.empty(cap, dtype=np.int64)
+    new_p = np.empty(cap, dtype=np.int64)
+    new_s = np.empty(cap, dtype=np.int64)
+    cnt = 0
+    if cap > 0:
+        for row in range(n_rows):
+            for c in range(n_chunks):
+                pat = int(patterns[row, c])
+                idx = slot_offsets[c] + pat
+                if slot_of[idx] < 0:
+                    slot_of[idx] = np.int32(next_sl)
+                    new_c[cnt] = c
+                    new_p[cnt] = pat
+                    new_s[cnt] = next_sl
+                    next_sl += 1
+                    cnt += 1
+                    if cnt == cap:
+                        break
+            if cnt == cap:
+                break
     n_used[0] = np.int32(next_sl)
     return new_c[:cnt], new_p[:cnt], new_s[:cnt], next_sl
 
@@ -514,29 +525,30 @@ class PatternTables:
         assert self._tables is not None
         values = np.ascontiguousarray(patterns, dtype=np.uint8)
         flat = values.reshape(-1, self.n_chunks)
-        new_c, new_p, new_s, needed = _assign_jagged_slots(flat, self.slot_offsets, self.slot_of, self._n_used)
-        if len(new_c):
-            capacity = self._tables[0].shape[0]
-            if needed > capacity:
-                while capacity < needed:
-                    capacity = min(self.max_total_slots, capacity * 2)
-                for index, table in enumerate(self._tables):
-                    grown = np.empty((capacity, self.n_samples), dtype=np.float64)
-                    grown[: table.shape[0], :] = table
-                    self._tables[index] = grown
-            _fill_chunk_rows(
-                self.diff1,
-                self.w,
-                self.kw_diff,
-                self.chunk_starts,
-                self.chunk_stops,
-                new_c,
-                new_p,
-                new_s,
-                self._tables[0],
-                self._tables[1],
-                self._tables[2],
-            )
+        if int(self._n_used[0]) < self.max_total_slots:
+            new_c, new_p, new_s, needed = _assign_jagged_slots(flat, self.slot_offsets, self.slot_of, self._n_used)
+            if len(new_c):
+                capacity = self._tables[0].shape[0]
+                if needed > capacity:
+                    while capacity < needed:
+                        capacity = min(self.max_total_slots, capacity * 2)
+                    for index, table in enumerate(self._tables):
+                        grown = np.empty((capacity, self.n_samples), dtype=np.float64)
+                        grown[: table.shape[0], :] = table
+                        self._tables[index] = grown
+                _fill_chunk_rows(
+                    self.diff1,
+                    self.w,
+                    self.kw_diff,
+                    self.chunk_starts,
+                    self.chunk_stops,
+                    new_c,
+                    new_p,
+                    new_s,
+                    self._tables[0],
+                    self._tables[1],
+                    self._tables[2],
+                )
         return _lookup_jagged_slots(flat, self.slot_offsets, self.slot_of).reshape(values.shape)
 
     def current_bytes(self) -> int:

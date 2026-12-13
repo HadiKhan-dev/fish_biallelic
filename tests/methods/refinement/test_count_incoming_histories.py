@@ -1,10 +1,13 @@
 """Supported incoming founder panels continue through the count rule."""
 
+import pytest
 from numpy.testing import assert_array_equal
 
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.refinement.count import count_pass
 from tests.methods.refinement.test_count_replays import code, count_fixture, count_inputs
+
+pytestmark = pytest.mark.method_unit("rc22")
 
 
 def test_equal_support_roots_with_a_redundant_founder_return_the_same_two_founders():

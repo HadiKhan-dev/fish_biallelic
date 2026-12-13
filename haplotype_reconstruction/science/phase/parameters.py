@@ -340,10 +340,6 @@ SWITCH_ZONE_PAD_BINS = 1
 SWITCH_ZONE_PAD_MORGANS = 0.0005
 SWITCH_ZONE_PAD_MIN_SITES = 25
 SWITCH_ZONE_PAD_MAX_SITES = 256
-# Minimum bin posterior mass across the padded window to retain a state pair in the site-level HMM (probability).
-SWITCH_ZONE_ACTIVE_MASS = 1e-4
-# Maximum active state pairs retained per site-level switch zone, bounding O(W M^2) work at large K (state pairs).
-SWITCH_ZONE_MAX_STATES = 16
 # Truncation radius of the exponential read-sharing kernel exp(-d / carry_bp); exp(-14) < 1e-6 (carry lengths).
 SWITCH_ZONE_READ_CUTOFF_MULTIPLIER = 14.0
 # Minimum exclusion margin from any unordered MAP switch edge in either solve for interior calibration cells:

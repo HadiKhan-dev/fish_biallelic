@@ -8,6 +8,8 @@ from numpy.testing import assert_array_equal
 
 from tests.methods.refinement import _builders as builders
 
+pytestmark = pytest.mark.method_unit("rc22")
+
 
 @pytest.mark.parametrize("crossed_middle", [1, 2])
 def test_equal_join_starts_reconverge_to_the_observed_founder_rows(crossed_middle):

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ...contracts.likelihoods import gather_likelihoods
-from ...contracts.observations import dense_observed
+from ...contracts.observations import gather_observed
 from ...core.concurrency import ThreadSource
 from ..discovery.api import BlockEvidence, discover_block
 from ..discovery.parameters import DiscoveryParameters
@@ -80,18 +80,23 @@ def pilot_fit(
     rows = 0 if fitted is None else int(fitted.latent.shape[0])
     if rows == 0:
         return empty
-    kept = evidence.kept
-    observed = dense_observed(evidence.observed)[:, kept]
-    likelihoods = gather_likelihoods(evidence.likelihoods, slice(None))[:, kept]
+    kept_idx = np.flatnonzero(evidence.kept)
+    observed = gather_observed(evidence.observed, kept_idx)
+    likelihoods = gather_likelihoods(evidence.likelihoods, kept_idx)
+    cohort_kept = cohort_law(
+        np.ascontiguousarray(evidence.cohort[:, kept_idx], dtype=np.float64),
+        likelihoods.shape[:2],
+        copy=False,
+    )
     mass = start_copy_mass(likelihoods.shape[0])  # the mass the fit started from (discovery's start, 1 / (2N))
     units, cells = decode_units(
         likelihoods,
-        background_likelihoods(likelihoods, evidence.cohort[:, kept]),
+        background_likelihoods(likelihoods, cohort_kept),
         observed,
         np.asarray(fitted.latent, np.int8),
         snps_per_bin=discovery.model.pattern_chunk_sites,
         # the unexplained copy's law: the cells' leave-one-out cohort genotype shares (science.shared.misfit)
-        cohort=cohort_law(np.asarray(evidence.cohort[:, kept], dtype=np.float64), likelihoods.shape[:2]),
+        cohort=cohort_kept,
         # the unknown copy's prior odds against one of the fitted rows (no path divisor: the decode charges the
         # copying process's own costs), paid at the first bin for each unknown copy and at a change for each new one;
         # at the mass the fit started from, 1 / (2N) (the pilot runs before any contig's estimate exists); not clipped,

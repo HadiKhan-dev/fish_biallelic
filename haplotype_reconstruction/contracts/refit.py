@@ -7,6 +7,7 @@ painting record by the adapter. No refit computation, I/O or painting imports.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import IntEnum
 
 import numpy as np
 from numpy.typing import NDArray
@@ -16,11 +17,29 @@ from .panels import ComponentPanel
 from .roles import freeze_record_arrays, record_field, schema_field
 
 
+class RefitMoveSource(IntEnum):
+    """Provenance of one changed cell in ``ComponentRefit`` (stored as uint8)."""
+
+    PRIMARY = 0
+    YIELD_ONLY = 1
+    PRIMARY_OVERRIDDEN_BY_YIELD = 2
+
+
+MOVE_SOURCE_NAMES = ("primary", "yield_only", "primary_overridden_by_yield")
+
+
 @dataclass(frozen=True)
 class ComponentRefit:
     """Refit calls, inference snapshot and row-major changed cells.
 
     changed_rows holds int64 row indices.
+    gain_nats holds finite primary-refit likelihood gains in nats for PRIMARY moves,
+    and NaN for moves decided by the FR10 read-yield loss refit (YIELD_ONLY or
+    PRIMARY_OVERRIDDEN_BY_YIELD).
+    move_source holds optional uint8[Q] RefitMoveSource codes aligned with changed_rows
+    (None when absent in older constructed fixtures).
+    yield_reversed_alleles counts primary-refit moves that FR10 reversed back to the
+    component's input released call (so they do not appear in changed_rows).
     panel is a derived view reconstructed from the painted panel plus these
     released/inference arrays; it is never stored.
     yield_sites holds strictly ascending int64 component-panel column indices [A]
@@ -41,6 +60,12 @@ class ComponentRefit:
     )
     yield_rho: NDArray[np.float64] | None = record_field(
         "state", axes=("K", "A"), units="1", dtype="float64", default=None, kw_only=True
+    )
+    move_source: NDArray[np.uint8] | None = record_field(
+        "report", axes=("Q",), units="1", dtype="uint8", default=None, kw_only=True
+    )
+    yield_reversed_alleles: int = record_field(
+        "report", axes=(), units="1", dtype="int64", default=0, kw_only=True
     )
 
     panel: ComponentPanel | None = record_field("state", dtype="ComponentPanel | None", stored=False, default=None)
@@ -107,7 +132,7 @@ class SiteMiss:
 class FounderRefit:
     """One contig refit; no changes to the immutable painting or pedigree inputs."""
 
-    schema: int = schema_field(1)
+    schema: int = schema_field(2)
     contig: str = record_field("obs", axes=(), units="1", dtype="str")
     sample_ids: tuple[str, ...] = record_field("obs", axes=("N",), units="1", dtype="str")
     components: tuple[ComponentRefit, ...] = record_field("call", axes=("C",), units="1", dtype="ComponentRefit")

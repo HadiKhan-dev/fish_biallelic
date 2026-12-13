@@ -392,45 +392,56 @@ def _pooled_cells(store, manifest, contigs):
     offsets = np.r_[0, counts.cumsum()]
     cursor = offsets[:-1].copy()
     coefficients = np.empty((offsets[-1], 4), dtype=np.float64)
-    markers = np.empty(offsets[-1], dtype=np.int32)
-    positions = np.empty(offsets[-1], dtype=np.int64)
+    fine_blocks = np.empty(offsets[-1], dtype=np.int32)
+    fine_width = observation_fit.SANDWICH_WINDOWS_BP[0]
+    coarse_width = observation_fit.SANDWICH_WINDOWS_BP[-1]
+    ratio = coarse_width // fine_width
+    int32_max = int(np.iinfo(np.int32).max)
 
     def load(contig):
-        return _stored(store, manifest, "reference", contig, fields=("coefficients", "markers", "positions"))
+        return _stored(store, manifest, "reference", contig, fields=("coefficients", "positions"))
 
     def scatter(part):
-        shard, local_offsets, starts, pos_origin, pos_base = part
+        shard, local_offsets, starts, fine_origin, pos_base = part
+        shard_coeffs = shard["coefficients"]
+        shard_pos = shard["positions"]
         for start, lo, hi in zip(starts, local_offsets[:-1], local_offsets[1:], strict=True):
+            if hi <= lo:
+                continue
             stop = start + hi - lo
-            coefficients[start:stop] = shard["coefficients"][lo:hi]
-            markers[start:stop] = shard["markers"][lo:hi]
-            positions[start:stop] = shard["positions"][lo:hi] - pos_base + pos_origin
+            coefficients[start:stop] = shard_coeffs[lo:hi]
+            pos_slice = np.asarray(shard_pos[lo:hi], dtype=np.int64)
+            fine_blocks[start:stop] = (pos_slice - pos_base) // fine_width + fine_origin
 
-    pos_origin = 0
-    width = observation_fit.SANDWICH_WINDOWS_BP[-1]
+    fine_origin = 0
     # Overlap I/O and copying for ordinary chromosomes without multiplying
     # the temporary working set for large coefficient shards.
     largest = max((int(row["offsets"][-1]) for row in headers), default=0)
-    cell_bytes = coefficients.itemsize * coefficients.shape[1] + markers.itemsize + positions.itemsize
+    cell_bytes = coefficients.itemsize * coefficients.shape[1] + np.dtype(np.int64).itemsize
     batch_size = 4 if largest * cell_bytes <= (1 << 30) else 1
     for batch in batched(zip(contigs, headers, shard_counts, strict=True), batch_size):
         shards = threaded_each(load, (c for c, _, _ in batch))
         parts = []
         for shard, (_, header, lengths) in zip(shards, batch, strict=True):
             local_offsets = header["offsets"]
-            nonempty = lengths > 0
-            first = local_offsets[:-1][nonempty]
-            last = local_offsets[1:][nonempty] - 1
-            pos_base = int(shard["positions"][first].min()) if len(first) else 0
-            parts.append((shard, local_offsets, cursor.copy(), pos_origin, pos_base))
+            lo_all = int(local_offsets[0])
+            hi_all = int(local_offsets[-1])
+            if hi_all > lo_all:
+                active_pos = shard["positions"][lo_all:hi_all]
+                pos_base = int(active_pos.min())
+                span_bp = int(active_pos.max()) - pos_base
+                # Align each contig to the coarse physical sandwich width so no block crosses a contig boundary.
+                next_origin = fine_origin + ratio * (span_bp // coarse_width + 1)
+                if next_origin - 1 > int32_max:
+                    raise OverflowError(
+                        f"pooled calibration fine_blocks index {next_origin - 1} exceeds int32 maximum {int32_max}"
+                    )
+                parts.append((shard, local_offsets, cursor.copy(), fine_origin, pos_base))
+                fine_origin = next_origin
             cursor += lengths
-            # Align each contig to the coarse physical sandwich width so no block crosses a contig boundary.
-            if len(last):
-                span_bp = int(shard["positions"][last].max()) - pos_base
-                pos_origin += width * (span_bp // width + 1)
         threaded_each(scatter, parts)
         del shards, parts, shard
-    return observation_fit.Cells(coefficients, offsets, markers, positions), headers
+    return observation_fit.Cells(coefficients, offsets, fine_blocks=fine_blocks), headers
 
 
 def _timed_observation_start(cells, start, observed):

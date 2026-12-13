@@ -227,9 +227,19 @@ def _reference_decode_units(
         width, n_bins = bin_layout(n_sites, snps_per_bin)
         edges = np.minimum(np.arange(n_bins + 1, dtype=np.int64) * width, n_sites)
         penalties = np.full(max(0, n_bins - 1), float(switch_penalty), dtype=np.float64)
-    states = [(a, b) for a in range(k_founders + 1) for b in range(a, k_founders + 1)]
+    # Contiguous H4 state layout matching discovery/fixed_k/assign.py and observation/pilot.py:
+    # u = 0 known pairs (i, j), u = 1 (r, U), u = 2 (U, U).
+    states = (
+        [(i, j) for i in range(k_founders) for j in range(i, k_founders)]
+        + [(r, unknown_row) for r in range(k_founders)]
+        + [(unknown_row, unknown_row)]
+    )
     n_states = len(states)
     n_unknown = np.array([int(a == unknown_row) + int(b == unknown_row) for a, b in states], dtype=np.int64)
+    dist = np.zeros((n_states, n_states), dtype=np.int64)
+    for s1, (a1, b1) in enumerate(states):
+        for s2, (a2, b2) in enumerate(states):
+            dist[s1, s2] = min(int(a1 != a2) + int(b1 != b2), int(a1 != b2) + int(b1 != a2))
 
     K_d = misread_matrix(allele_misread)
     pred_weights = np.array(
@@ -285,17 +295,15 @@ def _reference_decode_units(
                     tot += math.log((1.0 - decode_rate) * p + decode_rate * float(background[n, s]))
                 emission[st, b_idx] = tot
 
-        # Viterbi DP (ties favour staying in the same state, or earlier state on switches).
-        # A state pays its unknown copies' prior odds against a row where it begins: at the first bin all of them, at
-        # a switch those beyond its source's (a continuing unknown copy pays nothing again). Plain maximum over every
-        # source, ties to the earliest; staying wins ties.
+        # Brute-force O(B S^2) H4 multiset-edit-distance Viterbi oracle (staying wins ties, earliest source wins switches).
         score = emission[:, 0] - unknown_entry * n_unknown
         back = np.zeros((n_bins, n_states), dtype=np.int64)
         for b_idx in range(1, n_bins):
             pen = float(penalties[b_idx - 1])
             new_score = np.empty(n_states, dtype=np.float64)
             for st in range(n_states):
-                values = score - pen - unknown_entry * np.maximum(n_unknown[st] - n_unknown, 0)
+                values = score - dist[:, st] * pen - unknown_entry * np.maximum(n_unknown[st] - n_unknown, 0)
+                values[st] = -np.inf
                 source = int(np.argmax(values))
                 enter = values[source]
                 if score[st] >= enter:
@@ -531,8 +539,8 @@ def test_ob01_decode_units_option4b_morgan_bins_and_per_edge_penalties(rng):
         for s in range(n_sites):
             b_row = fb if (s < 24 or n % 2 == 0) else fc
             g = int(latent[fa, s]) + int(latent[b_row, s])
-            probs = np.full(3, 0.01)
-            probs[g] = 0.98
+            probs = np.full(3, 0.001)
+            probs[g] = 0.998
             likelihoods[n, s] = probs
     observed = rng.random((n_samples, n_sites)) > 0.1
     q = rng.dirichlet([2.0, 2.0, 2.0], size=(n_samples, n_sites))
@@ -653,3 +661,121 @@ def test_ob01_pilot_fit_adaptive_unit_threshold_on_42_site_sparse_block():
     assert fit.cells > 0
     # Exactly the 16 samples with >= 21 observed cells survive (under fixed 50 this was 0!).
     assert fit.units.shape == (16, 9)
+
+
+def test_c8a_disjoint_double_switch_counterexample_and_brute_force_h4_oracle():
+    """C8a: pilot decode_units charges 2*c1 for simultaneous 2-homologue switches (exact O(B K^2) H4).
+
+    1. Astra's 2-bin disjoint-switch counterexample: 2 rows (all-0, all-1), 4 sites at 0 M with 4 REF
+       reads, 2 sites at 0.002 M with 1 ALT read. Under exact H4, (0,0)->(0,1) beats the 2-copy jump
+       (0,0)->(1,1), giving emission log-likelihood -2.4493662 (NOT old 1-penalty -1.0831735).
+    2. Brute-force O(B S^2) H4 oracle parity across K in {0, 1, 2, 4, 8}, positive/zero/negative
+       unknown_entry, zero-penalty exact ties, and REF/ALT swap invariance.
+    """
+    latent = np.array([[0, 0, 0, 0, 0, 0], [1, 1, 1, 1, 1, 1]], dtype=np.int8)
+    p_alt = np.array([0.01, 0.5, 0.99], dtype=np.float64)
+    gl_ref4 = (1.0 - p_alt) ** 4
+    gl_ref4 /= gl_ref4.sum()
+    gl_alt1 = p_alt.copy()
+    gl_alt1 /= gl_alt1.sum()
+    likelihoods = np.empty((1, 6, 3), dtype=np.float64)
+    likelihoods[0, :4] = gl_ref4
+    likelihoods[0, 4:] = gl_alt1
+    observed = np.ones((1, 6), dtype=bool)
+    cohort = np.full((1, 6, 2), 0.25, dtype=np.float64)
+    bg = background_likelihoods(likelihoods, cohort)
+    intervals = np.array([0.0, 0.0, 0.0, 0.002, 0.0], dtype=np.float64)
+    grid = np.array([1e-6], dtype=np.float64)
+    entry = math.log(49.5)
+
+    ll, cells = decode_units(
+        likelihoods,
+        bg,
+        observed,
+        latent,
+        cohort=cohort,
+        intervals=intervals,
+        max_bin_morgans=0.00025,
+        unknown_entry=entry,
+        decode_rate=1e-6,
+        grid=grid,
+    )
+    ref_ll, ref_cells = _reference_decode_units(
+        likelihoods,
+        bg,
+        observed,
+        latent,
+        cohort=cohort,
+        intervals=intervals,
+        max_bin_morgans=0.00025,
+        unknown_entry=entry,
+        decode_rate=1e-6,
+        allele_misread=0.0,
+        grid=grid,
+    )
+    assert int(cells[0]) == 6 and int(ref_cells[0]) == 6
+    # H4 selects (0,0)->(0,1) at emission LL ~ -2.4493662, strictly separated from 1-penalty -1.0831735.
+    np.testing.assert_allclose(ll[0, 0], -2.4493662, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(ll, ref_ll, rtol=1e-9, atol=1e-10)
+    assert abs(float(ll[0, 0]) - (-1.0831735)) > 1.0
+
+    # REF/ALT swap invariance on the counterexample.
+    ll_sw, cells_sw = decode_units(
+        np.ascontiguousarray(likelihoods[..., ::-1]),
+        bg,
+        observed,
+        (1 - latent).astype(np.int8),
+        cohort=np.ascontiguousarray(cohort[..., ::-1]),
+        intervals=intervals,
+        max_bin_morgans=0.00025,
+        unknown_entry=entry,
+        decode_rate=1e-6,
+        grid=grid,
+    )
+    assert np.array_equal(cells_sw, cells)
+    np.testing.assert_allclose(ll_sw, ll, rtol=1e-9, atol=1e-10)
+
+    # Brute-force O(B S^2) H4 oracle checks across K, unknown_entry signs, and zero-penalty ties.
+    rng = np.random.default_rng(44108)
+    grid_multi = rate_grid(1e-6, 0.25, 7)
+    for k_founders in (0, 1, 2, 4, 8):
+        n_samples, n_sites = 6, 20
+        lat = rng.choice(np.array([-1, 0, 1], dtype=np.int8), size=(k_founders, n_sites), p=[0.1, 0.45, 0.45])
+        lh = rng.dirichlet([0.5, 0.5, 0.5], size=(n_samples, n_sites))
+        obs_m = rng.random((n_samples, n_sites)) > 0.1
+        q = rng.dirichlet([1.5, 1.5, 1.5], size=(n_samples, n_sites))
+        coh = np.ascontiguousarray(np.stack((q[..., 0], q[..., 2]), axis=-1))
+        bg_m = background_likelihoods(lh, coh)
+        for u_entry in (3.0, 0.0, -1.5):
+            for pen in (0.0, 2.5):
+                kw = dict(
+                    snps_per_bin=4,
+                    cohort=coh,
+                    unknown_entry=u_entry,
+                    switch_penalty=pen,
+                    decode_rate=1e-5,
+                    allele_misread=0.02,
+                    grid=grid_multi,
+                )
+                got_ll, got_cells = decode_units(lh, bg_m, obs_m, lat, **kw)
+                want_ll, want_cells = _reference_decode_units(lh, bg_m, obs_m, lat, **kw)
+                assert np.array_equal(got_cells, want_cells)
+                np.testing.assert_allclose(got_ll, want_ll, rtol=1e-9, atol=1e-10)
+                # Swap invariance across non-empty K.
+                if k_founders > 0:
+                    lat_sw = np.where(lat < 0, -1, 1 - lat).astype(np.int8)
+                    sw_ll, sw_cells = decode_units(
+                        np.ascontiguousarray(lh[..., ::-1]),
+                        bg_m,
+                        obs_m,
+                        lat_sw,
+                        snps_per_bin=4,
+                        cohort=np.ascontiguousarray(coh[..., ::-1]),
+                        unknown_entry=u_entry,
+                        switch_penalty=pen,
+                        decode_rate=1e-5,
+                        allele_misread=0.02,
+                        grid=grid_multi,
+                    )
+                    assert np.array_equal(sw_cells, got_cells)
+                    np.testing.assert_allclose(sw_ll, got_ll, rtol=1e-9, atol=1e-10)

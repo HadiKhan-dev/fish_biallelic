@@ -1080,8 +1080,6 @@ Source: [haplotype_reconstruction/science/phase/parameters.py](../../haplotype_r
 | `SWITCH_ZONE_PAD_MORGANS` | `0.0005` | See model | Family-phase model, solver and release constants. |
 | `SWITCH_ZONE_PAD_MIN_SITES` | `25` | See model | Family-phase model, solver and release constants. |
 | `SWITCH_ZONE_PAD_MAX_SITES` | `256` | See model | Family-phase model, solver and release constants. |
-| `SWITCH_ZONE_ACTIVE_MASS` | `0.0001` | See model | Minimum bin posterior mass across the padded window to retain a state pair in the site-level HMM (probability). |
-| `SWITCH_ZONE_MAX_STATES` | `16` | See model | Maximum active state pairs retained per site-level switch zone, bounding O(W M^2) work at large K (state pairs). |
 | `SWITCH_ZONE_READ_CUTOFF_MULTIPLIER` | `14.0` | See model | Truncation radius of the exponential read-sharing kernel exp(-d / carry_bp); exp(-14) < 1e-6 (carry lengths). |
 | `INTERIOR_SWITCH_DISTANCE` | `2` | See model | Minimum exclusion margin from any unordered MAP switch edge in either solve for interior calibration cells: at least INTERIOR_SWITCH_DISTANCE bins, expanded symmetrically until both INTERIOR_MARGIN_MORGANS (0.20 cM) and INTERIOR_MARGIN_MIN_SITES (50 sites) are covered, capped at INTERIOR_MARGIN_MAX_SITES (512 sites) on coldspots. |
 | `INTERIOR_MARGIN_MORGANS` | `0.002` | See model | Family-phase model, solver and release constants. |

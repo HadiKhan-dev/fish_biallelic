@@ -268,7 +268,7 @@ def test_ref_alt_swap_equivariance_across_painting_calibration_and_refit():
 
 def test_coldspot_max_bin_sites_64_cap_and_k30_ram_budget():
     """50k sites at Delta M = 0 stay capped at <= 64 sites/fine bin, <= 1024 sites/window, exact window_index
-    nesting, and keep K = 30 coldspot held_out scratch RAM near ~11.4 MiB/thread (4x below 256)."""
+    nesting, and verify the true live K = 30 held_out._held_out_read_kernel RAM budget after P1 + P2."""
     n_sites = 50_000
     # 50k sites over 2.5 Mb (50 bp spacing) inside a Delta M = 0 coldspot.
     positions = np.arange(1, n_sites + 1, dtype=np.int64) * 50
@@ -290,20 +290,40 @@ def test_coldspot_max_bin_sites_64_cap_and_k30_ram_budget():
         assert bins.starts[members[0]] == windows.starts[w]
         assert bins.stops[members[-1]] == windows.stops[w]
 
-    # Analytical K = 30 held_out._held_out_read_kernel per-thread site-walk scratch (lines 252-274, 431):
-    # n_tracks = 2*30 + 1 = 61 (30 anchored faithful+error + BG), n_pairs = 3721, named_count = 30*31//2 = 465,
-    # c_read = 5: 6x8B + 1x1B [longest, n_pairs] + 8B [longest, named_count] + 3x8B [longest, C] + 17B [longest]
-    # + fixed 1D work arrays -> 11.42 MiB/thread at max_m = 64 vs 45.52 MiB/thread at 256.
+    # True live K = 30 held_out._held_out_read_kernel per-active-sample RAM budget after P1 + P2:
+    # n_labels = 31 (30 anchored + BG), n_tracks = 61, n_pairs = 3721, named_count = 465, s_tree = 512, c_read = 5.
+    # - History (P1 single entering[B, P, C], eliminating forward[B, P, C]): 8 * B * P * C
+    # - Rolling / per-bin track-pair buffers (cur_forward, stage_flat, backward, new_backward, weight_c, 1D arrays):
+    #     40 * P * C + 40 * P + 8 * Q + 8 * (n_labels + n_tracks + 7) * C + C + 529
+    # - Site-walk + segment-tree scratch (longest = max_m):
+    #     max_m * (41 * P + 32 * Q + 64 * s_tree + 24 * C + 49)
+    n_labels = 31
     n_tracks = 2 * 30 + 1
     n_pairs = n_tracks * n_tracks
     named_count = 30 * 31 // 2
+    s_tree = 1
+    while s_tree < named_count + 1:
+        s_tree *= 2
     max_m = int(fine_sizes.max())
     c_read = 5
-    bytes_per_thread = (
-        max_m * (49 * n_pairs + 8 * named_count + 24 * c_read + 17)
-        + (8 * named_count + 16 * n_pairs + 17 * c_read + 17)
+    site_walk_bytes = max_m * (41 * n_pairs + 32 * named_count + 64 * s_tree + 24 * c_read + 49)
+    rolling_bytes = (
+        40 * n_pairs * c_read
+        + 40 * n_pairs
+        + 8 * named_count
+        + 8 * (n_labels + n_tracks + 7) * c_read
+        + c_read
+        + 529
     )
-    assert bytes_per_thread < 16 * 1024 * 1024  # 11.42 MiB/thread at max_m <= 64 (4x below 45.52 MiB at 256)
+    assert site_walk_bytes + rolling_bytes < 16 * 1024 * 1024  # ~13.09 MiB/thread at max_m <= 64
+
+    # P1 single-history saving at reference K = 30, B = 856, C = 5: 121.50 MiB vs legacy 243.01 MiB two-history cost.
+    b_ref = 856
+    p1_history_bytes = 8 * b_ref * n_pairs * c_read
+    legacy_two_history_bytes = 16 * b_ref * n_pairs * c_read
+    saved_mib = (legacy_two_history_bytes - p1_history_bytes) / (1024 * 1024)
+    assert abs(saved_mib - 121.5048) < 0.01
+    assert p1_history_bytes + site_walk_bytes + rolling_bytes < 140 * 1024 * 1024
 
     # Synthetic K = 30 state + local_allele_keys compatibility check (tiny 128-site slice, no live run).
     rng = np.random.default_rng(44003)

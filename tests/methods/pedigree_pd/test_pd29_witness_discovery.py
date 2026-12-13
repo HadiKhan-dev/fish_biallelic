@@ -43,7 +43,7 @@ from haplotype_reconstruction.stages.pedigree import (
     relationship as stage_rel,
 )
 
-pytestmark = pytest.mark.method_unit("pd23")
+pytestmark = pytest.mark.method_unit("pd29")
 
 
 # --------------------------------------------------------------------------- synthetic meiosis fixture

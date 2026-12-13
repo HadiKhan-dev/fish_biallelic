@@ -135,6 +135,9 @@ def test_invocation_records_nested_stage_stack_products_and_each_task_attempt(tm
         run.clean_stop()
 
     loaded = json.loads(run.path.read_text())
+    from haplotype_reconstruction.core.release import writer_release
+
+    assert loaded["release"] == writer_release()
     assert loaded["state"] == "clean_stop" and loaded["active_stages"] == []
     assert run.snapshot().document()["state"] == "clean_stop"
     assert loaded["products"] == {"synthetic": {"c1": {"rows": [9]}}}
@@ -155,6 +158,17 @@ def test_invocation_records_nested_stage_stack_products_and_each_task_attempt(tm
     first, second, *_ = records.record_tasks(run.path)
     assert first["threads_mean"] is None and first["outputs"] == [{"container": "c1", "key": "fixture/target"}]
     assert second["threads_mean"] == 1.5 and second["working_set_bytes"] == 128
+
+    # Compatible earlier release (4.15) is still readable; incompatible release labels are refused.
+    import re
+
+    from haplotype_reconstruction.store.container import CheckpointMismatch
+
+    assert records.task_summaries(dict(loaded, release="4.15"))["fixture"]["completed"] == 10
+    escaped = re.escape(writer_release())
+    for bad in ("4.14.9", "99.0.0"):
+        with pytest.raises(CheckpointMismatch, match=rf"re-run with {escaped}"):
+            records.task_summaries(dict(loaded, release=bad))
 
 
 @pytest.mark.parametrize(

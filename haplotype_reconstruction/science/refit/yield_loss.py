@@ -229,10 +229,16 @@ def _windowed_dp_from_counts(counts, site_indices, site_dp, denom, positions, ha
     nogil=True,
 )
 def _founder_yield_em(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, prior_alpha):
-    """Simultaneous full-K Quasi-Poisson EM per site with exact residual dispersion phi_resid and omnibus F-stat.
+    """Simultaneous full-K Quasi-Poisson EM per site with exact rank degrees of freedom, residual dispersion
+    phi_resid, omnibus F-stat, and isolated size-2 bipartite pair indicator.
 
-    Parallel over independent sites s in prange(m) with fixed 0..N-1 sample summation order: strictly O(N * em_iters + K)
-    per site (linear in K, tested to K = 30), core-count invariant, and bit-identical under 0/1 REF/ALT swap.
+    Computes active founder exposures ``H[f] > 1e-9`` first, then runs an iterative Parity Union-Find strictly
+    over active-founder edges ``(H[a] > 1e-9 and H[c] > 1e-9)`` so inactive founders cannot bridge active
+    components, yielding the exact unsigned incidence-matrix rank ``rank = k_act - n_bip`` and flagging
+    founders belonging to an isolated size-2 bipartite pair (whose individual yields are unidentifiable).
+    Parallel over independent sites s in prange(m) with fixed 0..N-1 sample summation order: strictly
+    O(N * em_iters + K) per site (linear in K, tested to K = 30), core-count invariant, and bit-identical
+    under 0/1 REF/ALT swap.
     """
     n_samples, m = W_O.shape
     n_bins = x0.shape[1]
@@ -242,6 +248,7 @@ def _founder_yield_em(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, pri
     df2_out = np.zeros(m, dtype=np.int32)
     phi_out = np.ones(m, dtype=np.float64)
     exp_hap = np.zeros((K, m), dtype=np.float64)
+    iso_bip_pair = np.zeros((K, m), dtype=np.bool_)
 
     for s in prange(m):
         b = site_bin[s]
@@ -274,7 +281,90 @@ def _founder_yield_em(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, pri
             exp_hap[f, s] = H[f]
             if H[f] > 1e-9:
                 k_act += 1
-        if k_act < 2 or n_valid <= k_act + 1 or tot_O <= 0.0 or tot_E <= 0.0:
+        if k_act < 2:
+            continue
+
+        parent = np.empty(K, dtype=np.int64)
+        parity = np.zeros(K, dtype=np.int8)
+        odd = np.zeros(K, dtype=np.bool_)
+        comp_size = np.ones(K, dtype=np.int64)
+        for f in range(K):
+            parent[f] = f
+        for n in range(n_samples):
+            if excluded[n]:
+                continue
+            a = x0[n, b]
+            c = x1[n, b]
+            if a < 0 or a >= K or c < 0 or c >= K:
+                continue
+            if mu[n] * wc <= 1e-12:
+                continue
+            if H[a] <= 1e-9 or H[c] <= 1e-9:
+                continue
+            if a == c:
+                ra = a
+                while parent[ra] != ra:
+                    ra = parent[ra]
+                odd[ra] = True
+            else:
+                ra = a
+                pa = 0
+                while parent[ra] != ra:
+                    pa = pa ^ int(parity[ra])
+                    ra = parent[ra]
+                cur = a
+                cp = pa
+                while parent[cur] != ra:
+                    nxt = parent[cur]
+                    edge_p = int(parity[cur])
+                    parent[cur] = ra
+                    parity[cur] = cp
+                    cp = cp ^ edge_p
+                    cur = nxt
+                rc = c
+                pc = 0
+                while parent[rc] != rc:
+                    pc = pc ^ int(parity[rc])
+                    rc = parent[rc]
+                cur = c
+                cp = pc
+                while parent[cur] != rc:
+                    nxt = parent[cur]
+                    edge_p = int(parity[cur])
+                    parent[cur] = rc
+                    parity[cur] = cp
+                    cp = cp ^ edge_p
+                    cur = nxt
+                if ra == rc:
+                    if pa == pc:
+                        odd[ra] = True
+                else:
+                    if comp_size[ra] < comp_size[rc]:
+                        tmp_r = ra
+                        ra = rc
+                        rc = tmp_r
+                        tmp_p = pa
+                        pa = pc
+                        pc = tmp_p
+                    parent[rc] = ra
+                    parity[rc] = pa ^ pc ^ 1
+                    if odd[rc]:
+                        odd[ra] = True
+                    comp_size[ra] += comp_size[rc]
+
+        n_bip = 0
+        for f in range(K):
+            if H[f] > 1e-9 and parent[f] == f and not odd[f]:
+                n_bip += 1
+        for f in range(K):
+            if H[f] > 1e-9:
+                rf = f
+                while parent[rf] != rf:
+                    rf = parent[rf]
+                if (not odd[rf]) and comp_size[rf] == 2:
+                    iso_bip_pair[f, s] = True
+        rank = k_act - n_bip
+        if rank < 2 or n_valid <= rank or tot_O <= 0.0 or tot_E <= 0.0:
             continue
         r_null = tot_O / tot_E
 
@@ -373,8 +463,8 @@ def _founder_yield_em(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, pri
                 chi2 += (diff * diff) / lam1
         if dev < 0.0:
             dev = 0.0
-        df1 = k_act - 1
-        df2 = n_valid - k_act
+        df1 = rank - 1
+        df2 = n_valid - rank
         phi = chi2 / float(df2) if df2 > 0 else 1.0
         if phi < 1.0:
             phi = 1.0
@@ -383,7 +473,7 @@ def _founder_yield_em(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, pri
         df2_out[s] = df2
         f_stat[s] = (dev / float(df1)) / phi
 
-    return rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap
+    return rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair
 
 
 def estimate_component_yields(
@@ -455,7 +545,7 @@ def estimate_component_yields(
         with bounded_team(n_samples):
             W_O, W_C = _windowed_dp_from_counts(counts_ro, site_idx_ro, site_dp_ro, float(denom), pos_ro, int(half_bp))
         with bounded_team(m):
-            rho_reg, f_stat, df1, df2, phi, exp_hap = _founder_yield_em(
+            rho_reg, f_stat, df1, df2, phi, exp_hap, iso_bip_pair = _founder_yield_em(
                 _frozen(W_O, np.float64),
                 mu_ro,
                 _frozen(W_C, np.float64),
@@ -488,6 +578,7 @@ def estimate_component_yields(
             r_norm = np.clip(r_act / ref_scale[None, :], float(rho_floor), float(rho_ceiling))
             r_loss = np.minimum(r_norm, 1.0)
             r_loss[h_act <= float(min_exposure)] = 1.0
+            r_loss[iso_bip_pair[:, cols]] = 1.0
             best_rho[:, cols] = r_loss
             best_active[cols] = True
             best_pval[cols] = pval[cols]

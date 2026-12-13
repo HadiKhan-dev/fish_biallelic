@@ -193,13 +193,17 @@ class PhaseRates:
 
 @dataclass(frozen=True)
 class PhaseMap:
-    """Explicit genetic distances between successive bin centres and protected bp intervals."""
+    """Explicit genetic distances between successive bin centres, protected bp intervals, and optional exact
+    per-observation cumulative genetic coordinates (Morgans) on ``PhaseObservations.positions``."""
 
     distance_morgans: np.ndarray = field(
         metadata={"role": "state", "axes": ("M-1",), "units": "Morgans", "dtype": "float64"}
     )
     protected: tuple[tuple[int, int], ...] = field(
         metadata={"role": "state", "axes": ("P", "2"), "units": "bp", "dtype": "int64"}
+    )
+    site_cum_morgans: np.ndarray | None = record_field(
+        "state", axes=("L",), units="Morgans", dtype="float64 | None", default=None, kw_only=True
     )
 
 

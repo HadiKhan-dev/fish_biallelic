@@ -5,20 +5,35 @@ and chromosome-mirror symmetry.
 from __future__ import annotations
 
 import math
+import warnings
+from dataclasses import replace
 
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
-from haplotype_reconstruction.science.pedigree import exposure, map_scale, relationship
+from haplotype_reconstruction.contracts.pedigree import CandidatePanel, CompactM1, ParentEligibility
+from haplotype_reconstruction.outputs.reports.pedigree import _painted_junction_rates
+from haplotype_reconstruction.science.pedigree import (
+    blocks,
+    exposure,
+    map_scale,
+    regimes,
+    relationship,
+    stacking,
+)
 from haplotype_reconstruction.science.pedigree.decision_parameters import ExposureParameters
 from haplotype_reconstruction.science.pedigree.map_scale_frames import Frames
 from haplotype_reconstruction.science.pedigree.map_scale_parameters import MapScaleParameters
 from haplotype_reconstruction.science.pedigree.material_parameters import MaterialParameters
 from haplotype_reconstruction.science.pedigree.numerical_parameters import SELECTOR_SWITCH_FLOOR
+from haplotype_reconstruction.science.pedigree.parameters import PedigreeParameters
+from haplotype_reconstruction.stages.pedigree import prepare as prepare_stage
+from haplotype_reconstruction.stages.pedigree import scores as scores_stage
+from tests.methods.pedigree_ps import _builders as ps_builders
 
-pytestmark = pytest.mark.method_unit("pd05", "pd17", "pd23")
+pytestmark = pytest.mark.method_unit("pd05", "pd17", "pd28")
 
 
 def _coldspot_selector(b_arm: int = 100, b_cold: int = 100, arm_step_m: float = 0.002) -> np.ndarray:
@@ -32,8 +47,9 @@ def _coldspot_selector(b_arm: int = 100, b_cold: int = 100, arm_step_m: float = 
 
 
 def test_coldspot_exposure_morgan_weighting_blocks_hijacking_and_preserves_arm():
-    """Wave 0C Check 3C: on 100-bin (0.20 cM) arm + 100-bin (20 Mb ΔM=0) coldspot, unanchored coldspot gives
-    exposed_frac ≈ 0.995 (not 0.50), while coldspot-only anchor gives ≈ 0.005 (cleanly failing min_frac = 0.10)."""
+    """Wave 0C Check 3C (trapezoidal half-edges): on 100-bin (0.20 cM) arm + 100-bin (20 Mb ΔM=0) coldspot,
+    total weight is exact 100.0 (L / 0.002), unanchored coldspot gives exposed_frac = 0.995, while
+    coldspot-only anchor gives 0.005 (cleanly failing min_frac = 0.10)."""
     n_samples, n_states = 4, 5  # 4 anchored founders + BACKGROUND
     b_arm, b_cold = 100, 100
     b_tot = b_arm + b_cold
@@ -49,13 +65,13 @@ def test_coldspot_exposure_morgan_weighting_blocks_hijacking_and_preserves_arm()
     selector = _coldspot_selector(b_arm, b_cold, arm_step_m=0.002)
     weights = exposure.bin_morgan_weights(selector, nominal_morgans=0.002)
     total = float(weights.sum())
-    # 100 arm bins (weight 1.0) + 1 boundary bin (weight 0.5) + 99 interior coldspot bins (weight 0.0) = 100.5.
+    # Endpoint bin 0 (0.5) + 99 interior arm bins (99.0) + boundary bin 100 (0.5) + 99 coldspot bins (0.0) = 100.0.
     # Tolerance well above float64 Haldane inversion rounding, far below any meaningful weight scale.
-    assert_allclose(total, 100.5, rtol=1e-9, atol=1e-10)
+    assert_allclose(total, 100.0, rtol=1e-9, atol=1e-10)
     # Exact 0.0 by construction: edges at SELECTOR_SWITCH_FLOOR are masked to exact zero distance.
     assert_array_equal(weights[b_arm + 1 :], np.zeros(b_cold - 1, dtype=np.float64))
 
-    # Scenario A: Coldspot unanchored (BG), arm 100% anchored -> exposed_frac ≈ 100 / 100.5 = 0.99502.
+    # Scenario A: Coldspot unanchored (BG), arm 100% anchored -> exposed_frac = 99.5 / 100.0 = 0.995.
     masses_a = np.zeros((n_samples, b_tot, len(pair_first)), dtype=np.float64)
     for i in range(n_samples):
         masses_a[i, :b_arm, feat_of[i % 4, (i + 1) % 4]] = 1.0
@@ -63,10 +79,10 @@ def test_coldspot_exposure_morgan_weighting_blocks_hijacking_and_preserves_arm()
     _, edge_exp_a, _, pair_exp_a = exposure.expected_structure(
         masses_a, anchored, required, trios, available, bin_weights=weights
     )
-    assert_allclose(edge_exp_a[0, 1] / total, 100.0 / 100.5, rtol=1e-9, atol=1e-10)
-    assert_allclose(pair_exp_a[0] / total, 100.0 / 100.5, rtol=1e-9, atol=1e-10)
+    assert_allclose(edge_exp_a[0, 1] / total, 0.995, rtol=1e-9, atol=1e-10)
+    assert_allclose(pair_exp_a[0] / total, 0.995, rtol=1e-9, atol=1e-10)
 
-    # Scenario B: ONLY coldspot anchored, arm BG -> exposed_frac ≈ 0.5 / 100.5 = 0.00498 < 0.10.
+    # Scenario B: ONLY coldspot anchored, arm BG -> exposed_frac = 0.5 / 100.0 = 0.005 < 0.10.
     masses_b = np.zeros((n_samples, b_tot, len(pair_first)), dtype=np.float64)
     for i in range(n_samples):
         masses_b[i, :b_arm, feat_of[4, 4]] = 1.0
@@ -75,7 +91,7 @@ def test_coldspot_exposure_morgan_weighting_blocks_hijacking_and_preserves_arm()
         masses_b, anchored, required, trios, available, bin_weights=weights
     )
     min_frac = ExposureParameters().minimum_exposed_fraction
-    assert_allclose(edge_exp_b[0, 1] / total, 0.5 / 100.5, rtol=1e-9, atol=1e-10)
+    assert_allclose(edge_exp_b[0, 1] / total, 0.005, rtol=1e-9, atol=1e-10)
     assert edge_exp_b[0, 1] / total < min_frac
     assert pair_exp_b[0] / total < min_frac
 
@@ -120,6 +136,188 @@ def test_exposure_zero_genetic_length_falls_back_to_equal_weights_and_is_mirror_
     for f_arr, r_arr in zip(fwd, rev, strict=True):
         # Mirror reversal only changes floating-point summation order across bins; 1e-9/1e-10 is far above ULP drift.
         assert_allclose(r_arr, f_arr, rtol=1e-9, atol=1e-10)
+
+
+def _haldane_theta(distance_morgans: np.ndarray | float) -> np.ndarray:
+    return 0.5 * (1.0 - np.exp(-2.0 * np.asarray(distance_morgans, dtype=np.float64)))
+
+
+def _tiny_compact(n: int, contigs: int) -> CompactM1:
+    parents = np.array([1, 2], dtype=np.int64)
+    return CompactM1(
+        np.r_[0, np.full(n, len(parents), dtype=np.int64)],
+        parents,
+        np.zeros((contigs, len(parents)), dtype=np.float64),
+        np.zeros(n, dtype=np.float64),
+        np.full(n, -2.0, dtype=np.float64),
+        np.zeros((contigs, n), dtype=np.float64),
+        np.full((contigs, n), -2.0 / contigs, dtype=np.float64),
+        np.full(contigs, 10.0, dtype=np.float64),
+        np.full(n, n - 1, dtype=np.int64),
+    )
+
+
+def test_trapezoidal_exposure_refinement_invariance_and_edge_cases():
+    """C7a: trapezoidal half-edges conserve L / nominal_morgans identically for all B >= 2, never crossing 1.0 at B=2
+    on a 0.0012 M span, keep mirror symmetry on non-uniform/zero-end intervals, and handle B in {0, 1, 2}."""
+    span_morgans = 0.0012
+    nom = 0.002
+    expected_bins = span_morgans / nom  # 0.600 nominal bins
+
+    for n_bins in (2, 3, 5, 11, 101):
+        step = np.full(n_bins - 1, span_morgans / (n_bins - 1), dtype=np.float64)
+        weights = exposure.bin_morgan_weights(_haldane_theta(step), nominal_morgans=nom)
+        # Tolerance far above float64 Haldane inversion rounding, far below meaningful weight changes.
+        assert_allclose(float(weights.sum()), expected_bins, rtol=1e-9, atol=1e-10)
+        assert float(weights.sum()) < 1.0
+        if n_bins == 2:
+            assert_allclose(weights, np.array([0.3, 0.3], dtype=np.float64), rtol=1e-9, atol=1e-10)
+
+    # Non-uniform spacing with mixed zero and positive edges: exact total conservation + mirror symmetry.
+    nonunif = np.array([0.001, 0.0, 0.003, 0.0005, 0.0, 0.0025, 0.0], dtype=np.float64)
+    sel = np.where(nonunif == 0.0, SELECTOR_SWITCH_FLOOR, _haldane_theta(nonunif))
+    w_fwd = exposure.bin_morgan_weights(sel, nominal_morgans=nom)
+    w_rev = exposure.bin_morgan_weights(sel[::-1], nominal_morgans=nom)
+    assert_allclose(float(w_fwd.sum()), float(nonunif.sum()) / nom, rtol=1e-9, atol=1e-10)
+    assert_allclose(w_rev, w_fwd[::-1], rtol=1e-9, atol=1e-10)
+    # Exact 0.0 by construction on the trailing bin whose sole adjacent edge is at SELECTOR_SWITCH_FLOOR.
+    assert w_fwd[-1] == 0.0
+
+    # B == 1 honors fallback_uniform explicitly; B == 0 empty bin axis in expected_structure returns exact zeros.
+    empty_sel = np.empty(0, dtype=np.float64)
+    # Exact by construction: uniform fallback returns literal ones/zeros.
+    assert_array_equal(exposure.bin_morgan_weights(empty_sel, fallback_uniform=True), np.ones(1, dtype=np.float64))
+    assert_array_equal(exposure.bin_morgan_weights(empty_sel, fallback_uniform=False), np.zeros(1, dtype=np.float64))
+    empty_out = exposure.expected_structure(
+        np.zeros((3, 0, 6), dtype=np.float64),
+        np.array([True, True, False]),
+        np.ones((3, 3), dtype=bool),
+        np.array([[0, 1, 2]], dtype=np.int64),
+        np.ones(3, dtype=bool),
+        bin_weights=np.empty(0, dtype=np.float64),
+    )
+    for arr in empty_out:
+        assert_array_equal(arr, np.zeros_like(arr))
+
+
+def test_mixed_genome_flat_scaffold_gets_zero_weight_and_junction_rates_are_nan_free():
+    """C7b: in a mixed genome (1 M chromosome + 167-bin zero-span flat scaffold), genome-wide allow_uniform_fallback
+    is False so the flat scaffold contributes 0.0 exposure weight (0.0% share instead of 25%), derivation binds the
+    flag, and _painted_junction_rates emits no NaNs or RuntimeWarnings."""
+    params = PedigreeParameters()
+    real_sel_dense = np.full(500, float(_haldane_theta(1.0 / 500)), dtype=np.float64)
+    flat_sel = np.full(166, SELECTOR_SWITCH_FLOOR, dtype=np.float64)
+    dense_layouts = (
+        regimes.Layout("chr_real", (real_sel_dense,)),
+        regimes.Layout("scaf_flat", (flat_sel,)),
+    )
+    dense_axis = regimes.axis(dense_layouts, params.material)
+    dense_placed = prepare_stage.placements(dense_layouts, dense_axis, params)
+    assert [p.allow_uniform_fallback for p in dense_placed] == [False, False]
+
+    # Score derivation identity binds allow_uniform_fallback so a cached flat contig re-scores on genome change.
+    panel = CandidatePanel(np.array([[0, 1, 2]], dtype=np.int64), np.zeros((3, 3), dtype=np.float64))
+    p_false = dense_placed[1]
+    p_true = blocks.ScorePlacement(p_false.offset, p_false.last, p_false.cuts, allow_uniform_fallback=True)
+    assert (
+        scores_stage.derivation(params, "prep", "screen", panel, p_false)
+        != scores_stage.derivation(params, "prep", "screen", panel, p_true)
+    )
+
+    # Full production scoring -> stacking -> _painted_junction_rates on 1.0 M chr (21 bins x 0.05 M) + 167-bin flat.
+    eligibility = ParentEligibility.unrestricted(("s0", "s1", "s2"))
+    real_sel = np.full(20, float(_haldane_theta(0.05)), dtype=np.float64)
+    comp_real = ps_builders.component(seed=701, n=3, states=3, bins=21, per_bin=1, selector=real_sel)
+    comp_flat = ps_builders.component(seed=702, n=3, states=3, bins=167, per_bin=1, selector=flat_sel)
+    prep_real = ps_builders.chromosome("chr_real", (comp_real,), morgans=1.0)
+    prep_flat = ps_builders.chromosome("scaf_flat", (comp_flat,), morgans=0.0)
+    layouts = (regimes.layout(prep_real), regimes.layout(prep_flat))
+    axis = regimes.axis(layouts, params.material)
+    placed = prepare_stage.placements(layouts, axis, params)
+    assert [p.allow_uniform_fallback for p in placed] == [False, False]
+
+    compact = _tiny_compact(3, contigs=2)
+    sc_real = scores_stage.run(prep_real, compact, 0, panel, eligibility, params, placed[0])
+    sc_flat = scores_stage.run(prep_flat, compact, 1, panel, eligibility, params, placed[1])
+
+    # Tolerance far above float64 Haldane inversion rounding, far below any meaningful bin count.
+    assert_allclose(float(sc_real.pieces.total_bins.sum()), 500.0, rtol=1e-9, atol=1e-10)
+    # Exact 0.0 by construction: zero-span flat scaffold in a mixed genome receives zero bin weight.
+    assert float(sc_flat.pieces.total_bins.sum()) == 0.0
+    assert_array_equal(sc_flat.pieces.edge_exposed, np.zeros_like(sc_flat.pieces.edge_exposed))
+    assert_array_equal(sc_flat.pieces.callable_bins, np.zeros_like(sc_flat.pieces.callable_bins))
+
+    genome = stacking.stack(eligibility.sample_ids, panel, (sc_real, sc_flat), eligibility, params, axis=axis)
+    assert genome.contig_total_bins is not None
+    assert_allclose(genome.contig_total_bins[0], 500.0, rtol=1e-9, atol=1e-10)
+    assert genome.contig_total_bins[1] == 0.0
+
+    # Contig-level and unit-level _painted_junction_rates must produce zero NaNs and zero RuntimeWarnings.
+    with warnings.catch_warnings(record=True) as caught_contig:
+        warnings.simplefilter("always")
+        rates_contig = _painted_junction_rates(genome)
+    assert not caught_contig
+    assert np.all(np.isfinite(rates_contig))
+
+    # Exercise the unit-level branch (contig_working_morgans=None) with a zero-exposure unit row.
+    unit_only = replace(
+        genome,
+        contig_working_morgans=None,
+        working_morgans=np.r_[genome.working_morgans, 0.0],
+        total_bins=np.r_[genome.total_bins, 0.0],
+        callable_bins=np.vstack([genome.callable_bins, np.zeros((1, 3), dtype=np.float64)]),
+        junctions=np.vstack([genome.junctions, np.zeros((1, 3), dtype=np.float64)]),
+    )
+    with warnings.catch_warnings(record=True) as caught_unit:
+        warnings.simplefilter("always")
+        rates_unit = _painted_junction_rates(unit_only)
+    assert not caught_unit
+    assert np.all(np.isfinite(rates_unit))
+    assert_allclose(rates_unit, rates_contig, rtol=1e-9, atol=1e-10)
+
+
+def test_wholly_flat_genome_with_switch_floor_preserves_uniform_fallback():
+    """C7b regression (wholly_flat_floor_bug): when every contig is flat at SELECTOR_SWITCH_FLOOR (1e-15),
+    axis.morgans is ~9.9e-14 > 0.0, yet unfloored genome_has_positive_exposure is False so allow_uniform_fallback
+    stays True and a 100-bin flat genome gets total weight 100.0 (not 0.0 / NaN)."""
+    params = PedigreeParameters()
+    flat_sel = np.full(99, SELECTOR_SWITCH_FLOOR, dtype=np.float64)
+    comp_flat = ps_builders.component(seed=703, n=3, states=3, bins=100, per_bin=1, selector=flat_sel)
+    prep_flat = ps_builders.chromosome("flat1", (comp_flat,), morgans=0.0)
+    layouts = (regimes.layout(prep_flat),)
+    axis = regimes.axis(layouts, params.material)
+
+    # Confirm the 1e-15 floor actually makes axis.morgans > 0.0 (the exact bug that naive axis.morgans <= 0 hits).
+    assert axis.morgans > 0.0
+    assert not exposure.genome_has_positive_exposure(
+        (sel for lay in layouts for sel in lay.selectors),
+        params.exposure.nominal_bin_morgans,
+        switch_clip=params.material.switch_clip,
+    )
+
+    placed = prepare_stage.placements(layouts, axis, params)
+    assert len(placed) == 1 and placed[0].allow_uniform_fallback is True
+
+    eligibility = ParentEligibility.unrestricted(("s0", "s1", "s2"))
+    panel = CandidatePanel(np.array([[0, 1, 2]], dtype=np.int64), np.zeros((3, 3), dtype=np.float64))
+    compact = _tiny_compact(3, contigs=1)
+    sc_flat = scores_stage.run(prep_flat, compact, 0, panel, eligibility, params, placed[0])
+    # Exact 100.0 by construction: uniform fallback assigns 1.0 per bin across all 100 bins.
+    assert float(sc_flat.pieces.total_bins.sum()) == 100.0
+
+    genome = stacking.stack(eligibility.sample_ids, panel, (sc_flat,), eligibility, params, axis=axis)
+    assert float(genome.total_bins.sum()) == 100.0
+    assert np.all(np.isfinite(genome.one))
+
+    # Multi-contig wholly-flat genome (100-bin floored contig + 1-bin contig) also retains uniform fallback.
+    multi_layouts = (
+        regimes.Layout("flat1", (flat_sel,)),
+        regimes.Layout("singleton", (np.empty(0, dtype=np.float64),)),
+    )
+    multi_axis = regimes.axis(multi_layouts, params.material)
+    assert multi_axis.morgans > 0.0
+    multi_placed = prepare_stage.placements(multi_layouts, multi_axis, params)
+    assert [p.allow_uniform_fallback for p in multi_placed] == [True, True]
 
 
 def test_pd28_pair_persistence_and_trio_reference_coldspot_and_mirror_invariance():

@@ -31,7 +31,7 @@ def calibrated_panels(
     caller may use for the blocks' terms. Each panel's positions must match its slice of founder_view (raises
     otherwise)."""
     from ...contracts.likelihoods import gather_likelihoods
-    from ...contracts.observations import dense_observed
+    from ...contracts.observations import gather_observed
     from ...core.errors import InvariantError
     from ...core.ties import BlockQuanta
     from ...engine.cpu import CpuBudget
@@ -54,13 +54,14 @@ def calibrated_panels(
         if not np.array_equal(np.asarray(evidence.positions), np.asarray(panel.positions)):
             raise InvariantError(f"{contig}: block {panel.block}: the panel's sites are not its block's")
         kept = np.asarray(panel.kept, dtype=bool)
-        likelihoods = evidence.likelihoods
-        if not isinstance(likelihoods, np.ndarray):
-            likelihoods = gather_likelihoods(likelihoods, slice(None))
-        likelihoods = np.ascontiguousarray(np.asarray(likelihoods, dtype=np.float64)[:, kept])
-        observed = np.asarray(dense_observed(evidence.observed), dtype=bool)[:, kept]
-        cohort = cohort_law(None if evidence.cohort is None else np.asarray(evidence.cohort)[:, kept],
-                            observed.shape)
+        kept_idx = np.flatnonzero(kept)
+        likelihoods = gather_likelihoods(evidence.likelihoods, kept_idx)
+        observed = gather_observed(evidence.observed, kept_idx)
+        cohort = cohort_law(
+            None if evidence.cohort is None else np.ascontiguousarray(evidence.cohort[:, kept_idx], dtype=np.float64),
+            observed.shape,
+            copy=False,
+        )
         if epsilon > 0.0 or misread > 0.0:
             likelihoods = mix_likelihoods(likelihoods, background_likelihoods(likelihoods, cohort), epsilon, misread)
         return block_terms(

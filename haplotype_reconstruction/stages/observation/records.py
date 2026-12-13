@@ -1,12 +1,13 @@
 """Derivations and readers of the run's observation pilot (docs/methods/observation.md; ADVICE2 sections 1 and 8, with
 its notes of 16 November 2026 08:45 and 09:12 on the rate):
 
-    evidence(c) for every analysed c -> fits(c) -> observation
+    evidence(c) for every analysed c -> counts -> fits(c) -> observation
 
-per analysed contig, the strict fits of its pilot blocks (discovery's block search at the strict outlier rate: no fit
-tolerates the discordance it measures), then the run's outlier rate, the one-rate maximum likelihood over every
-known-state cell of the strict fits. Discovery's evidence is read at face value (no evidence scale: the held-out scale
-search of option (b) was removed by the owner's decision of 16 November 2026).
+first the run's shared pilot block counts across every analysed contig's configured map, then per analysed contig the
+strict fits of its pilot blocks (discovery's block search at the strict outlier rate: no fit tolerates the discordance
+it measures), then the run's outlier rate, the one-rate maximum likelihood over every known-state cell of the strict
+fits. Discovery's evidence is read at face value (no evidence scale: the held-out scale search of option (b) was
+removed by the owner's decision of 16 November 2026).
 Every consumer (relatedness, discovery, local selection, assembly) binds the product's identity as an upstream input
 and reads its rate through ``outlier_rate_blocks``.
 """
@@ -36,12 +37,14 @@ CODE_ROOTS = (
 
 
 def key(product: str) -> str:
-    """The record key of a contig's pilot fits or of the run's observation product."""
+    """The record key of the run's pilot counts, a contig's pilot fits, or the run's observation product."""
     if product == OBSERVATION:
         return OBSERVATION
-    if product != "fits":
-        raise InvariantError(f"unknown observation record: {product}")
-    return "observation/fits"
+    if product == "counts":
+        return "observation/counts"
+    if product == "fits":
+        return "observation/fits"
+    raise InvariantError(f"unknown observation record: {product}")
 
 
 @dataclass(frozen=True)
@@ -91,9 +94,12 @@ def _identities(store, manifest) -> dict:
             tie_keep=tuple(manifest["ties"]["keep"]),
         ).identity
 
-    # Each contig's fits bind every analysed contig's evidence and configured map (tasks.pilot_counts + tasks.run);
-    # the pooled product binds every fit.
-    out = {("fits", c): identity("fits", c) for c in contigs}
+    # Shared pilot block counts bind every analysed contig's evidence and configured map once (tasks.pilot_counts);
+    # each contig's fits bind those counts alongside the analysed inputs; the pooled product binds every fit.
+    counts_id = identity("counts")
+    out = {("counts", None): counts_id}
+    for c in contigs:
+        out[("fits", c)] = identity("fits", c, upstream={"counts": counts_id})
     out[(OBSERVATION, None)] = identity(OBSERVATION, upstream={f"{c}/fits": out[("fits", c)] for c in contigs})
     return out
 
@@ -113,7 +119,7 @@ def identities(store, manifest) -> dict:
 
 
 def expected(store, manifest, *, product: str = OBSERVATION, contig: str | None = None):
-    """The derivation and key of a contig's pilot fits or of the observation product."""
+    """The derivation and key of the run's pilot counts, a contig's pilot fits, or the observation product."""
     found = identities(store, manifest).get((product, contig))
     if found is None:
         raise InvariantError(f"no observation derivation for {product}/{contig}")

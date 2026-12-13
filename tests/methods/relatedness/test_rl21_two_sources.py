@@ -15,7 +15,7 @@ from haplotype_reconstruction.science.relatedness.parameters import FamilyParame
 from haplotype_reconstruction.science.relatedness.run import ContigTerms, with_sources
 from tests.methods.relatedness import _builders as B
 
-# DOC note: rl21 is anchored in relatedness.md but absent from docs/methods/index.md (kept tested without method_unit tag)
+pytestmark = pytest.mark.method_unit("rl21")
 
 
 def test_one_source_runs_nothing(rng):

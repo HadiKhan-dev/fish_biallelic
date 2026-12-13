@@ -221,7 +221,7 @@ def refit_component(
     1/2 (diagnostics only). ``claim_threads``: the caller's kernel boundary, called before each kernel (the caller's
     CPU share is re-read there; results do not depend on it)."""
     claim_threads()
-    law = cohort_law(cohort, gl.shape[:2])
+    law = cohort_law(cohort, gl.shape[:2], copy=False)
     starts = np.ascontiguousarray(starts, dtype=np.int64)
     stops = np.ascontiguousarray(stops, dtype=np.int64)
     n_blk = int(len(starts))
@@ -366,7 +366,9 @@ def refit_component(
     site_withheld = np.zeros(h.shape[1], np.int64)
     site_bands = np.zeros((2, h.shape[1]), np.int64)
     settings = SitePosteriorParameters().vector(reverse)
-    recovered_blocks = 0
+    nondrop_passed = np.zeros((k_rows, n_blk), dtype=np.bool_)
+    recovered = np.zeros((k_rows, n_blk), dtype=np.bool_)
+    gap_called_alleles = 0
     for b in range(n_blk):
         lo, hi = int(starts[b]), int(stops[b])
         s0, s1 = int(blk_sub_starts[b]), int(blk_sub_stops[b])
@@ -391,9 +393,6 @@ def refit_component(
                 site_bands,
                 settings,
             )
-            cav_arg = np.ascontiguousarray(cavity[:, s0], dtype=np.float64)
-            rel_starts: np.ndarray | None = None
-            rel_stops: np.ndarray | None = None
         else:
             for sb in range(s0, s1):
                 sb_lo, sb_hi = int(sub_starts[sb]), int(sub_stops[sb])
@@ -419,11 +418,16 @@ def refit_component(
                     settings,
                 )
                 shells[:, sb_lo - lo : sb_hi - lo] = shells_sb[:, : sb_hi - sb_lo]
-            cav_arg = np.ascontiguousarray(cavity[:, s0:s1], dtype=np.float64)
-            rel_starts = sub_starts[s0:s1] - lo
-            rel_stops = sub_stops[s0:s1] - lo
 
         if np.any(unmasked[:, b]) or np.any(intact_1c[:, b]):
+            if s1 - s0 == 1:
+                cav_arg = np.ascontiguousarray(cavity[:, s0], dtype=np.float64)
+                rel_starts: np.ndarray | None = None
+                rel_stops: np.ndarray | None = None
+            else:
+                cav_arg = np.ascontiguousarray(cavity[:, s0:s1], dtype=np.float64)
+                rel_starts = sub_starts[s0:s1] - lo
+                rel_stops = sub_stops[s0:s1] - lo
             unm_blk = unmasked[:, b]
             intact_blk = intact_1c[:, b]
             multi_blk = site_info[INFO_MULTIMODAL, lo:hi] != 0
@@ -447,13 +451,19 @@ def refit_component(
                 # Preserve _refit_sites multi-carrier calls above the 0/1-carrier regime while keeping
                 # (r, b) in unmasked so withheld sites never fall back to the chimeric duplicate template.
                 had_single = False
+                cell_called = 0
                 for sb in range(s0, s1):
                     if float(car_mass_sub[r, sb]) <= single_max:
                         had_single = True
                         sb_lo, sb_hi = int(sub_starts[sb]), int(sub_stops[sb])
-                        result[r, sb_lo:sb_hi] = blk_calls[r, sb_lo - lo : sb_hi - lo]
+                        sb_calls = blk_calls[r, sb_lo - lo : sb_hi - lo]
+                        result[r, sb_lo:sb_hi] = sb_calls
+                        cell_called += int(np.count_nonzero(sb_calls >= 0))
                 if had_single and blk_passed[r]:
-                    recovered_blocks += 1
+                    nondrop_passed[r, b] = True
+                    gap_called_alleles += cell_called
+                    if cell_called > 0:
+                        recovered[r, b] = True
             for r in np.flatnonzero(intact_blk):
                 if blk_passed[r]:
                     # Keep established intact single-carrier rows witnessed across selection rounds
@@ -472,8 +482,13 @@ def refit_component(
     report["half_band_sites"] = int(np.count_nonzero(site_bands[0]))
     report["support_band_sites"] = int(np.count_nonzero(site_bands[1]))
     if np.any(unmasked):
-        report["gap_refit_unmasked_blocks"] = int(np.count_nonzero(unmasked))
-        report["gap_refit_recovered_blocks"] = int(recovered_blocks)
+        report["gap_refit_unmasked_cells"] = int(np.count_nonzero(unmasked))
+        report["gap_refit_unmasked_blocks"] = int(np.count_nonzero(np.any(unmasked, axis=0)))
+        report["gap_refit_nondrop_passed_cells"] = int(np.count_nonzero(nondrop_passed))
+        report["gap_refit_nondrop_passed_blocks"] = int(np.count_nonzero(np.any(nondrop_passed, axis=0)))
+        report["gap_refit_recovered_cells"] = int(np.count_nonzero(recovered))
+        report["gap_refit_recovered_blocks"] = int(np.count_nonzero(np.any(recovered, axis=0)))
+        report["gap_refit_called_alleles"] = int(gap_called_alleles)
         report["_gap_refit_unmasked"] = [(int(r), int(b)) for r, b in np.argwhere(unmasked)]
     return result, probabilities, supporters, slots, report, released
 

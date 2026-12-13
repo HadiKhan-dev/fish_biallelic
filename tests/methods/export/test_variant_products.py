@@ -12,7 +12,9 @@ from numpy.testing import assert_array_equal
 from haplotype_reconstruction.contracts.phase import DISPLAYED_UNDETERMINED
 from haplotype_reconstruction.contracts.samples import input_rows
 from haplotype_reconstruction.core.errors import InvariantError
+from haplotype_reconstruction.core.release import writer_release
 from haplotype_reconstruction.outputs.export import founders, samples, vcf
+from haplotype_reconstruction.outputs.export import run as export_run
 from haplotype_reconstruction.outputs.export.records import (
     FOUNDER_IDENTITY_FILE,
     ExportConfig,
@@ -51,6 +53,7 @@ def test_founder_vcf_keeps_overlapping_columns_separate_and_fills_only_permitted
     founders.write_founder_vcf(path, sites, panels, "refit", synthetic=True, file_format="vcf",
                               release_segments=segment_info)
     header, lines = read_vcf_text(path)
+    assert f"##haplotype_reconstruction_release={writer_release()}" in header
     assert header[-1].split("\t")[9:] == ["c0_H0", "c0_H1", "c1_H0"]
     assert any("ID=c0,Start=10,End=40,Founders=2" in line for line in header)
     assert any("ID=c1,Start=40,End=60,Founders=1" in line for line in header)
@@ -80,6 +83,7 @@ def test_sample_gt_ps_keeps_homozygous_set_start_and_recovers_phase_after_unphas
         phase_breaks=(np.array([2]), np.empty(0, dtype=np.int64)), frame_undetermined=ambiguous,
     )
     header, lines = read_vcf_text(path)
+    assert f"##haplotype_reconstruction_release={writer_release()}" in header
     assert header[-1].split("\t")[9:] == ["b", "a"]
     assert [line.split("\t")[8:] for line in lines] == [
         ["GT:PS", "1|1:10", "0|0:10"],
@@ -159,3 +163,50 @@ def test_sample_tables_restore_input_order_stably_and_reject_a_nonpermutation():
     result = frame_in_input_order(table, ("c", "a", "b"))
     assert result["OriginalRow"].tolist() == [5, 1, 3, 2, 0, 4]
     assert table["OriginalRow"].tolist() == list(range(6))
+
+
+@pytest.mark.method_unit("ou08")
+def test_export_manifest_and_vcf_inspect_use_writer_release_and_compatible_range(tmp_path):
+    import json
+    import re
+
+    from haplotype_reconstruction.stages.inputs.vcf import inspect as inspect_vcf
+    from haplotype_reconstruction.store.container import CheckpointMismatch
+
+    current = writer_release()
+    escaped = re.escape(current)
+    manifest = export_run.write_manifest(
+        tmp_path, tmp_path / "ck", synthetic=True, reference=None, contigs=[]
+    )
+    assert manifest["release"] == current
+    assert json.loads((tmp_path / "manifest.json").read_text())["release"] == current
+
+    def _write_header_vcf(name: str, release_lines: tuple[str, ...]):
+        path = tmp_path / name
+        text = (
+            "##fileformat=VCFv4.2\n"
+            "##source=haplotype-reconstruction\n"
+            + "".join(f"##haplotype_reconstruction_release={r}\n" for r in release_lines)
+            + "##contig=<ID=chr1,length=100>\n"
+            + '##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">\n'
+            + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts0\n"
+            + "chr1\t10\t.\tA\tC\t.\tPASS\t.\tGT\t0/1\n"
+        )
+        path.write_text(text)
+        return path
+
+    for ok in ((current,), ("4.15",), ("4.25.0",)):
+        hdr = inspect_vcf(_write_header_vcf(f"ok_{'_'.join(ok)}.vcf", ok))
+        assert hdr.sample_ids == ("s0",)
+
+    for bad in ((), ("4.3.0",), ("4.14",), ("99.0.0",)):
+        path = _write_header_vcf(f"bad_{len(bad)}_{'_'.join(bad)}.vcf", bad)
+        with pytest.raises(CheckpointMismatch, match=rf"re-run with {escaped}"):
+            inspect_vcf(path)
+
+    multi = _write_header_vcf("bad_multi.vcf", ("4.15", current))
+    with pytest.raises(
+        CheckpointMismatch,
+        match=rf"multiple release headers \(4\.15, {escaped}\).*re-run with {escaped}",
+    ):
+        inspect_vcf(multi)

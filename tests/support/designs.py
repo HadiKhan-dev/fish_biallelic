@@ -65,8 +65,28 @@ class Design:
             target[key] = value
         return write_settings(load_settings(options=mapping), directory / "simulation.toml")
 
-    def build(self, directory: Path, *, cores: int, scratch: Path) -> list:
-        from .runs import cli
+    def build(self, directory: Path, *, cores: int, scratch: Path, cancel=None) -> list:
+        import inspect
+
+        from .runs import DEFAULT_GRACE_SECONDS, BuildCancelled, CancelScope, cli
+
+        if cancel is not None and cancel.cancelled:
+            raise BuildCancelled(f"build of {self.name} cancelled before start")
+
+        try:
+            cli_params = inspect.signature(cli).parameters
+            cli_accepts_cancel = "cancel" in cli_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in cli_params.values()
+            )
+        except (TypeError, ValueError):
+            cli_accepts_cancel = True
+
+        def run_cli(arguments, *, log, cwd, timeout, scope):
+            if scope is not None and scope.cancelled:
+                raise BuildCancelled(f"`{' '.join(map(str, arguments[:1]))}` cancelled before start")
+            if scope is None or not cli_accepts_cancel:
+                return cli(arguments, log=log, cwd=cwd, timeout=timeout)
+            return cli(arguments, log=log, cwd=cwd, timeout=timeout, cancel=scope)
 
         config = self.config(directory)
         run = directory / "run"
@@ -75,8 +95,8 @@ class Design:
         steps = []
 
         def step(*arguments, timeout=3600):
-            steps.append(dict(command=" ".join(map(str, arguments[:1])), seconds=cli(arguments, log=log, cwd=directory,
-                                                                                    timeout=timeout)))
+            seconds = run_cli(arguments, log=log, cwd=directory, timeout=timeout, scope=cancel)
+            steps.append(dict(command=" ".join(map(str, arguments[:1])), seconds=seconds))
 
         names = [f"chr{i + 1}" for i in range(self.contigs)]
         if self.steps == "run":
@@ -91,22 +111,84 @@ class Design:
             step("run", config, *common)
         elif self.steps == "scatter":
             # Omit --checkpoints so config.toml keeps the default relative OUTPUT/checkpoints across atomic rename.
-            # Run independent per-contig scatter steps concurrently across contigs, separated by the run-wide barriers.
-            from concurrent.futures import ThreadPoolExecutor
+            # Run independent per-contig scatter steps concurrently across contigs, separated by the run-wide barriers,
+            # while bounding the sum of live per-contig `--cores` to the build's CPU grant.
+            import queue
+            from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 
             common_scatter = ["--scratch", scratch, "--cores", cores]
-            per_contig = max(1, cores // max(1, len(names)))
-            contig_args = ["--scratch", scratch, "--cores", per_contig]
+            workers = max(1, min(cores, len(names)))
+            base, rem = divmod(cores, workers)
 
             def parallel_contigs(cmd):
-                with ThreadPoolExecutor(max_workers=len(names)) as pool:
-                    futs = [
-                        (c, pool.submit(cli, (cmd, config, "--contig", c, *contig_args),
-                                        log=directory / f"build.{cmd}.{c}.log", cwd=directory, timeout=3600))
-                        for c in names
-                    ]
-                    for c, fut in futs:
-                        steps.append(dict(command=f"{cmd}:{c}", seconds=fut.result()))
+                if not names:
+                    return
+                if cancel is not None and cancel.cancelled:
+                    raise BuildCancelled(f"{cmd} cancelled before start")
+                local_cancel = CancelScope(
+                    parent=cancel,
+                    grace_seconds=DEFAULT_GRACE_SECONDS if cancel is None else cancel.grace_seconds,
+                )
+                tokens: queue.Queue[int] = queue.Queue()
+                for index in range(workers):
+                    tokens.put(base + (1 if index < rem else 0))
+
+                def run_contig(contig: str) -> tuple[str, float]:
+                    if local_cancel.cancelled:
+                        raise BuildCancelled(f"{cmd}:{contig} cancelled before start")
+                    share = tokens.get()
+                    try:
+                        if local_cancel.cancelled:
+                            raise BuildCancelled(f"{cmd}:{contig} cancelled before start")
+                        seconds = run_cli(
+                            (cmd, config, "--contig", contig, "--scratch", scratch, "--cores", share),
+                            log=directory / f"build.{cmd}.{contig}.log",
+                            cwd=directory,
+                            timeout=3600,
+                            scope=local_cancel,
+                        )
+                        return contig, seconds
+                    except BaseException as exc:
+                        if not isinstance(exc, BuildCancelled):
+                            local_cancel.cancel()
+                        raise
+                    finally:
+                        tokens.put(share)
+
+                results: dict[str, float] = {}
+                first_error: BaseException | None = None
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futs = {pool.submit(run_contig, c): c for c in names}
+                    try:
+                        for fut in as_completed(futs):
+                            try:
+                                contig, seconds = fut.result()
+                                results[contig] = seconds
+                            except CancelledError:
+                                pass
+                            except BuildCancelled as err:
+                                if first_error is None:
+                                    first_error = err
+                                local_cancel.cancel()
+                                for pending in futs:
+                                    pending.cancel()
+                            except BaseException as err:
+                                if first_error is None or isinstance(first_error, BuildCancelled):
+                                    first_error = err
+                                local_cancel.cancel()
+                                for pending in futs:
+                                    pending.cancel()
+                    except BaseException:
+                        local_cancel.cancel()
+                        for pending in futs:
+                            pending.cancel()
+                        raise
+                if first_error is not None:
+                    raise first_error
+                if local_cancel.cancelled:
+                    raise BuildCancelled(f"{cmd} cancelled")
+                for c in names:
+                    steps.append(dict(command=f"{cmd}:{c}", seconds=results[c]))
 
             step("init", config, *common_scatter)
             parallel_contigs("evidence")
@@ -119,43 +201,88 @@ class Design:
             step("report", config, *common_scatter)
         elif self.steps == "swap":
             import time
-            from concurrent.futures import ThreadPoolExecutor
+            from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 
             from .swap import swap_bcf
 
             obs_dir = directory / "obs"
             swapped_dir = directory / "obs_swapped"
             step("observations", config, "--output", obs_dir, "--cores", cores)
+            if cancel is not None and cancel.cancelled:
+                raise BuildCancelled("swap cancelled before swap_bcf")
             t0 = time.perf_counter()
             swap_bcf(obs_dir / "observations.bcf", swapped_dir / "observations.bcf")
             steps.append(dict(command="swap_bcf", seconds=time.perf_counter() - t0))
 
-            def run_twin(twin: str, bcf: Path, twin_cores: int) -> dict:
-                seconds = cli(
-                    (
-                        "run", obs_dir / "inference.toml",
-                        "--vcf", bcf,
-                        "--output", directory / twin,
-                        "--scratch", scratch,
-                        "--cores", twin_cores,
-                    ),
-                    log=directory / f"build.{twin}.log",
-                    cwd=directory,
-                    timeout=3600,
-                )
-                return dict(command=f"run:{twin}", seconds=seconds)
+            def run_twin(twin: str, bcf: Path, twin_cores: int, scope) -> tuple[str, dict]:
+                try:
+                    seconds = run_cli(
+                        (
+                            "run", obs_dir / "inference.toml",
+                            "--vcf", bcf,
+                            "--output", directory / twin,
+                            "--scratch", scratch,
+                            "--cores", twin_cores,
+                        ),
+                        log=directory / f"build.{twin}.log",
+                        cwd=directory,
+                        timeout=3600,
+                        scope=scope,
+                    )
+                    return twin, dict(command=f"run:{twin}", seconds=seconds)
+                except BaseException as exc:
+                    if scope is not None and not isinstance(exc, BuildCancelled):
+                        scope.cancel()
+                    raise
 
             if cores >= 2:
                 half = cores // 2
                 shares = (("orig", obs_dir / "observations.bcf", cores - half),
                           ("swap", swapped_dir / "observations.bcf", half))
+                local_cancel = CancelScope(
+                    parent=cancel,
+                    grace_seconds=DEFAULT_GRACE_SECONDS if cancel is None else cancel.grace_seconds,
+                )
+                results: dict[str, dict] = {}
+                first_error: BaseException | None = None
                 with ThreadPoolExecutor(max_workers=2) as pool:
-                    futures = [pool.submit(run_twin, twin, bcf, share) for twin, bcf, share in shares]
-                    for fut in futures:
-                        steps.append(fut.result())
+                    futs = {
+                        pool.submit(run_twin, twin, bcf, share, local_cancel): twin
+                        for twin, bcf, share in shares
+                    }
+                    try:
+                        for fut in as_completed(futs):
+                            try:
+                                twin, record = fut.result()
+                                results[twin] = record
+                            except CancelledError:
+                                pass
+                            except BuildCancelled as err:
+                                if first_error is None:
+                                    first_error = err
+                                local_cancel.cancel()
+                                for pending in futs:
+                                    pending.cancel()
+                            except BaseException as err:
+                                if first_error is None or isinstance(first_error, BuildCancelled):
+                                    first_error = err
+                                local_cancel.cancel()
+                                for pending in futs:
+                                    pending.cancel()
+                    except BaseException:
+                        local_cancel.cancel()
+                        for pending in futs:
+                            pending.cancel()
+                        raise
+                if first_error is not None:
+                    raise first_error
+                if local_cancel.cancelled:
+                    raise BuildCancelled("swap twins cancelled")
+                for twin in ("orig", "swap"):
+                    steps.append(results[twin])
             else:
-                steps.append(run_twin("orig", obs_dir / "observations.bcf", 1))
-                steps.append(run_twin("swap", swapped_dir / "observations.bcf", 1))
+                steps.append(run_twin("orig", obs_dir / "observations.bcf", 1, cancel)[1])
+                steps.append(run_twin("swap", swapped_dir / "observations.bcf", 1, cancel)[1])
         else:
             raise ValueError(f"unknown steps {self.steps!r}")
         if self.steps in ("run", "serial", "cores2"):

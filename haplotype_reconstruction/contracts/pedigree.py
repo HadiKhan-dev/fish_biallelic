@@ -100,7 +100,9 @@ class GenomeScores:
     edges:   int64 [E, 2] the eligible (child, parent) edges, child-major with parents ascending
              (np.argwhere(eligibility.parents)). one, edge_matched and edge_exposed are float64 [H, E] on this
              axis.
-    zero float64 [H, N]; two, pair_explained, pair_exposed float64 [H, T] (panel rows); total_bins float64 [H];
+    zero float64 [H, N]; two, pair_explained, pair_exposed float64 [H, T] (panel rows); total_bins float64 [H]
+    (trapezoidal Morgan-weighted nominal painting bins conserving L / nominal_morgans, with genome-wide zero-span
+    uniform fallback);
     informative_markers int64 [H]; junctions / callable_bins float64 [H, N]; junction_dyads int64 [D, 2] and
     transmission_log_likelihood float64 [H, D] in nats (sums of the pieces' per-bin increments);
     working_morgans float64 [H]: each unit's working length (Morgans of the configured working map: sum of
@@ -1919,7 +1921,10 @@ class BlockScores:
     """P pieces of one contig on fixed eligible E, retained R, panel T and dyad D axes.
 
     one_raw holds the retained pairs' M1 per piece; every other eligible edge takes the child's floor at
-    stacking. No exposed-Morgan field exists; the decision credits exactly one unit per unit.
+    stacking. Exposure and bin-total fields (edge_matched, edge_exposed, pair_explained, pair_exposed,
+    callable_bins, total_bins) accumulate trapezoidal Morgan-weighted nominal painting bins (half-edge endpoints
+    conserving L / nominal_morgans, with genome-wide zero-span uniform fallback). No exposed-Morgan field exists;
+    the decision credits exactly one unit per unit.
     """
     descriptors: tuple[MapBlock, ...] = record_field("obs", dtype="tuple[MapBlock, ...]")
     retained_pairs: np.ndarray = record_field("state", axes=("R", "2"), dtype="int64")

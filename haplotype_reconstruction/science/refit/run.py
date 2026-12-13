@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from ...contracts.likelihoods import gather_likelihoods
-from ...contracts.refit import ComponentRefit, FounderRefit, SiteMiss
+from ...contracts.refit import ComponentRefit, FounderRefit, RefitMoveSource, SiteMiss
 from ...contracts.roles import record_field
 from ...core.errors import InvariantError
 from ..shared.cohort import gather_laws, painting_cohort
@@ -203,6 +203,8 @@ def refit_chromosome(
         # unknown; the inference keeps it (withhold_unidentified). The changed cells and class counts above are the
         # refit's moves.
         published = withhold_unidentified(refit_calls, cell_class, priors.threshold)
+        primary_moved = refit_calls != panel.released
+        yield_moved = np.zeros(refit_calls.shape, dtype=np.bool_)
 
         yield_sites: np.ndarray | None = None
         yield_rho: np.ndarray | None = None
@@ -253,13 +255,22 @@ def refit_chromosome(
                     excluded_rows=corrected_rows,
                     skip_ev_sites=skip_ev_sites,
                 )
-                moved = published != published_before
-                if np.any(moved):
+                yield_moved = published != published_before
+                if np.any(yield_moved):
                     refit_calls = np.array(refit_calls, dtype=np.int8, copy=True)
-                    refit_calls[moved] = published[moved]
+                    refit_calls[yield_moved] = published[yield_moved]
 
         del labels, likelihoods, observed, masses
         rows, columns = np.nonzero(refit_calls != panel.released)
+        pm_at = primary_moved[rows, columns]
+        ym_at = yield_moved[rows, columns]
+        move_source = np.where(
+            ym_at,
+            np.where(pm_at, int(RefitMoveSource.PRIMARY_OVERRIDDEN_BY_YIELD), int(RefitMoveSource.YIELD_ONLY)),
+            int(RefitMoveSource.PRIMARY),
+        ).astype(np.uint8)
+        move_gain = np.where(ym_at, np.nan, gain[rows, columns]).astype(np.float64)
+        yield_reversed = int(np.count_nonzero(primary_moved & yield_moved & (refit_calls == panel.released)))
         filled = panel.released[rows, columns] < 0
         released = refit_calls[rows, columns] >= 0
         index = cell_class[rows, columns].astype(np.int64)
@@ -275,10 +286,12 @@ def refit_chromosome(
                 panel=replace(panel, released=published, inference=inference),
                 changed_rows=rows.astype(np.int64),
                 changed_sites=columns.astype(np.int64),
-                gain_nats=gain[rows, columns],
+                gain_nats=move_gain,
                 filled=filled,
                 yield_sites=yield_sites,
                 yield_rho=yield_rho,
+                move_source=move_source,
+                yield_reversed_alleles=yield_reversed,
             )
         )
     excluded = tuple(
@@ -305,7 +318,7 @@ def refit_chromosome(
 
 @dataclass(frozen=True)
 class RefitSummary:
-    """Exact per-contig counts and median accepted/ambiguous-cell gain."""
+    """Exact per-contig counts and median accepted/ambiguous-cell primary-refit gain."""
 
     contig: str = record_field("report", dtype="str", units="1")
     components: int = record_field("report", dtype="int64", units="1")
@@ -320,25 +333,45 @@ class RefitSummary:
     median_changed_gain_nats: float | None = record_field("report", dtype="float64", units="nats")
     excluded_samples: tuple[str, ...] = record_field("report", dtype="tuple[str]", units="1")
     guard_sites: int = record_field("report", dtype="int64", units="1", default=0)
+    yield_changed_alleles: int = record_field("report", dtype="int64", units="1", default=0)
+    yield_reversed_alleles: int = record_field("report", dtype="int64", units="1", default=0)
 
 
 def summary(refit: FounderRefit) -> RefitSummary:
     """Small per-chromosome summary (log line, stage summary table)."""
-    gains = np.concatenate([component.gain_nats for component in refit.components]) if refit.components else np.zeros(0)
+    primary_parts = []
+    yield_changed = 0
+    yield_reversed = 0
+    total_changed = 0
+    for component in refit.components:
+        total_changed += len(component.changed_rows)
+        yield_reversed += int(component.yield_reversed_alleles)
+        if component.move_source is not None:
+            primary_mask = (component.move_source == int(RefitMoveSource.PRIMARY)) & np.isfinite(component.gain_nats)
+            if np.any(primary_mask):
+                primary_parts.append(component.gain_nats[primary_mask])
+            yield_changed += int(np.count_nonzero(component.move_source != int(RefitMoveSource.PRIMARY)))
+        else:
+            finite_mask = np.isfinite(component.gain_nats)
+            if np.any(finite_mask):
+                primary_parts.append(component.gain_nats[finite_mask])
+    primary_gains = np.concatenate(primary_parts) if primary_parts else np.zeros(0, dtype=np.float64)
     return RefitSummary(
         contig=refit.contig,
         components=len(refit.components),
         founder_rows=sum(c.released.shape[0] for c in refit.components),
         sites=sum(c.released.shape[1] for c in refit.components),
         called_alleles=sum(int(np.sum(c.released >= 0)) for c in refit.components),
-        changed_alleles=len(gains),
+        changed_alleles=total_changed,
         ambiguous_alleles=sum(int(np.sum(c.released[c.changed_rows, c.changed_sites] < 0)) for c in refit.components),
         filled_alleles=sum(int(np.sum(c.filled)) for c in refit.components),
         changed_inference_alleles=sum(
             int(np.sum(c.inference[c.changed_rows, c.changed_sites] >= 0)) for c in refit.components
         ),
         changed_sites=sum(len(np.unique(c.changed_sites)) for c in refit.components),
-        median_changed_gain_nats=float(np.median(gains)) if len(gains) else None,
+        median_changed_gain_nats=float(np.median(primary_gains)) if len(primary_gains) else None,
         excluded_samples=tuple(refit.excluded_samples),
         guard_sites=int(refit.guard_sites),
+        yield_changed_alleles=yield_changed,
+        yield_reversed_alleles=yield_reversed,
     )

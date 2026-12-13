@@ -28,14 +28,17 @@ __all__ = ["ScorePlacement", "component_length", "pieces", "cut_list"]
 @dataclass(frozen=True)
 class ScorePlacement:
     """One informative contig's place on the genome's material axis (regimes.axis, DESIGN_417 I1): the genome
-    coordinate of its first scored bin, the genome's last nominal unit, and its cut list (``cut_list``: component
-    position, first bin and unit of each piece). The cut list depends on every earlier contig's layout; the score
-    identity binds it (and the screen identity binds every informative contig's preparation). Defined with the cut
-    list, so a score task's arguments import nothing outside the scorer's own modules."""
+    coordinate of its first scored bin, the genome's last nominal unit, its cut list (``cut_list``: component
+    position, first bin and unit of each piece), and ``allow_uniform_fallback`` (True only when every informative
+    component across the genome has zero unfloored genetic span, so a zero-span scaffold in a mixed genome receives
+    zero exposure weight). The cut list depends on every earlier contig's layout; the score identity binds it and
+    ``allow_uniform_fallback`` (and the screen identity binds every informative contig's preparation). Defined with
+    the cut list, so a score task's arguments import nothing outside the scorer's own modules."""
 
     offset: float
     last: int
     cuts: np.ndarray
+    allow_uniform_fallback: bool = True
 
 
 def component_length(switch: np.ndarray, material: MaterialParameters) -> float:

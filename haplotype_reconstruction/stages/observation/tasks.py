@@ -25,7 +25,7 @@ from ..framework import Expansion, RecordKey, ResourceRequest, ResultRef, Task, 
 from ..inputs.products import required_product, task_inputs
 from . import records
 
-STAGES = ("observation_fits", "observation")
+STAGES = ("observation_counts", "observation_fits", "observation")
 
 
 def _contig_block_spans(store, manifest, contig: str, discovery, genetic_map) -> np.ndarray:
@@ -74,6 +74,42 @@ def pilot_counts(store, manifest, observation, maps, *, discovery=None) -> dict[
         ceiling = max(int(observation.minimum_contig_blocks), math.ceil(observation.maximum_run_blocks * share))
         counts[c] = min(n, wanted, ceiling)
     return counts
+
+
+def _load_or_publish_counts(store, manifest, observation, maps, *, discovery=None) -> dict[str, int]:
+    """Read the run's published pilot block counts (``observation/counts``), computing and publishing them once
+    if absent (one selective pass across every analysed contig's configured map)."""
+    request = records.expected(store, manifest, product="counts")
+    saved = resume(store.run, request.key, request.identity)
+    if saved is not None:
+        decoded = request.decode(saved.payload)
+        return {str(c): int(n) for c, n in decoded["counts"].items()}
+    with claim(store.run, request.key, request.identity, blocking=True) as needed:
+        if needed:
+            began = perf_counter()
+            counts = pilot_counts(store, manifest, observation, maps, discovery=discovery)
+            payload = dict(
+                schema=records.SCHEMA,
+                counts={str(c): int(n) for c, n in counts.items()},
+                seconds=perf_counter() - began,
+            )
+            publish(store.run, request.key, request.identity, payload)
+            return counts
+    saved = resume(store.run, request.key, request.identity)
+    if saved is None:
+        raise RuntimeError(f"observation prerequisite missing: {request.key}")
+    decoded = request.decode(saved.payload)
+    return {str(c): int(n) for c, n in decoded["counts"].items()}
+
+
+def publish_counts(root, maps):
+    """Compute and publish the run's shared pilot block counts (``observation/counts``) once across all analysed
+    contigs on their configured maps."""
+    reader, store = task_inputs(root)
+    manifest = reader.manifest
+    discovery, observation = records.parameters(manifest)
+    _load_or_publish_counts(store, manifest, observation, maps, discovery=discovery)
+    return records.expected(store, manifest, product="counts").identity
 
 
 def pilot_task(root, contig, block, bin_reset, intervals, *, reverse=None, keep=None, threads=1):
@@ -188,6 +224,8 @@ def publish_observation(root):
 def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
     from ..evidence import records as evidence_records
 
+    if product == "counts":
+        return publish_counts(root, maps)
     if product == "observation":
         return publish_observation(root)
     reader, store = task_inputs(root)
@@ -196,7 +234,7 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
     if resume(store.contig(contig), request.key, request.identity) is not None:
         return request.identity
     discovery, observation = records.parameters(manifest)
-    count = pilot_counts(store, manifest, observation, maps, discovery=discovery)[contig]
+    count = _load_or_publish_counts(store, manifest, observation, maps, discovery=discovery)[contig]
     # The pilot runs before relatedness: it partitions blocks and prices switches between bins on the configured map
     # (with no map file, the fallback rate), whose digests its identities bind (records._identities). Discovery itself
     # reads the working map after relatedness.
@@ -242,7 +280,11 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
 
 
 def task(key, context):
-    product = {"observation_fits": "fits", "observation": "observation"}[key.stage]
+    product = {
+        "observation_counts": "counts",
+        "observation_fits": "fits",
+        "observation": "observation",
+    }[key.stage]
     contig = None if key.scope == "run" else key.scope
     return Task(
         key,

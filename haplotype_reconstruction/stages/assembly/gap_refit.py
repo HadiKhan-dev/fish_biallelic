@@ -498,7 +498,11 @@ def gap_refit_components(
         base_exchange["report"] = dict(
             base_exchange.get("report") or {},
             gap_refit=dict(
+                unmasked_cells=0,
                 unmasked_blocks=0,
+                nondrop_passed_cells=0,
+                nondrop_passed_blocks=0,
+                recovered_cells=0,
                 recovered_blocks=0,
                 called_alleles=0,
                 appended_rows=0,
@@ -516,8 +520,12 @@ def gap_refit_components(
 
     updated_components: list[FounderComponent] = []
     comp_reports: list[dict[str, Any]] = []
-    total_unmasked = 0
-    total_recovered = 0
+    total_unmasked_cells = 0
+    total_unmasked_blocks = 0
+    total_nondrop_cells = 0
+    total_nondrop_blocks = 0
+    total_recovered_cells = 0
+    total_recovered_blocks = 0
     total_called = 0
     total_appended = 0
 
@@ -531,7 +539,11 @@ def gap_refit_components(
                     founders=int(component.founders),
                     blocks=int(component.blocks),
                     iterations=0,
+                    unmasked_cells=0,
                     unmasked_blocks=0,
+                    nondrop_passed_cells=0,
+                    nondrop_passed_blocks=0,
+                    recovered_cells=0,
                     recovered_blocks=0,
                     called_alleles=0,
                     appended_rows=0,
@@ -554,7 +566,11 @@ def gap_refit_components(
                     founders=int(component.founders),
                     blocks=int(component.blocks),
                     iterations=0,
+                    unmasked_cells=0,
                     unmasked_blocks=0,
+                    nondrop_passed_cells=0,
+                    nondrop_passed_blocks=0,
+                    recovered_cells=0,
                     recovered_blocks=0,
                     called_alleles=0,
                     appended_rows=0,
@@ -563,14 +579,26 @@ def gap_refit_components(
             continue
         obs = np.ascontiguousarray(gather_observed(gap_ev.observed, cols), dtype=np.bool_)
         obs &= kept[None, :]
-        raw_coh = (
-            None
-            if gap_ev.loo_frequencies is None
-            else np.asarray(gap_ev.loo_frequencies[:, cols], dtype=np.float64)
-        )
-        law = np.ascontiguousarray(cohort_law(raw_coh, gl.shape[:2]), dtype=np.float64)
+        src_coh = gap_ev.loo_frequencies
+        if (
+            isinstance(src_coh, np.ndarray)
+            and src_coh.ndim == 3
+            and src_coh.shape[0] == gl.shape[0]
+            and src_coh.shape[2] == 2
+        ):
+            law = np.empty((*gl.shape[:2], 2), dtype=np.float64)
+            if src_coh.dtype == np.float64:
+                np.take(src_coh, cols, axis=1, out=law)
+            else:
+                for n_idx in range(gl.shape[0]):
+                    law[n_idx] = src_coh[n_idx, cols]
+        else:
+            raw_coh = None if src_coh is None else np.asarray(src_coh[:, cols], dtype=np.float64)
+            law = cohort_law(raw_coh, gl.shape[:2], copy=False)
         if gap_ev.outlier_rate > 0.0 or gap_ev.allele_misread > 0.0:
-            gl = mix_likelihoods(gl, background_likelihoods(gl, law), gap_ev.outlier_rate, gap_ev.allele_misread)
+            bg = background_likelihoods(gl, law)
+            gl = mix_likelihoods(gl, bg, gap_ev.outlier_rate, gap_ev.allele_misread)
+            del bg
         site_morgans = (
             np.asarray(genetic_map.interval_morgans(positions[0], positions), dtype=np.float64)
             if len(positions)
@@ -596,15 +624,24 @@ def gap_refit_components(
                 reverse=reverse,
                 search_alleles_reversed=gap_ev.search_alleles_reversed,
                 site_morgans=site_morgans,
+                owns_gl=True,
+                owns_cohort=True,
             )
+        del gl, obs, law
 
-        n_unm = int(np.count_nonzero(result.unmasked))
-        n_rec = int(np.count_nonzero(result.nondrop_passed))
+        n_unm_cells = int(np.count_nonzero(result.unmasked))
+        n_unm_blocks = int(np.count_nonzero(np.any(result.unmasked, axis=0)))
+        nondrop_mask = result.unmasked & result.nondrop_passed
+        n_nd_cells = int(np.count_nonzero(nondrop_mask))
+        n_nd_blocks = int(np.count_nonzero(np.any(nondrop_mask, axis=0)))
+        rec_mask = result.recovered
+        n_rec_cells = int(np.count_nonzero(rec_mask))
+        n_rec_blocks = int(np.count_nonzero(np.any(rec_mask, axis=0)))
         n_cal = int(result.called_counts.sum())
         n_app = 0
         new_rows = np.array(component.rows, dtype=np.int32, copy=True)
 
-        if n_unm:
+        if n_unm_cells:
             for b_local in np.flatnonzero(np.any(result.unmasked, axis=0)):
                 g_block = int(component.start) + int(b_local)
                 lo, hi = int(starts[b_local]), int(stops[b_local])
@@ -631,8 +668,12 @@ def gap_refit_components(
         else:
             updated_components.append(component)
 
-        total_unmasked += n_unm
-        total_recovered += n_rec
+        total_unmasked_cells += n_unm_cells
+        total_unmasked_blocks += n_unm_blocks
+        total_nondrop_cells += n_nd_cells
+        total_nondrop_blocks += n_nd_blocks
+        total_recovered_cells += n_rec_cells
+        total_recovered_blocks += n_rec_blocks
         total_called += n_cal
         total_appended += n_app
         comp_reports.append(
@@ -641,8 +682,12 @@ def gap_refit_components(
                 founders=int(component.founders),
                 blocks=int(component.blocks),
                 iterations=int(result.iterations),
-                unmasked_blocks=n_unm,
-                recovered_blocks=n_rec,
+                unmasked_cells=n_unm_cells,
+                unmasked_blocks=n_unm_blocks,
+                nondrop_passed_cells=n_nd_cells,
+                nondrop_passed_blocks=n_nd_blocks,
+                recovered_cells=n_rec_cells,
+                recovered_blocks=n_rec_blocks,
                 called_alleles=n_cal,
                 appended_rows=n_app,
             )
@@ -651,18 +696,25 @@ def gap_refit_components(
     wall = perf_counter() - wall_start
     cpu = process_time() - cpu_start
     gap_report = dict(
-        unmasked_blocks=total_unmasked,
-        recovered_blocks=total_recovered,
+        unmasked_cells=total_unmasked_cells,
+        unmasked_blocks=total_unmasked_blocks,
+        nondrop_passed_cells=total_nondrop_cells,
+        nondrop_passed_blocks=total_nondrop_blocks,
+        recovered_cells=total_recovered_cells,
+        recovered_blocks=total_recovered_blocks,
         called_alleles=total_called,
         appended_rows=total_appended,
         wall_seconds=wall,
         cpu_seconds=cpu,
         components=comp_reports,
     )
-    if total_unmasked or total_appended:
+    if total_unmasked_cells or total_appended:
         record_diagnostic(
-            f"gap refit: {total_unmasked} unmasked blocks, {total_recovered} 1-carrier recovered "
-            f"({total_called} calls, {total_appended} rows appended); {wall:.1f} s wall, {cpu:.1f} s CPU"
+            f"gap refit: {total_unmasked_cells} unmasked cells ({total_unmasked_blocks} blocks), "
+            f"{total_nondrop_cells} nondrop-passed ({total_nondrop_blocks} blocks), "
+            f"{total_recovered_cells} 1-carrier recovered ({total_recovered_blocks} blocks, "
+            f"{total_called} calls, {total_appended} rows appended); "
+            f"{wall:.1f} s wall, {cpu:.1f} s CPU"
         )
 
     if total_appended:

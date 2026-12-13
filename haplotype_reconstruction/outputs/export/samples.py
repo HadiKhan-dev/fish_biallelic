@@ -20,7 +20,7 @@ import numpy as np
 
 from ...contracts.phase import DISPLAYED_UNDETERMINED
 from ...core.errors import InvariantError
-from ...core.release import CURRENT_RELEASE
+from ...core.release import writer_release
 from .formatting import sample_line_bytes, sample_lines
 from .records import SiteTable
 from .vcf import FILEFORMAT, RecordWriter, contig_line, site_header_lines
@@ -92,7 +92,7 @@ def write_sample_phase(
     header = (
         FILEFORMAT
         + "##source=haplotype-reconstruction\n"
-        + f"##haplotype_reconstruction_release={CURRENT_RELEASE}\n"
+        + f"##haplotype_reconstruction_release={writer_release()}\n"
         + contig_line(contig, length)
         + '##FORMAT=<ID=GT,Number=1,Type=String,Description="Released genotype; no imputation">\n'
         '##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set: the position of its first site; it '

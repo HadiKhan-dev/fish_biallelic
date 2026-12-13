@@ -14,7 +14,7 @@ from haplotype_reconstruction.science.relatedness.run import ContigTerms, concat
 from haplotype_reconstruction.science.relatedness.terms import family_terms, scaled_likelihoods
 from haplotype_reconstruction.stages.relatedness import working_map
 
-# DOC note: rl20 is anchored in relatedness.md but absent from docs/methods/index.md (kept tested without method_unit tag)
+pytestmark = pytest.mark.method_unit("rl20")
 
 CONTIGS = ("a", "b", "c")
 

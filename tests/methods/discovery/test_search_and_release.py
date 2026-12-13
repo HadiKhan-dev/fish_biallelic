@@ -235,7 +235,9 @@ def test_the_block_counts_recover_a_known_unexplained_share_under_either_allele_
     assert_allclose(result.unknown_mass, result.unknown_copies / result.copies, rtol=1e-9, atol=1e-10)
     swapped = discover_block(builders.block_evidence(likelihoods[..., ::-1], observed), config, outlier_rate=0.0,
                              bin_reset=builders.BIN_RESET)
-    assert (swapped.unknown_copies, swapped.copies) == (result.unknown_copies, result.copies)
+    assert swapped.copies == result.copies
+    # Computed fractional unknown-copy sum under swapped allele frame; 1e-9 / 1e-10 is far above ULP drift.
+    assert_allclose(swapped.unknown_copies, result.unknown_copies, rtol=1e-9, atol=1e-10)
     estimate = UnexplainedCopyEstimate.of([result, None])
     assert_allclose(estimate.mass, (truth + 0.5) / (result.copies + 1.0), atol=1.0 / result.copies)
 
@@ -263,3 +265,165 @@ def test_the_published_blocks_give_the_estimate_selection_and_painting_read(tmp_
     read = records.Reader(file, ids, "copy_mass", 2).copy_mass()
     assert read == UnexplainedCopyEstimate.of(blocks)
     assert read.copies == sum(block.copies for block in blocks) > 0
+
+
+@pytest.mark.method_unit("di27")
+def test_c2_fractional_unknown_copies_round_trip_parity_symmetry_and_schema3_rejection(tmp_path):
+    """C2: fractional observed-site-weighted unknown_copies survives materialise, DiscoveryBlockResult
+    checkpoint round-trip, and Reader.copy_mass() vs UnexplainedCopyEstimate.of parity without integer
+    rounding; REF/ALT swap and reverse-sample mirror stay invariant; legacy schema=3 records are rejected."""
+    from haplotype_reconstruction.contracts.discovery import BLOCK_SCHEMA
+    from haplotype_reconstruction.core.errors import InputError
+    from haplotype_reconstruction.science.discovery.panel import BinAssignments, canonical_solution
+    from haplotype_reconstruction.science.discovery.fixed_k.fit import prepare_workspace
+    from haplotype_reconstruction.store.protocol import publish
+
+    assert BLOCK_SCHEMA == 4
+    n, length, k = 10, 10, 2
+    rows = np.array([[0, 1] * 5, [1, 0] * 5], dtype=np.int64)
+    gl = np.full((n, length, 3), 1.0 / 3.0, dtype=np.float64)
+    obs = np.ones((n, length), dtype=bool)
+    for s in range(n):
+        g = rows[0] + rows[1]
+        for l in range(length):
+            gl[s, l] = 0.01
+            gl[s, l, g[l]] = 0.98
+    ws = prepare_workspace(gl, obs, DiscoveryParameters().model, bin_reset=builders.BIN_RESET)
+
+    # Sample 0 has one unknown copy on 4 of 10 observed sites (0.4), others 0.0 -> 0.4 per block, 20 copies/block.
+    # Two identical blocks must yield (0.8 + 0.5) / (40 + 1) = 1.3 / 41 (NOT rounded to 0 -> 0.5 / 41).
+    u_frac = np.zeros(n, dtype=np.float64)
+    u_frac[0] = 0.4
+    rle = BinAssignments(
+        k=k,
+        n_samples=n,
+        n_bins=2,
+        bin_starts=np.array([0, 4], dtype=np.int64),
+        bin_stops=np.array([4, 10], dtype=np.int64),
+        seg_offsets=np.array([0, 2] + list(range(3, n + 2)), dtype=np.int32),
+        seg_bstart=np.array([0, 1] + [0] * (n - 1), dtype=np.int32),
+        seg_bstop=np.array([1, 2] + [2] * (n - 1), dtype=np.int32),
+        seg_a=np.zeros(n + 1, dtype=np.int16),
+        seg_b=np.array([2, 1] + [1] * (n - 1), dtype=np.int16),
+        seg_cat=np.array([1, 0] + [0] * (n - 1), dtype=np.int8),
+        tie_offsets=np.zeros(n + 2, dtype=np.int32),
+        tie_states=np.zeros(0, dtype=np.int32),
+        unknown_float=u_frac,
+    )
+    for arr in (
+        rle.bin_starts, rle.bin_stops, rle.seg_offsets, rle.seg_bstart, rle.seg_bstop,
+        rle.seg_a, rle.seg_b, rle.seg_cat, rle.tie_offsets, rle.tie_states, rle.unknown_float,
+    ):
+        arr.setflags(write=False)
+
+    asg = np.tile(np.array([0, 1], dtype=np.int64), (n, 1))
+    asg[0] = [0, 2]
+    cost = np.ones(n, dtype=np.float64)
+    unk = np.zeros(n, dtype=np.int64)
+    unk[0] = 1
+    sol = canonical_solution((rows, asg, cost, unk, 1, float(cost.sum()), None, None, rle), ws)
+    summary = SearchSummary(
+        k_values=np.array([k], dtype=np.int16),
+        k_log_scores=np.array([0.0], dtype=np.float64),
+        natural_k_ceiling=2 * n,
+        expansions=1,
+        data_starts=1,
+        exact_scores=1,
+        exact_score_cache_hits=0,
+        residual_calls=0,
+        residual_rows=0,
+        limits=(),
+        heuristic_gauge_cuts=False,
+        stop_reason="generated_neighbourhood_local_optimum",
+        certified=True,
+    )
+    config = DiscoveryParameters()
+    pos = np.arange(length, dtype=np.int64) * 100
+    kept = np.ones(length, dtype=bool)
+    b0 = materialise(0, 0, pos, kept, gl, obs, BlockSearch(selected=sol, summary=summary), config)
+    b1 = materialise(1, length, pos + 1000, kept, gl, obs, BlockSearch(selected=sol, summary=summary), config)
+
+    assert isinstance(b0.unknown_copies, float)
+    # Computed fsum and ratio of observed-site-weighted unknown fractions; 1e-9 / 1e-10 is well above ULP drift.
+    assert_allclose(b0.unknown_copies, 0.4, rtol=1e-9, atol=1e-10)
+    assert_allclose(b0.unknown_mass, 0.4 / 20.0, rtol=1e-9, atol=1e-10)
+
+    # Round-trip through DiscoveryBlockResult & CheckpointFile, verify Reader.copy_mass() == UnexplainedCopyEstimate.of.
+    ids = records.identities(
+        config,
+        contig="c1",
+        blocks=2,
+        evidence_identity="ev-c2",
+        observation_identity="obs-c2",
+        map_identity="map-c2",
+        numerical_policy=NumericalPolicy.current(),
+        ties=tasks._DEFAULT_TIES,
+    )
+    file = CheckpointFile(tmp_path / "c2.ckpt", name="c1", kind="contig")
+    tasks.publish_plan(file, ids[records.PLAN], np.array([[0, length], [length, 2 * length]], dtype=np.int64))
+    adapter = records.BlockAdapter()
+    for blk in (b0, b1):
+        res = DiscoveryBlockResult(block=blk.block, kind="discovered", result=blk)
+        assert res.schema == 4
+        # Exact by construction: stored float64 copied verbatim into DiscoveryBlockResult and read back via payload.
+        assert res.unknown_copies == blk.unknown_copies
+        decoded = from_payload(DiscoveryBlockResult, to_payload(res))
+        assert decoded.unknown_copies == res.unknown_copies
+        publish(file, records.block_key(blk.block), ids[records.block_key(blk.block)], adapter.encode(res))
+
+    via_reader = records.Reader(file, ids, "copy_mass", 2).copy_mass()
+    via_of = UnexplainedCopyEstimate.of([b0, b1])
+    # Exact by construction: both paths run math.fsum over the identical stored float64 sequence in block order.
+    assert via_reader == via_of
+    assert via_reader.copies == 40
+    # Computed multi-block fsum and Jeffreys ratio; 1e-9 / 1e-10 is well above ULP drift.
+    assert_allclose(via_reader.unknown_copies, 0.8, rtol=1e-9, atol=1e-10)
+    assert_allclose(via_reader.mass, 1.3 / 41.0, rtol=1e-9, atol=1e-10)
+
+    # REF/ALT swap and site-mirror symmetry on a recombinant fractional-unknown block.
+    rng = np.random.default_rng(44102)
+    f = builders.distinct_rows(rng, 2, 24)
+    genotypes = np.empty((16, 24), dtype=np.int64)
+    for i in range(16):
+        if i == 0:
+            # First half copies f[0]+f[1], second half has an unexplained copy (all ALT where f[0]=f[1]=0 or random).
+            genotypes[i, :12] = f[0, :12] + f[1, :12]
+            genotypes[i, 12:] = 2 - (f[0, 12:] + f[1, 12:])
+        else:
+            genotypes[i] = f[i % 2] + f[(i + 1) % 2]
+    gl_sym = np.full((16, 24, 3), 0.005, dtype=np.float64)
+    gl_sym[np.arange(16)[:, None], np.arange(24)[None, :], genotypes] = 0.99
+    obs_sym = np.ones((16, 24), dtype=bool)
+    iv = np.full(23, 0.0005, dtype=np.float64)
+    br = 0.002
+    r_orig = discover_block(builders.block_evidence(gl_sym, obs_sym), config, outlier_rate=0.0, bin_reset=br, intervals=iv)
+    r_swap = discover_block(
+        builders.block_evidence(np.ascontiguousarray(gl_sym[..., ::-1]), obs_sym),
+        config,
+        outlier_rate=0.0,
+        bin_reset=br,
+        intervals=iv,
+    )
+    r_mirror = discover_block(
+        builders.block_evidence(np.ascontiguousarray(gl_sym[:, ::-1, :]), np.ascontiguousarray(obs_sym[:, ::-1])),
+        config,
+        outlier_rate=0.0,
+        bin_reset=br,
+        intervals=iv[::-1],
+    )
+    assert r_orig is not None and r_swap is not None and r_mirror is not None
+    assert r_swap.copies == r_orig.copies and r_mirror.copies == r_orig.copies
+    # Computed fractional unknown-copy sums under swapped/mirrored inputs; 1e-9 / 1e-10 is far above ULP drift.
+    assert_allclose(r_swap.unknown_copies, r_orig.unknown_copies, rtol=1e-9, atol=1e-10)
+    assert_allclose(r_mirror.unknown_copies, r_orig.unknown_copies, rtol=1e-9, atol=1e-10)
+
+    # Legacy schema=3 rejection on both BlockAdapter.decode and Reader.copy_mass().
+    legacy_payload = dict(to_payload(DiscoveryBlockResult(block=0, kind="uninformative", result=None)), schema=3)
+    with pytest.raises(InputError, match="schema 3"):
+        adapter.decode(legacy_payload)
+    file_legacy = CheckpointFile(tmp_path / "legacy_s3.ckpt", name="c1", kind="contig")
+    tasks.publish_plan(file_legacy, ids[records.PLAN], np.array([[0, length], [length, 2 * length]], dtype=np.int64))
+    publish(file_legacy, records.block_key(0), ids[records.block_key(0)], legacy_payload)
+    publish(file_legacy, records.block_key(1), ids[records.block_key(1)], legacy_payload)
+    with pytest.raises(InputError, match="schema 3"):
+        records.Reader(file_legacy, ids, "copy_mass", 2).copy_mass()

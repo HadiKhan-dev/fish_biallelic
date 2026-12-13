@@ -28,6 +28,7 @@ statistics, and untouched copies compare exact (annotated with their constructio
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import itertools
 import math
@@ -36,16 +37,25 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
+from scipy.stats import f as f_dist
 
 from haplotype_reconstruction.contracts.likelihoods import CodedLikelihoods
 from haplotype_reconstruction.contracts.observations import PairArray
-from haplotype_reconstruction.contracts.refit import ComponentRefit, FounderRefit, SiteMiss
-from haplotype_reconstruction.core.errors import InvariantError
+from haplotype_reconstruction.contracts.refit import (
+    MOVE_SOURCE_NAMES,
+    ComponentRefit,
+    FounderRefit,
+    RefitMoveSource,
+    SiteMiss,
+)
+from haplotype_reconstruction.core.errors import InputError, InvariantError
 from haplotype_reconstruction.core.kernels import bounded_team, install_signature_guard
 from haplotype_reconstruction.engine.graph import TaskKey
 from haplotype_reconstruction.science.evidence.likelihoods import likelihoods_by_sample
 from haplotype_reconstruction.science.phase.release_kernels import site_posteriors as ref_site_posteriors
+from haplotype_reconstruction.science.refit import run as refit_run
 from haplotype_reconstruction.science.refit import yield_loss as refit_yl
+from haplotype_reconstruction.science.refit.refit import AcceptancePriors
 from haplotype_reconstruction.science.refit.parameters import (
     REFIT_TIE_QUANTUM,
     RefitParameters,
@@ -78,6 +88,7 @@ from haplotype_reconstruction.stages.graph import stage_kernel_modules
 from haplotype_reconstruction.stages.refit import records as refit_records
 from haplotype_reconstruction.store.container import CheckpointFile
 from haplotype_reconstruction.store.identity import code_dependency_identity
+from haplotype_reconstruction.store.protocol import resume as resume_record
 
 pytestmark = pytest.mark.method_unit("fr10")
 
@@ -1382,3 +1393,651 @@ def test_yield_kernels_compile_only_declared_overloads():
         compiled = {tuple(sig) for sig in kern.signatures}
         assert compiled, f"{kern.kernel_declaration.function} was not exercised"
         assert compiled <= declared, (kern.kernel_declaration.function, compiled - declared)
+
+
+def _reference_graph_rank_and_iso_pairs(K: int, pairs: list[tuple[int, int]]):
+    """Independent matrix-rank and BFS reference for unsigned incidence rank and isolated size-2 bipartite pairs."""
+    active = sorted({v for a, c in pairs for v in (a, c)})
+    if not active:
+        return 0, np.zeros(K, dtype=np.bool_)
+    idx_map = {v: i for i, v in enumerate(active)}
+    X = np.zeros((len(pairs), len(active)), dtype=np.float64)
+    adj: dict[int, set[int]] = {v: set() for v in active}
+    self_loop: set[int] = set()
+    for row, (a, c) in enumerate(pairs):
+        if a == c:
+            X[row, idx_map[a]] = 1.0
+            self_loop.add(a)
+        else:
+            X[row, idx_map[a]] = 0.5
+            X[row, idx_map[c]] = 0.5
+            adj[a].add(c)
+            adj[c].add(a)
+    rank = int(np.linalg.matrix_rank(X))
+
+    color: dict[int, int] = {}
+    iso_pair = np.zeros(K, dtype=np.bool_)
+    for v in active:
+        if v in color:
+            continue
+        comp: list[int] = []
+        is_bip = True
+        color[v] = 0
+        q = deque([v])
+        while q:
+            u = q.popleft()
+            comp.append(u)
+            if u in self_loop:
+                is_bip = False
+            for w in adj[u]:
+                if w not in color:
+                    color[w] = 1 - color[u]
+                    q.append(w)
+                elif color[w] == color[u]:
+                    is_bip = False
+        if is_bip and len(comp) == 2:
+            for u in comp:
+                iso_pair[u] = True
+    return rank, iso_pair
+
+
+def test_c11_parity_dsu_rank_matches_matrix_rank_across_120_random_graphs():
+    """C11: Parity-DSU rank df and iso_bip_pair match np.linalg.matrix_rank and BFS across 120+
+    random and structured carrier graphs spanning K = 2..30."""
+    rng = np.random.default_rng(44120)
+    cases: list[tuple[int, list[tuple[int, int]]]] = [
+        # Structured corner graphs: isolated size-2 pairs, K_{2,2}, odd cycles, self-loops, mixtures.
+        (4, [(0, 1)] * 10 + [(2, 3)] * 10),
+        (4, [(0, 2)] * 5 + [(0, 3)] * 5 + [(1, 2)] * 5 + [(1, 3)] * 5),
+        (3, [(0, 1)] * 4 + [(1, 2)] * 4 + [(2, 0)] * 4),
+        (5, [(0, 1)] * 4 + [(1, 2)] * 4 + [(2, 3)] * 4 + [(3, 4)] * 4 + [(4, 0)] * 4),
+        (6, [(0, 1)] * 6 + [(2, 3)] * 6 + [(3, 4)] * 6 + [(4, 5)] * 6 + [(5, 2)] * 6),
+        (6, [(0, 1)] * 6 + [(2, 2)] * 4 + [(2, 3)] * 4 + [(4, 5)] * 6),
+        (2, [(0, 1)] * 12),
+        (2, [(0, 0)] * 6 + [(1, 1)] * 6),
+        (30, [(2 * i, 2 * i + 1) for i in range(15) for _ in range(4)]),
+    ]
+    # Add 120 random graphs spanning K = 2..30 (trees, bipartite, general, disconnected, uncarried founders).
+    for t in range(120):
+        K = int(rng.integers(2, 31))
+        mode = t % 4
+        n_edges = int(rng.integers(max(3, K), max(6, 3 * K + 10)))
+        pairs: list[tuple[int, int]] = []
+        if mode == 0:
+            # Pure random bipartite graph over random active subset
+            part = rng.integers(0, 2, size=K)
+            left = np.flatnonzero(part == 0)
+            right = np.flatnonzero(part == 1)
+            if len(left) == 0 or len(right) == 0:
+                left, right = np.array([0]), np.array([1])
+            for _ in range(n_edges):
+                a = int(rng.choice(left))
+                c = int(rng.choice(right))
+                pairs.append((a, c) if rng.random() < 0.5 else (c, a))
+        elif mode == 1:
+            # Sparse random graph (mix of trees, isolated pairs, cycles, uncarried vertices)
+            active_k = int(rng.integers(2, K + 1))
+            verts = rng.choice(K, size=active_k, replace=False)
+            n_distinct = int(rng.integers(1, max(2, active_k + 2)))
+            edge_pool = [(int(rng.choice(verts)), int(rng.choice(verts))) for _ in range(n_distinct)]
+            for _ in range(n_edges):
+                pairs.append(edge_pool[int(rng.integers(0, len(edge_pool)))])
+        elif mode == 2:
+            # Disjoint union of isolated pairs + small odd/even cycles
+            v_perm = rng.permutation(K).tolist()
+            pos = 0
+            edge_pool = []
+            while pos + 1 < K:
+                sz = int(rng.choice([2, 3, 4]))
+                if pos + sz > K:
+                    sz = 2
+                block = v_perm[pos : pos + sz]
+                pos += sz
+                if sz == 2:
+                    edge_pool.append((block[0], block[1]))
+                else:
+                    for i in range(sz):
+                        edge_pool.append((block[i], block[(i + 1) % sz]))
+            for _ in range(n_edges):
+                pairs.append(edge_pool[int(rng.integers(0, len(edge_pool)))])
+        else:
+            # Dense random graph including self-loops
+            for _ in range(n_edges):
+                pairs.append((int(rng.integers(0, K)), int(rng.integers(0, K))))
+        cases.append((K, pairs))
+
+    for K, pairs in cases:
+        n_samples = len(pairs)
+        x0 = np.array([[a] for a, _ in pairs], dtype=np.int64)
+        x1 = np.array([[c] for _, c in pairs], dtype=np.int64)
+        W_O = rng.integers(2, 18, size=(n_samples, 1)).astype(np.float64)
+        mu = np.ones(n_samples, dtype=np.float64)
+        W_C = np.array([10.0], dtype=np.float64)
+        site_bin = np.array([0], dtype=np.int64)
+        excluded = np.zeros(n_samples, dtype=np.bool_)
+
+        _rho, _fs, df1, df2, _phi, _exp, iso = refit_yl._founder_yield_em(
+            refit_yl._frozen(W_O, np.float64),
+            refit_yl._frozen(mu, np.float64),
+            refit_yl._frozen(W_C, np.float64),
+            refit_yl._frozen(x0, np.int64),
+            refit_yl._frozen(x1, np.int64),
+            refit_yl._frozen(site_bin, np.int64),
+            refit_yl._frozen(excluded, np.bool_),
+            K,
+            4,
+            1.0,
+        )
+        expected_rank, expected_iso = _reference_graph_rank_and_iso_pairs(K, pairs)
+        assert_array_equal(iso[:, 0], expected_iso)
+        if expected_rank >= 2 and n_samples > expected_rank:
+            assert int(df1[0]) == expected_rank - 1
+            assert int(df2[0]) == n_samples - expected_rank
+        else:
+            assert int(df1[0]) == 0 and int(df2[0]) == 0
+
+
+def test_c11_astra_isolated_pair_fixture_and_k22_paired_controls():
+    """C11: Astra's 80-sample (0,1)/(2,3) fixture yields exact df=(1, 78), p=1.3638e-4, and pins
+    isolated size-2 bipartite pairs to rho_loss=1.0 (active_sites==[]); pure F1 K_{2,2} retains
+    partial-loss detection (r0=0.15) and remains safe under 4x duplication ([1,4,1,1])."""
+    # 1. Astra's 80-sample (0,1)/(2,3) fixture: 40 samples (0,1) depth 4, 40 samples (2,3) depth 6.
+    N, K = 80, 4
+    x0 = np.array([[0]] * 40 + [[2]] * 40, dtype=np.int64)
+    x1 = np.array([[1]] * 40 + [[3]] * 40, dtype=np.int64)
+    counts = np.zeros((N, 1, 2), dtype=np.int32)
+    counts[:40, 0, :] = [2, 2]  # DP = 4
+    counts[40:, 0, :] = [3, 3]  # DP = 6
+    positions = np.array([1000], dtype=np.int64)
+    bin_edges = np.array([1000, 1001], dtype=np.int64)
+    excluded = np.zeros(N, dtype=np.bool_)
+    mu = np.ones(N, dtype=np.float64)
+    site_dp = np.array([40 * 4 + 40 * 6], dtype=np.int64)
+    denom = float(N)
+
+    W_O = np.array([[4.0]] * 40 + [[6.0]] * 40, dtype=np.float64)
+    W_C = np.array([5.0], dtype=np.float64)
+    _rho, f_stat, df1, df2, phi, _exp, iso = refit_yl._founder_yield_em(
+        refit_yl._frozen(W_O, np.float64),
+        refit_yl._frozen(mu, np.float64),
+        refit_yl._frozen(W_C, np.float64),
+        refit_yl._frozen(x0, np.int64),
+        refit_yl._frozen(x1, np.int64),
+        refit_yl._frozen(np.array([0], dtype=np.int64), np.int64),
+        refit_yl._frozen(excluded, np.bool_),
+        K,
+        YIELD_EM_ITERS,
+        YIELD_PRIOR_ALPHA,
+    )
+    assert int(df1[0]) == 1 and int(df2[0]) == 78
+    assert_array_equal(iso[:, 0], np.ones(K, dtype=np.bool_))
+    expected_dev = 2.0 * (40.0 * (4.0 * math.log(4.0 / 5.0) + 1.0) + 40.0 * (6.0 * math.log(6.0 / 5.0) - 1.0))
+    expected_p = float(f_dist.sf(expected_dev, 1, 78))
+    assert_allclose(f_stat[0], expected_dev, rtol=RTOL, atol=ATOL)
+    assert_allclose(phi[0], 1.0, rtol=RTOL, atol=ATOL)
+
+    est_astra = estimate_component_yields(
+        counts, np.array([0], dtype=np.int64), positions, x0, x1, bin_edges, excluded, K, mu, site_dp, denom,
+        windows_bp=(0,),
+    )
+    assert_allclose(est_astra.pval[0], expected_p, rtol=RTOL, atol=ATOL)
+    assert abs(est_astra.pval[0] - 1.3638e-4) < 1e-7
+    # Isolated size-2 bipartite pairs pin rho_loss to 1.0, so active_sites is empty!
+    assert len(est_astra.active_sites) == 0
+    assert est_astra.rho_loss.shape == (K, 0)
+
+    # 2. Pure F1 K_{2,2} paired controls: partial loss [0.15, 1, 1, 1] vs 4x duplication [1, 4, 1, 1].
+    # Use a 260-site contig with the 40-site structural event in [100, 140) so sample mean depth mu reflects
+    # the intact baseline rather than being dragged down by a large fraction of the contig.
+    rng = np.random.default_rng(44121)
+    n_sites = 260
+    pos_f1 = np.arange(1, n_sites + 1, dtype=np.int64) * 50
+    edges_f1 = np.array([pos_f1[0], pos_f1[-1] + 1], dtype=np.int64)
+    pairs_f1 = [(0, 2)] * 20 + [(0, 3)] * 20 + [(1, 2)] * 20 + [(1, 3)] * 20
+    x0_f1 = np.array([[a] for a, _ in pairs_f1], dtype=np.int64)
+    x1_f1 = np.array([[c] for _, c in pairs_f1], dtype=np.int64)
+    truth_f1 = rng.integers(0, 2, size=(4, n_sites), dtype=np.int8)
+    truth_f1[0, :] = 1 - truth_f1[2, :]
+
+    for label, rvec in (("partial_loss", (0.15, 1.0, 1.0, 1.0)), ("dup_4x", (1.0, 4.0, 1.0, 1.0))):
+        ym = np.ones((4, n_sites), dtype=np.float64)
+        for f_idx in range(4):
+            ym[f_idx, 100:140] = rvec[f_idx]
+        a0 = truth_f1[x0_f1[:, 0]]
+        a1 = truth_f1[x1_f1[:, 0]]
+        r0 = ym[x0_f1[:, 0]]
+        r1 = ym[x1_f1[:, 0]]
+        dp = rng.poisson(12.0 * 0.5 * (r0 + r1)).astype(np.int32)
+        w_alt = np.where(a0 == a1, a0.astype(np.float64), np.where(a0 == 1, r0 / (r0 + r1), r1 / (r0 + r1)))
+        alt = rng.binomial(dp, w_alt * 0.99 + 0.005).astype(np.int32)
+        cnt_f1 = np.ascontiguousarray(np.stack([dp - alt, alt], axis=-1), dtype=np.int32)
+        mu_f1, sdp_f1, den_f1 = contig_depth_profile(cnt_f1, excluded)
+
+        # Verify exact K_{2,2} rank df = (2, 77) and iso_bip_pair == False!
+        W_O_f1, W_C_f1 = refit_yl._windowed_dp_from_counts(
+            refit_yl._frozen(cnt_f1, np.int32),
+            refit_yl._frozen(np.arange(n_sites, dtype=np.int64), np.int64),
+            refit_yl._frozen(sdp_f1, np.int64),
+            float(den_f1),
+            refit_yl._frozen(pos_f1, np.int64),
+            150,
+        )
+        _r, _fs, d1, d2, _ph, _ex, iso_f1 = refit_yl._founder_yield_em(
+            refit_yl._frozen(W_O_f1, np.float64),
+            refit_yl._frozen(mu_f1, np.float64),
+            refit_yl._frozen(W_C_f1, np.float64),
+            refit_yl._frozen(x0_f1, np.int64),
+            refit_yl._frozen(x1_f1, np.int64),
+            refit_yl._frozen(np.zeros(n_sites, dtype=np.int64), np.int64),
+            refit_yl._frozen(excluded, np.bool_),
+            4,
+            YIELD_EM_ITERS,
+            YIELD_PRIOR_ALPHA,
+        )
+        assert_array_equal(d1, np.full(n_sites, 2, dtype=np.int32))
+        assert_array_equal(d2, np.full(n_sites, 77, dtype=np.int32))
+        assert not np.any(iso_f1)
+
+        est_f1 = estimate_component_yields(
+            cnt_f1, np.arange(n_sites, dtype=np.int64), pos_f1, x0_f1, x1_f1, edges_f1,
+            excluded, 4, mu_f1, sdp_f1, den_f1,
+        )
+        hits = (est_f1.active_sites >= 105) & (est_f1.active_sites < 135)
+        assert int(np.count_nonzero(hits)) >= 25
+        # Intact founders 1..3 remain above YIELD_LOSS_THRESHOLD under both partial loss and 4x duplication.
+        assert float(np.median(est_f1.rho_loss[1:, hits])) >= YIELD_LOSS_THRESHOLD
+
+        labels_f1 = np.stack([np.repeat(x0_f1, n_sites, axis=1), np.repeat(x1_f1, n_sites, axis=1)], axis=1).astype(np.int16)
+        act_cols = est_f1.active_sites[hits]
+        if label == "partial_loss":
+            # Founder 0 is detected as depressed; wrong primary alleles on founder 0 are rescued/withheld.
+            assert float(np.median(est_f1.rho_loss[0, hits])) < YIELD_LOSS_THRESHOLD
+            base_wrong = truth_f1.copy()
+            base_wrong[0, 105:135] = 1 - truth_f1[0, 105:135]
+            rel_pl, _ = refit_yield_loss(
+                base_wrong, base_wrong, base_wrong, labels_f1, np.ones((N, n_sites)), cnt_f1.sum(2) > 0,
+                cnt_f1, np.arange(n_sites, dtype=np.int64), np.full((N, n_sites, 2), 0.25),
+                est_f1.active_sites, est_f1.rho_loss, np.full(N, 0.005), np.full(N, 0.5),
+                0.0, 0.01, 0.0, 2,
+            )
+            still_wrong = int(np.count_nonzero((rel_pl[0, act_cols] >= 0) & (rel_pl[0, act_cols] != truth_f1[0, act_cols])))
+            assert still_wrong < len(act_cols) // 4
+            assert_array_equal(rel_pl[1:, :], base_wrong[1:, :])
+        else:
+            # 4x duplication control: intact founder alleles suffer zero false flips on any founder!
+            rel_dup, _ = refit_yield_loss(
+                truth_f1, truth_f1, truth_f1, labels_f1, np.ones((N, n_sites)), cnt_f1.sum(2) > 0,
+                cnt_f1, np.arange(n_sites, dtype=np.int64), np.full((N, n_sites, 2), 0.25),
+                est_f1.active_sites, est_f1.rho_loss, np.full(N, 0.005), np.full(N, 0.5),
+                0.0, 0.01, 0.0, 2,
+            )
+            wrong_dup = int(np.count_nonzero((rel_dup[:, act_cols] >= 0) & (rel_dup[:, act_cols] != truth_f1[:, act_cols])))
+            assert wrong_dup == 0
+            assert_array_equal(rel_dup[1:, :], truth_f1[1:, :])
+
+
+def test_c11_swap_founder_permutation_and_sample_reordering_invariance():
+    """C11: Parity-DSU df, iso_bip_pair, and isolated-pair pinning are invariant under 0/1 swap,
+    founder permutation, and sample reordering on a mixed isolated-pair + odd-cycle graph."""
+    rng = np.random.default_rng(44122)
+    K, n_sites = 5, 240
+    # Founders (0, 1) form an isolated bipartite pair; founders (2, 3, 4) form an odd-cycle triangle with founder 2 deleted.
+    pairs = [(0, 1)] * 16 + [(2, 3)] * 16 + [(3, 4)] * 16 + [(4, 2)] * 16
+    N = len(pairs)
+    x0 = np.array([[a] for a, _ in pairs], dtype=np.int64)
+    x1 = np.array([[c] for _, c in pairs], dtype=np.int64)
+    positions = np.arange(1, n_sites + 1, dtype=np.int64) * 50
+    bin_edges = np.array([positions[0], positions[-1] + 1], dtype=np.int64)
+    excluded = np.zeros(N, dtype=np.bool_)
+    sidx = np.arange(n_sites, dtype=np.int64)
+
+    ym = np.ones((K, n_sites), dtype=np.float64)
+    ym[0, 80:160] = 0.2  # inside isolated pair (0,1) -> MUST stay pinned to 1.0!
+    ym[2, 80:160] = 0.05  # inside non-bipartite triangle (2,3,4) -> MUST be detected!
+    dp = rng.poisson(12.0 * 0.5 * (ym[x0[:, 0]] + ym[x1[:, 0]])).astype(np.int32)
+    alt = rng.binomial(dp, 0.4).astype(np.int32)
+    counts = np.ascontiguousarray(np.stack([dp - alt, alt], axis=-1), dtype=np.int32)
+
+    mu, sdp, den = contig_depth_profile(counts, excluded)
+    est = estimate_component_yields(counts, sidx, positions, x0, x1, bin_edges, excluded, K, mu, sdp, den)
+    interior = (est.active_sites >= 105) & (est.active_sites < 135)
+    assert int(np.count_nonzero(interior)) >= 25
+    # Exact 1.0 by construction: isolated bipartite pair (0, 1) is pinned to 1.0 everywhere.
+    assert_array_equal(est.rho_loss[0], np.ones(len(est.active_sites)))
+    assert_array_equal(est.rho_loss[1], np.ones(len(est.active_sites)))
+    # Non-bipartite triangle founder 2 is clearly depressed (<< YIELD_LOSS_THRESHOLD) while intact 3, 4 stay > 0.85.
+    assert float(np.median(est.rho_loss[2, interior])) < 0.45
+    assert float(np.median(est.rho_loss[3:, interior])) > 0.85
+
+    # 1. Exact bit identity under 0/1 REF/ALT swap.
+    mu_s, sdp_s, den_s = contig_depth_profile(counts[..., ::-1].copy(), excluded)
+    est_s = estimate_component_yields(counts[..., ::-1].copy(), sidx, positions, x0, x1, bin_edges, excluded, K, mu_s, sdp_s, den_s)
+    assert_array_equal(est_s.active_sites, est.active_sites)
+    assert_array_equal(est_s.rho_loss, est.rho_loss)
+    assert_array_equal(est_s.pval, est.pval)
+    assert_array_equal(est_s.f_stat, est.f_stat)
+
+    # 2. Founder permutation invariance.
+    f_perm = np.array([3, 0, 4, 2, 1], dtype=np.int64)
+    f_inv = np.argsort(f_perm)
+    est_fp = estimate_component_yields(
+        counts, sidx, positions, f_inv[x0], f_inv[x1], bin_edges, excluded, K, mu, sdp, den
+    )
+    assert_array_equal(est_fp.active_sites, est.active_sites)
+    assert_allclose(est_fp.rho_loss[f_inv], est.rho_loss, rtol=RTOL, atol=ATOL)
+    assert_allclose(est_fp.pval, est.pval, rtol=RTOL, atol=ATOL)
+    assert_allclose(est_fp.f_stat, est.f_stat, rtol=RTOL, atol=ATOL)
+
+    # 3. Sample reordering invariance.
+    s_perm = rng.permutation(N)
+    mu_sp, sdp_sp, den_sp = contig_depth_profile(counts[s_perm], excluded[s_perm])
+    est_sp = estimate_component_yields(
+        counts[s_perm], sidx, positions, x0[s_perm], x1[s_perm], bin_edges, excluded[s_perm], K, mu_sp, sdp_sp, den_sp
+    )
+    assert_array_equal(est_sp.active_sites, est.active_sites)
+    assert_allclose(est_sp.rho_loss, est.rho_loss, rtol=RTOL, atol=ATOL)
+    assert_allclose(est_sp.pval, est.pval, rtol=RTOL, atol=ATOL)
+    assert_allclose(est_sp.f_stat, est.f_stat, rtol=RTOL, atol=ATOL)
+
+
+def test_c11_inactive_founder_cannot_bridge_active_bipartite_pairs():
+    """C11 regression: ultra-low-exposure samples (1e-12 < e <= 1e-9) touching an inactive founder
+    (H[f] <= 1e-9) must never bridge two active isolated size-2 bipartite pairs in the Parity-DSU."""
+    K = 5
+    # 40 samples (0,1) depth 4, 40 samples (2,3) depth 6, plus 2 tiny-exposure bridge samples (0,4) and (2,4)
+    # whose founder 4 accumulates H[4] = 1e-10 <= 1e-9 (inactive in EM!).
+    x0 = np.array([[0]] * 40 + [[2]] * 40 + [[0], [2]], dtype=np.int64)
+    x1 = np.array([[1]] * 40 + [[3]] * 40 + [[4], [4]], dtype=np.int64)
+    N = len(x0)
+    mu = np.ones(N, dtype=np.float64)
+    mu[80:] = 2e-11  # e = mu * W_C = 1e-10 in (1e-12, 1e-9], so H[4] = 2 * 0.5 * 1e-10 = 1e-10 <= 1e-9
+    W_O = np.array([[4.0]] * 40 + [[6.0]] * 40 + [[0.0], [0.0]], dtype=np.float64)
+    W_C = np.array([5.0], dtype=np.float64)
+    excluded = np.zeros(N, dtype=np.bool_)
+
+    _rho, _fs, df1, df2, _phi, exp_hap, iso = refit_yl._founder_yield_em(
+        refit_yl._frozen(W_O, np.float64),
+        refit_yl._frozen(mu, np.float64),
+        refit_yl._frozen(W_C, np.float64),
+        refit_yl._frozen(x0, np.int64),
+        refit_yl._frozen(x1, np.int64),
+        refit_yl._frozen(np.array([0], dtype=np.int64), np.int64),
+        refit_yl._frozen(excluded, np.bool_),
+        K,
+        YIELD_EM_ITERS,
+        YIELD_PRIOR_ALPHA,
+    )
+    assert exp_hap[4, 0] <= 1e-9 and np.all(exp_hap[:4, 0] > 1e-9)
+    # Inactive founder 4 must NOT merge {0,1} and {2,3}: rank stays 2 (df1=1, df2=82-2=80) and iso stays True!
+    assert int(df1[0]) == 1
+    assert int(df2[0]) == N - 2
+    assert_array_equal(iso[:, 0], [True, True, True, True, False])
+
+    # End-to-end estimate_component_yields still pins both isolated pairs to rho_loss == 1.0 (active_sites == []).
+    counts = np.zeros((N, 1, 2), dtype=np.int32)
+    counts[:40, 0, :] = [2, 2]
+    counts[40:80, 0, :] = [3, 3]
+    site_dp = np.array([40 * 4 + 40 * 6], dtype=np.int64)
+    denom = float(mu.sum())
+    est = estimate_component_yields(
+        counts, np.array([0], dtype=np.int64), np.array([1000], dtype=np.int64),
+        x0, x1, np.array([1000, 1001], dtype=np.int64), excluded, K, mu, site_dp, denom, windows_bp=(0,),
+    )
+    assert len(est.active_sites) == 0
+    expected_dev = 2.0 * (40.0 * (4.0 * math.log(4.0 / 5.0) + 1.0) + 40.0 * (6.0 * math.log(6.0 / 5.0) - 1.0))
+    assert_allclose(est.pval[0], float(f_dist.sf(expected_dev, 1, N - 2)), rtol=RTOL, atol=ATOL)
+
+
+def test_c14b_all_five_move_regimes_provenance_and_summary(monkeypatch):
+    """C14b: refit_chromosome and summary accurately track all 5 move regimes (PRIMARY, YIELD_ONLY,
+    PRIMARY_OVERRIDDEN_BY_YIELD, yield_reversed, withheld/unchanged) with NaN yield gains and
+    primary-only median_changed_gain_nats."""
+    assert MOVE_SOURCE_NAMES == ("primary", "yield_only", "primary_overridden_by_yield")
+    for member in RefitMoveSource:
+        assert MOVE_SOURCE_NAMES[int(member)] == member.name.lower()
+
+    N, K, L = 8, 2, 6
+    positions = np.arange(1, L + 1, dtype=np.int64) * 100
+    bin_edges = np.array([positions[0], positions[-1] + 1], dtype=np.int64)
+    base_rel = np.array([[0, 0, 0, 0, 0, 1], [1, 1, 1, 1, 1, 0]], dtype=np.int8)
+    counts = np.full((N, L, 2), 6, dtype=np.int32)
+    gl = np.full((N, L, 3), 1.0 / 3.0, dtype=np.float32)
+    observed = np.ones((N, L), dtype=np.bool_)
+    excluded = np.zeros(N, dtype=np.bool_)
+    laws = np.full((N, L, 2), 0.25, dtype=np.float64)
+    paths = np.zeros((N, 2, 1), dtype=np.int64)
+    paths[:, 1, 0] = 1
+    pair_states = np.zeros((N, 1, 1, 2), dtype=np.uint8)
+    pair_states[:, 0, 0, 1] = 1
+    pair_masses = np.ones((N, 1, 1), dtype=np.float32)
+
+    @dataclass(frozen=True)
+    class _Panel:
+        released: np.ndarray
+        inference: np.ndarray
+        positions: np.ndarray
+
+        def site_indices(self) -> np.ndarray:
+            return np.arange(L, dtype=np.int64)
+
+    panel = _Panel(released=base_rel.copy(), inference=base_rel.copy(), positions=positions)
+    comp = SimpleNamespace(
+        panel=panel,
+        labels=paths,
+        paths=paths,
+        states=SimpleNamespace(
+            n_states=K + 1, classes=((0,), (1,)), anchored=np.ones(K, dtype=np.bool_),
+            positions=positions, site_indices=np.arange(L, dtype=np.int64),
+        ),
+        bins=SimpleNamespace(n_bins=1, edges=bin_edges, starts=np.array([0]), window_index=np.array([0])),
+        eligible=np.ones(N, dtype=np.bool_),
+        pair_states=pair_states,
+        pair_masses=pair_masses,
+        genotype_laws=None,
+        transitions=SimpleNamespace(site_correlation=0.0),
+    )
+    sample_ids = tuple(f"s{i}" for i in range(N))
+    painting = SimpleNamespace(
+        contig="chrT", sample_ids=sample_ids, components=(comp,), robustness_epsilon=0.01, allele_misread=0.0,
+        parameters=SimpleNamespace(read_classes=2, emission_log_floor=1e-12),
+    )
+    ev = SimpleNamespace(
+        contig="chrT", sample_ids=sample_ids, positions=positions, likelihoods=gl, observed=observed,
+        loo_frequencies=laws, founder_excluded=excluded, counts=counts, n_sites=L, founder_view=lambda: ev,
+    )
+    read_model = SimpleNamespace(
+        error_and_heterozygote=lambda: (np.full(N, 0.005), np.full(N, 0.5)),
+        heterozygote_inverse_concentration=0.0,
+    )
+    priors = AcceptancePriors(
+        classes=(-1, 0, 0, 1, 1, 1, 1),
+        cells=np.full(7, 100, dtype=np.int64),
+        positive=np.full(7, 5, dtype=np.int64),
+        coefficient=np.array([np.nan, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05]),
+        penalty=np.array([np.inf, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0]),
+        bound=np.zeros(7, dtype=np.bool_),
+        floor=0.01,
+    )
+
+    def _fake_refit_alleles(*args, **kwargs):
+        # Regimes on row 0:
+        # site 0: PRIMARY (0 -> 1, gain=12.5)
+        # site 1: YIELD_ONLY (stays 0 in primary, gain=0.0; FR10 changes 0 -> -1)
+        # site 2: PRIMARY_OVERRIDDEN_BY_YIELD (0 -> 1, gain=9.0; FR10 changes 1 -> -1)
+        # site 3: yield_reversed (0 -> 1, gain=8.0; FR10 flips back 1 -> 0 == panel.released)
+        # site 4: withheld_unidentified / unchanged (cell_class=0 -> published=-1, refit_calls=0, FR10 keeps -1)
+        # site 5: PRIMARY (1 -> 0, gain=16.5)
+        calls = base_rel.copy()
+        calls[0, 0] = 1
+        calls[0, 2] = 1
+        calls[0, 3] = 1
+        calls[0, 5] = 0
+        gains = np.zeros((K, L), dtype=np.float64)
+        gains[0, 0] = 12.5
+        gains[0, 2] = 9.0
+        gains[0, 3] = 8.0
+        gains[0, 5] = 16.5
+        guard = np.array([False, True, False, False, False, False], dtype=np.bool_)
+        cclass = np.full((K, L), 2, dtype=np.int8)
+        cclass[0, 4] = 0  # single-carrier -> withheld by withhold_unidentified
+        residual = np.zeros((3, L), dtype=np.int64)
+        return calls, gains, guard, cclass, residual
+
+    def _fake_estimate_yields(*args, **kwargs):
+        return refit_yl.ComponentYieldEstimate(
+            active_sites=np.array([1, 2, 3, 4], dtype=np.int64),
+            rho_loss=np.array([[0.2, 0.2, 0.2, 0.2], [1.0, 1.0, 1.0, 1.0]], dtype=np.float64),
+            pval=np.ones(L, dtype=np.float64),
+            phi=np.ones(L, dtype=np.float64),
+            f_stat=np.zeros(L, dtype=np.float64),
+        )
+
+    def _fake_refit_yield_loss(published, inference, *args, **kwargs):
+        new_pub = published.copy()
+        new_inf = inference.copy()
+        new_pub[0, 1] = -1  # YIELD_ONLY (0 -> -1)
+        new_pub[0, 2] = -1  # PRIMARY_OVERRIDDEN_BY_YIELD (1 -> -1)
+        new_pub[0, 3] = 0   # yield_reversed (1 -> 0 == input panel.released)
+        # site 4 stays -1 (withheld_unidentified, unchanged by FR10)
+        new_inf[0, 1:4] = new_pub[0, 1:4]
+        return new_pub, new_inf
+
+    monkeypatch.setattr(refit_run, "refit_alleles", _fake_refit_alleles)
+    monkeypatch.setattr(refit_run, "estimate_component_yields", _fake_estimate_yields)
+    monkeypatch.setattr(refit_run, "refit_yield_loss", _fake_refit_yield_loss)
+
+    rf = refit_chromosome(painting, ev, RefitParameters(), priors=priors, read_model=read_model)
+    assert rf.schema == 2
+    assert rf.guard_sites == 1
+    (c0,) = rf.components
+    assert_array_equal(c0.changed_rows, [0, 0, 0, 0])
+    assert_array_equal(c0.changed_sites, [0, 1, 2, 5])
+    assert c0.move_source is not None and c0.move_source.dtype == np.uint8
+    assert_array_equal(
+        c0.move_source,
+        [
+            int(RefitMoveSource.PRIMARY),
+            int(RefitMoveSource.YIELD_ONLY),
+            int(RefitMoveSource.PRIMARY_OVERRIDDEN_BY_YIELD),
+            int(RefitMoveSource.PRIMARY),
+        ],
+    )
+    assert_allclose(c0.gain_nats[[0, 3]], [12.5, 16.5], rtol=RTOL, atol=ATOL)
+    assert np.isnan(c0.gain_nats[1]) and np.isnan(c0.gain_nats[2])
+    assert c0.yield_reversed_alleles == 1
+    assert c0.released[0, 4] == -1  # withheld_unidentified preserved
+
+    s = summary(rf)
+    assert s.changed_alleles == 4
+    assert s.yield_changed_alleles == 2
+    assert s.yield_reversed_alleles == 1
+    assert s.guard_sites == 1
+    assert s.median_changed_gain_nats is not None
+    assert_allclose(s.median_changed_gain_nats, 14.5, rtol=RTOL, atol=ATOL)
+
+    # Yield-only contig (zero primary moves): median_changed_gain_nats must be None (never NaN or 0.0)!
+    comp_yo = ComponentRefit(
+        released=np.array([[-1, 1]], dtype=np.int8),
+        inference=np.array([[-1, 1]], dtype=np.int8),
+        changed_rows=np.array([0], dtype=np.int64),
+        changed_sites=np.array([0], dtype=np.int64),
+        gain_nats=np.array([np.nan], dtype=np.float64),
+        filled=np.array([False]),
+        move_source=np.array([int(RefitMoveSource.YIELD_ONLY)], dtype=np.uint8),
+        yield_reversed_alleles=2,
+    )
+    s_yo = summary(FounderRefit(contig="chrYO", sample_ids=sample_ids, components=(comp_yo,), excluded_samples=()))
+    assert s_yo.changed_alleles == 1
+    assert s_yo.yield_changed_alleles == 1
+    assert s_yo.yield_reversed_alleles == 2
+    assert s_yo.median_changed_gain_nats is None
+
+
+def test_c14b_schema_7_round_trip_schema_6_rejection_and_validation_errors(tmp_path):
+    """C14b: SCHEMA=7 and FounderRefit.schema=2 round-trip move_source/NaN gains/yield_reversed_alleles,
+    reject schema=6 and malformed payloads, and keep legacy component key normalization."""
+    assert refit_records.SCHEMA == 7
+    assert FounderRefit.schema == 2
+
+    names = ("s0", "s1")
+    identity = refit_records.derivation(
+        RefitParameters(),
+        contig="c1", sample_ids=names, painting_identity="p", evidence_identity="e",
+        payload_identity="pl", priors_identity="pr", miss_identity="m",
+    )
+    comp = ComponentRefit(
+        released=np.array([[1, -1, -1, 0], [0, 1, 0, 1]], dtype=np.int8),
+        inference=np.array([[1, -1, -1, 0], [0, 1, 0, 1]], dtype=np.int8),
+        changed_rows=np.array([0, 0, 0], dtype=np.int64),
+        changed_sites=np.array([0, 1, 2], dtype=np.int64),
+        gain_nats=np.array([11.0, np.nan, np.nan], dtype=np.float64),
+        filled=np.array([False, False, False]),
+        yield_sites=np.array([1, 2], dtype=np.int64),
+        yield_rho=np.array([[0.15, 0.25], [1.0, 1.0]], dtype=np.float64),
+        move_source=np.array(
+            [
+                int(RefitMoveSource.PRIMARY),
+                int(RefitMoveSource.YIELD_ONLY),
+                int(RefitMoveSource.PRIMARY_OVERRIDDEN_BY_YIELD),
+            ],
+            dtype=np.uint8,
+        ),
+        yield_reversed_alleles=3,
+    )
+    rf = FounderRefit(contig="c1", sample_ids=names, components=(comp,), excluded_samples=(), guard_sites=2)
+    rf_sum = summary(rf)
+    ck = CheckpointFile(tmp_path / "c1_v7.ckpt", kind="contig", name="c1")
+    refit_records.write(ck, identity, rf, rf_sum)
+
+    loaded = refit_records.load(ck, identity)
+    assert loaded is not None and loaded.schema == 2
+    (lc,) = loaded.components
+    assert lc.move_source is not None
+    # Exact bit identity by construction: checkpoint write/read without arithmetic.
+    assert_array_equal(lc.move_source, comp.move_source)
+    assert lc.gain_nats[0] == 11.0
+    assert np.isnan(lc.gain_nats[1]) and np.isnan(lc.gain_nats[2])
+    assert lc.yield_reversed_alleles == 3
+
+    # Summary record round-trip via Reader.
+    sum_reader = refit_records.Reader(identity, "summary", key=refit_records.SUMMARY)
+    raw_sum = resume_record(ck, refit_records.SUMMARY, identity)
+    assert raw_sum is not None
+    dec_sum = sum_reader.decode(raw_sum.payload)
+    assert dec_sum == rf_sum
+    assert dec_sum.yield_changed_alleles == 2
+    assert dec_sum.yield_reversed_alleles == 3
+    assert dec_sum.median_changed_gain_nats == 11.0
+
+    adapter = refit_records.Adapter()
+    enc = adapter.encode(rf)
+    assert enc["schema"] == 7 and enc["refit"]["schema"] == 2
+
+    # 1. Reject schema=6 envelope and FounderRefit schema=1.
+    with pytest.raises(InputError, match="schema 6"):
+        adapter.decode({**enc, "schema": 6})
+    with pytest.raises(InputError, match="schema 1"):
+        adapter.decode({"schema": 7, "refit": {**enc["refit"], "schema": 1}})
+
+    # 2. Legacy component normalization defaults when move_source / yield_reversed_alleles are absent.
+    stripped = {
+        k: v
+        for k, v in enc["refit"]["components"][0].items()
+        if k not in ("yield_sites", "yield_rho", "move_source", "yield_reversed_alleles")
+    }
+    dec_norm = adapter.decode({"schema": 7, "refit": {**enc["refit"], "components": [stripped]}})
+    assert dec_norm.components[0].move_source is None
+    assert dec_norm.components[0].yield_reversed_alleles == 0
+
+    # 3. Validation errors: move_source wrong length, wrong ndim, wrong dtype, out-of-range code, negative yield_reversed.
+    base_c = enc["refit"]["components"][0]
+    with pytest.raises(InvariantError, match="move_source"):
+        adapter.decode({"schema": 7, "refit": {**enc["refit"], "components": [{**base_c, "move_source": np.zeros(2, dtype=np.uint8)}]}})
+    with pytest.raises(InvariantError, match="move_source"):
+        adapter.decode({"schema": 7, "refit": {**enc["refit"], "components": [{**base_c, "move_source": np.zeros((3, 1), dtype=np.uint8)}]}})
+    with pytest.raises(InvariantError, match="move_source"):
+        adapter.decode({"schema": 7, "refit": {**enc["refit"], "components": [{**base_c, "move_source": np.zeros(3, dtype=np.int64)}]}})
+    with pytest.raises(InvariantError, match="invalid code"):
+        adapter.decode({"schema": 7, "refit": {**enc["refit"], "components": [{**base_c, "move_source": np.array([0, 1, 3], dtype=np.uint8)}]}})
+    with pytest.raises(InvariantError, match="yield_reversed_alleles"):
+        adapter.decode({"schema": 7, "refit": {**enc["refit"], "components": [{**base_c, "yield_reversed_alleles": -1}]}})

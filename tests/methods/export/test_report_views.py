@@ -12,7 +12,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 from haplotype_reconstruction.contracts.evidence import InheritedSegment
 from haplotype_reconstruction.contracts.painting import TrackStatus
 from haplotype_reconstruction.contracts.phase import PhaseSummary
-from haplotype_reconstruction.contracts.refit import FounderRefit
+from haplotype_reconstruction.contracts.refit import ComponentRefit, FounderRefit, RefitMoveSource
 from haplotype_reconstruction.core.ties import TieCount, TieCounts
 from haplotype_reconstruction.engine.graph import ResultRef, TaskKey
 from haplotype_reconstruction.outputs.reports import painting, pedigree, quality, recombination, relatedness, tables, tasks, ties
@@ -165,12 +165,46 @@ def test_quality_absence_skips_both_tables_and_segments_keep_record_order(tmp_pa
 @pytest.mark.method_unit("ou17")
 def test_refit_and_phase_summary_keep_contig_order_and_missing_diagnostics(tmp_path):
     product = FounderRefit(contig="chr2", sample_ids=("a", "b"), components=(), excluded_samples=("b",))
-    other = replace(product, contig="chr1", excluded_samples=())
-    refit = tables.write_founder_refit(tmp_path, [refit_summary(product), refit_summary(other)])
+    yield_only_comp = ComponentRefit(
+        released=np.array([[-1, 1]], dtype=np.int8),
+        inference=np.array([[-1, 1]], dtype=np.int8),
+        changed_rows=np.array([0], dtype=np.int64),
+        changed_sites=np.array([0], dtype=np.int64),
+        gain_nats=np.array([np.nan], dtype=np.float64),
+        filled=np.array([False]),
+        move_source=np.array([int(RefitMoveSource.YIELD_ONLY)], dtype=np.uint8),
+        yield_reversed_alleles=2,
+    )
+    other = FounderRefit(
+        contig="chr1", sample_ids=("a", "b"), components=(yield_only_comp,), excluded_samples=(), guard_sites=3,
+    )
+    mixed_comp = ComponentRefit(
+        released=np.array([[1, -1, 0]], dtype=np.int8),
+        inference=np.array([[1, -1, 0]], dtype=np.int8),
+        changed_rows=np.array([0, 0, 0], dtype=np.int64),
+        changed_sites=np.array([0, 1, 2], dtype=np.int64),
+        gain_nats=np.array([9.0, np.nan, 14.0], dtype=np.float64),
+        filled=np.array([False, False, False]),
+        move_source=np.array(
+            [int(RefitMoveSource.PRIMARY), int(RefitMoveSource.YIELD_ONLY), int(RefitMoveSource.PRIMARY)],
+            dtype=np.uint8,
+        ),
+        yield_reversed_alleles=1,
+    )
+    mixed = FounderRefit(contig="chr3", sample_ids=("a", "b"), components=(mixed_comp,), excluded_samples=(), guard_sites=1)
+
+    refit = tables.write_founder_refit(tmp_path, [refit_summary(product), refit_summary(other), refit_summary(mixed)])
     rows = _rows(refit)
-    assert [row["contig"] for row in rows] == ["chr2", "chr1"]
-    assert [row["excluded_samples"] for row in rows] == ["1", "0"]
-    assert all(row["median_changed_gain_nats"] == "" for row in rows)
+    assert tuple(rows[0].keys()) == tables.REFIT_SUMMARY_COLUMNS
+    assert tables.REFIT_SUMMARY_COLUMNS[-3:] == ("guard_sites", "yield_changed_alleles", "yield_reversed_alleles")
+    assert [row["contig"] for row in rows] == ["chr2", "chr1", "chr3"]
+    assert [row["excluded_samples"] for row in rows] == ["1", "0", "0"]
+    assert [row["guard_sites"] for row in rows] == ["0", "3", "1"]
+    assert [row["yield_changed_alleles"] for row in rows] == ["0", "1", "1"]
+    assert [row["yield_reversed_alleles"] for row in rows] == ["0", "2", "1"]
+    assert rows[0]["median_changed_gain_nats"] == ""
+    assert rows[1]["median_changed_gain_nats"] == ""
+    assert_allclose(float(rows[2]["median_changed_gain_nats"]), 11.5, rtol=1e-9, atol=1e-10)
     assert _rows(refit.with_name("excluded_samples.csv")) == [{"contig": "chr2", "item": "0", "sample": "b"}]
 
     phase = PhaseSummary(

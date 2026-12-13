@@ -85,6 +85,32 @@ def test_stage_closures_reach_engine_and_store_modules():
         assert "haplotype_reconstruction.store.codec" in closure, stage_tasks
 
 
+def test_version_module_stays_outside_every_stage_and_release_dependency_closure():
+    from haplotype_reconstruction.stages.catalog import STAGES
+
+    roots = set()
+    for stage in STAGES.values():
+        if stage.tasks:
+            roots.add(stage.tasks)
+        if stage.records:
+            roots.add(stage.records)
+        roots.update(stage.owners)
+    roots.update(
+        (
+            "core.release",
+            "store.releases",
+            "engine.records",
+            "outputs.export.run",
+            "outputs.export.founders",
+            "outputs.export.samples",
+            "stages.inputs.vcf",
+        )
+    )
+    for root in sorted(roots):
+        closure = dependency_closure(["haplotype_reconstruction." + root])
+        assert "haplotype_reconstruction._version" not in closure, root
+
+
 def test_canonical_digest_is_order_free_and_refuses_unrepresentable_values():
     assert json_digest({"a": 1, "b": [1, 2]}) == json_digest({"b": (1, 2), "a": 1})
     assert json_digest({"a": 1}) != json_digest({"a": 1.5})

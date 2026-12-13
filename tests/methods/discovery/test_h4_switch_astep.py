@@ -478,7 +478,9 @@ def test_fractional_rle_update_and_dproc_unknown_mass():
         DiscoveryParameters(),
     )
     assert block.copies == 2 * n
-    assert block.unknown_copies == 5
+    assert isinstance(block.unknown_copies, float)
+    # Computed float64 sum of per-sample unknown fractions; 1e-9 / 1e-10 is far above ULP drift.
+    np.testing.assert_allclose(block.unknown_copies, 5.0, rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(block.unknown_mass, 0.25, **DP_TOL)
 
 

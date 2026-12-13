@@ -683,8 +683,17 @@ def test_stage_gap_refit_none_cohort_with_outlier_rate_and_zero_samples():
         redraw_rate=COPYING_RATE,
     )
     _, ex_none, _ = gap_refit_components((comp,), prepared, None, (), gmap, gap_ev_none)
-    assert ex_none["report"]["gap_refit"]["unmasked_blocks"] == 2
-    assert ex_none["report"]["gap_refit"]["recovered_blocks"] == 2
+    rep_none = ex_none["report"]["gap_refit"]
+    assert rep_none["unmasked_cells"] == 2
+    assert rep_none["unmasked_blocks"] == 2
+    assert rep_none["nondrop_passed_cells"] == 2
+    assert rep_none["nondrop_passed_blocks"] == 2
+    # outlier_rate=0.02 + allele_misread=0.005 on top of the 0.01 GL floor caps 1-carrier posteriors
+    # below posterior_threshold=0.99, so both cells pass non-dropout while releasing 0 calls.
+    assert rep_none["recovered_cells"] == 0
+    assert rep_none["recovered_blocks"] == 0
+    assert rep_none["called_alleles"] == 0
+    assert rep_none["appended_rows"] == 2
 
     # 2. N == 0 samples with a team must short-circuit cleanly and never request 0 threads.
     class _GuardedTeam:
@@ -710,8 +719,18 @@ def test_stage_gap_refit_none_cohort_with_outlier_rate_and_zero_samples():
         redraw_rate=COPYING_RATE,
     )
     out_comps, ex_zero, _ = gap_refit_components((comp,), prepared, None, (), gmap, gap_ev_zero, team=team)
-    assert ex_zero["report"]["gap_refit"]["unmasked_blocks"] == 0
-    assert ex_zero["report"]["gap_refit"]["appended_rows"] == 0
+    rep_zero = ex_zero["report"]["gap_refit"]
+    for key in (
+        "unmasked_cells",
+        "unmasked_blocks",
+        "nondrop_passed_cells",
+        "nondrop_passed_blocks",
+        "recovered_cells",
+        "recovered_blocks",
+        "called_alleles",
+        "appended_rows",
+    ):
+        assert rep_zero[key] == 0
     assert_array_equal(out_comps[0].rows, comp.rows)
     assert team.calls == []
 
@@ -1176,3 +1195,261 @@ def test_carrier_weights_silent_individual_state_underflow_regression_and_normal
     # Numba LLVM vs NumPy pairwise sum agree to ~1 ULP (observed <= 2e-16); 1e-9/1e-10 per AGENTS.md §2.6.
     assert_allclose(cav_got, ref_cav, rtol=1e-9, atol=1e-10)
     assert_array_equal(slots_got, ref_slots)
+
+
+def test_p3_gap_refit_buffer_ownership_immutability_and_readonly_views():
+    """P3: gap_refit_component reuses owned C float64 buffers in place (including search_alleles_reversed=True)
+    while never mutating borrowed buffers, read-only arrays, or array views; stages.assembly.gap_refit fills
+    float32 cohort laws directly via np.take without mutating GapEvidence."""
+    fx = _build_stretch_fixture(seed=44101, mode="single_carrier")
+    # Mark a few cells unobserved and use an asymmetric cohort law so in-place mutation vs preservation is unmistakable.
+    obs = fx["obs"].copy()
+    obs[0, 3] = False
+    gl_src = fx["gl"].copy()
+    gl_src[0, 3] = [0.80, 0.15, 0.05]
+    coh_src = np.empty_like(fx["cohort"])
+    coh_src[..., 0] = 0.40
+    coh_src[..., 1] = 0.10
+
+    for rev in (False, True):
+        # 1. Default owns=False: caller's gl and cohort remain untouched (exact copy invariant by construction).
+        gl_borrow = gl_src.copy()
+        coh_borrow = coh_src.copy()
+        base = gap_refit_component(
+            fx["h_inf"], fx["h_rel"], fx["mult"], gl_borrow, obs, coh_borrow,
+            fx["starts"], fx["stops"], fx["intervals"], COPYING_RATE, 0.01,
+            search_alleles_reversed=rev,
+        )
+        assert_array_equal(gl_borrow, gl_src)
+        assert_array_equal(coh_borrow, coh_src)
+
+        # 2. owns=True with independent C float64 buffers (base is None): exact same outputs, mutated in place.
+        gl_own = gl_src.copy()
+        coh_own = coh_src.copy()
+        assert gl_own.base is None and coh_own.base is None
+        res_own = gap_refit_component(
+            fx["h_inf"], fx["h_rel"], fx["mult"], gl_own, obs, coh_own,
+            fx["starts"], fx["stops"], fx["intervals"], COPYING_RATE, 0.01,
+            search_alleles_reversed=rev, owns_gl=True, owns_cohort=True,
+        )
+        assert_array_equal(res_own.unmasked, base.unmasked)
+        assert_array_equal(res_own.nondrop_passed, base.nondrop_passed)
+        assert_array_equal(res_own.calls, base.calls)
+        assert_array_equal(res_own.called_counts, base.called_counts)
+        assert_allclose(res_own.posterior_alt, base.posterior_alt, rtol=1e-9, atol=1e-10)
+        assert_allclose(gl_own[0, 3], [1.0 / 3.0] * 3, rtol=1e-9, atol=1e-10)
+        if rev:
+            # In-place last-axis reversal confirmed on the owned buffers.
+            assert_array_equal(coh_own[..., 0], coh_src[..., 1])
+            assert_array_equal(coh_own[..., 1], coh_src[..., 0])
+
+        # 3. owns=True with read-only arrays: must NOT raise or mutate.
+        gl_ro = gl_src.copy()
+        coh_ro = coh_src.copy()
+        obs_ro = obs.copy()
+        gl_ro.flags.writeable = False
+        coh_ro.flags.writeable = False
+        obs_ro.flags.writeable = False
+        res_ro = gap_refit_component(
+            fx["h_inf"], fx["h_rel"], fx["mult"], gl_ro, obs_ro, coh_ro,
+            fx["starts"], fx["stops"], fx["intervals"], COPYING_RATE, 0.01,
+            search_alleles_reversed=rev, owns_gl=True, owns_cohort=True,
+        )
+        assert_array_equal(res_ro.calls, base.calls)
+        assert_array_equal(gl_ro, gl_src)
+        assert_array_equal(coh_ro, coh_src)
+
+        # 4. owns=True with views (base is not None): must NOT mutate view or parent!
+        gl_parent = np.zeros((gl_src.shape[0] + 1, gl_src.shape[1], 3), dtype=np.float64)
+        gl_parent[:-1] = gl_src
+        gl_view = gl_parent[:-1]
+        coh_parent = np.zeros((coh_src.shape[0] + 1, coh_src.shape[1], 2), dtype=np.float64)
+        coh_parent[:-1] = coh_src
+        coh_view = coh_parent[:-1]
+        assert gl_view.base is gl_parent and coh_view.base is coh_parent
+        res_view = gap_refit_component(
+            fx["h_inf"], fx["h_rel"], fx["mult"], gl_view, obs, coh_view,
+            fx["starts"], fx["stops"], fx["intervals"], COPYING_RATE, 0.01,
+            search_alleles_reversed=rev, owns_gl=True, owns_cohort=True,
+        )
+        assert_array_equal(res_view.calls, base.calls)
+        assert_array_equal(gl_view, gl_src)
+        assert_array_equal(coh_view, coh_src)
+
+    # 5. stages.assembly.gap_refit with float32 loo_frequencies + search_alleles_reversed=True preserves GapEvidence.
+    prepared, comp_rows, positions, gmap = _prepared_from_stretch_fixture(fx)
+    comp = FounderComponent(0, len(fx["starts"]), comp_rows)
+    coh_f32 = coh_src.astype(np.float32)
+    coh_f32.flags.writeable = False
+    gl_ev = gl_src.copy()
+    gap_ev = GapEvidence(
+        positions=positions,
+        likelihoods=gl_ev,
+        observed=obs,
+        loo_frequencies=coh_f32,
+        outlier_rate=0.0,
+        allele_misread=0.0,
+        unknown_mass=0.01,
+        redraw_rate=COPYING_RATE,
+        search_alleles_reversed=True,
+    )
+    _, ex_f32, _ = gap_refit_components((comp,), prepared, None, (), gmap, gap_ev)
+    assert_array_equal(gl_ev, gl_src)
+    assert_array_equal(coh_f32, coh_src.astype(np.float32))
+    assert ex_f32["report"]["gap_refit"]["recovered_blocks"] == 2
+    assert ex_f32["report"]["gap_refit"]["recovered_cells"] == 2
+
+
+def _build_two_founder_same_block_fixture(seed: int = 44102):
+    """Build a K=5, B=10 component where founders 3 and 4 BOTH duplicate founder 1 on block 4 only,
+    each carried by a distinct sole carrier on interior blocks 2..7 with multi-carrier flanks on 0..1 and 8..9."""
+    rng = np.random.default_rng(seed)
+    k, blocks, sites_per_block, samples = 5, 10, 36, 20
+    total_sites = blocks * sites_per_block
+    starts = np.arange(0, total_sites, sites_per_block, dtype=np.int64)
+    stops = starts + sites_per_block
+    intervals = np.full(blocks - 1, 0.005, dtype=np.float64)
+
+    h_true = rng.integers(0, 2, size=(k, total_sites), dtype=np.int8)
+    for b in range(blocks):
+        lo = int(starts[b])
+        for f in range(k):
+            h_true[f, lo : lo + 4] = (f >> np.arange(4)) & 1
+
+    pairs = np.zeros((samples, blocks, 2), dtype=np.int64)
+    # Sample 0: sole carrier of founder 3 across interior blocks 2..7 (paired with founder 0).
+    pairs[0, :, 0] = 0
+    pairs[0, :, 1] = 3
+    # Sample 1: sole carrier of founder 4 across interior blocks 2..7 (paired with founder 2).
+    pairs[1, :, 0] = 2
+    pairs[1, :, 1] = 4
+    # Multi-carrier flanks for founder 3 on blocks 0..1 and 8..9: samples 2..4
+    for s in range(2, 5):
+        pairs[s, :, 0] = s % 3
+        pairs[s, :2, 1] = 3
+        pairs[s, 2:8, 1] = (s + 1) % 3
+        pairs[s, 8:, 1] = 3
+    # Multi-carrier flanks for founder 4 on blocks 0..1 and 8..9: samples 5..7
+    for s in range(5, 8):
+        pairs[s, :, 0] = s % 3
+        pairs[s, :2, 1] = 4
+        pairs[s, 2:8, 1] = (s + 1) % 3
+        pairs[s, 8:, 1] = 4
+    # Remaining samples carry founders 0, 1, 2 across all blocks.
+    for s in range(8, samples):
+        pairs[s, :, 0] = s % 3
+        pairs[s, :, 1] = (s + 1) % 3
+
+    dosage = np.zeros((samples, total_sites), dtype=np.int64)
+    for b in range(blocks):
+        lo, hi = int(starts[b]), int(stops[b])
+        for s in range(samples):
+            dosage[s, lo:hi] = h_true[pairs[s, b, 0], lo:hi] + h_true[pairs[s, b, 1], lo:hi]
+    gl, obs, cohort = _gl_from_dosage(rng, dosage, depth=14.0)
+
+    h_inf = h_true.copy()
+    lo4, hi4 = int(starts[4]), int(stops[4])
+    # Both founder 3 and founder 4 duplicate founder 1 on block 4!
+    h_inf[3, lo4:hi4] = h_true[1, lo4:hi4]
+    h_inf[4, lo4:hi4] = h_true[1, lo4:hi4]
+    mult = local_row_multiplicity(h_inf, starts, stops)
+    assert int(mult[1, 4]) == 3 and int(mult[3, 4]) == 3 and int(mult[4, 4]) == 3
+    return dict(
+        h_true=h_true, h_inf=h_inf, h_rel=h_inf.copy(), mult=mult,
+        gl=gl, obs=obs, cohort=cohort, starts=starts, stops=stops, intervals=intervals,
+    )
+
+
+def test_c14a_zero_call_nondrop_pass_and_multi_founder_same_block_reporting():
+    """C14a: zero-call nondrop pass reports nondrop_passed=1/called=0/recovered=0, and two unmasked
+    founders in the same block report cells=2, blocks=1 across science and stage reports."""
+    # 1. Zero-call nondrop pass (posterior_threshold near 1.0 prevents site calls while nondrop_llr passes).
+    fx1 = _build_stretch_fixture(seed=44103, mode="single_carrier")
+    # Restrict duplication to block 4 only so we get an exact 1-cell / 1-block case.
+    fx1["h_inf"][3, fx1["starts"][5] : fx1["stops"][5]] = fx1["h_true"][3, fx1["starts"][5] : fx1["stops"][5]]
+    fx1["h_rel"] = fx1["h_inf"].copy()
+    fx1["mult"] = local_row_multiplicity(fx1["h_inf"], fx1["starts"], fx1["stops"])
+    strict_params = GapRefitParameters(posterior_threshold=0.999999999)
+    res_zero = gap_refit_component(
+        fx1["h_inf"], fx1["h_rel"], fx1["mult"], fx1["gl"], fx1["obs"], fx1["cohort"],
+        fx1["starts"], fx1["stops"], fx1["intervals"], COPYING_RATE, 0.01, strict_params,
+    )
+    assert int(np.count_nonzero(res_zero.unmasked)) == 1
+    assert int(np.count_nonzero(res_zero.nondrop_passed)) == 1
+    assert int(res_zero.called_counts.sum()) == 0
+    assert int(np.count_nonzero(res_zero.recovered)) == 0
+
+    # Also verify early no-work dict has all 8 zero keys.
+    positions1 = np.arange(1000, 1000 + fx1["h_inf"].shape[1] * 100, 100, dtype=np.int64)
+    gmap = ChromosomeGeneticMap("c1", default_rate_cm_per_mb=10.0)
+    prep_nowork = [
+        PreparedPanel(
+            block=b,
+            site_start=int(fx1["starts"][b]),
+            positions=positions1[int(fx1["starts"][b]) : int(fx1["stops"][b])],
+            kept=np.ones(int(fx1["stops"][b] - fx1["starts"][b]), dtype=np.bool_),
+            released=fx1["h_true"][:, int(fx1["starts"][b]) : int(fx1["stops"][b])].copy(),
+            inference=fx1["h_true"][:, int(fx1["starts"][b]) : int(fx1["stops"][b])].copy(),
+            alt_probability=np.full((4, int(fx1["stops"][b] - fx1["starts"][b])), 0.5),
+            support=np.full((4, int(fx1["stops"][b] - fx1["starts"][b])), 4.0),
+        )
+        for b in range(len(fx1["starts"]))
+    ]
+    comp_nowork = FounderComponent(0, len(fx1["starts"]), np.tile(np.arange(4, dtype=np.int32)[:, None], (1, len(fx1["starts"]))))
+    gap_ev1 = GapEvidence(
+        positions=positions1, likelihoods=fx1["gl"], observed=fx1["obs"], loo_frequencies=fx1["cohort"],
+        outlier_rate=0.0, allele_misread=0.0, unknown_mass=0.01, redraw_rate=COPYING_RATE,
+    )
+    _, ex_nw, _ = gap_refit_components((comp_nowork,), prep_nowork, None, (), gmap, gap_ev1)
+    for key in (
+        "unmasked_cells", "unmasked_blocks", "nondrop_passed_cells", "nondrop_passed_blocks",
+        "recovered_cells", "recovered_blocks", "called_alleles", "appended_rows",
+    ):
+        assert ex_nw["report"]["gap_refit"][key] == 0
+
+    # 2. Multi-founder same block: 2 founders unmasked and recovered in block 4 -> cells=2, blocks=1.
+    fx2 = _build_two_founder_same_block_fixture(seed=44104)
+    res2 = gap_refit_component(
+        fx2["h_inf"], fx2["h_rel"], fx2["mult"], fx2["gl"], fx2["obs"], fx2["cohort"],
+        fx2["starts"], fx2["stops"], fx2["intervals"], COPYING_RATE, 0.01,
+    )
+    assert int(np.count_nonzero(res2.unmasked)) == 2
+    assert int(np.count_nonzero(np.any(res2.unmasked, axis=0))) == 1
+    assert int(np.count_nonzero(res2.nondrop_passed)) == 2
+    assert int(np.count_nonzero(res2.recovered)) == 2
+    assert bool(res2.recovered[3, 4]) and bool(res2.recovered[4, 4])
+
+    k2, blocks2 = fx2["h_inf"].shape[0], len(fx2["starts"])
+    pos2 = np.arange(1000, 1000 + fx2["h_inf"].shape[1] * 100, 100, dtype=np.int64)
+    prep2 = []
+    rows2 = np.zeros((k2, blocks2), dtype=np.int32)
+    for b in range(blocks2):
+        lo, hi = int(fx2["starts"][b]), int(fx2["stops"][b])
+        if b == 4:
+            rows_arr = fx2["h_inf"][:3, lo:hi].copy()
+            rows2[:, b] = [0, 1, 2, 1, 1]
+        else:
+            rows_arr = fx2["h_inf"][:, lo:hi].copy()
+            rows2[:, b] = [0, 1, 2, 3, 4]
+        prep2.append(
+            PreparedPanel(
+                block=b, site_start=lo, positions=pos2[lo:hi], kept=np.ones(hi - lo, dtype=np.bool_),
+                released=rows_arr, inference=rows_arr,
+                alt_probability=np.where(rows_arr >= 0, rows_arr, 0.5).astype(np.float64),
+                support=np.full(rows_arr.shape, 4.0, dtype=np.float64),
+            )
+        )
+    comp2 = FounderComponent(0, blocks2, rows2)
+    gap_ev2 = GapEvidence(
+        positions=pos2, likelihoods=fx2["gl"], observed=fx2["obs"], loo_frequencies=fx2["cohort"],
+        outlier_rate=0.0, allele_misread=0.0, unknown_mass=0.01, redraw_rate=COPYING_RATE,
+    )
+    _, ex2, _ = gap_refit_components((comp2,), prep2, None, (), gmap, gap_ev2)
+    rep2 = ex2["report"]["gap_refit"]
+    assert rep2["unmasked_cells"] == 2 and rep2["unmasked_blocks"] == 1
+    assert rep2["nondrop_passed_cells"] == 2 and rep2["nondrop_passed_blocks"] == 1
+    assert rep2["recovered_cells"] == 2 and rep2["recovered_blocks"] == 1
+    assert rep2["called_alleles"] == int(res2.called_counts.sum()) > 0
+    assert rep2["appended_rows"] == 2
+    assert rep2["components"][0]["unmasked_cells"] == 2 and rep2["components"][0]["unmasked_blocks"] == 1
+    assert rep2["components"][0]["recovered_cells"] == 2 and rep2["components"][0]["recovered_blocks"] == 1

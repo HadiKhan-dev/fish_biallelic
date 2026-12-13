@@ -123,7 +123,8 @@ FILTER/site-set/omission lines, the simulation note when appropriate, and column
 Observed [full sample](../examples/full.samples.header.vcf.txt) and
 [kept sample](../examples/kept.samples.header.vcf.txt) headers are captured from real
 produced files. Full and kept files each have one VCFv4.2 declaration and an
-explicit `haplotype_reconstruction_release=4.15` header. htslib's inserted line is
+explicit `##haplotype_reconstruction_release=<version>` header naming the package
+release that wrote the file (`haplotype_reconstruction.__version__`). htslib's inserted line is
 `##FILTER=<ID=PASS,Description="All filters passed">`.
 
 ## VCF and BCF indexes
@@ -136,7 +137,8 @@ Data and index are created before placement; obsolete index types are removed.
 ## D3: export manifest
 
 `export/manifest.json` has schema `released-allele-export-v4`. Its ordered top-level
-keys are `schema`, `checkpoint_root`, `coordinate_system`, `unknown_allele`,
+keys are `schema`, `release` (the package release that wrote the export),
+`checkpoint_root`, `coordinate_system`, `unknown_allele`,
 `founder_identity`, `unobserved_founder_alleles`, `sample_phase`, `synthetic_alleles`,
 `reference_vcf`, `contigs`, `products`, `format`, `site_set`, `omitted_records`,
 `founder_columns`, `founder_identity_flags`, `founder_continuity`; full-length
@@ -271,10 +273,13 @@ to [AJ25](../methods/assembly.md#aj25). List and dictionary values are JSON. Wor
 and component durations remain in assembly records, and task durations in run records.
 Feedback searches belong to selection's context assemblies.
 
-Checkpoint layout markers, invocation records, export manifests and VCF/BCF
-headers identify the writer release. 4.15 refuses earlier checkpoints and exports;
-re-run their original inputs with 4.15 in a new output root. The published
-format-1 kernel manifest and standalone payload-file codecs remain available.
+Checkpoint layout markers carry the checkpoint-layout compatibility floor (`4.15`),
+while invocation records, export manifests and VCF/BCF headers record the writer's
+package release (`haplotype_reconstruction.__version__`). Readers accept compatible
+outputs from `4.15` through the installed release on major line `4` and refuse
+incompatible checkpoints and exports; re-run their original inputs with the installed
+release in a new output root. The published format-1 kernel manifest and standalone
+payload-file codecs remain available.
 
 Each report family also leaves a receipt, `.report_receipts/FAMILY.json`, holding the identities of the
 records it was written from and the files it wrote. A later run (the finishing `haplotypes run` of a scattered
@@ -294,9 +299,11 @@ failed tasks retain measured publish times when their exception reaches the
 coordinator, or null when the worker dies without reporting them. Missing measurements for failed
 tasks are not estimated. Nested stage timers retain inclusive and exclusive
 wall time separately; summed task wall time can exceed invocation wall time.
-Invocation JSON records identify release 4.15 and use the current `run-record-v5`
-schema. Readers use the retained task log for detail and the bounded aggregates
-for status. Earlier invocation formats are refused.
+Invocation JSON records record the writer's package release
+(`haplotype_reconstruction.__version__`) and use the `run-record-v5` schema; readers
+accept compatible `run-record-v5` records from `4.15` through the installed release.
+Readers use the retained task log for detail and the bounded aggregates for status.
+Incompatible invocation formats are refused.
 
 ### Collection tables
 
@@ -598,7 +605,7 @@ and identity columns are listed in their own sections.
 | `relatedness/families.csv` | `sample`, `family`, `family_support`, `parent_slot1`, `parent_slot1_support`, `parent_slot2`, `parent_slot2_support` |
 | `relatedness/half_sib_links.csv` | `family_a`, `family_b`, `gain` |
 | `simulation/truth_pedigree.csv` | `sample`, `cohort`, `parent1`, `parent2` |
-| `founder_refit/summary.csv` | `contig`, `components`, `founder_rows`, `sites`, `called_alleles`, `changed_alleles`, `ambiguous_alleles`, `filled_alleles`, `changed_inference_alleles`, `changed_sites`, `median_changed_gain_nats`, `excluded_samples` |
+| `founder_refit/summary.csv` | `contig`, `components`, `founder_rows`, `sites`, `called_alleles`, `changed_alleles`, `ambiguous_alleles`, `filled_alleles`, `changed_inference_alleles`, `changed_sites`, `median_changed_gain_nats`, `excluded_samples`, `guard_sites`, `yield_changed_alleles`, `yield_reversed_alleles` |
 | `family_phase/summary.csv` | `contig`, `samples`, `sites`, `components`, `sweeps`, `settled`, `objective`, `junction_candidates`, `withheld_joins`, `tie_breaks`, `called_alleles`, `phased_heterozygotes`, `unphased_heterozygotes`, `phase_sets`, `elapsed_seconds` |
 | `ties/decisions.csv` | `contig`, `stage`, `records`, `kind`, `decisions`, `inside_tie`, `wide`, `boundary` |
 

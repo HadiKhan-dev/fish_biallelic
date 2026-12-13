@@ -167,11 +167,14 @@ parameters, tie settings, relevant code closure, adapters/codec and numerical
 policy. Execution resources and output destinations are operational. Source
 provenance can include a path or timestamp, but changing only a timestamp does not
 change consumed evidence. A changed payload or incompatible derivation refuses
-reuse. The release label stays outside scientific dependency closures, while
+reuse. The package release label (`_version.__version__`, read dynamically by
+`core.release.writer_release`) stays outside scientific dependency closures, while
 the full source digest retains it for provenance. A separate checkpoint layout
-marker identifies release 4.15: readers and resumers refuse other releases
-before reading scientific products. Invocation records and export manifests and
-headers carry the same release label. The format-1 kernel manifest and standalone
+marker carries the `4.15` layout floor (`core.release.CHECKPOINT_LAYOUT`), while
+invocation records, export manifests and VCF/BCF headers carry the writer's
+package release label; readers and resumers accept compatible outputs from `4.15`
+through the installed release on major line `4` and refuse incompatible ones
+before reading scientific products. The format-1 kernel manifest and standalone
 payload-file codecs remain published interfaces. Check the current configuration
 and checkpoint contracts before changing code on an existing run.
 

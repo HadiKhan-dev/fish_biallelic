@@ -519,7 +519,17 @@ def _sample_releases(
     B = solves[0].B
     bin_de = component_bin_design_effect(inputs, windowed=workspace.windowed, map_work=workspace.map_work)
     site_pos = np.ascontiguousarray(inputs.observations.positions[site_indices], dtype=np.int64)
-    site_cum_morgans = component_site_morgans(site_pos, inputs.painting.bins.centers, inputs.genetic_map.distance_morgans)
+    if inputs.genetic_map.site_cum_morgans is not None:
+        raw_site_m = np.asarray(inputs.genetic_map.site_cum_morgans, dtype=np.float64)
+        if raw_site_m.ndim != 1 or len(raw_site_m) != len(inputs.observations.positions):
+            from ...core.errors import InvariantError
+
+            raise InvariantError("PhaseMap.site_cum_morgans length differs from observations.positions")
+        site_cum_morgans = np.ascontiguousarray(raw_site_m[site_indices], dtype=np.float64)
+    else:
+        site_cum_morgans = component_site_morgans(
+            site_pos, inputs.painting.bins.centers, inputs.genetic_map.distance_morgans
+        )
     bin_first = np.searchsorted(site_bins, np.arange(B), side="left").astype(np.int64)
     bin_last = np.searchsorted(site_bins, np.arange(B), side="right").astype(np.int64)
 

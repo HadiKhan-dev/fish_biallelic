@@ -105,40 +105,35 @@ into the block solver:
    per sample rather than conditioning on fixed parental MAP labels. Transient per-sample posteriors are freed on
    return; only samples with pending descendants retain compact \(O(BS)\) bin marginals and sparse switch-zone site
    marginals.
-3. **Sparse site-level switch-zone HMM.** Around every MAP switch edge or adjacent-bin posterior total-variation jump
-   exceeding `SWITCH_ZONE_TV_THRESHOLD`, `padded_switch_zone` pads each side symmetrically outward from the edge
+3. **Exact cap-free site-level switch-zone HMM.** Around every MAP switch edge or adjacent-bin posterior total-variation
+   jump exceeding `SWITCH_ZONE_TV_THRESHOLD`, `padded_switch_zone` pads each side symmetrically outward from the edge
    midpoint starting at `SWITCH_ZONE_PAD_BINS` (`1`) bin until both `SWITCH_ZONE_PAD_MORGANS` (`0.0005` M = `0.05` cM)
    and `SWITCH_ZONE_PAD_MIN_SITES` (`25` sites) are met, capped at `SWITCH_ZONE_PAD_MAX_SITES` (`256` sites) per flank
-   on $\Delta M = 0$ coldspots. Active state pairs over each padded zone (`_select_active_pairs`) collect all pairs
-   reaching `SWITCH_ZONE_ACTIVE_MASS` (`1e-4`) plus all MAP pairs in the window (for unlinked samples, mirror pairs
-   `(u, v)` and `(v, u)` are ranked by their maximum mass, admitted, and dropped together so truncation never splits a
-   mirror pair). Ranking prioritises MAP pairs ahead of non-MAP pairs and descending posterior mass; when the candidate
-   set exceeds `SWITCH_ZONE_MAX_STATES` (`16`), truncation preserves tie bands by dropping every state in the split
-   stratum whose score is at or below `cut_score * (1 + _ACTIVE_PAIR_TIE_REL)` (relative tolerance `1e-6`, where
-   `cut_score` is the first excluded candidate's score; MAP states stay protected whenever the cutoff falls in the
-   non-MAP stratum), keeping truncation strictly REF/ALT-swap and founder-permutation invariant. Inside each zone, a
-   sparse site-level forward-backward pass localises within-bin breakpoints and emits strictly leave-one-site-out
-   posteriors (avoiding double-counting site genotype likelihoods at release):
-   - *Unlinked zones* (`_boundary_step_log`, `_site_zone_fb_em`) apply uniform off-diagonal reset transitions
-     `r_edge / (S - 1)` (stay `1 - r_edge`) on each slot.
-   - *Linked and half-linked zones* (`_linked_slot_log_trans`, `_boundary_step_log_linked`, `_site_zone_fb_em_linked`)
-     advance both the left/right boundary messages (forward at the left boundary, backward at the right boundary;
-     `slot_init` when the zone starts at bin `0`) and every interior site edge using the exact non-copy failure
-     transition law on every linked slot (`kind == 1`), matching `slot_log_transition`: with `failure_rate` ($\lambda$),
-     `failure_length` ($\mu = 1 / \mathrm{failure\_length}$), stationary share $p = \lambda / (\lambda + \mu)$,
-     edge scale $z = \max(1 - \exp(-(\lambda + \mu) d_{\mathrm{edge}}), \mathrm{NOT\_COPY\_TRANSITION\_MINIMUM})$,
-     entry $\alpha = p z$, exit $\beta = (1 - p) z$, and destination log-law `ldest` ($\pi$), copy-to-copy scores
+   on $\Delta M = 0$ coldspots. Exact site genetic coordinates come directly from `PhaseMap.site_cum_morgans` (evaluated
+   on each site's physical position via the component genetic map, falling back to `component_site_morgans` only when
+   absent), preserving sharp recombination hotspots and exact span lengths. Inside each zone, a checkpointed
+   (`_CHECKPOINT_STRIDE = 128`) exact cap-free site-level forward-backward pass propagates all $n_0 \times n_1$ ordered
+   slot pairs in $O(W n_0 n_1)$ time using the diagonal-plus-rank-2 structure of both free-slot and linked-slot
+   transition matrices (with automatic full-zone log-domain fallback on underflow or zero-mass states), localising
+   within-bin breakpoints and emitting strictly leave-one-site-out posteriors without active-state truncation or
+   residual-mass rescaling:
+   - *Free slots (`kind == 0`, both unlinked zones and the unlinked slot of a half-linked zone)* advance left/right
+     boundary messages (forward on the left, exact adjoint backward on the right; `ldest[:, None] + ldest[None, :]` when
+     an unlinked zone starts at bin `0`) and every interior site edge using the copying model's destination log-law
+     `ldest` ($\pi$): stay $(1 - r_{\mathrm{edge}}) + r_{\mathrm{edge}} \pi_t$ and move $r_{\mathrm{edge}} \pi_t$,
+     matching `slot_log_transition` identically.
+   - *Linked slots (`kind == 1`)* advance both left/right boundary messages (`slot_init` when the zone starts at bin
+     `0`) and every interior site edge using the exact non-copy failure transition law matching `slot_log_transition`:
+     with `failure_rate` ($\lambda$), `failure_length` ($\mu = 1 / \mathrm{failure\_length}$), stationary share
+     $p = \lambda / (\lambda + \mu)$, edge scale
+     $z = \max(1 - \exp(-(\lambda + \mu) d_{\mathrm{edge}}), \mathrm{NOT\_COPY\_TRANSITION\_MINIMUM})$, entry
+     $\alpha = p z$, exit $\beta = (1 - p) z$, and destination log-law `ldest` ($\pi$), copy-to-copy scores
      $(1 - \alpha)(1 - r_{\mathrm{edge}})$ (stay) or $(1 - \alpha) r_{\mathrm{edge}}$ (meiosis switch),
      copy-to-non-copy enters label $t - 2$ with $\alpha \pi_{t-2}$, non-copy-to-non-copy scores
      $(1 - \beta)(1 - r_{\mathrm{edge}}(1 - \pi_{t-2}))$ (stay) or $(1 - \beta) r_{\mathrm{edge}} \pi_{t-2}$ (move),
-     and non-copy-to-copy exits to either parental homologue with $\beta / 2$; the free slot of a half-linked sample
-     (`kind == 0`) uses uniform off-diagonal transitions `r_edge / (S - 1)` (stay `1 - r_edge`).
-   - *Residual mass conservation (Law of Total Probability):* across both unlinked and linked/half-linked zones, for
-     every zone bin `b` the bin-level posterior mass omitted by active-set truncation (`omitted_b`, zeroing active pairs
-     out of `gposts[b]` or `post_bin[b]`, with sum `om_sum`) is preserved verbatim: the site-level posterior is scaled
-     by `max(0, 1 - om_sum)` and `omitted_b` is added back (`post_loso * max(0, 1 - om_sum) + omitted_b`, contracted
-     against parental homologue marginals on linked samples via `contract_site_zone_bin_const` plus
-     `contract_site_zone_meiosis`), so active-set truncation never inflates site posterior calls.
+     and non-copy-to-copy exits to either parental homologue with $\beta / 2$.
+   - *Parent-uncertainty contraction:* on linked samples, dense site-zone posteriors contract directly against parental
+     homologue marginals in $O(W S^2)$ via `contract_site_zone_meiosis`.
    For parents with children (`G = 2`), left and right boundary messages couple through the exact \(2 \times 2\)
    log-space gauge transition product across the zone and mix sectors by their leave-one-site-out partition weights.
    Site emissions temper by the capped local design effect \(\min(\mathrm{DE}_{\mathrm{bin}}, \mathrm{DE}_{\mathrm{read}})\)

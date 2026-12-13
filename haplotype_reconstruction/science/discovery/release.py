@@ -573,6 +573,8 @@ def _search_status(summary: SearchSummary) -> DiscoverySearchStatus:
         omissions=tuple(DiscoveryOmission(**item) for item in summary.omissions),
         unresolved=summary.unresolved,
         archive_max_k=summary.archive_max_k,
+        shadow_merged=summary.shadow_merged,
+        shadow_merge_delta_nats=summary.shadow_merge_delta_nats,
     )
 
 
@@ -587,33 +589,58 @@ def materialise(
     config: DiscoveryParameters,
     diagnostics: BlockDiagnostics | None = None,
     cohort: np.ndarray | None = None,
+    *,
+    kept_only: bool = False,
 ) -> DiscoveredBlock:
-    """The DiscoveredBlock of a searched block: the selected panel released by the raw rule."""
+    """The DiscoveredBlock of a searched block: the selected panel released by the raw rule.
+
+    When ``kept_only=True``, ``likelihoods``, ``observed`` and ``cohort`` are already restricted
+    to the block's ``kept`` sites (avoiding full-span desert buffers) and released outputs are
+    scattered back onto the full ``len(positions)`` axis.
+    """
     solution = search.selected
     if diagnostics is not None:
         diagnostics.capture_search(search.summary)
     length = len(positions)
+    kept_mask = np.ascontiguousarray(kept, dtype=np.bool_)
+    n_kept = int(np.count_nonzero(kept_mask))
+    if kept_only:
+        if observed.ndim != 2 or observed.shape[1] != n_kept:
+            raise ValueError(f"kept_only observed must have {n_kept} sites; got shape {observed.shape}")
+        if likelihoods.ndim != 3 or likelihoods.shape[:2] != observed.shape or likelihoods.shape[2] != 3:
+            raise ValueError(
+                f"kept_only likelihoods must have shape ({observed.shape[0]}, {n_kept}, 3); got {likelihoods.shape}"
+            )
+        if cohort is not None and (cohort.ndim != 3 or cohort.shape[:2] != observed.shape or cohort.shape[2] != 2):
+            raise ValueError(
+                f"kept_only cohort must have shape ({observed.shape[0]}, {n_kept}, 2); got {cohort.shape}"
+            )
     if solution is None:
         return DiscoveredBlock(
             block=int(block),
             site_start=int(site_start),
             positions=np.ascontiguousarray(positions, dtype=np.int64),
-            kept=np.ascontiguousarray(kept, dtype=np.bool_),
-            latent=np.empty((0, int(np.count_nonzero(kept))), dtype=np.int8),
+            kept=kept_mask,
+            latent=np.empty((0, n_kept), dtype=np.int8),
             calls=np.empty((0, length), dtype=np.int8),
             alt_probability=np.full((0, length), 0.5),
             support=np.zeros((0, length), dtype=np.int32),
             unknown_mass=1.0,
-            unknown_copies=0,
+            unknown_copies=0.0,
             copies=0,
             nll=math.inf,
             search=_search_status(search.summary),
-            latent_unknown=np.empty((0, int(np.count_nonzero(kept))), dtype=np.bool_),
+            latent_unknown=np.empty((0, n_kept), dtype=np.bool_),
         )
     k = solution.k
-    observed_kept = np.ascontiguousarray(observed[:, kept])
-    likelihoods_kept = np.ascontiguousarray(likelihoods[:, kept])
-    cohort_kept = None if cohort is None else np.ascontiguousarray(cohort[:, kept])
+    if kept_only:
+        observed_kept = np.ascontiguousarray(observed, dtype=np.bool_)
+        likelihoods_kept = np.ascontiguousarray(likelihoods, dtype=np.float64)
+        cohort_kept = None if cohort is None else np.ascontiguousarray(cohort, dtype=np.float64)
+    else:
+        observed_kept = np.ascontiguousarray(observed[:, kept_mask])
+        likelihoods_kept = np.ascontiguousarray(likelihoods[:, kept_mask])
+        cohort_kept = None if cohort is None else np.ascontiguousarray(cohort[:, kept_mask])
     sol_rle = solution.bin_assignments
     mask = None if sol_rle is not None else solution_tie_mask(solution)
     probability_kept, supporters_kept, calls_kept, evaluated, banded = _release(
@@ -633,11 +660,11 @@ def materialise(
         diagnostics.capture_search(search.summary, tie_events=events)
     summary = _search_status(search.summary)
     alt_probability = np.full((k, length), 0.5, dtype=np.float64)
-    alt_probability[:, kept] = probability_kept
+    alt_probability[:, kept_mask] = probability_kept
     support = np.zeros((k, length), dtype=np.int32)
-    support[:, kept] = supporters_kept
+    support[:, kept_mask] = supporters_kept
     calls = np.full((k, length), -1, dtype=np.int8)
-    calls[:, kept] = calls_kept
+    calls[:, kept_mask] = calls_kept
     latent_unknown = unknown_alleles(
         solution.assignments, observed_kept, k, tie_mask=mask, bin_assignments=sol_rle
     )
@@ -673,26 +700,27 @@ def materialise(
         _shared_alternative_calls(
             solution.haplotypes, latent_unknown, probability_kept, supporters_kept, calls_kept, alternatives
         )
-        alt_probability[:, kept] = probability_kept
-        support[:, kept] = supporters_kept
-        calls[:, kept] = calls_kept
+        alt_probability[:, kept_mask] = probability_kept
+        support[:, kept_mask] = supporters_kept
+        calls[:, kept_mask] = calls_kept
 
     # D-proc: observed-site-weighted fractional unknown copies across active samples.
     has_depth = observed_kept.any(axis=1)
     copies = 2 * int(np.count_nonzero(has_depth))
     if sol_rle is not None:
         u_sum = math.fsum(np.asarray(sol_rle.unknown_float, dtype=np.float64)[has_depth].tolist())
-        u_mass = 1.0 if copies == 0 else u_sum / float(copies)
-        u_copies = min(copies, max(0, int(math.floor(u_sum + 0.5))))
+        # Keep u_sum as first argument so an unexpected NaN propagates to DiscoveredBlock.__post_init__ rather than clamping to 0.
+        u_copies = min(max(u_sum, 0.0), float(copies))
+        u_mass = 1.0 if copies == 0 else u_copies / float(copies)
     else:
-        u_copies = int(np.asarray(solution.unknown_slots)[has_depth].sum())
+        u_copies = float(int(np.asarray(solution.unknown_slots)[has_depth].sum()))
         u_mass = unknown_copy_mass(solution.unknown_slots, has_depth)
 
     return DiscoveredBlock(
         block=int(block),
         site_start=int(site_start),
         positions=np.ascontiguousarray(positions, dtype=np.int64),
-        kept=np.ascontiguousarray(kept, dtype=np.bool_),
+        kept=kept_mask,
         latent=np.ascontiguousarray(solution.haplotypes, dtype=np.int8),
         calls=calls,
         alt_probability=alt_probability,

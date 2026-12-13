@@ -17,6 +17,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -26,6 +27,31 @@ CACHE = Path(os.environ.get("HR_SUITE_RUNS") or Path.home() / ".cache/haplotype-
 # Threads are the package's to set inside a run (engine/runtime.py); the one-thread limits of test workers must not
 # leak into the builds.
 _THREAD_VARIABLES = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS")
+
+
+# Exceeds engine.runtime.COORDINATOR_GRACE_SECONDS (20 s) so an isolated coordinator session finishes
+# terminating its worker pool on SIGTERM before SIGKILL fallback; normal fast SIGTERM exits return immediately.
+DEFAULT_GRACE_SECONDS = 25.0
+
+
+class BuildCancelled(RuntimeError):
+    """Raised when a build or child CLI command is stopped because a peer build failed."""
+
+
+class CancelScope:
+    """Cooperative cancellation flag with optional parent propagation and termination grace period."""
+
+    def __init__(self, parent: CancelScope | None = None, grace_seconds: float = DEFAULT_GRACE_SECONDS):
+        self._parent = parent
+        self.grace_seconds = float(grace_seconds)
+        self._event = threading.Event()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._event.is_set() or (self._parent is not None and self._parent.cancelled)
+
+    def cancel(self) -> None:
+        self._event.set()
 
 
 def code_digest() -> str:
@@ -56,41 +82,98 @@ def scratch() -> Path:
     return path
 
 
-def cli(arguments, *, log, cwd, timeout):
+def _cli_command(arguments) -> list[str]:
+    return [sys.executable, "-P", "-m", "haplotype_reconstruction", *map(str, arguments)]
+
+
+def _terminate_group(process: subprocess.Popen, *, grace: float) -> None:
+    """Terminate `process` and its own session/process group (started with `start_new_session=True`).
+
+    Called only by the owning thread while `process.poll() is None` so `process.pid` cannot have been reaped and
+    reused by the OS.
+    """
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=max(0.0, float(grace)))
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def cli(arguments, *, log, cwd, timeout, cancel: CancelScope | None = None):
     """One `haplotypes` command in a child process; its output goes to `log`; non-zero exit raises at once."""
+    label = " ".join(["haplotype_reconstruction", *map(str, arguments)])
+    if cancel is not None and cancel.cancelled:
+        raise BuildCancelled(f"`{label}` cancelled before start; log {log}")
     env = {key: value for key, value in os.environ.items() if key not in _THREAD_VARIABLES}
     env.update(PYTHONPATH=str(ROOT), PYTHONDONTWRITEBYTECODE="1")
-    command = [sys.executable, "-P", "-m", "haplotype_reconstruction", *map(str, arguments)]
+    command = _cli_command(arguments)
     start = time.time()
+    deadline = time.monotonic() + float(timeout)
+    grace = DEFAULT_GRACE_SECONDS if cancel is None else cancel.grace_seconds
     with open(log, "a") as handle:
-        handle.write(f"$ {' '.join(command[3:])}\n")
+        handle.write(f"$ {label}\n")
         handle.flush()
         process = subprocess.Popen(command, cwd=cwd, env=env, stdout=handle, stderr=subprocess.STDOUT,
                                    start_new_session=True)
         try:
-            code = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGTERM)
-            process.wait(timeout=60)
-            raise RuntimeError(f"`{' '.join(command[3:])}` exceeded {timeout} s; log {log}") from None
+            while True:
+                if cancel is not None and cancel.cancelled:
+                    _terminate_group(process, grace=grace)
+                    handle.write(f"[cancelled] {label}\n")
+                    handle.flush()
+                    raise BuildCancelled(f"`{label}` cancelled; log {log}")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    _terminate_group(process, grace=grace)
+                    raise RuntimeError(f"`{label}` exceeded {timeout} s; log {log}") from None
+                try:
+                    code = process.wait(timeout=min(0.05, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            if process.poll() is None:
+                _terminate_group(process, grace=grace)
+            raise
     if code != 0:
-        raise RuntimeError(f"`{' '.join(command[3:])}` exited {code}; log {log}")
+        raise RuntimeError(f"`{label}` exited {code}; log {log}")
     return time.time() - start
 
 
-def build(name: str, cores: int, code: str | None = None) -> Path:
+def build(name: str, cores: int, code: str | None = None, *, cancel: CancelScope | None = None) -> Path:
     """Build run `name` with `cores` CPUs into its cache location (atomically); return it. Reuses a complete run."""
     from .designs import DESIGNS
 
     final = location(name, code)
     if (final / "BUILT.json").exists():
         return final
+    if cancel is not None and cancel.cancelled:
+        raise BuildCancelled(f"build of {name} cancelled before start")
     CACHE.mkdir(parents=True, exist_ok=True)
     partial = CACHE / f"{final.name}.partial-{os.uname().nodename}-{os.getpid()}"
     partial.mkdir()
     started = time.time()
     try:
-        steps = DESIGNS[name].build(partial, cores=cores, scratch=scratch())
+        steps = DESIGNS[name].build(partial, cores=cores, scratch=scratch(), cancel=cancel)
+    except BuildCancelled:
+        (partial / "FAILED").write_text(f"build of {name} cancelled at {time.ctime()}\n")
+        raise
     except BaseException:
         (partial / "FAILED").write_text(f"build of {name} failed at {time.ctime()}\n")
         raise

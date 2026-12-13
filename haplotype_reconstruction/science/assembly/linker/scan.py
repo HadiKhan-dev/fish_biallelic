@@ -144,27 +144,23 @@ def _quality_transitions(positions, fraction, tract_bp):
     overloads=(
         (
             types.Array(types.float64, 3, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
             types.int64,
         ),
     ),
     cache=True,
     nogil=True,
 )
-def _to_lanes(weights, error_weights, width):
-    """Lane copies wl[block, site, class, lane] and ewl[block, site, lane] of a block's emission weights;
-    padding lanes are never read."""
+def _to_lanes(weights, width):
+    """Lane copy wl[block, site, class, lane] of a block's emission weights; padding lanes are never read."""
     samples, sites, classes = weights.shape
     blocks = (samples + width - 1) // width
     wl = np.ones((blocks, sites, classes, width))
-    ewl = np.ones((blocks, sites, width))
     for sample in range(samples):
         block, lane = sample // width, sample % width
         for site in range(sites):
             for f in range(classes):
                 wl[block, site, f, lane] = weights[sample, site, f]
-            ewl[block, site, lane] = error_weights[sample, site]
-    return wl, ewl
+    return wl
 
 
 @kernel(
@@ -173,7 +169,6 @@ def _to_lanes(weights, error_weights, width):
             types.int64,
             types.int64,
             types.Array(types.float64, 4, "C", readonly=False),
-            types.Array(types.float64, 3, "C", readonly=False),
             types.Array(types.boolean, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
@@ -206,7 +201,6 @@ def _scan_lane_block(
     block,
     lanes,
     wl,
-    ewl,
     invalid_emission,
     c0,
     c1,
@@ -271,7 +265,7 @@ def _scan_lane_block(
                 sample = base + j
                 prior = math.exp(priors[sample, a * founders + b] - vec[1, j]) if not unsafe[sample] else 0.0
                 n = prior * wl[block, first, f, j]
-                e = prior * ewl[block, first, j]
+                e = prior  # outlier law has log emission 0.0 / weight 1.0 in the centred view
                 if not backward:
                     n *= 1.0 - error_fraction
                     e *= error_fraction
@@ -347,7 +341,7 @@ def _scan_lane_block(
                         n = nn * hn + en * he
                         e = ne * hn + ee * he
                     n *= wl[block, site, f, j]
-                    e *= ewl[block, site, j]
+                    # outlier law has log emission 0.0 / weight 1.0 in the centred view
                     nxt_normal[k, j] = n
                     nxt_error[k, j] = e
                     scale = vec[0, j]
@@ -392,7 +386,6 @@ def _scan_lane_block(
             types.int64,
             types.int64,
             types.Array(types.float64, 4, "C", readonly=False),
-            types.Array(types.float64, 3, "C", readonly=False),
             types.Array(types.boolean, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
@@ -416,7 +409,6 @@ def _scaled_scan(
     first,
     stop,
     wl,
-    ewl,
     invalid_emission,
     c0,
     c1,
@@ -447,7 +439,6 @@ def _scaled_scan(
             block,
             lanes,
             wl,
-            ewl,
             invalid_emission,
             c0,
             c1,
@@ -477,7 +468,6 @@ def _scaled_scan(
     overloads=(
         (
             types.Array(types.float32, 3, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
@@ -495,7 +485,6 @@ def _scaled_scan(
 )
 def _log_scan(
     log_emissions,
-    error_logs,
     lc0,
     lc1,
     lc2,
@@ -526,7 +515,7 @@ def _log_scan(
             for b in range(a, founders):
                 prior = priors[sample, a * founders + b]
                 n = prior + np.float64(log_emissions[sample, first, emission_indices[first, k]])
-                e = prior + error_logs[sample, first]
+                e = prior  # outlier law has log emission 0.0 / weight 1.0 in the centred view
                 if not backward:
                     n += ln
                     e += lp
@@ -568,7 +557,7 @@ def _log_scan(
                         n = np.logaddexp(nn + hn, en + he)
                         e = np.logaddexp(ne + hn, ee + he)
                     n += np.float64(log_emissions[sample, site, emission_indices[site, k]])
-                    e += error_logs[sample, site]
+                    # outlier law has log emission 0.0 / weight 1.0 in the centred view
                     next_normal[a, b] = next_normal[b, a] = n
                     next_error[a, b] = next_error[b, a] = e
                     k += 1
@@ -641,16 +630,12 @@ class BlockScans:
         weights = np.exp(values)
         del values, invalid
         # In an error tract the genotype is redrawn from the cohort (the outlier law): its likelihood in the centred
-        # view is sum_g q(g) L~(g) = 1, a log emission of 0 at every site.
-        self.error_logs = np.zeros(self.log_emissions.shape[:2], dtype=np.float64)
-        error_weights = np.exp(self.error_logs)
-        invalid_emission |= np.any(~np.isfinite(error_weights) | (error_weights <= 0), axis=1)
+        # view is sum_g q(g) L~(g) = 1, i.e. log emission 0.0 and weight 1.0 at every site (applied implicitly in
+        # _scan_lane_block and _log_scan without materialising constant arrays).
         self.invalid_emission = invalid_emission
         # The scans read the weights in lane layout (samples side by side).
-        self.lane_weights, self.lane_error_weights = _to_lanes(
-            np.ascontiguousarray(weights), error_weights, _LANE_WIDTH
-        )
-        del weights, error_weights
+        self.lane_weights = _to_lanes(np.ascontiguousarray(weights), _LANE_WIDTH)
+        del weights
         positions_arr = _mutable_c_array(positions, np.int64)
         morgans_arr = None if morgans is None else _mutable_c_array(morgans, np.float64)
         self.c0, self.c1, self.c2, self.lc0, self.lc1, self.lc2 = _transition_coeffs(
@@ -702,7 +687,6 @@ class BlockScans:
                     first,
                     stop,
                     self.lane_weights,
-                    self.lane_error_weights,
                     self.invalid_emission,
                     self.c0,
                     self.c1,
@@ -723,7 +707,6 @@ class BlockScans:
             with bounded_team(count):  # one thread per unsafe sample at most
                 result[unsafe] = _log_scan(
                     self.log_emissions[selected],
-                    self.error_logs[selected],
                     self.lc0,
                     self.lc1,
                     self.lc2,

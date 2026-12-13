@@ -46,15 +46,18 @@ class Cells:
     Coefficient columns hold A(0), A'(0), A''(0)/2, and B, where
     A(d) = p . (K_d L) and B = q[-n] . L. Sample offsets avoid an
     index per cell; ``markers`` carries int32 evidence column indices (read by family
-    phase switch refinement), and ``positions`` carries int64 physical bp coordinates
+    phase switch refinement), ``positions`` carries int64 physical bp coordinates
     (aligned per contig to ``SANDWICH_WINDOWS_BP[-1]``) defining both physical sandwich
-    block scales.
+    block scales, and ``fine_blocks`` optionally carries pre-binned int32 fine physical
+    block indices (``SANDWICH_WINDOWS_BP[0]`` scale, aligned per contig to
+    ``SANDWICH_WINDOWS_BP[-1]``) for pooled multi-contig fits.
     """
 
     coefficients: np.ndarray
     offsets: np.ndarray
-    markers: np.ndarray
+    markers: np.ndarray | None = None
     positions: np.ndarray | None = None
+    fine_blocks: np.ndarray | None = None
 
     @property
     def samples(self) -> int:
@@ -330,8 +333,15 @@ def common_epsilon(cells, d):
     return float(brentq(slope, RATE_FLOOR, RATE_LIMIT, xtol=RATE_FLOOR))
 
 
-@kernel(overloads=((_F2, _I1, _I1, _F1, _F, _F, _F1, _F, _F, _F, _I, _I, _I),),
-        parallel=True, nogil=True, cache=True)
+@kernel(
+    overloads=(
+        (_F2, _I1, _I1, _F1, _F, _F, _F1, _F, _F, _F, _I, _I, _I),
+        (_F2, _I1, _MARKERS, _F1, _F, _F, _F1, _F, _F, _F, _I, _I, _I),
+    ),
+    parallel=True,
+    nogil=True,
+    cache=True,
+)
 def _block_influences(coefficients, offsets, positions, eps, d, common, d_sample, d_global,
                       common_curvature, common_cross, origin, width, blocks):
     """Return each library's contribution to each shared physical genomic block's influence."""
@@ -343,7 +353,8 @@ def _block_influences(coefficients, offsets, positions, eps, d, common, d_sample
         block = -1
         su, sv, sc = 0.0, 0.0, 0.0
         for i in range(first, stop):
-            block_i = (positions[i] - origin) // width
+            pos_i = np.int64(positions[i])
+            block_i = pos_i - origin if width == 1 else (pos_i - origin) // width
             if block_i != block and i != first:
                 if 0 <= block < blocks:
                     influence_d = d_sample[n] * su + d_global * sv
@@ -404,28 +415,42 @@ def sampling_uncertainty(cells, theta, common, observed, *, hessian=None):
     windows = {}
     # The two physical scales share an origin and the coarse width is a multiple of the
     # fine width. Each block's influence is linear in its three score sums.
-    width = SANDWICH_WINDOWS_BP[0]
-    coarse = SANDWICH_WINDOWS_BP[-1]
-    coords = np.require(
-        cells.markers if cells.positions is None else cells.positions,
-        dtype=np.int64,
-        requirements=("C", "W"),
-    )
+    fine_width = SANDWICH_WINDOWS_BP[0]
+    coarse_width = SANDWICH_WINDOWS_BP[-1]
+    ratio = coarse_width // fine_width
+    if cells.fine_blocks is not None:
+        raw_fb = np.asarray(cells.fine_blocks)
+        coords = np.require(
+            raw_fb,
+            dtype=np.int32 if raw_fb.dtype == np.int32 else np.int64,
+            requirements=("C", "W"),
+        )
+        step_width = 1
+    else:
+        raw_coords = cells.markers if cells.positions is None else cells.positions
+        if raw_coords is None:
+            raise ValueError("Cells requires fine_blocks, positions, or markers for block sandwich")
+        coords = np.require(raw_coords, dtype=np.int64, requirements=("C", "W"))
+        step_width = fine_width
     nonempty = np.diff(cells.offsets) > 0
     start_all = int(cells.offsets[0])
     stop_all = int(cells.offsets[-1])
     if not nonempty.any() or stop_all <= start_all or len(coords) == 0:
         return correlation, {}
     active_coords = coords[start_all:stop_all]
-    origin = (int(active_coords.min()) // coarse) * coarse
-    blocks = (int(active_coords.max()) - origin) // width + 1
+    if cells.fine_blocks is not None:
+        origin = (int(active_coords.min()) // ratio) * ratio
+        blocks = int(active_coords.max()) - origin + 1
+    else:
+        origin = (int(active_coords.min()) // coarse_width) * coarse_width
+        blocks = (int(active_coords.max()) - origin) // fine_width + 1
     coeffs = np.require(cells.coefficients, dtype=np.float64, requirements=("C", "W"))
     offsets = np.require(cells.offsets, dtype=np.int64, requirements=("C", "W"))
     with bounded_team(cells.samples):
         rows, seen = _block_influences(
             coeffs, offsets, coords, np.require(theta[:-1], dtype=np.float64, requirements=("C", "W")), d, common,
             np.require(d_influence[:-1], dtype=np.float64, requirements=("C", "W")), d_influence[-1],
-            information, common_cross, origin, width, blocks,
+            information, common_cross, origin, step_width, blocks,
         )
     fine = rows.sum(axis=0)
     occupied = seen.any(axis=0)

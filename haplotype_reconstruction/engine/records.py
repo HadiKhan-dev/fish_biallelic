@@ -25,7 +25,8 @@ from typing import IO, Any, TypedDict
 
 from ..core.digest import canonical_json, jsonable
 from ..core.files import atomic_path
-from ..store.releases import CURRENT_RELEASE, require_current_release, unsupported_release
+from ..core.release import writer_release
+from ..store.releases import require_current_release, unsupported_release
 from .runtime import affinity_cpus
 
 _LOG = logging.getLogger(__name__)
@@ -280,7 +281,7 @@ class RunRecorder:
         self._publish_warned: set[str] = set()
         self.data = dict(
             schema="run-record-v5",
-            release=CURRENT_RELEASE,
+            release=writer_release(),
             command=command,
             state="running",
             started_utc=datetime.now(UTC).isoformat(),

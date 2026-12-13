@@ -253,6 +253,9 @@ REFIT_SUMMARY_COLUMNS = (
     "changed_sites",
     "median_changed_gain_nats",
     "excluded_samples",
+    "guard_sites",
+    "yield_changed_alleles",
+    "yield_reversed_alleles",
 )
 """Columns in published order.
 
@@ -266,8 +269,11 @@ REFIT_SUMMARY_COLUMNS = (
     filled_alleles: filled alleles (1).
     changed_inference_alleles: changed inference alleles (1).
     changed_sites: changed sites (site).
-    median_changed_gain_nats: median changed gain nats (nats).
+    median_changed_gain_nats: median primary-refit likelihood gain over changed alleles with finite primary gain, empty when none exist (nats).
     excluded_samples: number of ordered samples in founder_refit/excluded_samples.csv (count).
+    guard_sites: sites reaching the primary coordinate-sweep guard (site).
+    yield_changed_alleles: changed alleles whose final call came from the read-yield loss refit (count).
+    yield_reversed_alleles: primary-refit allele moves reversed back to the input released call by the read-yield loss refit (count).
 """
 
 PHASE_SUMMARY_COLUMNS = (

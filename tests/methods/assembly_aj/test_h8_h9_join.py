@@ -17,7 +17,7 @@ from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
 from haplotype_reconstruction.science.assembly.hierarchy.costs import batch_memory_bytes, batch_threads
-from haplotype_reconstruction.science.assembly.join.certify import PanelForwards, move_bounds
+from haplotype_reconstruction.science.assembly.join.certify import PanelForwards, move_bounds, structural_bounds
 from haplotype_reconstruction.science.assembly.join.emissions import (
     as_penalties,
     base_switch_penalties,
@@ -658,6 +658,212 @@ def test_structural_and_replace_bounds_match_move_bounds_under_wild_asymmetric_p
     assert replace_checked > 0
 
 
+@pytest.mark.method_unit("aj17")
+@pytest.mark.parametrize(
+    "k,founders_blk,bins_blk,samples",
+    [
+        (1, (3, 3, 3), (4, 5, 4), 6),
+        (2, (3, 4, 3), (4, 5, 4), 8),
+        (4, (4, 4, 4, 4), (4, 5, 4, 5), 8),
+        (8, (4, 4, 4), (15, 16, 15), 6),
+        (12, (4, 4, 4), (18, 18, 18), 5),
+        # Multi-tile (> 64 bins/block) verifies 64-bin emission tiling in Pass 1, Pass 2 and _eval_local_block.
+        (4, (4, 4, 4), (70, 72, 68), 5),
+    ],
+)
+def test_p6a_structural_bounds_exhaustive_move_bounds_parity(k, founders_blk, bins_blk, samples):
+    """Exhaustive P6a parity against move_bounds across K = 1, 2, 4, 8, 12, multi-tile blocks (> 64 bins),
+    varying penalties, coldspots (pen = 0 and 37), multi-way exact ties, and founder-chunked calls."""
+    rng = np.random.default_rng(44100 + k * 100 + sum(bins_blk))
+    layout = random_layout(rng, samples, founders_blk, bins_blk, low=-4.0, high=2.0)
+    if k >= 4:
+        # Sample 0 has an exact multi-way tie across all states and bins.
+        for b in range(len(bins_blk)):
+            layout.block(b)[0, :, :] = 0.0
+    total_bins = layout.total_bins
+    penalties = rng.choice([0.0, 0.5, 4.0, 12.0, 37.0], size=total_bins).astype(np.float64)
+    penalties[0] = 0.0
+    # Ensure explicit coldspot (0.0) and high-penalty (37.0) edges are always present.
+    penalties[1] = 0.0
+    if total_bins > 2:
+        penalties[2] = 37.0
+
+    paths = set()
+    while len(paths) < k:
+        paths.add(tuple(int(rng.integers(0, f)) for f in founders_blk))
+    rows = np.asarray(sorted(paths), dtype=np.int64)
+    forwards = PanelForwards(layout, rows, penalties, total_bins)
+    offsets = np.ascontiguousarray(layout.offsets[:-1], dtype=np.int64)
+    sample_ids = np.arange(samples, dtype=np.int64)
+
+    moves = Moves(rows, k + 1)
+    moves.add_structural(layout.founders.tolist())
+    moves.finish()
+    n_moves = moves.kernel_moves - moves.pool_moves
+    assert n_moves >= 2
+
+    keep_all = lambda sums: np.ones(len(sums), dtype=bool)  # noqa: E731
+    # Unchunked vs founder-chunked (limit forcing multiple founder chunks when k > 1).
+    unchunked_sums, unchunked_per = structural_move_bounds(
+        forwards, moves, moves.new_paths, offsets, keep_all, limit=n_moves + 1
+    )
+    chunk_limit = max(1, n_moves // 3)
+    chunked_sums, chunked_per = structural_move_bounds(
+        forwards, moves, moves.new_paths, offsets, keep_all, limit=chunk_limit
+    )
+
+    # Founder chunking preserves summed bounds, exact top-2 ordering, and top-2 gap well below meaningful scale.
+    assert_allclose(chunked_sums, unchunked_sums, **DP_TOL)
+    u_ord = np.argsort(-unchunked_sums, kind="stable")
+    c_ord = np.argsort(-chunked_sums, kind="stable")
+    assert int(c_ord[0]) == int(u_ord[0])
+    assert int(c_ord[1]) == int(u_ord[1])
+    gap_unchunked = float(unchunked_sums[u_ord[0]] - unchunked_sums[u_ord[1]])
+    gap_chunked = float(chunked_sums[c_ord[0]] - chunked_sums[c_ord[1]])
+    assert_allclose(gap_chunked, gap_unchunked, **DP_TOL)
+
+    # Exhaustive per-sample move_bounds verification across every structural move.
+    ref_sums = np.empty(n_moves, dtype=np.float64)
+    lo = moves.pool_moves
+    for pos in range(n_moves):
+        mv = lo + pos
+        a = int(moves.first_removed[mv])
+        b = int(moves.second_removed[mv])
+        n1 = int(moves.first_new[mv])
+        n2 = int(moves.second_new[mv])
+        new_rows = (
+            np.ascontiguousarray(moves.new_paths[[n1, n2]], dtype=np.int64)
+            if n2 >= 0
+            else np.ascontiguousarray(moves.new_paths[n1 : n1 + 1], dtype=np.int64)
+        )
+        direct = move_bounds(
+            *layout.arrays(),
+            rows,
+            penalties,
+            total_bins,
+            forwards.forward,
+            forwards.index,
+            forwards.excluded,
+            forwards.second,
+            forwards.pairs,
+            new_rows,
+            a,
+            b,
+            sample_ids,
+        )
+        # Prefix+suffix reassociation vs forward-only move_bounds agrees within DP_TOL.
+        assert_allclose(chunked_per[pos], direct, **DP_TOL)
+        ref_sums[pos] = float(direct.sum())
+
+    r_ord = np.argsort(-ref_sums, kind="stable")
+    # Exact winner and exact second-best match exhaustive move_bounds, and top-2 gap agrees within DP_TOL.
+    assert int(c_ord[0]) == int(r_ord[0])
+    assert int(c_ord[1]) == int(r_ord[1])
+    gap_ref = float(ref_sums[r_ord[0]] - ref_sums[r_ord[1]])
+    assert_allclose(gap_chunked, gap_ref, **DP_TOL)
+
+
+@pytest.mark.method_unit("aj17")
+def test_p6a_structural_bounds_zero_local_moves_and_partial_tables():
+    """P6a handles n_local == 0, splice-only tables, and onesided-only tables with exact move_bounds parity."""
+    rng = np.random.default_rng(44199)
+    samples = 6
+    layout = random_layout(rng, samples, (4, 4, 4), (6, 7, 6), low=-4.0, high=2.0)
+    rows = np.array([[0, 0, 0], [1, 1, 1], [2, 2, 2], [3, 3, 3]], dtype=np.int64)
+    penalties = rng.choice([0.0, 2.0, 37.0], size=layout.total_bins).astype(np.float64)
+    penalties[0] = 0.0
+    forwards = PanelForwards(layout, rows, penalties, layout.total_bins)
+    offsets = np.ascontiguousarray(layout.offsets[:-1], dtype=np.int64)
+    sample_ids = np.arange(samples, dtype=np.int64)
+
+    # 1. n_local == 0 with both onesided and splice moves
+    lm_empty = np.zeros((0, 4), dtype=np.int64)
+    os_tab = np.full((4, 4, 3), -1, dtype=np.int64)
+    sp_tab = np.full((4, 4, 3), -1, dtype=np.int64)
+    os_tab[0, 1, 1] = 0
+    os_tab[2, 3, 2] = 1
+    sp_tab[0, 1, 2] = 2
+    sp_tab[1, 3, 1] = 3
+    active = np.array([True, False, True, False], dtype=np.bool_)
+    got = structural_bounds(
+        *layout.arrays(),
+        rows,
+        penalties,
+        layout.total_bins,
+        forwards.forward,
+        forwards.index,
+        forwards.excluded,
+        forwards.second,
+        forwards.pairs,
+        offsets,
+        active,
+        lm_empty,
+        os_tab,
+        sp_tab,
+        4,
+    )
+    expected_specs = [
+        (np.array([[0, 1, 1]], np.int64), 0, -1),
+        (np.array([[2, 2, 3]], np.int64), 2, -1),
+        (np.array([[0, 0, 1], [1, 1, 0]], np.int64), 0, 1),
+        (np.array([[1, 3, 3], [3, 1, 1]], np.int64), 1, 3),
+    ]
+    for col, (nr, a, b) in enumerate(expected_specs):
+        ref = move_bounds(
+            *layout.arrays(),
+            rows,
+            penalties,
+            layout.total_bins,
+            forwards.forward,
+            forwards.index,
+            forwards.excluded,
+            forwards.second,
+            forwards.pairs,
+            nr,
+            a,
+            b,
+            sample_ids,
+        )
+        assert_allclose(got[:, col], ref, **DP_TOL)
+
+    # 2. Splice-only chunk (active all False, n_local == 0, onesided all -1)
+    sp_only = np.full((4, 4, 3), -1, dtype=np.int64)
+    sp_only[0, 2, 1] = 0
+    got_sp = structural_bounds(
+        *layout.arrays(),
+        rows,
+        penalties,
+        layout.total_bins,
+        forwards.forward,
+        forwards.index,
+        forwards.excluded,
+        forwards.second,
+        forwards.pairs,
+        offsets,
+        np.zeros(4, dtype=np.bool_),
+        lm_empty,
+        np.full((4, 4, 3), -1, dtype=np.int64),
+        sp_only,
+        1,
+    )
+    ref_sp = move_bounds(
+        *layout.arrays(),
+        rows,
+        penalties,
+        layout.total_bins,
+        forwards.forward,
+        forwards.index,
+        forwards.excluded,
+        forwards.second,
+        forwards.pairs,
+        np.array([[0, 2, 2], [2, 0, 0]], np.int64),
+        0,
+        2,
+        sample_ids,
+    )
+    assert_allclose(got_sp[:, 0], ref_sp, **DP_TOL)
+
+
 @pytest.mark.method_unit("aj03")
 def test_minimum_switches_matches_exact_enumeration_under_nonuniform_penalties():
     layout = random_layout(np.random.default_rng(44003), 3, [2, 2], [2, 2], low=-3.0, high=3.0)
@@ -786,16 +992,20 @@ def test_join_kernels_compile_only_declared_overloads():
     task, evidence, _ = design(44030, blocks=4, sites=16, samples=24, founders=4, decoys=1, recomb=0.25)
     run_join(task, evidence, report_switches=True)
 
-    # Also exercise both direct and segment paths in structural_bounds + explicit prune=False in pair_segment_dp.
-    rng = np.random.default_rng(44031)
-    layout = random_layout(rng, 4, [4, 4, 4], [3, 3, 3])
-    rows = np.array([[0, 0, 0], [1, 1, 1], [2, 2, 2], [3, 3, 3], [0, 1, 2], [1, 2, 3]], dtype=np.int64)
-    pen = np.array([0.0] + [1.5] * (layout.total_bins - 1), dtype=np.float64)
-    forwards = PanelForwards(layout, rows, pen, layout.total_bins)
-    moves = Moves(rows, len(rows))
-    moves.add_structural(layout.founders.tolist())
-    moves.finish()
-    lower_bounds(moves, forwards, float(panel_scores(layout, rows, pen).sum()), lambda x: np.asarray(x, np.int64), layout.offsets[:-1])
+    # Also exercise both segment (short span) and anchor-grouped (long span) paths in structural_bounds
+    # plus explicit prune=False in pair_segment_dp.
+    for bins_blk in ([3, 3, 3], [20, 22, 24]):
+        rng = np.random.default_rng(44031 + sum(bins_blk))
+        layout = random_layout(rng, 4, [4, 4, 4], bins_blk)
+        rows = np.array([[0, 0, 0], [1, 1, 1], [2, 2, 2], [3, 3, 3], [0, 1, 2], [1, 2, 3]], dtype=np.int64)
+        pen = np.array([0.0] + [1.5] * (layout.total_bins - 1), dtype=np.float64)
+        forwards = PanelForwards(layout, rows, pen, layout.total_bins)
+        moves = Moves(rows, len(rows))
+        moves.add_structural(layout.founders.tolist())
+        moves.finish()
+        lower_bounds(
+            moves, forwards, float(panel_scores(layout, rows, pen).sum()), lambda x: np.asarray(x, np.int64), layout.offsets[:-1]
+        )
     splice_scores(layout, rows, pen)
 
     first, second = pair_lists(np.ones(4, np.bool_))

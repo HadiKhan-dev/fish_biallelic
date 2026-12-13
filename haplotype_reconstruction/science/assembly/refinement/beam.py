@@ -508,8 +508,9 @@ class WindowBeam:
         spans = [
             (a, c) if kind == "fine" else (self.coarse[0][a][0], self.coarse[0][c - 1][1])
             for kind, a, c in (self.templates if templates is None else templates)
+            if kind == "fine" or self.coarse is not None
         ]
-        b = max(int(self.bin_offsets[c] - self.bin_offsets[a]) for a, c in spans)
+        b = max((int(self.bin_offsets[c] - self.bin_offsets[a]) for a, c in spans), default=0)
         # + one contiguous copy of the rank table, resets and bin rows per unit kind (generate's unit lists).
         width = BEAM_WIDTH if width is None else int(width)
         return int(
@@ -560,6 +561,10 @@ class WindowBeam:
             box_max_gap=0.0,
         )
         proposals = []
+        if not len(templates) or not len(focals):
+            return proposals, stats
+        if not any(label == "fine" or self.coarse is not None for label, _, _ in templates):
+            return proposals, stats
         seen = set()
         first, second = unordered_pairs(len(X))
         states = len(first)
@@ -571,73 +576,31 @@ class WindowBeam:
         ):
             with budget.scope(threads):
                 ff, gg = potts_bin_messages(haps, self.logs, self.bin_offsets, self.rho)
+                per = len(focals)
+                # Polish requests every focal. Other callers' restricted banks
+                # remain fresh; no partial result can populate a complete slot.
+                retained = stores is not None and np.array_equal(focals, np.arange(len(X)))
+                # Shared zero-byte C-contiguous dummy arrays keep inactive unit slots
+                # type- and index-identical inside the Numba typed Lists without slicing.
+                empty_logs = np.empty((0, 0, self.logs.shape[2]), np.float64)
+                empty_cc = np.empty((0, 0), np.float64)
+                empty_cols = np.empty((0, 0), np.int64)
+                empty_choices = np.empty((0, 0), np.int64)
+
                 for kind in ("fine", "coarse"):
                     if kind == "coarse" and self.coarse is None:
                         continue
-                    # The alphabet and unit preparation below is serial Python: one thread (the rest returned to
-                    # peers); the beam re-claims up to its reserved scratch team before its kernel.
-
-                    groups, alphabets = self._units(X, kind)
-                    # Prepared-row content orders each unit's alphabet (unknown aliases are row-specific).
-                    alphabets = [
-                        p[
-                            sorted(
-                                range(len(p)),
-                                key=lambda r: (
-                                    tuple(self.leaf_content_keys[b][p[r, b - a]] for b in range(a, c)),
-                                    tuple(p[r]),
-                                ),
-                                reverse=reverse,
-                            )
-                        ]
-                        for (a, c), p in zip(groups, alphabets, strict=False)
-                    ]
-                    cur = np.asarray(
-                        [
-                            [
-                                next(r for r, path in enumerate(p) if np.array_equal(path, X[f, a:c]))
-                                for f in range(len(X))
-                            ]
-                            for (a, c), p in zip(groups, alphabets, strict=False)
-                        ],
-                        np.int64,
-                    )
-                    logs = List()
-                    cc = List()
-                    cols = List()
-                    choices = List()
-                    for (a, c), p in zip(groups, alphabets, strict=False):
-                        lo, hi = self.bin_offsets[a], self.bin_offsets[c]
-                        logs.append(np.ascontiguousarray(self.logs[:, lo:hi]))
-                        cc.append(np.ascontiguousarray(self.rho[:, lo:hi]))
-                        cols.append(np.ascontiguousarray(haps[:, lo:hi]))
-                        choices.append(
-                            np.ascontiguousarray(
-                                np.concatenate(
-                                    [
-                                        np.repeat(p[:, b - a : b - a + 1], self.bin_counts[b], axis=1)
-                                        for b in range(a, c)
-                                    ],
-                                    axis=1,
-                                ),
-                                np.int64,
-                            )
-                        )
-                    groups_arr = np.asarray(groups, np.int64)
-                    tasks = np.asarray(
-                        [(a, c, int(f)) for label, a, c in templates if label == kind for f in focals], np.int64
-                    )
-                    if not len(tasks):
+                    kind_templates = [(a, c) for label, a, c in templates if label == kind]
+                    if not kind_templates:
                         continue
-
+                    groups = [(b, b + 1) for b in range(self.blocks)] if kind == "fine" else self.coarse[0]
+                    tasks = np.asarray(
+                        [(a, c, int(f)) for a, c in kind_templates for f in focals], np.int64
+                    )
                     results = [None] * len(tasks)
                     problems = []
-                    per = len(focals)
-                    # Polish requests every focal. Other callers' restricted banks
-                    # remain fresh; no partial result can populate a complete slot.
-                    retained = stores is not None and np.array_equal(focals, np.arange(len(X)))
                     if retained:
-                        for j, (a, c) in enumerate((a, c) for label, a, c in templates if label == kind):
+                        for j, (a, c) in enumerate(kind_templates):
                             A, C = groups[a][0], groups[c - 1][1]
                             key, frame, position = stores.beam_problem(
                                 kind, a, c, width, reverse, X[:, A:C], ff[A], gg[C]
@@ -648,59 +611,129 @@ class WindowBeam:
                             if found is not None:
                                 results[j * per : (j + 1) * per] = [found[position[f]] for f in focals]
                     todo = [t for t in range(len(tasks)) if results[t] is None]
-                    # Each (window, founder) beam is independent. Dynamic template
-                    # mapping lends freed CPUs while the bank runs and avoids a
-                    # static prange chunk waiting behind its most expensive beam.
-                    # Only dispatch is cost-ordered; restore task order below.
-                    unit_work = np.r_[
-                        0,
-                        np.cumsum(
-                            [
-                                len(p) * int(self.bin_offsets[c] - self.bin_offsets[a])
-                                for (a, c), p in zip(groups, alphabets, strict=True)
-                            ]
-                        ),
-                    ]
-                    order = sorted(
-                        todo,
-                        key=lambda t: (-int(unit_work[tasks[t, 1]] - unit_work[tasks[t, 0]]), t),
-                    )
 
-                    def solve(t, problem=(tasks, logs, cc, cols, choices, groups_arr, cur)):
-                        tasks, logs, cc, cols, choices, groups, current = problem
-                        a, c, f = tasks[t]
-                        return beam_template(
-                            logs,
-                            cc,
-                            states,
-                            cols,
-                            choices,
-                            first,
-                            second,
-                            f,
-                            groups,
-                            ff,
-                            gg,
-                            a,
-                            c,
-                            width,
-                            current,
-                            quantum,
+                    # Lazy per-unit alphabet construction (prepared-row content orders each
+                    # unit's alphabet; unknown aliases are row-specific): only build units
+                    # needed by uncached todo tasks or by winning offers decoded below.
+                    alphabets_cache: dict[int, np.ndarray] = {}
+
+                    def get_alphabet(
+                        u: int,
+                        _kind: str = kind,
+                        _groups: list[tuple[int, int]] = groups,
+                        _cache: dict[int, np.ndarray] = alphabets_cache,
+                    ) -> np.ndarray:
+                        arr = _cache.get(u)
+                        if arr is not None:
+                            return arr
+                        a, c = _groups[u]
+                        if _kind == "fine":
+                            p = np.arange(self.ws.panels[a].rows, dtype=np.int64)[:, None]
+                        else:
+                            context = self.coarse[1]
+                            unique = {tuple(map(int, row)) for row in (*X[:, a:c], *context[u])}
+                            p = np.asarray(sorted(unique), np.int64)
+                        order_u = sorted(
+                            range(len(p)),
+                            key=lambda r: (
+                                tuple(self.leaf_content_keys[b][p[r, b - a]] for b in range(a, c)),
+                                tuple(p[r]),
+                            ),
+                            reverse=reverse,
+                        )
+                        arr = p[order_u]
+                        _cache[u] = arr
+                        return arr
+
+                    if todo:
+                        # The alphabet and unit preparation below is serial Python: one thread (the rest
+                        # returned to peers); the beam re-claims up to its reserved scratch team before its
+                        # kernel. Only units touched by at least one uncached todo task are sliced.
+                        active_u = np.zeros(len(groups), dtype=np.bool_)
+                        for t in todo:
+                            a, c, _ = tasks[t]
+                            active_u[a:c] = True
+                        cur = np.zeros((len(groups), len(X)), np.int64)
+                        logs = List()
+                        cc = List()
+                        cols = List()
+                        choices = List()
+                        unit_cost = np.zeros(len(groups), np.int64)
+                        for u, (a, c) in enumerate(groups):
+                            if not active_u[u]:
+                                logs.append(empty_logs)
+                                cc.append(empty_cc)
+                                cols.append(empty_cols)
+                                choices.append(empty_choices)
+                                continue
+                            p = get_alphabet(u)
+                            for f in range(len(X)):
+                                cur[u, f] = next(r for r, path in enumerate(p) if np.array_equal(path, X[f, a:c]))
+                            lo, hi = self.bin_offsets[a], self.bin_offsets[c]
+                            logs.append(np.ascontiguousarray(self.logs[:, lo:hi]))
+                            cc.append(np.ascontiguousarray(self.rho[:, lo:hi]))
+                            cols.append(np.ascontiguousarray(haps[:, lo:hi]))
+                            choices.append(
+                                np.ascontiguousarray(
+                                    np.concatenate(
+                                        [
+                                            np.repeat(p[:, b - a : b - a + 1], self.bin_counts[b], axis=1)
+                                            for b in range(a, c)
+                                        ],
+                                        axis=1,
+                                    ),
+                                    np.int64,
+                                )
+                            )
+                            unit_cost[u] = len(p) * int(hi - lo)
+                        groups_arr = np.asarray(groups, np.int64)
+                        # Each (window, founder) beam is independent. Dynamic template
+                        # mapping lends freed CPUs while the bank runs and avoids a
+                        # static prange chunk waiting behind its most expensive beam.
+                        # Only dispatch is cost-ordered; restore task order below.
+                        unit_work = np.r_[0, np.cumsum(unit_cost)]
+                        order = sorted(
+                            todo,
+                            key=lambda t: (-int(unit_work[tasks[t, 1]] - unit_work[tasks[t, 0]]), t),
                         )
 
-                    solved = budget.map(solve, order)
-                    for t, result in zip(order, solved, strict=True):
-                        results[t] = result
-                    if retained:
-                        for j in sorted({t // per for t in todo}):
-                            slot, key, frame = problems[j]
-                            block = results[j * per : (j + 1) * per]
-                            stores.put(stores.beam, slot, key, [block[f] for f in frame])
+                        def solve(t, problem=(tasks, logs, cc, cols, choices, groups_arr, cur)):
+                            tasks, logs, cc, cols, choices, groups, current = problem
+                            a, c, f = tasks[t]
+                            return beam_template(
+                                logs,
+                                cc,
+                                states,
+                                cols,
+                                choices,
+                                first,
+                                second,
+                                f,
+                                groups,
+                                ff,
+                                gg,
+                                a,
+                                c,
+                                width,
+                                current,
+                                quantum,
+                            )
+
+                        solved = budget.map(solve, order)
+                        for t, result in zip(order, solved, strict=True):
+                            results[t] = result
+                        if retained:
+                            for j in sorted({t // per for t in todo}):
+                                slot, key, frame = problems[j]
+                                block = results[j * per : (j + 1) * per]
+                                stores.put(stores.beam, slot, key, [block[f] for f in frame])
+                        del solve, solved, logs, cc, cols, choices
+
                     paths = [result[0] for result in results]
                     values = np.asarray([result[1] for result in results])
                     counts = np.asarray([result[2] for result in results])
                     cert = np.asarray([result[3] for result in results])
-                    del solved, results
+                    del results
                     stats["max_frontier"] = max(stats["max_frontier"], int(counts[:, 0].max(initial=0)))
                     stats["children"] += int(counts[:, 1].sum())
                     stats["beam_cut"] += int(counts[:, 2].sum())
@@ -717,7 +750,7 @@ class WindowBeam:
                         # Offer only a surrogate improvement above the offer quantum.
                         if not values[t] > quantum:
                             continue
-                        rows = np.concatenate([alphabets[u][path[u - i]] for u in range(i, j)])
+                        rows = np.concatenate([get_alphabet(u)[path[u - i]] for u in range(i, j)])
                         if np.array_equal(rows, X[f, a:c]):
                             continue
                         key = kind, a, c, int(f), tuple(map(int, rows))

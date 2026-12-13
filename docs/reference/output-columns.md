@@ -927,8 +927,11 @@ Source: [`REFIT_SUMMARY_COLUMNS`](../../haplotype_reconstruction/outputs/reports
 | 8 | `filled_alleles` | filled alleles (1). |
 | 9 | `changed_inference_alleles` | changed inference alleles (1). |
 | 10 | `changed_sites` | changed sites (site). |
-| 11 | `median_changed_gain_nats` | median changed gain nats (nats). |
+| 11 | `median_changed_gain_nats` | median primary-refit likelihood gain over changed alleles with finite primary gain, empty when none exist (nats). |
 | 12 | `excluded_samples` | number of ordered samples in founder_refit/excluded_samples.csv (count). |
+| 13 | `guard_sites` | sites reaching the primary coordinate-sweep guard (site). |
+| 14 | `yield_changed_alleles` | changed alleles whose final call came from the read-yield loss refit (count). |
+| 15 | `yield_reversed_alleles` | primary-refit allele moves reversed back to the input released call by the read-yield loss refit (count). |
 
 ## family_phase/summary.csv
 

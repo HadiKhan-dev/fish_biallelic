@@ -814,6 +814,8 @@ Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_recons
 | `omissions` | `tuple[DiscoveryOmission, ...]` | state | () | 1 | tuple[DiscoveryOmission, ...] | True | `()` |
 | `unresolved` | `bool` | call | () | 1 | bool | True | `False` |
 | `archive_max_k` | `int &#124; None` | state | () | 1 | int &#124; None | True | `None` |
+| `shadow_merged` | `bool` | state | () | 1 | bool | True | `False` |
+| `shadow_merge_delta_nats` | `float` | state | () | nats | float64 | True | `0.0` |
 
 ## discovery.DiscoveredBlock
 
@@ -831,7 +833,7 @@ Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_recons
 | `alt_probability` | `NDArray[np.float64]` | state | ('K', 'L') | probability | float64 | True | `required` |
 | `support` | `NDArray[np.int32]` | report | ('K', 'L') | count | int32 | True | `required` |
 | `unknown_mass` | `float` | state | () | 1 | float | True | `required` |
-| `unknown_copies` | `int` | state | () | count | int | True | `required` |
+| `unknown_copies` | `float` | state | () | count | float64 | True | `required` |
 | `copies` | `int` | state | () | count | int | True | `required` |
 | `nll` | `float` | state | () | nats | float64 | True | `required` |
 | `search` | `DiscoverySearchStatus` | state | () | 1 | DiscoverySearchStatus | True | `required` |
@@ -853,7 +855,7 @@ Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_recons
 | `block` | `int` | state | () | block | int | True | `required` |
 | `kind` | `Literal['uninformative', 'discovered']` | state | () | 1 | str | True | `required` |
 | `result` | `DiscoveredBlock &#124; None` | state | () | 1 | DiscoveredBlock &#124; None | True | `required` |
-| `unknown_copies` | `int` | state | () | count | int | True | `required` |
+| `unknown_copies` | `float` | state | () | count | float64 | True | `required` |
 | `copies` | `int` | state | () | count | int | True | `required` |
 
 ## discovery.UnexplainedCopyEstimate
@@ -862,7 +864,7 @@ Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_recons
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `unknown_copies` | `int` | state | () | count | int | True | `required` |
+| `unknown_copies` | `float` | state | () | count | float64 | True | `required` |
 | `copies` | `int` | state | () | count | int | True | `required` |
 
 ## evidence.ContigEvidence
@@ -1720,7 +1722,7 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-Decision input: the run's material units, summed from every informative contig's pieces (not a record). contigs: one name per material unit (H rows, "unit:<k>"); real_contigs: the informative contigs (C) in configured order. Each unit is consecutive working-map material of about 1 Morgan (MaterialParameters) and may straddle components and contigs; every array below carries the leading unit axis H. edges: int64 [E, 2] the eligible (child, parent) edges, child-major with parents ascending (np.argwhere(eligibility.parents)). one, edge_matched and edge_exposed are float64 [H, E] on this axis. zero float64 [H, N]; two, pair_explained, pair_exposed float64 [H, T] (panel rows); total_bins float64 [H]; informative_markers int64 [H]; junctions / callable_bins float64 [H, N]; junction_dyads int64 [D, 2] and transmission_log_likelihood float64 [H, D] in nats (sums of the pieces' per-bin increments); working_morgans float64 [H]: each unit's working length (Morgans of the configured working map: sum of -0.5 ln(1 - 2 theta) over its selector boundaries); it sets the unit's direction failure probability (orientation.unit_failure) and is reported. material_morgans: U, the working Morgans of the informative components. regime: "standard" or "low_material" (material.classify of regime_basis_morgans). regime_morgans: the Morgans the regime reads when the material choice applies the estimated map's regime (regimes.material_choice); NaN: U itself. pieces / piece_contig / piece_unit: every contig-component piece of the units (report and audit only). contig_*: per informative contig sums of the pieces (reports: evidence summary, painted junction rates).
+Decision input: the run's material units, summed from every informative contig's pieces (not a record). contigs: one name per material unit (H rows, "unit:<k>"); real_contigs: the informative contigs (C) in configured order. Each unit is consecutive working-map material of about 1 Morgan (MaterialParameters) and may straddle components and contigs; every array below carries the leading unit axis H. edges: int64 [E, 2] the eligible (child, parent) edges, child-major with parents ascending (np.argwhere(eligibility.parents)). one, edge_matched and edge_exposed are float64 [H, E] on this axis. zero float64 [H, N]; two, pair_explained, pair_exposed float64 [H, T] (panel rows); total_bins float64 [H] (trapezoidal Morgan-weighted nominal painting bins conserving L / nominal_morgans, with genome-wide zero-span uniform fallback); informative_markers int64 [H]; junctions / callable_bins float64 [H, N]; junction_dyads int64 [D, 2] and transmission_log_likelihood float64 [H, D] in nats (sums of the pieces' per-bin increments); working_morgans float64 [H]: each unit's working length (Morgans of the configured working map: sum of -0.5 ln(1 - 2 theta) over its selector boundaries); it sets the unit's direction failure probability (orientation.unit_failure) and is reported. material_morgans: U, the working Morgans of the informative components. regime: "standard" or "low_material" (material.classify of regime_basis_morgans). regime_morgans: the Morgans the regime reads when the material choice applies the estimated map's regime (regimes.material_choice); NaN: U itself. pieces / piece_contig / piece_unit: every contig-component piece of the units (report and audit only). contig_*: per informative contig sums of the pieces (reports: evidence summary, painted junction rates).
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
@@ -3225,6 +3227,7 @@ Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruc
 |---|---|---|---|---|---|---|---|
 | `distance_morgans` | `np.ndarray` | state | ('M-1',) | Morgans | float64 | True | `required` |
 | `protected` | `tuple[tuple[int, int], ...]` | state | ('P', '2') | bp | int64 | True | `required` |
+| `site_cum_morgans` | `np.ndarray &#124; None` | state | ('L',) | Morgans | float64 &#124; None | True | `None` |
 
 ## phase.PhaseInputIdentities
 
@@ -3573,6 +3576,8 @@ Source: [haplotype_reconstruction/contracts/refit.py](../../haplotype_reconstruc
 | `filled` | `NDArray[np.bool_]` | report | ('Q',) | 1 | bool | True | `required` |
 | `yield_sites` | `NDArray[np.int64] &#124; None` | state | ('A',) | site | int64 | True | `None` |
 | `yield_rho` | `NDArray[np.float64] &#124; None` | state | ('K', 'A') | 1 | float64 | True | `None` |
+| `move_source` | `NDArray[np.uint8] &#124; None` | report | ('Q',) | 1 | uint8 | True | `None` |
+| `yield_reversed_alleles` | `int` | report | () | 1 | int64 | True | `0` |
 | `panel` | `ComponentPanel &#124; None` | state | () | 1 | ComponentPanel &#124; None | False | `None` |
 
 ## refit.SiteMiss
@@ -3597,7 +3602,7 @@ Source: [haplotype_reconstruction/contracts/refit.py](../../haplotype_reconstruc
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
+| `schema` | `int` | diagnostic | () | 1 | int | True | `2` |
 | `contig` | `str` | obs | () | 1 | str | True | `required` |
 | `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | True | `required` |
 | `components` | `tuple[ComponentRefit, ...]` | call | ('C',) | 1 | ComponentRefit | True | `required` |

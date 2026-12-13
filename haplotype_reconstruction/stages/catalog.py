@@ -44,6 +44,13 @@ STAGES = {
         prefix="evidence",
         status=True,
     ),
+    "observation_counts": Stage(
+        "stages.observation.tasks", "stages.observation.records", "counts",
+        owners=("stages.observation.tasks",),
+        kernel_roots=("science.discovery.blocks", "science.shared.information"),
+        kernels=("shared.information",),
+        steps=("relatedness",), prefix="observation",
+    ),
     "observation_fits": Stage(
         "stages.observation.tasks", "stages.observation.records", "fits",
         owners=("stages.observation.tasks",),

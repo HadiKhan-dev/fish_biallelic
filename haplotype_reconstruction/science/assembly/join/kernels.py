@@ -12,51 +12,91 @@ Invariant: Declarations describe observed supported calls and do not select scie
 from haplotype_reconstruction.core.kernels import decode_signature
 
 SIGNATURES: dict[str, tuple[dict[str, str], ...]] = {
-    'haplotype_reconstruction.science.assembly.join.certify._advance_block': (
+    'haplotype_reconstruction.science.assembly.join.certify._advance_block_sym_single': (
         {
             "text": (
-                "(Array(float64, 1, 'C', False, aligned=True), int64, int64, int64, int64, int64, Literal"
-                "[bool](False), Array(int64, 2, 'C', False, aligned=True), int64, int64, Literal[int](-1)"
-                ", Array(float64, 1, 'C', False, aligned=True), bool, int64, Array(float64, 1, 'C', False"
-                ", aligned=True), Array(float64, 1, 'C', False, aligned=True), int64, Array(float64, 2, '"
-                "C', False, aligned=True))"
+                "(Array(float64, 3, 'C', False, aligned=True), int64, int64, Array(float64, 1, 'C', False"
+                ", aligned=True), bool, int64, Array(float64, 1, 'C', False, aligned=True), Array(float64"
+                ", 1, 'C', False, aligned=True), int64)"
             ),
             "pickle": (
-                'fCQCG0{{R30000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
+                'fCQE10RR910000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
                 'fNXOxT%Uvgz*Z*FsRa&=>LZ*r8Al#Cf}b!}o{E@N+UWiE7iaAk8YZg6>Yd2nTOl#B&Ia&lpLl#`T<2x4_<Y;<XEb'
                 'Ciq*Z(?d?V|0|0lun0~eUvDS1!Q!2aAlNe0%!${7;bfKVqq?0Z*pZWba`-Pb1rjZVQgV?bCiq)Mr?0kbd-~nXbVn'
-                '<lzo&aj0A3BZDo{<2WD(<VRSY$l#B>sX>@mKWOQhhOF)bTUt@1%Wt2-Cb%&Hvl#B#!WNB@bO96}qY+-qCb##=B0Y'
-                'j8%6pR&Na&lpLC}wPLVRSY$EFdvtEFeQElxP=CeF1fclv0#v0%!$j4~z#%Zggd5Wpb30lxPc1hm?JkC}<Rn1!-<{'
-                'HZ+uI7E3^k26Jg=Ze?VYh-eo}8g+-1Qj};XXeVeVXeVd_Xa#5wj1EF?Z){~@ZcJ%(WpZI`l#`Tb3r>fWeUvDS4qt'
-                '3(bY*g3Y+rU^Y;|RniHrnaYh`(qiHrnpVQpoUj1)|1bY*g3Y+GV)Z){yCMqzAoWhs=51z%%tWM!01e*ugWUu<b~W'
-                'pZI`UvznJWnW`qV`ycRXaZ;jXb+4BLT_(uWnpfVlay!+PKT6zlqhHvj09qDZ)}uk7fTX#hm=y3b%&HvlxPBI1!xF'
-                'p3r>fWeUvC@4rnK68cPCb8)zJ86pRyLa&lpLC~0nVHZ&|CGGr_uLn)MK7fpZxb%&HvlxQbtCujm_1!xb94oPlwWo'
-                'Kn_Olfpwa$#(glay!+PKT6zlqif2Uu<b~WpZI`Uv^<^b!C)F|NsC0j09h6WqFiJ|NsC0j1ymMX>?_BVQgP?d2nT4'
-                'V_{=xWt3<qj0A3BZDo{<5KL)wWpZI`TWM}|T_`OvDU^%|Vrg`DX=HS0luJO226Jg=Ze?VYh>QhaV{c?-ludyFb%&'
-                'HvlxQDlIA|wmA7~$FCujm_1!xFp3r>fWeUvC@4rm!@8cPCb8)zJ86pR&Na&lpLC}wPLVRSY$EFdyuEFeQElxP=Cf'
-                '&q1hlv0#*lr8'
+                '<lzo&aj0A3BZDo{<2WD(<VRSY$l#B>sX>@mKWOQhhOF)bTUt@1%Wt2-Cb%&Hvl#B#!WNB@bO9PAsY+-qCb##=B0Y'
+                'j8%6pR&Na&lpLC}wPLVRSY$EFd#vEFeQElxP=C(*bpdlv0#v0%!$j4~z#%Zggd5Wpb30lxPc1hm?JkC}<Rn1!-<{'
+                'HZ+uI7E3^k26Jg=Ze?VYh-eo}8g+-1Qj};XXaZ;jXb5NvPKT6zlqhHpXc=f4O95ybXdGx1j1^&Wa$$KWW^8X^bT%'
+                '|BATeYtAVVpXXctX_0d<FzQj}-{Xa#5wj0Zw*Z){~@Zj_UhXbVn<lzo&aXcUYDVsCG3lxP=A5_N}^Qj};XXe?+fX'
+                'eV@(E&'
             ),
         },
+    ),
+    'haplotype_reconstruction.science.assembly.join.certify._advance_block_sym_splice': (
         {
             "text": (
-                "(Array(float64, 1, 'C', False, aligned=True), int64, int64, int64, int64, int64, Literal"
-                "[bool](True), Array(int64, 2, 'C', False, aligned=True), int64, int64, int64, Array(floa"
-                "t64, 1, 'A', False, aligned=True), bool, int64, Array(float64, 1, 'C', False, aligned=Tr"
-                "ue), Array(float64, 1, 'C', False, aligned=True), int64, Array(float64, 2, 'C', False, a"
-                'ligned=True))'
+                "(Array(float64, 3, 'C', False, aligned=True), int64, int64, int64, Array(float64, 1, 'A'"
+                ", False, aligned=True), bool, int64, Array(float64, 1, 'C', False, aligned=True), Array("
+                "float64, 1, 'C', False, aligned=True), int64)"
             ),
             "pickle": (
-                'fCQE90ssI20000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
+                'fCQB$0ssI20000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
+                'fNXOxT%Uvgz*Z*FsRa&=>LZ*r8Al#Cf}b!}o{E@N+UWiE7iaAk8YZg6>Yd2nTOl#B&Ia&lpLl#`T<2x4_<Y;<XEb'
+                'Ciq*Z(?d?V|0|0lun0~eUvDS1!Q!2aAlNe0%!${7;bfKVqq?0Z*pZWba`-Pb1rjZVQgV?bCiq)Mr?0kbd-~nXbVn'
+                '<lzo&aj0A3BZDo{<2WD(<VRSY$l#B>sX>@mKWOQhhOF)bTUt@1%Wt2-Cb%&Hvl#B#!WNB@bO9PAsY+-qCb##=B0Y'
+                'j8%6pR&Na&lpLC}wPLVRSY$EFd#vEFeQElxP=C(*bpdlv0#v0%!$j4~z#%Zggd5Wpb30lxPc1hm?JkC}<Rn1!-<{'
+                'HZ+uI7E3^k26Jg=Ze?VYh-eo}8g+-1Qj};XXeVd_Xa#5pXbVn<lzo&aXbxx@Xc|iaXd8?HL6m3|j1^&Wa$$KWW^8'
+                'X^bT%|BATeYtAVDdVXctX|0d<FzQj}-{Xa#5wj0Zw*Z){~@Zj_UhXbVn<lzo&aXcUYDVsCG3lxP=A5_N}^Qj};XX'
+                'aZ;jXb5NvPKT6zlqhHpXc=f4O95ybXdGx1j1^&Wa$$KWW^8X^bT%|BATeYtAVVpXXctX_0d<FzQj};pXeV@(E&'
+            ),
+        },
+    ),
+    'haplotype_reconstruction.science.assembly.join.certify._eval_local_block': (
+        {
+            "text": (
+                "(Array(float64, 1, 'C', False, aligned=True), int64, int64, int64, int64, Array(int64, 2"
+                ", 'C', False, aligned=True), Array(float64, 1, 'C', False, aligned=True), Array(float64,"
+                " 1, 'C', False, aligned=True), Array(int64, 2, 'C', False, aligned=True), Array(float64,"
+                " 2, 'C', False, aligned=True), int64, bool, int64, int64, Array(int64, 2, 'C', False, al"
+                "igned=True), Array(float64, 3, 'C', False, aligned=True), Array(float64, 3, 'C', False, "
+                "aligned=True), Array(float64, 2, 'C', False, aligned=True), Array(float64, 2, 'C', False"
+                ", aligned=True), Array(float64, 2, 'C', False, aligned=True), int64)"
+            ),
+            "pickle": (
+                'fCQCv0ssI20000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
                 'fNXOxT%Uvgz*Z*FsRa&=>LZ*r8Al#Cf}b!}o{E@N+UWiE7iaAk8YZg6>Yd2nTOl#B&Ia&lpLl#`T<2x4_<Y;<XEb'
                 'Ciq*Z(?d?V|0|0lun0~eUvDS1!Q!2aAlNe0%!${7;bfKVqq?0Z*pZWba`-Pb1rjZVQgV?bCiq)Mr?0kbd-~nXbVn'
                 '<lzo&aj0A3BZDo{<2WD(<VRSY$l#B>sX>@mKWOQhhOF)bTUt@1%Wt2-Cb%&Hvl#B#!WNB@bO96}qY+-qCb##=B0Y'
-                'j8%6pR&Na&lpLC}wPLVRSY$EFdvtEFeQElxP=CeF1fclv0#v0%!$j4~z#%Zggd5Wpb30lxPc1hm?JkC}<Rn1!-<{'
-                'HZ+uI7E3^k26Jg=Ze?VYh-eo}8g+-1Qj};XXeVeVXeVd_Xa#5wj1EF?Z){~@ZcJ%(WpZI`l#`Tb3r>fWeUvDS4qt'
-                '3(bY*g3Y+rU^Y;|Rnh>QeZYh`(qh>QeoVQpoUj1x?0bY*g3Y+GV)Z){yCRC0A?DU^%_Ut@1%Wt2^W0gMx0Y-x05a'
-                '$#&=ba`-PUt?ioXl0aW0%!$j4~z#wZ*Od6VQ!R@lxPc1hm?JkC}<Rn1Y&P*Y?NphOA>X5lv0#+hm=y3XaZ;jXb5N'
-                'vPKT6zlqhHpXeVeIO9E&cXdGx1j1ysUa$$KWX>N2jG%O%8WGo;<DU@gzO@IM)hm=y3XeVeVXeVd_Xa#5pXbVn<lz'
-                'o&aXbxx@Xc|iaXd8?HL6m3|j1^&Wa$$KWW^8X^bT%|BATeYtAVDdVXctX{0d<FzQj};oXeVeNXdh@NXaZ;jXb5Nv'
-                'PKT6zlqhHpXc=f4O9E&cXdGx1j1^&Wa$$KWW^8X^bT%|BATneuAVVpXXctX_0d<FzQj~O*E&'
+                'j8%6pR&Na&lpLC}wPLVRSY$EFdvtEFeQElxP=Cf&q1hlv0#v0%!$j4~z#%Zggd5Wpb30lxPc1hm?JkC}<Rn1!-<{'
+                'HZ+uI7E3^k26Jg=Ze?VYh-eo}8g+-1Qj};XXeVeVXaZ;jXb5NvPKT6zlqhHpXeVeIO9E&cXdGx1j1ysUa$$KWX>N'
+                '2jG%O%8WGo;<DU@gzO{xKPhm=y3Xdh@FXe?*~Xa#5pXbVn<lzo&aXbxx@Xc|ibXd7r8XcUYUVRCX|c_?OVZ((#cG'
+                '%O%8WGo;<DU@gzO??4%hm=y3XeVd_Xa#5wj0Zw*Z){~@Zj_UhXbVn<lzo&aXcUYDVsCG3lxP=A5_N}^Qj};XXeVe'
+                'aXaZ;jXb5NvPKT6zlqhHpXc=f4O9N;dXdGx1j1^&Wa$$KWW^8X^bT%|BATwkvAVVpXXctY>0d<FzQj};tXfbFpXf'
+                'bFfbd)X'
+            ),
+        },
+    ),
+    'haplotype_reconstruction.science.assembly.join.certify._finalize_g_decoupled': (
+        {
+            "text": (
+                "(int64, int64, float64, bool, Array(int64, 2, 'C', False, aligned=True), Array(bool, 3, "
+                "'C', False, aligned=True), Array(bool, 3, 'C', False, aligned=True), int64, Array(bool, "
+                "2, 'C', False, aligned=True), Array(int64, 3, 'C', False, aligned=True), Array(bool, 2, "
+                "'C', False, aligned=True), Array(int64, 3, 'C', False, aligned=True), Array(float64, 3, "
+                "'C', False, aligned=True), Array(float64, 3, 'C', False, aligned=True), Array(float64, 2"
+                ", 'C', False, aligned=True))"
+            ),
+            "pickle": (
+                'fCQD;0ssI20000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
+                'fNXOxT%Uvgz*Z*FsRa&=>LZ*r8Al#Cc|b!}o{E@N+UWiE7iaAk8Yb7Ns_VRCbnj0Z_>bY*8{a+H&lj0j?NX>4?9Z'
+                'gZ5325(|&Wn*-dlax+}lzo&aj0A3BZDo{<1!-<{HZ+us2x4h;cWGpFXp~Dpj0SUQXKrO=l!%N4Ut@1%Wt2-Ab%&H'
+                'vlxP%a0%!$j28;zpY;R$7l#`Tb3r>fWeUvC@4vYt8Y;R$7HZ+uI5KBO45=$I)hm=y3XaZ;jXa<Z2LT_(uWnpfVla'
+                'y!+PKT6zlqhHpj09qDZ)}uk5=#<whm=y3XaZ;jj2UiqZDL_AV{dY0E_8WtWpgfWaCvljaAk9pj0Hh*a$$Ltlay!+'
+                'PKT6zlqie^WOR9OWt3<Xj0A3EX>F8C0*nT1VR>(Lbd-z%LzHL^j1ysUa$$KWX>N2jG%O%8WGo;<DU@guO{xKPhm='
+                'y3XaZ;jXeDS1PKT6zlqhH@Xd-ASO9N;sXe($Aj1pmTa$$KWVsCG3EFd#vEFeQElxPx7ya9EGlv0#vGiVfO0%!$jC'
+                '1?vyhm?JkC}=2XB4{Z~0%$5|D`*ak5@B+3VR<NGZ*OcYATneuAVVpXXcA3+0d<FzQj}-{Xa#5`XbVn<lzo&aXeek'
+                'DXemnrXewwcXby}MVRCX|c_?XabT%|BATwkvAVVpXXcA4#0d<FzQj};oXgz2GXa#5`XbVn<lzo&aXeekKXemnrXe'
+                'wwcXby}OVRCX|c_?OVZ((#cG%O%9WGo;<DU@guP16B&hm=y3XhLWLXa#5`XbVn<lzo&aXeekKXemnqXewwcXby}O'
+                'VRCX|c_?OVZ((#cG%O%8WGo;<DU@guO??4%hm=y3bd)X'
             ),
         },
     ),
@@ -81,46 +121,6 @@ SIGNATURES: dict[str, tuple[dict[str, str], ...]] = {
     'haplotype_reconstruction.science.assembly.join.certify._gather_move': (
         {
             "text": (
-                "(Array(float64, 1, 'C', False, aligned=True), int64, int64, int64, int64, int64, Literal"
-                "[bool](False), Array(int64, 2, 'C', False, aligned=True), int64, int64, Literal[int](-1)"
-                ", Array(float64, 2, 'C', False, aligned=True))"
-            ),
-            "pickle": (
-                'fCQC40{{R30000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
-                'fNXOxT%Uvgz*Z*FsRa&=>LZ*r8Al#Cf}b!}o{E@N+UWiE7iaAk8YZg6>Yd2nTOl#B&Ia&lpLl#`T<2x4_<Y;<XEb'
-                'Ciq*Z(?d?V|0|0lun0~eUvDS1!Q!2aAlNe0%!${7;bfKVqq?0Z*pZWba`-Pb1rjZVQgV?bCiq)Mr?0kbd-~nXbVn'
-                '<lzo&aj0A3BZDo{<2WD(<VRSY$l#B>sX>@mKWOQhhOF)bTUt@1%Wt2-Cb%&Hvl#B#!WNB@bO96}qY+-qCb##=B0Y'
-                'j8%6pR&Na&lpLC}wPLVRSY$EFdvtEFeQElxP=Cf&q1hlv0#v0%!$j4~z#%Zggd5Wpb30lxPc1hm?JkC}<Rn1!-<{'
-                'HZ+uI7E3^k26Jg=Ze?VYh-eo}8g+-1Qj};XXeVeVXeVd_Xa#5wj1EF?Z){~@ZcJ%(WpZI`l#`Tb3r>fWeUvDS4qt'
-                '3(bY*g3Y+rU^Y;|RniHrnaYh`(qiHrnpVQpoUj1)|1bY*g3Y+GV)Z){yCMqzAoWhs=51z%%tWM!01y#b69Uu<b~W'
-                'pZI`UvznJWnW`qV`ycRXaZ;jXb+4BLT_(uWnpfVlay!+PKT6zlqhHvj09qDZ)}uk7fTX#hm=y3b%&HvlxPBI1!xF'
-                'p3r>fWeUvC@4rnK68cPCb8)zJ86pRyLa&lpLC~0nVHZ&|CGGr_uLn)MK7fpx(b%&HvlxQbtCujm_1!xb94oPlwWo'
-                'Kn_Olfpwa$#(glay!+PKT6zlqif2Uu<b~WpZI`Uv^<^b!C)F|NsC0j09h6WqFiJ|NsC0j1ymMX>?_BVQgP?d2nT4'
-                'V_{=xWt3<qj0A3BZDo{<5KL)wWpZI`TWM}|T_`OvDU^%|Vrg`DX=HS0luJO226Jg=Ze?VYh>QhaV{c?-lugqCb%&'
-                'HvlxPBI1!xFp3r>fWeUvC@4rm!@8cPCb8)zJ86pR&Na&lpLC}wPLVRSY$EFdyuEFeQElxP=CeF1fclv0#*lr8'
-            ),
-        },
-        {
-            "text": (
-                "(Array(float64, 1, 'C', False, aligned=True), int64, int64, int64, int64, int64, Literal"
-                "[bool](True), Array(int64, 2, 'C', False, aligned=True), int64, int64, int64, Array(floa"
-                "t64, 2, 'C', False, aligned=True))"
-            ),
-            "pickle": (
-                'fCQDK0ssI20000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
-                'fNXOxT%Uvgz*Z*FsRa&=>LZ*r8Al#Cf}b!}o{E@N+UWiE7iaAk8YZg6>Yd2nTOl#B&Ia&lpLl#`T<2x4_<Y;<XEb'
-                'Ciq*Z(?d?V|0|0lun0~eUvDS1!Q!2aAlNe0%!${7;bfKVqq?0Z*pZWba`-Pb1rjZVQgV?bCiq)Mr?0kbd-~nXbVn'
-                '<lzo&aj0A3BZDo{<2WD(<VRSY$l#B>sX>@mKWOQhhOF)bTUt@1%Wt2-Cb%&Hvl#B#!WNB@bO96}qY+-qCb##=B0Y'
-                'j8%6pR&Na&lpLC}wPLVRSY$EFdvtEFeQElxP=Cf&q1hlv0#v0%!$j4~z#%Zggd5Wpb30lxPc1hm?JkC}<Rn1!-<{'
-                'HZ+uI7E3^k26Jg=Ze?VYh-eo}8g+-1Qj};XXeVeVXeVd_Xa#5wj1EF?Z){~@ZcJ%(WpZI`l#`Tb3r>fWeUvDS4qt'
-                '3(bY*g3Y+rU^Y;|Rnh>QeZYh`(qh>QeoVQpoUj1x?0bY*g3Y+GV)Z){yCRC0A?DU^%_Ut@1%Wt2_60gMx0Y-x05a'
-                '$#&=ba`-PUt?ioXl0aW0%!$j4~z#wZ*Od6VQ!R@lxPc1hm?JkC}<Rn1Y&P*Y?NphOA>X5lv0#+hm=y3XaZ;jXb5N'
-                'vPKT6zlqhHpXeVeIO9E&cXdGx1j1ysUa$$KWX>N2jG%O%8WGo;<DU@gzO^5+?hm=y3XeVeVXeVd_Xa#5pXbVn<lz'
-                'o&aXbxx@Xc|ibXd7r8XcUYUVRCX|c_?OVZ((#cG%O%8WGo;<DU@gzO??4%hm=y3bd)X'
-            ),
-        },
-        {
-            "text": (
                 "(Array(float64, 1, 'C', False, aligned=True), int64, int64, int64, int64, int64, bool, A"
                 "rray(int64, 2, 'C', False, aligned=True), int64, int64, int64, Array(float64, 2, 'C', Fa"
                 'lse, aligned=True))'
@@ -134,6 +134,28 @@ SIGNATURES: dict[str, tuple[dict[str, str], ...]] = {
                 'HZ+uI7E3^k26Jg=Ze?VYh-eo}8g+-1Qj};XXeVeVXeVd_Xa#5wj0Zw*Z){~@Zj_UhXbVn<lzo&aXcUYDVsCG3lxP'
                 '=A5_N}^Qj}-{Xa#5pXbVn<lzo&aXbxy6Xc|ibXd7r8XcUYSVRCX|c_?XabT%|BATneuAVVpXXctY00d<FzQj};XX'
                 'eVeVXaZ;jXb5NvPKT6zlqhHpXc=f4O9E&cXdGx1j1^&Wa$$KWW^8X^bT%|BATneuAVVpXXctX=0d<FzQj~O*E&'
+            ),
+        },
+    ),
+    'haplotype_reconstruction.science.assembly.join.certify._gather_panel_block': (
+        {
+            "text": (
+                "(Array(float64, 1, 'C', False, aligned=True), int64, int64, int64, int64, Array(int64, 2"
+                ", 'C', False, aligned=True), int64, Array(int64, 1, 'C', False, aligned=True), Array(int"
+                "64, 1, 'C', False, aligned=True), Array(float64, 2, 'C', False, aligned=True), Array(flo"
+                "at64, 3, 'C', False, aligned=True))"
+            ),
+            "pickle": (
+                'fCQCr0ssI20000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
+                'fNXOxT%Uvgz*Z*FsRa&=>LZ*r8Al#Cf}b!}o{E@N+UWiE7iaAk8YZg6>Yd2nTOl#B&Ia&lpLl#`T<2x4_<Y;<XEb'
+                'Ciq*Z(?d?V|0|0lun0~eUvDS1!Q!2aAlNe0%!${7;bfKVqq?0Z*pZWba`-Pb1rjZVQgV?bCiq)Mr?0kbd-~nXbVn'
+                '<lzo&aj0A3BZDo{<2WD(<VRSY$l#B>sX>@mKWOQhhOF)bTUt@1%Wt2-Cb%&Hvl#B#!WNB@bO96}qY+-qCb##=B0Y'
+                'j8%6pR&Na&lpLC}wPLVRSY$EFdvtEFeQElxP=Cf&q1hlv0#v0%!$j4~z#%Zggd5Wpb30lxPc1hm?JkC}<Rn1!-<{'
+                'HZ+uI7E3^k26Jg=Ze?VYh-eo}8g+-1Qj};XXeVeVXaZ;jXb5NvPKT6zlqhHpXeVeIO9E&cXdGx1j1ysUa$$KWX>N'
+                '2jG%O%8WGo;<DU@gzO{xKPhm=y3XeVd_Xa#5pXbVn<lzo&aXbxy6Xc|iaXd7r8XcUYSVRCX|c_?XabT%|BATeYtA'
+                'VVpXXctX`0d<FzQj};hXaZ;jXb5NvPKT6zlqhHpXc=f4O9E&cXdGx1j1^&Wa$$KWW^8X^bT%|BATneuAVVpXXctX'
+                '=0d<FzQj}-{Xa#5pXbVn<lzo&aXbxx@Xc|icXd7r8XcUYUVRCX|c_?OVZ((#cG%O%9WGo;<DU@gzP16B&hm=y3bd'
+                ')X'
             ),
         },
     ),
@@ -212,51 +234,105 @@ SIGNATURES: dict[str, tuple[dict[str, str], ...]] = {
             ),
         },
     ),
-    'haplotype_reconstruction.science.assembly.join.certify._retreat_block': (
+    'haplotype_reconstruction.science.assembly.join.certify._retreat_block_sym_single': (
         {
             "text": (
-                "(Array(float64, 1, 'C', False, aligned=True), int64, int64, int64, int64, int64, Literal"
-                "[bool](False), Array(int64, 2, 'C', False, aligned=True), int64, int64, Literal[int](-1)"
-                ", Array(float64, 1, 'C', False, aligned=True), bool, int64, Array(float64, 1, 'C', False"
-                ", aligned=True), Array(float64, 1, 'C', False, aligned=True), int64, Array(float64, 2, '"
-                "C', False, aligned=True), Array(float64, 1, 'C', False, aligned=True))"
+                "(Array(float64, 3, 'C', False, aligned=True), int64, int64, int64, Array(float64, 1, 'C'"
+                ", False, aligned=True), bool, int64, Array(float64, 1, 'C', False, aligned=True), Array("
+                "float64, 1, 'C', False, aligned=True), Array(float64, 1, 'C', False, aligned=True), int6"
+                '4)'
             ),
             "pickle": (
-                'fCQCI0{{R30000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
+                'fCQE50RR910000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
                 'fNXOxT%Uvgz*Z*FsRa&=>LZ*r8Al#Cf}b!}o{E@N+UWiE7iaAk8YZg6>Yd2nTOl#B&Ia&lpLl#`T<2x4_<Y;<XEb'
                 'Ciq*Z(?d?V|0|0lun0~eUvDS1!Q!2aAlNe0%!${7;bfKVqq?0Z*pZWba`-Pb1rjZVQgV?bCiq)Mr?0kbd-~nXbVn'
-                '<lzo&aj0A3BZDo{<2WD(<VRSY$l#B>sX>@mKWOQhhOF)bTUt@1%Wt2-Cb%&Hvl#B#!WNB@bO96}qY+-qCb##=B0Y'
-                'j8%6pR&Na&lpLC}wPLVRSY$EFdvtEFeQElxP=CeF1fclv0#v0%!$j4~z#%Zggd5Wpb30lxPc1hm?JkC}<Rn1!-<{'
-                'HZ+uI7E3^k26Jg=Ze?VYh-eo}8g+-1Qj};XXeVeVXeVd_Xa#5wj1EF?Z){~@ZcJ%(WpZI`l#`Tb3r>fWeUvDS4qt'
-                '3(bY*g3Y+rU^Y;|RniHrnaYh`(qiHrnpVQpoUj1)|1bY*g3Y+GV)Z){yCMqzAoWhs=51z%%tWM!01h5?KdUu<b~W'
-                'pZI`UvznJWnW`qV`ycRXaZ;jXb+4BLT_(uWnpfVlay!+PKT6zlqhHvj09qDZ)}uk7fTX#hm=y3b%&HvlxPBI1!xF'
-                'p3r>fWeUvC@4rnK68cPCb8)zJ86pRyLa&lpLC~0nVHZ&|CGGr_uLn)MK7fpu&b%&HvlxQbtCujm_1!xb94oPlwWo'
-                'Kn_Olfpwa$#(glay!+PKT6zlqif2Uu<b~WpZI`Uv^<^b!C)F|NsC0j09h6WqFiJ|NsC0j1ymMX>?_BVQgP?d2nT4'
-                'V_{=xWt3<qj0A3BZDo{<5KL)wWpZI`TWM}|T_`OvDU^%|Vrg`DX=HS0luJO226Jg=Ze?VYh>QhaV{c?-lud{Mb%&'
-                'HvlxQDlIA|wmA7~$FCujm_1!xFp3r>fWeUvC@4rm!@8cPCb8)zJ86pR&Na&lpLC}wPLVRSY$EFdyuEFeQElxP=Cf'
-                '&q1hlv0#vA9R#1'
+                '<lzo&aj0A3BZDo{<2WD(<VRSY$l#B>sX>@mKWOQhhOF)bTUt@1%Wt2-Cb%&Hvl#B#!WNB@bO9PAsY+-qCb##=B0Y'
+                'j8%6pR&Na&lpLC}wPLVRSY$EFd#vEFeQElxP=C(*bpdlv0#v0%!$j4~z#%Zggd5Wpb30lxPc1hm?JkC}<Rn1!-<{'
+                'HZ+uI7E3^k26Jg=Ze?VYh-eo}8g+-1Qj};XXeVd_Xa#5pXbVn<lzo&aXbxx@Xc|iaXd7r8XcUYUVRCX|c_?OVZ(('
+                '#cG%O%7WGo;<DU@gzO@aY+hm=y3XaZ;jXb+4BLT_(uWnpfVlay!+PKT6zlqhHvj09qDZ)}uk7fTX#hm=y3XeVeaX'
+                'e?+fXeV@(E&'
             ),
         },
+    ),
+    'haplotype_reconstruction.science.assembly.join.certify._retreat_block_sym_splice': (
         {
             "text": (
-                "(Array(float64, 1, 'C', False, aligned=True), int64, int64, int64, int64, int64, Literal"
-                "[bool](True), Array(int64, 2, 'C', False, aligned=True), int64, int64, int64, Array(floa"
-                "t64, 1, 'A', False, aligned=True), bool, int64, Array(float64, 1, 'C', False, aligned=Tr"
-                "ue), Array(float64, 1, 'C', False, aligned=True), int64, Array(float64, 2, 'C', False, a"
-                "ligned=True), Array(float64, 1, 'C', False, aligned=True))"
+                "(Array(float64, 3, 'C', False, aligned=True), int64, int64, int64, Array(float64, 1, 'A'"
+                ", False, aligned=True), bool, int64, Array(float64, 1, 'C', False, aligned=True), Array("
+                "float64, 1, 'C', False, aligned=True), Array(float64, 1, 'C', False, aligned=True), int6"
+                '4)'
             ),
             "pickle": (
-                'fCQEB0ssI20000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
+                'fCQB&0ssI20000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
                 'fNXOxT%Uvgz*Z*FsRa&=>LZ*r8Al#Cf}b!}o{E@N+UWiE7iaAk8YZg6>Yd2nTOl#B&Ia&lpLl#`T<2x4_<Y;<XEb'
                 'Ciq*Z(?d?V|0|0lun0~eUvDS1!Q!2aAlNe0%!${7;bfKVqq?0Z*pZWba`-Pb1rjZVQgV?bCiq)Mr?0kbd-~nXbVn'
-                '<lzo&aj0A3BZDo{<2WD(<VRSY$l#B>sX>@mKWOQhhOF)bTUt@1%Wt2-Cb%&Hvl#B#!WNB@bO96}qY+-qCb##=B0Y'
-                'j8%6pR&Na&lpLC}wPLVRSY$EFdvtEFeQElxP=CeF1fclv0#v0%!$j4~z#%Zggd5Wpb30lxPc1hm?JkC}<Rn1!-<{'
-                'HZ+uI7E3^k26Jg=Ze?VYh-eo}8g+-1Qj};XXeVeVXeVd_Xa#5wj1EF?Z){~@ZcJ%(WpZI`l#`Tb3r>fWeUvDS4qt'
-                '3(bY*g3Y+rU^Y;|Rnh>QeZYh`(qh>QeoVQpoUj1x?0bY*g3Y+GV)Z){yCRC0A?DU^%_Ut@1%Wt2^c0gMx0Y-x05a'
-                '$#&=ba`-PUt?ioXl0aW0%!$j4~z#wZ*Od6VQ!R@lxPc1hm?JkC}<Rn1Y&P*Y?NphOA>X5lv0#+hm=y3XaZ;jXb5N'
-                'vPKT6zlqhHpXeVeIO9E&cXdGx1j1ysUa$$KWX>N2jG%O%8WGo;<DU@gzO@{$>hm=y3XeVeVXeVd_Xa#5pXbVn<lz'
-                'o&aXbxx@Xc|iaXd8?HL6m3|j1^&Wa$$KWW^8X^bT%|BATeYtAVDdVXctY20d<FzQj};oXeVeNXdh@NXaZ;jXb5Nv'
-                'PKT6zlqhHpXc=f4O9E&cXdGx1j1^&Wa$$KWW^8X^bT%|BATneuAVVpXXctX_0d<FzQj};Pbd)X'
+                '<lzo&aj0A3BZDo{<2WD(<VRSY$l#B>sX>@mKWOQhhOF)bTUt@1%Wt2-Cb%&Hvl#B#!WNB@bO9PAsY+-qCb##=B0Y'
+                'j8%6pR&Na&lpLC}wPLVRSY$EFd#vEFeQElxP=C(*bpdlv0#v0%!$j4~z#%Zggd5Wpb30lxPc1hm?JkC}<Rn1!-<{'
+                'HZ+uI7E3^k26Jg=Ze?VYh-eo}8g+-1Qj};XXeVd_Xa#5pXbVn<lzo&aXbxx@Xc|iaXd8?HL6m3|j1^&Wa$$KWW^8'
+                'X^bT%|BATeYtAVDdVXctX|0d<FzQj}-{Xa#5wj0Zw*Z){~@Zj_UhXbVn<lzo&aXcUYDVsCG3lxP=A5_N}^Qj};XX'
+                'aZ;jXb5NvPKT6zlqhHpXc=f4O95ybXdGx1j1^&Wa$$KWW^8X^bT%|BATeYtAVVpXXctX_0d<FzQj};pXgO#nbd)X'
+            ),
+        },
+    ),
+    'haplotype_reconstruction.science.assembly.join.certify._step_forward_regions': (
+        {
+            "text": (
+                "(Array(float64, 2, 'C', False, aligned=True), int64, int64, Array(float64, 1, 'C', False"
+                ", aligned=True), Array(float64, 1, 'C', False, aligned=True), Array(int64, 1, 'C', False"
+                ", aligned=True), Array(int64, 1, 'C', False, aligned=True), Array(int64, 2, 'C', False, "
+                "aligned=True), int64, Array(float64, 1, 'C', False, aligned=True), bool, int64, Array(in"
+                "t64, 1, 'C', False, aligned=True), Array(int64, 1, 'C', False, aligned=True), Array(int6"
+                "4, 1, 'C', False, aligned=True), Array(int64, 1, 'C', False, aligned=True), int64, Array"
+                "(int64, 1, 'C', False, aligned=True), Array(int64, 1, 'C', False, aligned=True), Array(i"
+                "nt64, 1, 'C', False, aligned=True), Array(float64, 2, 'C', False, aligned=True), Array(f"
+                "loat64, 1, 'C', False, aligned=True), Array(float64, 2, 'C', False, aligned=True), Array"
+                "(float64, 1, 'C', False, aligned=True), Array(bool, 1, 'C', False, aligned=True), Array("
+                "float64, 2, 'C', False, aligned=True))"
+            ),
+            "pickle": (
+                'fCQDb0ssI20000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
+                'fNXOxT%Uvgz*Z*FsRa&=>LZ*r8Al#Cf}b!}o{E@N+UWiE7iaAk8YZg6>Yd2nTOl#B&Ia&lpLl#`T<2x4_<Y;<XEb'
+                'Ciq*Z(?d?V|0|0lun0~eUvDS1!Q!2aAlNe0%!${7;bfKVqq?0Z*pZWba`-Pb1rjZVQgV?bCiq)Mr?0kbd-~nXbVn'
+                '<lzo&aj0A3BZDo{<2WD(<VRSY$l#B>sX>@mKWOQhhOF)bTUt@1%Wt2-Cb%&Hvl#B#!WNB@bO9G4rY+-qCb##=B0Y'
+                'j8%6pR&Na&lpLC}wPLVRSY$EFdyuEFeQElxP=CeF1fclv0#v0%!$j4~z#%Zggd5Wpb30lxPc1hm?JkC}<Rn1!-<{'
+                'HZ+uI7E3^k26Jg=Ze?VYh-eo}8g+-1Qj};XXaZ;jXb5NvPKT6zlqhHpXc=f4O95ybXdGx1j1^&Wa$$KWW^8X^bT%'
+                '|BATeYtAVVpXXctX_0d<FzQj};cXaZ;jXb5NvPKT6zlqhHpXeVeIO95ybXdGx1j1ysUa$$KWX>N2jG%O%7WGo;<D'
+                'U@gzO@je-hm=y3XfbF4Xa#5pXbVn<lzo&aXbxy6Xc|ibXd7r8XcUYSVRCX|c_?XabT%|BATneuAVVpXXctYY0d<F'
+                'zQj};XXe?*~Xa#5wj0Zw*Z){~@Zj_UhXbVn<lzo&aXcUYDVsCG3lxP=A5_N}^Qj};XXfbFpXfbFpXeVefXfbFpXd'
+                'h@SXdh@SXaZ;jXb5NvPKT6zlqhHpXgz2eO95ybXdGx1j1pmTa$$KWVsCG3EFdvtEFeQElxP=CjRAFslv0#vA9R#1'
+            ),
+        },
+    ),
+    'haplotype_reconstruction.science.assembly.join.certify._structural_bounds_sample': (
+        {
+            "text": (
+                "(int64, Array(float64, 1, 'C', False, aligned=True), Array(int64, 1, 'C', False, aligned"
+                "=True), Array(int64, 1, 'C', False, aligned=True), Array(int64, 1, 'C', False, aligned=T"
+                "rue), Array(int64, 2, 'C', False, aligned=True), Array(float64, 1, 'C', False, aligned=T"
+                "rue), int64, Array(float64, 2, 'C', False, aligned=True), Array(int64, 2, 'C', False, al"
+                "igned=True), Array(float64, 2, 'C', False, aligned=True), Array(bool, 3, 'C', False, ali"
+                "gned=True), Array(bool, 3, 'C', False, aligned=True), Array(int64, 1, 'C', False, aligne"
+                "d=True), Array(bool, 1, 'C', False, aligned=True), Array(bool, 2, 'C', False, aligned=Tr"
+                "ue), Array(int64, 3, 'C', False, aligned=True), Array(bool, 2, 'C', False, aligned=True)"
+                ", Array(int64, 3, 'C', False, aligned=True), Array(int64, 1, 'C', False, aligned=True), "
+                "Array(int64, 1, 'C', False, aligned=True), Array(int64, 2, 'C', False, aligned=True), Ar"
+                "ray(int64, 1, 'C', False, aligned=True), Array(int64, 2, 'C', False, aligned=True), int6"
+                "4, Array(float64, 2, 'C', False, aligned=True))"
+            ),
+            "pickle": (
+                'fCQCc0{{R30000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
+                'fNXOxT%Uvgz*Z*FsRa&=>LZ*r8Al#Cc|b!}o{E@N+UWiE7iaAk8Yb7Ns_VRCbnj0Z_>bY*8{a+H&lj0j?NX>4?9Z'
+                'gZ5325(|&Wn*-dlax+}lzo&aj0A3BZDo{<1!-<{HZ+us2x4h;cWGpFXp~Dpj0SUQXKrO=l!%N4Ut@1%Wt2-Ab%&H'
+                'vlxPBI1&kSPb!}o{E@N+UWiE7iaAk8YZg6>Yd2nTOl#B&Ia&lpLl#`Tb3r>fWeUvDS1!Q!2aAlNe0%!$j28;zpY;'
+                'R$7l#`Tb3r>fWeUvC@4vYt8Y;R$7HZ+uI5KBO45=$I)hm=y3j0A3EX>F8C0gMK0VR>(Lbd-z%LzHL^j1^&Wa$$KW'
+                'W^8X^bT%|BATeYtAVVpXXcA3=0d<FzQj}-{Xa#5&XbVn<lzo&aXc}k~Xd+7iXd`GOXby}MVRCX|c_?XabT%|BATe'
+                'YtAVVpXXcA3>0d<FzQj};cXe?*~Xa#5&XbVn<lzo&aXc}k~Xd+7jXd`GOXby}MVRCX|c_?XabT%|BATneuAVVpXX'
+                'cA4T0d<FzQj};XXcTAyXa#5&XbVn<lzo&aXc}lCXd+7jXd`GOXby}OVRCX|c_?OVZ((#cG%O%8WGo;<DU@guO??4'
+                '%hm=y3XfbFuXaZ;jXcuS;PKT6zlqhH#XaZ;jXa<Z2LT_(uWnpfVlay!+PKT6zlqhHpj09qDZ)}uk5=#<whm=y3Xd'
+                '+7kXd`GOXby}LVRCX|c_?CUZ)_|eGh{3vLn)MK5>31Tb%&HvlxRX|ENB8~1!xy&3r>fWeUvC@8fZUgB1-{iBWNUO'
+                '4vZ3Ea&lpLC}MAKY%Cx#WGo;<DU@guO^pF{hm=y3XaZ;jXcuS;PKT6zlqhH#Xg_EoO9E&kXe4M3j1pmTa$$KWVsC'
+                'G3EFdyuEFeQElxPx7egSodlv0#v0%!$j7ibGkhm?JkC}<jJ6lfw#185^?Bxnwd6Jc_4VR<NNZge&@EFd#vEFeQEl'
+                'xPx7%mH<Wlv0#vOlVPPENCofF=#AkF=!NMHguFO'
             ),
         },
     ),
@@ -385,21 +461,6 @@ SIGNATURES: dict[str, tuple[dict[str, str], ...]] = {
                 'S9Bd2e-el#BsGlxP%;6Jc_4VR<NNZge&@EFdyuEFeQElxP@Dhyitnlv0#v0%!$j2xtpVhm?JkC}<970%!$j4~z#w'
                 'Z*Od6VQ!R@lxPc1hm?JkC}<Rn1Y&P*Y?NpiOA>X5lv0#v8%qOd9B3VA6pRvKa&lpLC}MAKY%Cx%WGo;<DU@g!P0;'
                 '~$hm=y3Xe?+NXc}l5Xc}~sE&'
-            ),
-        },
-        {
-            "text": (
-                "(Array(int64, 2, 'C', False, aligned=True), Array(bool, 3, 'C', False, aligned=True), Ar"
-                "ray(bool, 3, 'C', False, aligned=True), uint64, int64, int64, int64)"
-            ),
-            "pickle": (
-                'fCQD*0RR910000ej2UiqZDL_AV{dY0E_8WtWpgfJVsmtIVPkZZj1ymUd2nT4a%E$0ZgX^Ubz^jIa+H&lj0a<HaCv'
-                'fNXOxT%Uvgz*Z*FsRa&=>LZ*r8Al#Cf}b!}o{E@N+UWiE7iaAk8YZg6>Yd2nTOl#B&Ia&lpLl#`T<2x4_<Y;<XEb'
-                'Ciq*Z(?d?V|0|0lun0~eUvDS1!Q!2aAlNe0%!${7;bfKVqq?0Z*pZWba`-Pb1rjZVQgV?bCiq+Np5syXJvAflay!'
-                '+PKT6zlqie@ZeeX@l#B&wZge&@l#B>sX>@mKWOQhhOF)bUb7^O8Wn`3yj0Im~Z)9bZOB!{Dlv0$81a4$$ZInv_j0'
-                'S9Bd2e-el#BsGlxP%;6Jc_4VR<NNZge&@EFdyuEFeQElxP@Dhyitnlv0#v0%!$j2xtpVhm?JkC}<970%!$j4~z#w'
-                'Z*Od6VQ!R@lxPc1hm?JkC}<Rn1Y&P*Y?NpiOA>X5lv0#v8%qOd9B3VA6pRvKa&lpLC}MAKY%Cx%WGo;<DU@g!P0;'
-                '~$hm=y3Xe?*~Xa#5yXbVn<lzo&aXcUYFb!l#NHZ+uI7E3^A7l~*XOBQv9lv0#v8fY458g!H{'
             ),
         },
     ),

@@ -63,6 +63,8 @@ Each carried core or accretion unit has one section. The [accretion register](..
 - [RL17](relatedness.md#rl17) — Core
 - [RL18](relatedness.md#rl18) — Accretion
 - [RL19](relatedness.md#rl19) — Core
+- [RL20](relatedness.md#rl20) — Core
+- [RL21](relatedness.md#rl21) — Core
 
 ## [Local founder discovery](discovery.md)
 
@@ -205,6 +207,7 @@ Each carried core or accretion unit has one section. The [accretion register](..
 - [RC19](refinement.md#rc19) — Core
 - [RC20](refinement.md#rc20) — Accretion
 - [RC21](refinement.md#rc21) — Core
+- [RC22](refinement.md#rc22) — Accretion
 - [RS01](refinement.md#rs01) — Core
 - [RS02](refinement.md#rs02) — Core
 - [RS03](refinement.md#rs03) — Core
@@ -222,6 +225,7 @@ Each carried core or accretion unit has one section. The [accretion register](..
 - [RS16](refinement.md#rs16) — Core
 - [RS17](refinement.md#rs17) — Core
 - [RS18](refinement.md#rs18) — Accretion
+- [RS19](refinement.md#rs19) — Accretion
 
 ## [Painting and label continuity](painting.md)
 
@@ -293,6 +297,8 @@ Each carried core or accretion unit has one section. The [accretion register](..
 - [PD25](pedigree.md#pd25) — Core
 - [PD26](pedigree.md#pd26) — Accretion
 - [PD27](pedigree.md#pd27) — Core
+- [PD28](pedigree.md#pd28) — Core
+- [PD29](pedigree.md#pd29) — Core
 
 ## [Founder allele refit](refit.md)
 

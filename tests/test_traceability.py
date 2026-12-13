@@ -60,9 +60,34 @@ def claimed_units_by_page() -> dict[tuple[str, str], list[str]]:
 
 
 def test_index_lists_units():
-    # The index has 373 (page, unit) pairs; a parse that finds few means the link format changed.
+    # The index has 383 (page, unit) pairs; a parse that finds few means the link format changed.
     total = sum(len(uids) for uids in documented_units().values())
     assert total > 350
+
+
+def test_every_numbered_method_anchor_is_indexed():
+    docs_by_page = documented_units()
+    anchor_re = re.compile(r'<a\s+(?:id|name)="([^"]+)"')
+    uid_re = re.compile(r"[a-z]+-?[0-9]+[a-z]?")
+    missing = []
+    for path in sorted((ROOT / "docs/methods").glob("*.md")):
+        if path.name == "index.md":
+            continue
+        page = path.stem
+        indexed = docs_by_page.get(page, set())
+        in_fence = False
+        for line in path.read_text().splitlines():
+            if line.lstrip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for anchor in anchor_re.findall(line):
+                if uid_re.fullmatch(anchor) and anchor not in indexed:
+                    missing.append(f"{page}:{anchor}")
+    assert not missing, (
+        f"{len(missing)} numbered method anchors missing from docs/methods/index.md: {', '.join(missing)}"
+    )
 
 
 def test_every_documented_unit_has_a_test():

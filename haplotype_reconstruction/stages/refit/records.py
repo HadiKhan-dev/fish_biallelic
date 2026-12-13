@@ -18,7 +18,7 @@ import numpy as np
 from ...contracts.contigs import AnalysisContigs
 from ...contracts.painting import Painting
 from ...contracts.payload import from_payload, to_payload
-from ...contracts.refit import FounderRefit
+from ...contracts.refit import FounderRefit, RefitMoveSource
 from ...contracts.roles import require_schema
 from ...core.concurrency import threaded_each
 from ...core.errors import InputError, InvariantError
@@ -39,7 +39,7 @@ HISTOGRAM = "founder_refit/histogram"  # per contig: the start-state gain histog
 PRIORS = "founder_refit/priors"  # run: the class priors pooled over every analysed contig (N0run, ADVICE2 16.2)
 MISS_PROFILE = "founder_refit/miss_profile"  # per contig: the sites' profile log likelihoods of the allele-loss rate
 MISS_FIT = "founder_refit/miss_fit"  # run: the site-class mixture and every contig's site allele-loss rates (4.34)
-SCHEMA = 6  # 4.36: posterior carriers (decoded pair path, carrier masses) in the histogram, refit and profiles
+SCHEMA = 7  # 4.41: per-move provenance (move_source, NaN yield gains, yield_reversed_alleles)
 _PRODUCT_KEYS = {
     "refit": FOUNDER_REFIT,
     "summary": SUMMARY,
@@ -149,13 +149,25 @@ class Adapter:
             components_payload = []
             normalized = False
             for item in refit_payload["components"]:
-                if isinstance(item, Mapping) and ("yield_sites" not in item or "yield_rho" not in item):
-                    item = {**item, "yield_sites": item.get("yield_sites"), "yield_rho": item.get("yield_rho")}
+                if isinstance(item, Mapping) and (
+                    "yield_sites" not in item
+                    or "yield_rho" not in item
+                    or "move_source" not in item
+                    or "yield_reversed_alleles" not in item
+                ):
+                    item = {
+                        **item,
+                        "yield_sites": item.get("yield_sites"),
+                        "yield_rho": item.get("yield_rho"),
+                        "move_source": item.get("move_source"),
+                        "yield_reversed_alleles": item.get("yield_reversed_alleles", 0),
+                    }
                     normalized = True
                 components_payload.append(item)
             if normalized:
                 refit_payload = {**refit_payload, "components": components_payload}
         result = from_payload(FounderRefit, refit_payload)
+        max_move_source = max(int(member) for member in RefitMoveSource)
         for value in result.components:
             if (value.yield_sites is None) != (value.yield_rho is None):
                 raise InvariantError("refit yield_sites and yield_rho must be both present or both None")
@@ -165,6 +177,17 @@ class Adapter:
                     len(value.yield_sites),
                 ):
                     raise InvariantError("refit yield_sites and yield_rho axes do not match component panel")
+            if value.move_source is not None:
+                if (
+                    value.move_source.ndim != 1
+                    or value.move_source.dtype != np.uint8
+                    or value.move_source.shape != value.changed_rows.shape
+                ):
+                    raise InvariantError("refit move_source must be a uint8 1D array matching changed_rows")
+                if len(value.move_source) and int(value.move_source.max()) > max_move_source:
+                    raise InvariantError(f"refit move_source contains invalid code > {max_move_source}")
+            if int(value.yield_reversed_alleles) < 0:
+                raise InvariantError("refit yield_reversed_alleles must be non-negative")
         if painting is None:
             return result
         if result.contig != painting.contig or result.sample_ids != painting.sample_ids:

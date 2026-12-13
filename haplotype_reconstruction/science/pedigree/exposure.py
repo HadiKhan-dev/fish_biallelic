@@ -18,6 +18,8 @@ Method: docs/methods/pedigree.md#exposure-and-junction-counts
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import numpy as np
 from numba import prange
 
@@ -30,6 +32,13 @@ NOMINAL_EXPOSURE_BIN_MORGANS = 0.002
 _ZERO_SWITCH_THRESHOLD = SELECTOR_SWITCH_FLOOR * (1.0 + 1e-9)
 
 
+def _validate_nominal_morgans(nominal_morgans: float) -> float:
+    nom = float(nominal_morgans)
+    if not np.isfinite(nom) or nom <= 0.0:
+        raise ValueError(f"nominal_morgans must be finite and positive; got {nominal_morgans!r}")
+    return nom
+
+
 def bin_morgan_weights(
     selector_switch_probability: np.ndarray,
     nominal_morgans: float = NOMINAL_EXPOSURE_BIN_MORGANS,
@@ -39,16 +48,15 @@ def bin_morgan_weights(
 ) -> np.ndarray:
     """float64[B]: Morgan-weighted nominal bin weights of one component from its ``B - 1`` meiotic switch probabilities.
 
-    Each bin receives its midpoint genetic span divided by ``nominal_morgans``: endpoint bins take their single
-    adjacent edge distance, interior bins take ``0.5 * (d[b - 1] + d[b])``. Edges at or below the zero-recombination
-    floor ``SELECTOR_SWITCH_FLOOR`` contribute ``0.0`` Morgans so a ``ΔM = 0`` coldspot cannot hijack exposure.
-    Strictly mirror-symmetric under chromosome reversal. When total genetic length is zero (``B == 1`` or all
-    ``ΔM == 0``), returns equal unit weights if ``fallback_uniform`` is True, else zeros so a multi-component
-    caller can apply the uniform fallback at chromosome scope.
+    Each bin receives its trapezoidal genetic span divided by ``nominal_morgans``: endpoint bins take half their single
+    adjacent edge distance (``0.5 * d[0]`` and ``0.5 * d[-1]``), and interior bins take ``0.5 * (d[b - 1] + d[b])``.
+    For every ``B >= 2``, ``weights.sum() == sum(d) / nominal_morgans`` identically under bin refinement. Edges at or
+    below the zero-recombination floor ``SELECTOR_SWITCH_FLOOR`` contribute ``0.0`` Morgans so a ``ΔM = 0`` coldspot
+    cannot hijack exposure. Strictly mirror-symmetric under chromosome reversal. When total genetic length is zero
+    (``B == 1`` or all ``ΔM == 0``), returns equal unit weights if ``fallback_uniform`` is True, else zeros so a
+    genome-wide caller can apply the uniform fallback only when every informative component has zero unfloored span.
     """
-    nom = float(nominal_morgans)
-    if not np.isfinite(nom) or nom <= 0.0:
-        raise ValueError(f"nominal_morgans must be finite and positive; got {nominal_morgans!r}")
+    nom = _validate_nominal_morgans(nominal_morgans)
     switch = np.asarray(selector_switch_probability, dtype=np.float64)
     n_bins = len(switch) + 1
     if n_bins == 1:
@@ -56,13 +64,32 @@ def bin_morgan_weights(
     effective = np.where(switch <= _ZERO_SWITCH_THRESHOLD, 0.0, np.minimum(switch, float(switch_clip)))
     distances = -0.5 * np.log1p(-2.0 * effective)
     weights = np.empty(n_bins, dtype=np.float64)
-    weights[0] = distances[0]
-    weights[-1] = distances[-1]
+    weights[0] = 0.5 * distances[0]
+    weights[-1] = 0.5 * distances[-1]
     if n_bins > 2:
         weights[1:-1] = 0.5 * (distances[:-1] + distances[1:])
     if float(weights.sum()) <= 0.0:
         return np.ones(n_bins, dtype=np.float64) if fallback_uniform else np.zeros(n_bins, dtype=np.float64)
     return np.ascontiguousarray(weights / nom, dtype=np.float64)
+
+
+def genome_has_positive_exposure(
+    selectors: Iterable[np.ndarray],
+    nominal_morgans: float = NOMINAL_EXPOSURE_BIN_MORGANS,
+    *,
+    switch_clip: float = 0.499999,
+) -> bool:
+    """True when at least one informative component has positive unfloored Morgan exposure.
+
+    Uses ``bin_morgan_weights(..., fallback_uniform=False)`` across all components so the genome-wide fallback
+    decision matches per-contig ``SELECTOR_SWITCH_FLOOR`` masking and is unaffected by floor residuals in
+    ``MaterialAxis.morgans``.
+    """
+    nom = _validate_nominal_morgans(nominal_morgans)
+    return any(
+        float(bin_morgan_weights(sel, nom, switch_clip=switch_clip, fallback_uniform=False).sum()) > 0.0
+        for sel in selectors
+    )
 
 
 @kernel(overloads=OVERLOADS["exposure._unit"], cache=True, inline="always", nogil=True)

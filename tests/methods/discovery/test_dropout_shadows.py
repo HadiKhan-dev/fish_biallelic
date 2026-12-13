@@ -105,6 +105,82 @@ def test_asymmetric_hemizygous_deletion_shadow_merges_to_het_survivor():
     assert result is not None
     assert result.founders == 3
     assert B.rows_as_set(result.latent) == B.rows_as_set(true_founders)
+    assert result.search.shadow_merged is True
+    assert result.search.certified is False
+    assert result.search.shadow_merge_delta_nats < 0.0
+    np.testing.assert_allclose(
+        result.search.shadow_merge_delta_nats,
+        sc3.log_score - sc4.log_score,
+        rtol=1e-9,
+        atol=1e-10,
+    )
+
+
+def _build_intact_row_twin_block():
+    """Four true intact founders (no deletion) where f3 differs from f0 at four dispersed sites
+    and every f3 carrier's partner agrees with f3 at those sites — depth-conditioned single-block
+    GLs are indistinguishable from a non-depth-depleted dropout shadow of f0."""
+    from haplotype_reconstruction.science.discovery.run import BlockEvidence, bin_reset
+    from haplotype_reconstruction.science.shared.cohort import leave_one_out_frequencies
+
+    f0 = np.tile([0, 1], 14)
+    f1 = 1 - f0
+    f2 = np.tile([0, 0, 1, 1], 7)
+    f3 = f0.copy()
+    f3[[2, 9, 16, 23]] ^= 1
+    truth = np.stack([f0, f1, f2, f3])
+    x = np.repeat([f0 + f1, f0 + f2, f1 + f2, f3 + f1], [10, 8, 6, 12], axis=0)
+    counts = x[:, :, None] * 5
+    gl = np.array([0.01, 0.5, 0.99]) ** counts * np.array([0.99, 0.5, 0.01]) ** (10 - counts)
+    gl /= gl.sum(axis=2, keepdims=True)
+    obs = np.ones(x.shape, dtype=bool)
+    cfg = DiscoveryParameters()
+    coh = leave_one_out_frequencies(gl, obs, 28)
+    ev = BlockEvidence(0, 0, 200 * np.arange(1, 29, dtype=np.int64), np.ones(28, bool), gl, obs, cohort=coh)
+    br = bin_reset(1e-5 * np.arange(28, dtype=np.float64), cfg)
+    iv = np.full(27, 1e-5, dtype=np.float64)
+    return ev, cfg, br, iv, truth
+
+
+def test_intact_row_twin_documents_conditional_gl_identifiability_boundary():
+    """C10 paired twin beside the asymmetric deletion control: depth-conditioned single-block GLs
+    cannot separate an intact private-allele founder whose carriers are homozygous at every differing
+    site from a non-depth-depleted dropout shadow. The single-block screen records shadow_merged=True,
+    certified=False, and the exact negative pre/post marginal log-score delta (round-tripping cleanly
+    through DiscoveryBlockResult), while a clean non-shadow block reports shadow_merged=False and 0.0."""
+    from haplotype_reconstruction.contracts.discovery import DiscoveryBlockResult
+    from haplotype_reconstruction.contracts.payload import from_payload, to_payload
+
+    ev, cfg, br, iv, truth = _build_intact_row_twin_block()
+    res = discover_block(ev, cfg, outlier_rate=1e-6, bin_reset=br, intervals=iv)
+    assert res is not None
+    assert res.founders == 3
+    recovered = [any(np.array_equal(r, g) for r in res.latent) for g in truth]
+    assert recovered == [True, True, True, False]
+    assert res.search.shadow_merged is True
+    assert res.search.certified is False
+    # Pre-merge K=4 outscores post-merge K=3 by ~167.594 nats under the conditional GL model.
+    assert res.search.score_margin < -100.0
+    assert res.search.shadow_merge_delta_nats < -100.0
+    np.testing.assert_allclose(res.search.shadow_merge_delta_nats, res.search.score_margin, rtol=1e-9, atol=1e-10)
+
+    # Round-trip through DiscoveryBlockResult payload preserves shadow diagnostics verbatim.
+    wrapped = DiscoveryBlockResult(block=0, kind="discovered", result=res)
+    restored = from_payload(DiscoveryBlockResult, to_payload(wrapped))
+    assert restored.result is not None
+    assert restored.result.search.shadow_merged is True
+    assert restored.result.search.certified is False
+    # Exact by construction: stored float64 scalar read back unchanged through payload round-trip.
+    assert restored.result.search.shadow_merge_delta_nats == res.search.shadow_merge_delta_nats
+
+    # Clean 3-founder block with no shadow: shadow_merged=False, literal 0.0 default.
+    gl_clean, obs_clean, true_founders, _, _, _ = _build_asymmetric_deletion_block()
+    clean = discover_block(B.block_evidence(gl_clean[:24], obs_clean[:24]), cfg, outlier_rate=0.0, bin_reset=B.BIN_RESET)
+    assert clean is not None
+    assert clean.founders == 3
+    assert clean.search.shadow_merged is False
+    # Exact by construction: literal 0.0 default when shadow_merged is False.
+    assert clean.search.shadow_merge_delta_nats == 0.0
 
 
 def _build_mutual_dropout_panel():

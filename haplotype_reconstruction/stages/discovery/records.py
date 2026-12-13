@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -185,7 +186,8 @@ class Reader:
     def copy_mass(self) -> UnexplainedCopyEstimate:
         """The contig's estimate of the unexplained copy's mass: every block's stored counts
         (DiscoveryBlockResult.unknown_copies, .copies), read without decoding the panels."""
-        unknown = copies = 0
+        unknowns: list[float] = []
+        copies = 0
         with self.file.batch() as reader:  # one index snapshot and handle for every block record
             for index in range(self.blocks):
                 key = block_key(index)
@@ -194,9 +196,9 @@ class Reader:
                 if saved is None:
                     raise InvariantError("discovery block domain is incomplete")
                 require_schema(saved.payload, BlockAdapter.schema)
-                unknown += int(saved.payload["unknown_copies"])
+                unknowns.append(float(saved.payload["unknown_copies"]))
                 copies += int(saved.payload["copies"])
-        return UnexplainedCopyEstimate(unknown, copies)
+        return UnexplainedCopyEstimate(math.fsum(unknowns), copies)
 
 
 # Discovery derivations whose every block this process has checked: (container path, its inode, plan identity).

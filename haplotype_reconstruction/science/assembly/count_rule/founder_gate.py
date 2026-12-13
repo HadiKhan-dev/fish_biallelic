@@ -40,15 +40,21 @@ evidence:
      over kept called or covered sites (mismatch penalty ``ln((1 - e) / e)``, unknown penalty ``ln(2 (1 - e))`` at
      ``e = SEQUENCE_MISMATCH_RATE = 0.12``), solved over the lexicographic additive pair ``(dp_seq, dp_data)`` where
      ``dp_data`` accumulates ``E_null[x, f]`` on covered sites so discrete sequence ties resolve symmetrically and
-     independently of row order. This catches short exact recombinant tails whose per-carrier mean contrast sits below
-     ``c(rho_f, K_a)`` without overfitting isolated or small clustered private SNPs at K = 30.
+     independently of row order. This catches short exact recombinant tails above the ``SEQUENCE_MISMATCH_RATE``
+     (0.12, ~6 differing called SNPs at typical map switch costs) statistical distinguishability floor whose
+     per-carrier mean contrast sits below ``c(rho_f, K_a)``, without overfitting isolated or small clustered private
+     SNPs at K = 30.
    Both mosaics are evaluated on the actual cohort data over covered sites (with ``sw1`` measured on covered-to-covered
    state transitions), and the mosaic yielding smaller ``G_free`` (breaking exact ties by smaller ``sw1``) is reported.
 4. Residual non-dropout sequence evidence and mosaic switch cost:
-   - ``G_free = sum_{f: N_f > 0} [E_r[f] - E_null[z_f, f]]``: any exact 1-switch or multi-switch recombinant of A
-     (including short tail recombinants) has ``G_free ~ 0 << C_K``; any hemizygous-deletion / allelic-dropout shadow of
-     a row of A has ``G_free <= 0``; a genuine biological founder produces HET-over-HOM and opposite-HOM evidence across
-     its carriers so ``G_free >> C_K``.
+   - ``G_free = sum_{f: N_f > 0} [E_r[f] - E_null[z_f, f]]``: any exact 1-switch or multi-switch recombinant of A whose
+     segments exceed the ``SEQUENCE_MISMATCH_RATE`` (0.12, ~6 differing called SNPs) statistical distinguishability
+     floor of ``z_seq`` (or whose per-carrier mean contrast pays ``c(rho_f, K_a)`` in ``z_data``) has
+     ``G_free ~ 0 << C_K``; sub-floor ultra-short recombinant segments remain inside the large-K birthday-paradox floor
+     against private-SNP clusters and, when shared by many carriers, can still yield ``G_free > C_K`` because
+     ``G_free`` sums across carriers while ``z_data`` averages per carrier. Any hemizygous-deletion / allelic-dropout
+     shadow of a row of A has ``G_free <= 0``; a genuine biological founder produces HET-over-HOM and opposite-HOM
+     evidence across its carriers so ``G_free >> C_K``.
    - ``sw1 = sum_{covered switches j of z} c(rho_j, K_a)``: the shared 1-D mosaic's own genetic-map switch cost
      projected onto covered sites (counted once for the shared mosaic, independent of carrier count N_f). In refinement
      against a re-linked refit panel Y (``len(absent) >= 2``) whose larger panel X+ passes the self-gate against its

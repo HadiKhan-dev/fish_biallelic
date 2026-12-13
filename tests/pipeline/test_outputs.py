@@ -8,6 +8,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from haplotype_reconstruction.core.release import writer_release
+
 CONTIGS = ("chr1", "chr2", "chr3", "chr4", "chr5", "chr6")
 FILTER_VALUES = re.compile(r"^(PASS|r[1-5](;r[1-5])*)$")
 
@@ -25,6 +27,7 @@ def test_founder_vcf_layout(run_path, contig):
     from cyvcf2 import VCF
 
     vcf = VCF(str(_vcf(run_path, contig, "founders")))
+    assert f"##haplotype_reconstruction_release={writer_release()}" in vcf.raw_header.splitlines()
     names = vcf.samples
     assert names and all(re.fullmatch(r"c\d+_H\d+", name) for name in names), names[:5]
     # Columns: segments in order, then rows ascending.
@@ -50,6 +53,7 @@ def test_sample_vcf_layout_and_phase_sets(run_path, results, contig):
     from cyvcf2 import VCF
 
     vcf = VCF(str(_vcf(run_path, contig, "samples")))
+    assert f"##haplotype_reconstruction_release={writer_release()}" in vcf.raw_header.splitlines()
     assert tuple(vcf.samples) == results("core").input_sample_ids, "columns are input sample names, in order"
     founders = VCF(str(_vcf(run_path, contig, "founders")))
     founder_positions = [record.POS for record in founders]
@@ -109,6 +113,7 @@ def test_export_manifest_resolves_every_file_and_component(run_path):
     export = run_path("core") / "run" / "export"
     manifest = json.loads((export / "manifest.json").read_text())
     assert manifest["schema"] == "released-allele-export-v4"
+    assert manifest["release"] == writer_release()
     assert manifest["products"] == ["founders", "samples"]
     assert tuple(row["contig"] for row in manifest["contigs"]) == CONTIGS
     for row in manifest["contigs"]:

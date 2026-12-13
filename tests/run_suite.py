@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,11 +30,16 @@ sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT))
 
 
-def _build_one(name, cores, code):
+def _build_one(name, cores, code, cancel=None):
     from support import runs
 
     started = time.time()
-    path = runs.build(name, cores, code)
+    try:
+        path = runs.build(name, cores, code) if cancel is None else runs.build(name, cores, code, cancel=cancel)
+    except BaseException as exc:
+        if cancel is not None and not isinstance(exc, runs.BuildCancelled):
+            cancel.cancel()
+        raise
     return name, cores, started, time.time(), str(path)
 
 
@@ -79,19 +84,39 @@ def build_runs(cores, names=None):
     print(f"[suite] building {len(todo)} shared runs on {cores} cores: {', '.join(todo)}", flush=True)
     for batch in _build_batches(todo, cores, designs.DESIGNS):
         errors = []
+        cancelled = []
+        scope = runs.CancelScope()
         # Each orchestration thread waits on one CLI subprocess, which owns its declared numerical team.
         with ThreadPoolExecutor(max_workers=len(batch)) as pool:
-            futures = {pool.submit(_build_one, name, share, code): name for name, share in batch.items()}
-            for future in as_completed(futures):
-                try:
-                    name, share, begin, end, path = future.result()
-                    rows.append((name, share, begin, end, path))
-                    print(f"[suite] built {name} ({end - begin:.0f} s on {share} cores)", flush=True)
-                except Exception as error:
-                    errors.append(f"{futures[future]}: {error}")
-                    print(f"[suite] BUILD FAILED {errors[-1]}", flush=True)
+            futures = {pool.submit(_build_one, name, share, code, scope): name for name, share in batch.items()}
+            try:
+                for future in as_completed(futures):
+                    name = futures[future]
+                    try:
+                        built_name, share, begin, end, path = future.result()
+                        rows.append((built_name, share, begin, end, path))
+                        print(f"[suite] built {built_name} ({end - begin:.0f} s on {share} cores)", flush=True)
+                    except CancelledError:
+                        cancelled.append(name)
+                        print(f"[suite] BUILD CANCELLED {name} (not started)", flush=True)
+                    except runs.BuildCancelled as error:
+                        cancelled.append(name)
+                        print(f"[suite] BUILD CANCELLED {name}: {error}", flush=True)
+                    except Exception as error:
+                        errors.append(f"{name}: {error}")
+                        print(f"[suite] BUILD FAILED {errors[-1]}", flush=True)
+                        scope.cancel()
+                        for pending in futures:
+                            pending.cancel()
+            except BaseException:
+                scope.cancel()
+                for pending in futures:
+                    pending.cancel()
+                raise
         if errors:
             raise SystemExit("shared run builds failed:\n" + "\n".join(errors))
+        if cancelled:
+            raise SystemExit("shared run builds cancelled:\n" + "\n".join(cancelled))
     start = min(row[2] for row in rows)
     for name, share, begin, end, path in rows:
         print(f"[suite]   {name:16s} {share:4d} cores  {begin - start:7.1f} -> {end - start:7.1f} s", flush=True)

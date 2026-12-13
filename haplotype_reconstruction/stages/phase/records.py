@@ -1,7 +1,7 @@
 """Convert a neutral phase seam payload into frozen scientific inputs.
 
 Owns representation conversion and the ParentEdges identity, not model choices.
-The canonical shared map evaluates recorded knots at painting bin centres;
+The canonical shared map evaluates recorded knots at painting bin centres and observation sites;
 the shared Haldane formula belongs in science.
 """
 
@@ -156,6 +156,9 @@ def canonical_component_inputs(
     phase_map = PhaseMap(
         np.asarray(genetic_map.interval_morgans(bins.centers[:-1], bins.centers[1:]), dtype=np.float64),
         tuple(parameters.protected_for(evidence.contig)),
+        site_cum_morgans=np.ascontiguousarray(
+            genetic_map.cumulative_morgans(observations.positions), dtype=np.float64
+        ),
     )
     return PhaseComponentInputs(
         evidence.contig,

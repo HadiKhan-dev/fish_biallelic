@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 import numpy as np
 
 from ...contracts.samples import input_rows
-from ...core.release import CURRENT_RELEASE
+from ...core.release import writer_release
 from .founders import component_record, write_founder_tracks, write_founder_vcf
 from .records import COMMON_ALLELE_RULE, RULE_DESCRIPTIONS, ExportConfig
 from .samples import write_sample_phase
@@ -211,7 +211,7 @@ def write_manifest(
     """
     manifest = dict(
         schema=SCHEMA,
-        release=CURRENT_RELEASE,
+        release=writer_release(),
         checkpoint_root=str(Path(checkpoint_root).resolve()),
         coordinate_system="1-based input SNP positions",
         unknown_allele=".",

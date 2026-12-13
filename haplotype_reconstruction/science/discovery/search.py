@@ -130,6 +130,10 @@ class SearchSummary:
         or limits.
     unresolved: no scored incumbent exists; release an empty panel only in this case.
     archive_max_k: largest K ever added to the archive, even if subsequently pruned.
+    shadow_merged: True when the single-block dropout-null shadow screen merged one or more rows from the
+        pre-merge winning panel set (leaving ``certified=False``).
+    shadow_merge_delta_nats: signed marginal log-score change (post-merge minus pre-merge, in nats) when
+        ``shadow_merged`` is True; 0.0 otherwise.
     wall_seconds, cpu_seconds, phase_seconds: optional block timings (BlockDiagnostics).
     """
 
@@ -158,6 +162,8 @@ class SearchSummary:
     unresolved: bool = record_field("call", dtype="bool", default=False)
     # None means not measured in older records, not zero work/failures.
     archive_max_k: int | None = record_field("state", dtype="int | None", default=None)
+    shadow_merged: bool = record_field("state", dtype="bool", default=False)
+    shadow_merge_delta_nats: float = record_field("state", dtype="float64", units="nats", default=0.0)
     wall_seconds: float | None = record_field("diagnostic", dtype="float64 | None", default=None)
     cpu_seconds: float | None = record_field("diagnostic", dtype="float64 | None", default=None)
     phase_seconds: dict = record_field("diagnostic", dtype="mapping[str,mapping[str,float64]]", default_factory=dict)
@@ -875,12 +881,15 @@ def _search(
     unique_limits = tuple(dict.fromkeys(limits))
     best = None
     margin, tied, certified = math.inf, 0, False
+    shadow_merged = False
+    shadow_merge_delta_nats = 0.0
     winners: list[PanelScore] | tuple[PanelScore, ...] = ()
     if forward.scores:
         best, classes, values = forward.selection()
         _, margin, tied = forward.margin_and_ties()
         winners = forward.winning_scores(values, classes)
         forward.counter.add("discovery.selection", classes)
+        pre_merge_log_score = max(score.log_score for score in winners)
         merged_winners, added_exact, added_hits, shadow_merged = merge_dropout_shadows(
             winners,
             likelihood=forward.likelihood,
@@ -907,6 +916,7 @@ def _search(
                 score for score in winners if score.solution.key not in existing_keys
             )
             best_merged_score = max(score.log_score for score in winners)
+            shadow_merge_delta_nats = float(best_merged_score - pre_merge_log_score)
             if merged_k not in forward.scores or best_merged_score > forward.scores[merged_k].log_score:
                 forward.scores[merged_k] = max(winners, key=lambda score: score.log_score)
                 forward.representatives[merged_k] = best.solution
@@ -918,7 +928,9 @@ def _search(
             ]
             margin = best_merged_score - max(others) if others else math.inf
             tied = len(winners) - 1
-        certified = all(forward.certified(score.solution.key, score.k, unique_limits) for score in winners)
+        certified = (not shadow_merged) and all(
+            forward.certified(score.solution.key, score.k, unique_limits) for score in winners
+        )
     k_values = np.array(sorted(forward.scores), dtype=np.int16)
     stop_reason = forward.stop_reason
     if unique_limits and stop_reason == "generated_neighbourhood_local_optimum":
@@ -953,6 +965,8 @@ def _search(
         omissions=tuple(omissions),
         unresolved=best is None,
         archive_max_k=int(forward.archive.max_k),
+        shadow_merged=bool(shadow_merged),
+        shadow_merge_delta_nats=float(shadow_merge_delta_nats),
     )
     if diagnostics is not None:
         diagnostics.capture_fit_counts(forward.workspace.fit_schedule_counts, forward.workspace.endpoint_family_counts)

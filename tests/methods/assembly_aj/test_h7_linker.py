@@ -64,7 +64,6 @@ def test_h7_exact_diploid_transition_matches_kronecker_linear_and_log(founders):
         log_fwd = np.exp(
             _log_scan(
                 bs.log_emissions,
-                bs.error_logs,
                 bs.lc0,
                 bs.lc1,
                 bs.lc2,
@@ -79,7 +78,6 @@ def test_h7_exact_diploid_transition_matches_kronecker_linear_and_log(founders):
         log_bwd = np.exp(
             _log_scan(
                 bs.log_emissions,
-                bs.error_logs,
                 bs.lc0,
                 bs.lc1,
                 bs.lc2,
@@ -124,7 +122,6 @@ def test_h7_scaled_vs_log_adjoint_swap_and_permutation_invariances():
     zero_priors = np.zeros((samples, founders * founders), dtype=np.float64)
     fwd_log = _log_scan(
         bs.log_emissions,
-        bs.error_logs,
         bs.lc0,
         bs.lc1,
         bs.lc2,
@@ -137,7 +134,6 @@ def test_h7_scaled_vs_log_adjoint_swap_and_permutation_invariances():
     )
     bwd_log = _log_scan(
         bs.log_emissions,
-        bs.error_logs,
         bs.lc0,
         bs.lc1,
         bs.lc2,
@@ -160,7 +156,7 @@ def test_h7_scaled_vs_log_adjoint_swap_and_permutation_invariances():
     fwd_pi = bs.scan(pi, backward=False)
     bwd_beta = bs.scan(beta, backward=True)
     fwd_pi_log = _log_scan(
-        bs.log_emissions, bs.error_logs, bs.lc0, bs.lc1, bs.lc2, bs.quality, pi, founders, False, bs.emission_indices, error_fraction
+        bs.log_emissions, bs.lc0, bs.lc1, bs.lc2, bs.quality, pi, founders, False, bs.emission_indices, error_fraction
     )
     assert_allclose(fwd_pi, fwd_pi_log, rtol=0.0, atol=1e-12)
     # Adjoint identity: <beta, F pi> == <pi, B beta> and total block log-likelihood matches forward vs backward.
@@ -644,4 +640,89 @@ def test_h7_kernel_inventory_registers_linker_proxies():
     assert linker_proxies in kernel_inventory.MODULES
     assert len(linker_proxies._cap_plateaus_kernel.kernel_declaration.overloads) == 1
     assert len(linker_proxies._group_morgan_strata.kernel_declaration.overloads) == 1
+
+
+@pytest.mark.method_unit("aj06")
+def test_p6c_scalar_outlier_law_parity_fallback_and_declared_overloads():
+    """P6c: BlockScans omits constant error_logs/lane_error_weights arrays, matches direct _log_scan across
+    regular scaled scans and -inf / large-range fallback paths, and compiles only declared scan overloads."""
+    from haplotype_reconstruction.core.kernels import declarations
+
+    rng = np.random.default_rng(44163)
+    samples, sites, founders = 40, 60, 6
+    gl = rng.uniform(0.01, 1.0, size=(samples, sites, 3)).astype(np.float32)
+    em = log_emissions(gl, GENOTYPE_CODES)
+    alleles = rng.integers(0, 2, size=(founders, sites), dtype=np.int8)
+    source_rows = np.repeat(np.arange(founders, dtype=np.int32)[:, None], sites, axis=1)
+    codes = pair_codes(alleles, source_rows)
+    positions = np.cumsum(rng.integers(50, 5000, size=sites, dtype=np.int64))
+    morgans = np.diff(positions).astype(np.float64) * 5e-8
+    morgans[10:15] = 0.0
+    raw_p = rng.uniform(-5.0, 0.0, size=(samples, founders, founders))
+    priors = (0.5 * (raw_p + np.swapaxes(raw_p, 1, 2))).reshape(samples, founders * founders)
+
+    # Trigger both -inf prior fallback (sample 0) and > _MAX_LOG_RANGE prior fallback (sample 1).
+    priors_fb = priors.copy()
+    priors_fb[0, 1] = priors_fb[0, founders] = -np.inf
+    priors_fb[1, 0] = -600.0
+
+    # Also trigger invalid_emission fallback (sample 2 has large-range emission > _MAX_LOG_RANGE).
+    em_fb = em.copy()
+    em_fb[2, 5, 0] = -600.0
+
+    for error_fraction in (0.0, 0.001, 0.05):
+        bs = BlockScans(em, codes, positions, founders, 5e-8, morgans, error_fraction, 20_000.0)
+        assert not hasattr(bs, "error_logs")
+        assert not hasattr(bs, "lane_error_weights")
+        for pr in (priors, priors_fb):
+            for bwd in (False, True):
+                got = bs.scan(pr, backward=bwd)
+                ref = _log_scan(
+                    bs.log_emissions,
+                    bs.lc0,
+                    bs.lc1,
+                    bs.lc2,
+                    bs.quality,
+                    pr,
+                    founders,
+                    bwd,
+                    bs.emission_indices,
+                    error_fraction,
+                )
+                # Float64 scaled vs log-domain scans agree well above ULP rounding (~1e-13) and far below 1e-9.
+                assert_allclose(got, ref, rtol=1e-9, atol=1e-10)
+                # Exact by construction: fallback samples (0 and 1 on priors_fb) call the identical
+                # _log_scan kernel on the exact same per-sample slices.
+                if pr is priors_fb:
+                    assert_array_equal(got[:2], ref[:2])
+
+        bs_em_fb = BlockScans(em_fb, codes, positions, founders, 5e-8, None, error_fraction, 20_000.0)
+        assert bool(bs_em_fb.invalid_emission[2])
+        for bwd in (False, True):
+            got_fb = bs_em_fb.scan(priors, backward=bwd)
+            ref_fb = _log_scan(
+                bs_em_fb.log_emissions,
+                bs_em_fb.lc0,
+                bs_em_fb.lc1,
+                bs_em_fb.lc2,
+                bs_em_fb.quality,
+                priors,
+                founders,
+                bwd,
+                bs_em_fb.emission_indices,
+                error_fraction,
+            )
+            assert_allclose(got_fb, ref_fb, rtol=1e-9, atol=1e-10)
+            # Exact by construction: invalid_emission sample 2 runs the identical _log_scan kernel.
+            assert_array_equal(got_fb[2], ref_fb[2])
+
+    undeclared = []
+    for decl in declarations():
+        if decl.module != "haplotype_reconstruction.science.assembly.linker.scan":
+            continue
+        extra = set(decl.dispatcher.signatures) - set(decl.overloads)
+        if extra:
+            undeclared.append((decl.function, [str(s) for s in extra]))
+    assert not undeclared, f"linker.scan compiled undeclared overloads: {undeclared}"
+
 

@@ -86,7 +86,14 @@ class UnmaskResult:
 
 @dataclass(frozen=True)
 class GapRefitResult:
-    """Output of cavity-zipper unmasking + single-carrier non-dropout refit for one component."""
+    """Output of cavity-zipper unmasking + single-carrier non-dropout refit for one component.
+
+    ``unmasked`` bool[K, B] marks unmasked (founder, block) cells; ``nondrop_passed`` bool[K, B] marks
+    unmasked cells whose dominant single carrier cleared the non-dropout LLR gate (even if every site in
+    that cell remained uncalled due to multimodality, posterior threshold, or shell guarding);
+    ``called_counts`` int64[K, B] counts released single-carrier site calls per cell; ``recovered`` marks
+    unmasked cells that cleared the non-dropout gate and released at least one site call.
+    """
 
     unmasked: np.ndarray
     nondrop_passed: np.ndarray
@@ -97,6 +104,11 @@ class GapRefitResult:
     posterior_alt: np.ndarray
     called_counts: np.ndarray
     iterations: int
+
+    @property
+    def recovered(self) -> np.ndarray:
+        """bool[K, B]: unmasked (founder, block) cells that passed non-dropout and released at least one call."""
+        return self.unmasked & self.nondrop_passed & (self.called_counts > 0)
 
 
 def zipper_iteration_budget(
@@ -365,9 +377,9 @@ def cavity_zipper_unmask(
     n_sub = int(len(sub_starts))
     is_identity = (n_sub == bins) and bool(np.array_equal(sub_to_block, np.arange(bins, dtype=np.int64)))
 
-    gl = np.ascontiguousarray(gl, dtype=np.float64)
-    observed = np.ascontiguousarray(observed, dtype=np.bool_)
-    law = np.ascontiguousarray(cohort_law(cohort, gl.shape[:2]), dtype=np.float64)
+    gl = np.require(gl, dtype=np.float64, requirements=("C", "W"))
+    observed = np.require(observed, dtype=np.bool_, requirements=("C", "W"))
+    law = cohort_law(cohort, gl.shape[:2], copy=False)
 
     claim_threads()
     em_full, em_unc, em_self_c2 = _emission_grid_with_code2(h_inf, gl, observed, law, sub_starts, sub_stops)
@@ -709,6 +721,34 @@ def single_carrier_block_calls(
     return calls, passed, nd_llrs, called_counts
 
 
+def _is_owned_c_float64(arr: np.ndarray | None) -> bool:
+    """True when ``arr`` is an independent, writeable, C-contiguous float64 ndarray safe to mutate in place."""
+    return (
+        isinstance(arr, np.ndarray)
+        and arr.dtype == np.float64
+        and arr.flags.c_contiguous
+        and arr.flags.writeable
+        and arr.flags.owndata
+        and arr.base is None
+    )
+
+
+def _reverse_last_axis_inplace(arr: np.ndarray) -> None:
+    """Reverse the last axis of a 3D float64 array ``(N, L, W)`` in place using O(L) scratch."""
+    width = arr.shape[-1]
+    if width <= 1 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        return
+    half = width // 2
+    scratch = np.empty(arr.shape[1], dtype=arr.dtype)
+    for n in range(arr.shape[0]):
+        row = arr[n]
+        for k_idx in range(half):
+            opp = width - 1 - k_idx
+            np.copyto(scratch, row[:, k_idx])
+            np.copyto(row[:, k_idx], row[:, opp])
+            np.copyto(row[:, opp], scratch)
+
+
 def gap_refit_component(
     h_inf: np.ndarray,
     h_rel: np.ndarray,
@@ -727,6 +767,8 @@ def gap_refit_component(
     search_alleles_reversed: bool = False,
     claim_threads: Callable[[], object] = lambda: None,
     site_morgans: np.ndarray | None = None,
+    owns_gl: bool = False,
+    owns_cohort: bool = False,
 ) -> GapRefitResult:
     """Run cavity-zipper unmasking + 1-carrier non-dropout refit on one assembled component.
 
@@ -735,6 +777,9 @@ def gap_refit_component(
     unchanged. When ``site_morgans`` is provided, wide blocks (> ``cavity_max_bin_morgans``) use
     symmetric equal-Morgan cavity sub-bins with exact own-span ``rho_b`` and contiguous-run
     single-carrier ``non_dropout_llr`` while unmasking decisions remain at the whole-block level.
+    When ``owns_gl`` / ``owns_cohort`` is True and the corresponding argument is an independent
+    writeable C-contiguous float64 ndarray (``base is None``), that buffer may be transformed in place
+    to avoid duplicate ``(N, L, 3)`` / ``(N, L, 2)`` storage; read-only arrays and views are never mutated.
     Strictly 0/1 REF/ALT swap equivariant, chromosome-mirror symmetric, and row-order invariant.
     """
     h_inf = np.ascontiguousarray(h_inf, dtype=np.int8)
@@ -758,20 +803,35 @@ def gap_refit_component(
             iterations=0,
         )
 
-    gl_work = np.ascontiguousarray(gl, dtype=np.float64)
-    obs_work = np.ascontiguousarray(observed, dtype=np.bool_)
-    law_work = np.ascontiguousarray(cohort_law(cohort, gl_work.shape[:2]), dtype=np.float64)
+    obs_work = np.require(observed, dtype=np.bool_, requirements=("C", "W"))
+    if owns_gl and _is_owned_c_float64(gl):
+        gl_work = gl
+        if search_alleles_reversed:
+            _reverse_last_axis_inplace(gl_work)
+    elif search_alleles_reversed:
+        gl_work = np.array(np.asarray(gl)[..., ::-1], dtype=np.float64, order="C", copy=True)
+    else:
+        gl_work = np.array(gl, dtype=np.float64, order="C", copy=True)
+    gl_work[~obs_work] = 1.0 / 3.0
+
+    if cohort is None:
+        law_work = cohort_law(None, gl_work.shape[:2], copy=False)
+    elif not search_alleles_reversed:
+        law_work = cohort_law(cohort, gl_work.shape[:2], copy=False)
+    elif owns_cohort and _is_owned_c_float64(cohort):
+        law_work = cohort_law(cohort, gl_work.shape[:2], copy=False)
+        _reverse_last_axis_inplace(law_work)
+    else:
+        coh_arr = np.asarray(cohort)
+        if coh_arr.shape != (*gl_work.shape[:2], 2):
+            raise ValueError(f"cohort law has shape {coh_arr.shape}, expected {(*gl_work.shape[:2], 2)}")
+        law_work = np.array(coh_arr[..., ::-1], dtype=np.float64, order="C", copy=True)
+
     h_inf_work = h_inf
     h_rel_work = h_rel
-
     if search_alleles_reversed:
-        gl_work = np.ascontiguousarray(gl_work[..., ::-1])
-        law_work = np.ascontiguousarray(law_work[..., ::-1])
         h_inf_work = np.ascontiguousarray(complement_calls(h_inf))
         h_rel_work = np.ascontiguousarray(complement_calls(h_rel))
-
-    gl_work = gl_work.copy()
-    gl_work[~obs_work] = 1.0 / 3.0
 
     unmask = cavity_zipper_unmask(
         h_inf_work,

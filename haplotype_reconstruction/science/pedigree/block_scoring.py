@@ -58,9 +58,11 @@ def _pair_counts(schedule, dyads, description, claim_threads):
 
 
 def score(prepared, compact, chromosome, panel, eligibility, parameters, offset, last, claim_threads=lambda: None, *,
-          reverse=None, cuts=None, ranked_pieces=None):
+          reverse=None, cuts=None, ranked_pieces=None, allow_uniform_fallback: bool = True):
     """The contig's pieces from genome coordinate ``offset`` (its first scored bin) with the genome's last nominal
-    unit ``last`` (regimes.axis). ``cuts``: the barrier's cut list of this contig (blocks.cut_list), checked."""
+    unit ``last`` (regimes.axis). ``cuts``: the barrier's cut list of this contig (blocks.cut_list), checked.
+    ``allow_uniform_fallback``: whether a zero-span contig falls back to uniform unit bin weights (True only when the
+    entire genome has zero unfloored genetic span; defaults to True for direct single-contig callers)."""
     n = len(eligibility.sample_ids)
     if cuts is not None:
         mine = blocks.cut_list(tuple(c.selector_switch_probability for c in prepared.components), offset, last,
@@ -92,7 +94,7 @@ def score(prepared, compact, chromosome, panel, eligibility, parameters, offset,
         )
         for component in prepared.components
     ]
-    if sum(float(w.sum()) for w in comp_weights) <= 0.0:
+    if allow_uniform_fallback and sum(float(w.sum()) for w in comp_weights) <= 0.0:
         comp_weights = [np.ones(component.n_bins, dtype=np.float64) for component in prepared.components]
     start = float(offset)
     piece_start = 0

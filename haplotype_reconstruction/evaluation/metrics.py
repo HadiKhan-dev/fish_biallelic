@@ -58,6 +58,7 @@ SAMPLE_COLUMNS = (
             types.Array(types.int8, 2, "C", readonly=truth_readonly),
             types.int64[::1],
             types.Array(types.boolean, 1, "C", readonly=mask_readonly),
+            types.boolean[::1],
             types.Array(types.int64, 1, "C", readonly=positions_readonly),
             types.int64,
             types.int64[::1],
@@ -71,13 +72,15 @@ SAMPLE_COLUMNS = (
     cache=True,
     nogil=True,
 )
-def _sample_phase(calls, truth, set_ids, undetermined, positions, minimum_run, spans, released_spans):
+def _sample_phase(calls, truth, set_ids, undetermined, absent, positions, minimum_run, spans, released_spans):
     """One sample's released-phase counts (module docstring).
 
     calls, truth int8 [L, 2]; set_ids int64 [L] (phase_set_ids: the sample's released set of each site, -1 outside
-    components); undetermined bool [L] (displayed phase undetermined); positions int64 [L]; minimum_run int (long
-    switches); spans, released_spans int64 [L] output buffers. Returns int64 [9] in SAMPLE_COLUMNS order; the first
-    ``phase_sets`` entries of ``spans`` and the first ``released_phase_sets`` of ``released_spans`` are written.
+    components); undetermined bool [L] (displayed phase undetermined); absent bool [L] (structurally absent truth
+    cells, excluded from scored genotype/phase counts while leaving truth-free released sets unmodified); positions
+    int64 [L]; minimum_run int (long switches); spans, released_spans int64 [L] output buffers. Returns int64 [9] in
+    SAMPLE_COLUMNS order; the first ``phase_sets`` entries of ``spans`` and the first ``released_phase_sets`` of
+    ``released_spans`` are written.
     """
     out = np.zeros(9, dtype=np.int64)
     # The open scored set: its id (-1: none), scored sites, flipped sites, first/last scored position, the previous
@@ -96,21 +99,24 @@ def _sample_phase(calls, truth, set_ids, undetermined, positions, minimum_run, s
         end = site == calls.shape[0]
         a = b = x = y = 0
         set_id = -1
+        site_absent = False
         if not end:
             a, b = calls[site, 0], calls[site, 1]
             x, y = truth[site, 0], truth[site, 1]
             set_id = set_ids[site]
-        called = (not end) and a >= 0 and b >= 0
+            site_absent = bool(absent[site])
+        released_called = (not end) and a >= 0 and b >= 0
+        called = released_called and (not site_absent)
         correct = called and a + b == x + y
         if called:
             out[0] += 1
             out[1] += int(not correct)
-        phased = called and set_id >= 0 and a != b and not undetermined[site]
-        if released >= 0 and (end or (phased and set_id != released)):
+        released_phased = released_called and set_id >= 0 and a != b and not undetermined[site]
+        if released >= 0 and (end or (released_phased and set_id != released)):
             released_spans[out[8]] = released_last - released_first
             out[8] += 1
             released = -1
-        if phased:
+        if released_phased:
             if released < 0:
                 released = set_id
                 released_first = positions[site]
@@ -118,7 +124,7 @@ def _sample_phase(calls, truth, set_ids, undetermined, positions, minimum_run, s
         score = correct and x != y
         if score:
             out[2] += 1
-        score = score and phased
+        score = score and released_phased
         if current >= 0 and (end or (score and set_id != current)):
             # Close the open set: its last run, then the set's counts and span.
             if run_length >= minimum_run:
@@ -172,19 +178,25 @@ def released_phase_counts(
     minimum_run=LONG_SWITCH_MIN_RUN,
     sample_order=None,
     undetermined_bit=None,
+    absent=None,
 ):
     """Per-sample released-phase counts of one chromosome (module docstring).
 
     ``calls`` int8 [N, L, 2] (released alleles, -1 unknown); ``truth`` int8 [N, L, 2] (maternal, paternal);
     ``components`` int [L] (-1 between components); ``undetermined`` bool [N, L] or None (none undetermined);
     ``positions`` int64 [L]; ``phase_breaks``: one array of released marker boundaries per sample (calls' order) or
-    None. Returns (counts int64 [N, len(SAMPLE_COLUMNS)], [per-sample scored-set spans], [per-sample released-set
-    spans]); spans in bp.
+    None; ``absent`` bool [N, L] (in truth sample order) or None (structurally absent truth cells excluded from
+    scored counts while keeping released sets truth-free). Returns (counts int64 [N, len(SAMPLE_COLUMNS)],
+    [per-sample scored-set spans], [per-sample released-set spans]); spans in bp.
     """
     calls, truth = np.asarray(calls), np.asarray(truth)
     samples, sites, _ = calls.shape
     if truth.shape != calls.shape:
         raise InputError("released and true allele axes differ")
+    if absent is not None:
+        absent = np.asarray(absent, dtype=np.bool_)
+        if absent.shape != (samples, sites):
+            raise InputError("structurally absent mask axes differ from released alleles")
     positions = np.ascontiguousarray(positions, dtype=np.int64)
     components = np.asarray(components)
     counts = np.zeros((samples, len(SAMPLE_COLUMNS)), dtype=np.int64)
@@ -192,6 +204,7 @@ def released_phase_counts(
     buffer = np.empty(sites, dtype=np.int64)
     released_buffer = np.empty(sites, dtype=np.int64)
     no_undetermined = np.zeros(sites, dtype=np.bool_)
+    no_absent = np.zeros(sites, dtype=np.bool_)
     order = np.arange(samples) if sample_order is None else np.asarray(sample_order, dtype=np.int64)
     if order.shape != (samples,) or not np.array_equal(np.sort(order), np.arange(samples)):
         raise InputError("sample_order must permute the released sample axis")
@@ -201,11 +214,15 @@ def released_phase_counts(
         unknown = no_undetermined if undetermined is None else np.asarray(undetermined[source])
         if undetermined_bit is not None and undetermined is not None:
             unknown = (unknown & undetermined_bit) != 0
+        sample_absent = (
+            no_absent if absent is None else np.require(absent[sample], dtype=np.bool_, requirements=("C", "W"))
+        )
         result = _sample_phase(
             np.ascontiguousarray(calls[source], dtype=np.int8),
             np.ascontiguousarray(truth[sample], dtype=np.int8),
             phase_set_ids(components, boundaries),
             np.ascontiguousarray(unknown, dtype=np.bool_),
+            sample_absent,
             positions,
             int(minimum_run),
             buffer,

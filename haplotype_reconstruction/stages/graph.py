@@ -137,10 +137,12 @@ def build_graph(
     # contig's evidence (the pilot's block counts are shared out over the run's blocks).
     piloted = tuple(c for c in order if c in analysis.included)
     evidence_keys = tuple(_key("evidence", e) for e in piloted)
+    counts = _key("observation_counts")
+    nodes.append(Node(counts, evidence_keys, ("maps",)))
     for c in piloted:
-        # The pilot partitions blocks and prices switches between bins on every analysed contig's configured map
-        # (runs before relatedness).
-        nodes.append(Node(_key("observation_fits", c), evidence_keys, ("maps",)))
+        # The pilot partitions blocks and prices switches between bins on the contig's configured map
+        # (runs before relatedness) using the shared run-wide pilot block counts.
+        nodes.append(Node(_key("observation_fits", c), (counts, _key("evidence", c)), ("maps",)))
     observation = _key("observation")
     nodes.append(Node(observation, tuple(_key("observation_fits", c) for c in piloted)))
     relatedness = _key("relatedness")
@@ -469,7 +471,7 @@ def execution_options(
     priorities = {
         key: (
             4 * scale
-            if key.stage in ("observation_fits", "observation")
+            if key.stage in ("observation_counts", "observation_fits", "observation")
             else 3 * scale
             if key.stage in ("refit", "refit_histogram", "refit_priors", "contamination_cells", "contamination",
                              "repaint", "miss_profile", "miss_fit")
