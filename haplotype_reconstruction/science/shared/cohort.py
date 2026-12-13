@@ -90,9 +90,80 @@ def _simplex_map(rows, count, prior, tolerance, q0, q1, q2):
     raise ValueError("evidence simplex MAP failed to converge")
 
 
+@kernel(overloads=((_F2, _I, _F, _F, _F, _F, _F),), cache=True, nogil=True)
+def _newton_fast(rows, count, prior, tolerance, q0, q1, q2):
+    """Fast undamped 2x2 Newton on the strictly convex negative log posterior from an interior start.
+
+    Returns (q0, q1, q2, converged). Verifies positive-definite Hessian, interior feasibility, and
+    monotone step contraction after warm-up; returns converged=False immediately on any boundary
+    exit or stall so the caller falls back to damped Newton / EM.
+    """
+    if count == 0:
+        return 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, True
+    q_floor = 0.5 * prior / (count + 3.0 * prior)
+    prev_step = np.inf
+    for it in range(12):
+        h22 = prior / (q2 * q2)
+        h00 = prior / (q0 * q0) + h22
+        h01 = h22
+        h11 = prior / (q1 * q1) + h22
+        g0 = prior / q2 - prior / q0
+        g1 = prior / q2 - prior / q1
+        for n in range(count):
+            l0 = rows[n, 0]
+            l1 = rows[n, 1]
+            l2 = rows[n, 2]
+            z = q0 * l0 + q1 * l1 + q2 * l2
+            if not (z > 0.0):
+                return q0, q1, q2, False
+            inv = 1.0 / z
+            a = (l0 - l2) * inv
+            b = (l1 - l2) * inv
+            g0 -= a
+            g1 -= b
+            h00 += a * a
+            h01 += a * b
+            h11 += b * b
+        det = h00 * h11 - h01 * h01
+        if not (det > 0.0 and np.isfinite(det)):
+            return q0, q1, q2, False
+        step0 = (h01 * g1 - h11 * g0) / det
+        step1 = (h01 * g0 - h00 * g1) / det
+        step2 = -step0 - step1
+        step_norm = abs(step0) + abs(step1) + abs(step2)
+        if not np.isfinite(step_norm):
+            return q0, q1, q2, False
+        # Squared Newton decrement g^T H^{-1} g = -g^T step >= 0 for minimizing negative log posterior.
+        newton_dec = -(g0 * step0 + g1 * step1)
+        if not (newton_dec >= 0.0 and np.isfinite(newton_dec)):
+            return q0, q1, q2, False
+        p0 = q0 + step0
+        p1 = q1 + step1
+        p2 = q2 + step2
+        if p0 <= 0.0 or p1 <= 0.0 or p2 <= 0.0:
+            return q0, q1, q2, False
+        total = p0 + p1 + p2
+        p0 /= total
+        p1 /= total
+        p2 /= total
+        if (
+            step_norm <= tolerance
+            and newton_dec <= tolerance
+            and p0 >= q_floor
+            and p1 >= q_floor
+            and p2 >= q_floor
+        ):
+            return p0, p1, p2, True
+        if it >= 2 and step_norm >= prev_step:
+            return q0, q1, q2, False
+        prev_step = step_norm
+        q0, q1, q2 = p0, p1, p2
+    return q0, q1, q2, False
+
+
 @kernel(overloads=((_F2, _I, _I, _F, _I, _F, _F, _F, _F),), cache=True, nogil=True)
 def _fit_site(rows, count, omit, prior, iterations, tolerance, q0, q1, q2):
-    """One EM trajectory on compact observed rows; omit is count for the full fit."""
+    """One EM trajectory on compact observed rows with damped Newton fallback; omit is count for the full fit."""
     denominator = count - (omit < count) + 3.0 * prior
     # Swap the omitted row past the scan, then restore it for the next fit.
     last = count - 1
@@ -144,24 +215,96 @@ def _observed_rows(likelihoods, observed, site, rows, index):
 @kernel(overloads=tuple((_F3, _B2, _F, _I, _F, _F2, out) for out in
                         (types.none, _LOO, types.Array(types.float32, 3, "C"))), cache=True, nogil=True)
 def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
-    """Fill full and optional leave-one-out laws for an independent site window."""
+    """Fill full and optional leave-one-out laws using rank-1 downdated 2x2 Newton with EM fallback."""
     samples, width = observed.shape
     rows = np.empty((samples, 3), dtype=np.float64)
     index = np.empty(samples, dtype=np.int64)
+    row_a = np.empty(samples, dtype=np.float64)
+    row_b = np.empty(samples, dtype=np.float64)
     full_caps, loo_caps, loo_fits = 0, 0, 0
     for site in range(width):
         count = _observed_rows(likelihoods, observed, site, rows, index)
-        q0, q1, q2, capped = _fit_site(rows, count, count, prior, iterations, tolerance, 1 / 3, 1 / 3, 1 / 3)
-        full_caps += capped
+        q0, q1, q2, ok = _newton_fast(rows, count, prior, tolerance, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+        if not ok:
+            q0, q1, q2, capped = _fit_site(rows, count, count, prior, iterations, tolerance, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+            full_caps += capped
         full[site, 0], full[site, 1], full[site, 2] = q0, q1, q2
         if loo is not None:
-            for n in range(samples):
-                if index[n] >= 0:
-                    p0, _, p2, capped = _fit_site(rows, count, index[n], prior, iterations, tolerance, q0, q1, q2)
-                    loo_caps += capped
-                else:
-                    p0, p2 = q0, q2
-                loo[n, site, 0], loo[n, site, 1] = p0, p2
+            if count == 0:
+                for n in range(samples):
+                    loo[n, site, 0], loo[n, site, 1] = q0, q2
+            elif count == 1:
+                for n in range(samples):
+                    if index[n] >= 0:
+                        loo[n, site, 0], loo[n, site, 1] = 1.0 / 3.0, 1.0 / 3.0
+                    else:
+                        loo[n, site, 0], loo[n, site, 1] = q0, q2
+            else:
+                # Precompute full-cohort gradient and Hessian at q* once in O(count) for O(1) rank-1 downdating.
+                h22_p = prior / (q2 * q2)
+                full_h00 = prior / (q0 * q0) + h22_p
+                full_h01 = h22_p
+                full_h11 = prior / (q1 * q1) + h22_p
+                full_g0 = prior / q2 - prior / q0
+                full_g1 = prior / q2 - prior / q1
+                for k in range(count):
+                    l0, l1, l2 = rows[k, 0], rows[k, 1], rows[k, 2]
+                    inv = 1.0 / (q0 * l0 + q1 * l1 + q2 * l2)
+                    ak = (l0 - l2) * inv
+                    bk = (l1 - l2) * inv
+                    row_a[k] = ak
+                    row_b[k] = bk
+                    full_g0 -= ak
+                    full_g1 -= bk
+                    full_h00 += ak * ak
+                    full_h01 += ak * bk
+                    full_h11 += bk * bk
+                last = count - 1
+                q_min = prior / (last + 3.0 * prior)
+                q_half = 0.5 * q_min
+                for n in range(samples):
+                    m = index[n]
+                    if m < 0:
+                        loo[n, site, 0], loo[n, site, 1] = q0, q2
+                        continue
+                    am = row_a[m]
+                    bm = row_b[m]
+                    if am == 0.0 and bm == 0.0:
+                        loo[n, site, 0], loo[n, site, 1] = q0, q2
+                        continue
+                    g0 = full_g0 + am
+                    g1 = full_g1 + bm
+                    h00 = full_h00 - am * am
+                    h01 = full_h01 - am * bm
+                    h11 = full_h11 - bm * bm
+                    det = h00 * h11 - h01 * h01
+                    w0, w1, w2 = q0, q1, q2
+                    if det > 0.0 and np.isfinite(det):
+                        s0 = (h01 * g1 - h11 * g0) / det
+                        s1 = (h01 * g0 - h00 * g1) / det
+                        cand0 = q0 + s0
+                        cand1 = q1 + s1
+                        cand2 = q2 - s0 - s1
+                        if (
+                            cand0 >= q_half
+                            and cand1 >= q_half
+                            and cand2 >= q_half
+                            and cand0 > 0.0
+                            and cand1 > 0.0
+                            and cand2 > 0.0
+                        ):
+                            tot_c = cand0 + cand1 + cand2
+                            w0, w1, w2 = cand0 / tot_c, cand1 / tot_c, cand2 / tot_c
+                    # Swap omitted row past scan, polish with exact 2x2 Newton, restore row.
+                    for g in range(3):
+                        rows[m, g], rows[last, g] = rows[last, g], rows[m, g]
+                    p0, p1, p2, ok = _newton_fast(rows, last, prior, tolerance, w0, w1, w2)
+                    for g in range(3):
+                        rows[m, g], rows[last, g] = rows[last, g], rows[m, g]
+                    if not ok:
+                        p0, _, p2, capped = _fit_site(rows, count, m, prior, iterations, tolerance, q0, q1, q2)
+                        loo_caps += capped
+                    loo[n, site, 0], loo[n, site, 1] = p0, p2
             loo_fits += count
     return full_caps, loo_caps, loo_fits
 

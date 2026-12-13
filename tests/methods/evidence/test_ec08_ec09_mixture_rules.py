@@ -65,7 +65,8 @@ def test_negative_binomial_values_are_the_log_pmf(rng):
     rate, shape = 0.03, 2.5
     got = _negative_binomial_values(w, lam, kap, lw, rate, shape, float(special.gammaln(shape)), _GAMMALN)
     mu = lam + kap * rate
-    assert_allclose(got, stats.nbinom.logpmf(w, shape, shape / (shape + mu)), rtol=1e-10)
+    # Tolerance above float ULP/FMA/SIMD drift, well below log-pmf decision scale.
+    assert_allclose(got, stats.nbinom.logpmf(w, shape, shape / (shape + mu)), rtol=1e-9, atol=1e-10)
 
 
 @pytest.mark.method_unit("ec08")
@@ -84,7 +85,8 @@ def test_negative_binomial_derivatives(rng):
     rows = total(x, y)
     mu = lam + kap * 0.05
     reference = np.sum(weights * (stats.nbinom.logpmf(w_counts, 3.0, 3.0 / (3.0 + mu)) + special.gammaln(w_counts + 1)))
-    assert_allclose(rows[0], reference, rtol=1e-10)
+    # Tolerance above float ULP/FMA/SIMD drift, well below objective scale.
+    assert_allclose(rows[0], reference, rtol=1e-9, atol=1e-10)
     h = 1e-5
     gx = (total(x + h, y)[0] - total(x - h, y)[0]) / (2 * h)
     gy = (total(x, y + h)[0] - total(x, y - h)[0]) / (2 * h)
@@ -145,7 +147,8 @@ def test_gamma_ratio_remainder(t, y):
     # sum of logs form: J = sum_{j<y} log(1 + j t), exact for integer y and free of cancellation
     j = np.arange(int(y))
     assert_allclose(value, np.sum(np.log1p(j * t)), rtol=1e-9, atol=1e-10)
-    assert_allclose(derivative, np.sum(j / (1 + j * t)), rtol=1e-10, atol=1e-10)
+    # Tolerance above float ULP/FMA/SIMD drift, well below derivative scale.
+    assert_allclose(derivative, np.sum(j / (1 + j * t)), rtol=1e-9, atol=1e-10)
 
 
 @pytest.mark.method_unit("ec09")

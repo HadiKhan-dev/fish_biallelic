@@ -20,7 +20,7 @@ def inference_configuration(settings, output):
     Returns rendered TOML and the files the output writer must copy.
     """
     from .settings.load import _toml_value
-    from .settings.schema import to_dict
+    from .settings.schema import ExecutionSection, to_dict
 
     output = Path(output).expanduser().resolve()
     mapping = to_dict(settings)
@@ -28,7 +28,8 @@ def inference_configuration(settings, output):
     sections.pop("simulation")
     sections["input"].update(kind="vcf", vcf=str(output / "observations.bcf"))
     sections["run"].update(output="", checkpoints="", stop_after="")
-    sections["execution"]["scratch"] = ""
+    # Strip transient machine/execution limits (--cores, memory_limit, scratch, etc.) from hash-bound inference.toml.
+    sections["execution"] = to_dict(ExecutionSection())
     for key in ("site_filter", "sample_filter"):
         if sections["quality"][key] == "auto":
             sections["quality"][key] = "off"
@@ -57,10 +58,6 @@ def write_observations(config, output):
     """Materialise one simulation configuration and publish its frozen package."""
     from .. import __version__
     from ..engine.runtime import start_run
-    from ..outputs.observations import ObservationContig, write_package
-    from ..stages.configure import simulation
-    from ..stages.inputs.simulation import SimulationSource, load_truth
-    from ..store.store import CheckpointStore
     from .run import memory_limit, resolve_cores
     from .settings.load import load_settings, validate
     from .settings.schema import Settings
@@ -74,16 +71,22 @@ def write_observations(config, output):
         raise InputError("observation output directory must be new or empty")
     text, files = inference_configuration(settings, output)
     cores = resolve_cores(settings)
-    parameters = simulation(settings)
-    source = SimulationSource(parameters)
-    if parameters.design.pedigree is not None and len(source.sample_ids()) < 3:
-        raise InputError("observation package requires at least three uniquely named observed samples")
+    # Configure the numerical runtime before importing NumPy/Numba-bearing simulation or store modules.
     start_run(
         cores,
         preload=("haplotype_reconstruction.stages.inputs.simulation",),
         profile=settings.execution.profile,
         memory_limit=memory_limit(settings),
     )
+    from ..outputs.observations import ObservationContig, write_package
+    from ..stages.configure import simulation
+    from ..stages.inputs.simulation import SimulationSource, load_truth
+    from ..store.store import CheckpointStore
+
+    parameters = simulation(settings)
+    source = SimulationSource(parameters)
+    if parameters.design.pedigree is not None and len(source.sample_ids()) < 3:
+        raise InputError("observation package requires at least three uniquely named observed samples")
     with tempfile.TemporaryDirectory(prefix="observation-simulation-") as temporary:
         store = CheckpointStore(Path(temporary) / "checkpoints", nthreads=cores)
         manifest = source.materialise(store, cores=cores)
@@ -116,28 +119,40 @@ def evaluate_with_truth(run, truth_dir, *, output=None, stages=("available",), c
     Reports go to RUN/evaluation unless an explicit output is given. Truth never
     enters an inference call.
     """
-    from ..engine.graph import Task, TaskKey, run_graph
-    from ..engine.runtime import start_run
-    from ..evaluation.evaluate import collect, write_evaluation
-    from ..evaluation.tasks import evaluate_task, plan_evaluation
+    from ..core.errors import ResourceError
+    from ..engine.runtime import affinity_cpus, configure_worker, start_run
     from ..results.paths import RunPaths
-    from ..results.products import RunProducts
-    from . import reuse
+    from ..store.identity import fix_installed_sources
 
     if isinstance(cores, bool) or not isinstance(cores, int) or cores < 1:
         raise SettingsError("evaluate_with_truth cores must be a positive integer")
+    available = affinity_cpus()
+    if cores > available:
+        raise ResourceError(f"evaluate_with_truth cores = {cores} exceeds the CPU affinity ({available})")
+    configure_worker(cores)
+    fix_installed_sources()
     checkpoints = run.checkpoints if hasattr(run, "checkpoints") else RunPaths.from_directory(run).checkpoints
+    from . import reuse
+
     reused = tuple(reuse.install(checkpoints, None, "read"))
-    reader = RunProducts(run)
-    report, tasks, evaluation_reader = plan_evaluation(reader, truth=truth_dir, stages=stages, contigs=contigs)
-    if cores > 1 and len(tasks) > 1:
-        preload = ("haplotype_reconstruction.evaluation.tasks",)
+    preload = ("haplotype_reconstruction.evaluation.tasks",)
+    if cores > 1:
         hooks = (
             (("haplotype_reconstruction.interface.reuse:worker_install", (str(checkpoints), reused)),)
             if reused
             else ()
         )
         start_run(cores, preload=preload, worker_hooks=hooks)
+    # Defer NumPy/Numba-bearing evaluation imports until after the numerical runtime is configured.
+    from ..evaluation.evaluate import collect, write_evaluation
+    from ..evaluation.tasks import evaluate_task, plan_evaluation
+    from ..results.products import RunProducts
+
+    reader = RunProducts(run)
+    report, tasks, evaluation_reader = plan_evaluation(reader, truth=truth_dir, stages=stages, contigs=contigs)
+    if cores > 1 and len(tasks) > 1:
+        from ..engine.graph import Task, TaskKey, run_graph
+
         declarations = tuple(
             Task(TaskKey("evaluation", "contig", task.contig), evaluate_task, args=(task, evaluation_reader))
             for task in tasks

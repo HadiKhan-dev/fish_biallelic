@@ -184,17 +184,26 @@ def publish_sites(
 ) -> ReleasedSites:
     """Verify the source once, build/resume and publish sites before output tasks read them.
 
-    The source's verified_view binds a fresh VCF payload to the evidence digest and
-    shares it between both protocol methods. Simulation verifies its design binding.
-    Publication uses the common stage protocol and never stores output settings.
+    On resume (``sites`` already published with ``expected``), checks lightweight source
+    metadata/cache first to avoid re-reading and hashing an unmodified VCF, falling back to
+    ``verified_view`` whenever metadata changed or no cache applies. On a fresh build,
+    ``verified_view`` binds a fresh VCF payload to the evidence digest and shares it between
+    both protocol methods. Publication uses the common stage protocol and never stores output
+    settings.
     """
     from ..framework import load_product, publish_product
 
-    view = source.verified_view(evidence.contig, payload_identity, team=team)
     adapter = SitesAdapter()
     previous = load_product(file, "sites", expected, adapter)
     if previous is not None:
+        verify_cached = getattr(source, "verify_cached_payload", None)
+        if verify_cached is not None and verify_cached(
+            file, evidence.contig, payload_identity, evidence.sample_ids
+        ):
+            return previous
+        source.verified_view(evidence.contig, payload_identity, team=team)
         return previous
+    view = source.verified_view(evidence.contig, payload_identity, team=team)
     result = build(view, evidence)
     publish_product(file, "sites", expected, result, adapter)
     return result
@@ -207,20 +216,70 @@ from ..framework import Task, TaskKey, RecordKey, ResourceRequest
 
 def run(root: str, contig: str, source: Any, *, team: int = 1) -> str:
     """Publish the option-independent site product after checked evidence."""
+    from ...contracts.roles import require_schema
+    from ...store.protocol import bound_payload_identity, read_items
     from ..evidence import records
     from . import records as sites_records
 
     reader, store = task_inputs(root)
-    evidence = required_product(reader, records, "evidence", contig)
+    manifest = reader.manifest
+    file = store.contig(contig)
+    ev_request = reader.request(records, "evidence", contig)
+    reader.require_receipt(ev_request, contig)
+    bound_id = bound_payload_identity(file)
+    expected = sites_records.expected(
+        store,
+        manifest,
+        product="sites",
+        contig=contig,
+        evidence_identity=ev_request.identity,
+        payload_identity=bound_id,
+    )
+    if reader.receipt(expected, contig) is not None:
+        verify_cached = getattr(source, "verify_cached_payload", None)
+        if (
+            verify_cached is not None
+            and "sample_ids" in manifest
+            and manifest["sample_ids"] is not None
+            and verify_cached(file, contig, bound_id, tuple(map(str, manifest["sample_ids"])))
+        ):
+            return expected.identity
+        source.verified_view(contig, bound_id, team=team)
+        return expected.identity
+
+    # Fresh build: selectively read only the lightweight metadata & 1D site axes from evidence,
+    # avoiding decompression of full-contig GL/LOO/count arrays.
+    saved = read_items(
+        file,
+        records.EVIDENCE,
+        ev_request.identity,
+        ("schema", "payload_identity", "contig", "sample_ids", "positions", "founder_excluded"),
+    )
+    if saved is None:
+        raise InvariantError(f"{contig}: required evidence product is missing")
+    require_schema(saved.payload, records.SCHEMA)
     report = required_product(reader, records, "summary", contig)
-    view = from_evidence(evidence, report, synthetic=reader.synthetic)
-    expected = sites_records.expected(store, reader.manifest, product="sites", contig=contig)
+    quality = report.site_quality
+    view = SiteEvidence(
+        contig=str(saved.payload["contig"]),
+        sample_ids=tuple(map(str, saved.payload["sample_ids"])),
+        positions=np.asarray(saved.payload["positions"], dtype=np.int64),
+        input_positions=report.input_positions,
+        founder_excluded=np.asarray(saved.payload["founder_excluded"], dtype=bool),
+        rule_bits=quality.rule_bits,
+        applied_rules=tuple(quality.applied_rules),
+        enabled=quality.enabled,
+        applied=quality.applied,
+        reason=quality.reason,
+        dropped=report.dropped,
+        synthetic=reader.synthetic,
+    )
     publish_sites(
-        store.contig(contig),
+        file,
         source,
         view,
         expected=expected.identity,
-        payload_identity=evidence.payload_identity,
+        payload_identity=str(saved.payload["payload_identity"]),
         team=team,
     )
     return expected.identity

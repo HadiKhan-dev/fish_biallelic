@@ -3,13 +3,15 @@ from ..kernels.budget import OVERLOADS
 
 
 @kernel(overloads=OVERLOADS["complement.spread"], cache=True, nogil=True)
-def spread(raw, ends, c, a):
+def spread(raw, ends, c, a, edges):
     # Can we still exclude every possible complement on the remaining
     # raw components after setting aside that rival's worst component?
     least = raw.shape[1]
+    checked = 0
     for j in range(len(raw)):
-        if j == c or j == a:
+        if j == c or j == a or edges[j, 0] == c or edges[j, 1] == c:
             continue
+        checked += 1
         total = worst = lo = 0
         for hi in ends:
             partial = 0
@@ -36,4 +38,6 @@ def spread(raw, ends, c, a):
         least = min(least, total - worst)
         if not least:
             break
+    if checked == 0:
+        return 0
     return least

@@ -1,49 +1,48 @@
-"""Prepare and publish one contig's pedigree inputs (PS01–PS05, PS22).
+"""Prepare and publish one contig's lean pedigree inputs (schema 10).
 
 The task borrows painting/evidence, owns its result, and publishes only a complete
-schema-9 product. Identities bind source derivations and numerical policy. Worker
-counts and emission workspace sizes do not enter that identity.
+schema-10 product (painted state classes, bin sizes, founder alleles, and layout metadata).
+Identities bind source derivations and numerical policy. Worker counts do not enter that identity.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, fields, replace
-from functools import partial
-from typing import Any
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
+from typing import TYPE_CHECKING, Any
 
-from ...contracts.contigs import AnalysisContigs
 from ...contracts.evidence import ContigEvidence
-from ...contracts.genetic_map import ChromosomeGeneticMap, GeneticMapSet
+from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.painting import Painting
 from ...contracts.payload import from_payload, to_payload
-from ...contracts.pedigree import ChromosomeSummaryView, PreparedChromosome
+from ...contracts.pedigree import ChromosomeSummaryView, PreparedChromosome, PreparedComponent
 from ...contracts.roles import require_schema
-from ...core.concurrency import threaded_each
-from ...core.digest import json_digest
 from ...core.errors import InputError
 from ...engine.cpu import claim_threads, thread_team
-from ...engine.graph import Expansion, ResultRef
-from ...science.pedigree import exposure
 from ...science.pedigree import prepare as science
-from ...science.pedigree.blocks import ScorePlacement, cut_list
-from ...science.pedigree.parameters import PedigreeParameters
 from ...science.pedigree.regimes import Layout
 from ...science.pedigree.scoring_parameters import PreparationParameters
 from ...store.container import CheckpointFile
 from ...store.identity import code_dependency_identity
 from ...store.protocol import Derivation, NumericalPolicy, read_items, resume
 from ...store.store import CheckpointStore
-from ..framework import RecordKey, ResourceRequest, Task, TaskKey, load_product, publish_product
-from ..relatedness.working_map import map_identity, working_maps
+from ..framework import load_product, publish_product
+from ..relatedness.working_map import map_identity
+
+if TYPE_CHECKING:
+    from ...science.pedigree.parameters import PedigreeParameters
 
 KEY = "pedigree/prepared"
 
 
 class PreparedAdapter:
-    """Schema-9 source laws, structured child gaps and BACKGROUND's law, with the contig's compact layout header."""
+    """Schema-10 lean prepared components with the contig's compact layout header.
 
-    schema = 9
+    Decodes both schema-10 payloads and legacy schema-9 payloads (ignoring dropped source/read fields).
+    """
+
+    schema = 10
+    read_schemas: tuple[int, ...] = (10, 9)
 
     def encode(self, value: PreparedChromosome) -> Mapping[str, Any]:
         payload = to_payload(value)
@@ -54,13 +53,17 @@ class PreparedAdapter:
             for c in value.components]}
 
     def decode(self, payload: Mapping[str, Any]) -> PreparedChromosome:
-        require_schema(payload, self.schema)
+        version = require_schema(payload, self.read_schemas)
         names = {f.name for f in fields(PreparedChromosome)}
         data = {k: v for k, v in payload.items() if k in names}
-        # The contract's dataclass has its own schema number. This adapter owns
-        # the on-disk version and selects the structured gap representation before decoding.
+        if version == 9 and isinstance(data.get("components"), (list, tuple)):
+            comp_names = {f.name for f in fields(PreparedComponent)}
+            data["components"] = [
+                {k: v for k, v in comp.items() if k in comp_names} if isinstance(comp, Mapping) else comp
+                for comp in data["components"]
+            ]
         data["schema"] = PreparedChromosome.schema
-        return replace(from_payload(PreparedChromosome, data), schema=self.schema)
+        return from_payload(PreparedChromosome, data)
 
 
 # Prepared header items the material axis and the chromosome summary read (no component arrays).
@@ -104,10 +107,8 @@ def run(
     threads: int = 1,
     file: CheckpointFile | None = None,
     identity: str | None = None,
-    read_builder: Callable | None = None,
 ) -> PreparedChromosome:
-    """Return the whole prepared contig, reusing only a matching published identity. ``read_builder``: the painting's
-    read-state builder (read_state_builder; None when the painting has no read state)."""
+    """Return the lean prepared contig, reusing only a matching published identity."""
     if (file is None) != (identity is None):
         raise InputError("publication requires both file and identity")
     adapter = PreparedAdapter()
@@ -117,31 +118,11 @@ def run(
         if previous is not None:
             return previous
     with thread_team(default=threads):
-        # claim_threads: the science's per-component and per-batch boundaries re-read this task's share, so a phase
-        # that lowered the team (the read builder's table maps) does not leave the source chains on it, and the
-        # task grows into CPUs its peers free.
-        product = science.prepare_chromosome(painting, evidence, chromosome_map, parameters, claim_threads,
-                                             read_builder=read_builder)
+        product = science.prepare_chromosome(painting, evidence, chromosome_map, parameters, claim_threads)
     if file is not None:
         assert identity is not None
         publish_product(file, KEY, identity, product, adapter)
-    return adapter.decode(adapter.encode(product))
-
-
-def read_state_builder(painting: Painting, evidence: ContigEvidence, file: CheckpointFile, evidence_identity: str,
-                       corrected_rows: tuple[int, ...] = ()):
-    """The source chain's emission builder with the painting's read state (stages.painting.read_state over
-    science.pedigree.prepare.scalar_emissions, at the path strength only), or None when the painting has none.
-    ``corrected_rows``: QC A's corrected samples of ``evidence``, which carry no uniform foreign class."""
-    if painting.parameters.read_classes == 1:
-        return None
-    from ..painting.read_state import stage_builder
-
-    from ...science.shared.cohort import painting_cohort
-
-    cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
-    return stage_builder(partial(science.scalar_emissions, cohort=cohort, allele_misread=painting.allele_misread), file, evidence_identity, cohort, None,
-                         painting.parameters, unit_batches=True, corrected_rows=corrected_rows, allele_misread=painting.allele_misread)
+    return product
 
 
 @dataclass(frozen=True)
@@ -178,8 +159,7 @@ def prepare_stored(
     *,
     threads: int = 1,
 ) -> PreparedReference:
-    """Load checked contig inputs, publish preparation and return only its small cause."""
-    from ...science.painting.parameters import PaintingParameters
+    """Load checked contig inputs, publish lean schema-10 preparation and return only its small cause."""
     from ..evidence import records as evidence_records
     from ..painting import repaint as painting_records  # the painting the pedigree reads (4.21 P)
 
@@ -200,21 +180,10 @@ def prepare_stored(
     )
     cached = read_items(file, KEY, identity, ("schema", "contig", "omitted_reason"))
     if cached is not None:
-        require_schema(cached.payload, PreparedAdapter.schema)
+        require_schema(cached.payload, PreparedAdapter.read_schemas)
         if cached.payload["contig"] != contig:
             raise InputError("prepared contig differs from its configured axis")
         return PreparedReference(contig, identity, cached.payload["omitted_reason"])
-    # The read-state source builds its own raw emissions at path strength.
-    # Decode the packed repaint cache only when the scalar source can use it.
-    header = read_items(file, painted.key, painted.identity, ("schema", "parameters"))
-    if header is None:
-        raise InputError(f"missing pedigree prerequisite {file.label}:{painted.key}")
-    require_schema(header.payload, painted.schema)
-    painting_parameters = from_payload(PaintingParameters, header.payload["parameters"])
-    if painting_parameters.read_classes == 1:
-        painted = painting_records.result_reader(
-            store, manifest, product="refit_reference", contig=contig, panels=False
-        )
     painting = _read_request(file, painted)
     evidence = _read_request(file, observed)
     if painting.sample_ids != tuple(manifest["sample_ids"]) or evidence.sample_ids != painting.sample_ids:
@@ -238,7 +207,6 @@ def prepare_stored(
         threads=threads,
         file=file,
         identity=identity,
-        read_builder=read_state_builder(painting, evidence, file, observed.identity, corrected_rows),
     )
     return PreparedReference(contig, identity, product.omitted_reason)
 
@@ -251,7 +219,7 @@ def prepared_reference(store, contig, parameters, policy, causes) -> PreparedRef
     saved = read_items(store.contig(contig), KEY, identity, ("schema", "contig", "omitted_reason"))
     if saved is None:
         raise InputError(f"{contig}: publish pedigree --stage prepare before the gather")
-    require_schema(saved.payload, PreparedAdapter.schema)
+    require_schema(saved.payload, PreparedAdapter.read_schemas)
     if saved.payload["contig"] != contig:
         raise InputError("prepared contig differs from its configured axis")
     return PreparedReference(contig, identity, saved.payload["omitted_reason"])
@@ -262,119 +230,3 @@ def _required_prepared(store: CheckpointStore, reference: PreparedReference) -> 
     if value is None:
         raise InputError(f"missing prepared pedigree contig {reference.contig}")
     return value
-
-
-def placements(layouts: tuple[Layout, ...], axis: Any, parameters: PedigreeParameters) -> tuple[ScorePlacement, ...]:
-    """Place supplied layouts for configuration-score analyses, including flat-genome fallback."""
-    last = axis.units - 1
-    allow_uniform_fallback = not exposure.genome_has_positive_exposure(
-        (selector for layout in layouts for selector in layout.selectors),
-        parameters.exposure.nominal_bin_morgans,
-        switch_clip=parameters.material.switch_clip,
-    )
-    return tuple(
-        ScorePlacement(
-            offset,
-            last,
-            cut_list(layout.selectors, offset, last, parameters.material),
-            allow_uniform_fallback=allow_uniform_fallback,
-        )
-        for layout, offset in zip(layouts, axis.offsets, strict=True)
-    )
-
-
-def _after_prepared(
-    references: tuple[PreparedReference, ...],
-    root: str,
-    manifest: Mapping[str, Any],
-    *,
-    threads: int = 1,
-    scale_identity: str,
-) -> dict[RecordKey, str]:
-    """Both entry points gather the same prepared panels. Length never selects a release policy."""
-    from .decision import run_stored
-
-    return run_stored(root, manifest, workers=threads, prepared=references, scale_identity=scale_identity)
-
-
-def pipeline_start(
-    root: str, maps: GeneticMapSet, manifest: Mapping[str, Any] | None, maximum_cores: int, *,
-    threads: int = 1, gather_only: bool = False,
-) -> Expansion | dict[RecordKey, str]:
-    """Schedule preparation and map diagnostics, then one panel decision. Scatter reuses the same gather."""
-    from ...science.pedigree.run import precheck
-
-    store = CheckpointStore(root, nthreads=threads)
-    store.check_layout()
-    manifest = store.manifest("run") if manifest is None else manifest
-    if manifest is None:
-        raise InputError("pedigree requires the bound run manifest")
-    from . import map_scale
-    from .decision import product_receipt
-    from .records import PRODUCT, published_identity, run_parameters
-
-    parameters = run_parameters(manifest)
-    numerical_policy = NumericalPolicy(**manifest["numerical_policy"])
-    contigs = AnalysisContigs.from_manifest(manifest).included
-    precheck(len(manifest["sample_ids"]), basis="configured")
-    maps = working_maps(store, manifest, maps)  # the preparation and descriptive map summary read this map
-    if any(json_digest(maps.identity(c)) != map_identity(store, manifest, c) for c in contigs):
-        raise InputError("pedigree maps differ from the run's working maps")
-    causes = None
-    if gather_only or (store.run.has(PRODUCT) and store.run.has(map_scale.KEY)):
-        causes = map_scale.contig_causes(store, manifest)
-        identity = published_identity(store, manifest, causes=causes)
-        if identity is not None:
-            return product_receipt(identity)
-    if gather_only:
-        contig_inputs, _ = causes
-        references = tuple(threaded_each(
-            lambda c: prepared_reference(store, c, parameters, numerical_policy, contig_inputs[c]), contigs
-        ))
-    else:
-        references = ()
-
-    from ...science.painting.parameters import PaintingParameters
-    from ..painting.records import reference_key
-
-    painting_key = reference_key(from_payload(PaintingParameters, manifest["parameters"]["painting"]))
-    # Preparation overlaps the map graph. Its famhs chr19 warm read took 24.3 wall / 27.0 CPU s,
-    # and preparation took 85.6 wall / 347.8 CPU s (19 threads). With the table work, its matched warm
-    # reads were 11.8 s, the read builder 4.6 s and preparation 30.4 s. The per-sample read recurrence depends
-    # on ordered sites. On TroMau, unpinning only preparation cut its span from 819 to 327 s and raised the
-    # whole command from 1,658 to 1,692 s. The current separate frame workers overlap the contig tasks.
-    tasks = tuple(
-        Task(
-            TaskKey("pedigree", "prepare", c),
-            prepare_stored,
-            args=(root, manifest, maps.for_contig(c), parameters, numerical_policy),
-            affinity=c,
-            resources=ResourceRequest(max_cores=maximum_cores),
-            inputs=(RecordKey(c, painting_key), RecordKey(c, "evidence")),
-            outputs=(RecordKey(c, KEY),),
-            thread_argument="threads",
-        )
-        for c in contigs if not gather_only
-    )
-    # Compute the map diagnostic alongside preparations. It does not control any release.
-    scale = Task(
-        TaskKey("pedigree", "map_scale"),
-        map_scale.run_stored,
-        args=(root, manifest, maps, parameters, numerical_policy),
-        kwargs=dict(maximum_cores=maximum_cores, gather_only=gather_only),
-        resources=ResourceRequest(max_cores=maximum_cores),
-        inputs=tuple(RecordKey(c, painting_key) for c in contigs),
-        outputs=(RecordKey("run", map_scale.KEY),),
-        thread_argument="threads",
-    )
-    gather = Task(
-        TaskKey("pedigree", "decision"),
-        _after_prepared,
-        args=(references or tuple(ResultRef(t.key) for t in tasks), root, manifest),
-        kwargs=dict(scale_identity=ResultRef(scale.key)),
-        depends_on=tuple(t.key for t in tasks) + (scale.key,),
-        resources=ResourceRequest(max_cores=maximum_cores),
-        outputs=(RecordKey("run", PRODUCT),),
-        thread_argument="threads",
-    )
-    return Expansion(tasks + (scale,), gather)

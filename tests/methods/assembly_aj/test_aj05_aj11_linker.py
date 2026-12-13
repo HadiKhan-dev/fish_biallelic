@@ -175,7 +175,11 @@ def test_linkage_adds_the_means_of_active_edges_into_each_block():
     skip = np.log(np.array([[0.55, 0.45], [0.99, 0.01]]))
     transitions = Transitions(np.array([2, 2, 2]), ((first, second), (skip,)))
     path = (1, 0, 1)
-    # This path uses 1->0 then 0->1, with 1->1 also active at the final step for gap two.
-    assert_allclose(path_linkage(transitions, 2)(path), math.log(0.3) + math.log(0.4 * 0.01) / 2,
-                    atol=1e-10, rtol=0.0)
-    assert_allclose(path_linkage(transitions, 1)(path), math.log(0.3 * 0.4), atol=1e-10, rtol=0.0)
+    # Mirror-symmetric B-168 edge weight w(u, v) = 0.5 * (1/deg_in(v) + 1/deg_out(u)):
+    # gap 2 on 3 blocks has deg_out=(2,1,0), deg_in=(0,1,2) -> weights (0->1: 0.75, 1->2: 0.75, 0->2: 0.5).
+    expected_gap2 = 0.75 * math.log(0.3) + 0.75 * math.log(0.4) + 0.5 * math.log(0.01)
+    assert_allclose(path_linkage(transitions, 2)(path), expected_gap2, atol=1e-10, rtol=1e-9)
+    assert_allclose(path_linkage(transitions, 1)(path), math.log(0.3 * 0.4), atol=1e-10, rtol=1e-9)
+    # Chromosome reversal with transposed transition matrices yields the exact same path linkage.
+    rev_transitions = Transitions(np.array([2, 2, 2]), ((second.T, first.T), (skip.T,)))
+    assert_allclose(path_linkage(rev_transitions, 2)(path[::-1]), expected_gap2, atol=1e-10, rtol=1e-9)

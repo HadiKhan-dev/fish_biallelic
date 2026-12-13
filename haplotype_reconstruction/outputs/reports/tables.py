@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import shutil
 import sys
 import tempfile
@@ -87,45 +88,107 @@ def contig_part(output, family, contig, frames):
     return contig, paths
 
 
+def _same_header(paths: Sequence[Path]) -> bytes | None:
+    """Return the shared single-line CSV header bytes when every part matches, else None."""
+    if not paths:
+        return None
+    header: bytes | None = None
+    for path in paths:
+        with path.open("rb") as source:
+            line = source.readline()
+        if not line or line == b"\n" or not line.endswith(b"\n") or b"\r" in line or b'"' in line:
+            return None
+        if header is None:
+            names = line[:-1].split(b",")
+            if len(names) != len(set(names)):
+                return None
+            header = line
+        elif line != header:
+            return None
+    return header
+
+
+def _concat_csv_columns(paths: Sequence[Path], target: Path) -> None:
+    """Merge per-contig CSV parts with heterogeneous headers via union-of-columns DictWriter."""
+    limit = csv.field_size_limit()
+    raised = any(part.stat().st_size >= limit for part in paths)
+    previous = csv.field_size_limit(sys.maxsize) if raised else None
+    try:
+        columns: dict[str, None] = {}
+        for part in paths:
+            with part.open(newline="") as handle:
+                columns.update(dict.fromkeys(next(csv.reader(handle), ())))
+        with target.open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(columns), lineterminator="\n")
+            writer.writeheader()
+            for part in paths:
+                with part.open(newline="") as source:
+                    writer.writerows(csv.DictReader(source))
+    finally:
+        if previous is not None:
+            csv.field_size_limit(previous)
+
+
 def write_contig_tables(output, family, parts):
     """Concatenate private CSV cells in supplied contig order and publish each table atomically.
 
-    The parts are this module's own files, so their cells are read without the csv module's default 128 KiB
-    field guard, which is meant for untrusted input. Keep this compatibility with trusted older parts.
+    Identical headers take a raw byte-streaming fast path without CSV re-parsing. Heterogeneous parts fall back to
+    column-union DictWriter, raising csv.field_size_limit only when a trusted part file reaches the current limit.
     """
     directory = Path(output) / family
     directory.mkdir(parents=True, exist_ok=True)
     names = dict.fromkeys(name for _, paths in parts for name in paths)
     written = []
-    field_limit = csv.field_size_limit(sys.maxsize)
     try:
         for name in names:
-            paths = [paths[name] for _, paths in parts if name in paths]
-            columns = {}
-            for path in paths:
-                with Path(path).open(newline="") as handle:
-                    columns.update(dict.fromkeys(next(csv.reader(handle), ())))
+            paths = [Path(part_paths[name]) for _, part_paths in parts if name in part_paths]
             path = directory / f"{name}.csv"
+            header = _same_header(paths)
             with atomic_path(path) as temporary:
-                with temporary.open("w", newline="") as handle:
-                    writer = csv.DictWriter(handle, fieldnames=list(columns), lineterminator="\n")
-                    writer.writeheader()
-                    for part in paths:
-                        with Path(part).open(newline="") as source:
-                            writer.writerows(csv.DictReader(source))
+                if header is not None:
+                    with temporary.open("wb") as handle:
+                        handle.write(header)
+                        for part in paths:
+                            with part.open("rb") as source:
+                                source.readline()  # skip verified identical header
+                                last = b""
+                                while chunk := source.read(1 << 20):
+                                    handle.write(chunk)
+                                    last = chunk[-1:]
+                                if last and last != b"\n":
+                                    handle.write(b"\n")
+                else:
+                    _concat_csv_columns(paths, temporary)
             written.append(path)
     finally:
-        csv.field_size_limit(field_limit)
         for parent in {Path(path).parent for _, paths in parts for path in paths.values()}:
             shutil.rmtree(parent)
     return written
+
+
+def _json_finite(value):
+    """Sanitize non-finite floats (NaN, ±inf) recursively to None for strict RFC 8259 JSON."""
+    from collections.abc import Mapping
+
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, np.generic):
+        item = value.item()
+        return item if not isinstance(item, float) or math.isfinite(item) else None
+    if isinstance(value, Mapping):
+        return {key: _json_finite(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_finite(item) for item in value]
+    if isinstance(value, np.ndarray):
+        return _json_finite(value.tolist())
+    return value
 
 
 def write_json(path, value) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with atomic_path(path) as temporary:
-        temporary.write_text(json.dumps(value, indent=2) + "\n")
+        temporary.write_text(json.dumps(_json_finite(value), indent=2, allow_nan=False) + "\n")
     return path
 
 
@@ -222,9 +285,11 @@ def record_mapping(value):
     if isinstance(value, (list, tuple)):
         return [record_mapping(item) for item in value]
     if isinstance(value, np.ndarray):
-        return [record_mapping(item) for item in value.tolist()]
+        return record_mapping(value.tolist())
     if isinstance(value, np.generic):
-        return value.item()
+        return record_mapping(value.item())
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     return value
 
 

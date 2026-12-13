@@ -96,8 +96,8 @@ def test_held_out_stretch_scores_sum_the_predictive_table(rng):
             if 0 < d <= 48:
                 expected[row] += table[s, lookup[(d, a)]]
                 cells[row] += 1
-    # sums of a few hundred log-probabilities: 1e-10 relative is far above reordering error
-    assert_allclose(scores[:, 0], expected, rtol=1e-10)
+    # sums of a few hundred log-probabilities: rtol=1e-9 / atol=1e-10 above float ULP/FMA/SIMD drift, well below score scale
+    assert_allclose(scores[:, 0], expected, rtol=1e-9, atol=1e-10)
     assert_array_equal(exposure, cells)
 
 

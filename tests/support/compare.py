@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 
 import numpy as np
 
@@ -25,14 +25,15 @@ ATOL = 1e-9
 _EXECUTION_DIAGNOSTIC_FIELDS = frozenset({"worker_count", "elapsed_seconds", "wall_seconds", "cpu_seconds"})
 
 
-def differences(left, right, path="", *, rtol=RTOL, atol=ATOL, limit=20):
+def differences(left, right, path="", *, rtol=RTOL, atol=ATOL, limit=20, ignore_keys: Collection[str] = ()):
     """List of human-readable differences between two product values (empty when equivalent)."""
     out = []
-    _walk(left, right, path or "product", out, rtol, atol, limit)
+    ignored = frozenset(ignore_keys)
+    _walk(left, right, path or "product", out, rtol, atol, limit, ignored)
     return out
 
 
-def _walk(left, right, path, out, rtol, atol, limit):
+def _walk(left, right, path, out, rtol, atol, limit, ignore_keys):
     if len(out) >= limit:
         return
     if dataclasses.is_dataclass(left) and not isinstance(left, type):
@@ -43,34 +44,42 @@ def _walk(left, right, path, out, rtol, atol, limit):
             if field.metadata.get("role") == "diagnostic" and field.name in _EXECUTION_DIAGNOSTIC_FIELDS:
                 continue
             _walk(getattr(left, field.name), getattr(right, field.name), f"{path}.{field.name}", out, rtol, atol,
-                  limit)
+                  limit, ignore_keys)
         return
     if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
-        _arrays(np.asarray(left), np.asarray(right), path, out, rtol, atol)
+        _arrays(np.asarray(left), np.asarray(right), path, out, rtol, atol, limit, ignore_keys)
         return
     if isinstance(left, Mapping):
-        if not isinstance(right, Mapping) or set(left) != set(right):
-            out.append(f"{path}: keys differ ({sorted(map(str, set(left) ^ set(right or {})))[:10]})")
+        if not isinstance(right, Mapping):
+            out.append(f"{path}: type {type(left).__name__} != {type(right).__name__}")
+            return
+        left_keys = set(left) - ignore_keys
+        right_keys = set(right) - ignore_keys
+        if left_keys != right_keys:
+            out.append(f"{path}: keys differ ({sorted(map(str, left_keys ^ right_keys))[:10]})")
             return
         for key in left:
-            _walk(left[key], right[key], f"{path}[{key!r}]", out, rtol, atol, limit)
+            if key in ignore_keys:
+                continue
+            _walk(left[key], right[key], f"{path}[{key!r}]", out, rtol, atol, limit, ignore_keys)
         return
     if isinstance(left, (list, tuple)):
         if not isinstance(right, (list, tuple)) or len(left) != len(right):
             out.append(f"{path}: length {len(left)} != {len(right) if isinstance(right, (list, tuple)) else '-'}")
             return
         for index, (a, b) in enumerate(zip(left, right)):
-            _walk(a, b, f"{path}[{index}]", out, rtol, atol, limit)
+            _walk(a, b, f"{path}[{index}]", out, rtol, atol, limit, ignore_keys)
         return
-    if isinstance(left, float) and isinstance(right, float):
-        if not (math.isclose(left, right, rel_tol=rtol, abs_tol=atol) or (math.isnan(left) and math.isnan(right))):
+    if isinstance(left, (float, np.floating)) and isinstance(right, (float, np.floating)):
+        a, b = float(left), float(right)
+        if not (math.isclose(a, b, rel_tol=rtol, abs_tol=atol) or (math.isnan(a) and math.isnan(b))):
             out.append(f"{path}: {left!r} != {right!r}")
         return
     if left != right:
         out.append(f"{path}: {left!r} != {right!r}")
 
 
-def _arrays(left, right, path, out, rtol, atol):
+def _arrays(left, right, path, out, rtol, atol, limit, ignore_keys):
     if left.shape != right.shape:
         out.append(f"{path}: shape {left.shape} != {right.shape}")
         return
@@ -86,7 +95,9 @@ def _arrays(left, right, path, out, rtol, atol):
         return
     if left.dtype.kind == "O" or right.dtype.kind == "O":
         for index in np.ndindex(left.shape):
-            _walk(left[index], right[index], f"{path}{list(index)}", out, rtol, atol, 20)
+            if len(out) >= limit:
+                return
+            _walk(left[index], right[index], f"{path}{list(index)}", out, rtol, atol, limit, ignore_keys)
         return
     equal = left == right
     if not np.all(equal):

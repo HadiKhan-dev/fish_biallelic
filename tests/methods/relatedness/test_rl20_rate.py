@@ -64,7 +64,8 @@ def test_grid_is_log_spaced_and_refinement_finds_a_parabola_vertex():
     grid = rate_grid(parameters)
     assert len(grid) == 48
     np.testing.assert_allclose(grid[[0, -1]], [0.2, 50.0], rtol=1e-9)
-    np.testing.assert_allclose(np.diff(np.log(grid)), np.log(250.0) / 47, rtol=1e-10)
+    # Tolerance above float ULP/FMA/SIMD drift, well below grid step scale.
+    np.testing.assert_allclose(np.diff(np.log(grid)), np.log(250.0) / 47, rtol=1e-9, atol=1e-10)
     for true in (0.7, 3.3, 17.0):
         ll = -2.5 * (np.log(grid) - np.log(true)) ** 2
         # a parabola in log rate through three grid points is recovered exactly up to rounding

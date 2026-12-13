@@ -71,13 +71,13 @@ def test_zero_distance_consumes_no_crossover_draws():
     results, states = [], []
     for kwargs in (dict(recombination_rate=0.0), dict(recombination_rate=1e-6, chromosome_map=flat)):
         rng = np.random.default_rng(99)
-        results.append(gamete(parent, parent, positions, mutation_rate=1e-4, rng=rng, **kwargs))
+        results.append(gamete(parent, parent, positions, mutation_rate=0.05, rng=rng, **kwargs))
         states.append(rng.bit_generator.state["state"])
     assert states[0] == states[1]
     np.testing.assert_array_equal(results[0][0].flips, results[1][0].flips)
-    assert len(results[0][0].flips) > 0  # mutations were drawn (rate 1e-4 over 20 kb)
+    assert len(results[0][0].flips) > 0  # mutations were drawn (rate 0.05 per site over 400 sites)
     rng = np.random.default_rng(99)
-    gamete(parent, parent, positions, recombination_rate=1e-4, mutation_rate=1e-4, rng=rng)
+    gamete(parent, parent, positions, recombination_rate=1e-4, mutation_rate=0.05, rng=rng)
     assert rng.bit_generator.state["state"] != states[0]
 
 
@@ -124,30 +124,45 @@ def test_map_crossovers_are_poisson_uniform_in_genetic_distance():
 
 
 def test_duplicate_mutation_indices_flip_once():
-    # At 0.1 mutations per bp and markers 100 bp apart, each marker is hit ~10 times: hits flip a marker once (not
-    # once per hit), so nearly every marker is flipped. Toggling per hit would leave about half unflipped.
+    # Direct site-level Binomial mutation sampling emits distinct sorted marker indices and flips each selected
+    # marker once; rate 0 flips nothing (without dividing by zero) and rate 1 flips every marker once.
     positions = 1 + 100 * np.arange(200, dtype=np.int64)
     panel = _source_panel(len(positions))
     for seed in range(5):
-        rng = np.random.default_rng(seed)
         parent = _parent(positions)
-        child, _, events = gamete(parent, parent, positions, recombination_rate=0.0, mutation_rate=0.1, rng=rng)
+        child_zero, _, ev_zero = gamete(
+            parent, parent, positions, recombination_rate=0.0, mutation_rate=0.0, rng=np.random.default_rng(seed)
+        )
+        assert len(ev_zero) == 0 and len(child_zero.flips) == 0
+        child_all, _, ev_all = gamete(
+            parent, parent, positions, recombination_rate=0.0, mutation_rate=1.0, rng=np.random.default_rng(seed)
+        )
         first = int(np.random.default_rng(seed).choice([0, 1]))
+        assert len(ev_all) == 0
+        assert np.all(alleles(child_all, panel, positions) != first)
+        np.testing.assert_array_equal(child_all.flips, np.arange(len(positions), dtype=np.int64))
+        child, _, events = gamete(
+            parent, parent, positions, recombination_rate=0.0, mutation_rate=0.5, rng=np.random.default_rng(seed)
+        )
         flipped = alleles(child, panel, positions) != first
         assert len(events) == 0
-        # P(a marker is never hit) ~ exp(-10).
-        assert flipped.mean() > 0.97
-        assert np.array_equal(child.flips, np.unique(child.flips))
+        np.testing.assert_array_equal(child.flips, np.flatnonzero(flipped))
+        np.testing.assert_array_equal(child.flips, np.unique(child.flips))
 
 
 def test_mutation_rate_law():
-    # Mutations flip markers at a per-bp rate: with markers 10 kb apart and rate 1e-6, each marker after the first is
-    # hit with probability 1 - exp(-0.01).
-    positions = 1 + 10_000 * np.arange(500, dtype=np.int64)
-    flips = [len(g[0].flips) for g in _gametes(positions, 600, 8, recombination_rate=0.0, mutation_rate=1e-6)]
-    expected = (len(positions) - 1) * (1 - np.exp(-1e-6 * 10_000))
-    # 600 gametes of ~5 flips: sd of the mean ~0.09.
-    assert np.mean(flips) == pytest.approx(expected, abs=0.4)
+    # Mutations act directly per marker site with Binomial(L, p) distinct flips, invariant to physical bp spacing
+    # (no gap-snapping inflation) and uniform across all markers including index 0.
+    rate = 0.01
+    sparse = 1 + 10_000 * np.arange(500, dtype=np.int64)
+    dense = 1 + 10 * np.arange(500, dtype=np.int64)
+    flips_sparse = [len(g[0].flips) for g in _gametes(sparse, 600, 8, recombination_rate=0.0, mutation_rate=rate)]
+    flips_dense = [len(g[0].flips) for g in _gametes(dense, 600, 8, recombination_rate=0.0, mutation_rate=rate)]
+    # Identical site count and seed draw the exact same site-level mutations regardless of physical spacing.
+    np.testing.assert_array_equal(flips_sparse, flips_dense)
+    expected = len(sparse) * rate
+    # 600 gametes of Binomial(500, 0.01): mean 5.0, sd of the sample mean ~0.09.
+    assert np.mean(flips_sparse) == pytest.approx(expected, abs=0.4)
 
 
 @pytest.mark.method_unit("ou24")

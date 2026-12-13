@@ -237,6 +237,22 @@ class Results(ProductInputs):
 
         return self._read(records, "release", contig)
 
+    def release_identity_flags(self, contig: str) -> tuple[Any, ...] | None:
+        """Read only the small identity_flags list from a checked release record without decoding segments."""
+        if not self._has(contig, "release"):
+            return None
+        from ..contracts.assembly import FounderIdentityFlag
+        from ..contracts.payload import from_payload
+
+        identity = self.product_identity("release", contig)
+        if identity is None:
+            return None
+        saved = read_items(self._file(contig), "release", identity, ("schema", "identity_flags"))
+        if saved is None:
+            return None
+        require_schema(saved.payload, 1)
+        return tuple(from_payload(FounderIdentityFlag, flag) for flag in saved.payload.get("identity_flags", ()))
+
     def relatedness(self) -> RelatednessFamilies | None:
         """Read the relatedness families product when recorded."""
         if not self._has(None, "relatedness"):
@@ -259,7 +275,7 @@ class Results(ProductInputs):
             options["panels"] = False
         return self.request(importlib.import_module("haplotype_reconstruction." + adapter), product, contig, **options)
 
-    def _panel_request(self, contig: str, stage: str) -> ProductReader[Any] | None:
+    def _panel_request(self, contig: str, stage: str, *, panels: bool = True) -> ProductReader[Any] | None:
         """Read a published evaluation panel label through its one owning stage."""
         if stage not in FOUNDER_STAGES:
             raise SettingsError(f"unknown founder stage {stage!r}; valid: {', '.join(FOUNDER_STAGES)}")
@@ -268,7 +284,7 @@ class Results(ProductInputs):
             return None
         adapter = importlib.import_module("haplotype_reconstruction." + spec.records)
         if name in ("painting", "refit"):
-            options = {"panels": True, **({"emissions": False} if name == "painting" else {})}
+            options = {"panels": panels, **({"emissions": False} if name == "painting" else {})}
             request = self.request(adapter, spec.product, contig, **options)
             return None if request is None else PanelReader(request, stage)
         return self.request(adapter, "stage_panels", contig, stage=stage)
@@ -294,7 +310,8 @@ class Results(ProductInputs):
     def stage_present(self, contig: str, stage: str) -> bool:
         """Check a stage through its publication reader, never through workflow markers."""
         if stage in FOUNDER_STAGES:
-            request = self._panel_request(contig, stage)
+            # Header-only presence check: never decode upstream AssemblyProduct/Painting panels.
+            request = self._panel_request(contig, stage, panels=False)
             if request is None:
                 return False
             return self.receipt(request, contig) is not None
@@ -378,7 +395,11 @@ class Results(ProductInputs):
         if self._has(contig, "founder_refit"):
             from ..stages.refit import records as refit_records
 
-            sources.extend(self._read(refit_records, "tie_sources", contig) or ())
+            # founder_refit has no shared tie census (its tie_sources decoder always returns ());
+            # check its expected derivation and schema via header receipt without decoding arrays.
+            request = self.request(refit_records, "tie_sources", contig)
+            if request is not None:
+                self.receipt(request, contig)
         return tuple(sources)
 
     def pedigree_ties(self) -> Any | None:

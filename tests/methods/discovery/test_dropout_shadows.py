@@ -159,10 +159,12 @@ def test_intact_row_twin_documents_conditional_gl_identifiability_boundary():
     assert recovered == [True, True, True, False]
     assert res.search.shadow_merged is True
     assert res.search.certified is False
-    # Pre-merge K=4 outscores post-merge K=3 by ~167.594 nats under the conditional GL model.
-    assert res.search.score_margin < -100.0
+    # Pre-merge K=4 outscores post-merge K=3 by ~167.594 nats under the conditional GL model;
+    # under B-142 the rejected dirty K=4 shadow is pruned from clean k_values / k_log_scores so
+    # score_margin compares clean K=3 against the best surviving clean competing K (K=2).
     assert res.search.shadow_merge_delta_nats < -100.0
-    np.testing.assert_allclose(res.search.shadow_merge_delta_nats, res.search.score_margin, rtol=1e-9, atol=1e-10)
+    assert res.search.score_margin > 0.0
+    assert 4 not in res.search.k_values.tolist()
 
     # Round-trip through DiscoveryBlockResult payload preserves shadow diagnostics verbatim.
     wrapped = DiscoveryBlockResult(block=0, kind="discovered", result=res)
@@ -397,6 +399,10 @@ def test_dropout_screen_and_merge_are_strictly_swap_equivariant():
     res_swap = search_block(np.ascontiguousarray(gl[..., ::-1]), obs, config, bin_reset=B.BIN_RESET)
     assert res_orig.selected is not None and res_swap.selected is not None
     assert res_orig.selected.k == res_swap.selected.k == 3
+    assert res_orig.summary.score_margin > 0.0
+    assert res_swap.summary.score_margin > 0.0
+    np.testing.assert_allclose(res_orig.summary.score_margin, res_swap.summary.score_margin, rtol=1e-9, atol=1e-10)
+    assert np.array_equal(res_orig.summary.k_values, res_swap.summary.k_values)
     assert res_orig.summary.tie_events["discovery.selection"]["decisions"] >= 2
     assert res_swap.summary.tie_events["discovery.selection"]["decisions"] >= 2
     assert B.rows_as_set(res_swap.selected.haplotypes) == B.rows_as_set(1 - res_orig.selected.haplotypes)

@@ -21,7 +21,6 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import replace
-from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -30,11 +29,13 @@ from numba import prange, types
 from ...core.concurrency import threaded_each
 from ...core.kernels import bounded_team, kernel
 from ..shared import reads
-from .emissions import contig_columns, gather_sites, mix_window, window_design_effect
+from .emissions import contig_columns, gather_sites, window_design_effect
 from .parameters import READ_STATE_BATCH_BYTES, READ_STATE_CACHE_BYTES, READ_TABLE_CACHE_BYTES
+from .read_chain import working_set_bytes
 from .read_decode import ReadEmissions
 from ..shared.cohort import gather_laws
 from ..shared.observation import background_likelihoods, miss_rates
+from .read_factor import swap_classes
 from .read_operator import (
     ALLELE_FACTOR_ROWS, bin_matrices, foreign_chain, site_tape,
 )
@@ -89,6 +90,28 @@ def design_weights(informative, bin_starts, correlation, window_index):
         return np.ones((informative.shape[0], 0), dtype=np.float64)
     counts = np.add.reduceat(informative.astype(np.int64), starts, axis=1)
     return 1.0 / window_design_effect(counts, window_index, correlation)
+
+
+class _DeferredMatrices:
+    """Deferred bin_matrices callback that releases shared D5P rows once its last tempered consumer finishes."""
+
+    def __init__(self, tape, initial, weight, swap_perm, shared, remaining):
+        self.tape = tape
+        self.initial = initial
+        self.weight = weight
+        self.swap_perm = swap_perm
+        self.shared = shared
+        self.remaining = remaining
+
+    def __call__(self):
+        result = bin_matrices(
+            self.tape, self.initial, self.weight, shared=self.shared, swap_perm=self.swap_perm,
+        )
+        if self.remaining is not None:
+            self.remaining[0] -= 1
+            if self.remaining[0] <= 0 and self.shared is not None:
+                self.shared.pop("rows", None)
+        return result
 
 
 class ReadEmissionBuilder:
@@ -215,13 +238,14 @@ class ReadEmissionBuilder:
         transient = (span * (4 + 5 * offsets + classes * classes) + offsets * offsets) * 8
         tracks = 2 * n_labels - 1
         history_rows = 2 if search else 1
-        # Strengths share the raw tape. One tempered tape and one set of D5P rows may be live
-        # during a build, and the decode history is allocated afterwards.
+        # Strengths share the raw tape; tempering happens in-place per bin (no full tempered copy).
+        # One set of D5P rows may be live during a build, and the checkpointed/uint16 decode history
+        # is allocated afterwards per active thread.
         tape_bytes = len(sites) * ALLELE_FACTOR_ROWS * width * 8
         matrices = (1 + int(confidence)) * pairs * n_bins * (4 * width * width + 16)
         correction = 8 * pairs * n_bins * (width + 2)
-        history = 8 * history_rows * n_bins * tracks * tracks * (width + 2)
-        return int(part_bytes + max(transient, matrices + tape_bytes + correction + max(tape_bytes, history)))
+        history = history_rows * working_set_bytes(tracks, n_bins, width, search=search)
+        return int(part_bytes + max(transient, matrices + max(tape_bytes + correction, history)))
 
     def matrix_bytes(self, n_labels: int, n_bins: int, n_sites: int | None = None) -> int:
         """Bytes of a batch's read matrices and log scales per sample."""
@@ -238,6 +262,13 @@ class ReadEmissionBuilder:
         """The sample batch for ``requested`` CPUs whose read-state working set (sample_bytes) fits ``budget``: the
         requested batch where it fits, else as many samples as fit (at least one)."""
         return max(1, min(int(requested), int(budget) // self.sample_bytes(sites, n_labels, n_bins, confidence)))
+
+    def _swap_perm(self, width: int) -> np.ndarray:
+        """int64[width]: homologue-swap class permutation (own classes swapped, foreign class fixed)."""
+        if width < 2 * self.minor + 3:
+            return np.arange(width, dtype=np.int64)
+        own = swap_classes(self.minor)
+        return np.ascontiguousarray(np.concatenate((own, np.arange(len(own), width))), dtype=np.int64)
 
     def __call__(self, likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts,
                  bin_stops, config, *, robustness_epsilon, site_correlation, parts=None, columns=None,
@@ -266,40 +297,7 @@ class ReadEmissionBuilder:
             n_pairs = n_labels * (n_labels + 1) // 2
             read, read_log, initial = _unit_read_state(len(rows), n_pairs, len(bin_starts))
             bypass = np.ones(len(rows), dtype=np.bool_)
-            correlations = {"path": float(site_correlation), "confidence": self.confidence_correlation,
-                            "label": self.label_correlation}
-
-            def unit_held_out_at(strength):
-                correlation = correlations[strength]
-                weights = design_weights(informative, bin_starts, site_correlation if correlation is None else correlation,
-                                         w_idx)
-                gl_u, seen_u = gather_sites(likelihoods, observed, sites, samples)
-                seen_u = seen_u & flags
-                alt_u = np.ascontiguousarray(
-                    np.vstack([np.asarray(alt_probability, dtype=np.float64),
-                               np.asarray(background_frequency, dtype=np.float64)[None, :]]),
-                    dtype=np.float64,
-                )
-                first_u, second_u = np.triu_indices(n_labels)
-                tape_u = (
-                    np.array(bin_starts, dtype=np.int64, copy=True),
-                    np.array(bin_stops, dtype=np.int64, copy=True),
-                    np.ascontiguousarray(first_u, dtype=np.int64),
-                    np.ascontiguousarray(second_u, dtype=np.int64),
-                    np.empty((0, 0), dtype=np.int64),
-                    alt_u,
-                    np.ones((len(sites), len(rows), 1, 1), dtype=np.float64),
-                    None,
-                    bypass,
-                    np.ones((len(rows), len(sites), 1, 1), dtype=np.float64),
-                )
-                background_u = background_likelihoods(gl_u, gather_laws(self.cohort, contig, rows))
-                mixed_u = mix_window(gl_u, background_u, robustness_epsilon, self.allele_misread)
-                depth_u = np.asarray(self.counts[start:stop][:, contig]).sum(axis=2)
-                return tape_u, weights, mixed_u, seen_u & (np.asarray(informative, dtype=bool) | (depth_u > 0))
-
-            return ReadEmissions(raw, read, read_log, initial, UNIT_MINOR, bypass=bypass,
-                                 held_out_at=unit_held_out_at), flags, informative
+            return ReadEmissions(raw, read, read_log, initial, UNIT_MINOR, bypass=bypass), flags, informative
         weight = design_weights(informative, bin_starts, site_correlation, w_idx)
         gl, seen = gather_sites(likelihoods, observed, sites, samples)
         miss, homozygote_factor = miss_rates(likelihoods, sites)  # the allele-loss channel's rates (gl is already L_m)
@@ -310,38 +308,43 @@ class ReadEmissionBuilder:
             *self._operator_inputs(rows, contig, gl, seen, alt_rows, robustness_epsilon, bin_starts, bin_stops,
                                    miss, homozygote_factor)
         )
-        build = partial(bin_matrices, tape, initial, shared={})
-        matrices, log_scale = build(weight)
-        confidence = None
+        perm = self._swap_perm(initial.shape[1])
+        conf_weight = None
         if self.confidence_correlation is not None and float(self.confidence_correlation) != float(site_correlation):
-            # deferred: built when the decode asks (ReadEmissions.at_confidence), from this batch's same inputs
-            confidence = partial(build,
-                                 design_weights(informative, bin_starts, self.confidence_correlation, w_idx))
-        label = None
+            conf_weight = design_weights(informative, bin_starts, self.confidence_correlation, w_idx)
+        label_weight = None
         if self.label_correlation is not None and float(self.label_correlation) != float(site_correlation) and (
             self.confidence_correlation is None or float(self.label_correlation) != float(self.confidence_correlation)
         ):
-            # deferred as the confidence matrices: built when the reference decode asks (ReadEmissions.at_label)
-            label = partial(build,
-                            design_weights(informative, bin_starts, self.label_correlation, w_idx))
-        correlations = {"path": float(site_correlation), "confidence": self.confidence_correlation,
-                        "label": self.label_correlation}
-
-        def held_out_at(strength):
-            """painting.held_out's inputs at ``strength``: the tape, its tempering weights, the mixed genotype
-            likelihoods of the base emissions (the outlier rate and allele misread against the cohort law) and the
-            candidate cells (observed, with reads or an informative likelihood)."""
-            correlation = correlations[strength]
-            weights = weight if strength == "path" or correlation is None else design_weights(
-                informative, bin_starts, correlation, w_idx)
-            background = background_likelihoods(gl, gather_laws(self.cohort, contig, rows))
-            mixed = mix_window(gl, background, robustness_epsilon, self.allele_misread)
-            depth = np.asarray(self.counts[start:stop][:, contig]).sum(axis=2)
-            return tape, weights, mixed, seen & (np.asarray(informative, dtype=bool) | (depth > 0))
-
+            label_weight = design_weights(informative, bin_starts, self.label_correlation, w_idx)
+        # Share unordered pair representatives whenever > 1 build shares a tape; retain shared D5P rows only
+        # while a deferred non-unit build still needs them, and drop them once those builds finish.
+        need_conf_rows = conf_weight is not None and bool(np.any(conf_weight != 1.0))
+        need_label_rows = label_weight is not None and bool(np.any(label_weight != 1.0))
+        remaining = [int(need_conf_rows) + int(need_label_rows)]
+        shared = {} if (conf_weight is not None or label_weight is not None) else None
+        matrices, log_scale = bin_matrices(
+            tape, initial, weight, shared=shared, swap_perm=perm,
+        )
+        if shared is not None and remaining[0] == 0:
+            # Share representatives without retaining untempered D5P rows.
+            shared.pop("rows", None)
+        confidence = None
+        if conf_weight is not None:
+            # deferred: built when the decode asks (ReadEmissions.at_confidence), from this batch's same inputs
+            confidence = _DeferredMatrices(
+                tape, initial, conf_weight, perm,
+                shared, remaining if need_conf_rows else None,
+            )
+        label = None
+        if label_weight is not None:
+            # deferred as the confidence matrices: built when the repaint decode asks (ReadEmissions.at_label)
+            label = _DeferredMatrices(
+                tape, initial, label_weight, perm,
+                shared, remaining if need_label_rows else None,
+            )
         emissions = ReadEmissions(
             raw, matrices, log_scale, initial, self.minor, confidence, label, bypass=tape[8],
-            held_out_at=held_out_at,
         )
         return emissions, flags, informative
 
@@ -405,7 +408,9 @@ class ReadEmissionBuilder:
         tape, initial = site_tape(
             *self._operator_inputs(rows, sites, gl, observed, alt_rows, epsilon, starts, stops, miss, homozygote_factor)
         )
-        matrices, log_scale = bin_matrices(tape, initial, weight, bins)
+        matrices, log_scale = bin_matrices(
+            tape, initial, weight, bins, swap_perm=self._swap_perm(initial.shape[1]),
+        )
         return matrices, log_scale, initial
 
     def site_parts(self, sites, samples, columns=None):

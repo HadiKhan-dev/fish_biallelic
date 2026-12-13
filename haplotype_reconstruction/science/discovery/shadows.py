@@ -23,7 +23,7 @@ and observed sites where ``H[r] != H[x]``.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import numba
 import numpy as np
@@ -413,17 +413,42 @@ def merge_dropout_shadows(
     content: Callable[[FixedKSolution], bytes],
     reverse: bool,
     counter: TieCounter | None = None,
+    archive_scores: Mapping[int, tuple[PanelScore, ...]] | None = None,
 ) -> tuple[tuple[PanelScore, ...], int, int, bool]:
-    """Greedily eliminate dropout-null shadow rows from the selected panel set."""
+    """Greedily eliminate dropout-null shadow rows from the selected panel set.
+
+    When ``archive_scores`` is supplied (e.g. ``SearchState.class_scores``), all shadow-free archived
+    panels at founder counts ``<= max(score.k for score in winners)`` compete alongside the reduced
+    refits before selecting the surviving winning set (overfitted archived panels above the rejected
+    pre-merge founder count are excluded).
+    """
     if not winners or all(score.k < 2 for score in winners):
         return winners, 0, 0, False
 
     ll = np.where(observed[:, :, None], np.log(np.maximum(likelihood, _LIKELIHOOD_FLOOR)), 0.0)
     frontier = tuple(winners)
-    max_steps = max(0, max(score.k for score in frontier) - 1)
+    max_archive_k = max(score.k for score in frontier)
+    max_steps = max(0, max_archive_k - 1)
     exact_added = 0
     hits_added = 0
     merged_any = False
+    clean_cache: dict[bytes, bool] = {}
+
+    def _is_shadow_free(sc: PanelScore) -> bool:
+        key = sc.solution.key
+        cached = clean_cache.get(key)
+        if cached is not None:
+            return cached
+        is_clean = not shadow_drop_candidates(
+            sc.solution.haplotypes,
+            sc.solution.assignments,
+            active,
+            ll,
+            observed,
+            bin_assignments=sc.solution.bin_assignments,
+        )
+        clean_cache[key] = is_clean
+        return is_clean
 
     for _ in range(max_steps):
         clean: list[PanelScore] = []
@@ -439,8 +464,10 @@ def merge_dropout_shadows(
                 bin_assignments=score.solution.bin_assignments,
             )
             if not drops:
+                clean_cache[score.solution.key] = True
                 clean.append(score)
                 continue
+            clean_cache[score.solution.key] = False
             dirty_any = True
             for d in drops:
                 starts.append(np.delete(score.solution.haplotypes, d, axis=0))
@@ -458,6 +485,13 @@ def merge_dropout_shadows(
         by_key: dict[bytes, PanelScore] = {sc.solution.key: sc for sc in clean}
         for sol in candidates:
             by_key[sol.key] = score_cache[sol.key]
+        if archive_scores is not None:
+            for k_cand, archived_group in archive_scores.items():
+                if k_cand > max_archive_k:
+                    continue
+                for archived in archived_group:
+                    if archived.solution.key not in by_key and _is_shadow_free(archived):
+                        by_key[archived.solution.key] = archived
         pool = [by_key[key] for key in sorted(by_key)]
         frontier, classes = _winning_scores(pool, quantum, content, reverse=reverse)
         if counter is not None:

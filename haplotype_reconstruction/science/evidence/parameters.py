@@ -78,4 +78,37 @@ class EvidenceParameters:
 # Absolute normalized genotype-probability row-sum tolerance (probability).
 ROW_SUM_TOLERANCE = 1e-12
 
-__all__ = ["DiscoverySiteRule", "EvidenceParameters"]
+# Read-sharing curve and conservative tail constants (science/evidence/read_sharing.py, read_sharing_tail.py).
+# Lag bin edges up to 1 kb where paired-end read sharing varies (bp).
+FINE_EDGES_BP = (0, 25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500, 600, 700, 850, 1000)
+# One-sided 95% standard normal quantile for the published upper limit of the omitted octave weight (z-score).
+UPPER_Z = 1.6448536269514722
+# Sites per tile in the centring-map site sums: parallel work unit and fixed summation order (sites).
+READ_SHARING_TILE_SITES = 1 << 12
+# Numerical rank tolerance of a bin's two-term weighted least-squares normal equations (dimensionless determinant ratio).
+READ_SHARING_RANK_TOLERANCE = 1e-12
+# Maximum acceptable condition number of the read-sharing centring map before reporting unresolved (dimensionless).
+READ_SHARING_CONDITION_LIMIT = 1e8
+# Factor multiplying Var(T) in the read-sharing range stopping rule: unbiased (E T)^2 plus octave variance (dimensionless).
+READ_SHARING_RISK_VARIANCE_TERMS = 2.0
+# Target number of anchor sites for conservative tail paired-moment estimation (sites).
+READ_SHARING_TAIL_ANCHOR_TARGET = 4096
+# Physical delete-block width for spatial uncertainty of the omitted-octave tail check (bp).
+READ_SHARING_TAIL_BLOCK_BP = 1_000_000
+# Nominal one-sided error level split across occupied bins in the first omitted octave (probability).
+READ_SHARING_TAIL_ALPHA = 0.05
+
+__all__ = [
+    "DiscoverySiteRule",
+    "EvidenceParameters",
+    "ROW_SUM_TOLERANCE",
+    "FINE_EDGES_BP",
+    "UPPER_Z",
+    "READ_SHARING_TILE_SITES",
+    "READ_SHARING_RANK_TOLERANCE",
+    "READ_SHARING_CONDITION_LIMIT",
+    "READ_SHARING_RISK_VARIANCE_TERMS",
+    "READ_SHARING_TAIL_ANCHOR_TARGET",
+    "READ_SHARING_TAIL_BLOCK_BP",
+    "READ_SHARING_TAIL_ALPHA",
+]

@@ -259,18 +259,24 @@ def paint(flat, block_start, block_haps, block_bins, rows, penalties, start, sto
     k = rows.shape[0]
     first, second = pair_lists(np.ones(k, np.bool_))
     pairs = len(first)
+    if pairs > 32767:
+        raise ValueError("paint backpointer table requires at most 32767 pair states (K <= 255)")
     code = np.empty(pairs, np.int32)
     for z in range(pairs):
         code[z] = first[z] * k + second[z]
     total = 0
     for block in range(len(block_bins)):
         total += block_bins[block]
-    widest = widest_block(block_bins)
     sample_paths = np.zeros((stop - start, total), dtype=np.int32)
+    if total == 0:
+        return sample_paths
+    widest = widest_block(block_bins)
     for position in prange(stop - start):
         sample = start + position
         current = np.empty(pairs, dtype=np.float64)
-        backptrs = np.zeros((total, pairs), dtype=np.int32)
+        # Every entry [t, z] for t >= 1 is overwritten before traceback; row 0 is never read.
+        # pairs = K(K + 1)/2 <= 465 at K = 30 (and <= 32767 up to K = 255), so int16 is exact.
+        backptrs = np.empty((total, pairs), dtype=np.int16)
         gathered = np.empty((widest, pairs))
         t = 0
         for block in range(len(block_start)):
@@ -305,9 +311,9 @@ def paint(flat, block_start, block_haps, block_bins, rows, penalties, start, sto
                         stay = current[z] + emission
                         switch = switch_base + emission
                         if stay >= switch - band:
-                            backptrs[t, z] = z
+                            backptrs[t, z] = np.int16(z)
                         else:
-                            backptrs[t, z] = source
+                            backptrs[t, z] = np.int16(source)
                         current[z] = stay if stay >= switch else switch
                 t += 1
         best = max_range(current, 0, pairs, -np.inf)
@@ -320,7 +326,7 @@ def paint(flat, block_start, block_haps, block_bins, rows, penalties, start, sto
                 break
         sample_paths[position, total - 1] = code[state]
         for t in range(total - 1, 0, -1):
-            state = backptrs[t, state]
+            state = np.int64(backptrs[t, state])
             sample_paths[position, t - 1] = code[state]
     return sample_paths
 
@@ -350,7 +356,7 @@ def panel_scores(layout, rows, penalty, samples=None) -> np.ndarray:
 
 def painting(layout, rows, penalty, tensor_budget_mb, claim, reverse=False) -> np.ndarray:
     """The Viterbi paintings int32[S, total bins] of the panel ``rows`` at ``penalty``, in sample
-    chunks whose back pointers (int32, bins x states per sample) fit ``tensor_budget_mb``;
+    chunks whose back pointers (int16, bins x states per sample) fit ``tensor_budget_mb``;
     ``claim()`` re-reads the thread budget before each chunk. Traceback ties within the band of
     :func:`paint` (tie_rules ASSEMBLY_QUANTA["paint"] relative)."""
     from haplotype_reconstruction.core.ties import ASSEMBLY_QUANTA
@@ -360,7 +366,7 @@ def painting(layout, rows, penalty, tensor_budget_mb, claim, reverse=False) -> n
     penalties = as_penalties(penalty, layout.total_bins)
     k = rows.shape[0]
     samples, bins = layout.samples, layout.total_bins
-    bytes_per_sample = max(1, k * (k + 1) // 2 * bins * 4)
+    bytes_per_sample = max(1, k * (k + 1) // 2 * bins * 2)
     chunk = max(1, min(samples, int(tensor_budget_mb * 1024**2) // bytes_per_sample))
     result = np.empty((samples, bins), dtype=np.int32)
     for start in range(0, samples, chunk):
@@ -378,34 +384,50 @@ def minimum_switches(flat, block_start, block_haps, block_bins, rows, penalties,
     break exact score ties only; the stored representative prior never changes its LL.
     """
     first, second = pair_lists(np.ones(len(rows), np.bool_))
+    n = len(first)
+    widest = widest_block(block_bins)
     result = np.zeros(samples, np.int64)
     for sample in prange(samples):
-        values = np.zeros(len(first))
-        counts = np.zeros(len(first), np.int64)
+        values = np.zeros(n)
+        counts = np.zeros(n, np.int64)
+        gathered = np.empty((widest, n))
         t = 0
         for block in range(len(block_start)):
             haps, bins = block_haps[block], block_bins[block]
-            base = block_start[block] + sample * (haps * (haps + 1) // 2) * bins
+            _gather_states(
+                flat,
+                block_start[block] + sample * (haps * (haps + 1) // 2) * bins,
+                haps,
+                bins,
+                rows,
+                first,
+                second,
+                block,
+                gathered,
+            )
             for marker in range(bins):
-                best = -np.inf
-                fewest = np.iinfo(np.int64).max
-                for state in range(len(first)):
-                    if values[state] > best:
-                        best, fewest = values[state], counts[state]
-                    elif values[state] == best:
-                        fewest = min(fewest, counts[state])
-                switch = best - penalties[t] if t > 0 else -np.inf
-                for state in range(len(first)):
-                    stay = values[state]
-                    if t > 0 and (switch > stay or (switch == stay and fewest + 1 < counts[state])):
-                        values[state] = switch
-                        counts[state] = fewest + 1
-                    at = base + pair_index(rows[first[state], block], rows[second[state], block]) * bins
-                    values[state] += flat[at + marker]
+                if t == 0:
+                    for state in range(n):
+                        values[state] = gathered[marker, state]
+                else:
+                    best = -np.inf
+                    fewest = np.iinfo(np.int64).max
+                    for state in range(n):
+                        if values[state] > best:
+                            best, fewest = values[state], counts[state]
+                        elif values[state] == best:
+                            fewest = min(fewest, counts[state])
+                    switch = best - penalties[t]
+                    for state in range(n):
+                        stay = values[state]
+                        if switch > stay or (switch == stay and fewest + 1 < counts[state]):
+                            values[state] = switch
+                            counts[state] = fewest + 1
+                        values[state] += gathered[marker, state]
                 t += 1
         best = np.max(values)
         minimum = np.iinfo(np.int64).max
-        for state in range(len(first)):
+        for state in range(n):
             if values[state] == best:
                 minimum = min(minimum, counts[state])
         result[sample] = minimum

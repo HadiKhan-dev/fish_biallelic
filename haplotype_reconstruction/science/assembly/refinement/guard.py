@@ -31,14 +31,30 @@ panel the path was traced on (with or without the move).
 from __future__ import annotations
 
 import numpy as np
-from numba import prange
+from numba import prange, types
 
 from haplotype_reconstruction.core.kernels import kernel
 
 from .emissions import CENTER
 from .objective import lex_better, pair_code7, row_max, unordered_pairs
 from .overloads import overloads_for
-from .window import cover, locate, samples_of, site_logs, skipped
+from .window import (
+    BASE,
+    COST_ORIENT,
+    FIRST,
+    FOUNDERS,
+    LAST,
+    LENGTH,
+    RESIDENT,
+    SITES,
+    capacity,
+    cover,
+    gap_cost,
+    informative_at,
+    locate,
+    site_logs,
+    skipped,
+)
 from .window import site_cost as cost_at
 
 
@@ -68,11 +84,6 @@ def path_switch_events(
     beyond its capacity through the exact fallback)."""
     founders = len(haps)
     first, second = unordered_pairs(founders)
-    cover(win, offsets[a], offsets[c], 0, samples_of(win), False)
-    index = np.empty((founders, founders), np.int64)
-    for q in range(len(first)):
-        index[first[q], second[q]] = q
-        index[second[q], first[q]] = q
     states = len(first)
     n = len(samples)
     lo, hi = offsets[a], offsets[c]
@@ -83,6 +94,45 @@ def path_switch_events(
     counts = np.zeros(n, np.int64)
     events = np.empty((n, width, 3), np.int64)
     event_costs = np.empty((n, width))
+    if n == 0:
+        return start_state, end_state, total, counts, events, event_costs
+    meta = win[8]
+    reverse_win = win[9]
+    use_stream_scan = False
+    if meta[RESIDENT] == 0 and hi > lo:
+        s_lo = samples[0]
+        s_hi = samples[0]
+        for i in range(1, n):
+            sv = samples[i]
+            if sv < s_lo:
+                s_lo = sv
+            if sv > s_hi:
+                s_hi = sv
+        s_hi += 1
+        sites_total = meta[SITES]
+        f_lo, f_hi = (sites_total - hi, sites_total - lo) if reverse_win else (lo, hi)
+        already = (
+            meta[LENGTH] > 0
+            and f_lo >= meta[BASE]
+            and f_hi <= meta[BASE] + meta[LENGTH]
+            and s_lo >= meta[FIRST]
+            and s_hi <= meta[LAST]
+            and meta[COST_ORIENT] == (1 if reverse_win else 0)
+        )
+        if not already:
+            if hi - lo <= capacity(win) and (s_hi - s_lo) <= max(2 * n, 32):
+                cover(win, lo, hi, s_lo, s_hi, False)
+            else:
+                use_stream_scan = True
+    index = np.empty((founders, founders), np.int64)
+    for q in range(len(first)):
+        index[first[q], second[q]] = q
+        index[second[q], first[q]] = q
+    ev = win[0]
+    kept = win[1]
+    hazards = win[3]
+    sites_total = meta[SITES]
+    K_cost = float(meta[FOUNDERS])
     for i in prange(n):
         s = samples[i]
         route = np.zeros((width, states), np.int8)
@@ -95,16 +145,49 @@ def path_switch_events(
         e = np.empty(7)
         row = f_start[i].copy()
         cst = fcnt_start[i].copy()
+        seen = False
+        mass = 0.0
+        nxt = sites_total
+        if use_stream_scan:
+            if not reverse_win:
+                prev = lo - 1
+                while prev >= 0 and not informative_at(ev, kept, s, prev):
+                    prev -= 1
+                seen = prev >= 0
+                if seen:
+                    for t in range(prev + 1, lo):
+                        mass += hazards[t]
+            else:
+                nxt = sites_total - lo
+                while nxt < sites_total and not informative_at(ev, kept, s, nxt):
+                    nxt += 1
         for b in range(a, c):
             override = focal >= 0 and p1 <= b < p2
             r = rows[b - p1] if override else 0
             leaf = leaves[b]
             base = offsets[b]
             for j in range(offsets[b], offsets[b + 1]):
+                if use_stream_scan and not reverse_win and seen:
+                    mass += hazards[j]
                 fj, kj, rj = locate(win, s, j)
                 if not site_logs(win, s, fj, kj, rj, e):
                     continue
-                cj = cost_at(win, s, fj, kj, rj)
+                if use_stream_scan:
+                    if not reverse_win:
+                        cj = gap_cost(mass, K_cost) if seen else np.float32(np.inf)
+                        seen = True
+                        mass = 0.0
+                    else:
+                        if nxt >= sites_total:
+                            cj = np.float32(np.inf)
+                        else:
+                            rmass = 0.0
+                            for t in range(fj + 1, nxt + 1):
+                                rmass += hazards[t]
+                            cj = gap_cost(rmass, K_cost)
+                        nxt = fj
+                else:
+                    cj = cost_at(win, s, fj, kj, rj)
                 if cj < np.inf:
                     G = -np.inf
                     Gc = 0.0
@@ -219,12 +302,12 @@ def transition_intervals(haps, win, samples, from_founder, to_founder, sites, lo
         j = sites[e]
         lo = lo_site - 1
         for i in range(j - 1, lo_site - 1, -1):
-            if haps[u, i] != haps[v, i] and not skipped(win, s, i):
+            if ((haps[u, i] >= 0 or haps[v, i] >= 0) and haps[u, i] != haps[v, i]) and not skipped(win, s, i):
                 lo = i
                 break
         hi = hi_site
         for i in range(j, hi_site):
-            if haps[u, i] != haps[v, i] and not skipped(win, s, i):
+            if ((haps[u, i] >= 0 or haps[v, i] >= 0) and haps[u, i] != haps[v, i]) and not skipped(win, s, i):
                 hi = i
                 break
         out[e, 0] = lo
@@ -349,6 +432,61 @@ def removed_events(old_events, old_count, new_events, new_count, old_costs):
     return out, out_costs
 
 
+_I64_2 = types.Array(types.int64, 2, "C", readonly=False)
+_F64_1 = types.Array(types.float64, 1, "C", readonly=False)
+
+
+@kernel(
+    overloads=((_I64_2, _I64_2, types.int64, _I64_2, types.int64, _F64_1),),
+    cache=True,
+    nogil=True,
+)
+def removed_events_raw(old_canonical, old_raw, old_count, new_canonical, new_count, old_costs):
+    """sorted(set(old_canonical) - set(new_canonical)) of two paths' switch events, keeping each
+    removed event's unshifted traceback site ``old_raw[e, 0]`` with canonical states
+    ``old_canonical[e, 1:3]`` and old path cost ``old_costs[e]``."""
+    oa = event_order(old_canonical, old_count)
+    ob = event_order(new_canonical, new_count)
+    keep = np.zeros(old_count, np.bool_)
+    n = 0
+    j = 0
+    for i in range(old_count):
+        e = oa[i]
+        if i > 0:
+            p = oa[i - 1]
+            if (
+                old_canonical[e, 0] == old_canonical[p, 0]
+                and old_canonical[e, 1] == old_canonical[p, 1]
+                and old_canonical[e, 2] == old_canonical[p, 2]
+            ):
+                continue  # set semantics
+        ka = (old_canonical[e, 0], old_canonical[e, 1], old_canonical[e, 2])
+        while (
+            j < new_count
+            and (new_canonical[ob[j], 0], new_canonical[ob[j], 1], new_canonical[ob[j], 2]) < ka
+        ):
+            j += 1
+        if (
+            j < new_count
+            and (new_canonical[ob[j], 0], new_canonical[ob[j], 1], new_canonical[ob[j], 2]) == ka
+        ):
+            continue
+        keep[i] = True
+        n += 1
+    out = np.empty((n, 3), np.int64)
+    out_costs = np.empty(n)
+    m = 0
+    for i in range(old_count):
+        if keep[i]:
+            e = oa[i]
+            out[m, 0] = old_raw[e, 0]
+            out[m, 1] = old_canonical[e, 1]
+            out[m, 2] = old_canonical[e, 2]
+            out_costs[m] = old_costs[e]
+            m += 1
+    return out, out_costs
+
+
 @kernel(overloads=overloads_for(__name__, "shared_savings"), cache=True, nogil=True)
 def shared_savings(rem_sample, rem_offsets, rem_events, rem_costs, saved, focal, first, second, haps, win, total_sites):
     """Uncredited saved switch cost of the guard on flattened removed events: sample rem_sample[i]
@@ -431,18 +569,40 @@ def shared_savings(rem_sample, rem_offsets, rem_events, rem_costs, saved, focal,
                 m += 1
     intervals = transition_intervals(haps, win, ent_sample, ent_u, ent_v, ent_site, 0, total_sites)
     # group by (u, v), sort by (lo, hi, sample, event), mark overlapping pairs of samples
-    order = np.arange(n_entries)
-    for i in range(1, n_entries):
-        j = i
-        while j > 0:
-            a, b = order[j - 1], order[j]
-            ka = (ent_u[a], ent_v[a], intervals[a, 0], intervals[a, 1], ent_sample[a], ent_event[a])
-            kb = (ent_u[b], ent_v[b], intervals[b, 0], intervals[b, 1], ent_sample[b], ent_event[b])
-            if ka > kb:
-                order[j - 1], order[j] = b, a
-                j -= 1
-            else:
-                break
+    # Stable O(n log n) multi-key radix mergesort preserving exact lexicographic tie order.
+    order = np.argsort(ent_event, kind="mergesort")
+    order2 = np.empty(n_entries, np.int64)
+    tmp = np.empty(n_entries, np.int64)
+    for i in range(n_entries):
+        tmp[i] = ent_sample[order[i]]
+    p = np.argsort(tmp, kind="mergesort")
+    for i in range(n_entries):
+        order2[i] = order[p[i]]
+    order, order2 = order2, order
+    for i in range(n_entries):
+        tmp[i] = intervals[order[i], 1]
+    p = np.argsort(tmp, kind="mergesort")
+    for i in range(n_entries):
+        order2[i] = order[p[i]]
+    order, order2 = order2, order
+    for i in range(n_entries):
+        tmp[i] = intervals[order[i], 0]
+    p = np.argsort(tmp, kind="mergesort")
+    for i in range(n_entries):
+        order2[i] = order[p[i]]
+    order, order2 = order2, order
+    for i in range(n_entries):
+        tmp[i] = ent_v[order[i]]
+    p = np.argsort(tmp, kind="mergesort")
+    for i in range(n_entries):
+        order2[i] = order[p[i]]
+    order, order2 = order2, order
+    for i in range(n_entries):
+        tmp[i] = ent_u[order[i]]
+    p = np.argsort(tmp, kind="mergesort")
+    for i in range(n_entries):
+        order2[i] = order[p[i]]
+    order = order2
     shared = np.zeros(n_entries, np.bool_)
     for x in range(n_entries):
         a = order[x]
@@ -484,5 +644,6 @@ __all__ = [
     "event_order",
     "canonical_sites",
     "removed_events",
+    "removed_events_raw",
     "shared_savings",
 ]

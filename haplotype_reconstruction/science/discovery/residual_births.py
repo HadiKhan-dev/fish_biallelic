@@ -29,20 +29,20 @@ search hardens them into birth starts and its panel score decides.
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from hashlib import blake2b
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-from numba import types
+from numba import prange, types
 
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import bounded_team, kernel
 from haplotype_reconstruction.core.numerics import expansion_sum as _accurate_sum
 from haplotype_reconstruction.core.ties import conv_key, rev, tie_quantum
 
 from ._cliques import lift_groups, screened_components
 from .diagnostics import BlockDiagnostics
 from .parameters import LOG_ODDS_MAX, LOG_ODDS_MIN, RESIDUAL_GEOMETRY_SLACK, ResidualBirthParameters
-from .parameters import PREDICTIVE_CHUNK_BYTES as _PREDICTIVE_CHUNK_BYTES
 
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike
@@ -70,13 +70,21 @@ __all__ = [
 _FLOAT64_1C = types.Array(types.float64, 1, "C", readonly=False)
 _FLOAT64_2C = types.Array(types.float64, 2, "C", readonly=False)
 _INT64_1C = types.Array(types.int64, 1, "C", readonly=False)
-_FLOAT64_2F = types.Array(types.float64, 2, "F", readonly=False)
+_INT64_1C_RO = types.Array(types.int64, 1, "C", readonly=True)
 _FLOAT64_3C = types.Array(types.float64, 3, "C", readonly=False)
+_FLOAT64_3C_RO = types.Array(types.float64, 3, "C", readonly=True)
 _INT64_2C_RO = types.Array(types.int64, 2, "C", readonly=True)
-_FLOAT64_3F = types.Array(types.float64, 3, "F", readonly=False)
 _INT8_2C = types.Array(types.int8, 2, "C", readonly=False)
 _BOOLEAN_1C = types.Array(types.boolean, 1, "C", readonly=False)
 _BOOLEAN_2C = types.Array(types.boolean, 2, "C", readonly=False)
+_BOOLEAN_2C_RO = types.Array(types.boolean, 2, "C", readonly=True)
+
+
+def _ro_view(array: np.ndarray, dtype) -> np.ndarray:
+    """Zero-copy read-only C-contiguous view for single-overload kernel dispatch."""
+    view = np.ascontiguousarray(array, dtype=dtype).view()
+    view.flags.writeable = False
+    return view
 
 
 # Probability-kind bands govern the dominant-partner choice (relative to max(1, mass)), record weights and
@@ -200,15 +208,6 @@ def scalar_log_floored(values, floor):
         value = flat[index]
         out[index] = math.log(value if value > floor else floor)
     return out.reshape(values.shape)
-
-
-@kernel(overloads=((_FLOAT64_2F,),), cache=True, nogil=True)
-def _exp_inplace(values):
-    """values[i, j] = exp(values[i, j]) for a 2-D float64 array of any layout (C library scalar exp)."""
-    rows, columns = values.shape
-    for row in range(rows):
-        for column in range(columns):
-            values[row, column] = math.exp(values[row, column])
 
 
 @kernel(
@@ -469,12 +468,13 @@ def level_hdbscan_labels(
 
 # Residual strand hard-call sentinel.
 _UNCALLED = -1
-# Residual log odds use log(ALT mass) - log(REF mass), clipped to [log tiny, log((1 - eps) / eps)]. Computing
-# from the two masses avoids the cancellation in 1 - p when p is near one, which can move near-cancelling
-# consensus sites.
+# Residual log odds use log(ALT mass) - log(REF mass), symmetrically clipped to [-LOG_ODDS_MAX, +LOG_ODDS_MAX]
+# so REF and ALT extreme evidence carry equal magnitude under 0/1 allele swap. Computing from the two masses
+# avoids cancellation in 1 - p when p is near one, which can move near-cancelling consensus sites.
 _LOG_ODDS_MAX = LOG_ODDS_MAX
 _LOG_ODDS_MIN = LOG_ODDS_MIN
-# Bound of the largest temporary of the diplotype responsibility (bytes).
+# Maximum entries retained in one search's exact residual-clustering memo (eviction changes work only).
+_MAX_CLUSTER_CACHE_ENTRIES = 256
 
 
 class ResidualInputs:
@@ -497,78 +497,85 @@ class ResidualInputs:
         self.likelihood = np.ascontiguousarray(likelihood, dtype=np.float64)
         self.log_likelihood = scalar_log_floored(self.likelihood, np.finfo(np.float64).tiny)
         self.observed = np.ascontiguousarray(observed, dtype=np.bool_)
-        self.cluster_cache: dict = {}
+        self.cluster_cache: OrderedDict[Any, Any] = OrderedDict()
         self.landmark_cache: dict = {}
 
 
 @kernel(
     overloads=(
         (
-            _FLOAT64_3C,
+            _FLOAT64_3C_RO,
             _INT64_2C_RO,
-            _INT64_1C,
-            _INT64_1C,
-            _FLOAT64_3F,
+            _INT64_1C_RO,
+            _INT64_1C_RO,
         ),
     ),
     cache=True,
+    parallel=True,
     nogil=True,
 )
-def _gather_binary_predictive(likelihood, haplotypes, pair_i, pair_j, predictive):
-    """One exact log likelihood per hard diplotype and site, into an F-ordered output."""
-    n_samples = likelihood.shape[0]
+def _diplotype_responsibility_kernel(log_likelihood, haplotypes, pair_i, pair_j):
+    """Fused C-contiguous sample-parallel diplotype responsibility without 3D temporaries."""
+    n_samples = log_likelihood.shape[0]
     n_pairs = pair_i.shape[0]
     n_sites = haplotypes.shape[1]
-    for site_index in range(n_sites):
+    responsibility = np.empty((n_samples, n_pairs), dtype=np.float64)
+    for sample_index in prange(n_samples):
+        row_max = -np.inf
         for pair_index in range(n_pairs):
-            genotype = haplotypes[pair_i[pair_index], site_index] + haplotypes[pair_j[pair_index], site_index]
-            for sample_index in range(n_samples):
-                predictive[sample_index, pair_index, site_index] = likelihood[sample_index, site_index, genotype]
+            a = pair_i[pair_index]
+            b = pair_j[pair_index]
+            acc = 0.0
+            for site_index in range(n_sites):
+                genotype = haplotypes[a, site_index] + haplotypes[b, site_index]
+                acc += log_likelihood[sample_index, site_index, genotype]
+            responsibility[sample_index, pair_index] = acc
+            if acc > row_max:
+                row_max = acc
+        total = 0.0
+        for pair_index in range(n_pairs):
+            value = math.exp(responsibility[sample_index, pair_index] - row_max)
+            responsibility[sample_index, pair_index] = value
+            total += value
+        for pair_index in range(n_pairs):
+            responsibility[sample_index, pair_index] /= total
+    return responsibility
 
 
 def _diplotype_responsibility(log_likelihood, haplotypes, pair_i, pair_j):
-    """float64[N, pairs] posterior of each sample over the unordered row pairs (uniform prior).
-
-    The per-pair log emission is a NumPy sum over sites of an F-ordered (samples, pairs, sites)
-    array (fixed summation order); samples are chunked to bound that array, pairs never are
-    (chunking pairs would change the array's site stride and hence the summation order).
-    """
+    """float64[N, pairs] posterior of each sample over the unordered row pairs (uniform prior)."""
     n_samples = log_likelihood.shape[0]
     n_pairs = len(pair_i)
     if n_pairs == 1:
         return np.ones((n_samples, 1), dtype=np.float64)
-    n_sites = haplotypes.shape[1]
-    bytes_per_sample = max(1, n_pairs * n_sites * 8)
-    samples_per_chunk = max(1, min(n_samples, _PREDICTIVE_CHUNK_BYTES // bytes_per_sample))
-    log_emission = np.empty((n_samples, n_pairs), dtype=np.float64, order="F" if n_samples > 1 else "C")
-    for start in range(0, n_samples, samples_per_chunk):
-        stop = min(start + samples_per_chunk, n_samples)
-        log_predictive = np.empty((stop - start, n_pairs, n_sites), dtype=np.float64, order="F")
-        _gather_binary_predictive(log_likelihood[start:stop], haplotypes, pair_i, pair_j, log_predictive)
-        log_emission[start:stop] = np.sum(log_predictive, axis=2)
-    row_maximum = np.max(log_emission, axis=1, keepdims=True)
-    responsibility = log_emission - row_maximum
-    _exp_inplace(responsibility)
-    responsibility /= np.sum(responsibility, axis=1, keepdims=True)
-    return np.ascontiguousarray(responsibility)
+    if n_samples == 0:
+        return np.empty((0, n_pairs), dtype=np.float64)
+    with bounded_team(n_samples):
+        return _diplotype_responsibility_kernel(
+            _ro_view(log_likelihood, np.float64),
+            _ro_view(haplotypes, np.int64),
+            _ro_view(pair_i, np.int64),
+            _ro_view(pair_j, np.int64),
+        )
 
 
 @kernel(
-    overloads=(
+    overloads=tuple(
         (
             _FLOAT64_2C,
             _INT64_1C,
             _INT64_1C,
             types.int64,
-            _FLOAT64_3C,
-            _BOOLEAN_2C,
-            _INT64_2C_RO,
+            types.Array(types.float64, 3, "C", readonly=ro),
+            types.Array(types.boolean, 2, "C", readonly=ro),
+            types.Array(types.int64, 2, "C", readonly=ro),
             types.float64,
             types.float64,
             types.float64,
             types.float64,
             types.boolean,
-        ),
+        )
+        for ro in (False, True)
     ),
     cache=True,
     nogil=True,
@@ -877,7 +884,10 @@ def _cluster_cached(
         blake2b(memoryview(value).cast("B"), digest_size=32).digest(),
     )
     result = cache.get(key)
-    if result is None:
+    if result is not None:
+        if isinstance(cache, OrderedDict):
+            cache.move_to_end(key)
+    else:
         details: list[dict] = []
         groups, overflow = _cluster(
             distance,
@@ -890,6 +900,13 @@ def _cluster_cached(
             diagnostics=diagnostics,
         )
         result = cache[key] = (groups, overflow, tuple(details))
+        if isinstance(cache, OrderedDict):
+            cache.move_to_end(key)
+            while len(cache) > _MAX_CLUSTER_CACHE_ENTRIES:
+                cache.popitem(last=False)
+        else:
+            while len(cache) > _MAX_CLUSTER_CACHE_ENTRIES:
+                cache.pop(next(iter(cache)))
     if omissions is not None:
         omissions.extend(result[2])
     return result[:2]
@@ -1064,6 +1081,71 @@ def _closest(candidate, existing, minimum_joint, n_sites, known_probability):
     return (found, closest_distance, closest_joint, closest_candidate_coverage, closest_candidate_coverage)
 
 
+@kernel(
+    overloads=tuple(
+        (
+            types.Array(types.float64, 1, "C", readonly=c_ro),
+            types.Array(types.float64, 2, "C", readonly=e_ro),
+            types.int64,
+            types.int64,
+            types.float64,
+            types.float64,
+            types.float64,
+        )
+        for c_ro in (False, True)
+        for e_ro in (False, True)
+    ),
+    cache=True,
+    nogil=True,
+)
+def _has_near_duplicate(
+    candidate,
+    existing,
+    minimum_joint,
+    n_sites,
+    known_probability,
+    max_distance,
+    min_coverage,
+):
+    """True iff ANY row in ``existing`` satisfies n_joint >= minimum_joint,
+    distance <= max_distance + RESIDUAL_GEOMETRY_SLACK, and bidirectional coverage >= min_coverage."""
+    lower = 1.0 - known_probability + RESIDUAL_GEOMETRY_SLACK
+    upper = known_probability - RESIDUAL_GEOMETRY_SLACK
+    dist_bound = max_distance + RESIDUAL_GEOMETRY_SLACK
+    candidate_known = np.zeros(n_sites, dtype=np.bool_)
+    candidate_calls = np.empty(n_sites, dtype=np.float64)
+    n_candidate_known = 0
+    for site in range(n_sites):
+        value = candidate[site]
+        known = value <= lower or value >= upper
+        candidate_known[site] = known
+        if known:
+            candidate_calls[site] = np.rint(value)
+            n_candidate_known += 1
+    for other in range(existing.shape[0]):
+        n_other_known = 0
+        n_joint = 0
+        n_mismatch = 0
+        for site in range(n_sites):
+            other_value = existing[other, site]
+            if not (other_value <= lower or other_value >= upper):
+                continue
+            n_other_known += 1
+            if candidate_known[site]:
+                n_joint += 1
+                if candidate_calls[site] != np.rint(other_value):
+                    n_mismatch += 1
+        if n_joint < minimum_joint:
+            continue
+        distance = n_mismatch / n_joint
+        if distance > dist_bound:
+            continue
+        coverage = min(n_joint / max(1, n_candidate_known), n_joint / max(1, n_other_known))
+        if coverage >= min_coverage:
+            return True
+    return False
+
+
 def _hardened_key(candidate, fallback) -> bytes:
     """The emission-order key of a soft candidate: its hardened 0/1 row as bytes (> 1/2 is ALT;
     within the probability quantum of 1/2 the ``fallback`` row decides, as moves.half_band_rows)."""
@@ -1196,9 +1278,9 @@ def soft_candidates(
             pair_i,
             pair_j,
             k,
-            inputs.likelihood,
-            inputs.observed,
-            rows,
+            _ro_view(inputs.likelihood, np.float64),
+            _ro_view(inputs.observed, np.bool_),
+            _ro_view(rows, np.int64),
             float(config.residual_call_probability),
             float(config.min_soft_responsibility),
             float(PARTNER_BAND),
@@ -1301,14 +1383,14 @@ def soft_candidates(
             exact = np.ascontiguousarray(candidate).tobytes()
             if exact in emitted_bytes or exact in accepted_bytes:
                 continue
-            found, closest_distance, _joint, candidate_coverage, other_coverage = _closest(
-                candidate, reference, minimum_dedup_joint, n_sites, float(config.candidate_call_probability)
-            )
-            if (
-                found
-                and closest_distance <= config.dedup_hamming_fraction + RESIDUAL_GEOMETRY_SLACK
-                and candidate_coverage >= config.min_dedup_bidirectional_coverage
-                and other_coverage >= config.min_dedup_bidirectional_coverage
+            if _has_near_duplicate(
+                candidate,
+                reference,
+                minimum_dedup_joint,
+                n_sites,
+                float(config.candidate_call_probability),
+                float(config.dedup_hamming_fraction),
+                float(config.min_dedup_bidirectional_coverage),
             ):
                 continue
             accepted.append(candidate)

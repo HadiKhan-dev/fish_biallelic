@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from dataclasses import replace
+from itertools import count
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ..configure import ResolvedConfiguration
@@ -14,16 +16,74 @@ from ..framework import Expansion, Task, RecordKey, ResourceRequest
 from ..context import StageRun
 from ..inputs.products import task_inputs
 from ..inputs.chain import _chain_evidence, _CHAIN_INPUTS
+from .completion import SharedEvidence
+
+_EVIDENCE_SHM_IDS = count()
 
 
-def _publication_result(root, contig, round_name):
-    """Return the independently checked assembly publication after expansion."""
+class _ManagedSharedEvidence(SharedEvidence):
+    """SharedEvidence backed by affinity-owned engine shared outputs (picklable and crash-safe).
+
+    Segments are registered in engine.workers._SHARED_OWNED and announced to the coordinator,
+    so aborts/kills unlink them cleanly without storing unpicklable SharedMemory handles on
+    AssemblySession. ``release_neutral()`` unlinks the uncorrected neutral segment right after
+    the terminal join, before refinement runs.
+    """
+
+    def __init__(
+        self,
+        view: Any,
+        references: dict[str, Any],
+        scoring_key: str,
+        neutral_key: str | None = None,
+    ) -> None:
+        super().__init__(view=view, references=dict(references), handles={})
+        self.scoring_key = scoring_key
+        self.neutral_key = neutral_key
+
+    def release_neutral(self) -> None:
+        self.view.release_neutral()
+        self.references.pop("neutral", None)
+        if self.neutral_key is not None:
+            from ...engine.workers import release_output
+
+            key = self.neutral_key
+            self.neutral_key = None
+            release_output(key, missing_ok=True)
+
+    def close(self) -> None:
+        from ...engine.workers import release_output
+
+        self.view.release_neutral()
+        keys = [k for k in (self.neutral_key, self.scoring_key) if k]
+        self.neutral_key = None
+        self.scoring_key = ""
+        self.references.clear()
+        for key in keys:
+            release_output(key, missing_ok=True)
+
+
+def _release_shared_keys(shared_keys: tuple[str, ...]) -> None:
+    if not shared_keys:
+        return
+    from ...engine.workers import release_output
+
+    for key in shared_keys:
+        release_output(key, missing_ok=True)
+
+
+def _publication_result(root, contig, round_name, shared_keys: tuple[str, ...] = ()):
+    """Return the independently checked assembly publication after expansion, releasing shared evidence."""
     from . import records
 
-    reader, store = task_inputs(root)
-    request = reader.request(records, "assembly", contig, round_name=round_name)
-    reader.require_receipt(request, contig)
-    return {RecordKey(contig, request.key): request.identity}
+    try:
+        _release_shared_keys(shared_keys)
+        reader, store = task_inputs(root)
+        request = reader.request(records, "assembly", contig, round_name=round_name)
+        reader.require_receipt(request, contig)
+        return {RecordKey(contig, request.key): request.identity}
+    finally:
+        _release_shared_keys(shared_keys)
 
 
 def run(
@@ -86,75 +146,126 @@ def run(
     )
 
     # The views are built in this serial chain step, which the contig's other work waits for: the task's CPUs plus
-    # its lane's idle ones.
-    with thread_team(spare_threads(DEPTH_ROWS)):
-        memory = None
-        if int(resolved.parameters.assembly.read_classes) > 1:
-            # The read chain of the scoring view's read-sharing correction, on the objective sites of this role's
-            # selected panels (science.assembly.evidence); it lives only while the view is built.
-            from ...science.assembly.prepared import prepare_panels
-            from ..assembly.read_memory import open_read_memory
+    # its lane's idle ones. When running on a contig affinity worker, allocate the float32 evidence views directly
+    # into affinity-owned shared memory (zero heap copy, zero per-level /dev/shm re-copy across batches/refinement).
+    from ...core.digest import array_digest, json_digest
+    from ...engine.workers import current_affinity, release_output, share_output
 
-            # the prepared panels the role's completion step publishes (the same pure function of the selected
-            # panels and of the release level): the correction's objective sites are the sites of their reading
-            memory = open_read_memory(
-                root, contig, resolved.parameters.painting, prepare_panels(tuple(selected), release_level),
-                len(source.positions), evidence=evidence, label="" if context is None else f" context {context}",
+    active_affinity = current_affinity()
+    use_shared = active_affinity == contig
+    shared_refs: dict[str, Any] = {}
+    shared_keys: dict[str, str] = {}
+    shm_tag = f"assembly-evidence/{contig}/{round_name or 'final'}/{next(_EVIDENCE_SHM_IDS)}"
+
+    def allocate_shared(shape, dtype, role: str):
+        key = f"{shm_tag}/{role}"
+        ref, buf = share_output(shape, dtype, key)
+        shared_refs[role] = ref
+        shared_keys[role] = key
+        return buf
+
+    try:
+        with thread_team(spare_threads(DEPTH_ROWS)):
+            memory = None
+            read_source = None
+            if int(resolved.parameters.assembly.read_classes) > 1:
+                # The read chain of the scoring view's read-sharing correction, on the objective sites of this role's
+                # selected panels (science.assembly.evidence); it lives only while the view is built.
+                from ...science.assembly.prepared import prepare_panels
+                from ..assembly.read_memory import open_read_memory
+                from ..assembly.tail_exchange import source_identity
+
+                read_source = source_identity(store, reader.manifest)
+                # the prepared panels the role's completion step publishes (the same pure function of the selected
+                # panels and of the release level): the correction's objective sites are the sites of their reading
+                memory = open_read_memory(
+                    root, contig, resolved.parameters.painting, prepare_panels(tuple(selected), release_level),
+                    len(source.positions), evidence=evidence, label="" if context is None else f" context {context}",
+                )
+            objective_digest = None if memory is None else array_digest(memory.objective)
+            view = source(memory, allocate=allocate_shared if use_shared else None)
+            del memory
+        # If the read chain changed no cell (every sample bypassed the read state), neutral and scoring are
+        # identical: alias neutral to scoring and immediately unlink the duplicate neutral shared segment.
+        if not view.corrected and "neutral" in shared_keys:
+            neutral_key = shared_keys.pop("neutral")
+            shared_refs.pop("neutral", None)
+            view = replace(view, neutral=view.scoring)
+            release_output(neutral_key, missing_ok=True)
+        scoring_identity = json_digest(
+            dict(
+                evidence=evidence_request.identity,
+                outlier_rate=float(source.outlier_rate),
+                allele_misread=float(source.allele_misread),
+                corrected=bool(view.corrected),
+                read_source=read_source if view.corrected else None,
+                objective=objective_digest if view.corrected else None,
             )
-        view = source(memory)  # no assembly arrays live in the cached chain tuple
-        del memory
-    if context is None:
-        from ...engine.workers import release_resident_namespace
-
-        release_resident_namespace(_CHAIN_INPUTS)  # the final assembly is the chain inputs' last consumer
-    child_key = TaskKey("assembly", "compute", contig, round_name)
-    tail = None
-    gap_refit = None
-    if context is None:
-        from ..assembly.gap_refit import GapRefitSource
-        from ..discovery import records as discovery_records
-
-        gap_refit = GapRefitSource(
-            root,
-            contig,
-            unknown_mass=discovery_records.copy_mass(store, reader.manifest, contig).mass,
-            redraw_rate=float(resolved.parameters.local_selection.model.redraw_rate_per_morgan),
-            search_alleles_reversed=evidence.search_alleles_reversed,
         )
-    if context is None and int(resolved.parameters.assembly.read_classes) > 1:
-        from dataclasses import replace
-
-        from ..assembly.tail_exchange import TailExchangeSource
-
-        painting = resolved.parameters.painting
-        # the painting's read-state settings and path strength with assembly's class count; own classes only
-        tail = TailExchangeSource(
-            root, contig,
-            replace(painting, read_classes=int(resolved.parameters.assembly.read_classes), foreign_read_share=0.0),
-            1.0 / float(painting.path_divisor),
+        view = replace(view, scoring_identity=scoring_identity)
+        storage = (
+            _ManagedSharedEvidence(
+                view,
+                shared_refs,
+                scoring_key=shared_keys["scoring"],
+                neutral_key=shared_keys.get("neutral"),
+            )
+            if use_shared and "scoring" in shared_keys
+            else None
         )
-    session = AssemblySession(
-        AssemblyInputs(
-            tuple(selected), view, genetic_map,
-            search_alleles_reversed=evidence.search_alleles_reversed,
-            release_level=release_level,
-            calibration=calibration.summary(),
-        ),
-        resolved.parameters.assembly,
-        Role.FINAL if context is None else Role.CONTEXT,
-        None if context is None else int(context[1:]),
-        capability,
-        ties, child_key, task_cpu_ceiling(cores), tail=tail, gap_refit=gap_refit,
-    )
-    child = assembly_task(session)
-    gather = Task(
-        TaskKey("assembly", "published", contig, round_name),
-        _publication_result,
-        (root, contig, context),
-        depends_on=(child.key,),
-        affinity=contig,
-    )
-    return Expansion((child,), gather)
+        if context is None:
+            from ...engine.workers import release_resident_namespace
+
+            release_resident_namespace(_CHAIN_INPUTS)  # the final assembly is the chain inputs' last consumer
+        child_key = TaskKey("assembly", "compute", contig, round_name)
+        tail = None
+        gap_refit = None
+        if context is None:
+            from ..assembly.gap_refit import GapRefitSource
+            from ..discovery import records as discovery_records
+
+            gap_refit = GapRefitSource(
+                root,
+                contig,
+                unknown_mass=discovery_records.copy_mass(store, reader.manifest, contig).mass,
+                redraw_rate=float(resolved.parameters.local_selection.model.redraw_rate_per_morgan),
+                search_alleles_reversed=evidence.search_alleles_reversed,
+            )
+        if context is None and int(resolved.parameters.assembly.read_classes) > 1:
+            from ..assembly.tail_exchange import TailExchangeSource
+
+            painting = resolved.parameters.painting
+            # the painting's read-state settings and path strength with assembly's class count; own classes only
+            tail = TailExchangeSource(
+                root, contig,
+                replace(painting, read_classes=int(resolved.parameters.assembly.read_classes), foreign_read_share=0.0),
+                1.0 / float(painting.path_divisor),
+            )
+        session = AssemblySession(
+            AssemblyInputs(
+                tuple(selected), view, genetic_map,
+                search_alleles_reversed=evidence.search_alleles_reversed,
+                release_level=release_level,
+                calibration=calibration.summary(),
+            ),
+            resolved.parameters.assembly,
+            Role.FINAL if context is None else Role.CONTEXT,
+            None if context is None else int(context[1:]),
+            capability,
+            ties, child_key, task_cpu_ceiling(cores), storage=storage, tail=tail, gap_refit=gap_refit,
+        )
+        child = assembly_task(session)
+        gather = Task(
+            TaskKey("assembly", "published", contig, round_name),
+            _publication_result,
+            (root, contig, context, tuple(shared_keys.values())),
+            depends_on=(child.key,),
+            affinity=contig,
+        )
+        return Expansion((child,), gather)
+    except BaseException:
+        _release_shared_keys(tuple(shared_keys.values()))
+        raise
 
 
 def task(key, context: StageRun) -> Task:

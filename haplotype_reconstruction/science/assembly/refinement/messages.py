@@ -35,11 +35,14 @@ cache rely on it).
 from __future__ import annotations
 
 import numpy as np
-from numba import prange
+from numba import prange, types
 
 from haplotype_reconstruction.core.kernels import kernel
 
 from .objective import (
+    _WIN_TUP3,
+    _WIN_TUP4,
+    _WIN_TUP5,
     backward_sites,
     backward_sites_lex,
     forward_sites,
@@ -54,6 +57,24 @@ from .objective import (
 from .overloads import overloads_for
 from .window import FOUNDERS, capacity, cover, samples_of, stretch, stretch_back
 from .window import boundary_costs as _boundary_costs
+
+_I16_2 = types.Array(types.int16, 2, "C", readonly=False)
+_I64_1 = types.Array(types.int64, 1, "C", readonly=False)
+_I64_1_RO = types.Array(types.int64, 1, "C", readonly=True)
+_F64_2 = types.Array(types.float64, 2, "C", readonly=False)
+_I64 = types.int64
+_FORWARD_LOCAL_OVERLOADS = (
+    (_I16_2, _I64, _WIN_TUP3, _I64_1, _F64_2, _I64, _I64),
+    (_I16_2, _I64, _WIN_TUP5, _I64_1_RO, _F64_2, _I64, _I64),
+    (_I16_2, _I64, _WIN_TUP5, _I64_1, _F64_2, _I64, _I64),
+    (_I16_2, _I64, _WIN_TUP4, _I64_1, _F64_2, _I64, _I64),
+)
+_BACKWARD_LOCAL_OVERLOADS = (
+    (_I16_2, _I64, _WIN_TUP3, _I64_1, _F64_2, _I64_1, _I64, _I64),
+    (_I16_2, _I64, _WIN_TUP5, _I64_1_RO, _F64_2, _I64_1, _I64, _I64),
+    (_I16_2, _I64, _WIN_TUP5, _I64_1, _F64_2, _I64_1, _I64, _I64),
+    (_I16_2, _I64, _WIN_TUP4, _I64_1, _F64_2, _I64_1, _I64, _I64),
+)
 
 # Largest pair-dosage table (sites x states int8) of one segment of a chromosome-wide message
 # kernel or of a candidate's blocks; a block larger than this forms its own segment.
@@ -352,58 +373,15 @@ def max_lead(row):
     return m0, i0
 
 
-@kernel(overloads=overloads_for(__name__, "forward_chain"), cache=True, parallel=True, nogil=True)
-def forward_chain(haps, win, offsets, start, a, c):
-    """Carried forward messages at boundaries a..c (index 0..c-a) from start at a, and per block
-    the maximum before the block's normalisation and its first state. The candidate kernels
-    use all states, so the per-site leader fields are empty (S x 0) arrays."""
-    founders = len(haps)
-    first, second = unordered_pairs(founders)
-    states = len(first)
-    samples = samples_of(win)
-    out = np.empty((c - a + 1, samples, states))
-    site_max = np.empty((samples, 0))
-    site_lead = np.empty((samples, 0), np.int32)
-    block_max = np.empty((c - a, samples))
-    block_lead = np.empty((c - a, samples), np.int32)
-    out[0] = start
-    b0 = a
-    while b0 < c:
-        b1 = stretch(offsets, b0, c, capacity(win))
-        base = offsets[b0]
-        cover(win, base, offsets[b1], 0, samples, False)
-        dos = pair_dosages(haps, first, second, base, offsets[b1])
-        for s in prange(samples):
-            R = np.empty(founders)
-            e = np.empty(7)
-            row = out[b0 - a, s].copy()
-            for b in range(b0, b1):
-                forward_sites(row, dos, base, win, s, offsets[b], offsets[b + 1], R, e)
-                m, lead = max_lead(row)
-                block_max[b - a, s] = m
-                block_lead[b - a, s] = lead
-                for q in range(states):
-                    row[q] -= m
-                out[b - a + 1, s] = row
-        b0 = b1
-    return out, site_max, site_lead, block_max, block_lead
-
-
-@kernel(overloads=overloads_for(__name__, "forward_chain_lex"), cache=True, parallel=True, nogil=True)
-def forward_chain_lex(haps, win, offsets, start, start_cnt, a, c):
-    """forward_chain with the lexicographic switch costs (messages and costs at boundaries a..c,
-    block leaders; empty per-site arrays)."""
+@kernel(overloads=overloads_for(__name__, "forward_boundaries_lex"), cache=True, parallel=True, nogil=True)
+def forward_boundaries_lex(haps, win, offsets, start, start_cnt, a, c):
+    """Carried forward messages and lexicographic switch costs at boundaries a..c (index 0..c-a)."""
     founders = len(haps)
     first, second = unordered_pairs(founders)
     states = len(first)
     samples = samples_of(win)
     out = np.empty((c - a + 1, samples, states))
     out_cnt = np.empty((c - a + 1, samples, states))
-    site_max = np.empty((samples, 0))
-    site_lead = np.empty((samples, 0), np.int32)
-    site_cnt = np.empty((samples, 0))
-    block_max = np.empty((c - a, samples))
-    block_lead = np.empty((c - a, samples), np.int32)
     out[0] = start
     out_cnt[0] = start_cnt
     b0 = a
@@ -420,15 +398,11 @@ def forward_chain_lex(haps, win, offsets, start, start_cnt, a, c):
             cnt = out_cnt[b0 - a, s].copy()
             for b in range(b0, b1):
                 forward_sites_lex(row, cnt, dos, base, win, s, offsets[b], offsets[b + 1], R, Rc, e)
-                m, lead = max_lead(row)
-                block_max[b - a, s] = m
-                block_lead[b - a, s] = lead
-                for q in range(states):
-                    row[q] -= m
+                normalise(row)
                 out[b - a + 1, s] = row
                 out_cnt[b - a + 1, s] = cnt
         b0 = b1
-    return out, out_cnt, site_max, site_lead, block_max, block_lead, site_cnt
+    return out, out_cnt
 
 
 def boundary_costs(win, offsets):
@@ -486,6 +460,63 @@ def clamp_reverse_lex(carried, carried_cnt, entering):
     return out, out_cnt
 
 
+@kernel(overloads=_FORWARD_LOCAL_OVERLOADS, cache=True, parallel=True, nogil=True)
+def forward_boundaries_local(haps_local, site_base, win, offsets, start, a, c):
+    """forward_boundaries() reading alleles from a window-sliced int16 (K, span) array anchored at site_base."""
+    founders = len(haps_local)
+    first, second = unordered_pairs(founders)
+    states = len(first)
+    samples = samples_of(win)
+    out = np.empty((c - a + 1, samples, states))
+    out[0] = start
+    b0 = a
+    while b0 < c:
+        b1 = stretch(offsets, b0, c, capacity(win))
+        lo = offsets[b0]
+        cover(win, lo, offsets[b1], 0, samples, False)
+        dos = pair_dosages(haps_local, first, second, lo - site_base, offsets[b1] - site_base)
+        for s in prange(samples):
+            R = np.empty(founders)
+            e = np.empty(7)
+            row = out[b0 - a, s].copy()
+            for b in range(b0, b1):
+                forward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
+                normalise(row)
+                out[b - a + 1, s] = row
+        b0 = b1
+    return out
+
+
+@kernel(overloads=_BACKWARD_LOCAL_OVERLOADS, cache=True, parallel=True, nogil=True)
+def backward_chain_local(haps_local, site_base, win, offsets, end, gperm, a, c):
+    """backward_chain() reading alleles from a window-sliced int16 (K, span) array anchored at site_base."""
+    founders = len(haps_local)
+    first, second = unordered_pairs(founders)
+    states = len(first)
+    samples = samples_of(win)
+    out = np.empty((c - a + 1, samples, states))
+    scale = np.zeros((max(c - a, 0), samples))
+    for s in prange(samples):
+        for q in range(states):
+            out[c - a, s, q] = end[s, gperm[q]]
+    b1 = c
+    while b1 > a:
+        b0 = stretch_back(offsets, a, b1, capacity(win))
+        lo = offsets[b0]
+        cover(win, lo, offsets[b1], 0, samples, True)
+        dos = pair_dosages(haps_local, first, second, lo - site_base, offsets[b1] - site_base)
+        for s in prange(samples):
+            R = np.empty(founders)
+            e = np.empty(7)
+            row = out[b1 - a, s].copy()
+            for b in range(b1 - 1, b0 - 1, -1):
+                backward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
+                scale[b - a, s] = normalise(row)
+                out[b - a, s] = row
+        b1 = b0
+    return out, scale
+
+
 __all__ = [
     "segments",
     "messages",
@@ -493,11 +524,12 @@ __all__ = [
     "advance",
     "advance_lex",
     "forward_boundaries",
+    "forward_boundaries_local",
+    "forward_boundaries_lex",
     "backward_chain",
+    "backward_chain_local",
     "backward_chain_lex",
     "max_lead",
-    "forward_chain",
-    "forward_chain_lex",
     "boundary_costs",
     "clamp_reverse",
     "clamp_reverse_lex",

@@ -8,6 +8,7 @@ emission builder in science.painting.read_inputs.ReadEmissionBuilder.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import replace
 
@@ -25,6 +26,7 @@ from ...science.painting.read_inputs import ReadEmissionBuilder, split_minor
 from ...science.shared import reads
 from ...store.container import CheckpointFile
 from ...store.protocol import read_items
+from ...store.store import CONTIG_DIRECTORY, RUN_FILE
 from ..evidence import records as evidence_records
 
 __all__ = ["stage_builder", "contig_read_libraries", "detection_margins", "read_state_route", "run_detection",
@@ -197,6 +199,26 @@ def effective_painting(parameters: PaintingParameters, calibration) -> PaintingP
     return with_detection(parameters, calibration["read_detection"])
 
 
+def _manifest_fixed_error(file: CheckpointFile) -> float | None:
+    """Read ``parameters.evidence.read_model.fixed_error`` from the contig's sibling run manifest, or None."""
+    if getattr(file, "kind", None) != "contig" or not hasattr(file, "path"):
+        return None
+    contig_dir = os.path.dirname(file.path)
+    if os.path.basename(contig_dir) != CONTIG_DIRECTORY:
+        return None
+    run_path = os.path.join(os.path.dirname(contig_dir), RUN_FILE)
+    if not os.path.isfile(run_path):
+        return None
+    run = CheckpointFile(run_path, kind="run")
+    if not run.has("manifest/run"):
+        return None
+    manifest = run.get("manifest/run")
+    try:
+        return float(manifest["parameters"]["evidence"]["read_model"]["fixed_error"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def stage_builder(
     base: Callable,
     file: CheckpointFile,
@@ -210,12 +232,14 @@ def stage_builder(
     read_setup=None,
     corrected_rows: tuple[int, ...] = (),
     allele_misread: float = 0.0,
+    fixed_error: float | None = None,
 ) -> Callable:
     """The emission builder of one contig's painting: ``base`` unchanged when ``parameters.read_classes`` is 1 (no read
     state), else the read-state builder with 2 minor + 3 = read_classes classes over ``base``'s emissions. Its inputs
     are the contig's dense counts and positions, the read-sharing record's survival fit, per-library survival fits
-    when the samples form several libraries, the evidence read model's fitted per-sample error rates (the read-state
-    fallback rate when the evidence stage applied its fixed model), and the samples' covering depths per homologue
+    when the samples form several libraries, the evidence read model's fitted per-sample error rates (or the evidence
+    stage's configured ``fixed_error`` when the fixed binomial model applied, falling back to ``settings.fallback_error``
+    when neither ``fixed_error`` nor a sibling run manifest supplies it), and the samples' covering depths per homologue
     (mean called depth / 2 / (1 - loss)). Samples deep at every site bypass the read state (ReadEmissionBuilder: the
     emission without read state exactly); a library without read sharing (survival status 'none') takes the same
     chain at survival zero.
@@ -223,7 +247,7 @@ def stage_builder(
     painting's and the calibration's consumers read the class count from the batch; a consumer that assumes
     read_classes classes keeps the default). ``label_correlation``: the label-error strength
     (parameters.LABEL_ERROR_CORRELATION) when a decode of this builder reads the label-error statistic (the
-    reference paintings), else None. The read matrices take the bin-level tempering correction
+    repaint), else None. The read matrices take the bin-level tempering correction
     (science.painting.read_factor). When calibration already fitted the libraries, its robustness
     receipt supplies the same laws and memberships through ``read_setup``. ``corrected_rows``: the samples whose
     likelihood rows QC A replaced (contamination.corrected_evidence_with_rows, which every consumer of the corrected
@@ -245,7 +269,10 @@ def stage_builder(
     model = from_payload(EvidenceDecisions, info["decisions"]).read_model
     if model.selected is None:
         # the evidence stage's fixed binomial model (science.evidence.run: fixed_model(read_model.fixed_error))
-        error_rate = np.full(counts.shape[0], float(settings.fallback_error))
+        resolved_error = fixed_error if fixed_error is not None else _manifest_fixed_error(file)
+        if resolved_error is None:
+            resolved_error = settings.fallback_error
+        error_rate = np.full(counts.shape[0], float(resolved_error))
     else:
         fit = model.candidates[model.selected]
         error_rate = 1.0 / (1.0 + np.exp(-np.asarray(fit.error_logit, dtype=np.float64)))

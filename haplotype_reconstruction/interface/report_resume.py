@@ -42,8 +42,8 @@ def _check(path, code, options, inputs):
         return None
     if saved.get("identity") != identity:
         return None
-    output = path.parent.parent
-    files = tuple(output / name for name in saved["files"])
+    output = path.parent.parent.resolve()
+    files = tuple((output / name).resolve() for name in saved["files"])
     if all(file.is_relative_to(output) and file.is_file() for file in files):
         return files
     return None
@@ -63,13 +63,13 @@ def _publish(cached, path, code, options, inputs, function, args, kwargs):
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with placement_lock(path):
-        output = path.parent.parent.absolute()
+        output = path.parent.parent.resolve()
         previous = _receipt_files(path)
         # A failed multi-file write must leave no receipt certifying the previous family.
         path.unlink(missing_ok=True)
         value = function(*args, **kwargs)
         paths = [value] if isinstance(value, Path) else value
-        files = [str(file.absolute().relative_to(output)) for file in paths]
+        files = [str(file.resolve().relative_to(output)) for file in paths]
         # Retire the files the family's previous receipt listed that this write no longer produces (a table a newer
         # release removed), so a reused destination holds only the current family; nothing outside the receipt goes.
         for stale in sorted(set(previous) - set(files)):

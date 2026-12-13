@@ -46,9 +46,10 @@ def open_read_memory(
 ) -> ReadMemory:
     """The role's ReadMemory: the objective sites of its ``prepared`` panels (the panels the role's joins and
     refinement read: science.assembly.prepared.prepare_panels of its selected panels) and the three-class chain's
-    operators of sample batches at every contig site. ``painting``: the run's painting parameters (their read-state settings;
-    the chain carries own classes only, as the tail exchange's). ``evidence``: the contig's evidence when the caller
-    holds it. ``label``: the role's name in the report line."""
+    operators and marginal class laws of sample batches at every contig site for the bidirectional read-sharing
+    correction. ``painting``: the run's painting parameters (their read-state settings; the chain carries own classes
+    only, as the tail exchange's). ``evidence``: the contig's evidence when the caller holds it. ``label``: the role's
+    name in the report line."""
     source = TailExchangeSource(
         root, contig, replace(painting, read_classes=READ_CLASSES, foreign_read_share=0.0), 1.0
     )
@@ -57,14 +58,14 @@ def open_read_memory(
     objective = objective_sites(prepared, sites)
 
     def operators(first: int, stop: int):
-        return builder.site_operators(columns, slice(int(first), int(stop)))
+        return builder.site_operators(columns, slice(int(first), int(stop)), laws=True)
 
     def report(counts: dict) -> None:
         corrected = int(counts["corrected"])
         record_diagnostic(
             f"{contig}: assembly{label} read-sharing correction: {int(objective.sum())} of {int(sites)} objective "
             f"sites; {int(counts['deep'])} of {int(counts['samples'])} samples bypass the read state; "
-            f"{corrected} of {int(counts['eligible'])} sample-sites after another objective site corrected, mean "
+            f"{corrected} of {int(counts['eligible'])} sample-sites adjacent to another objective site corrected, mean "
             f"stay probability {counts['stay'] / corrected if corrected else 0.0:.3f}"
         )
 

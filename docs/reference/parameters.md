@@ -183,6 +183,13 @@ Source: [haplotype_reconstruction/science/assembly/parameters.py](../../haplotyp
 | `LINKER_MAX_PRODUCT_LOG_RANGE` | `500.0` | See model | Name the scientific hierarchy, linker and join parameters with provenance. |
 | `LINKER_PROPAGATION_PRODUCT_FOUNDERS` | `16` | See model | Name the scientific hierarchy, linker and join parameters with provenance. |
 | `LINKER_EDGE_PRODUCT_FOUNDERS` | `32` | See model | Name the scientific hierarchy, linker and join parameters with provenance. |
+| `SITE_EXCHANGE_MAX_COARSE_MORGANS` | `0.00025` | See model | Maximum genetic spacing (0.025 cM = 0.00025 M) between consecutive cuts on the symmetric coarse site-exchange grid. |
+| `SITE_EXCHANGE_MAX_COARSE_SITES` | `25` | See model | Maximum objective-site count between consecutive cuts on the symmetric coarse site-exchange grid. |
+| `SITE_EXCHANGE_COARSE_SNAP_REL` | `1e-10` | See model | Relative tolerance on the coarse-grid Morgan cap preventing floating-point step-sum drift from splitting a boundary. |
+| `SITE_EXCHANGE_GAIN_BATCH_BYTES` | `256 << 20` | See model | Per-sample site-exchange trial gain buffer budget (bytes) awaiting reduction across samples. |
+| `SITE_EXCHANGE_PRICE_CHUNK_BYTES` | `1 << 30` | See model | Memory ceiling (bytes) per site-exchange pricing chunk for workers' backward messages and refinement request arrays. |
+| `SITE_EXCHANGE_SHORTLIST_PER_FOUNDER` | `2` | See model | Maximum refined site-exchange cuts shortlisted per round as a multiple of the founder count (2 * K). |
+| `EXCHANGE_PAINT_TIE_TOL` | `1e-11` | See model | Relative/absolute tie-detection tolerance in exchange maximum-path painting triggering mirror-symmetric tie breaking. |
 | `GAP_REFIT_UNMASK_LOG_ODDS` | `RELEASE_LOG_ODDS` | See model | --- Cavity-zipper unmasking and single-carrier non-dropout gap refit (release 4.38) ----------------------------- Shared by the final assembly's post-exchange gap refit (science.assembly.alleles.gap_refit) and local selection's context refit (science.selection.context_refit). All thresholds are strictly 0/1 REF/ALT symmetric. Log-likelihood-ratio hurdle (nats) for unmasking a founder block whose assembled alleles contradict its flanking cavity carriers relative to the panel-mean uncalled emission (code 2): equals RELEASE_LOG_ODDS = ln((1 - e) / e) (~6.907 nats, science.shared.parameters). |
 | `GAP_REFIT_ESTABLISHED_CARRIERS` | `1.8` | See model | Minimum expected cavity carrier mass on at least one kept (non-unmasked) block for a founder row to qualify as an established multi-carrier founder eligible for cavity-zipper unmasking (excludes 1-sample foreign haplotypes that never carry >= 2 samples anywhere on the component while tolerating minor carrier uncertainty around 2 carriers). |
 | `GAP_REFIT_ZERO_CARRIER_MASS` | `0.25` | See model | Maximum expected cavity carrier mass below which a duplicated block (multiplicity >= 2) of an established founder is unmasked as a zero-carrier placeholder even when delta_own is near zero. |
@@ -399,9 +406,8 @@ Source: [haplotype_reconstruction/science/discovery/parameters.py](../../haploty
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
 | `RESIDUAL_GEOMETRY_SLACK` | `1e-12` | See model | Numerical probability bounds and rounding allowances. Fractional slack for residual geometry boundary comparisons. |
-| `SIGMOID_SATURATION` | `37.0` | See model | Logit where exp(-x) is below 2**-53. |
 | `LOG_ODDS_MAX` | `math.log((1.0 - np.finfo(np.float64).eps) / np.finfo(np.float64).eps)` | See model | Maximum residual log odds (nats), finite at one minus float64 epsilon. |
-| `LOG_ODDS_MIN` | `math.log(np.finfo(np.float64).tiny) - math.log1p(-np.finfo(np.float64).tiny)` | See model | Minimum residual log odds (nats), finite at float64 tiny. |
+| `LOG_ODDS_MIN` | `-LOG_ODDS_MAX` | See model | Minimum residual log odds (nats), symmetric with LOG_ODDS_MAX under 0/1 allele swap. |
 | `PROBABILITY_BAND` | `tie_quantum(0.0, 'probability')` | See model | Probability comparison band from the common GL-noise policy. |
 | `H_SUM_ERROR_FACTOR` | `16.0` | See model | Error-enclosure multiplier (dimensionless). |
 | `H_SUM_ERROR_CUTOFF` | `0.0625` | See model | Maximum count times float64 epsilon for the error enclosure. |
@@ -437,6 +443,15 @@ Source: [haplotype_reconstruction/science/evidence/parameters.py](../../haplotyp
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
 | `ROW_SUM_TOLERANCE` | `1e-12` | See model | Absolute normalized genotype-probability row-sum tolerance (probability). |
+| `FINE_EDGES_BP` | `(0, 25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500, 600, 700, 850, 1000)` | See model | Read-sharing curve and conservative tail constants (science/evidence/read_sharing.py, read_sharing_tail.py). Lag bin edges up to 1 kb where paired-end read sharing varies (bp). |
+| `UPPER_Z` | `1.6448536269514722` | See model | One-sided 95% standard normal quantile for the published upper limit of the omitted octave weight (z-score). |
+| `READ_SHARING_TILE_SITES` | `1 << 12` | See model | Sites per tile in the centring-map site sums: parallel work unit and fixed summation order (sites). |
+| `READ_SHARING_RANK_TOLERANCE` | `1e-12` | See model | Numerical rank tolerance of a bin's two-term weighted least-squares normal equations (dimensionless determinant ratio). |
+| `READ_SHARING_CONDITION_LIMIT` | `100000000.0` | See model | Maximum acceptable condition number of the read-sharing centring map before reporting unresolved (dimensionless). |
+| `READ_SHARING_RISK_VARIANCE_TERMS` | `2.0` | See model | Factor multiplying Var(T) in the read-sharing range stopping rule: unbiased (E T)^2 plus octave variance (dimensionless). |
+| `READ_SHARING_TAIL_ANCHOR_TARGET` | `4096` | See model | Target number of anchor sites for conservative tail paired-moment estimation (sites). |
+| `READ_SHARING_TAIL_BLOCK_BP` | `1000000` | See model | Physical delete-block width for spatial uncertainty of the omitted-octave tail check (bp). |
+| `READ_SHARING_TAIL_ALPHA` | `0.05` | See model | Nominal one-sided error level split across occupied bins in the first omitted octave (probability). |
 ## science.evidence.quality.parameters — SiteQualityParameters
 
 Source: [haplotype_reconstruction/science/evidence/quality/parameters.py](../../haplotype_reconstruction/science/evidence/quality/parameters.py).
@@ -636,7 +651,7 @@ Source: [haplotype_reconstruction/science/painting/parameters.py](../../haplotyp
 | `PAIR_MASS_TOP` | `4` | See model | Unordered label pairs whose faithful posterior mass the painting product keeps per sample and bin (4.34 D3: ComponentPainting.pair_states / pair_masses, read by the founder refit's held-out carrier weights); the rest of the posterior is one remainder. On the 4.33 replays (15 designs, 30 contigs) the four largest pairs held at least 0.99 of the mass in at least 99.7 % of eligible bins (96.1 % on the long-tract design ti10, where several founders share a bin's alleles). A dense posterior would be about 18 GB on a TroMau-sized run at K = 30, four pairs about 150 MB. A dimension of the stored summary, not a threshold of any decision. |
 | `EMISSION_CACHE_MAX_BYTES` | `8 << 30` | See model | Dimension-only cache/window budgets (bytes); their values do not select scientific candidates. 8 GiB, so the largest chromosomes' estimation and label-continuity emissions stay resident (chr3 at N = 320: packed estimation emissions 1.0 GiB, label-continuity part emissions about 2.8 GB); a reported working set, not a reservation (the memory governor acts on measured pressure). |
 | `WINDOW_BYTES` | `64 << 20` | See model | Scientific settings of the painting stage (label continuity, then component painting). |
-| `READ_STATE_CACHE_BYTES` | `16 << 30` | See model | Read-state cache budget (bytes; dimension-only, PaintingParameters.read_classes > 1): the label-independent parts of the read state (painting/read_inputs.py) kept across a component's emission builds (copying-model fits, label continuity, decode, reference painting). Values never depend on it: a build reuses the arrays it would compute. 16 GiB holds every sample's parts of the largest contig of the 8-contig paired-end designs (80 samples x 329,000 selected sites x 400 bytes, 10.5 GB); larger cohorts keep the batches that fit and recompute the rest. |
+| `READ_STATE_CACHE_BYTES` | `16 << 30` | See model | Read-state cache budget (bytes; dimension-only, PaintingParameters.read_classes > 1): the label-independent parts of the read state (painting/read_inputs.py) kept across a component's emission builds (copying-model fits, label continuity, decode). Values never depend on it: a build reuses the arrays it would compute. 16 GiB holds every sample's parts of the largest contig of the 8-contig paired-end designs (80 samples x 329,000 selected sites x 400 bytes, 10.5 GB); larger cohorts keep the batches that fit and recompute the rest. |
 | `READ_STATE_BATCH_BYTES` | `16 << 30` | See model | Read-state batch budget (bytes; dimension-only): one sample batch's read-state working set (read matrices at both strengths, label-independent parts, their transient inputs over the evidence span). Batches shrink below the CPU-sized batch only where that would exceed it, e.g. near 30 founders over thousands of bins (496 label pairs x 5,000 bins x 5 classes: 0.27 GB of read matrices per sample and strength). Results do not depend on the batch. |
 | `READ_TABLE_CACHE_BYTES` | `1 << 30` | See model | Read-state table cache (bytes; dimension-only): the depth and class tables of the read state's (survival bin, depth value) pairs (science/shared/reads.py build_tables), kept across a contig's sample batches; about 0.5 MB per pair at the deepest tables. A table is a function of its key alone, so values never depend on it. |
 | `EMISSION_RESCALE_BELOW` | `1e-150` | See model | Probability-product floor (dimensionless): fold the product into its log below this value; factors below it are logged directly, so bin aggregation never underflows. |
@@ -647,6 +662,19 @@ Source: [haplotype_reconstruction/science/painting/parameters.py](../../haplotyp
 | `CONTAMINATION_Z_FLOOR` | `4.0` | See model | Scientific settings of the painting stage (label continuity, then component painting). |
 | `CONTAMINATION_DONOR_RESIDUAL` | `0.04` | See model | Scientific settings of the painting stage (label continuity, then component painting). |
 | `CONTAMINATION_CARE_ALPHA` | `0.05` | See model | Scientific settings of the painting stage (label continuity, then component painting). |
+| `CONTAMINATION_ALPHA_GRID` | `np.concatenate(([0.0], np.geomspace(0.001, 0.5, 48)))` | See model | Profile grid of contamination read fraction alpha: 0, then 48 geometric points in [1e-3, 0.5] (dimensionless fraction). |
+| `CONTAMINATION_GOLDEN_STEPS` | `40` | See model | Golden-section refinement steps inside one CONTAMINATION_ALPHA_GRID bracket (steps; distinct from GOLDEN_STEPS = 60, which refines the 241-point copying-rate grid; 40 steps shrinks an alpha bracket by phi^-40 ~= 4.3e-9). |
+| `CONTAMINATION_ERROR_GRID` | `np.geomspace(1e-05, 0.02, 14)` | See model | Own read-error profile grid jointly profiled with alpha: 14 geometric points in [1e-5, 2e-2] (probability). |
+| `CONTAMINATION_Q_BINS` | `257` | See model | Symmetric foreign ALT probability bins for population cells: 257 points b / 256 in [0, 1] with 0.5 at bin 128 (bins). |
+| `CONTAMINATION_PROBABILITY_FLOOR` | `1e-12` | See model | Numerical probability floor for contamination binomial log likelihoods (probability). |
+| `CONTAMINATION_NORMAL_MAD_SCALE` | `1.4826` | See model | Normal-consistency scale factor converting cohort MAD to standard deviation units (dimensionless). |
+| `RATE_LIMIT` | `0.5` | See model | Joint observation-rate calibration controls (science/painting/observation_fit.py). Upper bound of the joint genotype-redraw and per-allele misread rate domain (probability). |
+| `RATE_FLOOR` | `1e-12` | See model | Numerical lower bound of the joint observation-rate fit keeping positive density at boundary cells (probability). |
+| `MISREAD_STARTS` | `(0.001, 0.01)` | See model | Initial per-allele misread probabilities for the two independent optimisation starts (probability). |
+| `SANDWICH_WINDOWS_BP` | `(50000, 500000)` | See model | Physical block widths for the two block-sandwich standard-error scales: 50 kb and 500 kb (bp). |
+| `RATE_SCORE_TOLERANCE` | `1e-07` | See model | Maximum projected rate score per observed cell for a converged joint fit (nats per cell per probability unit). |
+| `MATERIAL_RATE_DIFFERENCE` | `0.0001` | See model | Material rate separation between the two fitted starts flagging an unresolved ridge (probability; 0.01 percentage points). |
+| `PROFILE_NLL_RISE` | `1.352771727` | See model | One-sided 95% likelihood-ratio NLL rise cutoff: half the 90th percentile of chi-square with one degree of freedom (nats). |
 ## science.painting.parameters — ReadStateParameters
 
 Source: [haplotype_reconstruction/science/painting/parameters.py](../../haplotype_reconstruction/science/painting/parameters.py).
@@ -703,7 +731,7 @@ Source: [haplotype_reconstruction/science/painting/parameters.py](../../haplotyp
 | `observation_fit_folds` | `3` | folds | Number of read-independent calibration folds (Job B contiguous physical blocks of width min(calibration_fold_max_bp, max(calibration_fold_min_bp, 2 * read_sharing_reach_bp)), clamped to [>= calibration_fold_min_sites, <= calibration_fold_max_morgans] with the genetic cap taking precedence, cycled block_index % observation_fit_folds == fold) for the joint observation fit. |
 | `exclusion_epsilon_flag` | `0.03` | probability | The removed calibration grid's highest redraw rate. A11 continues to withhold a dyad certificate when either sample's likelihood range reaches this value. |
 | `max_bin_morgans` | `0.00025` | Morgans | Maximum genetic width of a fine painting bin (0.025 cM): holds within-bin diploid switch probability 2 r l = 0.001 = RELEASE_ERROR at COPYING_RATE = 2/M (Wave 0C H11). |
-| `max_bin_sites` | `64` | sites | Execution site cap per fine painting bin (Wave 0C H11): bounds held_out_read_kernel O(sum m_b^2) work and OpenMP stragglers (1.87x-3.3x faster on dense/coldspot contigs) and caps K = 30 coldspot scratch RAM at ~11.4 MB/thread while resolving 20 kb panel-error tracts inside Delta M = 0 coldspots. |
+| `max_bin_sites` | `64` | sites | Execution site cap per fine painting bin (Wave 0C H11): bounds per-bin work and OpenMP stragglers on dense/coldspot contigs and caps K = 30 coldspot scratch RAM while resolving 20 kb panel-error tracts inside Delta M = 0 coldspots. |
 | `min_bin_sites` | `5` | sites | Minimum sites per fine painting bin when coalescing sparse bins symmetrically inside each parent reference window (H11 sparse guard; guarded by fine_bin_merge_max_morgans): cuts 1-SNP bin explosion ~5x on sparse 10-12 sites/cM arrays while remaining an exact 100% no-op on dense WGS. |
 | `fine_bin_merge_max_morgans` | `0.005` | Morgans | Genetic-span ceiling 0.50 cM (0.005 M; H11 sparse guard) bounding mirror-symmetric coalescing of sparse fine painting bins (< min_bin_sites) inside their parent reference window. |
 | `reference_window_morgans` | `0.002` | Morgans | Maximum genetic width of a reference window for evidence tempering and pedigree reference painting (0.20 cM; Wave 0C H12: avoids 30 kb long-read leakage that doubled genotype errors at 0.10 cM). |
@@ -712,7 +740,7 @@ Source: [haplotype_reconstruction/science/painting/parameters.py](../../haplotyp
 | `reference_window_max_sites` | `1024` | sites | Maximum selected sites per reference window (Wave 0C H12): bounds dense WGS working memory. |
 | `reference_window_min_sites` | `25` | sites | Minimum selected sites per reference window (Wave 0C H12): coalesces sparse windows symmetrically while combined genetic span stays <= reference_window_merge_max_morgans and sites <= max_sites. |
 | `reference_window_merge_max_morgans` | `0.02` | Morgans | Hard genetic ceiling (2.0 cM; Wave 0C H12) guarding reference_window_min_sites and reference_window_min_bp coalescing on sparse and ultra-high-rate maps. |
-| `reference_grid` | `False` | 1 | When True, build painting bins directly on the reference-window grid (B = W, window_index = 0..W-1) with no fine subdivision (used for painting/reference, painting/refit_reference and calibration). |
+| `reference_grid` | `False` | 1 | When True, build painting bins directly on the reference-window grid (B = W, window_index = 0..W-1) with no fine subdivision (used for painting/refit_reference and calibration). |
 | `calibration_fold_max_bp` | `100000` | bp | Upper physical width cap (100 kb; Wave 0C H12 Job B) of contiguous read-independent calibration fold blocks for the joint observation fit. |
 | `calibration_fold_min_bp` | `10000` | bp | Lower physical target width (10 kb; Wave 0C H12 Job B) of contiguous calibration fold blocks when read_sharing_reach_bp is small or absent. |
 | `calibration_fold_min_sites` | `15` | sites | Minimum sites per Job B calibration fold block (Wave 0C H12), subordinate to calibration_fold_max_morgans on sparse arrays. |
@@ -724,6 +752,104 @@ Source: [haplotype_reconstruction/science/painting/parameters.py](../../haplotyp
 | `label_continuity_check_budget` | `64` | count | Maximum charged candidate checks per search iteration, including tie peers (candidates). An unresolved class withholds its repair and ends the search with check_budget_reached; capability rejections need no decode or charge. Bounds trial work at large founder counts. |
 | `label_continuity_direction_morgans` | `0.0005` | Morgans | Minimum genetic flank distance (0.05 cM; H11) inspected on each side of a link point when classifying winner switch directions, combined with at least 2 bins and bounded by reference_window_max_bp in coldspots. |
 | `viterbi_tie` | `VITERBI_TIE` | nats | Viterbi predecessor tie quantum (nats); noise_quantum(1.9e-6) places the preference for fewer track changes above the measured score-gap noise scale. |
+## science.pedigree.budget.parameters — BudgetConstants
+
+Source: [haplotype_reconstruction/science/pedigree/budget/parameters.py](../../haplotype_reconstruction/science/pedigree/budget/parameters.py).
+
+| Name | Default expression | Units | Provenance |
+|---|---|---|---|
+| `h_scale` | `10.0` | contigs | PD18; rational scaling h / (h + h_scale) keeps contig and component counts bounded in [0, 1). |
+| `b_scale` | `200.0` | bins | PD18; rational scaling b / (b + b_scale) keeps genome bin counts bounded in [0, 1). |
+| `corrob_scale` | `4.0` | samples | PD18; rational scaling cnt / (cnt + corrob_scale) bounds local family corroboration GBDT inputs. |
+| `volatility_run_scale` | `3.0` | bins | PD18; exponential run-length decay scale in mirror-symmetric directional volatility. |
+| `exposure_reference_peers` | `19.0` | samples | PD18; reference peer count (N_ref - 1 at N_ref = 20) anchoring N-invariant mean-pair exposure. |
+| `generation_scale` | `0.3 / 19.0` | dimensionless | PD18; N-invariant generation-gap withholding scale in competition.withhold. |
+| `set_unexplained_scale` | `0.16 / 19.0` | dimensionless | PD18; N-invariant unexplained-exposure scale for second-parent-set risk inflation. |
+| `set_unexplained_weight` | `3.0 * 19.0` | dimensionless | PD18; N-invariant exponential decay rate for unexplained exposure in second-parent-set scoring. |
+| `reuse_scale` | `0.45` | dimensionless | PD18; per-donor intact-copy reuse penalty scale. |
+| `flat_reuse_weight` | `11.0` | dimensionless | PD18; flat-donor interaction weight for per-donor reuse downweighting. |
+| `overlap_weight` | `18.0` | dimensionless | PD18; normalized sibling-overlap weight in single.evidence. |
+| `flat_reference_samples` | `16.0` | samples | PD18; reference cohort size mapping mean donor flatness to N-invariant effective flat mass. |
+| `diffuse_scale` | `0.25` | dimensionless | PD18; Herfindahl dominance concentration scale in postgraph link scoring. |
+| `panel_mass_scale` | `2.0 / 19.0` | dimensionless | PD18; normalized cohort support scale in uncertainty.account_for_noise. |
+## science.pedigree.budget.parameters
+
+Source: [haplotype_reconstruction/science/pedigree/budget/parameters.py](../../haplotype_reconstruction/science/pedigree/budget/parameters.py).
+
+| Name | Default expression | Units | Provenance |
+|---|---|---|---|
+| `BUDGET_CONSTANTS` | `BudgetConstants()` | See model | Named column indices and frozen numerical constants for the budget pedigree subsystem. |
+| `H_SCALE` | `BUDGET_CONSTANTS.h_scale` | See model | Module-level scalar bindings for Numba @njit kernels (exact mirrors of BUDGET_CONSTANTS). contig/component count rational scale |
+| `B_SCALE` | `BUDGET_CONSTANTS.b_scale` | See model | bin count rational scale |
+| `CORROB_SCALE` | `BUDGET_CONSTANTS.corrob_scale` | See model | local family corroboration rational scale |
+| `VOLATILITY_RUN_SCALE` | `BUDGET_CONSTANTS.volatility_run_scale` | See model | directional volatility run decay scale |
+| `EXPOSURE_REFERENCE_PEERS` | `BUDGET_CONSTANTS.exposure_reference_peers` | See model | N_ref - 1 reference peer count |
+| `GENERATION_SCALE` | `BUDGET_CONSTANTS.generation_scale` | See model | N-invariant generation-gap scale |
+| `SET_UNEXPLAINED_SCALE` | `BUDGET_CONSTANTS.set_unexplained_scale` | See model | N-invariant set unexplained scale |
+| `SET_UNEXPLAINED_WEIGHT` | `BUDGET_CONSTANTS.set_unexplained_weight` | See model | N-invariant set unexplained decay |
+| `REUSE_SCALE` | `BUDGET_CONSTANTS.reuse_scale` | See model | per-donor reuse scale |
+| `FLAT_REUSE_WEIGHT` | `BUDGET_CONSTANTS.flat_reuse_weight` | See model | flat-donor reuse interaction weight |
+| `OVERLAP_WEIGHT` | `BUDGET_CONSTANTS.overlap_weight` | See model | normalized sibling-overlap weight in single.evidence |
+| `FLAT_REFERENCE_SAMPLES` | `BUDGET_CONSTANTS.flat_reference_samples` | See model | reference cohort scale for mean flatness |
+| `DIFFUSE_SCALE` | `BUDGET_CONSTANTS.diffuse_scale` | See model | Herfindahl concentration scale in postgraph |
+| `PANEL_MASS_SCALE` | `BUDGET_CONSTANTS.panel_mass_scale` | See model | normalized support scale in uncertainty |
+| `D_KNOWN` | `0` | See model | Dyad summary table column indices (`dyad[c, j, col]`). jointly observed bins between c and j |
+| `D_INCOMPATIBLE` | `1` | See model | bins where c and j share no allele |
+| `D_IDENTICAL` | `2` | See model | bins where c and j carry identical unordered genotypes |
+| `D_DONOR_HOMO` | `3` | See model | jointly observed bins where donor j is homozygous |
+| `D_EXPOSED` | `4` | See model | bins where c carries an allele not carried by j (exposed) |
+| `D_DONOR_CHANGES` | `5` | See model | donor state transitions along components |
+| `D_FORCED_EXCHANGES` | `6` | See model | forced transmission-track switches along components |
+| `D_LONGEST_TRACT` | `7` | See model | longest contiguous incompatible tract length |
+| `X_PAIR_ERROR` | `0` | See model | Observed panel feature table column indices (`x[c, col]`, width 118). best candidate pair mismatch rate |
+| `X_PAIR_GAP` | `1` | See model | gap between second-best and best pair mismatch rate |
+| `X_PAIR_REVERSE` | `2` | See model | reverse-pair incompatibility rate |
+| `X_PAIR_LONGEST_TRACT` | `12` | See model | best pair longest incompatible tract fraction |
+| `X_PAIR_COVERAGE` | `14` | See model | best pair joint bin coverage fraction |
+| `X_PANEL_MASS` | `25` | See model | leave-one-out panel mean observed mass |
+| `X_PANEL_HET` | `28` | See model | leave-one-out panel heterozygosity rate |
+| `X_PANEL_UNEXPLAINED` | `30` | See model | leave-one-out panel unexplained peer rate |
+| `X_PANEL_ERROR` | `32` | See model | leave-one-out panel peer error rate |
+| `X_PAIR_REPEAT` | `36` | See model | count of samples sharing the same best pair |
+| `X_PAIR_NOVELTY` | `42` | See model | best pair novelty score |
+| `X_PAIR_EXCHANGE_DIFF` | `45` | See model | best pair forced-exchange difference |
+| `X_OPPORTUNITY` | `50` | See model | coverage-weighted segregation opportunity in nats |
+| `X_COPARENT_CONFLICT` | `68` | See model | co-parent conflict rate |
+| `X_COPARENT_VOTE` | `69` | See model | co-parent reciprocal vote count |
+| `X_PAIR_FAMILY_VOTES` | `70` | See model | family corroboration vote count for best pair |
+| `X_PAIR_MIN_NOVELTY` | `74` | See model | minimum novelty across the two best-pair parents |
+| `X_PANEL_MEAN_NOVELTY` | `75` | See model | cohort mean novelty |
+| `X_SINGLE_DONOR` | `78` | See model | unique best single-donor index (-1 when absent or tied) |
+| `X_SINGLE_IN_BEST_PAIR` | `79` | See model | 1.0 when best single donor belongs to an optimal (possibly tied) pair |
+| `X_SINGLE_ERROR` | `80` | See model | best single-donor mismatch rate |
+| `X_SINGLE_TRACT` | `81` | See model | best single-donor longest incompatible tract fraction |
+| `X_SINGLE_COVERAGE` | `82` | See model | best single-donor joint coverage fraction |
+| `X_SINGLE_IDENTICAL` | `83` | See model | best single-donor identical-genotype rate |
+| `X_SINGLE_EXPOSED` | `84` | See model | best single-donor exposed-site rate |
+| `X_SINGLE_EXCHANGES` | `85` | See model | best single-donor forced-exchange rate |
+| `X_SINGLE_REV_EXCHANGES` | `86` | See model | best single-donor reverse forced-exchange rate |
+| `X_SINGLE_CHANGE_DIFF` | `87` | See model | best single-donor change-rate difference |
+| `X_SINGLE_CHANGES` | `88` | See model | best single-donor state-change rate |
+| `X_SINGLE_CHANGE_RATIO` | `89` | See model | best single-donor change ratio |
+| `X_SINGLE_FAMILY_VOTES` | `92` | See model | family corroboration vote count for best single donor |
+| `X_SINGLE_SCORE` | `93` | See model | best single-donor compatibility score |
+| `X_SINGLE_RUNNER` | `96` | See model | runner-up single-donor compatibility score |
+| `X_SINGLE_REVERSE_SCORE` | `97` | See model | reverse compatibility score of best single donor |
+| `X_SINGLE_EXCHANGE_DIFF` | `98` | See model | best single-donor exchange difference |
+| `X_WIDTH` | `118` | See model | total width of observed panel feature matrix |
+| `CO_RESIDUAL` | `0` | See model | Complement table column indices (`co[c, col]`). minimum residual complement mismatch rate |
+| `CO_CALLABLE` | `1` | See model | minimum callable bin fraction across observed complements |
+| `ER_ABA` | `0` | See model | Directional error-rate summary column indices (`er[i, col]`). immediate A-B-A bounce-back transition rate |
+| `ER_PRIVATE` | `1` | See model | private-allele rate (including homozygous private alleles) |
+| `ER_CHANGES` | `2` | See model | state-change transition rate |
+| `ER_VOLATILITY` | `3` | See model | mirror-symmetric transition run-length volatility |
+| `ER_COVERAGE` | `4` | See model | fraction of bins with both diploid tracks observed |
+| `KIND_UNRESOLVED` | `-1` | See model | Assertion kind codes (`Claims.kind`). no assertion released |
+| `KIND_PAIR` | `0` | See model | both parents named (M2) |
+| `KIND_ZERO` | `1` | See model | zero sequenced parents (M0) |
+| `KIND_SINGLE` | `2` | See model | exactly one sequenced parent named (M1) |
+| `KIND_PARTIAL` | `3` | See model | one sequenced parent named, second parent left open |
+| `MODEL_SCHEMA_VERSION` | `2` | See model | Packaged fitted-model `.npz` schema version (v2 embeds schema_version, n_features, feature_names). |
 ## science.pedigree.decision_parameters — ExposureParameters
 
 Source: [haplotype_reconstruction/science/pedigree/decision_parameters.py](../../haplotype_reconstruction/science/pedigree/decision_parameters.py).
@@ -1365,15 +1491,30 @@ Source: [haplotype_reconstruction/science/shared/parameters.py](../../haplotype_
 | `CALIBRATION_EVIDENCE_EDGES` | `np.concatenate([np.arange(0.0, 10.0, 0.25), np.arange(10.0, 40.0, 1.0), [40.0, np.inf]])` | See model | --- Calibration of the search posterior (release 4.36, 4.38; science/shared/calibration.py) --------------------- Computational resolution of the held-out carrier estimator, not model constants: the histogram bins of &#124;E_-n&#124; (the rest of a cell's evidence, nats; 0.25 below 10, 1 to 40, one bin above), the bins of a carrier's aligned log-likelihood ratio (0.1 nats over [-15, 15], one open bin at each end) and the upper bound of the continuous isotonic logit h search [0, CALIBRATION_LOGIT_MAX] (30 nats, ~1e-13 error floor, well past the 6.9-nat release budget). The release budget's log odds (6.9 nats) sit inside the finest region of &#124;E_-n&#124;. The fit is a pure function of the binned counts, so these definitions belong with the shared parameters. |
 | `CALIBRATION_TERM_EDGES` | `np.concatenate([[-np.inf], np.arange(-15.0, 15.0001, 0.1), [np.inf]])` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
 | `CALIBRATION_LOGIT_MAX` | `30.0` | See model | Upper bound (nats) of the continuous isotonic logit h maximisation [0, CALIBRATION_LOGIT_MAX] (~1e-13 error floor). |
+| `CALIBRATION_LIKELIHOOD_FLOOR` | `1e-300` | See model | Numerical likelihood floor (probability) before taking logarithms in panel calibration. |
+| `CALIBRATION_FAILURE_START` | `0.001` | See model | Initial failed-site share s for the two-class EM fit (fraction; the fixed point does not depend on it). |
+| `CALIBRATION_FAILURE_ITERATIONS` | `500` | See model | Maximum EM iterations for the failed-site share fit (iterations). |
+| `CALIBRATION_FAILURE_TOLERANCE` | `1e-14` | See model | Absolute EM convergence tolerance on the failed-site share s (fraction). |
+| `CALIBRATION_FAILURE_BOUNDS` | `(1e-12, 0.5)` | See model | Lower and upper bounds on the failed-site minority share s (fraction; lower bound keeps log s finite). |
+| `CALIBRATION_PAVA_BISECTION_STEPS` | `52` | See model | Bisection iterations solving the continuous PAVA profile MLE (steps; CALIBRATION_LOGIT_MAX / 2^52 ~ 6.7e-15 nats). |
+| `CALIBRATION_MAX_BIN_MORGANS` | `0.00025` | See model | Default switch-aware HMM bin span resolution for wide-block calibration (Morgans; 0.025 cM). |
 | `YIELD_DIFF_TOLERANCE` | `1e-06` | See model | --- Ordered per-founder read-yield observation channel (release 4.38; science/shared/yield_loss.py) ------------- Minimum absolute difference &#124;rho_x - rho_y&#124; (dimensionless ratio) between two painted founders' local relative read yields required to engage the ordered read-yield likelihood kernel instead of the standard unordered likelihoods. At equal yields the ordered channel reduces identically to the deployed unordered model. |
 | `YIELD_LOG_FLOOR` | `1e-300` | See model | Lower probability floor (dimensionless probability) applied before taking logarithms of mixed ordered read-yield observation probabilities (never binding at a positive outlier rate; matches science.refit.parameters.MISS_LOG_FLOOR). |
+| `CHAIN_LOW` | `2.0 ** (-300)` | See model | --- Shared diploid copying-model kernel constants (science/shared/copying_model.py) ---------------------------- Running products of one-bit likelihood ratios move into the log total outside [CHAIN_LOW, CHAIN_HIGH] (dimensionless bounds preventing overflow and underflow); LOG_RATIO_NEAR is the dimensionless close-ratio boundary selecting log1p for numerical stability. |
+| `CHAIN_HIGH` | `2.0 ** 300` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
+| `LOG_RATIO_NEAR` | `0.5` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
+| `LANE_WIDTH` | `64` | See model | Resource-only sample lane and reduction layout (values never depend on these): 64 sample lanes per likelihood block, multiples of 8 lanes for vector alignment, 16-lane narrowest worker block, 128 samples per release batch, and 4096-element parallel reduction tiles. |
+| `LANE_ALIGN` | `8` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
+| `LANE_MIN_WIDTH` | `16` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
+| `RELEASE_SAMPLE_BATCH` | `128` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
+| `COMBINE_TILE` | `4096` | See model | Constants that every stage shares: the founder-copying process (docs/methods/genetic_map.md#cp01) and the error budget of a released call. |
 ## simulation.parameters
 
 Source: [haplotype_reconstruction/simulation/parameters.py](../../haplotype_reconstruction/simulation/parameters.py).
 
 | Name | Default expression | Units | Provenance |
 |---|---|---|---|
-| `MUTATION_RATE_PER_BP` | `1e-10` | See model | Mutations per bp; exponential inter-mutation distances use this rate. |
+| `MUTATION_RATE_PER_BP` | `1e-10` | See model | Per-site Binomial mutation probability per meiosis (flips each marker independently). |
 | `FRAGMENT_QUANTILES` | `100000` | See model | Quantile count for deterministic integration of covered bases per fragment. |
 | `MINIMUM_FRAGMENT_BP` | `50` | See model | bp; lower clipping bound of the generating fragment-length law. |
 | `FRAGMENT_SD_LIMIT` | `6` | See model | Standard deviations above the mean; upper fragment-length clipping bound. |

@@ -35,7 +35,7 @@ from ..core.errors import InputError
 from ..core.kernels import kernel
 
 # Long switches: both orientation runs around the change hold at least this many scored sites.
-from .parameters import LONG_SWITCH_MIN_RUN
+from .parameters import LONG_SWITCH_MIN_RUN, SITE_TILE as _PHASE_CHUNK
 
 # Per-sample counts returned by released_phase_counts, in this column order.
 SAMPLE_COLUMNS = (
@@ -156,6 +156,125 @@ def _sample_phase(calls, truth, set_ids, undetermined, absent, positions, minimu
     return out
 
 
+@kernel(
+    overloads=(
+        (
+            types.int8[:, ::1],
+            types.int8[:, ::1],
+            types.int64[::1],
+            types.boolean[::1],
+            types.boolean[::1],
+            types.int64[::1],
+            types.int64,
+            types.int64[::1],
+            types.int64[::1],
+            types.int64[::1],
+            types.int64[::1],
+            types.boolean,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _sample_phase_chunk(
+    calls, truth, set_ids, undetermined, absent, positions, minimum_run, state, out, spans, released_spans, is_final
+):
+    """Stream one bounded site chunk through the exact _sample_phase state machine.
+
+    ``state`` int64 [12] carries (current, scored, flipped, first, last, previous, run_flip, run_length, kept,
+    released, released_first, released_last) across chunks; ``out`` int64 [9] accumulates SAMPLE_COLUMNS counts.
+    Returns (spans_written, released_spans_written) into the caller's chunk-sized buffers.
+    """
+    current = state[0]
+    scored = state[1]
+    flipped = state[2]
+    first = state[3]
+    last = state[4]
+    previous = state[5]
+    run_flip = state[6]
+    run_length = state[7]
+    kept = state[8]
+    released = state[9]
+    released_first = state[10]
+    released_last = state[11]
+    n_spans = 0
+    n_released = 0
+    length = calls.shape[0]
+    limit = length + 1 if is_final else length
+    for site in range(limit):
+        end = is_final and (site == length)
+        a = b = x = y = 0
+        set_id = -1
+        site_absent = False
+        if not end:
+            a, b = calls[site, 0], calls[site, 1]
+            x, y = truth[site, 0], truth[site, 1]
+            set_id = set_ids[site]
+            site_absent = bool(absent[site])
+        released_called = (not end) and a >= 0 and b >= 0
+        called = released_called and (not site_absent)
+        correct = called and a + b == x + y
+        if called:
+            out[0] += 1
+            out[1] += int(not correct)
+        released_phased = released_called and set_id >= 0 and a != b and not undetermined[site]
+        if released >= 0 and (end or (released_phased and set_id != released)):
+            released_spans[n_released] = released_last - released_first
+            n_released += 1
+            out[8] += 1
+            released = -1
+        if released_phased:
+            if released < 0:
+                released = set_id
+                released_first = positions[site]
+            released_last = positions[site]
+        score = correct and x != y
+        if score:
+            out[2] += 1
+        score = score and released_phased
+        if current >= 0 and (end or (score and set_id != current)):
+            if run_length >= minimum_run:
+                out[7] += int(kept >= 0 and kept != run_flip)
+            out[4] += 1
+            out[5] += min(flipped, scored - flipped)
+            spans[n_spans] = last - first
+            n_spans += 1
+            current = -1
+        if not score:
+            continue
+        flip = int(a != x)
+        out[3] += 1
+        if current < 0:
+            current = set_id
+            scored = flipped = 0
+            first = positions[site]
+            run_flip, run_length, kept = flip, 0, -1
+        elif flip != previous:
+            out[6] += 1
+            if run_length >= minimum_run:
+                out[7] += int(kept >= 0 and kept != run_flip)
+                kept = run_flip
+            run_flip, run_length = flip, 0
+        run_length += 1
+        scored += 1
+        flipped += flip
+        last = positions[site]
+        previous = flip
+    state[0] = current
+    state[1] = scored
+    state[2] = flipped
+    state[3] = first
+    state[4] = last
+    state[5] = previous
+    state[6] = run_flip
+    state[7] = run_length
+    state[8] = kept
+    state[9] = released
+    state[10] = released_first
+    state[11] = released_last
+    return n_spans, n_released
+
+
 def phase_set_ids(components, boundaries):
     """int64 [L]: a sample's released phase set of every site (-1 outside components): a new set starts at each
     component change and after each released boundary (marker i separates sites i and i + 1)."""
@@ -165,6 +284,64 @@ def phase_set_ids(components, boundaries):
     indices = np.asarray(boundaries, dtype=np.int64) + 1
     cut[indices[(indices > 0) & (indices < len(components))]] = True
     return np.where(components >= 0, np.cumsum(cut), -1).astype(np.int64)
+
+
+def _fill_chunk_set_ids(
+    components: np.ndarray,
+    sorted_cuts: np.ndarray,
+    left: int,
+    right: int,
+    offset: int,
+    out: np.ndarray,
+    cut_buf: np.ndarray,
+) -> int:
+    """Fill out[:right-left] with exact phase_set_ids[left:right] without allocating O(L) arrays."""
+    m = right - left
+    if m == 0:
+        return offset
+    comp = components[left:right]
+    cut = cut_buf[:m]
+    cut[0] = (left > 0) and (comp[0] != components[left - 1])
+    if m > 1:
+        np.not_equal(comp[1:], comp[:-1], out=cut[1:])
+    if len(sorted_cuts):
+        lo = int(np.searchsorted(sorted_cuts, left, side="left"))
+        hi = int(np.searchsorted(sorted_cuts, right, side="left"))
+        if lo < hi:
+            cut[sorted_cuts[lo:hi] - left] = True
+    dest = out[:m]
+    np.cumsum(cut, dtype=np.int64, out=dest)
+    if offset:
+        dest += offset
+    next_offset = int(dest[-1])
+    dest[comp < 0] = -1
+    return next_offset
+
+
+def _fill_chunk_absent(
+    absent: np.ndarray | None,
+    absent_intervals: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+    sample: int,
+    sample_dels: np.ndarray | tuple[int, ...],
+    left: int,
+    right: int,
+    buf: np.ndarray,
+) -> np.ndarray:
+    """Return a writable bool[right-left] slice of structurally absent sites for ``sample``."""
+    m = right - left
+    dest = buf[:m]
+    if absent is not None:
+        dest[:] = absent[sample, left:right]
+        return dest
+    dest[:] = False
+    if absent_intervals is not None and len(sample_dels):
+        del_starts, del_ends, _ = absent_intervals
+        for d in sample_dels:
+            a_lo = max(left, int(del_starts[d]))
+            a_hi = min(right, int(del_ends[d]))
+            if a_lo < a_hi:
+                dest[a_lo - left : a_hi - left] = True
+    return dest
 
 
 def released_phase_counts(
@@ -179,19 +356,29 @@ def released_phase_counts(
     sample_order=None,
     undetermined_bit=None,
     absent=None,
+    truth_columns=None,
+    absent_intervals=None,
+    _chunk_size=_PHASE_CHUNK,
 ):
     """Per-sample released-phase counts of one chromosome (module docstring).
 
-    ``calls`` int8 [N, L, 2] (released alleles, -1 unknown); ``truth`` int8 [N, L, 2] (maternal, paternal);
+    ``calls`` int8 [N, L, 2] (released alleles, -1 unknown); ``truth`` int8 [N, L_t, 2] (maternal, paternal);
     ``components`` int [L] (-1 between components); ``undetermined`` bool [N, L] or None (none undetermined);
     ``positions`` int64 [L]; ``phase_breaks``: one array of released marker boundaries per sample (calls' order) or
     None; ``absent`` bool [N, L] (in truth sample order) or None (structurally absent truth cells excluded from
-    scored counts while keeping released sets truth-free). Returns (counts int64 [N, len(SAMPLE_COLUMNS)],
-    [per-sample scored-set spans], [per-sample released-set spans]); spans in bp.
+    scored counts while keeping released sets truth-free). Optional ``truth_columns`` indexes ``truth`` along site
+    axis per chunk (avoiding a full copy after site QC); optional ``absent_intervals`` supplies sparse deletion
+    intervals ``(starts, ends, carries_bool_N_D)`` to avoid materializing a dense ``[N, L]`` mask. Returns
+    (counts int64 [N, len(SAMPLE_COLUMNS)], [per-sample scored-set spans], [per-sample released-set spans]); spans
+    in bp.
     """
     calls, truth = np.asarray(calls), np.asarray(truth)
     samples, sites, _ = calls.shape
-    if truth.shape != calls.shape:
+    truth_cols = None if truth_columns is None else np.asarray(truth_columns, dtype=np.int64)
+    if truth_cols is None:
+        if truth.shape != calls.shape:
+            raise InputError("released and true allele axes differ")
+    elif truth.ndim != 3 or truth.shape[0] != samples or truth.shape[2] != 2 or len(truth_cols) != sites:
         raise InputError("released and true allele axes differ")
     if absent is not None:
         absent = np.asarray(absent, dtype=np.bool_)
@@ -201,36 +388,125 @@ def released_phase_counts(
     components = np.asarray(components)
     counts = np.zeros((samples, len(SAMPLE_COLUMNS)), dtype=np.int64)
     spans, released_spans = [], []
-    buffer = np.empty(sites, dtype=np.int64)
-    released_buffer = np.empty(sites, dtype=np.int64)
-    no_undetermined = np.zeros(sites, dtype=np.bool_)
-    no_absent = np.zeros(sites, dtype=np.bool_)
     order = np.arange(samples) if sample_order is None else np.asarray(sample_order, dtype=np.int64)
     if order.shape != (samples,) or not np.array_equal(np.sort(order), np.arange(samples)):
         raise InputError("sample_order must permute the released sample axis")
+
+    chunk_cap = max(1, min(sites, int(_chunk_size)))
+    set_ids_buf = np.empty(chunk_cap, dtype=np.int64)
+    cut_buf = np.empty(chunk_cap, dtype=np.bool_)
+    # Up to chunk_cap + 1 sets can close in one chunk (1 carried from the prior chunk + chunk_cap new sets).
+    spans_buf = np.empty(chunk_cap + 1, dtype=np.int64)
+    released_buf = np.empty(chunk_cap + 1, dtype=np.int64)
+    unknown_buf = np.empty(chunk_cap, dtype=np.bool_)
+    absent_buf = np.empty(chunk_cap, dtype=np.bool_)
+    min_run = int(minimum_run)
+
+    # Single-chunk path (sites <= _chunk_size): reuse fixed scratch buffers and invoke _sample_phase directly.
+    if sites <= int(_chunk_size):
+        no_undetermined = np.zeros(sites, dtype=np.bool_)
+        no_absent = np.zeros(sites, dtype=np.bool_)
+        truth_buf = np.empty((sites, 2), dtype=np.int8) if truth_cols is not None else None
+        for sample in range(samples):
+            source = int(order[sample])
+            boundaries = () if phase_breaks is None else phase_breaks[source]
+            cuts = np.asarray(boundaries, dtype=np.int64) + 1
+            cuts = np.sort(cuts[(cuts > 0) & (cuts < sites)]) if len(cuts) else np.empty(0, dtype=np.int64)
+            _fill_chunk_set_ids(components, cuts, 0, sites, 0, set_ids_buf, cut_buf)
+            if undetermined is None:
+                unknown = no_undetermined
+            elif undetermined_bit is not None:
+                unknown_buf[:sites] = (np.asarray(undetermined[source]) & undetermined_bit) != 0
+                unknown = unknown_buf[:sites]
+            else:
+                unknown = np.ascontiguousarray(undetermined[source], dtype=np.bool_)
+            if absent is None and absent_intervals is None:
+                sample_absent = no_absent
+            else:
+                sample_dels = (
+                    np.flatnonzero(absent_intervals[2][sample]) if absent_intervals is not None else ()
+                )
+                sample_absent = _fill_chunk_absent(absent, absent_intervals, sample, sample_dels, 0, sites, absent_buf)
+            if truth_cols is not None:
+                assert truth_buf is not None
+                np.take(truth[sample], truth_cols, axis=0, out=truth_buf)
+                sample_truth = truth_buf
+            else:
+                sample_truth = np.ascontiguousarray(truth[sample], dtype=np.int8)
+            result = _sample_phase(
+                np.ascontiguousarray(calls[source], dtype=np.int8),
+                sample_truth,
+                set_ids_buf[:sites],
+                unknown,
+                sample_absent,
+                positions,
+                min_run,
+                spans_buf,
+                released_buf,
+            )
+            counts[sample] = result
+            spans.append(spans_buf[: int(result[4])].copy())
+            released_spans.append(released_buf[: int(result[8])].copy())
+        return counts, spans, released_spans
+
+    # Streamed multi-chunk path (sites > _chunk_size): O(_chunk_size) total working memory across all samples.
+    calls_buf = np.empty((chunk_cap, 2), dtype=np.int8)
+    truth_buf = np.empty((chunk_cap, 2), dtype=np.int8)
+    pos_buf = np.empty(chunk_cap, dtype=np.int64)
+    state = np.empty(12, dtype=np.int64)
+    out = np.empty(9, dtype=np.int64)
     for sample in range(samples):
         source = int(order[sample])
         boundaries = () if phase_breaks is None else phase_breaks[source]
-        unknown = no_undetermined if undetermined is None else np.asarray(undetermined[source])
-        if undetermined_bit is not None and undetermined is not None:
-            unknown = (unknown & undetermined_bit) != 0
-        sample_absent = (
-            no_absent if absent is None else np.require(absent[sample], dtype=np.bool_, requirements=("C", "W"))
-        )
-        result = _sample_phase(
-            np.ascontiguousarray(calls[source], dtype=np.int8),
-            np.ascontiguousarray(truth[sample], dtype=np.int8),
-            phase_set_ids(components, boundaries),
-            np.ascontiguousarray(unknown, dtype=np.bool_),
-            sample_absent,
-            positions,
-            int(minimum_run),
-            buffer,
-            released_buffer,
-        )
-        counts[sample] = result
-        spans.append(buffer[: int(result[4])].copy())
-        released_spans.append(released_buffer[: int(result[8])].copy())
+        cuts = np.asarray(boundaries, dtype=np.int64) + 1
+        cuts = np.sort(cuts[(cuts > 0) & (cuts < sites)]) if len(cuts) else np.empty(0, dtype=np.int64)
+        sample_dels = np.flatnonzero(absent_intervals[2][sample]) if absent_intervals is not None else ()
+        state[:] = 0
+        state[0] = -1  # current
+        state[8] = -1  # kept
+        state[9] = -1  # released
+        out[:] = 0
+        set_offset = 0
+        sample_spans: list[np.ndarray] = []
+        sample_released: list[np.ndarray] = []
+        for left in range(0, sites, chunk_cap):
+            right = min(sites, left + chunk_cap)
+            m = right - left
+            set_offset = _fill_chunk_set_ids(components, cuts, left, right, set_offset, set_ids_buf, cut_buf)
+            calls_buf[:m] = calls[source, left:right]
+            if truth_cols is not None:
+                np.take(truth[sample], truth_cols[left:right], axis=0, out=truth_buf[:m])
+            else:
+                truth_buf[:m] = truth[sample, left:right]
+            if undetermined is None:
+                unknown_buf[:m] = False
+            elif undetermined_bit is not None:
+                unknown_buf[:m] = (np.asarray(undetermined[source, left:right]) & undetermined_bit) != 0
+            else:
+                unknown_buf[:m] = undetermined[source, left:right]
+            _fill_chunk_absent(absent, absent_intervals, sample, sample_dels, left, right, absent_buf)
+            pos_buf[:m] = positions[left:right]
+            n_sp, n_rel = _sample_phase_chunk(
+                calls_buf[:m],
+                truth_buf[:m],
+                set_ids_buf[:m],
+                unknown_buf[:m],
+                absent_buf[:m],
+                pos_buf[:m],
+                min_run,
+                state,
+                out,
+                spans_buf,
+                released_buf,
+                right == sites,
+            )
+            if n_sp:
+                sample_spans.append(spans_buf[:n_sp].copy())
+            if n_rel:
+                sample_released.append(released_buf[:n_rel].copy())
+        counts[sample] = out
+        spans.append(np.concatenate(sample_spans) if sample_spans else np.empty(0, dtype=np.int64))
+        released_spans.append(np.concatenate(sample_released) if sample_released else np.empty(0, dtype=np.int64))
     return counts, spans, released_spans
 
 

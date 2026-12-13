@@ -53,8 +53,20 @@ from .parameters import (
 )
 from .work_limit import WindowWorkState
 
-# Memory of the child messages a programme stores per unit (else they are recomputed).
+# Baseline memory of the child messages a programme stores per unit (scaled with K by _store_limit).
 STORE_BYTES = 128 * 1024**2
+
+
+def _store_limit(samples: int, founders: int) -> int:
+    """Cached parent-background and child-message slot budget for one window_dp call.
+
+    Scales the byte budget proportionally to K (in 8-founder bands, keeping K <= 8 at 128 MiB
+    and K = 30 at 512 MiB) so large-K frontiers (HYBRID_FRONTIER = 64) stay cached instead of
+    thrashing background recomputations.
+    """
+    states = founders * (founders + 1) // 2
+    budget = STORE_BYTES * max(1, (founders + 7) // 8)
+    return max(1, budget // max(1, 8 * samples * states))
 
 OK, INFEASIBLE, BACKSTOP = 0, 1, 2
 # Empty arrays disable _child's floor shortcut during canonical fixing (read only).
@@ -72,8 +84,8 @@ WORK_LIMIT = 4
 WINDOW_SHARED = 22
 
 
-@kernel(overloads=overloads_for(__name__, "_debit"), cache=True, nogil=True)
-def _debit(work, phase, a, b=1, c=1, d=1, e=1, f=1):
+@kernel(overloads=overloads_for(__name__, "_debit_core"), cache=True, nogil=True)
+def _debit_core(work, phase, a, b, c, d, e, f):
     """Charge ceil(product / 2**shift), once, for positive loop-domain factors.
 
     O(1) time and storage.
@@ -122,6 +134,23 @@ def _debit(work, phase, a, b=1, c=1, d=1, e=1, f=1):
     work[0] -= amount
     work[1] += amount
     work[4 + phase] += amount
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _debit(work, phase, a, b=1, c=1, d=1, e=1, f=1):
+    """Inline dispatch stub casting integer literals/defaults to int64 so _debit_core needs one overload."""
+    if len(work) == 0:
+        return
+    _debit_core(
+        work,
+        np.int64(phase),
+        np.int64(a),
+        np.int64(b),
+        np.int64(c),
+        np.int64(d),
+        np.int64(e),
+        np.int64(f),
+    )
 
 
 @kernel(overloads=overloads_for(__name__, "_charge_window"), cache=True, nogil=True)
@@ -1379,6 +1408,12 @@ def window_dp(
     no_background = np.empty((0, states))
     c_m = np.empty((0, samples))
     c_f = np.empty((0, samples, founders))
+    c_s_buf = np.empty(0)
+    scratch_m = np.empty(samples)
+    scratch_f = np.empty((samples, founders))
+    scratch_s_buf = np.empty(0)
+    mat_n = np.empty((samples, states))
+    mat_c = np.empty(samples)
     for u in range(unit0, units):
         emis = emissions[u]
         col = cols[u]
@@ -1397,8 +1432,10 @@ def window_dp(
         te = np.full((samples, bins), -np.inf)
         ubmax = np.full(samples, -np.inf)
         probes = np.zeros((samples, bins), np.int64)
+        best = np.empty(bins)
         for s in range(samples):
-            best = np.full(bins, -np.inf)
+            for l in range(bins):
+                best[l] = -np.inf
             for b in range(nb):
                 ub = unext[s, bg[b]]
                 if ub > ubmax[s]:
@@ -1413,10 +1450,11 @@ def window_dp(
         ufz = _focal_values(unext, fz)
         ra, rb = _unit_rows(cands, begin, rows, col, focal, first, second, fz)
         # Per parent: its row-independent tables and, when cached (cache_bg), its children's
-        # shared background (one-bin units: compared with other parents' kept paths without
-        # being materialised).
+        # shared background. When parents > store_limit, p_bg acts as a store_limit-slot LRU
+        # cache instead of thrashing a single scratch slot.
         one_bin = bins == 1
         cache_bg = parents <= store_limit
+        bg_slots = parents if cache_bg else max(1, min(parents, store_limit))
         p_max = np.empty((parents, samples))
         p_pb = np.empty((parents, samples, bins))
         p_tp = np.empty((parents, samples))
@@ -1424,8 +1462,16 @@ def window_dp(
         p_lo = np.empty((parents, samples))
         p_arg = np.empty((parents, samples), np.int64)
         p_a0 = _rows3(p_a0, parents, samples, founders)
+        p_bg = _rows3(p_bg, bg_slots, samples, states)
         if cache_bg:
-            p_bg = _rows3(p_bg, parents, samples, states)
+            p_bg_slot = np.empty(0, np.int64)
+            bg_slot_owner = np.empty(0, np.int64)
+            bg_slot_tick = np.empty(0, np.int64)
+        else:
+            p_bg_slot = np.full(parents, -1, np.int64)
+            bg_slot_owner = np.full(bg_slots, -1, np.int64)
+            bg_slot_tick = np.zeros(bg_slots, np.int64)
+        bg_clock = 0
         for p in range(parents):
             _parent(
                 front_n[p],
@@ -1474,8 +1520,6 @@ def window_dp(
                 p_fcs[p],
                 p_fsb[p],
             )
-        scratch_bg = np.empty((samples, states))
-        bg_parent = -1
         # Lower-bound probes of the cross-parent tests: per parent and sample the background
         # state (and its index) where the parent's shared chain P_{t-1} is largest.
         p_probe = np.empty((parents, samples, 2), np.int64)
@@ -1488,11 +1532,16 @@ def window_dp(
         totals = np.empty(children)
         bounds = np.empty(children)
         inc = np.empty(children, np.int64)
-        # Same memory budget as the reference's stored child messages (store_limit of them).
+        # Same memory budget as the reference's stored child messages (store_limit of them);
+        # reuse c_s across units via a flat float64 backing buffer reshaped to C-contiguous (c_rows, samples, bins).
         store = children * (founders + bins + 1) <= store_limit * states
-        c_m = _rows2(c_m, children if store else 1, samples)
-        c_f = _rows3(c_f, children if store else 1, samples, founders)
-        c_s = np.empty((children if store else 1, samples, bins))
+        c_rows = children if store else 1
+        c_m = _rows2(c_m, c_rows, samples)
+        c_f = _rows3(c_f, c_rows, samples, founders)
+        need_cs = c_rows * samples * bins
+        if len(c_s_buf) < need_cs:
+            c_s_buf = np.empty(need_cs)
+        c_s = c_s_buf[:need_cs].reshape((c_rows, samples, bins))
         for i in range(children):
             p = i // rows
             g = i % rows
@@ -1561,11 +1610,10 @@ def window_dp(
         sib_f = np.empty((parents, samples, founders))
         sib_s = np.empty((parents, samples, bins))
         sib_t = np.zeros(parents)
-        cur_m = np.empty(samples)
-        cur_f = np.empty((samples, founders))
-        cur_s = np.empty((samples, bins))
-        mat_n = np.empty((samples, states))
-        mat_c = np.empty(samples)
+        need_ss = samples * bins
+        if len(scratch_s_buf) < need_ss:
+            scratch_s_buf = np.empty(need_ss)
+        scratch_s = scratch_s_buf[:need_ss].reshape((samples, bins))
         cell_cost = states * (bins + 1) + bins * founders + bins * bins + 1
         for position in range(children):
             _debit(work, 6, 128, samples, cell_cost)
@@ -1578,6 +1626,9 @@ def window_dp(
                 cur_f = c_f[i]
                 cur_s = c_s[i]
             else:
+                cur_m = scratch_m
+                cur_f = scratch_f
+                cur_s = scratch_s
                 g = i % rows
                 _child(
                     front_c[p],
@@ -1611,6 +1662,7 @@ def window_dp(
             dominated = False
             dom_j = -1
             dom_d = 0.0
+            bg_slot = p if cache_bg else -1
             # (1) Through an earlier sibling c already dropped as dominated by kept j:
             # d(i, j) <= d(i, c) + d(c, j).
             if sib_child[p] >= 0:
@@ -1674,18 +1726,32 @@ def window_dp(
                         dom_j = j
                         dom_d = up
                         break
-                    if cache_bg:
-                        background = p_bg[p]
-                    else:
-                        if bg_parent != p:
+                    if bg_slot < 0:
+                        bg_clock += 1
+                        sl = p_bg_slot[p]
+                        if sl >= 0:
+                            bg_slot_tick[sl] = bg_clock
+                        else:
+                            sl = 0
+                            oldest = bg_slot_tick[0]
+                            for idx in range(1, bg_slots):
+                                if bg_slot_tick[idx] < oldest:
+                                    oldest = bg_slot_tick[idx]
+                                    sl = idx
+                            prev_p = bg_slot_owner[sl]
+                            if prev_p >= 0:
+                                p_bg_slot[prev_p] = -1
                             if one_bin:
                                 _one_bin_background(
-                                    front_n[p], p_max[p], emis, col, first, second, bg, penalty, scratch_bg
+                                    front_n[p], p_max[p], emis, col, first, second, bg, penalty, p_bg[sl]
                                 )
                             else:
-                                _multi_bin_background(front_n[p], p_max[p], prefix, bg, penalty, scratch_bg)
-                            bg_parent = p
-                        background = scratch_bg
+                                _multi_bin_background(front_n[p], p_max[p], prefix, bg, penalty, p_bg[sl])
+                            bg_slot_owner[sl] = p
+                            p_bg_slot[p] = sl
+                            bg_slot_tick[sl] = bg_clock
+                        bg_slot = sl
+                    background = p_bg[bg_slot]
                     verdict = -1
                     if nb > 0 and _cross_lower_bound(
                         cur_m,
@@ -1745,18 +1811,32 @@ def window_dp(
                     _debit(work, 7, 128, samples, cell_cost)
                     if par[kept_i[j]] == p:
                         continue
-                    if cache_bg:
-                        background = p_bg[p]
-                    else:
-                        if bg_parent != p:
+                    if bg_slot < 0:
+                        bg_clock += 1
+                        sl = p_bg_slot[p]
+                        if sl >= 0:
+                            bg_slot_tick[sl] = bg_clock
+                        else:
+                            sl = 0
+                            oldest = bg_slot_tick[0]
+                            for idx in range(1, bg_slots):
+                                if bg_slot_tick[idx] < oldest:
+                                    oldest = bg_slot_tick[idx]
+                                    sl = idx
+                            prev_p = bg_slot_owner[sl]
+                            if prev_p >= 0:
+                                p_bg_slot[prev_p] = -1
                             if one_bin:
                                 _one_bin_background(
-                                    front_n[p], p_max[p], emis, col, first, second, bg, penalty, scratch_bg
+                                    front_n[p], p_max[p], emis, col, first, second, bg, penalty, p_bg[sl]
                                 )
                             else:
-                                _multi_bin_background(front_n[p], p_max[p], prefix, bg, penalty, scratch_bg)
-                            bg_parent = p
-                        background = scratch_bg
+                                _multi_bin_background(front_n[p], p_max[p], prefix, bg, penalty, p_bg[sl])
+                            bg_slot_owner[sl] = p
+                            p_bg_slot[p] = sl
+                            bg_slot_tick[sl] = bg_clock
+                        bg_slot = sl
+                    background = p_bg[bg_slot]
                     verdict = -1
                     if nb > 0 and _cross_lower_bound(
                         cur_m,
@@ -1847,9 +1927,10 @@ def window_dp(
             if materialised:
                 kept_n[count] = mat_n
                 kept_c[count] = mat_c
-            elif one_bin and cache_bg:
+            elif one_bin and (bg_slot >= 0 or (not cache_bg and p_bg_slot[p] >= 0)):
+                sl = bg_slot if bg_slot >= 0 else p_bg_slot[p]
                 mat_t = _assemble_one_bin(
-                    front_c[p], p_bg[p], bg, fz, cur_m, cur_f, penalty, kept_n[count], kept_c[count]
+                    front_c[p], p_bg[sl], bg, fz, cur_m, cur_f, penalty, kept_n[count], kept_c[count]
                 )
             else:
                 mat_t = _extend(
@@ -2281,132 +2362,6 @@ def _canonical_restricted(
     return OK, best, fixing, frontier
 
 
-@kernel(overloads=overloads_for(__name__, "solve_focal_reference"), cache=True, nogil=True)
-def solve_focal_reference(
-    emissions,
-    cols,
-    cands,
-    offsets,
-    focal,
-    incumbent,
-    first,
-    second,
-    penalty,
-    start_n,
-    start_c,
-    end,
-    incumbent_value,
-    tables,
-    backstop,
-    store_limit,
-    work,
-):
-    """The canonical exact maximiser of one founder's window problem when completed.
-
-    start_n, start_c: the closed start message (_closed_start); incumbent_value: H of the panel's own rows;
-    tables: the window's per-unit _state_tables (all three shared by the window's focal problems). Returns
-    (status, rows, box_certified, dp, frontier, fixing_dps); status UNCHANGED = the incumbent is the canonical
-    answer, CHANGED = rows is a different canonical answer, FRONTIER_LIMIT = a frontier exceeded `backstop`
-    without an optimality certificate, LOST = the programme lost every feasible path (an internal error). The
-    canonical-tie order: incumbent row first, then ascending index.
-
-    At fixed frontier F, at most W(R+1) restricted programmes give O(N W^2 F^2 R^2 Q (b+1)^2) time before work-
-    account stops.
-    """
-    _charge_window(work, 1, emissions, cols, offsets)
-    units = len(emissions)
-    rows = incumbent.copy()
-    fz, bg = _focal_layout(focal, first, second)
-    prefixes = List()
-    suffixes = List()
-    segs = List()
-    for u in range(units):
-        P, T, best, bx, by, mx, my = tables[u]
-        prefix, suffix, seg = _unit_tables(P, T, best, bx, by, mx, my, focal, bg)
-        prefixes.append(prefix)
-        suffixes.append(suffix)
-        segs.append(seg)
-    upper = window_box(
-        emissions, cols, cands, offsets, focal, first, second, penalty, end, fz, bg, prefixes, suffixes, segs
-    )
-    tol = CANONICAL_TOL + PROGRAMME_RELATIVE_MARGIN * max(1.0, abs(incumbent_value))
-    certificate = incumbent_value + tol - BOX_ARITHMETIC_MARGIN * max(1.0, abs(incumbent_value))
-    if _join(start_n, start_c, upper[0]) <= certificate:
-        return UNCHANGED, rows, True, False, 0, 0
-    lower = incumbent_value
-    margin = tol + (units + 1) * DOMINANCE_TOLERANCE + PROGRAMME_RELATIVE_MARGIN * max(1.0, abs(lower))
-    status, value, path, frontier, truncated = window_dp(
-        emissions,
-        cols,
-        cands,
-        offsets,
-        focal,
-        incumbent,
-        first,
-        second,
-        penalty,
-        start_n,
-        start_c,
-        0,
-        end,
-        upper,
-        lower,
-        margin,
-        DOMINANCE_TOLERANCE,
-        backstop,
-        store_limit,
-        fz,
-        bg,
-        prefixes,
-        suffixes,
-        segs,
-        work,
-    )
-    if status == BACKSTOP:
-        return FRONTIER_LIMIT, rows, False, True, frontier, 0
-    if status != OK:
-        return LOST, rows, False, True, frontier, 0
-    if incumbent_value >= value - tol:
-        return UNCHANGED, rows, False, True, frontier, 0
-    # Canonical ties: the lexicographically first path within tol of the optimum.
-    target = value - tol
-    status, best, fixing, reached = _canonical_restricted(
-        emissions,
-        cols,
-        cands,
-        offsets,
-        focal,
-        incumbent,
-        first,
-        second,
-        penalty,
-        start_n,
-        start_c,
-        end,
-        upper,
-        path,
-        target,
-        backstop,
-        store_limit,
-        fz,
-        bg,
-        prefixes,
-        suffixes,
-        segs,
-        work,
-    )
-    if reached > frontier:
-        frontier = reached
-    if status == BACKSTOP:
-        return FRONTIER_LIMIT, rows, False, True, frontier, fixing
-    changed = False
-    for u in range(units):
-        if best[u] != incumbent[u]:
-            changed = True
-    rows[:] = best
-    return (CHANGED if changed else UNCHANGED), rows, False, True, frontier, fixing
-
-
 @kernel(overloads=overloads_for(__name__, "solve_focal"), cache=True, nogil=True)
 def solve_focal(
     emissions,
@@ -2549,7 +2504,8 @@ def solve_focal(
     samples, states = start_n.shape
     total_bins = 0
     max_rows = 0
-    reversed_order = False
+    # Non-literal bool initialisation prevents Numba pass-1 typing search_emissions with Literal[bool](False).
+    reversed_order = units < 0
     for u in range(units):
         total_bins += emissions[u].shape[2]
         max_rows = max(max_rows, offsets[u + 1] - offsets[u])
@@ -2579,10 +2535,9 @@ def solve_focal(
     )
     _debit(work, 15, 128, starts, LOCAL_ITERATIONS, len(cands) + 1, units)
     _debit(work, 15, 128, samples, total_bins, states + 1)
-    fe, be, unit, bins = seeded_search.prepare(emissions, cols, cands, offsets, focal, first, second, fz, bg)
     start = start_n + start_c.reshape((len(start_c), 1))
-    best, value, stats = seeded_search.search(
-        fe, be, unit, bins, cands, offsets, incumbent, fz, bg, penalty, start, end, upper, tol, reversed_order
+    best, value, stats = seeded_search.search_emissions(
+        emissions, cols, cands, offsets, focal, incumbent, first, second, fz, bg, penalty, start, end, upper, tol, reversed_order
     )
     # The shared-background evaluator is mathematical elimination of the same
     # max-plus chain. The ordinary recurrence remains the final score authority.
@@ -2933,7 +2888,8 @@ def solve_template_stage2(
         samples = start_n.shape[0]
         total_bins = 0
         max_rows = 0
-        reversed_order = False
+        # Non-literal bool initialisation prevents Numba pass-1 typing search_emissions with Literal[bool](False).
+        reversed_order = units < 0
         for u in range(units):
             total_bins += emissions[u].shape[2]
             max_rows = max(max_rows, offsets[u + 1] - offsets[u])
@@ -2959,10 +2915,9 @@ def solve_template_stage2(
         )
         _debit(work, 15, 128, starts, LOCAL_ITERATIONS, len(cands) + 1, units)
         _debit(work, 15, 128, samples, total_bins, states + 1)
-        fe, be, unit, bins = seeded_search.prepare(emissions, cols, cands, offsets, k, first, second, fz, bg)
         whole = start_n + start_c.reshape((len(start_c), 1))
-        seeded, gained, stats = seeded_search.search(
-            fe, be, unit, bins, cands, offsets, incumbent, fz, bg, penalty, whole, end, upper, tol, reversed_order
+        seeded, gained, stats = seeded_search.search_emissions(
+            emissions, cols, cands, offsets, k, incumbent, first, second, fz, bg, penalty, whole, end, upper, tol, reversed_order
         )
         exact = path_value(emissions, cols, k, seeded, first, second, penalty, start_n, start_c, end)
         rows[i] = seeded
@@ -3105,6 +3060,42 @@ def refinement_windows(panels, groups, genetic_map) -> RefinementWindows:
     )
 
 
+def symmetric_window_starts(total: int, width: int, stride: int) -> list[int]:
+    """Chromosome-mirror-symmetric (palindromic) window starts covering [0, total) with width and max gap <= stride.
+
+    For ``last = total - width`` (returning ``[0]`` when ``width >= total``), satisfies:
+    - exact palindrome: ``[last - a for a in reversed(starts)] == starts``,
+    - coverage: ``starts[0] == 0`` and ``starts[-1] == last``,
+    - bounded step: ``1 <= starts[i + 1] - starts[i] <= stride`` for all ``i``,
+    - exact match to ``range(0, last + 1, stride)`` whenever ``last % stride == 0``,
+    - at most ``+1`` window compared with the left-anchored grid ``sorted(set(range(0, last + 1, stride)) | {last})``
+      (the ``+1`` occurs only when ``ceil(last / stride)`` is even and ``last`` is odd, where parity forbids an
+      even-step integer palindrome).
+    """
+    n = int(total)
+    w = int(width)
+    s = max(1, int(stride))
+    if w >= n:
+        return [0]
+    last = n - w
+    steps = (last + s - 1) // s
+    if steps % 2 == 0 and last % 2 == 1:
+        steps += 1
+    q, r = divmod(last, steps)
+    half_r = r // 2
+    center_extra = r % 2
+    mid = steps // 2
+    starts = [0]
+    pos = 0
+    for i in range(steps):
+        if i < half_r or i >= steps - half_r or (center_extra and i == mid):
+            pos += q + 1
+        else:
+            pos += q
+        starts.append(pos)
+    return starts
+
+
 def window_templates(
     blocks,
     groups,
@@ -3129,17 +3120,11 @@ def window_templates(
     if coarse_stride is not None:
         cs = int(coarse_stride)
     tasks = []
-    if fw >= blocks:
-        starts = [0]
-    else:
-        starts = sorted(set(range(0, blocks - fw + 1, fs)) | {blocks - fw})
+    starts = symmetric_window_starts(blocks, fw, fs)
     tasks.extend(("fine", a, min(blocks, a + fw)) for a in starts)
     if groups is not None:
         units = len(groups)
-        if cw >= units:
-            starts = [0]
-        else:
-            starts = sorted(set(range(0, units - cw + 1, cs)) | {units - cw})
+        starts = symmetric_window_starts(units, cw, cs)
         tasks.extend(("coarse", i, min(units, i + cw)) for i in starts)
     return tasks
 
@@ -3296,8 +3281,10 @@ class WindowSolver:
         """Planned bytes of one window solve (the search's item estimate): the window's per-state
         unit sums (_state_tables) and one focal problem's unit tables (each two per unit and bin plus one per unit)
         and box bounds of S x Q float64, a planned frontier of HYBRID_FRONTIER paths (two and a half copies of S
-        (Q + K + bins + 2) float64 each) and, for coarse windows, the gathered span emissions (S x A(A+1)/2 x bins
-        float64 per unit, A <= founders + context paths) and their multi-bin tables.
+        (Q + K + bins + 2) float64 each), the LRU parent-background cache (min(HYBRID_FRONTIER, _store_limit) copies
+        of S x Q float64) and stored child buffers (c_m, c_f, c_s_buf up to _store_limit * Q / (K + bins + 1)
+        children), and, for coarse windows, the gathered span emissions (S x A(A+1)/2 x bins float64 per unit,
+        A <= founders + context paths) and their multi-bin tables.
         The seeded search holds gathered emissions, background runs, wish restrictions,
         boundary focal values and suffix covectors for one active focal."""
         states = founders * (founders + 1) // 2
@@ -3309,8 +3296,14 @@ class WindowSolver:
             unit_bins = [sum(int(self.arrays[b].shape[2]) for b in range(*groups[u])) for u in range(a, c)]
             alphabets = [founders + len(context[u]) for u in range(a, c)]
         bins = max(unit_bins)
-        tables = 8 * samples * states * (4 * sum(unit_bins) + 2 * len(unit_bins) + 1)
-        frontier = 20 * samples * (states + founders + bins + 2) * HYBRID_FRONTIER
+        total_bins = sum(unit_bins)
+        rows = max(self.sizes[a:c]) if alphabets is None else max(alphabets)
+        store_limit = _store_limit(samples, founders)
+        bg_cache = min(HYBRID_FRONTIER, store_limit) * 8 * samples * states
+        stored_children = max(1, min(HYBRID_FRONTIER * rows, (store_limit * states) // max(1, founders + bins + 1)))
+        child_store = 8 * samples * (founders + bins + 1) * stored_children
+        tables = 8 * samples * states * (4 * total_bins + 2 * len(unit_bins) + 1)
+        frontier = 20 * samples * (states + founders + bins + 2) * HYBRID_FRONTIER + bg_cache + child_store
         coarse = (
             0
             if alphabets is None
@@ -3319,8 +3312,6 @@ class WindowSolver:
                 for width, unit in zip(alphabets, unit_bins, strict=True)
             )
         )
-        total_bins = sum(unit_bins)
-        rows = max(self.sizes[a:c]) if alphabets is None else max(alphabets)
         search = seeded_search_bytes(samples, len(unit_bins), total_bins, rows, founders)
         return tables + frontier + coarse + search
 
@@ -3358,7 +3349,7 @@ class WindowSolver:
         work_shape = dict(samples=samples, units=width, bins=bins, founders=founders, alphabet=rows, height=height)
         focals = np.arange(founders, dtype=np.int64) if focals is None else np.asarray(focals, np.int64)
         samples, states = start.shape
-        store_limit = max(1, STORE_BYTES // max(1, 8 * samples * states))
+        store_limit = _store_limit(samples, founders)
         cols = np.ascontiguousarray(cols, np.int64)
         sizes = np.asarray(sizes, np.int64)
         account = (
@@ -3493,7 +3484,7 @@ class WindowSolver:
         work_budget = self.work_coefficient * samples * width * bins * bins * height**3
         focals = np.arange(founders, dtype=np.int64)
         samples, states = start.shape
-        store_limit = max(1, STORE_BYTES // max(1, 8 * samples * states))
+        store_limit = _store_limit(samples, founders)
         cols = np.ascontiguousarray(cols, np.int64)
         sizes = np.asarray(sizes, np.int64)
         work = _new_work(work_budget, samples, width, founders, rows, bins, HYBRID_FRONTIER)
@@ -3720,7 +3711,6 @@ __all__ = [
     "window_dp",
     "path_value",
     "solve_focal",
-    "solve_focal_reference",
     "solve_template",
     "solve_template_stage1",
     "solve_template_stage2",
@@ -3728,6 +3718,7 @@ __all__ = [
     "gather_macro",
     "RefinementWindows",
     "refinement_windows",
+    "symmetric_window_starts",
     "window_templates",
     "focal_chunks",
     "merge_focal_chunks",

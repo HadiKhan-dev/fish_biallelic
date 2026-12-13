@@ -9,10 +9,25 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 from haplotype_reconstruction.core.files import atomic_path  # noqa: E402
+
 PACKAGE = ROOT / "haplotype_reconstruction"
 TARGET = ROOT / "docs/reference/records.md"
+
+
+def is_classvar(annotation: ast.expr) -> bool:
+    """Return True for typing.ClassVar annotations (including stringified forward refs)."""
+    if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+        try:
+            annotation = ast.parse(annotation.value, mode="eval").body
+        except SyntaxError:
+            return False
+    target = annotation.value if isinstance(annotation, ast.Subscript) else annotation
+    return (isinstance(target, ast.Name) and target.id == "ClassVar") or (
+        isinstance(target, ast.Attribute) and target.attr == "ClassVar"
+    )
 
 
 def text(node):
@@ -52,7 +67,11 @@ def render():
                 "dataclass" in ast.unparse(d) for d in node.decorator_list
             ):
                 continue
-            fields = [n for n in node.body if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)]
+            fields = [
+                n
+                for n in node.body
+                if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and not is_classvar(n.annotation)
+            ]
             if not fields:
                 continue
             out += [
@@ -61,7 +80,7 @@ def render():
                 f"Source: [{path.relative_to(ROOT).as_posix()}](../../{path.relative_to(ROOT).as_posix()}).",
                 "",
             ]
-            if node.name in ("RelatednessFamilies", "GenomeScores", "ChromosomeScores"):
+            if node.name in ("RelatednessFamilies", "GenomeScores"):
                 out += [cell(ast.get_docstring(node)), ""]
             if node.bases:
                 out += ["Extends " + ", ".join(f"`{ast.unparse(base)}`" for base in node.bases) + ".", ""]

@@ -132,7 +132,7 @@ class SiteMiss:
 class FounderRefit:
     """One contig refit; no changes to the immutable painting or pedigree inputs."""
 
-    schema: int = schema_field(2)
+    schema: int = schema_field(7)
     contig: str = record_field("obs", axes=(), units="1", dtype="str")
     sample_ids: tuple[str, ...] = record_field("obs", axes=("N",), units="1", dtype="str")
     components: tuple[ComponentRefit, ...] = record_field("call", axes=("C",), units="1", dtype="ComponentRefit")

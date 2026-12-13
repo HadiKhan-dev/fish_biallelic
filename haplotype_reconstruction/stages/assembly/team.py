@@ -80,12 +80,15 @@ class RefinementTeam:
     def scope(self, cores: int | None = None) -> Iterator[None]:
         """Temporarily set this thread's kernel team, restoring it even on failure."""
         previous = numba.get_num_threads()
-        numba.set_num_threads(self.cores if cores is None else cores)
+        limit = numba.config.NUMBA_NUM_THREADS
+        target = self.cores if cores is None else cores
+        numba.set_num_threads(max(1, min(target, limit)))
         try:
             yield
         finally:
             # Never back above a live share now: it may have shrunk inside the scope.
-            numba.set_num_threads(min(previous, self.cores) if self.live else previous)
+            restore = min(previous, self.cores) if self.live else previous
+            numba.set_num_threads(max(1, min(restore, limit)))
 
     def map(self, function: Callable[[_T], _R], items: list[_T]) -> list[_R]:
         """Run independent templates in supplied order and return results in that order."""
@@ -242,12 +245,16 @@ class RefinementTeam:
                         admit()
                     yield futures.pop(index).result()
             finally:
-                # Every child runs, also when an earlier one failed or the consumer stopped early: the rest still start
-                # as the share allows, and the pool joins them all; their results are discarded. (Only an executor
-                # that cannot start a thread abandons the children it never submitted.)
-                while pending:
-                    admit()
-                    wait_running()
+                # On error or early consumer exit, cancel unstarted pending children instead of
+                # launching them, cancel any queued-but-unstarted futures (returning their CPU
+                # reservations), and let the executor join already-running children.
+                pending.clear()
+                with shares.lock:
+                    shares.waiting = 0
+                for idx, future in list(futures.items()):
+                    if future.cancel():
+                        shares.finish(idx)
+                        futures.pop(idx, None)
 
 
 class _Shares:

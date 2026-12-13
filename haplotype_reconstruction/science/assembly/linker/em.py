@@ -38,7 +38,7 @@ from haplotype_reconstruction.science.shared.emissions import GENOTYPE_CODES, PR
 if TYPE_CHECKING:
     from ..parameters import LinkerParameters
 from .emissions import log_emissions, pair_codes
-from .kernels import edge_log_counts, entrywise_log, propagate_pair_priors, regularised_rows
+from .kernels import edge_log_counts, entrywise_log, propagate_pair_priors, regularised_symmetric
 from .proxies import proxy_indices
 from .scan import BlockScans
 
@@ -104,9 +104,10 @@ class Transitions:
 
     founders: int64[n] K_j, the founders of each of the batch's n input blocks.
     log_forward: for each fitted gap g = 1 .. G (index g - 1), for each block i = 0 .. n - 1 - g, the float64
-        matrix [K_i, K_{i+g}] of log P(founder v at block i + g | founder u at block i): the natural log of the
-        fitted probability. Rows sum to 1 in probability; every entry is finite (the uniform mixture keeps
-        probabilities positive). Keep float64 precision through the endpoint beam's score accumulation.
+        matrix [K_i, K_{i+g}] of log S(u, v), where S(u, v) = sqrt(P_fwd(v | u) * P_bwd(u | v)) is the
+        orientation-symmetric transition weight in (0, 1] (regularised_symmetric: reversing the chromosome
+        transposes each matrix; rows need not sum to 1). Every entry is finite because the uniform mixture
+        keeps weights strictly positive. Keep float64 precision through the endpoint beam's score accumulation.
     diagnostics: one plain convergence record per fitted gap, in gap order. The hierarchy persists these as
         linker_em search events; old records without the events have unmeasured convergence, not zero residual.
     """
@@ -202,54 +203,79 @@ def _block_scans(
 
 def _messages(scans, founders, log_forward, gap, workspace: LinkerWorkspace):
     """Forward scores S[i] (i < n - gap) and backward scores R[i] (i >= gap) of the gap's chains under the
-    current log transitions; terminal messages the M-step does not read are not computed. The two recursions
-    read only the fixed transitions and run concurrently on shares of the budget (one thread runs them in
-    order); concurrent scans re-read their share between rounds of lane blocks, so the recursion still running
-    takes up the threads of the one that finished."""
+    current log transitions; terminal messages the M-step does not read are not computed. Every residue-class
+    chain (min(gap, n - gap) forward and backward chains) reads only the fixed transitions and runs concurrently
+    on shares of the budget (one thread runs them in order); concurrent scans re-read their share between blocks
+    and rounds of lane blocks, so chains still running take up the threads of those that finished."""
     n = len(scans)
-    samples = scans[0].samples
+    chains = min(gap, n - gap)
 
-    def forward(child):
-        scores = [None] * n
-        for i in range(n - gap):
-            if i >= gap:
-                priors = propagate_pair_priors(scores[i - gap], np.ascontiguousarray(log_forward[i - gap]))
-            else:
-                # Normalised initial pair prior of each independent chain.
-                k = founders[i]
-                priors = np.full((samples, k * k), -2.0 * math.log(k))
-            scores[i] = scans[i].scan(priors, threads=child.lane_threads)
-        return scores
-
-    def backward(child):
-        scores = [None] * n
-        for i in range(n - 1, gap - 1, -1):
+    def forward_chain(residue: int, child: LinkerWorkspace):
+        out = []
+        prev = None
+        for i in range(residue, n - gap, gap):
             priors = None
-            if i < n - gap:
+            if prev is not None:
+                if child.lane_threads is not None:
+                    child.lane_threads()
+                priors = propagate_pair_priors(prev, np.ascontiguousarray(log_forward[i - gap]))
+            prev = scans[i].scan(priors, threads=child.lane_threads)
+            out.append((i, prev))
+        return out
+
+    def backward_chain(offset: int, child: LinkerWorkspace):
+        out = []
+        prev = None
+        for i in range(n - 1 - offset, gap - 1, -gap):
+            priors = None
+            if prev is not None:
+                if child.lane_threads is not None:
+                    child.lane_threads()
                 # The transpose for the contraction, NOT a reverse conditional.
-                priors = propagate_pair_priors(scores[i + gap], np.ascontiguousarray(log_forward[i].T))
-            scores[i] = scans[i].scan(priors, backward=True, threads=child.lane_threads)
-        return scores
+                priors = propagate_pair_priors(prev, np.ascontiguousarray(log_forward[i].T))
+            prev = scans[i].scan(priors, backward=True, threads=child.lane_threads)
+            out.append((i, prev))
+        return out
 
-    results = _run_tasks((forward, backward), workspace)
-    return results[0], results[1]
+    tasks = (
+        *(partial(forward_chain, r) for r in range(chains)),
+        *(partial(backward_chain, off) for off in range(chains)),
+    )
+    results = _run_tasks(tasks, workspace)
+    forward_scores = [None] * n
+    backward_scores = [None] * n
+    for chain_out in results[:chains]:
+        for i, score in chain_out:
+            forward_scores[i] = score
+    for chain_out in results[chains:]:
+        for i, score in chain_out:
+            backward_scores[i] = score
+    return forward_scores, backward_scores
 
 
-def _m_step(forward_scores, backward_scores, log_forward, gap, config):
+def _m_step(forward_scores, backward_scores, log_forward, gap, config, workspace: LinkerWorkspace | None = None):
     """Undamped regularised forward transitions from posterior homologue edge counts.
 
     This is the fixed-point map M(T). Damping belongs to the iteration, not its convergence residual.
+    Edges are independent and run concurrently through ``workspace.run_tasks`` when available, preserving
+    exact edge order ``0 .. n - 1 - gap``.
     """
     log_pseudo = math.log(config.pseudo_count)
-    forward = []
-    for i, log_t in enumerate(log_forward):
+    ws = LinkerWorkspace() if workspace is None else workspace
+
+    def edge_target(index: int, child: LinkerWorkspace) -> np.ndarray:
+        if child.lane_threads is not None:
+            child.lane_threads()
         log_counts = edge_log_counts(
-            np.ascontiguousarray(forward_scores[i]),
-            np.ascontiguousarray(backward_scores[i + gap]),
-            np.ascontiguousarray(log_t),
+            np.ascontiguousarray(forward_scores[index]),
+            np.ascontiguousarray(backward_scores[index + gap]),
+            np.ascontiguousarray(log_forward[index]),
         )
-        forward.append(regularised_rows(log_counts, log_pseudo, config.min_log_probability, config.uniform_mix))
-    return forward
+        return regularised_symmetric(log_counts, log_pseudo, config.min_log_probability, config.uniform_mix)
+
+    if len(log_forward) <= 1 or ws.run_tasks is None:
+        return [edge_target(i, ws) for i in range(len(log_forward))]
+    return list(_run_tasks(tuple(partial(edge_target, i) for i in range(len(log_forward))), ws))
 
 
 def _largest_change(old, new):
@@ -263,24 +289,19 @@ def _largest_change(old, new):
     return change
 
 
-def _fit_gap(scans, founders, gap, config: LinkerParameters, workspace: LinkerWorkspace, label=None):
-    """Fit one gap; return forward probabilities per edge and the actual returned-iterate residual.
-
-    Start from uniform transitions. At each iterate T, evaluate the regularised target M(T) once and stop
-    when max(abs(M(T) - T)) <= min_change, or after max_iterations updates. Otherwise apply
-    rate max(decay^iteration, minimum), which is 1 at the default decay of 1. Evaluating the final returned
-    iterate avoids reporting the residual at the previous iterate as convergence. Reverse summaries are not
-    parameters of this fixed-point problem.
-    label: the batch's census label; record the last two residual-minus-tolerance distances when enabled.
-    """
+def _fit_gap_with_history(scans, founders, gap, config: LinkerParameters, workspace: LinkerWorkspace):
+    """Fit one gap and return ``(forward, diagnostic, residual_tail)`` without touching external census sinks."""
     n = len(scans)
-    forward = [np.full((founders[i], founders[i + gap]), 1 / founders[i + gap]) for i in range(n - gap)]
+    forward = [
+        np.full((founders[i], founders[i + gap]), 1.0 / math.sqrt(founders[i] * founders[i + gap]))
+        for i in range(n - gap)
+    ]
     residual_history = []
     last_change = None
     for updates in range(config.max_iterations + 1):
         log_forward = [entrywise_log(table) for table in forward]
         forward_scores, backward_scores = _messages(scans, founders, log_forward, gap, workspace)
-        target = _m_step(forward_scores, backward_scores, log_forward, gap, config)
+        target = _m_step(forward_scores, backward_scores, log_forward, gap, config, workspace)
         residuals = [_largest_change((table,), (value,)) for table, value in zip(forward, target, strict=False)]
         residual = max(residuals, default=0.0)
         residual_history.append(residual)
@@ -293,13 +314,6 @@ def _fit_gap(scans, founders, gap, config: LinkerParameters, workspace: LinkerWo
         ]
         last_change = _largest_change(forward, new_forward)
         forward = new_forward
-    if label is not None and workspace.census is not None:
-        ties.census(
-            "assembly.linker_em_stop",
-            f"{label}/g{gap}",
-            [value - config.min_change for value in residual_history[-2:]],
-            sink=workspace.census,
-        )
     diagnostic = LinkerConvergence(
         gap=int(gap),
         iterations=updates,
@@ -314,6 +328,27 @@ def _fit_gap(scans, founders, gap, config: LinkerParameters, workspace: LinkerWo
         edge_residuals=tuple(residuals),
         residual_evaluations=len(residual_history),
     )
+    return forward, diagnostic, tuple(residual_history[-2:])
+
+
+def _fit_gap(scans, founders, gap, config: LinkerParameters, workspace: LinkerWorkspace, label=None):
+    """Fit one gap; return forward probabilities per edge and the actual returned-iterate residual.
+
+    Start from uniform transitions. At each iterate T, evaluate the regularised target M(T) once and stop
+    when max(abs(M(T) - T)) <= min_change, or after max_iterations updates. Otherwise apply
+    rate max(decay^iteration, minimum), which is 1 at the default decay of 1. Evaluating the final returned
+    iterate avoids reporting the residual at the previous iterate as convergence. Reverse summaries are not
+    parameters of this fixed-point problem.
+    label: the batch's census label; record the last two residual-minus-tolerance distances when enabled.
+    """
+    forward, diagnostic, tail = _fit_gap_with_history(scans, founders, gap, config, workspace)
+    if label is not None and workspace.census is not None:
+        ties.census(
+            "assembly.linker_em_stop",
+            f"{label}/g{gap}",
+            [value - config.min_change for value in tail],
+            sink=workspace.census,
+        )
     return forward, diagnostic
 
 
@@ -342,15 +377,24 @@ def fit_transitions(
         map(operation, range(n)) if workspace.map_tasks is None else workspace.map_tasks(operation, tuple(range(n)))
     )
     scans = tuple(_run_tasks(tuple(partial(_block_scans, data, genetic_map, config) for data in blocks), workspace))
-    fits = tuple(partial(_fit_gap, scans, founders, gap, config, label=label) for gap in range(1, last_gap + 1))
+    fits = tuple(partial(_fit_gap_with_history, scans, founders, gap, config) for gap in range(1, last_gap + 1))
     fitted = _run_tasks(fits, workspace)
+    # Emit gap census records deterministically in ascending gap order after concurrent fits complete.
+    if label is not None and workspace.census is not None:
+        for gap, (_, _, tail) in enumerate(fitted, start=1):
+            ties.census(
+                "assembly.linker_em_stop",
+                f"{label}/g{gap}",
+                [value - config.min_change for value in tail],
+                sink=workspace.census,
+            )
     return Transitions(
         founders=np.asarray(founders, dtype=np.int64),
         log_forward=tuple(
             tuple(np.ascontiguousarray(entrywise_log(table), dtype=np.float64) for table in forward)
-            for forward, diagnostic in fitted
+            for forward, diagnostic, _ in fitted
         ),
-        diagnostics=tuple(diagnostic for forward, diagnostic in fitted),
+        diagnostics=tuple(diagnostic for forward, diagnostic, _ in fitted),
     )
 
 

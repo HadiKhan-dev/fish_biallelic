@@ -152,40 +152,32 @@ RULES = ("r1", "r2", "r3", "r4", "r5")
 QUALITY_RULES = RULES[:4]
 
 
+_F64_C1 = types.Array(types.float64, 1, "C", readonly=False)
+_F64_C2 = types.Array(types.float64, 2, "C", readonly=False)
+_I32_C1 = types.Array(types.int32, 1, "C", readonly=False)
+_I64_C1 = types.Array(types.int64, 1, "C", readonly=False)
+_BOOL_C1 = types.Array(types.boolean, 1, "C", readonly=False)
+
+
 @kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.float64,
-            types.float64,
-            types.int64,
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-        ),
-    ),
+    overloads=((_F64_C1, _F64_C1, types.float64, types.float64, types.int64, _F64_C1, _F64_C2, _F64_C1),),
     cache=True,
     nogil=True,
 )
-def _site_genotype_fit(a, n, eps, h, iters, f, ll):
-    """EM over one site's free genotype frequencies (no Hardy-Weinberg).
-
-    alt reads ~ Binomial(depth, p_g), p = (eps, h, 1 - eps). Returns the expected wrong-allele
-    reads and depth in homozygotes and the expected ALT reads and depth in heterozygotes from the
-    last E-step; f holds the updated frequencies.
-    """
+def _site_genotype_fit_into(a, n, eps, h, iters, f, ll, maximum):
+    """EM over one site's free genotype frequencies using caller-hoisted scratch buffers (zero per-site allocs)."""
     S = len(n)
     le, l1e = (math.log(eps), math.log(1.0 - eps))
     lh, l1h = (math.log(h), math.log(1.0 - h))
     for s in range(S):
-        ll[s, 0] = a[s] * le + (n[s] - a[s]) * l1e
-        ll[s, 1] = a[s] * lh + (n[s] - a[s]) * l1h
-        ll[s, 2] = a[s] * l1e + (n[s] - a[s]) * le
-    maximum = np.empty(S)
-    for s in range(S):
-        maximum[s] = max(ll[s, 0], ll[s, 1], ll[s, 2])
-        for g in range(3):
-            ll[s, g] = math.exp(ll[s, g] - maximum[s])
+        ll0 = a[s] * le + (n[s] - a[s]) * l1e
+        ll1 = a[s] * lh + (n[s] - a[s]) * l1h
+        ll2 = a[s] * l1e + (n[s] - a[s]) * le
+        m = max(ll0, ll1, ll2)
+        maximum[s] = m
+        ll[s, 0] = math.exp(ll0 - m)
+        ll[s, 1] = math.exp(ll1 - m)
+        ll[s, 2] = math.exp(ll2 - m)
     f[0] = f[1] = f[2] = 1.0 / 3.0
     old = SITE_EM_INITIAL_LOG_LIKELIHOOD
     wrong = 0.0
@@ -233,38 +225,33 @@ def _site_genotype_fit(a, n, eps, h, iters, f, ll):
 
 
 @kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.float64,
-            types.float64,
-            types.Array(types.float64, 2, "C", readonly=False),
-        ),
-    ),
+    overloads=((_F64_C1, _F64_C1, types.float64, types.float64, types.int64, _F64_C1, _F64_C2),),
     cache=True,
     nogil=True,
 )
-def _leakage_terms(n, f, eps, h, binomial=None):
-    """the expectation of a site's homozygote wrong-read statistic W under a clean site with error
-    rate e, E[W] = lam + kap e, exact to first order in e. W weights each cell's reads by the classification's
-    posteriors, w(a, d) = p0 a + p2 (d - a). A heterozygote's reads ~ Bin(d, h), so heterozygotes add
-    f1 sum_a Bin(a; d, h) w(a, d) whatever e; an error-free homozygote adds w(0, d) (hom-ref) or w(d, d) (hom-alt),
-    its own reads weighted by the posterior of the other homozygote (not small at depth 1-2); each error read
-    (probability d e to first order) moves a homozygote from w(0, d) to w(1, d) (hom-ref) or from w(d, d) to
-    w(d - 1, d) (hom-alt). So lam = sum over cells of f1 H(d) + f0 w(0, d) + f2 w(d, d) and
-    kap = sum over cells of d (f0 (w(1, d) - w(0, d)) + f2 (w(d - 1, d) - w(d, d))). Same read model as the
-    classification (eps, h) and the site's fitted frequencies f; cells cached by depth."""
+def _site_genotype_fit(a, n, eps, h, iters, f, ll):
+    """EM over one site's free genotype frequencies (no Hardy-Weinberg).
+
+    alt reads ~ Binomial(depth, p_g), p = (eps, h, 1 - eps). Returns the expected wrong-allele
+    reads and depth in homozygotes and the expected ALT reads and depth in heterozygotes from the
+    last E-step; f holds the updated frequencies.
+    """
+    maximum = np.empty(len(n), np.float64)
+    return _site_genotype_fit_into(a, n, eps, h, iters, f, ll, maximum)
+
+
+@kernel(
+    overloads=((_F64_C1, _F64_C1, types.float64, types.float64, _F64_C2, _F64_C1, _F64_C1),),
+    cache=True,
+    nogil=True,
+)
+def _leakage_terms_into(n, f, eps, h, binomial, leak, slope):
+    """Evaluate site leakage terms into caller-hoisted ``leak`` (pre-filled < 0 up to dmax) and ``slope`` buffers."""
     S = len(n)
-    dmax = 0
-    for s in range(S):
-        if n[s] > dmax:
-            dmax = int(n[s])
-    leak = np.full(dmax + 1, -1.0)
-    slope = np.zeros(dmax + 1)
     le, l1e = (math.log(eps), math.log(1.0 - eps))
     lh, l1h = (math.log(h), math.log(1.0 - h))
     lf0, lf1, lf2 = (math.log(f[0]), math.log(f[1]), math.log(f[2]))
+    b_len = len(binomial)
     lam = 0.0
     kap = 0.0
     for s in range(S):
@@ -286,7 +273,7 @@ def _leakage_terms(n, f, eps, h, binomial=None):
                 w = (e0 * a + e2 * (d - a)) / (e0 + e1 + e2)
                 probability = (
                     binomial[d, a]
-                    if binomial is not None and d < len(binomial)
+                    if d < b_len
                     else math.exp(lgd - math.lgamma(a + 1.0) - math.lgamma(d - a + 1.0) + a * lh + (d - a) * l1h)
                 )
                 het += probability * w
@@ -305,6 +292,33 @@ def _leakage_terms(n, f, eps, h, binomial=None):
     return (lam, kap)
 
 
+@kernel(
+    overloads=((_F64_C1, _F64_C1, types.float64, types.float64, _F64_C2),),
+    cache=True,
+    nogil=True,
+)
+def _leakage_terms(n, f, eps, h, binomial=None):
+    """the expectation of a site's homozygote wrong-read statistic W under a clean site with error
+    rate e, E[W] = lam + kap e, exact to first order in e. W weights each cell's reads by the classification's
+    posteriors, w(a, d) = p0 a + p2 (d - a). A heterozygote's reads ~ Bin(d, h), so heterozygotes add
+    f1 sum_a Bin(a; d, h) w(a, d) whatever e; an error-free homozygote adds w(0, d) (hom-ref) or w(d, d) (hom-alt),
+    its own reads weighted by the posterior of the other homozygote (not small at depth 1-2); each error read
+    (probability d e to first order) moves a homozygote from w(0, d) to w(1, d) (hom-ref) or from w(d, d) to
+    w(d - 1, d) (hom-alt). So lam = sum over cells of f1 H(d) + f0 w(0, d) + f2 w(d, d) and
+    kap = sum over cells of d (f0 (w(1, d) - w(0, d)) + f2 (w(d - 1, d) - w(d, d))). Same read model as the
+    classification (eps, h) and the site's fitted frequencies f; cells cached by depth."""
+    S = len(n)
+    dmax = 0
+    for s in range(S):
+        if n[s] > dmax:
+            dmax = int(n[s])
+    leak = np.full(dmax + 1, -1.0)
+    slope = np.zeros(dmax + 1)
+    if binomial is None:
+        return _leakage_terms_into(n, f, eps, h, np.empty((0, 0), np.float64), leak, slope)
+    return _leakage_terms_into(n, f, eps, h, binomial, leak, slope)
+
+
 @kernel(overloads=((types.float64,),), cache=True, nogil=True)
 def _depth_binomial(h):
     """Read-model terms shared by every site's leakage calculation. Deeper cells use direct evaluation of the read-model terms."""
@@ -319,73 +333,246 @@ def _depth_binomial(h):
 
 
 @kernel(
-    overloads=(
+    overloads=tuple(
         (
-            types.Array(types.int32, 3, "C", readonly=True),
-            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.int32, 3, "C", readonly=readonly),
+            _I64_C1,
             types.float64,
             types.float64,
             types.int64,
             types.int64,
             types.int64,
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int32, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-        ),
+            _F64_C2,
+            _F64_C1,
+            _F64_C1,
+            _F64_C1,
+            _F64_C1,
+            _I32_C1,
+            _F64_C1,
+            _F64_C1,
+            _F64_C2,
+            types.boolean,
+            types.boolean,
+            _F64_C1,
+        )
+        for readonly in (True, False)
     ),
     cache=True,
     nogil=True,
 )
 def _genotype_counts_into(
-    counts, samples, eps, h, iters, start, stop, frequencies, wrong, homn, heta, hetn, covered, leak, slope, binomial
+    counts,
+    samples,
+    eps,
+    h,
+    iters,
+    start,
+    stop,
+    frequencies,
+    wrong,
+    homn,
+    heta,
+    hetn,
+    covered,
+    leak,
+    slope,
+    binomial,
+    alleles_reversed,
+    compute_leakage,
+    total_depth,
 ):
     S = len(samples)
+    alt_index = 0 if alleles_reversed else 1
+    write_depth = len(total_depth) == len(covered)
+    a = np.empty(S, np.float64)
+    n = np.empty(S, np.float64)
+    f = np.empty(3, np.float64)
+    ll = np.empty((S, 3), np.float64)
+    maximum = np.empty(S, np.float64)
+    buf_cap = 256
+    leak_buf = np.empty(buf_cap, np.float64)
+    slope_buf = np.empty(buf_cap, np.float64)
     for i in range(start, stop):
-        a = np.empty(S)
-        n = np.empty(S)
         c = 0
+        dmax = 0
+        dsum = 0.0
         for j in range(S):
             sample = samples[j]
-            a[j] = counts[sample, i, 1]
-            n[j] = np.int32(counts[sample, i, 0] + counts[sample, i, 1])
-            if n[j] > 0:
+            ref_v = counts[sample, i, 0]
+            alt_v = counts[sample, i, 1]
+            a[j] = ref_v if alt_index == 0 else alt_v
+            d_i = np.int32(ref_v + alt_v)
+            n[j] = d_i
+            if d_i > 0:
                 c += 1
+                dsum += d_i
+                if d_i > dmax:
+                    dmax = int(d_i)
+        if write_depth:
+            total_depth[i] = dsum
         covered[i] = c
         if c == 0:
             frequencies[i, 0] = 1.0
             continue
-        f = np.zeros(3)
-        ll = np.zeros((S, 3))
-        w, hn, ha, hh = _site_genotype_fit(a, n, eps, h, iters, f, ll)
-        wrong[i] = w
-        homn[i] = hn
-        heta[i] = ha
-        hetn[i] = hh
-        leak[i], slope[i] = _leakage_terms(n, f, eps, h, binomial)
+        w, hn, ha, hh = _site_genotype_fit_into(a, n, eps, h, iters, f, ll, maximum)
         frequencies[i, 0] = f[0]
         frequencies[i, 1] = f[1]
         frequencies[i, 2] = f[2]
+        if compute_leakage:
+            wrong[i] = w
+            homn[i] = hn
+            heta[i] = ha
+            hetn[i] = hh
+            if dmax + 1 > buf_cap:
+                buf_cap = max(dmax + 1, buf_cap * 2)
+                leak_buf = np.empty(buf_cap, np.float64)
+                slope_buf = np.empty(buf_cap, np.float64)
+            for d in range(dmax + 1):
+                leak_buf[d] = -1.0
+            leak[i], slope[i] = _leakage_terms_into(n, f, eps, h, binomial, leak_buf, slope_buf)
 
 
-def _genotype_expectations_counts(counts, samples, eps, h, iters, team: ThreadSource = 1, *, map_work=map):
+@kernel(
+    overloads=tuple(
+        (types.Array(types.int32, 3, "C", readonly=readonly), _BOOL_C1) for readonly in (True, False)
+    ),
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def _reference_depth_sum(counts, reference):
+    """Per-sample depth sums over reference sites directly from int32[S, L, 2] counts (zero tile allocs)."""
+    n_samples, n_sites = counts.shape[:2]
+    out = np.zeros(n_samples, dtype=np.float64)
+    for s in prange(n_samples):
+        acc = 0.0
+        for i in range(n_sites):
+            if reference[i]:
+                acc += np.float64(np.int64(counts[s, i, 0]) + np.int64(counts[s, i, 1]))
+        out[s] = acc
+    return out
+
+
+@kernel(
+    overloads=tuple(
+        (
+            types.Array(types.int32, 3, "C", readonly=readonly),
+            _F64_C1,
+            _F64_C1,
+            types.float64,
+            types.float64,
+        )
+        for readonly in (True, False)
+    ),
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def _site_dispersion_index(counts, total_depth, mean_depth, mean_sum, floor):
+    """Per-site depth heterogeneity index X[i] directly from int32[S, L, 2] counts in L1-tiled site blocks."""
+    n_samples, n_sites = counts.shape[:2]
+    out = np.empty(n_sites, dtype=np.float64)
+    tile_size = 1024
+    n_tiles = (n_sites + tile_size - 1) // tile_size
+    inv_df = 1.0 / np.float64(n_samples - 1)
+    for tile in prange(n_tiles):
+        lo = tile * tile_size
+        hi = min(n_sites, lo + tile_size)
+        width = hi - lo
+        acc = np.zeros(width, dtype=np.float64)
+        for s in range(n_samples):
+            ms = mean_depth[s]
+            for j in range(width):
+                i = lo + j
+                d = np.float64(np.int64(counts[s, i, 0]) + np.int64(counts[s, i, 1]))
+                exp_d = (total_depth[i] / mean_sum) * ms
+                diff = d - exp_d
+                denom = exp_d if exp_d > floor else floor
+                acc[j] += (diff * diff) / denom
+        for j in range(width):
+            out[lo + j] = acc[j] * inv_df
+    return out
+
+
+@kernel(
+    overloads=tuple(
+        (types.Array(types.int32, 3, "C", readonly=readonly), _I64_C1) for readonly in (True, False)
+    ),
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def _passing_depths(counts, keep_indices):
+    """Build C-contiguous int64[S, len(keep_indices)] depths directly on passing sites (no full-contig temp)."""
+    n_samples = counts.shape[0]
+    m = len(keep_indices)
+    out = np.empty((n_samples, m), dtype=np.int64)
+    for s in prange(n_samples):
+        for j in range(m):
+            i = keep_indices[j]
+            out[s, j] = np.int64(counts[s, i, 0]) + np.int64(counts[s, i, 1])
+    return out
+
+
+@kernel(
+    overloads=tuple(
+        (types.Array(types.int32, 3, "C", readonly=readonly),) for readonly in (True, False)
+    ),
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def _all_depths(counts):
+    """Build C-contiguous int64[S, L] depths directly from int32[S, L, 2] counts in parallel."""
+    n_samples, n_sites = counts.shape[:2]
+    out = np.empty((n_samples, n_sites), dtype=np.int64)
+    for s in prange(n_samples):
+        for i in range(n_sites):
+            out[s, i] = np.int64(counts[s, i, 0]) + np.int64(counts[s, i, 1])
+    return out
+
+
+def _genotype_expectations_counts(
+    counts,
+    samples,
+    eps,
+    h,
+    iters,
+    team: ThreadSource = 1,
+    *,
+    map_work=map,
+    alleles_reversed: bool = False,
+    compute_leakage: bool = True,
+    total_depth: np.ndarray | None = None,
+):
     """Direct-count chunks with disjoint output slices, evaluated by the caller's ordered map."""
+    counts = np.ascontiguousarray(counts, dtype=np.int32)
+    samples = np.ascontiguousarray(samples, dtype=np.int64)
     L = counts.shape[1]
-    values = (
-        np.zeros((L, 3)),
-        np.zeros(L),
-        np.zeros(L),
-        np.zeros(L),
-        np.zeros(L),
-        np.zeros(L, np.int32),
-        np.zeros(L),
-        np.zeros(L),
-    )
+    empty = np.empty(0, dtype=np.float64)
+    if compute_leakage:
+        values = (
+            np.zeros((L, 3)),
+            np.zeros(L),
+            np.zeros(L),
+            np.zeros(L),
+            np.zeros(L),
+            np.zeros(L, np.int32),
+            np.zeros(L),
+            np.zeros(L),
+        )
+    else:
+        values = (
+            np.zeros((L, 3)),
+            empty,
+            empty,
+            empty,
+            empty,
+            np.zeros(L, np.int32),
+            empty,
+            empty,
+        )
+    depth_out = empty if total_depth is None else total_depth
     if L == 0:
         return values
     capacity = _tile_sites(counts.shape[0])
@@ -393,11 +580,13 @@ def _genotype_expectations_counts(counts, samples, eps, h, iters, team: ThreadSo
     span = max(1, (L + tasks - 1) // tasks)
     chunks = [(start, min(start + span, L)) for start in range(0, L, span)]
     chunks.sort(key=lambda bounds: bounds[1] - bounds[0], reverse=True)
-    binomial = _depth_binomial(h)
-    _genotype_counts_into(counts, samples, eps, h, iters, 0, 0, *values, binomial)
+    binomial = _depth_binomial(h) if compute_leakage else np.empty((0, 0), dtype=np.float64)
+    rev_flag = bool(alleles_reversed)
+    leak_flag = bool(compute_leakage)
+    _genotype_counts_into(counts, samples, eps, h, iters, 0, 0, *values, binomial, rev_flag, leak_flag, depth_out)
 
     def work(bounds):
-        _genotype_counts_into(counts, samples, eps, h, iters, *bounds, *values, binomial)
+        _genotype_counts_into(counts, samples, eps, h, iters, *bounds, *values, binomial, rev_flag, leak_flag, depth_out)
 
     list(map_work(work, chunks))
     return values
@@ -1192,34 +1381,36 @@ def _tile_sites(n_samples):
     return max(1, min(_MAXIMUM_TILE_SITES, _SITE_TILE_CELLS // max(1, n_samples)))
 
 
-def _count_tile(counts, start, stop, selected=None):
+def _count_tile(counts, start, stop, selected=None, *, alleles_reversed: bool = False):
     counts = counts[:, start:stop, :]
     if selected is not None:
         counts = counts[selected]
-    alt = np.ascontiguousarray(counts[:, :, 1].T, dtype=np.int32)
+    alt_index = 0 if alleles_reversed else 1
+    alt = np.ascontiguousarray(counts[:, :, alt_index].T, dtype=np.int32)
     dep = np.ascontiguousarray((counts[:, :, 0] + counts[:, :, 1]).T)
     return (alt, dep)
 
 
-def _quality_flags(n_sites, n_samples, read_tile, config, *, team, map_work=map, counts=None, reverse=False):
-    """Evaluate site-filter rules with O(sites) summaries and bounded dense tiles."""
+def _quality_flags(
+    n_sites, n_samples, read_tile, config, *, team, map_work=map, counts=None, reverse=False, alleles_reversed=False
+):
+    """Evaluate site-filter rules with O(sites) summaries and direct int32 count scans."""
+    del read_tile
     L, S = (n_sites, n_samples)
-    tile = _tile_sites(S)
-    D = np.empty(L)
+    counts_c = np.ascontiguousarray(counts, dtype=np.int32)
+    D = np.empty(L, dtype=np.float64)
     F, W, N, A, H, covered, LK, SL = _genotype_expectations_counts(
-        counts,
+        counts_c,
         np.arange(S),
         config.classification_error,
         config.classification_heterozygote_alt,
         _SITE_EM_ITERATIONS,
         team=team,
         map_work=map_work,
+        alleles_reversed=alleles_reversed,
+        compute_leakage=True,
+        total_depth=D,
     )
-    for start in range(0, L, tile):
-        stop = min(start + tile, L)
-        alt, dep = read_tile(start, stop)
-        D[start:stop] = dep.sum(axis=1, dtype=np.float64)
-    del alt, dep
     parameters = dict(records=int(L), samples=int(S), snp=int(L))
     counter = ties.TieCounter()
     core = _peak_core(D, config.histogram_smoothing_bins, integer=True, reverse=reverse)
@@ -1227,21 +1418,15 @@ def _quality_flags(n_sites, n_samples, read_tile, config, *, team, map_work=map,
     lo, hi = _bounds(core, config.core_posterior_level)
     r1 = (D < lo) | (D > hi)
     parameters["depth"] = dict(_core_record(core), low=lo, high=hi, poisson_sd=float(np.sqrt(core["mode"])))
-    reference = ~r1
-    depth_sum = np.zeros(S)
-    for start in range(0, L, tile):
-        stop = min(start + tile, L)
-        alt, dep = read_tile(start, stop)
-        depth_sum += dep[reference[start:stop]].sum(axis=0, dtype=np.float64)
-    mean_depth = depth_sum / reference.sum()
-    X = np.empty(L)
-    for start in range(0, L, tile):
-        stop = min(start + tile, L)
-        alt, dep = read_tile(start, stop)
-        depth = dep.astype(np.float64)
-        expected = np.outer(D[start:stop] / mean_depth.sum(), mean_depth)
-        X[start:stop] = ((depth - expected) ** 2 / np.maximum(expected, DEPTH_MEAN_FLOOR)).sum(1) / (S - 1)
-    del alt, dep, depth, expected
+    reference = np.require(~r1, dtype=np.bool_, requirements=("C", "W"))
+    ref_count = int(reference.sum())
+    depth_sum = _reference_depth_sum(counts_c, reference)
+    mean_depth = np.require(depth_sum / ref_count if ref_count > 0 else np.full(S, np.nan), dtype=np.float64, requirements=("C", "W"))
+    mean_sum = float(mean_depth.sum())
+    if S <= 1 or not (mean_sum > 0.0 and np.isfinite(mean_sum)):
+        X = np.full(L, np.nan, dtype=np.float64)
+    else:
+        X = _site_dispersion_index(counts_c, D, mean_depth, mean_sum, float(DEPTH_MEAN_FLOOR))
     dispersed = reference & (X > 0)
     if dispersed.any():
         core = _peak_core(np.log(X[dispersed]), config.histogram_smoothing_bins, reverse=reverse)
@@ -1339,11 +1524,14 @@ def _fitted_quality(values, *, reflect_balance=False) -> SiteQualityFit:
 
 def _sharing(counts, positions, passing, contig) -> ReadSharing:
     """Fit the published curve and its QC working tail on the final r1–r4 evidence axis."""
-    depth = np.asarray(counts).sum(axis=2, dtype=np.int64)
+    counts_c = np.ascontiguousarray(counts, dtype=np.int32)
     positions = np.asarray(positions, dtype=np.int64)
     if passing is not None and not passing.all():
-        depth = np.ascontiguousarray(depth[:, passing])
-        positions = positions[passing]
+        keep_indices = np.require(np.flatnonzero(passing), dtype=np.int64, requirements=("C", "W"))
+        depth = _passing_depths(counts_c, keep_indices)
+        positions = positions[keep_indices]
+    else:
+        depth = _all_depths(counts_c)
     return apply_tail(read_sharing(depth, positions, contig), depth, positions)
 
 
@@ -1382,26 +1570,28 @@ def filter_sites(
         ), None, _sharing(counts, positions, None, contig)
     # Fit the r3/r4 inputs and sample QC in one coding so the same physical read totals,
     # mixture starts and arithmetic order determine flags, ties and reported carriers after a swap.
+    # Keep ``counts`` C-contiguous for the Numba kernels (read index 0 vs 1 via alleles_reversed).
     if search_alleles_reversed:
-        counts = counts[..., ::-1]
         config = replace(config, classification_heterozygote_alt=1.0 - config.classification_heterozygote_alt)
     flags, parameters = _quality_flags(
         n_sites,
         counts.shape[0],
-        lambda start, stop: _count_tile(counts, start, stop),
+        lambda start, stop: _count_tile(counts, start, stop, alleles_reversed=search_alleles_reversed),
         config,
         team=team,
         map_work=map_work,
         counts=counts,
         reverse=reverse,
+        alleles_reversed=search_alleles_reversed,
     )
     samples = None
     passing = ~np.any([flags[rule] for rule in QUALITY_RULES], axis=0)
     sharing = _sharing(counts, positions, passing, contig)
     if sample_config.enabled:
         interval, why = sample_quality.balance_support(parameters["balance"])
+        qc_counts = counts[..., ::-1] if search_alleles_reversed else counts
         samples = sample_quality.assess_counts(
-            counts,
+            qc_counts,
             positions,
             passing,
             parameters["balance"]["h0"],
@@ -1423,6 +1613,8 @@ def filter_sites(
                 _SITE_EM_ITERATIONS,
                 team=team,
                 map_work=map_work,
+                alleles_reversed=search_alleles_reversed,
+                compute_leakage=False,
             )
             flags["r5"] = covered * (1 - F.max(1)) < config.minimum_expected_carriers
     if search_alleles_reversed and samples is not None:

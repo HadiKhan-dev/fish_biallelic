@@ -38,9 +38,6 @@ These are algebraic factors, not measured operation counts or timings. See [cost
 | outputs / [OU19](../methods/export.md#ou19) | Ties and ambiguity report | typed projection after the science, no feedback. |
 | outputs / [OU22](../methods/simulation.md#ou22) | Synthetic example generator | seeded onboarding generator outside production inference. |
 | painting-refit / [PR14](../methods/painting.md#pr14) | Decoder execution: memory-granted sample batches and the packed-emission cache | kept as execution organisation (every sample and bin is processed); batch sizing does not select scientific work. |
-| pedigree-decision / [PD07](../methods/pedigree.md#pd07) | Junction-density order probability (graph visit order, role probability) | a scientific rule (graph visit order decides conflicting cycles); any change needs its own review. |
-| pedigree-decision / [PD26](../methods/pedigree.md#pd26) | Relative-proxy contrasts | report-only contrasts; no parent, count or release decision reads them. |
-| pedigree-scoring / [PS13](../methods/pedigree.md#ps13) | Robust screen utilities and search diagnostics | screen utilities and diagnostics feed search_diagnostics only; no panel membership or call reads them. |
 | phase-recombination / [FP22](../methods/phase.md#fp22) | Storage routes and release scheduling (resident/windowed, serial/pooled, spool, mapped outputs) | both storage and both execution routes kept; release scheduling is explicit. |
 | phase-recombination / [FP24](../methods/phase.md#fp24) | Diagnostics and summary fields (coverage; no always-zero frames) | diagnostics also supply recombination's convergence report without deciding events. |
 | phase-recombination / [FP25](../methods/phase.md#fp25) | Full-objective enumeration and threshold reference checks | The model evaluates the full objective for ascent history and uses local row differences for proposals. |

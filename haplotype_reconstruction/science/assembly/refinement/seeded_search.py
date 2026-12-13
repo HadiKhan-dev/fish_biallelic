@@ -18,6 +18,7 @@ content order. The ordinary recurrence in proposals.path_value rescores it.
 from __future__ import annotations
 
 import numpy as np
+from numba import types
 
 from haplotype_reconstruction.core.kernels import kernel
 
@@ -25,37 +26,64 @@ from .emissions import pair_index
 from .overloads import overloads_for
 from .parameters import INTERVAL_SEED_STARTS, LOCAL_ITERATIONS, RELEVANCE_MARGIN, SEED_STARTS
 
+_B = types.boolean
+_F = types.literal(False)
+_I64 = types.int64
+_F64 = types.float64
+_I64_1 = types.Array(_I64, 1, "C", readonly=False)
+_I64_2 = types.Array(_I64, 2, "C", readonly=False)
+_F64_2 = types.Array(_F64, 2, "C", readonly=False)
+_F64_3 = types.Array(_F64, 3, "C", readonly=False)
+_F64_3_RO = types.Array(_F64, 3, "C", readonly=True)
+_F64_4 = types.Array(_F64, 4, "C", readonly=False)
+_LST_F64_3 = types.ListType(_F64_3)
+_LST_F64_3_RO = types.ListType(_F64_3_RO)
+
 
 @kernel(overloads=overloads_for(__name__, "prepare"), cache=True, nogil=True)
 def prepare(emissions, cols, cands, offsets, focal, first, second, fz, bg):
-    """Gather focal/background emissions and bin-to-unit indices. O(N B (Q+R K))."""
+    """Gather focal/background emissions and bin-to-unit indices in cache-friendly sample-outer order.
+    O(N B (Q+R K))."""
     n = emissions[0].shape[0]
     k = len(fz)
+    nb = len(bg)
     w = len(emissions)
     bins = np.zeros(w + 1, np.int64)
     rmax = 0
     for u in range(w):
         bins[u + 1] = bins[u] + emissions[u].shape[2]
         rmax = max(rmax, offsets[u + 1] - offsets[u])
-    focal_emissions = np.empty((n, bins[-1], rmax, k))
-    background_emissions = np.empty((n, bins[-1], len(bg)))
-    unit = np.empty(bins[-1], np.int64)
+    total_bins = bins[w]
+    focal_emissions = np.empty((n, total_bins, rmax, k))
+    background_emissions = np.empty((n, total_bins, nb))
+    unit = np.empty(total_bins, np.int64)
+    bg_pair = np.empty(nb, np.int64)
+    focal_pair = np.empty((rmax, k), np.int64)
     for u in range(w):
         e = emissions[u]
-        for t in range(e.shape[2]):
-            bn = bins[u] + t
-            unit[bn] = u
-            for j in range(len(bg)):
-                z = bg[j]
-                a, b = cols[u, first[z]], cols[u, second[z]]
-                for s in range(n):
-                    background_emissions[s, bn, j] = e[s, pair_index(a, b), t]
-            for i in range(offsets[u], offsets[u + 1]):
-                row = cands[i]
-                for c in range(k):
-                    other = row if c == focal else cols[u, c]
-                    for s in range(n):
-                        focal_emissions[s, bn, row, c] = e[s, pair_index(row, other), t]
+        bu = e.shape[2]
+        b0 = bins[u]
+        for t in range(bu):
+            unit[b0 + t] = u
+        for j in range(nb):
+            z = bg[j]
+            bg_pair[j] = pair_index(cols[u, first[z]], cols[u, second[z]])
+        o0 = offsets[u]
+        rows_u = offsets[u + 1] - o0
+        for ri in range(rows_u):
+            row = cands[o0 + ri]
+            for c in range(k):
+                other = row if c == focal else cols[u, c]
+                focal_pair[ri, c] = pair_index(row, other)
+        for s in range(n):
+            for t in range(bu):
+                bn = b0 + t
+                for j in range(nb):
+                    background_emissions[s, bn, j] = e[s, bg_pair[j], t]
+                for ri in range(rows_u):
+                    row = cands[o0 + ri]
+                    for c in range(k):
+                        focal_emissions[s, bn, row, c] = e[s, focal_pair[ri, c], t]
     return focal_emissions, background_emissions, unit, bins
 
 
@@ -364,28 +392,114 @@ def before(a, b, incumbent, reverse):
     return False
 
 
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _row_before(paths, ia, ib, incumbent, reverse):
+    """before(paths[ia], paths[ib], incumbent, reverse) without 1D slice overhead."""
+    w = paths.shape[1]
+    for u in range(w):
+        va = paths[ia, u]
+        vb = paths[ib, u]
+        if va == vb:
+            continue
+        inc = incumbent[u]
+        if va == inc:
+            return True
+        if vb == inc:
+            return False
+        return va > vb if reverse else va < vb
+    return False
+
+
 @kernel(overloads=overloads_for(__name__, "unique"), cache=True, nogil=True)
 def unique(paths, count, incumbent, reverse):
-    """Sort paths by canonical order and remove duplicates. O(P^2 W)."""
-    order = np.arange(count)
-    for i in range(1, count):
-        x = order[i]
-        j = i
-        while j and before(paths[x], paths[order[j - 1]], incumbent, reverse):
-            order[j] = order[j - 1]
-            j -= 1
-        order[j] = x
-    out = np.empty_like(paths)
-    length = 0
-    for i in order:
-        same = length > 0
-        if same:
-            for u in range(paths.shape[1]):
-                same = same and paths[i, u] == out[length - 1, u]
-        if not same:
-            out[length] = paths[i]
-            length += 1
-    return out[:length].copy()
+    """Deduplicate paths in O(P W) via open-addressing hash and sort unique rows in O(U W log U)."""
+    width = paths.shape[1]
+    if count <= 0:
+        return np.empty((0, width), np.int64)
+    if count == 1:
+        out1 = np.empty((1, width), np.int64)
+        for u in range(width):
+            out1[0, u] = paths[0, u]
+        return out1
+    cap = 4
+    target = 2 * count
+    while cap < target:
+        cap <<= 1
+    mask = np.uint64(cap - 1)
+    slots = np.full(cap, -1, np.int64)
+    uniq = np.empty(count, np.int64)
+    u_count = 0
+    for i in range(count):
+        h = np.uint64(0x9E3779B97F4A7C15)
+        for u in range(width):
+            x = np.uint64(paths[i, u]) + np.uint64(0x9E3779B97F4A7C15)
+            x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+            x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+            h = (h ^ x) * np.uint64(0x9E3779B97F4A7C15)
+            h ^= h >> np.uint64(31)
+        slot = np.int64(h & mask)
+        found = False
+        while True:
+            existing = slots[slot]
+            if existing == -1:
+                break
+            same = True
+            for u in range(width):
+                if paths[existing, u] != paths[i, u]:
+                    same = False
+                    break
+            if same:
+                found = True
+                break
+            slot = (slot + 1) & (cap - 1)
+        if not found:
+            slots[slot] = i
+            uniq[u_count] = i
+            u_count += 1
+    if u_count > 1:
+        src = uniq[:u_count]
+        dst = np.empty(u_count, np.int64)
+        run = 1
+        while run < u_count:
+            left = 0
+            while left < u_count:
+                mid = left + run
+                if mid > u_count:
+                    mid = u_count
+                right = mid + run
+                if right > u_count:
+                    right = u_count
+                li = left
+                ri = mid
+                wi = left
+                while li < mid and ri < right:
+                    if _row_before(paths, src[ri], src[li], incumbent, reverse):
+                        dst[wi] = src[ri]
+                        ri += 1
+                    else:
+                        dst[wi] = src[li]
+                        li += 1
+                    wi += 1
+                while li < mid:
+                    dst[wi] = src[li]
+                    li += 1
+                    wi += 1
+                while ri < right:
+                    dst[wi] = src[ri]
+                    ri += 1
+                    wi += 1
+                left = right
+            tmp = src
+            src = dst
+            dst = tmp
+            run <<= 1
+        uniq = src
+    out = np.empty((u_count, width), np.int64)
+    for k in range(u_count):
+        idx = uniq[k]
+        for u in range(width):
+            out[k, u] = paths[idx, u]
+    return out
 
 
 @kernel(overloads=overloads_for(__name__, "background_values"), cache=True, nogil=True)
@@ -472,10 +586,29 @@ def best_starts(paths, scores, count, incumbent, reverse, tol):
     return out
 
 
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _seed_before_from(seeds, ia, ib, a, incumbent):
+    """Incumbent-first lexicographic order on units [a, width) for prefix-trie grouping."""
+    w = seeds.shape[1]
+    for u in range(a, w):
+        va = seeds[ia, u]
+        vb = seeds[ib, u]
+        if va == vb:
+            continue
+        inc = incumbent[u]
+        if va == inc:
+            return True
+        if vb == inc:
+            return False
+        return va < vb
+    return False
+
+
 @kernel(overloads=overloads_for(__name__, "interval_scores"), cache=True, nogil=True)
 def interval_scores(focal_emissions, unit, bins, seeds, incumbent, ctx, penalty):
-    """Score every valid seed restriction [a,c), with changed endpoints. O(N (B K+B^2+W^2 B+P W (B K+B^2+W K))).
-    Whole paths use (0,W)."""
+    """Score every valid seed restriction [a,c), with changed endpoints. Shares prefix DP states
+    across proposals via lexicographic trie order, stops at each seed's last_diff, and precomputes
+    incumbent-prefix background maxima per starting unit. Whole paths use (0,W)."""
     runs, head, tail, full, focal_start, focal_end = ctx
     n, k = focal_start.shape
     width = len(incumbent)
@@ -483,16 +616,103 @@ def interval_scores(focal_emissions, unit, bins, seeds, incumbent, ctx, penalty)
     count = len(seeds)
     scores = np.zeros((count, width, width + 1))
     valid = np.zeros((count, width, width + 1), np.bool_)
+    last_diff = np.full(count, -1, np.int64)
     for i in range(count):
-        for a in range(width):
+        ld = -1
+        for u in range(width):
+            if seeds[i, u] != incumbent[u]:
+                ld = u
+        last_diff[i] = ld
+        if ld < 0:
+            continue
+        for a in range(ld + 1):
             if seeds[i, a] == incumbent[a]:
                 continue
-            for c in range(a + 1, width + 1):
+            for c in range(a + 1, ld + 2):
                 valid[i, a, c] = seeds[i, c - 1] != incumbent[c - 1]
+
+    # Build per-starting-unit sorted active seed schedules and shared-prefix resume depths once.
+    a_off = np.zeros(width + 1, np.int64)
+    a_seeds = np.empty(count * width, np.int64)
+    a_resume = np.empty(count * width, np.int64)
+    a_max_stop = np.zeros(width, np.int64)
+    sort_a = np.empty(count, np.int64)
+    sort_b = np.empty(count, np.int64)
+    pos = 0
+    for a in range(width):
+        n_act = 0
+        max_stop = 0
+        for i in range(count):
+            if seeds[i, a] != incumbent[a]:
+                sort_a[n_act] = i
+                n_act += 1
+                st = last_diff[i] + 1
+                if st > max_stop:
+                    max_stop = st
+        if n_act > 1:
+            src = sort_a[:n_act]
+            dst = sort_b[:n_act]
+            run = 1
+            while run < n_act:
+                left = 0
+                while left < n_act:
+                    mid = left + run
+                    if mid > n_act:
+                        mid = n_act
+                    right = mid + run
+                    if right > n_act:
+                        right = n_act
+                    li = left
+                    ri = mid
+                    wi = left
+                    while li < mid and ri < right:
+                        if _seed_before_from(seeds, src[ri], src[li], a, incumbent):
+                            dst[wi] = src[ri]
+                            ri += 1
+                        else:
+                            dst[wi] = src[li]
+                            li += 1
+                        wi += 1
+                    while li < mid:
+                        dst[wi] = src[li]
+                        li += 1
+                        wi += 1
+                    while ri < right:
+                        dst[wi] = src[ri]
+                        ri += 1
+                        wi += 1
+                    left = right
+                tmp = src
+                src = dst
+                dst = tmp
+                run <<= 1
+            for m in range(n_act):
+                a_seeds[pos + m] = src[m]
+        elif n_act == 1:
+            a_seeds[pos] = sort_a[0]
+        if n_act > 0:
+            a_resume[pos] = a
+            for m in range(1, n_act):
+                prev_i = a_seeds[pos + m - 1]
+                curr_i = a_seeds[pos + m]
+                lim = last_diff[prev_i] + 1
+                if last_diff[curr_i] + 1 < lim:
+                    lim = last_diff[curr_i] + 1
+                u_res = a
+                while u_res < lim and seeds[prev_i, u_res] == seeds[curr_i, u_res]:
+                    u_res += 1
+                a_resume[pos + m] = u_res
+        pos += n_act
+        a_off[a + 1] = pos
+        a_max_stop[a] = max_stop
+
     boundary = np.empty((width + 1, k))
     incumbent_maxima = np.empty(total)
     bin_maxima = np.empty(total)
+    base_b = np.empty(total)
     focal_values = np.empty(k)
+    saved_focal = np.empty((width + 1, k))
+    saved_score = np.empty(width + 1)
     beta = np.empty((width + 1, k))
     gamma = np.full((width + 1, total), -np.inf)
     const = np.empty(width + 1)
@@ -546,40 +766,87 @@ def interval_scores(focal_emissions, unit, bins, seeds, incumbent, ctx, penalty)
                 beta[u] = beta_work
                 gamma[u] = gamma_work
                 const[u] = suffix_constant
-        for a in range(width):
-            for c in range(a + 1, width + 1):
-                best = -np.inf
-                for j in range(bins[a]):
-                    best = max(best, incumbent_maxima[j] + gamma[c, j])
+        # Incremental O(W B) computation of prefix[a, c] = max_{j < bins[a]} (incumbent_maxima[j] + gamma[c, j]).
+        for c in range(1, width + 1):
+            best = -np.inf
+            for j in range(bins[0]):
+                v = incumbent_maxima[j] + gamma[c, j]
+                if v > best:
+                    best = v
+            prefix[0, c] = best
+            for a in range(1, c):
+                for j in range(bins[a - 1], bins[a]):
+                    v = incumbent_maxima[j] + gamma[c, j]
+                    if v > best:
+                        best = v
                 prefix[a, c] = best
-        for i in range(count):
-            for a in range(width):
-                if seeds[i, a] == incumbent[a]:
+        for a in range(width):
+            p0 = a_off[a]
+            p1 = a_off[a + 1]
+            if p0 == p1:
+                continue
+            split = bins[a]
+            max_bin = bins[a_max_stop[a]]
+            for t in range(split, max_bin):
+                b = head[s, t]
+                for j in range(1, split + 1):
+                    v = incumbent_maxima[j - 1] - penalty + runs[s, j, t]
+                    if v > b:
+                        b = v
+                base_b[t] = b
+            for c in range(k):
+                saved_focal[a, c] = boundary[a, c]
+            for j in range(split):
+                bin_maxima[j] = incumbent_maxima[j]
+            for m in range(p0, p1):
+                i = a_seeds[m]
+                u_res = a_resume[m]
+                stop_u = last_diff[i] + 1
+                for c2 in range(a + 1, u_res + 1):
+                    if valid[i, a, c2]:
+                        scores[i, a, c2] += saved_score[c2]
+                if u_res >= stop_u:
                     continue
-                focal_values[:] = boundary[a]
-                top = first_top if a == 0 else incumbent_maxima[bins[a] - 1]
-                for j in range(bins[a]):
-                    bin_maxima[j] = incumbent_maxima[j]
-                for u in range(a, width):
+                for c in range(k):
+                    focal_values[c] = saved_focal[u_res, c]
+                top = first_top if bins[u_res] == 0 else bin_maxima[bins[u_res] - 1]
+                for u in range(u_res, stop_u):
                     row = seeds[i, u]
-                    for t in range(bins[u], bins[u + 1]):
-                        b = head[s, t]
-                        for j in range(1, t + 1):
-                            b = max(b, bin_maxima[j - 1] - penalty + runs[s, j, t])
+                    b_lo = bins[u]
+                    b_hi = bins[u + 1]
+                    for t in range(b_lo, b_hi):
+                        b = base_b[t]
+                        for j in range(split + 1, t + 1):
+                            v = bin_maxima[j - 1] - penalty + runs[s, j, t]
+                            if v > b:
+                                b = v
                         ftop = -np.inf
+                        fl = top - penalty
                         for c in range(k):
-                            focal_values[c] = max(focal_values[c], top - penalty) + focal_emissions[s, t, row, c]
-                            ftop = max(ftop, focal_values[c])
-                        top = max(b, ftop)
+                            fv = focal_values[c]
+                            if fl > fv:
+                                fv = fl
+                            fv += focal_emissions[s, t, row, c]
+                            focal_values[c] = fv
+                            if fv > ftop:
+                                ftop = fv
+                        top = b if b > ftop else ftop
                         bin_maxima[t] = top
                     c2 = u + 1
+                    for c in range(k):
+                        saved_focal[c2, c] = focal_values[c]
                     if not valid[i, a, c2]:
                         continue
-                    value = max(const[c2], prefix[a, c2])
+                    value = const[c2] if const[c2] > prefix[a, c2] else prefix[a, c2]
                     for c in range(k):
-                        value = max(value, focal_values[c] + beta[c2, c])
-                    for j in range(bins[a], bins[c2]):
-                        value = max(value, bin_maxima[j] + gamma[c2, j])
+                        v = focal_values[c] + beta[c2, c]
+                        if v > value:
+                            value = v
+                    for j in range(split, b_hi):
+                        v = bin_maxima[j] + gamma[c2, j]
+                        if v > value:
+                            value = v
+                    saved_score[c2] = value
                     scores[i, a, c2] += value
     return scores, valid
 
@@ -588,6 +855,14 @@ def interval_scores(focal_emissions, unit, bins, seeds, incumbent, ctx, penalty)
 def best_intervals(seeds, scores, valid, count, incumbent, reverse, tol):
     """Select six distinct restrictions, excluding whole seeds; ties use before. O(INTERVAL_SEED_STARTS P W^3)."""
     total, width = seeds.shape
+    first_diff = np.full(total, width, np.int64)
+    last_diff = np.full(total, -1, np.int64)
+    for i in range(total):
+        for u in range(width):
+            if seeds[i, u] != incumbent[u]:
+                if first_diff[i] == width:
+                    first_diff[i] = u
+                last_diff[i] = u
     taken = np.zeros((total, width, width + 1), np.bool_)
     out = np.empty((count, width), np.int64)
     found = 0
@@ -598,7 +873,7 @@ def best_intervals(seeds, scores, valid, count, incumbent, reverse, tol):
         for i in range(total):
             for a in range(width):
                 for c in range(a + 1, width + 1):
-                    if valid[i, a, c] and not taken[i, a, c] and not (a == 0 and c == width):
+                    if valid[i, a, c] and not taken[i, a, c] and not (a <= first_diff[i] and c > last_diff[i]):
                         top = max(top, scores[i, a, c])
         if top == -np.inf:
             break
@@ -606,7 +881,12 @@ def best_intervals(seeds, scores, valid, count, incumbent, reverse, tol):
         for i in range(total):
             for a in range(width):
                 for c in range(a + 1, width + 1):
-                    if not valid[i, a, c] or taken[i, a, c] or (a == 0 and c == width) or scores[i, a, c] < top - tol:
+                    if (
+                        not valid[i, a, c]
+                        or taken[i, a, c]
+                        or (a <= first_diff[i] and c > last_diff[i])
+                        or scores[i, a, c] < top - tol
+                    ):
                         continue
                     trial[:] = incumbent
                     trial[a:c] = seeds[i, a:c]
@@ -767,8 +1047,15 @@ def ascend(focal_emissions, unit, bins, cands, offsets, seed, incumbent, ctx, pe
     return rows, h, evaluations, LOCAL_ITERATIONS, True
 
 
-@kernel(overloads=overloads_for(__name__, "search"), cache=True, nogil=True)
-def search(
+@kernel(
+    overloads=(
+        (_F64_4, _F64_3, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _F64, _F64_2, _F64_2, _F64_3, _F64, _B, _I64_1),
+        (_F64_4, _F64_3, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _F64, _F64_2, _F64_2, _F64_3, _F64, _F, _I64_1),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _search_core(
     focal_emissions,
     background_emissions,
     unit,
@@ -784,20 +1071,10 @@ def search(
     upper,
     tol,
     reverse,
+    stats,
 ):
-    """Relevant wishes, restrictions and bounded single-unit ascent. O(N B^2 Q+N R (B K+B^2)+P^2 W+N P W (B K+B^2+W
-    K)+INTERVAL_SEED_STARTS P W^3+L I (N (B K+B^2+W B+R (B K+B^2))+C W)). Stats: evaluations, relevant samples,
-    seeds, restrictions, starts, ascent steps, caps, and the wishes' order code (0 no used tie in a wish trace, 1 ties
-    that cannot change the wishes, 2 order-sensitive: the only founder-order dependence of the search)."""
-    stats = np.zeros(8, np.int64)
+    """Run wishes, interval restrictions, and bounded ascent on already-filtered relevant samples."""
     width = len(incumbent)
-    index = relevant_samples(background_emissions, bg, penalty, start, end, upper[0])
-    stats[1] = len(index)
-    if len(index) == 0:
-        return incumbent.copy(), 0.0, stats
-    focal_emissions, background_emissions, start, end, upper = take_samples(
-        focal_emissions, background_emissions, start, end, upper, index
-    )
     ctx = context(background_emissions, start, end, fz, bg, penalty)
     initial = value(focal_emissions, unit, incumbent, ctx, penalty)
     stats[0] += 1
@@ -860,3 +1137,254 @@ def search(
                     best_value = h
                     selected = True
     return best, best_value - initial, stats
+
+
+@kernel(overloads=overloads_for(__name__, "search"), cache=True, nogil=True)
+def search(
+    focal_emissions,
+    background_emissions,
+    unit,
+    bins,
+    cands,
+    offsets,
+    incumbent,
+    fz,
+    bg,
+    penalty,
+    start,
+    end,
+    upper,
+    tol,
+    reverse,
+):
+    """Relevant wishes, restrictions and bounded single-unit ascent. O(N B^2 Q+N R (B K+B^2)+P W log P+...).
+    Stats: evaluations, relevant samples, seeds, restrictions, starts, ascent steps, caps, and the wishes' order
+    code (0 no used tie in a wish trace, 1 ties that cannot change the wishes, 2 order-sensitive: the only
+    founder-order dependence of the search)."""
+    stats = np.zeros(8, np.int64)
+    index = relevant_samples(background_emissions, bg, penalty, start, end, upper[0])
+    stats[1] = len(index)
+    if len(index) == 0:
+        return incumbent.copy(), 0.0, stats
+    focal_emissions, background_emissions, start, end, upper = take_samples(
+        focal_emissions, background_emissions, start, end, upper, index
+    )
+    return _search_core(
+        focal_emissions,
+        background_emissions,
+        unit,
+        bins,
+        cands,
+        offsets,
+        incumbent,
+        fz,
+        bg,
+        penalty,
+        start,
+        end,
+        upper,
+        tol,
+        reverse,
+        stats,
+    )
+
+
+@kernel(
+    overloads=(
+        (
+            _LST_F64_3,
+            _I64_2,
+            _I64_1,
+            _I64_1,
+            _I64,
+            _I64_1,
+            _I64_1,
+            _I64_1,
+            _I64_1,
+            _I64_1,
+            _F64,
+            _F64_2,
+            _F64_2,
+            _F64_3,
+            _F64,
+            _B,
+        ),
+        (
+            _LST_F64_3_RO,
+            _I64_2,
+            _I64_1,
+            _I64_1,
+            _I64,
+            _I64_1,
+            _I64_1,
+            _I64_1,
+            _I64_1,
+            _I64_1,
+            _F64,
+            _F64_2,
+            _F64_2,
+            _F64_3,
+            _F64,
+            _B,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def search_emissions(
+    emissions,
+    cols,
+    cands,
+    offsets,
+    focal,
+    incumbent,
+    first,
+    second,
+    fz,
+    bg,
+    penalty,
+    start,
+    end,
+    upper,
+    tol,
+    reverse,
+):
+    """Filter relevant samples directly from window emissions FIRST (O(N Q) scratch), then allocate
+    and gather focal/background emissions ONLY for those relevant samples in cache-friendly sample-outer
+    contiguous layout before running the identical seeded search."""
+    stats = np.zeros(8, np.int64)
+    n, q = start.shape
+    w = len(emissions)
+    k = len(fz)
+    nb = len(bg)
+    bins = np.zeros(w + 1, np.int64)
+    rmax = 0
+    for u in range(w):
+        bins[u + 1] = bins[u] + emissions[u].shape[2]
+        rmax = max(rmax, offsets[u + 1] - offsets[u])
+    total_bins = bins[w]
+
+    # Step 1: Identify relevant samples without allocating (N, B, R, K) or (N, B, nb).
+    keep = np.zeros(n, np.bool_)
+    if nb == 0:
+        keep[:] = True
+    else:
+        bg_vals = np.empty((n, nb))
+        bg_pair = np.empty(nb, np.int64)
+        first_bin = True
+        for u in range(w):
+            e = emissions[u]
+            bu = e.shape[2]
+            if bu == 0:
+                continue
+            for j in range(nb):
+                z = bg[j]
+                bg_pair[j] = pair_index(cols[u, first[z]], cols[u, second[z]])
+            for s in range(n):
+                t0 = 0
+                if first_bin:
+                    top = -np.inf
+                    for z in range(q):
+                        if start[s, z] > top:
+                            top = start[s, z]
+                    fl0 = top - penalty
+                    for j in range(nb):
+                        v = start[s, bg[j]]
+                        if fl0 > v:
+                            v = fl0
+                        bg_vals[s, j] = v + e[s, bg_pair[j], 0]
+                    t0 = 1
+                for t in range(t0, bu):
+                    btop = -np.inf
+                    for j in range(nb):
+                        if bg_vals[s, j] > btop:
+                            btop = bg_vals[s, j]
+                    fl = btop - penalty
+                    for j in range(nb):
+                        v = bg_vals[s, j]
+                        if fl > v:
+                            v = fl
+                        bg_vals[s, j] = v + e[s, bg_pair[j], t]
+            first_bin = False
+        upper0 = upper[0]
+        for s in range(n):
+            best_bg = -np.inf
+            for j in range(nb):
+                v = bg_vals[s, j] + end[s, bg[j]]
+                if v > best_bg:
+                    best_bg = v
+            relaxed = -np.inf
+            for z in range(q):
+                v = start[s, z] + upper0[s, z]
+                if v > relaxed:
+                    relaxed = v
+            keep[s] = relaxed > best_bg + RELEVANCE_MARGIN * max(1.0, abs(best_bg))
+
+    index = np.flatnonzero(keep)
+    m = len(index)
+    stats[1] = m
+    if m == 0:
+        return incumbent.copy(), 0.0, stats
+
+    # Step 2: Allocate and gather ONLY the m relevant samples in cache-friendly contiguous layout.
+    fe = np.empty((m, total_bins, rmax, k))
+    be = np.empty((m, total_bins, nb))
+    unit = np.empty(total_bins, np.int64)
+    start_s = np.empty((m, q))
+    end_s = np.empty((m, q))
+    u_len = upper.shape[0]
+    upper_s = np.empty((u_len, m, q))
+    for i in range(m):
+        s = index[i]
+        start_s[i] = start[s]
+        end_s[i] = end[s]
+        for u in range(u_len):
+            upper_s[u, i] = upper[u, s]
+
+    bg_pair = np.empty(nb, np.int64)
+    focal_pair = np.empty((rmax, k), np.int64)
+    for u in range(w):
+        e = emissions[u]
+        bu = e.shape[2]
+        b0 = bins[u]
+        for t in range(bu):
+            unit[b0 + t] = u
+        for j in range(nb):
+            z = bg[j]
+            bg_pair[j] = pair_index(cols[u, first[z]], cols[u, second[z]])
+        o0 = offsets[u]
+        rows_u = offsets[u + 1] - o0
+        for ri in range(rows_u):
+            row = cands[o0 + ri]
+            for c in range(k):
+                other = row if c == focal else cols[u, c]
+                focal_pair[ri, c] = pair_index(row, other)
+        for i in range(m):
+            s = index[i]
+            for t in range(bu):
+                bn = b0 + t
+                for j in range(nb):
+                    be[i, bn, j] = e[s, bg_pair[j], t]
+                for ri in range(rows_u):
+                    row = cands[o0 + ri]
+                    for c in range(k):
+                        fe[i, bn, row, c] = e[s, focal_pair[ri, c], t]
+
+    return _search_core(
+        fe,
+        be,
+        unit,
+        bins,
+        cands,
+        offsets,
+        incumbent,
+        fz,
+        bg,
+        penalty,
+        start_s,
+        end_s,
+        upper_s,
+        tol,
+        reverse,
+        stats,
+    )

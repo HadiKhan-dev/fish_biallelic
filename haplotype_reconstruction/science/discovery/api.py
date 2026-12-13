@@ -21,7 +21,7 @@ from .panel import (
     unique_rows,
 )
 from .parameters import BlockPartitionParameters, DiscoveryParameters
-from .release import release_alleles
+from .release import align_tied_rows, release_alleles
 from .run import BlockEvidence, bin_reset, block_bin_reset, block_intervals, discover_block
 
 __all__ = [
@@ -34,6 +34,7 @@ __all__ = [
     "ScoreWorkspace",
     "uniform_intervals",
     "score_solutions",
+    "align_tied_rows",
     "release_alleles",
     "deduplicate",
     "panel_key",

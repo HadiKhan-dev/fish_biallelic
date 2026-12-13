@@ -10,12 +10,13 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from haplotype_reconstruction.core.columns import column_name  # noqa: E402
 from haplotype_reconstruction.core.files import atomic_path  # noqa: E402
+
 REPORTS = ROOT / "haplotype_reconstruction/outputs/reports"
 TARGET = ROOT / "docs/reference/output-columns.md"
-sys.path.insert(0, str(ROOT))
-from haplotype_reconstruction.core.columns import column_name  # noqa: E402
 
 FILES = {
     "relatedness.FAMILY_COLUMNS": "relatedness/families.csv",
@@ -34,7 +35,6 @@ FILES = {
     "painting.SEGMENT_COLUMNS": "painting/sample_segments.csv",
     "painting.CONTINUITY_COLUMNS": "painting/label_continuity.csv",
     "painting.MODEL_COLUMNS": "painting/painting_model.csv",
-    "painting.CALIBRATION_ROBUSTNESS_COLUMNS": "painting/calibration_robustness.csv",
     "painting.CALIBRATION_DIVISOR_COLUMNS": "painting/calibration_divisor.csv",
     "pair_sharing.PAIR_SHARING_COLUMNS": "painting/pair_sharing.csv",
     "pair_sharing.CHROMOSOME_COLUMNS": "painting/pair_sharing_chromosomes.csv",
@@ -80,15 +80,12 @@ def columns():
             ):
                 doc = str(body[index + 1].value.value)
             meanings = dict(re.findall(r"^\s+(\w+):\s*(.+)$", doc, re.MULTILINE))
-            if path.stem in ("painting", "evidence", "recombination") and "contig" not in names:
-                names = ("contig", *names)
-                meanings["contig"] = "contig identifier (text)."
-            yield (
-                path,
-                target.id,
-                [column_name(name) for name in names],
-                {column_name(name): meaning for name, meaning in meanings.items()},
-            )
+            normalized_names = [column_name(name) for name in names]
+            normalized_meanings = {column_name(name): meaning for name, meaning in meanings.items()}
+            if path.stem in ("painting", "evidence", "recombination") and "contig" not in normalized_names:
+                normalized_names = ["contig", *normalized_names]
+                normalized_meanings["contig"] = "contig identifier (text)."
+            yield (path, target.id, normalized_names, normalized_meanings)
 
 
 def render() -> str:
@@ -111,7 +108,8 @@ def render() -> str:
     for path, constant, names, meanings in columns():
         key = path.stem + "." + constant
         if path.stem == "pedigree":
-            title = "pedigree/" + ("cell_items" if constant == "CELL_ITEM_COLUMNS" else constant.removesuffix("_COLUMNS").lower()) + ".csv"
+            stem = "cell_items" if constant == "CELL_ITEM_COLUMNS" else constant.removesuffix("_COLUMNS").lower()
+            title = f"pedigree/{stem}.csv"
             if constant in ("EXCLUSION_INTERVAL_COLUMNS", "COUNT_INTERVAL_COLUMNS", "PARENT_SLOT_COLUMNS"):
                 title = constant.lower().replace("_", " ")
         else:

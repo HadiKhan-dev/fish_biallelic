@@ -14,6 +14,7 @@ Uses science.discovery.api: panel_key
 Uses science.discovery.api: solution_tie_mask
 Uses science.discovery.api: unique_rows
 Uses science.discovery.api: release_alleles
+Uses science.discovery.api: align_tied_rows
 Uses science.discovery.api: search_bytes
 Uses science.discovery.api: log_haplotype_set_count
 Uses science.assembly.api: INFO_FIELDS

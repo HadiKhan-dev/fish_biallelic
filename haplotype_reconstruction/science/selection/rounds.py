@@ -21,19 +21,19 @@ from ...contracts.likelihoods import CodedLikelihoods, gather_likelihoods
 from ...contracts.observations import PairArray
 from ...contracts.panels import LocalPanel, unknown_copy_mass
 from ...contracts.roles import freeze_record_arrays, record_field
-from ...contracts.selection import BlockSelection, MemoHits, SelectionMemo, SelectionSummary
+from ...contracts.selection import BlockSelection, MemoHits, PathFit, SelectionMemo, SelectionSummary
 from ...core.errors import InvariantError
 from ...core.progress import Progress
 from ...core.progress import frame as progress_frame
 from ...core.ties import BOUNDARY_GUARD, TieCounter, census, census_enabled, fixed_policy, improves, tie_classes
-from ..discovery.api import DiscoveryParameters, bin_reset, search_bytes
+from ..discovery.api import DiscoveryParameters, align_tied_rows, bin_reset, search_bytes
 from ..shared.alleles import complement_calls
 from ..shared.observation import background_likelihoods, mix_likelihoods
 from .bank import candidate_bank
 from .objective import ContextFounders, selection_objective
 from .parameters import SEARCH_GROWTH, TASK_WORKSPACE_BASE_BYTES, SelectionParameters
 from ..shared.copying_model import LANE_WIDTH, RELEASE_SAMPLE_BATCH, PreparedBlock, workspace_bytes
-from .release import PathRelease, local_panel, release
+from .release import PathRelease, context_witnessed, local_panel, release
 from .search import DECISION_MOTION, LikelihoodMemo, SearchOutcome, fitted_start, search_panel
 
 __all__ = ["BlockTask", "select_block", "block_task_bytes", "select_task"]
@@ -118,13 +118,17 @@ def _least_confident(probabilities) -> np.ndarray:
 def _consensus_panel(
     task, outcome, path_release, alternatives, prepared, release_config, context=None, *, census_sink=None
 ):
-    """The LocalPanel released for tied alternative panels, and the founder rows it
-    withholds. A founder row that every alternative contains keeps a call where all alternatives'
-    releases of that row agree (-1 elsewhere), the least confident alternative's ALT probability
-    (``_least_confident``) and their smallest support; the other rows are withheld (calls -1, ALT
-    probability 1/2, support 0); unknown slots are the largest over the alternatives; rows are
-    in the order of their released content and, among equal calls, of the alternatives' mean ALT
-    probability. Nothing depends on which alternative represents the others."""
+    """The LocalPanel released for tied alternative panels, and the count of founder rows with
+    any latent tie disagreement. Builds the undirected graph across every tied alternative's rows
+    using all pairwise ``align_tied_rows`` optimal minimum-Hamming bijections, then intersects
+    every row in each connected component (every equal-K component has the exact same multiplicity
+    ``m_C`` in every alternative, with ``sum_C m_C == K``). For each component and kept site,
+    sites where all ``M * m_C`` rows agree on the latent allele keep an agreed call (-1 elsewhere),
+    the least confident ALT probability (``_least_confident``) and the smallest support; sites with
+    any latent disagreement are withheld (call -1, ALT probability 1/2, support 0). Unknown slots
+    are the largest over the alternatives; rows are in the order of their released calls and, among
+    equal calls, of the alternatives' permutation-invariant mean ALT probability. Nothing depends
+    on panel order, row permutation, or which alternative represents the others."""
     released = []
     for alternative in alternatives:
         own = (
@@ -145,32 +149,85 @@ def _consensus_panel(
                 local_panel(task.block, task.site_start, task.positions, task.kept, alternative.fit, own),
             )
         )
-    shared = None
-    for fitted, _panel in released:
-        rows = {row.tobytes() for row in fitted}
-        shared = rows if shared is None else shared & rows
-    representative = next(
-        panel for fitted, panel in released if fitted is outcome.fit.panel or np.array_equal(fitted, outcome.fit.panel)
-    )
+    m = len(released)
+    representative = released[0][1]
     k, length = representative.calls.shape
-    calls = np.full((k, length), -1, dtype=np.int8)
-    alt_probability = np.full((k, length), 0.5)
-    mean_probability = np.full((k, length), 0.5)  # the row order's second key only
-    support = np.zeros((k, length))
-    for target, key in enumerate(sorted(shared)):
-        rows = []
-        for fitted, panel in released:
-            index = next(i for i, row in enumerate(fitted) if row.tobytes() == key)
-            rows.append((panel.calls[index], panel.alt_probability[index], panel.support[index]))
-        agreed = np.array(rows[0][0], copy=True)
-        for other_calls, _p, _s in rows[1:]:
-            agreed[agreed != other_calls] = -1
-        calls[target] = agreed
-        alt_probability[target] = _least_confident([row[1] for row in rows])
-        mean_probability[target] = np.mean([row[1] for row in rows], axis=0)
-        support[target] = np.min([row[2] for row in rows], axis=0)
+    kept_mask = np.asarray(representative.kept, dtype=np.bool_)
     slots = np.max(np.vstack([panel.unknown_slots for _fitted, panel in released]), axis=0).astype(np.int8)
-    order = np.lexsort(np.vstack([mean_probability.T[::-1], calls.T[::-1]]))
+    if k == 0:
+        return (
+            replace(
+                representative,
+                unknown_slots=slots,
+                unknown_mass=unknown_copy_mass(slots, representative.has_depth),
+            ),
+            0,
+        )
+
+    parent = list(range(m * k))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: int, y: int) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            if rx < ry:
+                parent[ry] = rx
+            else:
+                parent[rx] = ry
+
+    for a in range(m):
+        fitted_a = released[a][0]
+        off_a = a * k
+        for b in range(a + 1, m):
+            fitted_b = released[b][0]
+            off_b = b * k
+            matches = align_tied_rows(fitted_a, fitted_b)
+            for i, js in enumerate(matches):
+                u = off_a + i
+                for j in js:
+                    _union(u, off_b + j)
+
+    components: dict[int, list[tuple[int, int]]] = {}
+    for a in range(m):
+        off_a = a * k
+        for i in range(k):
+            root = _find(off_a + i)
+            components.setdefault(root, []).append((a, i))
+
+    calls = np.full((k, length), -1, dtype=np.int8)
+    alt_probability = np.full((k, length), 0.5, dtype=np.float64)
+    mean_probability = np.full((k, length), 0.5, dtype=np.float64)  # the row order's second key only
+    support = np.zeros((k, length), dtype=np.float64)
+    withheld_rows = 0
+    out_idx = 0
+    for members in components.values():
+        # Every optimal matching is a bijection, so each component contains m_c rows from each panel.
+        m_c = len(members) // m
+        lat_stack = np.asarray([released[a][0][i] for a, i in members])
+        call_stack = np.asarray([released[a][1].calls[i, kept_mask] for a, i in members], dtype=np.int8)
+        prob_stack = np.asarray([released[a][1].alt_probability[i, kept_mask] for a, i in members], dtype=np.float64)
+        sup_stack = np.asarray([released[a][1].support[i, kept_mask] for a, i in members], dtype=np.float64)
+        latent_agreed = np.all(lat_stack == lat_stack[0:1], axis=0)
+        call_agreed = latent_agreed & (call_stack[0] >= 0) & np.all(call_stack == call_stack[0:1], axis=0)
+        if np.any(~latent_agreed):
+            withheld_rows += m_c
+        comp_calls = np.where(call_agreed, call_stack[0], -1).astype(np.int8)
+        comp_prob = np.where(latent_agreed, _least_confident(prob_stack), 0.5)
+        comp_sup = np.where(latent_agreed, np.min(sup_stack, axis=0), 0.0)
+        # Sort along axis 0 before averaging so the tie-break key is invariant to panel/row order.
+        comp_mean = np.where(latent_agreed, np.mean(np.sort(prob_stack, axis=0), axis=0), 0.5)
+        for _ in range(m_c):
+            calls[out_idx, kept_mask] = comp_calls
+            alt_probability[out_idx, kept_mask] = comp_prob
+            support[out_idx, kept_mask] = comp_sup
+            mean_probability[out_idx, kept_mask] = comp_mean
+            out_idx += 1
+    order = np.lexsort(np.vstack([mean_probability.T[::-1], calls.T[::-1]])) if (k > 1 and length > 0) else np.arange(k)
     return (
         replace(
             representative,
@@ -180,8 +237,105 @@ def _consensus_panel(
             unknown_slots=slots,
             unknown_mass=unknown_copy_mass(slots, representative.has_depth),
         ),
-        int(k - len(shared)),
+        int(withheld_rows),
     )
+
+
+def _apply_incumbent_tie_mask(
+    fresh: LocalPanel,
+    fit: PathFit,
+    path_release: PathRelease,
+    incumbent_panel: LocalPanel,
+    prepared: PreparedBlock,
+    release_config,
+    context: ContextFounders | None,
+    witness: np.ndarray | None,
+    incumbent_withheld_by_ties: int = 0,
+) -> tuple[LocalPanel, int, int]:
+    """Apply a retained tie-withheld incumbent panel's consensus conservatism and withholding mask onto a
+    freshly released LocalPanel without carrying stale context witnesses or discarding fresh witnesses on
+    non-tied sites. Returns ``(masked_panel, withheld_by_ties, surviving_context_witnessed)``."""
+    k, length = fresh.calls.shape
+    kept_mask = np.asarray(fresh.kept, dtype=np.bool_)
+    n_kept = int(np.count_nonzero(kept_mask))
+    if k == 0 or incumbent_panel.calls.shape != (k, length):
+        return fresh, 0, int(path_release.context_cells)
+    inc_calls_kept = incumbent_panel.calls[:, kept_mask]
+    inc_prob_kept = incumbent_panel.alt_probability[:, kept_mask]
+    inc_sup_kept = incumbent_panel.support[:, kept_mask]
+    inc_tie_withheld = (inc_calls_kept < 0) & (inc_prob_kept == 0.5) & (inc_sup_kept == 0.0)
+    # Align against consensus MAP alleles derived from (calls, alt_probability) so low-support blocks
+    # whose non-tied calls are -1 (prob != 0.5) still disambiguate founders cleanly (0/1-swap & mirror equivariant).
+    inc_map_kept = np.where(
+        inc_calls_kept >= 0,
+        inc_calls_kept,
+        np.where(inc_prob_kept > 0.5, 1, np.where(inc_prob_kept < 0.5, 0, -1)),
+    ).astype(np.int8)
+    aligned = align_tied_rows(fit.panel, inc_map_kept)
+    calls = fresh.calls.copy()
+    alt_probability = fresh.alt_probability.copy()
+    support = fresh.support.copy()
+    fresh_neutral = (
+        (fresh.calls[:, kept_mask] < 0)
+        & (fresh.alt_probability[:, kept_mask] == 0.5)
+        & (fresh.support[:, kept_mask] == 0.0)
+    )
+    direct = None
+    if np.any(inc_calls_kept < 0):
+        direct = release(fit, prepared, release_config)
+    withheld_mask = np.zeros((k, n_kept), dtype=np.bool_)
+    effective_mask = np.zeros((k, n_kept), dtype=np.bool_)
+    for i, matches in enumerate(aligned):
+        row_mask = (
+            np.ones(n_kept, dtype=np.bool_)
+            if not matches
+            else np.any(inc_tie_withheld[list(matches)], axis=0)
+        )
+        withheld_mask[i] = row_mask
+        call_disagreed = np.zeros(n_kept, dtype=np.bool_)
+        if matches:
+            m_idx = list(matches)
+            # Preserve consensus posterior and support conservatism on latent-agreed sites (never leaks witnesses).
+            prob_stack = np.vstack([alt_probability[i, kept_mask][None, :], inc_prob_kept[m_idx]])
+            alt_probability[i, kept_mask] = _least_confident(prob_stack)
+            support[i, kept_mask] = np.minimum(support[i, kept_mask], np.min(inc_sup_kept[m_idx], axis=0))
+            if direct is not None:
+                # Preserve tie-withheld abstention on direct-called sites where a tied peer withheld,
+                # while leaving fresh witness rescues on low-support (direct.calls < 0) non-tied sites intact.
+                call_disagreed = (~row_mask) & np.any(inc_calls_kept[m_idx] < 0, axis=0) & (direct.calls[i] >= 0)
+                if np.any(call_disagreed):
+                    calls[i, kept_mask] = np.where(call_disagreed, -1, calls[i, kept_mask])
+        if np.any(row_mask):
+            calls[i, kept_mask] = np.where(row_mask, -1, calls[i, kept_mask])
+            alt_probability[i, kept_mask] = np.where(row_mask, 0.5, alt_probability[i, kept_mask])
+            support[i, kept_mask] = np.where(row_mask, 0.0, support[i, kept_mask])
+        effective_mask[i] = (row_mask & ~fresh_neutral[i]) | call_disagreed
+    withheld_rows = int(np.count_nonzero(np.any(effective_mask, axis=1)))
+    if withheld_rows == 0 and incumbent_withheld_by_ties > 0 and np.any(withheld_mask):
+        withheld_rows = min(k, int(incumbent_withheld_by_ties))
+    if incumbent_panel.unknown_slots.shape == fresh.unknown_slots.shape:
+        slots = np.maximum(fresh.unknown_slots, incumbent_panel.unknown_slots).astype(np.int8)
+        u_mass = unknown_copy_mass(slots, fresh.has_depth)
+    else:
+        slots = fresh.unknown_slots
+        u_mass = fresh.unknown_mass
+    masked_panel = replace(
+        fresh,
+        calls=np.ascontiguousarray(calls),
+        alt_probability=np.ascontiguousarray(alt_probability),
+        support=np.ascontiguousarray(support),
+        unknown_slots=slots,
+        unknown_mass=u_mass,
+    )
+    surviving_witnessed = int(path_release.context_cells)
+    if surviving_witnessed > 0 and context is not None and witness is not None and len(context):
+        cw_mask = context_witnessed(fit.panel, context, witness)
+        if np.any(withheld_mask & (path_release.calls >= 0) & cw_mask):
+            if direct is None:
+                direct = release(fit, prepared, release_config)
+            rescued_mask = (path_release.calls >= 0) & (direct.calls < 0)
+            surviving_witnessed = int(np.count_nonzero(rescued_mask & ~withheld_mask))
+    return masked_panel, withheld_rows, surviving_witnessed
 
 
 def _searched_starts(starts, prepared, config, memo, context, ties, reverse, census_sink) -> list:
@@ -369,13 +523,27 @@ def select_block(
     assert path_release is not None
     panel = local_panel(task.block, task.site_start, task.positions, task.kept, outcome.fit, path_release)
     withheld_by_ties = 0
+    context_witnessed_count = int(path_release.context_cells)
     if alternatives and (not retained or any(np.array_equal(outcome.fit.panel, alt.fit.panel) for alt in alternatives)):
         panel, withheld_by_ties = _consensus_panel(
             task, outcome, path_release, alternatives, prepared, config.release, context, census_sink=census_sink
         )
-    elif retained and reuse and task.incumbent_panel is not None and task.incumbent_withheld_by_ties:
-        panel = task.incumbent_panel
-        withheld_by_ties = int(task.incumbent_withheld_by_ties)
+    elif retained and task.incumbent_panel is not None and task.incumbent_withheld_by_ties:
+        if reuse:
+            panel = task.incumbent_panel
+            withheld_by_ties = int(task.incumbent_withheld_by_ties)
+        else:
+            panel, withheld_by_ties, context_witnessed_count = _apply_incumbent_tie_mask(
+                panel,
+                outcome.fit,
+                path_release,
+                task.incumbent_panel,
+                prepared,
+                config.release,
+                context,
+                task.witness,
+                int(task.incumbent_withheld_by_ties),
+            )
     tie_counts = {
         entry.kind: {name: getattr(entry, name) for name in ("decisions", "inside_tie", "wide", "boundary")}
         for entry in ties.record().entries
@@ -401,8 +569,8 @@ def select_block(
         searched_starts=len(searched),
         tied_alternatives=len(alternatives),
         withheld_by_ties=withheld_by_ties,
-        # Context-witness rescues of the representative release, before any tied-panel consensus withholds them.
-        context_witnessed=int(path_release.context_cells),
+        # Context-witness rescues of the representative release (after incumbent tie-masking when retained without reuse).
+        context_witnessed=context_witnessed_count,
         cut_overflow=sum(
             int(tie_counts.get(f"ls.rank.{kind}.overflow", {}).get("inside_tie", 0))
             for kind in ("drop", "merge", "add")

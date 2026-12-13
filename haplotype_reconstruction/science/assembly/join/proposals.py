@@ -188,6 +188,82 @@ def candidate_novelty(local, candidates, penalty, panel_scores, eligible, *, wor
     return novelty, len(chosen)
 
 
+def _cut_boundary_gaps(scores, order, ordered_classes, quota, quantum, motion_value):
+    """Decision-relevant boundary gaps entering and leaving the cut class at ``quota``.
+
+    Matches :func:`haplotype_reconstruction.core.ties.relevant_boundaries` for ``descending=True,
+    cut=quota``: only the at-most-two gaps adjacent to ``cut_class`` affect the truncation decision.
+    """
+    if motion_value is None or quota <= 0 or quota >= len(order):
+        return ()
+    cut_class = int(ordered_classes[quota - 1])
+    first = int(np.searchsorted(ordered_classes, cut_class, side="left"))
+    stop = int(np.searchsorted(ordered_classes, cut_class, side="right"))
+    guard = ties.BOUNDARY_GUARD * float(motion_value)
+    cut_scores = scores[order[first:stop]]
+    events = []
+    if first > 0:
+        prev_start = int(np.searchsorted(ordered_classes, cut_class - 1, side="left"))
+        gap = float(np.min(scores[order[prev_start:first]]) - np.max(cut_scores))
+        if math.isfinite(gap) and abs(gap - quantum) <= guard:
+            events.append(gap)
+    if stop < len(order):
+        next_stop = int(np.searchsorted(ordered_classes, cut_class + 1, side="right"))
+        gap = float(np.min(cut_scores) - np.max(scores[order[stop:next_stop]]))
+        if math.isfinite(gap) and abs(gap - quantum) <= guard:
+            events.append(gap)
+    return tuple(events)
+
+
+def truncate_tier1_order(scores, order, ordered_classes, quota: int, quantum: float) -> np.ndarray:
+    """Bounded Tier-1 proposal truncation that preserves 100% ``reverse=False``/``reverse=True`` invariance.
+
+    For ``quota <= 0``, returns an empty slice. When ``stop <= 2 * quota`` or ``first > 0``, behaves
+    identically to ``ties.truncate`` (keeps the whole cut class if within ``2 * quota``, else drops
+    the cut class). When class 0 itself exceeds ``2 * quota``:
+    - if class 0 is a wide single-linkage chain (finite span > WIDE_CLASS_QUANTA * quantum), members
+      are already ordered by exact descending score, so cut at exact score boundaries within
+      ``2 * quota`` (keeping only the leading exact-value tie group if it alone exceeds ``2 * quota``
+      and is positive, or dropping it if non-positive);
+    - if the overflowing flat top is non-positive (``top_score <= quantum``), drop the entire
+      plateau (0 wasted Viterbi scores, convention-invariant; Tier 2 certifies all moves if
+      Tier 1 stalls);
+    - if the overflowing flat top is strictly positive (``top_score > quantum``), keep the entire
+      class 0 whole (matching ``ties.truncate``), guaranteeing that no branch ever slices inside a
+      content-ordered tie class and the returned candidate set is identical under ``reverse=False``
+      and ``reverse=True`` for every input.
+    """
+    if quota <= 0:
+        return order[:0]
+    if len(order) <= quota:
+        return order
+    cap = 2 * quota
+    cut_class = int(ordered_classes[quota - 1])
+    first = int(np.searchsorted(ordered_classes, cut_class, side="left"))
+    stop = int(np.searchsorted(ordered_classes, cut_class, side="right"))
+    if stop <= cap:
+        return order[:stop]
+    if first > 0:
+        return order[:first]
+    class_scores = scores[order[:stop]]
+    top_score = float(np.max(class_scores))
+    low_score = float(np.min(class_scores))
+    span = top_score - low_score
+    if math.isfinite(span) and span > ties.WIDE_CLASS_QUANTA * quantum:
+        cut_val = float(class_scores[quota - 1])
+        neg = -class_scores
+        v_first = int(np.searchsorted(neg, -cut_val, side="left"))
+        v_stop = int(np.searchsorted(neg, -cut_val, side="right"))
+        if v_stop <= cap:
+            return order[:v_stop]
+        if v_first > 0:
+            return order[:v_first]
+        return order[:0] if top_score <= quantum else order[:v_stop]
+    if top_score <= quantum:
+        return order[:0]
+    return order[:stop]
+
+
 class ScoredEdits:
     """Complete numeric proxy candidates; materialise descriptions only after the global cut.
 
@@ -214,21 +290,21 @@ class ScoredEdits:
         scale = float(np.max(np.abs(self.scores)))
         policy = ties.policy("assembly.join_proposals", kind="join_proxy", reverse=reverse)
         quantum = policy.quantum(scale)
-        order, classes, wide, boundary = tie_rules.path_class_order(
+        order, classes, wide, _ = tie_rules.path_class_order(
             self.scores,
             self.edits,
             quantum,
             descending=True,
-            motion_value=ties.motion("join_proxy", scale),
+            motion_value=None,
             reverse=reverse,
         )
-        inside = quota < len(order) and classes[order[quota - 1]] == classes[order[quota]]
+        ordered_classes = classes[order]
+        inside = quota < len(order) and ordered_classes[quota - 1] == ordered_classes[quota]
+        boundary = _cut_boundary_gaps(
+            self.scores, order, ordered_classes, quota, quantum, ties.motion("join_proxy", scale)
+        )
         ties.count_vector_classes(counter, "assembly.join_proposals", wide, boundary, inside)
-        if quota < len(order):
-            cut_class = classes[order[quota - 1]]
-            first = int(np.searchsorted(classes[order], cut_class, side="left"))
-            stop = int(np.searchsorted(classes[order], cut_class, side="right"))
-            order = order[: stop if stop <= 2 * quota or first == 0 else first]
+        order = truncate_tier1_order(self.scores, order, ordered_classes, quota, quantum)
         return [(float(self.scores[i]), (self.kind, *map(int, self.edits[i]))) for i in order]
 
 
@@ -279,28 +355,79 @@ def conditional_fields(emission, painted, local_paths, panel_size, local_k):
     samples, _, bins = emission.shape
     unary = np.zeros((panel_size, local_k))
     pair = np.zeros((panel_size, panel_size))
-    for founder in prange(panel_size):
-        for sample in range(samples):
-            for site in range(bins):
+    if samples == 0 or bins == 0 or panel_size == 0:
+        return unary, pair + pair.T
+    # Process samples in fixed-size memory-capped batches (independent of thread count),
+    # scanning painted[sample] once per sample across contiguous state runs, then reducing
+    # in ascending sample order so results are strictly thread-count invariant.
+    bytes_per_sample = 8 * panel_size * (local_k + panel_size)
+    batch_size = (4 * 1024 * 1024) // bytes_per_sample
+    if batch_size < 1:
+        batch_size = 1
+    if batch_size > samples:
+        batch_size = samples
+    batch_unary = np.empty((batch_size, panel_size, local_k), np.float64)
+    batch_pair = np.empty((batch_size, panel_size, panel_size), np.float64)
+    for b0 in range(0, samples, batch_size):
+        b_len = samples - b0 if samples - b0 < batch_size else batch_size
+        for local_s in prange(b_len):
+            sample = b0 + local_s
+            for f in range(panel_size):
+                for c in range(local_k):
+                    batch_unary[local_s, f, c] = 0.0
+                for g in range(panel_size):
+                    batch_pair[local_s, f, g] = 0.0
+            site = 0
+            while site < bins:
                 state = painted[sample, site]
+                end = site + 1
+                while end < bins and painted[sample, end] == state:
+                    end += 1
                 first = state // panel_size
                 second = state % panel_size
-                if first != founder and second != founder:
-                    continue
-                a, b = local_paths[first], local_paths[second]
-                current = np.float64(emission[sample, pair_index(a, b), site])
+                a = local_paths[first]
+                b = local_paths[second]
+                p_ab = pair_index(a, b)
+                if first == second:
+                    for candidate in range(local_k):
+                        if candidate == a:
+                            continue
+                        p_cc = pair_index(candidate, candidate)
+                        acc = 0.0
+                        for t in range(site, end):
+                            acc += np.float64(emission[sample, p_cc, t]) - np.float64(emission[sample, p_ab, t])
+                        batch_unary[local_s, first, candidate] += acc
+                else:
+                    for candidate in range(local_k):
+                        if candidate != a:
+                            p_cb = pair_index(candidate, b)
+                            acc = 0.0
+                            for t in range(site, end):
+                                acc += np.float64(emission[sample, p_cb, t]) - np.float64(emission[sample, p_ab, t])
+                            batch_unary[local_s, first, candidate] += acc
+                        if candidate != b:
+                            p_ac = pair_index(a, candidate)
+                            acc = 0.0
+                            for t in range(site, end):
+                                acc += np.float64(emission[sample, p_ac, t]) - np.float64(emission[sample, p_ab, t])
+                            batch_unary[local_s, second, candidate] += acc
+                    p_aa = pair_index(a, a)
+                    p_bb = pair_index(b, b)
+                    p_acc = 0.0
+                    for t in range(site, end):
+                        p_acc += (
+                            2.0 * np.float64(emission[sample, p_ab, t])
+                            - np.float64(emission[sample, p_aa, t])
+                            - np.float64(emission[sample, p_bb, t])
+                        )
+                    batch_pair[local_s, first, second] += p_acc
+                site = end
+        for founder in prange(panel_size):
+            for local_s in range(b_len):
                 for candidate in range(local_k):
-                    aa = candidate if first == founder else a
-                    bb = candidate if second == founder else b
-                    unary[founder, candidate] += np.float64(emission[sample, pair_index(aa, bb), site]) - current
-                if first == founder and first != second:
-                    # Only this ordered painting contributes here. Each
-                    # unordered pair is symmetrized after the parallel pass.
-                    pair[first, second] += (
-                        2 * current
-                        - np.float64(emission[sample, pair_index(a, a), site])
-                        - np.float64(emission[sample, pair_index(b, b), site])
-                    )
+                    unary[founder, candidate] += batch_unary[local_s, founder, candidate]
+                for other in range(panel_size):
+                    pair[founder, other] += batch_pair[local_s, founder, other]
     return unary, pair + pair.T
 
 
@@ -546,6 +673,7 @@ __all__ = [
     "prepare_candidate_scores",
     "block_restart_scores",
     "candidate_novelty",
+    "truncate_tier1_order",
     "ScoredEdits",
     "replacement_candidates",
     "local_candidates",

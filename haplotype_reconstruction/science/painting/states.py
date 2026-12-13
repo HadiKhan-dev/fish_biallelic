@@ -34,15 +34,17 @@ from numba import prange, types
 from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.painting import PaintingBins, PaintingStates
 from ...core.kernels import kernel
+from ..shared.symmetry import (
+    _CEIL_SNAP_TOLERANCE,
+    _COORD_ULP_SCALE,
+    ceil_snap as _ceil_snap,
+    split_symmetric_distances as _split_symmetric_distances,
+    symmetric_site_cap_split as _symmetric_site_cap_split,
+)
 from .parameters import PaintingParameters
 
 # Sites per gather of the cohort law in with_cohort (bounds its N x sites x 2 temporary).
 COHORT_CHUNK_SITES = 65536
-
-_CEIL_SNAP_TOLERANCE = 1e-11
-_MIDPOINT_TOLERANCE = 1e-11
-_FLOOR_SNAP_TOLERANCE = 1e-11
-_COORD_ULP_SCALE = 1e-13
 
 
 def background_alt_frequency(named_alleles: np.ndarray) -> np.ndarray:
@@ -118,14 +120,6 @@ def build_states(
     )
 
 
-def _ceil_snap(ratio: float, tol: float = _CEIL_SNAP_TOLERANCE) -> int:
-    """Ceiling snapped down when within relative/absolute ``tol`` above an integer."""
-    nearest = round(ratio)
-    if ratio > nearest and ratio - nearest <= tol * max(1.0, abs(nearest)):
-        return int(nearest)
-    return int(math.ceil(ratio))
-
-
 def _map_coord_scale(genetic_map: ChromosomeGeneticMap, morgans: np.ndarray, has_map: bool) -> float:
     """Mirror-symmetric coordinate scale (Morgans) of a chromosome map for ULP-snap tolerances."""
     if not has_map or len(morgans) == 0:
@@ -134,47 +128,6 @@ def _map_coord_scale(genetic_map: ChromosomeGeneticMap, morgans: np.ndarray, has
     if map_cm is not None and len(map_cm) > 0:
         return max(1.0, abs(float(map_cm[-1]) - float(map_cm[0])) / 100.0)
     return max(1.0, float(morgans[-1] - morgans[0]))
-
-
-def _split_symmetric_distances(
-    s: int,
-    e: int,
-    d_left: np.ndarray,
-    d_right: np.ndarray,
-    span: float,
-    n_int: int,
-    coord_scale: float,
-) -> list[tuple[int, int]]:
-    """Partition ``[s, e)`` into ``n_int`` mirror-symmetric equal-coordinate buckets, omitting empties."""
-    if n_int <= 1 or e - s <= 1 or span <= 0.0:
-        return [(s, e)] if e > s else []
-    diff = d_left - d_right
-    mid_eps = max(_MIDPOINT_TOLERANCE * span, _COORD_ULP_SCALE * coord_scale)
-    left = diff < -mid_eps
-    right = diff > mid_eps
-    mid = ~(left | right)
-    if (n_int % 2) == 0 and np.any(mid):
-        n_int += 1
-    bin_width = span / float(n_int)
-    floor_tol = max(_FLOOR_SNAP_TOLERANCE, _COORD_ULP_SCALE * (coord_scale / max(bin_width, 1e-300)))
-    raw = np.empty(e - s, dtype=np.int64)
-    even = (n_int % 2) == 0
-    half_max = (n_int // 2 - 1) if even else (n_int // 2)
-    right_top = n_int if even else (n_int - 1)
-    if np.any(left):
-        raw[left] = np.minimum(
-            half_max,
-            np.floor((d_left[left] / span) * n_int + floor_tol).astype(np.int64),
-        )
-    if np.any(mid):
-        raw[mid] = n_int // 2
-    if np.any(right):
-        raw[right] = right_top - np.minimum(
-            half_max,
-            np.floor((d_right[right] / span) * n_int + floor_tol).astype(np.int64),
-        )
-    _, first_idx, counts = np.unique(raw, return_index=True, return_counts=True)
-    return [(s + int(f), s + int(f + c)) for f, c in zip(first_idx, counts, strict=True)]
 
 
 def _symmetric_morgan_split(
@@ -210,8 +163,8 @@ def _symmetric_morgan_split(
     if span <= 0.0:
         return [(s, e)]
     scale = max(span, float(morgans[-1] - morgans[0])) if coord_scale is None else max(span, float(coord_scale))
-    ratio_tol = max(_CEIL_SNAP_TOLERANCE, _COORD_ULP_SCALE * (scale / max_morgans))
-    n_int = max(1, _ceil_snap(span / max_morgans, tol=ratio_tol))
+    ratio_tol = _COORD_ULP_SCALE * (scale / max_morgans)
+    n_int = max(1, _ceil_snap(span / max_morgans, abs_tol=ratio_tol))
     if n_int <= 1:
         return [(s, e)]
     d_left = morgans[s:e] - m_lo
@@ -246,43 +199,6 @@ def _symmetric_bp_split(
     d_left = (positions[s:e] - positions[s]).astype(np.float64)
     d_right = (positions[e - 1] - positions[s:e]).astype(np.float64)
     return _split_symmetric_distances(s, e, d_left, d_right, float(dx_span), n_int, float(dx_span))
-
-
-def _symmetric_site_cap_split(s: int, e: int, max_sites: int) -> list[tuple[int, int]]:
-    """Split ``[s, e)`` into a palindromic sequence of bins each containing at most ``max_sites`` sites.
-
-    When ``n = e - s`` is odd and ``ceil(n / max_sites)`` is even, uses ``k = ceil(n / max_sites) + 1``
-    (odd) because an even-length palindrome always has even sum; every emitted bin has size in ``[1, max_sites]``
-    and reversing the site axis yields the exact mirror partition.
-    """
-    n = e - s
-    if n <= 0:
-        return []
-    if max_sites <= 0 or n <= max_sites:
-        return [(s, e)]
-    k = int(math.ceil(n / max_sites))
-    if (n % 2 == 1) and (k % 2 == 0):
-        k += 1
-    base, extra = divmod(n, k)
-    sizes = [base] * k
-    if extra > 0:
-        if (k - extra) % 2 == 0:
-            start = (k - extra) // 2
-            for idx in range(start, start + extra):
-                sizes[idx] += 1
-        else:
-            center = k // 2
-            half = extra // 2
-            for idx in range(center - half, center):
-                sizes[idx] += 1
-            for idx in range(center + 1, center + 1 + half):
-                sizes[idx] += 1
-    out: list[tuple[int, int]] = []
-    cur = s
-    for sz in sizes:
-        out.append((cur, cur + sz))
-        cur += sz
-    return out
 
 
 def _symmetric_coalesce_spans(

@@ -127,6 +127,13 @@ class RecordWriter:
             from cyvcf2 import Writer
 
             self.writer = Writer.from_string(str(self.path), header, mode="wb")
+            if threads > 1:
+                try:
+                    self.writer.set_threads(int(threads) - 1)
+                except BaseException:
+                    writer, self.writer = self.writer, None
+                    writer.close()
+                    raise
             return
         self.library = _bgzf()
         text = htslib_header(self.path, header)
@@ -192,8 +199,10 @@ class RecordWriter:
         from .formatting import block_cuts
 
         if self.writer is not None:
+            write_record = self.writer.write_record
+            parse = self.writer.variant_from_string
             for line in bytes(data).decode().split("\n")[:-1]:
-                self.write(line)
+                write_record(parse(line))
             return
         self._emit()
         cuts = np.empty(len(line_ends), dtype=np.int64)

@@ -11,10 +11,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import importlib
 import multiprocessing
 import os
 import re
+import shutil
 import socket
 import sys
 import time
@@ -24,6 +26,10 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "haplotype_reconstruction"
+# Matches haplotype_reconstruction.engine.kernels.KERNEL_CACHE_BYTES (2 GiB per host root).
+KERNEL_CACHE_BYTES = 2 << 30
+# Lock file descriptors held shared (LOCK_SH) by this process until exit: lock path -> fd.
+_IN_USE: dict[str, int] = {}
 
 
 def apply_numerical_env() -> None:
@@ -45,14 +51,96 @@ def suite_cache_key() -> str:
     return package_cache_key()
 
 
-def cache_dir_for_host(key: str | None = None) -> Path:
-    """Return (and create) the per-host cache directory for `key`."""
+def _hold(lock: Path) -> None:
+    """Hold a shared advisory lock on ``lock`` for this process's lifetime and touch its mtime.
+
+    Uses the same ``<host_root>/<key>.lock`` convention as ``engine.kernels._hold`` so concurrent
+    suite runs and CLI builds never prune an active kernel cache directory.
+    """
+    key = str(lock)
+    if key not in _IN_USE:
+        descriptor = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+        except OSError:  # filesystem without locks: cache still works; _prune keeps locked/unsupported dirs
+            pass
+        _IN_USE[key] = descriptor
+        try:
+            os.utime(lock)
+        except OSError:
+            pass
+
+
+def _cache_bytes(directory: Path) -> int:
+    total = 0
+    for parent, _, names in os.walk(directory):
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(parent, name)).st_size
+            except FileNotFoundError:
+                pass
+    return total
+
+
+def _prune(root: Path, keep: str, *, max_bytes: int = KERNEL_CACHE_BYTES) -> int:
+    """Remove least-recently-used idle host caches under ``root`` until total size fits ``max_bytes``.
+
+    Acquires ``LOCK_EX | LOCK_NB`` on each candidate's ``<name>.lock`` before ``shutil.rmtree`` so
+    an active cache held by any process (``LOCK_SH`` via ``_hold`` or ``engine.kernels._hold``) is
+    never deleted. Lock files stay in place so concurrent processes always agree on the lock inode.
+    """
+    if not root.is_dir():
+        return 0
+    sizes = {
+        entry.name: _cache_bytes(Path(entry.path))
+        for entry in os.scandir(root)
+        if entry.is_dir(follow_symlinks=False)
+    }
+    total = sum(sizes.values())
+    if total <= max_bytes:
+        return 0
+
+    def last_use(name: str) -> float:
+        try:
+            return os.stat(root / f"{name}.lock").st_mtime
+        except FileNotFoundError:
+            return 0.0
+
+    removed = 0
+    for name in sorted((name for name in sizes if name != keep), key=last_use):
+        if total <= max_bytes:
+            break
+        descriptor = os.open(root / f"{name}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:  # active in another process or filesystem without flock: keep it
+            os.close(descriptor)
+            continue
+        try:
+            shutil.rmtree(root / name, ignore_errors=True)
+            total -= sizes[name]
+            removed += 1
+        finally:
+            os.close(descriptor)  # releases LOCK_EX
+    return removed
+
+
+def cache_dir_for_host(key: str | None = None, *, base: Path | None = None, prune: bool = True) -> Path:
+    """Return (and create) the per-host cache directory for ``key``, holding its shared lock and pruning idle caches."""
     from .runs import scratch
 
     host = re.sub(r"[^A-Za-z0-9_.-]", "_", socket.gethostname())
     resolved_key = key or suite_cache_key()
-    directory = scratch() / "kernels" / host / resolved_key
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root = (scratch() / "kernels" if base is None else Path(base)) / host
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _hold(root / f"{resolved_key}.lock")
+    directory = root / resolved_key
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if prune:
+        try:
+            _prune(root, resolved_key)
+        except OSError:  # pruning only bounds storage
+            pass
     return directory
 
 
@@ -129,6 +217,12 @@ def prepare(cores: int) -> tuple[Path, dict[str, Any]]:
             for future in as_completed(futures):
                 compiled += future.result()
 
+    if compiled:
+        try:
+            _prune(directory.parent, directory.name)
+        except OSError:  # pruning only bounds storage
+            pass
+
     elapsed = time.perf_counter() - started
     stats = dict(
         cache_dir=str(directory),
@@ -143,14 +237,29 @@ def prepare(cores: int) -> tuple[Path, dict[str, Any]]:
 _GUARDS_INSTALLED = False
 
 
-def activate_in_worker() -> None:
-    """Install cache guards/locks once and enable disk caches on all imported `@kernel(cache=True)` dispatchers."""
+def activate_in_worker(*, eager: bool = False) -> None:
+    """Install cache guards/locks once and enable disk caches on all `@kernel(cache=True)` dispatchers.
+
+    When ``eager=True`` (used in ``tests/conftest.py:pytest_configure`` when ``HR_SUITE_KERNEL_CACHE``
+    is set), imports ``haplotype_reconstruction.core.kernels`` immediately and arms sticky
+    ``enable_caches(cache_dir)`` before any session fixture or test imports kernel modules.
+    """
     global _GUARDS_INSTALLED
-    cache_dir = os.environ.get("HR_SUITE_KERNEL_CACHE") or os.environ.get("NUMBA_CACHE_DIR")
+    suite_cache = os.environ.get("HR_SUITE_KERNEL_CACHE")
+    cache_dir = suite_cache or os.environ.get("NUMBA_CACHE_DIR")
     if not cache_dir:
         return
-    if "numba" not in sys.modules and "haplotype_reconstruction.core.kernels" not in sys.modules:
+    if suite_cache:
+        cache_path = Path(suite_cache)
+        if cache_path.parent.is_dir():
+            try:
+                _hold(cache_path.parent / f"{cache_path.name}.lock")
+            except OSError:
+                pass
+    if not eager and "numba" not in sys.modules and "haplotype_reconstruction.core.kernels" not in sys.modules:
         return
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
     import numba
     from haplotype_reconstruction.core.kernels import enable_caches
     from haplotype_reconstruction.engine.kernels import (
@@ -167,4 +276,4 @@ def activate_in_worker() -> None:
         install_compile_lock()
         install_cache_path_check_once()
         _GUARDS_INSTALLED = True
-    enable_caches()
+    enable_caches(cache_dir)

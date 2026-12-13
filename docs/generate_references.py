@@ -10,17 +10,19 @@ from __future__ import annotations
 
 import argparse
 import ast
+import io
 import json
 import sys
+import tokenize
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-from haplotype_reconstruction.core.files import atomic_path  # noqa: E402
-DOCS = ROOT / "docs"
-PACKAGE = ROOT / "haplotype_reconstruction"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from haplotype_reconstruction.core.files import atomic_path  # noqa: E402
+
+DOCS = ROOT / "docs"
+PACKAGE = ROOT / "haplotype_reconstruction"
 
 
 def cell(value) -> str:
@@ -39,11 +41,25 @@ def parameter_catalog() -> list[dict]:
     for path in sorted([*PACKAGE.rglob("*parameters.py"), PACKAGE / "core/ties.py"]):
         source = path.read_text()
         lines = source.splitlines()
+        inline_comments = {
+            token.start[0]: token.string.lstrip("#").strip()
+            for token in tokenize.generate_tokens(io.StringIO(source).readline)
+            if token.type == tokenize.COMMENT
+        }
         tree = ast.parse(source)
         module = ".".join(path.relative_to(PACKAGE).with_suffix("").parts)
         module_doc = ast.get_docstring(tree) or ""
 
-        def declarations(body, owner="", description="", lines=lines, module=module, module_doc=module_doc, path=path):
+        def declarations(
+            body,
+            owner="",
+            description="",
+            lines=lines,
+            inline_comments=inline_comments,
+            module=module,
+            module_doc=module_doc,
+            path=path,
+        ):
             for node in body:
                 if isinstance(node, ast.ClassDef):
                     if path.name.endswith("parameters.py"):
@@ -85,9 +101,7 @@ def parameter_catalog() -> list[dict]:
                 while before >= 0 and lines[before].lstrip().startswith("#"):
                     comments.insert(0, lines[before].lstrip().lstrip("#").strip())
                     before -= 1
-                inline = (
-                    lines[node.end_lineno - 1].split("#", 1)[1].strip() if "#" in lines[node.end_lineno - 1] else ""
-                )
+                inline = inline_comments.get(node.end_lineno, "") if node.end_lineno is not None else ""
                 explanation = " ".join([*comments, inline]).strip()
                 if not provenance:
                     provenance = explanation or description.split("\n\n")[0] or module_doc.split("\n\n")[0]

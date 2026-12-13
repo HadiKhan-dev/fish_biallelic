@@ -50,8 +50,9 @@ from .assign import (
     _EMPTY_TABLE,
     _assign_sample_rle,
     _build_bin_assignments,
-    _compact_parallel_rle,
     _emission_mode,
+    _fill_emissions_sample,
+    _viterbi_12_fb_inplace,
     assign,
     assign_from_slots,
     chunk_patterns,
@@ -60,8 +61,10 @@ from .assign import (
 from .update import rle_fractional_step, rle_singleton_step, update_founders
 from .workspace import FixedKWorkspace
 
-# Transient frontier buffer ceiling; larger batches split cleanly with identical results.
+# Transient frontier buffer ceiling (scaled with thread count so wide nodes hit panel-parallel frontier);
+# larger batches split cleanly with identical results.
 _FRONTIER_BUFFER_BYTES = 32 * 1024 * 1024
+_FRONTIER_BUFFER_BYTES_PER_THREAD = 4 * 1024 * 1024
 
 
 def _readonly(*arrays):
@@ -159,7 +162,7 @@ def _distinct_byte_rows(rows):
 
 
 def _batch_chunk_slots(workspace: FixedKWorkspace, batch: np.ndarray, first: np.ndarray, second: np.ndarray):
-    """Populate Option 4B chunk tables once for a batch of panels and return per-panel slots."""
+    """Populate Option 4B chunk tables once for a batch of panels and return (b, n_chunks, state) slots."""
     b_count, k, length = batch.shape
     if workspace.all_unit:
         empty = np.zeros((b_count, 1, 1), dtype=np.int32)
@@ -174,7 +177,7 @@ def _batch_chunk_slots(workspace: FixedKWorkspace, batch: np.ndarray, first: np.
     )
     tables = workspace.patterns
     distinct_row_slots = tables.slots(row_pat_distinct)
-    all_row_slots = np.ascontiguousarray(distinct_row_slots[row_inverse], dtype=np.int32)
+    all_row_slots = np.ascontiguousarray(distinct_row_slots[row_inverse].transpose(0, 2, 1), dtype=np.int32)
 
     n_rows = len(row_first)
     pair_keys = row_inverse[:, first] * n_rows + row_inverse[:, second]
@@ -184,7 +187,8 @@ def _batch_chunk_slots(workspace: FixedKWorkspace, batch: np.ndarray, first: np.
     distinct_pair_pat = np.ascontiguousarray(row_pat_distinct[pair_i] & row_pat_distinct[pair_j], dtype=np.uint8)
     distinct_pair_slots = tables.slots(distinct_pair_pat)
     all_pair_slots = np.ascontiguousarray(
-        distinct_pair_slots[pair_inverse].reshape(b_count, len(first), workspace.n_chunks), dtype=np.int32
+        distinct_pair_slots[pair_inverse].reshape(b_count, len(first), workspace.n_chunks).transpose(0, 2, 1),
+        dtype=np.int32,
     )
     return all_row_slots, all_pair_slots
 
@@ -216,6 +220,7 @@ def _batch_chunk_slots(workspace: FixedKWorkspace, batch: np.ndarray, first: np.
             numba.float64,
             numba.types.Array(numba.boolean, 1, "C", readonly=True),
             numba.types.Array(numba.int32, 2, "C", readonly=True),
+            numba.int64,
         )
         for tab_ro in (False,)
     ),
@@ -248,8 +253,9 @@ def _assign_frontier_parallel(
     tie,
     uninformative,
     obs_bin_counts,
+    workers,
 ):
-    """Panel-parallel Option 4B + H4 A-step (one scratch slab per panel, bit-identical to scalar)."""
+    """Panel-parallel Option 4B + H4 A-step with preallocated per-worker scratch slabs."""
     b_count = batch.shape[0]
     n = c0b.shape[0]
     n_bins = c0b.shape[1]
@@ -281,84 +287,108 @@ def _assign_frontier_parallel(
     cert_hits = 0
     active_cnt = 0
 
-    for panel in prange(b_count):
-        f_d1 = np.empty((k_alloc, b_alloc), dtype=np.float64)
-        em = np.empty((n_states, b_alloc), dtype=np.float64)
-        const_tot = np.empty(n_states, dtype=np.float64)
-        state_cost = np.empty(n_states, dtype=np.float64)
-        bin_cost = np.empty(n_states, dtype=np.float64)
-        alpha = np.empty((n_states, b_alloc), dtype=np.float64)
-        beta = np.empty((n_states, b_alloc), dtype=np.float64)
-        best_wk = np.empty(k_alloc, dtype=np.float64)
-        best_ku = np.empty(k_alloc, dtype=np.float64)
-        g_buf = np.empty(n_states, dtype=np.float64)
-        g_wk = np.empty(k_alloc, dtype=np.float64)
-        g_ku = np.empty(k_alloc, dtype=np.float64)
-        cur_ties = np.empty(n_states, dtype=np.int32)
-        prev_ties = np.empty(n_states, dtype=np.int32)
-        panel_hits = 0
-        panel_act = 0
-        for s in range(n):
-            n_segs, ch, act, multi_tied, thr = _assign_sample_rle(
-                s,
-                em_mode,
-                log_probs,
-                unknown_cost_by_sample,
-                c0b,
-                kw_cb,
-                ww_b,
-                d_tab,
-                w_tab,
-                k_tab,
-                all_row_slots[panel],
-                all_pair_slots[panel],
-                bin_starts,
-                bin_stops,
-                bin_cstart,
-                bin_cstop,
-                batch[panel],
-                first,
-                second,
-                penalties,
-                min_pen,
-                unknown_entry,
-                k,
-                tie,
-                uninformative,
-                obs_bin_counts,
-                f_d1,
-                em,
-                const_tot,
-                state_cost,
-                bin_cost,
-                alpha,
-                beta,
-                best_wk,
-                best_ku,
-                g_buf,
-                g_wk,
-                g_ku,
-                cur_ties,
-                prev_ties,
-                assignments[panel],
-                per_sample_cost[panel],
-                unknown_slots[panel],
-                unknown_float[panel],
-                summary_mask[panel],
-                p_bstart[panel, s],
-                p_bstop[panel, s],
-                p_a[panel, s],
-                p_b[panel, s],
-                p_cat[panel, s],
-                p_n_ties[panel, s],
-            )
-            p_n_segs[panel, s] = n_segs
-            p_multi_tied[panel, s] = multi_tied
-            p_thr[panel, s] = thr
-            panel_hits += ch
-            panel_act += act
-        cert_hits += panel_hits
-        active_cnt += panel_act
+    if b_count > 0:
+        n_workers = workers if workers > 1 else 1
+        if n_workers > b_count:
+            n_workers = b_count
+
+        w_f_d1 = np.empty((n_workers, k_alloc), dtype=np.float64)
+        w_h_col = np.empty((n_workers, k_alloc), dtype=np.int64)
+        w_em = np.empty((n_workers, b_alloc, n_states), dtype=np.float64)
+        w_const_tot = np.empty((n_workers, n_states), dtype=np.float64)
+        w_state_cost = np.empty((n_workers, n_states), dtype=np.float64)
+        w_bin_cost = np.empty((n_workers, n_states), dtype=np.float64)
+        w_alpha = np.empty((n_workers, b_alloc, n_states), dtype=np.float64)
+        w_beta = np.empty((n_workers, b_alloc, n_states), dtype=np.float64)
+        w_best_wk = np.empty((n_workers, k_alloc), dtype=np.float64)
+        w_best_ku = np.empty((n_workers, k_alloc), dtype=np.float64)
+        w_g_buf = np.empty((n_workers, n_states), dtype=np.float64)
+        w_g_wk = np.empty((n_workers, k_alloc), dtype=np.float64)
+        w_g_ku = np.empty((n_workers, k_alloc), dtype=np.float64)
+        w_cur_ties = np.empty((n_workers, n_states), dtype=np.int32)
+        w_prev_ties = np.empty((n_workers, n_states), dtype=np.int32)
+
+        for w in prange(n_workers):
+            f_d1 = w_f_d1[w]
+            h_col = w_h_col[w]
+            em = w_em[w]
+            const_tot = w_const_tot[w]
+            state_cost = w_state_cost[w]
+            bin_cost = w_bin_cost[w]
+            alpha = w_alpha[w]
+            beta = w_beta[w]
+            best_wk = w_best_wk[w]
+            best_ku = w_best_ku[w]
+            g_buf = w_g_buf[w]
+            g_wk = w_g_wk[w]
+            g_ku = w_g_ku[w]
+            cur_ties = w_cur_ties[w]
+            prev_ties = w_prev_ties[w]
+            worker_hits = 0
+            worker_act = 0
+            for panel in range(w, b_count, n_workers):
+                for s in range(n):
+                    n_segs, ch, act, multi_tied, thr = _assign_sample_rle(
+                        s,
+                        em_mode,
+                        log_probs,
+                        unknown_cost_by_sample,
+                        c0b,
+                        kw_cb,
+                        ww_b,
+                        d_tab,
+                        w_tab,
+                        k_tab,
+                        all_row_slots[panel],
+                        all_pair_slots[panel],
+                        bin_starts,
+                        bin_stops,
+                        bin_cstart,
+                        bin_cstop,
+                        batch[panel],
+                        first,
+                        second,
+                        penalties,
+                        min_pen,
+                        unknown_entry,
+                        k,
+                        tie,
+                        uninformative,
+                        obs_bin_counts,
+                        f_d1,
+                        h_col,
+                        em,
+                        const_tot,
+                        state_cost,
+                        bin_cost,
+                        alpha,
+                        beta,
+                        best_wk,
+                        best_ku,
+                        g_buf,
+                        g_wk,
+                        g_ku,
+                        cur_ties,
+                        prev_ties,
+                        assignments[panel],
+                        per_sample_cost[panel],
+                        unknown_slots[panel],
+                        unknown_float[panel],
+                        summary_mask[panel],
+                        p_bstart[panel, s],
+                        p_bstop[panel, s],
+                        p_a[panel, s],
+                        p_b[panel, s],
+                        p_cat[panel, s],
+                        p_n_ties[panel, s],
+                    )
+                    p_n_segs[panel, s] = n_segs
+                    p_multi_tied[panel, s] = multi_tied
+                    p_thr[panel, s] = thr
+                    worker_hits += ch
+                    worker_act += act
+            cert_hits += worker_hits
+            active_cnt += worker_act
 
     return (
         assignments,
@@ -377,6 +407,278 @@ def _assign_frontier_parallel(
         p_thr,
         cert_hits,
         active_cnt,
+    )
+
+
+@kernel(
+    overloads=tuple(
+        (
+            numba.int64,
+            numba.types.Array(numba.float64, 3, "C", readonly=True),
+            numba.types.Array(numba.float64, 3, "C", readonly=True),
+            numba.types.Array(numba.float64, 2, "C", readonly=True),
+            numba.types.Array(numba.float64, 2, "C", readonly=True),
+            numba.types.Array(numba.float64, 2, "C", readonly=True),
+            numba.types.Array(numba.float64, 2, "C", readonly=tab_ro),
+            numba.types.Array(numba.float64, 2, "C", readonly=tab_ro),
+            numba.types.Array(numba.float64, 2, "C", readonly=tab_ro),
+            numba.types.Array(numba.int32, 3, "C", readonly=False),
+            numba.types.Array(numba.int32, 3, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 3, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.int64, 1, "C", readonly=True),
+            numba.types.Array(numba.float64, 1, "C", readonly=True),
+            numba.float64,
+            numba.int64,
+            numba.types.Array(numba.uint8, 3, "C", readonly=False),
+            numba.types.Array(numba.int32, 3, "C", readonly=False),
+            numba.types.Array(numba.int32, 3, "C", readonly=False),
+            numba.types.Array(numba.int16, 3, "C", readonly=False),
+            numba.types.Array(numba.int16, 3, "C", readonly=False),
+            numba.types.Array(numba.int8, 3, "C", readonly=False),
+            numba.types.Array(numba.int32, 3, "C", readonly=False),
+            numba.types.Array(numba.int32, 2, "C", readonly=False),
+            numba.types.Array(numba.boolean, 2, "C", readonly=False),
+            numba.types.Array(numba.float64, 2, "C", readonly=False),
+            numba.int64,
+        )
+        for tab_ro in (False,)
+    ),
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def _compact_frontier_rle(
+    em_mode,
+    log_probs,
+    unknown_cost_by_sample,
+    c0b,
+    kw_cb,
+    ww_b,
+    d_tab,
+    w_tab,
+    k_tab,
+    all_row_slots,
+    all_pair_slots,
+    bin_starts,
+    bin_stops,
+    bin_cstart,
+    bin_cstop,
+    batch,
+    first,
+    second,
+    penalties,
+    unknown_entry,
+    k,
+    summary_mask,
+    p_bstart,
+    p_bstop,
+    p_a,
+    p_b,
+    p_cat,
+    p_n_ties,
+    p_n_segs,
+    p_multi_tied,
+    p_thr,
+    workers,
+):
+    """Panel-parallel RLE compaction for an entire frontier batch in one parallel launch."""
+    b_count = batch.shape[0]
+    n = c0b.shape[0]
+    n_bins = c0b.shape[1]
+    n_pairs = len(first)
+    n_states = n_pairs + k + 1
+
+    panel_seg_ptr = np.zeros(b_count + 1, dtype=np.int64)
+    panel_tie_ptr = np.zeros(b_count + 1, dtype=np.int64)
+    all_seg_offsets = np.zeros((b_count, n + 1), dtype=np.int32)
+    all_tie_base = np.zeros((b_count, n + 1), dtype=np.int32)
+    panel_has_multi = np.zeros(b_count, dtype=np.bool_)
+    multi_panels = np.empty(b_count, dtype=np.int64)
+    n_multi_panels = 0
+
+    for panel in range(b_count):
+        seg_tot = 0
+        tie_tot = 0
+        has_m = False
+        for s in range(n):
+            ns = int(p_n_segs[panel, s])
+            seg_tot += ns
+            all_seg_offsets[panel, s + 1] = np.int32(seg_tot)
+            for idx in range(ns):
+                nt = int(p_n_ties[panel, s, idx])
+                if nt > 1:
+                    tie_tot += nt
+            all_tie_base[panel, s + 1] = np.int32(tie_tot)
+            if p_multi_tied[panel, s]:
+                has_m = True
+        panel_seg_ptr[panel + 1] = panel_seg_ptr[panel] + seg_tot
+        panel_tie_ptr[panel + 1] = panel_tie_ptr[panel] + tie_tot
+        if has_m:
+            panel_has_multi[panel] = True
+            multi_panels[n_multi_panels] = panel
+            n_multi_panels += 1
+
+    total_segs = int(panel_seg_ptr[b_count])
+    total_ties = int(panel_tie_ptr[b_count])
+    all_seg_bstart = np.empty(total_segs, dtype=np.int32)
+    all_seg_bstop = np.empty(total_segs, dtype=np.int32)
+    all_seg_a = np.empty(total_segs, dtype=np.int16)
+    all_seg_b = np.empty(total_segs, dtype=np.int16)
+    all_seg_cat = np.empty(total_segs, dtype=np.int8)
+    all_tie_offsets = np.zeros(total_segs + b_count, dtype=np.int32)
+    all_tie_states = np.empty(total_ties, dtype=np.int32)
+
+    if b_count > 0:
+        n_copy_workers = workers if workers > 1 else 1
+        if n_copy_workers > b_count:
+            n_copy_workers = b_count
+        for w in prange(n_copy_workers):
+            for panel in range(w, b_count, n_copy_workers):
+                if panel_has_multi[panel]:
+                    continue
+                seg_base = int(panel_seg_ptr[panel])
+                toff_base = seg_base + panel
+                tie_base_p = int(panel_tie_ptr[panel])
+                all_tie_offsets[toff_base] = 0
+                for s in range(n):
+                    ns = int(p_n_segs[panel, s])
+                    seg_local = int(all_seg_offsets[panel, s])
+                    tie_local = int(all_tie_base[panel, s])
+                    for idx in range(ns):
+                        g_seg = seg_base + seg_local
+                        all_seg_bstart[g_seg] = p_bstart[panel, s, idx]
+                        all_seg_bstop[g_seg] = p_bstop[panel, s, idx]
+                        all_seg_a[g_seg] = p_a[panel, s, idx]
+                        all_seg_b[g_seg] = p_b[panel, s, idx]
+                        all_seg_cat[g_seg] = p_cat[panel, s, idx]
+                        if p_n_ties[panel, s, idx] > 1:
+                            for st in range(n_states):
+                                if summary_mask[panel, s, st] != 0:
+                                    all_tie_states[tie_base_p + tie_local] = st
+                                    tie_local += 1
+                        all_tie_offsets[toff_base + seg_local + 1] = np.int32(tie_local)
+                        seg_local += 1
+
+    if n_multi_panels > 0:
+        b_alloc = max(1, n_bins)
+        k_alloc = max(1, k)
+        refill_workers = workers if workers > 1 else 1
+        if refill_workers > n_multi_panels:
+            refill_workers = n_multi_panels
+        w_f_d1 = np.empty((refill_workers, k_alloc), dtype=np.float64)
+        w_h_col = np.empty((refill_workers, k_alloc), dtype=np.int64)
+        w_em = np.empty((refill_workers, b_alloc, n_states), dtype=np.float64)
+        w_alpha = np.empty((refill_workers, b_alloc, n_states), dtype=np.float64)
+        w_beta = np.empty((refill_workers, b_alloc, n_states), dtype=np.float64)
+        w_best_wk = np.empty((refill_workers, k_alloc), dtype=np.float64)
+        w_best_ku = np.empty((refill_workers, k_alloc), dtype=np.float64)
+        w_g_buf = np.empty((refill_workers, n_states), dtype=np.float64)
+        w_g_wk = np.empty((refill_workers, k_alloc), dtype=np.float64)
+        w_g_ku = np.empty((refill_workers, k_alloc), dtype=np.float64)
+
+        for rw in prange(refill_workers):
+            f_d1 = w_f_d1[rw]
+            h_col = w_h_col[rw]
+            em = w_em[rw]
+            alpha = w_alpha[rw]
+            beta = w_beta[rw]
+            best_wk = w_best_wk[rw]
+            best_ku = w_best_ku[rw]
+            g_buf = w_g_buf[rw]
+            g_wk = w_g_wk[rw]
+            g_ku = w_g_ku[rw]
+            for mi in range(rw, n_multi_panels, refill_workers):
+                panel = multi_panels[mi]
+                seg_base = int(panel_seg_ptr[panel])
+                toff_base = seg_base + panel
+                tie_base_p = int(panel_tie_ptr[panel])
+                all_tie_offsets[toff_base] = 0
+                for s in range(n):
+                    ns = int(p_n_segs[panel, s])
+                    seg_local = int(all_seg_offsets[panel, s])
+                    tie_local = int(all_tie_base[panel, s])
+                    if p_multi_tied[panel, s]:
+                        _fill_emissions_sample(
+                            s,
+                            em_mode,
+                            log_probs,
+                            unknown_cost_by_sample,
+                            c0b,
+                            kw_cb,
+                            ww_b,
+                            d_tab,
+                            w_tab,
+                            k_tab,
+                            all_row_slots[panel],
+                            all_pair_slots[panel],
+                            bin_starts,
+                            bin_stops,
+                            bin_cstart,
+                            bin_cstop,
+                            batch[panel],
+                            first,
+                            second,
+                            k,
+                            f_d1,
+                            h_col,
+                            em,
+                        )
+                        _viterbi_12_fb_inplace(
+                            em, first, second, penalties, unknown_entry, k, alpha, beta, best_wk, best_ku, g_buf, g_wk, g_ku
+                        )
+                        thr = p_thr[panel, s]
+                        for idx in range(ns):
+                            g_seg = seg_base + seg_local
+                            all_seg_bstart[g_seg] = p_bstart[panel, s, idx]
+                            all_seg_bstop[g_seg] = p_bstop[panel, s, idx]
+                            all_seg_a[g_seg] = p_a[panel, s, idx]
+                            all_seg_b[g_seg] = p_b[panel, s, idx]
+                            all_seg_cat[g_seg] = p_cat[panel, s, idx]
+                            if p_n_ties[panel, s, idx] > 1:
+                                b_rep = p_bstart[panel, s, idx]
+                                a_rep = alpha[b_rep]
+                                b_rep_row = beta[b_rep]
+                                cat_rep = int(p_cat[panel, s, idx])
+                                lo = 0 if cat_rep == 0 else (n_pairs if cat_rep == 1 else n_pairs + k)
+                                hi = n_pairs if cat_rep == 0 else (n_pairs + k if cat_rep == 1 else n_states)
+                                for st in range(lo, hi):
+                                    if -(a_rep[st] + b_rep_row[st]) <= thr:
+                                        all_tie_states[tie_base_p + tie_local] = st
+                                        tie_local += 1
+                            all_tie_offsets[toff_base + seg_local + 1] = np.int32(tie_local)
+                            seg_local += 1
+                    else:
+                        for idx in range(ns):
+                            g_seg = seg_base + seg_local
+                            all_seg_bstart[g_seg] = p_bstart[panel, s, idx]
+                            all_seg_bstop[g_seg] = p_bstop[panel, s, idx]
+                            all_seg_a[g_seg] = p_a[panel, s, idx]
+                            all_seg_b[g_seg] = p_b[panel, s, idx]
+                            all_seg_cat[g_seg] = p_cat[panel, s, idx]
+                            if p_n_ties[panel, s, idx] > 1:
+                                for st in range(n_states):
+                                    if summary_mask[panel, s, st] != 0:
+                                        all_tie_states[tie_base_p + tie_local] = st
+                                        tie_local += 1
+                            all_tie_offsets[toff_base + seg_local + 1] = np.int32(tie_local)
+                            seg_local += 1
+
+    return (
+        panel_seg_ptr,
+        panel_tie_ptr,
+        all_seg_offsets,
+        all_seg_bstart,
+        all_seg_bstop,
+        all_seg_a,
+        all_seg_b,
+        all_seg_cat,
+        all_tie_offsets,
+        all_tie_states,
     )
 
 
@@ -494,19 +796,21 @@ def _assignment_batch(workspace: FixedKWorkspace, matrices, keys):
     b_count = len(matrices)
     k = matrices[0].shape[0]
     n_states = k * (k + 1) // 2 + k + 1
-    est_bytes = b_count * workspace.samples * (max(1, workspace.n_bins) * 20 + n_states)
-    if b_count > 1 and est_bytes > _FRONTIER_BUFFER_BYTES:
-        half = b_count // 2
-        _assignment_batch(workspace, matrices[:half], keys[:half])
-        _assignment_batch(workspace, matrices[half:], keys[half:])
+    threads = workspace.refresh_threads()
+    per_panel_bytes = max(1, workspace.samples * (max(1, workspace.n_bins) * 20 + n_states))
+    frontier_budget = max(_FRONTIER_BUFFER_BYTES, _FRONTIER_BUFFER_BYTES_PER_THREAD * threads)
+    max_panels = max(1, frontier_budget // per_panel_bytes)
+    if b_count > 1 and b_count > max_panels:
+        for start in range(0, b_count, max_panels):
+            stop = min(b_count, start + max_panels)
+            _assignment_batch(workspace, matrices[start:stop], keys[start:stop])
         return
 
     batch = np.ascontiguousarray(np.stack(matrices), dtype=np.int64)
     first, second = pair_indices(k)
     all_row_slots, all_pair_slots = _batch_chunk_slots(workspace, batch, first, second)
-    threads = workspace.refresh_threads()
 
-    if threads == 1 or b_count < threads:
+    if threads == 1 or b_count < min(threads, max(1, workspace.samples)):
         use_parallel = threads > 1
         for index, key in enumerate(keys):
             workspace.fit_schedule_counts["a_evaluations"] += 1
@@ -516,6 +820,7 @@ def _assignment_batch(workspace: FixedKWorkspace, matrices, keys):
                 all_row_slots[index],
                 all_pair_slots[index],
                 parallel=use_parallel,
+                slots_transposed=True,
             )
             workspace.remember_assignment(key, _assignment_record(*res))
         return
@@ -529,6 +834,7 @@ def _assignment_batch(workspace: FixedKWorkspace, matrices, keys):
     penalties = workspace.edge_penalties(k)
     u_entry = workspace.unknown_entry(k)
     tie = workspace.a_policy.quantum()
+    workers = max(1, int(threads))
 
     (
         assignments,
@@ -572,64 +878,75 @@ def _assignment_batch(workspace: FixedKWorkspace, matrices, keys):
         tie,
         workspace.uninformative,
         workspace.obs_bin_counts,
+        workers,
     )
     workspace.fit_schedule_counts["cert_hits"] += int(cert_hits)
     workspace.fit_schedule_counts["cert_total"] += int(active_cnt)
 
+    (
+        panel_seg_ptr,
+        panel_tie_ptr,
+        all_seg_offsets,
+        all_seg_bstart,
+        all_seg_bstop,
+        all_seg_a,
+        all_seg_b,
+        all_seg_cat,
+        all_tie_offsets,
+        all_tie_states,
+    ) = _compact_frontier_rle(
+        em_mode,
+        workspace.log_probs,
+        workspace.unknown_cost_by_sample,
+        workspace.c0b,
+        workspace.kw_cb,
+        workspace.ww_bin_emissions,
+        d_tab,
+        w_tab,
+        k_tab,
+        all_row_slots,
+        all_pair_slots,
+        workspace.bin_starts,
+        workspace.bin_stops,
+        workspace.bin_chunk_starts,
+        workspace.bin_chunk_stops,
+        batch,
+        first,
+        second,
+        penalties,
+        u_entry,
+        k,
+        mask,
+        p_bstart,
+        p_bstop,
+        p_a,
+        p_b,
+        p_cat,
+        p_n_ties,
+        p_n_segs,
+        p_multi_tied,
+        p_thr,
+        workers,
+    )
+
     for index, key in enumerate(keys):
-        (
-            seg_offsets,
-            seg_bstart,
-            seg_bstop,
-            seg_a,
-            seg_b,
-            seg_cat,
-            tie_offsets,
-            tie_states,
-        ) = _compact_parallel_rle(
-            em_mode,
-            workspace.log_probs,
-            workspace.unknown_cost_by_sample,
-            workspace.c0b,
-            workspace.kw_cb,
-            workspace.ww_bin_emissions,
-            d_tab,
-            w_tab,
-            k_tab,
-            all_row_slots[index],
-            all_pair_slots[index],
-            workspace.bin_starts,
-            workspace.bin_stops,
-            workspace.bin_chunk_starts,
-            workspace.bin_chunk_stops,
-            batch[index],
-            first,
-            second,
-            penalties,
-            u_entry,
-            k,
-            mask[index],
-            p_bstart[index],
-            p_bstop[index],
-            p_a[index],
-            p_b[index],
-            p_cat[index],
-            p_n_ties[index],
-            p_n_segs[index],
-            p_multi_tied[index],
-            p_thr[index],
-        )
+        s0 = int(panel_seg_ptr[index])
+        s1 = int(panel_seg_ptr[index + 1])
+        to0 = s0 + index
+        to1 = s1 + index + 1
+        t0 = int(panel_tie_ptr[index])
+        t1 = int(panel_tie_ptr[index + 1])
         bin_rle = _build_bin_assignments(
             workspace,
             k,
-            seg_offsets,
-            seg_bstart,
-            seg_bstop,
-            seg_a,
-            seg_b,
-            seg_cat,
-            tie_offsets,
-            tie_states,
+            all_seg_offsets[index].copy(),
+            all_seg_bstart[s0:s1].copy(),
+            all_seg_bstop[s0:s1].copy(),
+            all_seg_a[s0:s1].copy(),
+            all_seg_b[s0:s1].copy(),
+            all_seg_cat[s0:s1].copy(),
+            all_tie_offsets[to0:to1].copy(),
+            all_tie_states[t0:t1].copy(),
             unknown_float[index].copy(),
         )
         record = _assignment_record(
@@ -751,18 +1068,29 @@ def _transition_batch(workspace: FixedKWorkspace, matrices, keys, schedule_rever
 # The frontier engine.
 # ---------------------------------------------------------------------------------------------
 def _best_cycle_state(workspace, cycle_keys):
-    """(key, assignment record) of the lowest-NLL state of a cycle of the coordinate map."""
-    best_key, best = None, None
+    """(key, assignment record) of the lowest-NLL state of a cycle of the coordinate map.
+
+    Collects every cycle state within ``workspace.cycle_policy.quantum()`` of the cycle minimum and
+    breaks ties canonically by row-major allele bytes, respecting ``workspace.cycle_policy.reverse``.
+    """
+    entries = []
     for key in cycle_keys:
         record = workspace.cached_assignment(key)
         if record is None:
             record = _assignment_scalar(workspace, workspace.state_from_key(key), key)
-        if best is None or record[3] < best[3] - workspace.cycle_policy.quantum():
-            best_key, best = key, record
-    return best_key, best
+        entries.append((key, record))
+    min_nll = min(record[3] for _, record in entries)
+    quantum = workspace.cycle_policy.quantum()
+    tied = [(key, record) for key, record in entries if record[3] <= min_nll + quantum]
+    if len(tied) == 1:
+        return tied[0]
+    key_fn = lambda item: workspace.state_from_key(item[0]).astype(np.int8).tobytes()
+    if workspace.cycle_policy.reverse:
+        return max(tied, key=key_fn)
+    return min(tied, key=key_fn)
 
 
-def _frontier_fits(workspace, starts, max_iterations, with_initial, schedule_reverse=False):
+def _frontier_fits(workspace, starts, max_iterations, with_initial, schedule_reverse=False, start_keys=None):
     """Fit distinct same-K starts together; returns final fits (and initial assignment-only fits
     when ``with_initial``) in start order, remembering both in the workspace."""
     count = len(starts)
@@ -773,6 +1101,7 @@ def _frontier_fits(workspace, starts, max_iterations, with_initial, schedule_rev
     fit_keys = [None] * count
     initial_keys = [None] * count
     state_keys = [None] * count
+    initial_state_keys = [None] * count
     previous_assignments = [None] * count
     completed = [0] * count
     paths = [None] * count
@@ -780,23 +1109,24 @@ def _frontier_fits(workspace, starts, max_iterations, with_initial, schedule_rev
     cached_finals = [None] * count
     active = []
     for index, start in enumerate(starts):
-        fit_keys[index] = workspace.fit_key(start, max_iterations, schedule_reverse)
+        s_key = workspace.state_key(start) if start_keys is None else start_keys[index]
+        initial_state_keys[index] = s_key
+        fit_keys[index] = workspace.fit_key_from_state(s_key, max_iterations, schedule_reverse)
         cached_finals[index] = workspace.cached_fit(fit_keys[index])
         if cached_finals[index] is not None:
             usage_ties[index] = workspace.fit_encountered_usage_tie(fit_keys[index])
         if with_initial:
-            initial_keys[index] = workspace.fit_key(start, 0)
+            initial_keys[index] = workspace.fit_key_from_state(s_key, 0)
             initials[index] = workspace.cached_fit(initial_keys[index])
         if cached_finals[index] is not None and (not with_initial or initials[index] is not None):
             finals[index] = cached_finals[index]
             continue
-        key = workspace.state_key(start)
-        state_keys[index] = key
-        paths[index] = [key]
-        first_visits[index] = {key: 0}
+        state_keys[index] = s_key
+        paths[index] = [s_key]
+        first_visits[index] = {s_key: 0}
         active.append(index)
 
-    def finish(index, result, fixed_point):
+    def finish(index, result, fixed_point, packed_final=None):
         finals[index] = result
         workspace.remember_fit(
             fit_keys[index],
@@ -804,9 +1134,12 @@ def _frontier_fits(workspace, starts, max_iterations, with_initial, schedule_rev
             fixed_point=fixed_point,
             schedule_reverse=schedule_reverse,
             usage_tie=usage_ties[index],
+            packed=packed_final,
         )
         if with_initial:
-            workspace.remember_fit(initial_keys[index], initials[index], fixed_point=False)
+            workspace.remember_fit(
+                initial_keys[index], initials[index], fixed_point=False, packed=initial_state_keys[index]
+            )
 
     assignment_only = limit == 0
     while active:
@@ -845,7 +1178,7 @@ def _frontier_fits(workspace, starts, max_iterations, with_initial, schedule_rev
                 finish(index, cached_finals[index], False)
                 continue
             if completed[index] >= limit:
-                finish(index, _fit_result(workspace.state_from_key(key), record, limit), False)
+                finish(index, _fit_result(workspace.state_from_key(key), record, limit), False, packed_final=key)
                 continue
             usage_ties[index] |= tied
             completed[index] += 1
@@ -853,13 +1186,18 @@ def _frontier_fits(workspace, starts, max_iterations, with_initial, schedule_rev
                 reported = completed[index]
                 if not _same_rle_assignments(record, previous_assignments[index]) and completed[index] < limit:
                     reported += 1
-                finish(index, _fit_result(workspace.state_from_key(key), record, reported), True)
+                finish(index, _fit_result(workspace.state_from_key(key), record, reported), True, packed_final=key)
                 continue
             previous_assignments[index] = (record[0], record[6])
             cycle_start = first_visits[index].get(next_key)
             if cycle_start is not None:
                 endpoint_key, endpoint = _best_cycle_state(workspace, paths[index][int(cycle_start) :])
-                finish(index, _fit_result(workspace.state_from_key(endpoint_key), endpoint, limit), False)
+                finish(
+                    index,
+                    _fit_result(workspace.state_from_key(endpoint_key), endpoint, limit),
+                    False,
+                    packed_final=endpoint_key,
+                )
                 continue
             state_keys[index] = next_key
             first_visits[index][next_key] = completed[index]
@@ -871,20 +1209,23 @@ def _frontier_fits(workspace, starts, max_iterations, with_initial, schedule_rev
     return finals, usage_ties
 
 
-def _scheduled_starts(workspace, starts, max_iterations, with_initial, quanta, schedule_reverse):
+def _scheduled_starts(workspace, starts, max_iterations, with_initial, quanta, schedule_reverse, start_keys=None):
     _check_quanta(workspace, quanta)
     starts = [np.ascontiguousarray(start, dtype=np.int64) for start in starts]
     if not starts:
         return [], []
-    unique, distinct, replay = {}, [], []
-    for start in starts:
-        key = start.tobytes()
+    unique, distinct, distinct_keys, replay = {}, [], [], []
+    for idx, start in enumerate(starts):
+        key = workspace.state_key(start) if start_keys is None else start_keys[idx]
         index = unique.get(key)
         if index is None:
             index = unique[key] = len(distinct)
             distinct.append(start)
+            distinct_keys.append(key)
         replay.append(index)
-    records, tied = _frontier_fits(workspace, distinct, max_iterations, with_initial, schedule_reverse)
+    records, tied = _frontier_fits(
+        workspace, distinct, max_iterations, with_initial, schedule_reverse, start_keys=distinct_keys
+    )
     return [records[index] for index in replay], [tied[index] for index in replay]
 
 
@@ -983,14 +1324,23 @@ def fit_families(
     starts = [np.ascontiguousarray(start, dtype=np.int64) for start in starts]
     if max_iterations > 0:
         starts = [np.ascontiguousarray(start[lexicographic_row_order(start)]) for start in starts]
-    primary, tied = _scheduled_starts(workspace, starts, max_iterations, with_initial, quanta, False)
+    start_keys = [workspace.state_key(start) for start in starts]
+    primary, tied = _scheduled_starts(
+        workspace, starts, max_iterations, with_initial, quanta, False, start_keys=start_keys
+    )
     branch = [index for index, value in enumerate(tied) if value]
     workspace.fit_schedule_counts["family_starts"] += len(starts)
     workspace.fit_schedule_counts["branched_starts"] += len(branch)
     alternate = {}
     if branch:
         records, _ = _scheduled_starts(
-            workspace, [starts[index] for index in branch], max_iterations, False, quanta, True
+            workspace,
+            [starts[index] for index in branch],
+            max_iterations,
+            False,
+            quanta,
+            True,
+            start_keys=[start_keys[index] for index in branch],
         )
         alternate = dict(zip(branch, records, strict=False))
     result: list[Any] = []
@@ -1059,7 +1409,8 @@ def fit_panels(
     """Synchronized and refitted solutions, retaining both schedule endpoints per start."""
     _check_quanta(workspace, quanta)
     quanta = workspace.quanta
-    pending, roots, seen, certified_before = [], [], set(), {}
+    pending: list[tuple[np.ndarray, tuple]] = []
+    roots, seen, certified_before = [], set(), {}
     for start in starts:
         rows = np.ascontiguousarray(unique_rows(np.asarray(start)), dtype=np.int64)
         key = workspace.state_key(rows)
@@ -1067,35 +1418,47 @@ def fit_panels(
             continue
         seen.add(key)
         roots.append(key)
-        pending.append(rows)
-        certified_before[key] = workspace.certifies_fixed_point(rows)
+        pending.append((rows, key))
+        certified_before[key] = workspace.certifies_fixed_point_key(key)
     synchronized, refitted = [], []
     initial_keys: dict[tuple, bytes] = {}
     endpoints: dict[tuple, set[bytes]] = {}
     collapsed: dict[tuple, set[tuple]] = {}
     capture_initial = True
     while pending:
-        grouped: dict[int, list[np.ndarray]] = {}
-        for rows in pending:
-            grouped.setdefault(len(rows), []).append(rows)
+        grouped: dict[int, list[tuple[np.ndarray, tuple]]] = {}
+        for item in pending:
+            grouped.setdefault(len(item[0]), []).append(item)
         pending = []
         for k in sorted(grouped):
-            group = grouped[k]
+            items = grouped[k]
+            group = [item[0] for item in items]
             records: Sequence[tuple[FitResult | None, tuple[FitResult, ...]]]
             if capture_initial:
                 records = fit_families(workspace, group, max_iterations, with_initial=True)
             else:
                 records = [(None, family) for family in fit_families(workspace, group, max_iterations)]
-            for start, (initial, family) in zip(group, records, strict=False):
-                source_key = workspace.state_key(start)
+            # Per-k-group canonical_solution memo: `records` keeps every `fit[1]` alive for the
+            # whole loop and `workspace.fixed_point_keys` is constant within the loop.
+            canon_cache: dict[tuple[int, int, bool], FixedKSolution] = {}
+            for (_, source_key), (initial, family) in zip(items, records, strict=False):
                 endpoints.setdefault(source_key, set())
                 collapsed.setdefault(source_key, set())
                 if initial is not None:
-                    solution = canonical_solution(initial, workspace if certified_before[source_key] else None, quanta)
+                    is_cert = bool(certified_before[source_key])
+                    c_key = (id(initial[1]), int(initial[4]), is_cert)
+                    solution = canon_cache.get(c_key)
+                    if solution is None:
+                        solution = canonical_solution(initial, workspace if is_cert else None, quanta)
+                        canon_cache[c_key] = solution
                     synchronized.append(solution)
                     initial_keys[source_key] = solution.key
                 for final in family:
-                    solution = canonical_solution(final, workspace, quanta)
+                    c_key = (id(final[1]), int(final[4]), True)
+                    solution = canon_cache.get(c_key)
+                    if solution is None:
+                        solution = canonical_solution(final, workspace, quanta)
+                        canon_cache[c_key] = solution
                     rows = np.ascontiguousarray(unique_rows(solution.haplotypes), dtype=np.int64)
                     if len(rows) == solution.k:
                         refitted.append(solution)
@@ -1105,7 +1468,7 @@ def fit_panels(
                     collapsed[source_key].add(key)
                     if key not in seen:
                         seen.add(key)
-                        pending.append(rows)
+                        pending.append((rows, key))
         capture_initial = False
     synchronized_unique = deduplicate(synchronized, quanta=quanta, reverse=workspace.reverse)
     refitted_unique = deduplicate(refitted, quanta=quanta, reverse=workspace.reverse)

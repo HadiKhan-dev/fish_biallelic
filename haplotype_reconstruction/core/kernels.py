@@ -14,6 +14,7 @@ import hashlib
 import itertools
 import os
 import pickle
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -106,20 +107,40 @@ class KernelDeclaration:
     cache: bool = False
 
 
+_CACHE_STATE_LOCK = threading.RLock()
 _DECLARATIONS: dict[tuple[str, str], KernelDeclaration] = {}
 _CACHED_DISPATCHERS: set[Any] = set()
+_UNSET = object()
+_CACHES_ENABLED: bool = False
+_ENABLED_CACHE_DIR: str | None = None
+
+
+def _activate_dispatcher_cache(dispatcher: Any) -> bool:
+    with _CACHE_STATE_LOCK:
+        if dispatcher in _CACHED_DISPATCHERS:
+            return True
+        if _ENABLED_CACHE_DIR:
+            numba.config.CACHE_DIR = _ENABLED_CACHE_DIR
+        try:
+            dispatcher.enable_caching()
+        except (OSError, RuntimeError):
+            return False
+        _CACHED_DISPATCHERS.add(dispatcher)
+        return True
 
 
 def kernel(*, overloads: Iterable[tuple[Any, ...]], **options: Any) -> Callable:
     """Decorate a function with lazy njit and record its intended overloads.
 
     ``overloads`` contains argument-type tuples, never explicit return signatures.
+    Exact duplicate overload tuples are deduplicated while preserving declaration order.
     Compilation options go unchanged to njit except cache=True, which is activated
-    explicitly by enable_caches at runtime. Fastmath is refused because the run's
+    explicitly by enable_caches at runtime (and automatically for lazily imported
+    modules once enable_caches has been activated). Fastmath is refused because the run's
     numerical policy excludes it. No compilation happens here, and actual dispatch
     stays open to additional signatures so the audit can find missing declarations.
     """
-    signatures = tuple(tuple(signature) for signature in overloads)
+    signatures = tuple(dict.fromkeys(tuple(signature) for signature in overloads))
     cache = bool(options.pop("cache", False))
     if options.get("fastmath", False):
         raise ValueError("kernel numerical policy requires fastmath=False")
@@ -130,8 +151,11 @@ def kernel(*, overloads: Iterable[tuple[Any, ...]], **options: Any) -> Callable:
         dispatcher = numba.njit(cache=False, **options)(function)
         key = function.__module__, function.__qualname__
         declaration = KernelDeclaration(*key, signatures, dispatcher, cache)
-        _DECLARATIONS[key] = declaration
         dispatcher.kernel_declaration = declaration
+        with _CACHE_STATE_LOCK:
+            _DECLARATIONS[key] = declaration
+            if cache and _CACHES_ENABLED:
+                _activate_dispatcher_cache(dispatcher)
         return dispatcher
 
     return decorate
@@ -326,43 +350,66 @@ def install_compile_lock() -> None:
     cast(Any, caching.IndexDataCacheFile).save = save_locked
 
 
-def enable_caches() -> tuple[str, ...]:
+def enable_caches(directory: str | os.PathLike[str] | None | object = _UNSET) -> tuple[str, ...]:
     """Activate requested disk caches explicitly, after runtime chooses its namespace.
 
     The engine calls this before warm-up or task execution, after importing kernels.
-    A newly imported kernel is picked up on the next call. No compilation is forced.
-    Always installs the signature guard and per-overload/index compile locks before
-    enabling disk caches so direct callers (including tests and replay tools) never
-    race on a shared Numba cache. Unavailable disk caches leave dispatch lazy and
-    return their names for the runtime diagnostic; other kernels can still use their
-    caches. A configured cache directory (NUMBA_CACHE_DIR) that cannot be created or
-    written leaves every kernel lazy: Numba would otherwise fall back to a cache beside
-    the source, inside the installed package.
+    Once activated, the enabled cache directory is sticky: any ``@kernel(cache=True)``
+    module imported lazily later inherits the active cache directory upon registration.
+    Pass an explicit ``directory`` to set or switch the sticky cache directory, omit it
+    to use the current ``numba.config.CACHE_DIR``, or pass ``None`` to clear the sticky
+    state. No compilation is forced. Always installs the signature guard and
+    per-overload/index compile locks before enabling disk caches so direct callers
+    (including tests and replay tools) never race on a shared Numba cache. Unavailable
+    disk caches leave dispatch lazy and return their names for the runtime diagnostic;
+    other kernels can still use their caches. A configured cache directory
+    (NUMBA_CACHE_DIR) that cannot be created or written leaves every kernel lazy: Numba
+    would otherwise fall back to a cache beside the source, inside the installed package.
     """
-    directory = getattr(numba.config, "CACHE_DIR", "")
-    if directory and not _writable_directory(directory):
-        return tuple(
-            f"{entry.module}.{entry.function}"
-            for entry in declarations()
-            if entry.cache and entry.dispatcher not in _CACHED_DISPATCHERS
-        )
-    install_signature_guard()
-    install_compile_lock()
-    failures = []
-    for declaration in declarations():
-        if declaration.cache and declaration.dispatcher not in _CACHED_DISPATCHERS:
-            try:
-                declaration.dispatcher.enable_caching()
-            except (OSError, RuntimeError):
-                failures.append(f"{declaration.module}.{declaration.function}")
-            else:
-                _CACHED_DISPATCHERS.add(declaration.dispatcher)
-    return tuple(failures)
+    global _CACHES_ENABLED, _ENABLED_CACHE_DIR
+
+    with _CACHE_STATE_LOCK:
+        if directory is None:
+            _CACHES_ENABLED = False
+            _ENABLED_CACHE_DIR = None
+            _CACHED_DISPATCHERS.clear()
+            return ()
+
+        if directory is _UNSET:
+            target = getattr(numba.config, "CACHE_DIR", "") or ""
+        else:
+            target = os.fspath(cast(str | os.PathLike[str], directory))
+
+        if target and not _writable_directory(target):
+            switching = _CACHES_ENABLED and target != _ENABLED_CACHE_DIR
+            return tuple(
+                f"{entry.module}.{entry.function}"
+                for entry in declarations()
+                if entry.cache and (switching or entry.dispatcher not in _CACHED_DISPATCHERS)
+            )
+
+        if directory is not _UNSET:
+            numba.config.CACHE_DIR = target
+        if _CACHES_ENABLED and target != _ENABLED_CACHE_DIR:
+            _CACHED_DISPATCHERS.clear()
+
+        install_signature_guard()
+        install_compile_lock()
+        _CACHES_ENABLED = True
+        _ENABLED_CACHE_DIR = target
+
+        failures = []
+        for declaration in declarations():
+            if declaration.cache and declaration.dispatcher not in _CACHED_DISPATCHERS:
+                if not _activate_dispatcher_cache(declaration.dispatcher):
+                    failures.append(f"{declaration.module}.{declaration.function}")
+        return tuple(failures)
 
 
 def declarations() -> tuple[KernelDeclaration, ...]:
     """Return the currently imported declarations in module/function order."""
-    return tuple(_DECLARATIONS[key] for key in sorted(_DECLARATIONS))
+    with _CACHE_STATE_LOCK:
+        return tuple(_DECLARATIONS[key] for key in sorted(_DECLARATIONS))
 
 
 def encode_signature(signature: tuple[Any, ...]) -> dict[str, str]:

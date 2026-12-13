@@ -74,6 +74,8 @@ decision governs likelihood correction and downstream tiers from the repaint onw
 def flagged_libraries(samples):
     """Rows of flagged_libraries.csv from the concatenated samples table (a DataFrame), or None when nothing is
     flagged."""
+    import pandas as pd
+
     if samples is None or samples.empty or "flagged" not in samples:
         return None
     flags = samples.assign(flagged=samples["flagged"].astype(str) == "1")
@@ -83,10 +85,20 @@ def flagged_libraries(samples):
     rows = []
     for name, group in hit.groupby("sample", sort=True):
         assessed = int((flags["sample"] == name).sum())
-        fractions = group["foreign_fraction"].astype(float)
-        top = int(fractions.idxmax())
-        ceiling = str(group.loc[top, "foreign_fraction_at_ceiling"]) if "foreign_fraction_at_ceiling" in group else "NA"
-        rows.append([str(name), str(len(group)), str(assessed), f"{fractions.max():.4f}", ceiling])
+        fractions = pd.to_numeric(group["foreign_fraction"], errors="coerce")
+        valid = fractions[fractions.map(math.isfinite)]
+        if valid.empty:
+            max_fraction = "NA"
+            ceiling = "NA"
+        else:
+            top = valid.idxmax()
+            max_fraction = f"{valid.loc[top]:.4f}"
+            if "foreign_fraction_at_ceiling" in group:
+                raw_ceiling = group.loc[top, "foreign_fraction_at_ceiling"]
+                ceiling = "NA" if pd.isna(raw_ceiling) or str(raw_ceiling) == "" else str(raw_ceiling)
+            else:
+                ceiling = "NA"
+        rows.append([str(name), str(len(group)), str(assessed), max_fraction, ceiling])
     return rows
 
 
@@ -99,7 +111,7 @@ def write_quality(output, parts) -> list[Path]:
     paths = write_contig_tables(output, "quality", parts)
     samples_path = next((Path(path) for path in paths if Path(path).name == "samples.csv"), None)
     if samples_path is not None and samples_path.exists():
-        rows = flagged_libraries(pd.read_csv(samples_path, dtype=str))
+        rows = flagged_libraries(pd.read_csv(samples_path, dtype=str, keep_default_na=False, na_values=()))
         if rows:
             target = samples_path.with_name("flagged_libraries.csv")
             write_rows(target, [dict(zip(FLAGGED_COLUMNS, row, strict=True)) for row in rows], columns=FLAGGED_COLUMNS)

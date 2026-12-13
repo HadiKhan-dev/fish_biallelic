@@ -393,8 +393,6 @@ def block_viterbi(
     argC = np.empty((B, n0, n1, G), dtype=np.int8)
     A = np.empty((n0, n1, G))
     Bm = np.empty((n0, n1, G))
-    T0 = np.empty((n0, n0))
-    T1 = np.empty((n1, n1))
     TG = np.zeros((2, 2))
     F0 = np.zeros((2, S))
     F1 = np.zeros((2, S))
@@ -405,6 +403,11 @@ def block_viterbi(
     tmpP = np.zeros((S, S))
     lab0 = np.empty(n0, dtype=np.int64)
     lab1 = np.empty(n1, dtype=np.int64)
+    kind0 = kinds[0]
+    kind1 = kinds[1]
+    neg_guard = NEG * 0.5
+    tie3 = 3.0 * tie
+    log_half = math.log(0.5)
     for b in range(B):
         for g in range(G):
             hp[g] = subtree_terms(n, b, g, E, X, V, par, desc, mark, tmpF0, tmpF1, tmpP)
@@ -416,9 +419,9 @@ def block_viterbi(
                     for x1 in range(S):
                         Pm[g, x0, x1] = tmpP[x0, x1]
         for s0 in range(n0):
-            lab0[s0] = slot_label(kinds[0], parents[0], s0, X, b)
+            lab0[s0] = slot_label(kind0, parents[0], s0, X, b)
         for s1 in range(n1):
-            lab1[s1] = slot_label(kinds[1], parents[1], s1, X, b)
+            lab1[s1] = slot_label(kind1, parents[1], s1, X, b)
         for s0 in range(n0):
             l0 = lab0[s0]
             for s1 in range(n1):
@@ -430,56 +433,411 @@ def block_viterbi(
                     em[s0, s1, g] = e
         if b == 0:
             for s0 in range(n0):
-                i0 = slot_init(kinds[0], s0, init_copy, init_bottom, ldest)
+                i0 = slot_init(kind0, s0, init_copy, init_bottom, ldest)
                 for s1 in range(n1):
-                    i1 = slot_init(kinds[1], s1, init_copy, init_bottom, ldest)
+                    i1 = slot_init(kind1, s1, init_copy, init_bottom, ldest)
                     for g in range(G):
                         score[s0, s1, g] = em[s0, s1, g] + i0 + i1 if g == 0 else NEG
             continue
-        for r0 in range(n0):
-            for s0 in range(n0):
-                T0[r0, s0] = slot_log_transition(kinds[0], r0, s0, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest)
-        for r1 in range(n1):
-            for s1 in range(n1):
-                T1[r1, s1] = slot_log_transition(kinds[1], r1, s1, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest)
+        eb = b - 1
+        c_stay = astay[eb] + mstay[eb]
+        c_swap = astay[eb] + mmove[eb]
+        l_ain = ain[eb]
+        l_exit = bout[eb] + log_half
+        exp_bout = math.exp(bout[eb])
+        l_bstay = math.log(1.0 - exp_bout) if exp_bout < 1.0 else NEG
+        monotone_stay = True
+        for l in range(S):
+            ls = lstay[eb, l]
+            lm = lmove[eb, l]
+            if not (math.isfinite(ls) and math.isfinite(lm) and ls >= lm and lm > -1.0e100):
+                monotone_stay = False
+                break
+        finite_linked = (
+            monotone_stay
+            and math.isfinite(c_stay)
+            and math.isfinite(c_swap)
+            and math.isfinite(l_ain)
+            and math.isfinite(l_exit)
+            and math.isfinite(l_bstay)
+            and l_bstay > -1.0e100
+        )
         if G == 2:
             for h in range(2):
                 for g in range(2):
                     TG[h, g] = gauge_children_terms(b, h, g, V, child_tracks, mstay, mmove)
-        c0 = cur0[b - 1]
-        c1 = cur1[b - 1]
-        # stage 1: previous source 0
-        for s0 in range(n0):
+        c0 = cur0[eb]
+        c1 = cur1[eb]
+        # stage 1: previous source 0 (O(n0 * n1 * G) fast path; exact fallback on ties or non-monotone edges)
+        if kind0 == 0:
             for r1 in range(n1):
                 for h in range(G):
-                    best = NEG
-                    arg = 0
-                    for i in range(n0):
-                        r0 = n0 - 1 - i if rev else i
-                        val = score[r0, r1, h] + T0[r0, s0]
-                        preferred = r0 == c0 and arg != c0
-                        taken = val > best + tie or (abs(val - best) <= tie and preferred)
-                        if taken:
-                            best = val
-                            arg = r0
-                    A[s0, r1, h] = best
-                    argA[b, s0, r1, h] = arg
-        # stage 2: previous source 1
-        for s0 in range(n0):
-            for s1 in range(n1):
+                    r_max = 0
+                    v_max = score[0, r1, h]
+                    v_sec = NEG
+                    for r0 in range(1, n0):
+                        v = score[r0, r1, h]
+                        if v > v_max:
+                            v_sec = v_max
+                            v_max = v
+                            r_max = r0
+                        elif v > v_sec:
+                            v_sec = v
+                    if monotone_stay and v_max > neg_guard and v_sec < v_max - tie3:
+                        for s0 in range(n0):
+                            if s0 == r_max:
+                                A[s0, r1, h] = v_max + lstay[eb, s0]
+                                argA[b, s0, r1, h] = r_max
+                            else:
+                                lm = lmove[eb, s0]
+                                vm = v_max + lm
+                                vs = score[s0, r1, h] + lstay[eb, s0]
+                                if (r_max < s0) != rev:
+                                    k0, v0, k1, v1 = r_max, vm, s0, vs
+                                else:
+                                    k0, v0, k1, v1 = s0, vs, r_max, vm
+                                best = NEG
+                                arg = 0
+                                if v0 > best + tie or (abs(v0 - best) <= tie and k0 == c0 and arg != c0):
+                                    best = v0
+                                    arg = k0
+                                if v1 > best + tie or (abs(v1 - best) <= tie and k1 == c0 and arg != c0):
+                                    best = v1
+                                    arg = k1
+                                A[s0, r1, h] = best
+                                argA[b, s0, r1, h] = arg
+                    else:
+                        for s0 in range(n0):
+                            ls = lstay[eb, s0]
+                            lm = lmove[eb, s0]
+                            best = NEG
+                            arg = 0
+                            for i in range(n0):
+                                r0 = n0 - 1 - i if rev else i
+                                val = score[r0, r1, h] + (ls if r0 == s0 else lm)
+                                preferred = r0 == c0 and arg != c0
+                                if val > best + tie or (abs(val - best) <= tie and preferred):
+                                    best = val
+                                    arg = r0
+                            A[s0, r1, h] = best
+                            argA[b, s0, r1, h] = arg
+        else:
+            for r1 in range(n1):
                 for h in range(G):
-                    best = NEG
-                    arg = 0
-                    for i in range(n1):
-                        r1 = n1 - 1 - i if rev else i
-                        val = A[s0, r1, h] + T1[r1, s1]
-                        preferred = r1 == c1 and arg != c1
-                        taken = val > best + tie or (abs(val - best) <= tie and preferred)
-                        if taken:
-                            best = val
-                            arg = r1
-                    Bm[s0, s1, h] = best
-                    argB[b, s0, s1, h] = arg
+                    r_fmax = 2
+                    v_fmax = score[2, r1, h]
+                    v_fsec = NEG
+                    for r0 in range(3, n0):
+                        v = score[r0, r1, h]
+                        if v > v_fmax:
+                            v_fsec = v_fmax
+                            v_fmax = v
+                            r_fmax = r0
+                        elif v > v_fsec:
+                            v_fsec = v
+                    fast0 = finite_linked and v_fmax > neg_guard and v_fsec < v_fmax - tie3
+                    if fast0:
+                        sc0 = score[0, r1, h]
+                        sc1 = score[1, r1, h]
+                        vf_exit = v_fmax + l_exit
+                        # Copy destinations s0 in {0, 1}: only {0, 1, r_fmax} can win
+                        for s0 in range(2):
+                            v_0 = sc0 + (c_stay if s0 == 0 else c_swap)
+                            v_1 = sc1 + (c_swap if s0 == 0 else c_stay)
+                            best = NEG
+                            arg = 0
+                            if not rev:
+                                if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c0 and arg != c0):
+                                    best = v_0
+                                    arg = 0
+                                if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c0 and arg != c0):
+                                    best = v_1
+                                    arg = 1
+                                if vf_exit > best + tie or (abs(vf_exit - best) <= tie and r_fmax == c0 and arg != c0):
+                                    best = vf_exit
+                                    arg = r_fmax
+                            else:
+                                if vf_exit > best + tie or (abs(vf_exit - best) <= tie and r_fmax == c0 and arg != c0):
+                                    best = vf_exit
+                                    arg = r_fmax
+                                if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c0 and arg != c0):
+                                    best = v_1
+                                    arg = 1
+                                if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c0 and arg != c0):
+                                    best = v_0
+                                    arg = 0
+                            A[s0, r1, h] = best
+                            argA[b, s0, r1, h] = arg
+                        # Not-a-copy destinations s0 = 2 + l: only {0, 1, r_fmax, s0} can win
+                        for l in range(S):
+                            s0 = 2 + l
+                            t_ent = l_ain + ldest[l]
+                            v_0 = sc0 + t_ent
+                            v_1 = sc1 + t_ent
+                            best = NEG
+                            arg = 0
+                            if s0 == r_fmax:
+                                v_f = v_fmax + (l_bstay + lstay[eb, l])
+                                if not rev:
+                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c0 and arg != c0):
+                                        best = v_0
+                                        arg = 0
+                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c0 and arg != c0):
+                                        best = v_1
+                                        arg = 1
+                                    if v_f > best + tie or (abs(v_f - best) <= tie and r_fmax == c0 and arg != c0):
+                                        best = v_f
+                                        arg = r_fmax
+                                else:
+                                    if v_f > best + tie or (abs(v_f - best) <= tie and r_fmax == c0 and arg != c0):
+                                        best = v_f
+                                        arg = r_fmax
+                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c0 and arg != c0):
+                                        best = v_1
+                                        arg = 1
+                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c0 and arg != c0):
+                                        best = v_0
+                                        arg = 0
+                            else:
+                                v_fm = v_fmax + (l_bstay + lmove[eb, l])
+                                v_fs = score[s0, r1, h] + (l_bstay + lstay[eb, l])
+                                if r_fmax < s0:
+                                    lo_k, lo_v, hi_k, hi_v = r_fmax, v_fm, s0, v_fs
+                                else:
+                                    lo_k, lo_v, hi_k, hi_v = s0, v_fs, r_fmax, v_fm
+                                if not rev:
+                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c0 and arg != c0):
+                                        best = v_0
+                                        arg = 0
+                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c0 and arg != c0):
+                                        best = v_1
+                                        arg = 1
+                                    if lo_v > best + tie or (abs(lo_v - best) <= tie and lo_k == c0 and arg != c0):
+                                        best = lo_v
+                                        arg = lo_k
+                                    if hi_v > best + tie or (abs(hi_v - best) <= tie and hi_k == c0 and arg != c0):
+                                        best = hi_v
+                                        arg = hi_k
+                                else:
+                                    if hi_v > best + tie or (abs(hi_v - best) <= tie and hi_k == c0 and arg != c0):
+                                        best = hi_v
+                                        arg = hi_k
+                                    if lo_v > best + tie or (abs(lo_v - best) <= tie and lo_k == c0 and arg != c0):
+                                        best = lo_v
+                                        arg = lo_k
+                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c0 and arg != c0):
+                                        best = v_1
+                                        arg = 1
+                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c0 and arg != c0):
+                                        best = v_0
+                                        arg = 0
+                            A[s0, r1, h] = best
+                            argA[b, s0, r1, h] = arg
+                    else:
+                        for s0 in range(n0):
+                            best = NEG
+                            arg = 0
+                            for i in range(n0):
+                                r0 = n0 - 1 - i if rev else i
+                                if r0 < 2 and s0 < 2:
+                                    t0 = c_stay if r0 == s0 else c_swap
+                                elif r0 < 2:
+                                    t0 = l_ain + ldest[s0 - 2]
+                                elif s0 >= 2:
+                                    t0 = l_bstay + (lstay[eb, s0 - 2] if r0 == s0 else lmove[eb, s0 - 2])
+                                else:
+                                    t0 = l_exit
+                                val = score[r0, r1, h] + t0
+                                preferred = r0 == c0 and arg != c0
+                                if val > best + tie or (abs(val - best) <= tie and preferred):
+                                    best = val
+                                    arg = r0
+                            A[s0, r1, h] = best
+                            argA[b, s0, r1, h] = arg
+        # stage 2: previous source 1 (O(n0 * n1 * G) fast path; exact fallback on ties or non-monotone edges)
+        if kind1 == 0:
+            for s0 in range(n0):
+                for h in range(G):
+                    r_max = 0
+                    v_max = A[s0, 0, h]
+                    v_sec = NEG
+                    for r1 in range(1, n1):
+                        v = A[s0, r1, h]
+                        if v > v_max:
+                            v_sec = v_max
+                            v_max = v
+                            r_max = r1
+                        elif v > v_sec:
+                            v_sec = v
+                    if monotone_stay and v_max > neg_guard and v_sec < v_max - tie3:
+                        for s1 in range(n1):
+                            if s1 == r_max:
+                                Bm[s0, s1, h] = v_max + lstay[eb, s1]
+                                argB[b, s0, s1, h] = r_max
+                            else:
+                                lm = lmove[eb, s1]
+                                vm = v_max + lm
+                                vs = A[s0, s1, h] + lstay[eb, s1]
+                                if (r_max < s1) != rev:
+                                    k0, v0, k1, v1 = r_max, vm, s1, vs
+                                else:
+                                    k0, v0, k1, v1 = s1, vs, r_max, vm
+                                best = NEG
+                                arg = 0
+                                if v0 > best + tie or (abs(v0 - best) <= tie and k0 == c1 and arg != c1):
+                                    best = v0
+                                    arg = k0
+                                if v1 > best + tie or (abs(v1 - best) <= tie and k1 == c1 and arg != c1):
+                                    best = v1
+                                    arg = k1
+                                Bm[s0, s1, h] = best
+                                argB[b, s0, s1, h] = arg
+                    else:
+                        for s1 in range(n1):
+                            ls = lstay[eb, s1]
+                            lm = lmove[eb, s1]
+                            best = NEG
+                            arg = 0
+                            for i in range(n1):
+                                r1 = n1 - 1 - i if rev else i
+                                val = A[s0, r1, h] + (ls if r1 == s1 else lm)
+                                preferred = r1 == c1 and arg != c1
+                                if val > best + tie or (abs(val - best) <= tie and preferred):
+                                    best = val
+                                    arg = r1
+                            Bm[s0, s1, h] = best
+                            argB[b, s0, s1, h] = arg
+        else:
+            for s0 in range(n0):
+                for h in range(G):
+                    r_fmax = 2
+                    v_fmax = A[s0, 2, h]
+                    v_fsec = NEG
+                    for r1 in range(3, n1):
+                        v = A[s0, r1, h]
+                        if v > v_fmax:
+                            v_fsec = v_fmax
+                            v_fmax = v
+                            r_fmax = r1
+                        elif v > v_fsec:
+                            v_fsec = v
+                    fast1 = finite_linked and v_fmax > neg_guard and v_fsec < v_fmax - tie3
+                    if fast1:
+                        sc0 = A[s0, 0, h]
+                        sc1 = A[s0, 1, h]
+                        vf_exit = v_fmax + l_exit
+                        for s1 in range(2):
+                            v_0 = sc0 + (c_stay if s1 == 0 else c_swap)
+                            v_1 = sc1 + (c_swap if s1 == 0 else c_stay)
+                            best = NEG
+                            arg = 0
+                            if not rev:
+                                if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c1 and arg != c1):
+                                    best = v_0
+                                    arg = 0
+                                if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c1 and arg != c1):
+                                    best = v_1
+                                    arg = 1
+                                if vf_exit > best + tie or (abs(vf_exit - best) <= tie and r_fmax == c1 and arg != c1):
+                                    best = vf_exit
+                                    arg = r_fmax
+                            else:
+                                if vf_exit > best + tie or (abs(vf_exit - best) <= tie and r_fmax == c1 and arg != c1):
+                                    best = vf_exit
+                                    arg = r_fmax
+                                if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c1 and arg != c1):
+                                    best = v_1
+                                    arg = 1
+                                if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c1 and arg != c1):
+                                    best = v_0
+                                    arg = 0
+                            Bm[s0, s1, h] = best
+                            argB[b, s0, s1, h] = arg
+                        for l in range(S):
+                            s1 = 2 + l
+                            t_ent = l_ain + ldest[l]
+                            v_0 = sc0 + t_ent
+                            v_1 = sc1 + t_ent
+                            best = NEG
+                            arg = 0
+                            if s1 == r_fmax:
+                                v_f = v_fmax + (l_bstay + lstay[eb, l])
+                                if not rev:
+                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c1 and arg != c1):
+                                        best = v_0
+                                        arg = 0
+                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c1 and arg != c1):
+                                        best = v_1
+                                        arg = 1
+                                    if v_f > best + tie or (abs(v_f - best) <= tie and r_fmax == c1 and arg != c1):
+                                        best = v_f
+                                        arg = r_fmax
+                                else:
+                                    if v_f > best + tie or (abs(v_f - best) <= tie and r_fmax == c1 and arg != c1):
+                                        best = v_f
+                                        arg = r_fmax
+                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c1 and arg != c1):
+                                        best = v_1
+                                        arg = 1
+                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c1 and arg != c1):
+                                        best = v_0
+                                        arg = 0
+                            else:
+                                v_fm = v_fmax + (l_bstay + lmove[eb, l])
+                                v_fs = A[s0, s1, h] + (l_bstay + lstay[eb, l])
+                                if r_fmax < s1:
+                                    lo_k, lo_v, hi_k, hi_v = r_fmax, v_fm, s1, v_fs
+                                else:
+                                    lo_k, lo_v, hi_k, hi_v = s1, v_fs, r_fmax, v_fm
+                                if not rev:
+                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c1 and arg != c1):
+                                        best = v_0
+                                        arg = 0
+                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c1 and arg != c1):
+                                        best = v_1
+                                        arg = 1
+                                    if lo_v > best + tie or (abs(lo_v - best) <= tie and lo_k == c1 and arg != c1):
+                                        best = lo_v
+                                        arg = lo_k
+                                    if hi_v > best + tie or (abs(hi_v - best) <= tie and hi_k == c1 and arg != c1):
+                                        best = hi_v
+                                        arg = hi_k
+                                else:
+                                    if hi_v > best + tie or (abs(hi_v - best) <= tie and hi_k == c1 and arg != c1):
+                                        best = hi_v
+                                        arg = hi_k
+                                    if lo_v > best + tie or (abs(lo_v - best) <= tie and lo_k == c1 and arg != c1):
+                                        best = lo_v
+                                        arg = lo_k
+                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c1 and arg != c1):
+                                        best = v_1
+                                        arg = 1
+                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c1 and arg != c1):
+                                        best = v_0
+                                        arg = 0
+                            Bm[s0, s1, h] = best
+                            argB[b, s0, s1, h] = arg
+                    else:
+                        for s1 in range(n1):
+                            best = NEG
+                            arg = 0
+                            for i in range(n1):
+                                r1 = n1 - 1 - i if rev else i
+                                if r1 < 2 and s1 < 2:
+                                    t1 = c_stay if r1 == s1 else c_swap
+                                elif r1 < 2:
+                                    t1 = l_ain + ldest[s1 - 2]
+                                elif s1 >= 2:
+                                    t1 = l_bstay + (lstay[eb, s1 - 2] if r1 == s1 else lmove[eb, s1 - 2])
+                                else:
+                                    t1 = l_exit
+                                val = A[s0, r1, h] + t1
+                                preferred = r1 == c1 and arg != c1
+                                if val > best + tie or (abs(val - best) <= tie and preferred):
+                                    best = val
+                                    arg = r1
+                            Bm[s0, s1, h] = best
+                            argB[b, s0, s1, h] = arg
         # stage 3: previous gauge
         for s0 in range(n0):
             for s1 in range(n1):

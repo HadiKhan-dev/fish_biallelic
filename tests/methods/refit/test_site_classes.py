@@ -771,13 +771,8 @@ def test_swap_negate_site_miss_mirrors_class_weights_without_mutating_input():
     """tests/support/swap.py:_negate_site_miss mirrors class_weights columns 1..Gc <-> 1+Gc..2*Gc on every contig,
     negates rates, swaps direction_sites, and does not mutate the input document."""
     import copy
-    import sys
-    from pathlib import Path
 
-    tests_dir = str(Path(__file__).resolve().parents[2])
-    if tests_dir not in sys.path:
-        sys.path.insert(0, tests_dir)
-    from support.swap import _negate_site_miss
+    from tests.support.swap import _negate_site_miss
 
     doc = {
         "conversion_grid": [0.1, 0.2, 0.3],

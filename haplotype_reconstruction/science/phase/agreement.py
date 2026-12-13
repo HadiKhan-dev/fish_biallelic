@@ -24,17 +24,79 @@ def set_start_bins(set_starts, site_bin, B):
     return reset, blocked
 
 
-def edge_chains(model, mirror, chains, mirrored_chains, theta_m, starts, tau, *, map_work=map):
+def unanchored_frame_bins(agreed: AgreedRelease, site_bin: np.ndarray, B: int) -> np.ndarray:
+    """bool [B]: bins where a sample has at least one unphased heterozygote and zero phased heterozygotes."""
+    if B <= 0 or len(site_bin) == 0:
+        return np.zeros(max(0, B), dtype=bool)
+    calls = agreed.calls
+    het = (calls[:, 0] >= 0) & (calls[:, 1] >= 0) & (calls[:, 0] != calls[:, 1])
+    if not het.any():
+        return np.zeros(B, dtype=bool)
+    und = agreed.undetermined
+    n_unphased = np.bincount(site_bin[het & und], minlength=B)[:B]
+    n_phased = np.bincount(site_bin[het & ~und], minlength=B)[:B]
+    return (n_unphased > 0) & (n_phased == 0)
+
+
+def agreed_bin_resets(
+    first: SampleRelease,
+    second: SampleRelease,
+    agreed: AgreedRelease,
+    site_bin: np.ndarray,
+    B: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Symmetric (reset bool [B], blocked bool [B]) for meiosis chains from both solves and their agreement.
+
+    Pure bin-edge cuts from ``first.set_breaks | second.set_breaks`` set ``reset[b] = True`` directly on the bin
+    axis without shifting onto a later bin. Within each cut-bounded segment, consecutive agreed phased heterozygotes
+    whose relative solve orientation flips set:
+      - same-bin flip (``b_cur == b_prev``): ``blocked[b] = reset[b] = reset[b + 1] = True``;
+      - cross-bin flip (``b_prev < b_cur``): ``reset[b_prev + 1 : b_cur + 1] = True``.
+    """
+    reset = np.zeros(B, dtype=bool)
+    blocked = np.zeros(B, dtype=bool)
+    if B <= 0:
+        return reset, blocked
+    for c in (*first.set_breaks, *second.set_breaks):
+        ci = int(c)
+        if 0 < ci < B:
+            reset[ci] = True
+    if len(site_bin) == 0:
+        return reset, blocked
+    bin_seg = np.cumsum(reset)
+    calls = agreed.calls
+    phased = (calls[:, 0] >= 0) & (calls[:, 1] >= 0) & (calls[:, 0] != calls[:, 1]) & ~agreed.undetermined
+    phased_idx = np.flatnonzero(phased)
+    if len(phased_idx) >= 2:
+        p_bins = site_bin[phased_idx]
+        p_seg = bin_seg[p_bins]
+        p_flip = first.calls[phased_idx, 0] != second.calls[phased_idx, 0]
+        changed = (p_seg[1:] == p_seg[:-1]) & (p_flip[1:] != p_flip[:-1])
+        for k in np.flatnonzero(changed):
+            b_prev = int(p_bins[k])
+            b_cur = int(p_bins[k + 1])
+            if b_cur == b_prev:
+                blocked[b_cur] = True
+                reset[b_cur] = True
+                if b_cur + 1 < B:
+                    reset[b_cur + 1] = True
+            else:
+                reset[b_prev + 1 : b_cur + 1] = True
+    return reset, blocked
+
+
+def edge_chains(model, mirror, chains, mirrored_chains, theta_m, starts, tau, *, unanchored=None, map_work=map):
     """{(parent, child, slot): (source int8 [B], support float32 [B], reset bool [B])} for every linked homologue of
     the component, from both solves' release chains (release_sample's "chain").
 
-    A chain resets at the component's first bin, at meiosis resets (theta_m = 1/2) and at the parent's and the
-    child's released phase-set starts (set_start_bins). Source 0/1 refers to the parent's homologue order: slot
-    order for a parent with a linked parent, else each solve's own gauge, so within a segment the mirrored solve's
-    sources are aligned to the default solve by the parent's labels (a segment whose two label orders disagree is
-    blocked), and a bin is released only where the parent's aligned label pair is the same in both solves, so that
-    a source names the same copied labels. The released source of a bin is the parent homologue that both aligned
-    solves give a posterior of at least ``tau`` (else -1), its support the smaller of the two posteriors.
+    A chain resets at the component's first bin, at meiosis resets (theta_m = 1/2), at the parent's and the
+    child's released phase-set resets (``starts``), and around any unanchored frame bin of an unlinked parent
+    (``unanchored``). Source 0/1 refers to the parent's homologue order: slot order for a parent with a linked
+    parent, else each solve's own gauge, so within a segment the mirrored solve's sources are aligned to the default
+    solve by the parent's labels (a segment whose two label orders disagree is blocked), and a bin is released only
+    where the parent's aligned label pair is the same in both solves, so that a source names the same copied labels.
+    The released source of a bin is the parent homologue that both aligned solves give a posterior of at least
+    ``tau`` (else -1), its support the smaller of the two posteriors.
     """
     B = model.B
     base = np.zeros(B, dtype=bool)
@@ -49,6 +111,12 @@ def edge_chains(model, mirror, chains, mirrored_chains, theta_m, starts, tau, *,
         flip = np.zeros(B, dtype=bool)
         X, Y = model.X[p], mirror.X[p]
         if np.all(model.par[p] < 0):
+            if unanchored is not None:
+                u = np.asarray(unanchored[p], dtype=bool)
+                reset = reset | u
+                if B > 1:
+                    reset[1:] |= u[:-1]
+                blocked = blocked | u
             segment = np.cumsum(reset)
             comparable = (
                 (X[0] != X[1])
@@ -216,4 +284,12 @@ def _agree_sites(calls_a, und_a, calls_b, und_b, starts, scores):
     return calls, undetermined
 
 
-__all__ = ["agreement", "edge_chains", "high_noncopy", "set_start_bins", "withhold_local_phase"]
+__all__ = [
+    "agreed_bin_resets",
+    "agreement",
+    "edge_chains",
+    "high_noncopy",
+    "set_start_bins",
+    "unanchored_frame_bins",
+    "withhold_local_phase",
+]

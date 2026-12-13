@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
+import hashlib
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -164,19 +165,56 @@ def component_derivation(
     )
 
 
+def normalise_join_task(task: JoinTask) -> tuple[JoinTask, int, int]:
+    """Rebase sample/site transport axes on a JoinTask without copying scoring data."""
+    first = int(task.prepared[0].site_start)
+    stop = int(task.prepared[-1].site_start + task.prepared[-1].sites)
+    prepared = tuple(replace(p, block=index, site_start=p.site_start - first) for index, p in enumerate(task.prepared))
+    local = replace(task, index=0, prepared=prepared, samples=np.arange(len(task.samples), dtype=np.int64))
+    return local, first, stop
+
+
 def normalise_join(task: JoinTask, scoring: np.ndarray) -> tuple[JoinTask, np.ndarray]:
     """Rebase sample/site transport axes without changing gathered values or bp positions."""
-    first = task.prepared[0].site_start
-    stop = task.prepared[-1].site_start + task.prepared[-1].sites
+    local, first, stop = normalise_join_task(task)
     local_scoring = np.ascontiguousarray(scoring[task.samples, first:stop])
-    prepared = tuple(replace(p, block=index, site_start=p.site_start - first) for index, p in enumerate(task.prepared))
-    return replace(
-        task, index=0, prepared=prepared, samples=np.arange(len(task.samples), dtype=np.int64)
-    ), local_scoring
+    return local, local_scoring
+
+
+def _prepared_join_identity(prepared: Sequence[PreparedPanel]) -> list[dict[str, Any]]:
+    """Hash the prepared-panel fields bound by join derivations (excluding unused alt_probability/support)."""
+    return [
+        dict(
+            block=int(p.block),
+            site_start=int(p.site_start),
+            positions={"array": array_digest(p.positions)},
+            kept={"array": array_digest(p.kept)},
+            released={"array": array_digest(p.released)},
+            inference={"array": array_digest(p.inference)},
+        )
+        for p in prepared
+    ]
+
+
+def _scoring_slice_digest(scoring: np.ndarray, samples: np.ndarray, first: int, stop: int) -> str:
+    """Exact array_digest(np.ascontiguousarray(scoring[samples, first:stop])) streamed row-by-row
+    without allocating a multi-GiB full-slice copy."""
+    arr = np.asarray(scoring)
+    sample_indices = np.asarray(samples, dtype=np.int64)
+    shape = (len(sample_indices), stop - first, *arr.shape[2:])
+    digest = hashlib.sha256()
+    digest.update(arr.dtype.str.encode() + b"\0" + repr(shape).encode() + b"\0")
+    if shape[0] and shape[1]:
+        for sample in sample_indices.tolist():
+            row = np.ascontiguousarray(arr[sample, first:stop])
+            digest.update(memoryview(row).cast("B"))
+    return digest.hexdigest()
 
 
 JOIN_CODE_ROOTS = (
+    "haplotype_reconstruction.science.assembly.evidence",
     "haplotype_reconstruction.science.assembly.hierarchy.batch",
+    "haplotype_reconstruction.stages.assembly.read_memory",
     "haplotype_reconstruction.stages.assembly.records",
 )
 
@@ -189,25 +227,30 @@ def join_code() -> CodeIdentity:
 
 def join_derivation(
     task: JoinTask,
-    scoring: np.ndarray,
+    scoring: np.ndarray | None = None,
     *,
     evidence_identity: str,
+    scoring_identity: str | None = None,
     numerical_policy: NumericalPolicy | None = None,
     code: CodeIdentity | None = None,
 ) -> Derivation:
     """Identity of precisely the normalized batch data, masks, branches and sources.
 
     Cached PreparedPanel.digest is never read. Absolute bp positions, inference
-    and release arrays are bound directly. L1 omits unused horizon controls.
+    and release arrays are bound directly (unused alt_probability/support are omitted).
+    L1 omits unused horizon controls. When ``scoring_identity`` is provided (a verified
+    checkpoint-derived digest of the full scoring tensor), scoring is bound by upstream
+    identity + (samples, site_span) with zero array copying or multi-GiB SHA-256 hashing;
+    otherwise the batch's scoring slice is streamed into SHA-256 without copying.
     ``code``: ``join_code()``, when the caller derives a level's batches together.
     """
-    local, data = normalise_join(task, scoring)
+    local, first, stop = normalise_join_task(task)
     settings = identity_value(local.settings)
     if local.settings.level_one:
         settings["recombination_tolerance"] = None
-    parameters = dict(
+    parameters: dict[str, Any] = dict(
         settings=settings,
-        prepared=identity_value(local.prepared),
+        prepared=_prepared_join_identity(local.prepared),
         components=identity_value(local.components),
         branches=identity_value(local.branches),
         branch_sources=identity_value(local.branch_sources),
@@ -215,11 +258,19 @@ def join_derivation(
         common_mask_lost=local.common_mask_lost,
         common_usable_lost=local.common_usable_lost,
         overflow=local.overflow,
-        samples=identity_value(local.samples),
     )
+    if scoring_identity is not None:
+        parameters["samples"] = identity_value(np.asarray(task.samples, dtype=np.int64))
+        parameters["site_span"] = [first, stop]
+        upstream = dict(evidence=evidence_identity, scoring=scoring_identity)
+    else:
+        if scoring is None:
+            raise ValueError("join_derivation requires either scoring or scoring_identity")
+        parameters["samples"] = identity_value(local.samples)
+        upstream = dict(evidence=evidence_identity, scoring=_scoring_slice_digest(scoring, task.samples, first, stop))
     return operation_derivation(
         parameters,
-        dict(evidence=evidence_identity, scoring=array_digest(data)),
+        upstream,
         reverse=local.settings.reverse,
         roots=JOIN_CODE_ROOTS,
         numerical_policy=numerical_policy,

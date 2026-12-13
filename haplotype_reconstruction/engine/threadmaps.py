@@ -145,8 +145,10 @@ def one_thread_map(budget: CpuBudget, function, items, label):
         return function(items[index])
 
     def work():
-        presence = governor.presence(label, depth, parent=parent)
+        presence = None
+        retired = False
         try:
+            presence = governor.presence(label, depth, parent=parent)
             with (
                 executing_task(owner),
                 thread_team(1),
@@ -162,6 +164,7 @@ def one_thread_map(budget: CpuBudget, function, items, label):
                             or state["workers"] > state["allowed"]
                         ):
                             state["workers"] -= 1
+                            retired = True
                             changed.notify()
                             return
                         index = state["taken"]
@@ -179,9 +182,13 @@ def one_thread_map(budget: CpuBudget, function, items, label):
             with changed:
                 if state["error"] is None:
                     state["error"] = error
+                if not retired:
+                    state["workers"] -= 1
+                    retired = True
                 changed.notify_all()
         finally:
-            presence.release(record=False)
+            if presence is not None:
+                presence.release(record=False)
 
     started = []
     with governor.suspended(), changed:
@@ -193,9 +200,10 @@ def one_thread_map(budget: CpuBudget, function, items, label):
                 # Size workers for all unfinished items, including running calls, so queued work
                 # can start when the live share grows while a long call is still running.
                 while state["workers"] < min(state["allowed"], len(items) - state["finished"]):
+                    thread = threading.Thread(target=work, daemon=True)
+                    thread.start()
                     state["workers"] += 1
-                    started.append(threading.Thread(target=work, daemon=True))
-                    started[-1].start()
+                    started.append(thread)
                 changed.wait(CPU_POLL_SECONDS)
         except BaseException as error:
             if state["error"] is None:

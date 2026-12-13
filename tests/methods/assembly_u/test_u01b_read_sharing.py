@@ -54,9 +54,11 @@ def _chain(rng, samples, sites):
     return np.ascontiguousarray(operators), laws
 
 
-def _memory(objective, operators, uncorrected=None, report=None):
+def _memory(objective, operators, uncorrected=None, report=None, laws=None):
     def batch(first, stop):
         flags = np.zeros(stop - first, bool) if uncorrected is None else np.asarray(uncorrected[first:stop], bool)
+        if laws is not None:
+            return flags, np.ascontiguousarray(operators[:, first:stop]), np.ascontiguousarray(laws[:, first:stop])
         return flags, np.ascontiguousarray(operators[:, first:stop])
 
     return ReadMemory(objective, batch, report)
@@ -80,35 +82,59 @@ def _stay(carry):
     return 0.5 * (carry[1, 1] + carry[2, 2])
 
 
-def _reference(inputs, base, operators, uncorrected, eps, misread):
-    """The rule in plain Python, cell by cell, from the uncorrected float32 view ``base``."""
+def _reference(inputs, base, operators, uncorrected, eps, misread, laws=None):
+    """The B-042 bidirectional chromosome-mirror-symmetric rule in plain Python from the uncorrected float32 view."""
     _, likelihoods, _, _, loo, objective = inputs
+    n_samples, n_sites = base.shape[:2]
     expected = base.astype(np.float64)
-    changed = np.zeros(base.shape[:2], bool)
-    for s in range(base.shape[0]):
-        carry, previous, looked = np.eye(3), False, False
-        for j in range(base.shape[1]):
-            if previous:
+    changed = np.zeros((n_samples, n_sites), bool)
+    phi_left = np.zeros((n_samples, n_sites), np.float32)
+    phi_right = np.zeros((n_samples, n_sites), np.float32)
+    for s in range(n_samples):
+        if uncorrected[s]:
+            continue
+        carry, prev = np.eye(3), -1
+        for j in range(n_sites):
+            if prev >= 0:
                 carry = carry @ operators[j, s]
             v = base[s, j]
             informative = not (v[0] == v[1] == v[2]) and float(v[0]) + float(v[1]) + float(v[2]) > 0.0
-            phi = 0.0
             if objective[j] and informative:
-                if previous and not uncorrected[s]:
-                    phi = float(np.float32(min(max(_stay(carry), 0.0), 1.0)))
-                previous, carry = True, np.eye(3)
-            if np.all(v == 1.0):
+                if prev >= 0:
+                    ls = min(max(_stay(carry), 0.0), 1.0)
+                    phi_left[s, j] = np.float32(ls)
+                    if laws is not None:
+                        l1_j, l2_j = float(laws[j, s, 1]), float(laws[j, s, 2])
+                        r1 = (float(laws[prev, s, 1]) * carry[1, 1] / l1_j) if l1_j > 0.0 else 0.0
+                        r2 = (float(laws[prev, s, 2]) * carry[2, 2] / l2_j) if l2_j > 0.0 else 0.0
+                        phi_right[s, prev] = np.float32(min(max(0.5 * (r1 + r2), 0.0), 1.0))
+                    else:
+                        phi_right[s, prev] = np.float32(ls)
+                prev, carry = j, np.eye(3)
+    for s in range(n_samples):
+        active, looks = [], []
+        for j in range(n_sites):
+            v = base[s, j]
+            if np.all(v == 1.0) or (v[0] == v[1] == v[2]) or not (float(v[0]) + float(v[1]) + float(v[2]) > 0.0):
                 continue
             l0, l1, l2 = likelihoods[s, j]
-            looks = max(l0, l2) > l1
-            if phi > 0.0 and looks and l1 > 0.0 and looked:
+            active.append(j)
+            looks.append(max(l0, l2) > l1)
+        for k, j in enumerate(active):
+            if not looks[k]:
+                continue
+            l0, l1, l2 = likelihoods[s, j]
+            if not (l1 > 0.0):
+                continue
+            p_l = float(phi_left[s, j]) if (k > 0 and looks[k - 1]) else 0.0
+            p_r = float(phi_right[s, j]) if (k + 1 < len(active) and looks[k + 1]) else 0.0
+            phi = 0.5 * (p_l + p_r)
+            if phi > 0.0:
                 l1 = l1 * (max(l0, l2) / l1) ** phi
                 q0, q2 = float(loo[s, j, 0]), float(loo[s, j, 1])
                 background = q0 * l0 + max((1.0 - q0) - q2, 0.0) * l1 + q2 * l2
                 expected[s, j] = (1.0 - eps) * np.array(_misread(l0, l1, l2, misread)) / background + eps
                 changed[s, j] = True
-            if informative:
-                looked = looks
     return expected, changed
 
 
@@ -157,24 +183,28 @@ def test_the_stay_probability_is_the_class_law_without_shared_reads_and_one_when
     inputs = _inputs(rng)
     _, laws = _chain(rng, N, L)
     base = _build(inputs)
-    phi = np.empty((N, L), np.float32)
+    phi_left = np.empty((N, L), np.float32)
+    phi_right = np.empty((N, L), np.float32)
     none = np.zeros(N, bool)
     every_site = np.ones(L, bool)
     seen = np.ascontiguousarray(np.full((N, L, 3), (0.5, 0.2, 0.3), np.float32))  # informative everywhere: one gap each
     # no shared read: every operator row is the next site's class law, so over one gap s_h = law_j(h): the stay
     # probability is the single-homologue mass of the law (the classes persist by chance), not zero
     memoryless = np.ascontiguousarray(np.broadcast_to(laws[:, :, None, :], (L, N, 3, 3)))
-    _read_stay(seen, every_site, none, memoryless, phi)
+    _read_stay(seen, every_site, none, memoryless, laws, phi_left, phi_right)
     # float32 store of one float64 sum of two entries: 1e-6 relative is above its rounding
-    assert_allclose(phi[:, 1:], (0.5 * (laws[1:, :, 1] + laws[1:, :, 2])).T, rtol=1e-6, atol=0.0)
-    assert np.all(phi[:, 0] == 0.0) and phi[:, 1:].min() >= 0.5**4  # the fixture's depths are 1 to 4
+    assert_allclose(phi_left[:, 1:], (0.5 * (laws[1:, :, 1] + laws[1:, :, 2])).T, rtol=1e-6, atol=0.0)
+    assert_allclose(phi_right[:, :-1], (0.5 * (laws[:-1, :, 1] + laws[:-1, :, 2])).T, rtol=1e-6, atol=0.0)
+    assert np.all(phi_left[:, 0] == 0.0) and np.all(phi_right[:, -1] == 0.0) and phi_left[:, 1:].min() >= 0.5**4
     # such a chain is corrected by that mass (a library without read sharing takes the correction)
-    view = _build(inputs, _memory(inputs[5], memoryless))
+    view = _build(inputs, _memory(inputs[5], memoryless, laws=laws))
     assert view.corrected and (view.scoring != base.scoring).any(axis=2).sum() > 50
     # every read kept: identity operators, s_h = 1 at every site after the first (exact: products of 0 and 1)
     kept = np.ascontiguousarray(np.broadcast_to(np.eye(3), (L, N, 3, 3)))
-    _read_stay(seen, every_site, none, kept, phi)
-    assert np.all(phi[:, 1:] == 1.0) and np.all(phi[:, 0] == 0.0)
+    empty_laws = np.empty((0, 0, 0), np.float64)
+    _read_stay(seen, every_site, none, kept, empty_laws, phi_left, phi_right)
+    assert np.all(phi_left[:, 1:] == 1.0) and np.all(phi_left[:, 0] == 0.0)
+    assert np.all(phi_right[:, :-1] == 1.0) and np.all(phi_right[:, -1] == 0.0)
 
 
 def test_the_gate_charges_a_homozygous_look_in_full_after_a_site_that_showed_both_alleles():
@@ -188,24 +218,30 @@ def test_the_gate_charges_a_homozygous_look_in_full_after_a_site_that_showed_bot
     # two reads per site (each single-homologue class has a quarter of the law), 80 % of the class kept per gap
     law = np.array([0.5, 0.25, 0.25])
     operators = np.tile(0.2 * law + 0.8 * np.eye(3), (sites, 1, 1, 1))
+    laws = np.tile(law, (sites, 1, 1))
     base = _build(inputs)
-    view = _build(inputs, _memory(inputs[5], operators))
+    view = _build(inputs, _memory(inputs[5], operators, laws=laws))
     changed = (view.scoring != base.scoring).any(axis=2)[0]
-    # site 0: the sample's first site; 2: looks heterozygous; 3: the site before showed both alleles; 6: uninformative
-    # (it neither is corrected nor resets the gate); 1, 4, 5, 7 follow a homozygous look.
-    assert changed.tolist() == [False, True, False, False, True, True, False, True]
-    # at site 1 the class persists with s = 0.8 + 0.2 * 0.25 over one gap: phi = s
+    # B-042 bidirectional gate: het (2) and uninformative (6) are unchanged; every homozygous site adjacent
+    # (left or right across uninformative gaps) to another homozygous look is corrected symmetrically.
+    assert changed.tolist() == [True, True, False, True, True, True, False, True]
+    # At site 1 (left hom0, right het): phi = 0.5 * (stay + 0); at site 4 (both neighbors hom): phi = stay.
     stay = 0.8 + 0.2 * 0.25
-    l1 = 0.09 * (0.90 / 0.09) ** stay
-    background = 0.3 * 0.90 + 0.4 * l1 + 0.3 * 0.01
-    assert_allclose(view.scoring[0, 1], 0.99 * np.array([0.90, l1, 0.01]) / background + 0.01, **VIEW)
+    l1_half = 0.09 * (0.90 / 0.09) ** (0.5 * stay)
+    bg_half = 0.3 * 0.90 + 0.4 * l1_half + 0.3 * 0.01
+    assert_allclose(view.scoring[0, 1], 0.99 * np.array([0.90, l1_half, 0.01]) / bg_half + 0.01, **VIEW)
+    l1_full = 0.09 * (0.90 / 0.09) ** stay
+    bg_full = 0.3 * 0.01 + 0.4 * l1_full + 0.3 * 0.90
+    assert_allclose(view.scoring[0, 4], 0.99 * np.array([0.01, l1_full, 0.90]) / bg_full + 0.01, **VIEW)
     # site 7 composes the operators over the uninformative site 6: s is the (T @ T) diagonal of classes 1 and 2
     two = operators[0, 0] @ operators[0, 0]
-    phi = np.empty((1, sites), np.float32)
-    _read_stay(base.scoring, inputs[5], np.zeros(1, bool), operators, phi)
+    phi_left = np.empty((1, sites), np.float32)
+    phi_right = np.empty((1, sites), np.float32)
+    _read_stay(base.scoring, inputs[5], np.zeros(1, bool), operators, laws, phi_left, phi_right)
     # float32 store of a float64 expression: 1e-6 relative is above its rounding
-    assert_allclose(phi[0, 7], 0.5 * (two[1, 1] + two[2, 2]), rtol=1e-6)
-    assert phi[0, 0] == 0.0 and phi[0, 6] == 0.0  # written as the literal
+    assert_allclose(phi_left[0, 7], 0.5 * (two[1, 1] + two[2, 2]), rtol=1e-6)
+    assert_allclose(phi_right[0, 5], 0.5 * (two[1, 1] + two[2, 2]), rtol=1e-6)
+    assert phi_left[0, 0] == 0.0 and phi_left[0, 6] == 0.0 and phi_right[0, 7] == 0.0  # written as literal
 
 
 def test_the_rule_exchanges_with_ref_and_alt(rng):
@@ -270,16 +306,22 @@ def test_lab_excerpt_reproduces_the_truth_checked_reference():
     kept = np.array(lab.KEPT, bool)
     reference = array(lab.PHI, np.float32, (1, sites))
     expected = array(lab.LAB, np.float32, (1, sites, 3))
-    phi = np.empty((1, sites), np.float32)
-    _read_stay(old, kept, np.zeros(1, bool), operators, phi)
+    phi_left = np.empty((1, sites), np.float32)
+    phi_right = np.empty((1, sites), np.float32)
+    empty_laws = np.empty((0, 0, 0), np.float64)
+    _read_stay(old, kept, np.zeros(1, bool), operators, empty_laws, phi_left, phi_right)
     active = kept & ~((old[0, :, 0] == old[0, :, 1]) & (old[0, :, 1] == old[0, :, 2]))
     after_first = np.flatnonzero(active)[1:]  # the window's first active site continues a chain from before it
     assert len(after_first) > 30
     # the same sums of the same products in the same order, stored as float32: 1e-6 is above float32 rounding
-    assert_allclose(phi[0, after_first], reference[0, after_first], rtol=1e-6, atol=0.0)
+    assert_allclose(phi_left[0, after_first], reference[0, after_first], rtol=1e-6, atol=0.0)
+    # With phi_left = 2 * reference and phi_right = 0, bidirectional 0.5 * (p_l + p_r) reproduces the exact lab table.
     scoring = old.copy()
     corrected, total = np.zeros(1, np.int64), np.zeros(1)
-    _apply_read_memory(gl, loo, reference, lab.EPSILON, 0.0, scoring, corrected, total)
+    _apply_read_memory(
+        gl, loo, np.ascontiguousarray(2.0 * reference, np.float32), np.zeros_like(reference),
+        lab.EPSILON, 0.0, scoring, corrected, total,
+    )
     changed = (expected != old).any(axis=2)
     # the kernel's count is the number of cells it changed (the same array: exact by construction)
     assert changed.sum() >= 8 and corrected[0] == (scoring != old).any(axis=2).sum()
@@ -359,12 +401,14 @@ def test_site_operators_are_the_operators_and_laws_of_site_parts():
     _, operators, laws = builder.site_operators(np.arange(9), slice(2, 3), laws=True)
     # two computations of one class law (the operator's rows, the site law): equal far above rounding
     assert_allclose(operators[3, 0], np.tile(laws[3, 0], (3, 1)), rtol=1e-9, atol=1e-10)
-    phi = np.empty((1, 9), np.float32)
+    phi_left = np.empty((1, 9), np.float32)
+    phi_right = np.empty((1, 9), np.float32)
     seen = np.ascontiguousarray(np.full((1, 9, 3), (0.5, 0.2, 0.3), np.float32))
-    _read_stay(seen, np.ones(9, bool), np.zeros(1, bool), np.ascontiguousarray(operators), phi)
+    _read_stay(seen, np.ones(9, bool), np.zeros(1, bool), np.ascontiguousarray(operators), np.ascontiguousarray(laws), phi_left, phi_right)
     # float32 store of the mean of two class-law entries computed two ways: 1e-6 relative is above its rounding
-    assert_allclose(phi[0, 1:], 0.5 * (laws[1:, 0, 1] + laws[1:, 0, 2]), rtol=1e-6, atol=0.0)
-    assert phi[0, 0] == 0.0 and phi[0, 1:].min() > 0.0
+    assert_allclose(phi_left[0, 1:], 0.5 * (laws[1:, 0, 1] + laws[1:, 0, 2]), rtol=1e-6, atol=0.0)
+    assert_allclose(phi_right[0, :-1], 0.5 * (laws[:-1, 0, 1] + laws[:-1, 0, 2]), rtol=1e-6, atol=0.0)
+    assert phi_left[0, 0] == 0.0 and phi_left[0, 1:].min() > 0.0 and phi_right[0, -1] == 0.0
 
 
 def test_the_path_strength_follows_the_view(rng):

@@ -6,6 +6,7 @@ import hashlib
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from ...contracts.contigs import AnalysisContigs
@@ -20,6 +21,7 @@ from ...core.ties import TieCounts
 from ...science.pedigree.parameters import PedigreeParameters
 from ...science.pedigree.regimes import MaterialAxis, axis
 from ...science.shared.parameters import RELEASE_ERROR
+from ...store import identity as source_identity
 from ...store.container import CheckpointFile
 from ...store.identity import CodeIdentity, code_dependency_identity, pin_generation
 from ...store.protocol import Derivation, NumericalPolicy, read_items
@@ -34,13 +36,34 @@ PREPARED = prepare.KEY
 ANALYSIS_KEYS = (PRODUCT, PREPARED, map_scale.KEY, map_scale.INPUTS, map_scale.PAIRS, map_scale.FRAMES)
 
 
-def fitted_assets() -> str:
+_FITTED_ASSETS_FIXED: dict[tuple[Path, int], str] = {}
+
+
+def _asset_digest(assets: Mapping[str, bytes]) -> str:
+    return json_digest({name: hashlib.sha256(assets[name]).hexdigest() for name in model_data.REQUIRED_ASSETS})
+
+
+def fitted_assets(folder: Path | None = None) -> str:
     """The code closure hashes Python source. Include the fitted arrays and risk curves separately."""
-    directory = model_data.DIRECTORY
-    files = sorted(p for p in directory.iterdir() if p.suffix in (".npz", ".csv"))
-    if not files:
-        raise InputError("missing fitted pedigree model data")
-    return json_digest({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
+    if folder is not None:
+        return _asset_digest(model_data.read_asset_bytes(folder))
+    use_fixed_cache = source_identity._SOURCES_FIXED and model_data.DIRECTORY == model_data._DEFAULT_DIRECTORY
+    if use_fixed_cache:
+        key = (source_identity.PACKAGE_ROOT, pin_generation())
+        cached = _FITTED_ASSETS_FIXED.get(key)
+        if cached is not None:
+            return cached
+    pinned = source_identity.pinned_assets("pedigree")
+    if pinned is not None:
+        missing = [name for name in model_data.REQUIRED_ASSETS if name not in pinned]
+        if missing:
+            raise InputError(f"missing pinned fitted pedigree model data: {', '.join(missing)}")
+        digest = _asset_digest(pinned)
+    else:
+        digest = _asset_digest(model_data.read_asset_bytes())
+    if use_fixed_cache:
+        _FITTED_ASSETS_FIXED[(source_identity.PACKAGE_ROOT, pin_generation())] = digest
+    return digest
 
 
 @dataclass(frozen=True)
@@ -88,7 +111,12 @@ def expected(
     return Derivation(
         closure,
         dict(
-            pedigree=parameters,
+            pedigree=dict(
+                preparation=parameters.preparation,
+                material=parameters.material,
+                map_scale=map_scale.normalized_parameters(parameters.map_scale),
+                reverse_conventions=parameters.reverse_conventions,
+            ),
             sample_ids=sample_ids,
             configured_contigs=contigs,
             informative_contigs=informative_contigs,
@@ -184,7 +212,7 @@ def bound_inputs(
             numerical_policy=policy,
         )
         header = _header(
-            file, PREPARED, prepared_identity, prepare.LAYOUT_ITEMS[1:], schemas=prepare.PreparedAdapter.schema
+            file, PREPARED, prepared_identity, prepare.LAYOUT_ITEMS[1:], schemas=prepare.PreparedAdapter.read_schemas
         )
         if header["contig"] != c:
             raise InputError("prepared header contig differs from its configured axis")

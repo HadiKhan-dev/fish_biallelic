@@ -11,7 +11,7 @@ Array ownership and cache-view lifetimes remain part of the owning record's cont
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import MISSING, dataclass, field, fields
+from dataclasses import MISSING, dataclass, field, fields, is_dataclass
 from enum import StrEnum
 from typing import Any
 
@@ -155,6 +155,8 @@ def freeze_record_arrays(record: Any) -> None:
             result = value.view()
             result.flags.writeable = False
             return result
+        if is_dataclass(value) and not isinstance(value, type):
+            return value
         if isinstance(value, tuple):
             return tuple(freeze(item) for item in value)
         if isinstance(value, list):

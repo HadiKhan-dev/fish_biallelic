@@ -74,7 +74,7 @@ from ...simulation.truth import (
     truth_record,
 )
 from ...store.identity import code_dependency_identity
-from ...store.protocol import claim, is_complete, publish, read_items, resume
+from ...store.protocol import claim, is_complete, open_windows, publish, read_items, resume
 from ...store.store import CheckpointStore
 from .genetic_map import load_genetic_maps
 from .simulation_records import check_reads, load_manifest, load_reads, load_truth
@@ -451,23 +451,71 @@ class SimulationSource:
         return np.full(len(positions), "A"), np.full(len(positions), "C"), None
 
     def allele_totals(self, contig: str, positions: np.ndarray, samples: Sequence[str]) -> tuple[np.ndarray, ...]:
-        """Sum stored read counts by requested names/sites with int64 accumulators."""
-        reads = self.reads(contig)
-        sites = np.searchsorted(reads.positions, positions)
-        if np.any(sites >= len(reads.positions)) or not np.array_equal(reads.positions[sites], positions):
+        """Sum stored read counts by requested names/sites with int64 accumulators (slicing sites before copying)."""
+        if self._store is None:
+            raise SettingsError("materialise the simulation before reading it")
+        ident = self.payload_identity(contig)
+        file = self._store.contig(contig)
+        record = read_items(file, READS, ident, ("schema", "sample_ids", "positions"))
+        if record is None:
+            raise InputError(f"{contig}: no simulated reads")
+        require_simulation_schema(record.payload)
+        available = np.asarray(record.payload["positions"], dtype=np.int64)
+        positions = np.asarray(positions, dtype=np.int64)
+        sites = np.searchsorted(available, positions)
+        if np.any(sites >= len(available)) or not np.array_equal(available[sites], positions):
             raise InvariantError(f"{contig}: requested export positions are not simulated sites")
-        by_name = {name: i for i, name in enumerate(reads.sample_ids)}
+        by_name = {name: i for i, name in enumerate(tuple(record.payload["sample_ids"]))}
         rows = np.asarray([by_name[name] for name in samples], dtype=np.int64)
-        totals = reads.counts[rows][:, sites].sum(axis=0, dtype=np.int64)
+        if not len(sites) or not len(rows):
+            zeros = np.zeros(len(sites), dtype=np.int64)
+            return zeros, zeros.copy(), np.ones(len(sites), dtype=np.int8)
+        strictly_inc = len(sites) <= 1 or bool(np.all(sites[1:] > sites[:-1]))
+        if strictly_inc:
+            unique_sites, inverse = sites, None
+        else:
+            unique_sites, inverse = np.unique(sites, return_inverse=True)
+        totals = np.zeros((len(unique_sites), 2), dtype=np.int64)
+        with open_windows(file, READS, ident, ("counts",)) as windows:
+            if windows is None:
+                raise InputError(f"{contig}: no simulated reads")
+            counts_win = windows["counts"]
+            # Gather contiguous row runs at only the requested site columns (zero full-contig/full-row copies).
+            sorted_rows = np.sort(rows)
+            # Preserve multiplicity if caller passed duplicate sample names, though production passes unique names.
+            unique_rows, row_mult = np.unique(sorted_rows, return_counts=True)
+            breaks = np.r_[0, np.flatnonzero(np.diff(unique_rows) != 1) + 1, len(unique_rows)]
+            for left, right in zip(breaks[:-1], breaks[1:], strict=True):
+                first = int(unique_rows[left])
+                stop = first + (right - left)
+                block = counts_win.gather(slice(first, stop), unique_sites)
+                mult = row_mult[left:right]
+                if np.all(mult == 1):
+                    totals += block.sum(axis=0, dtype=np.int64)
+                else:
+                    totals += (block.astype(np.int64) * mult[:, None, None]).sum(axis=0, dtype=np.int64)
+        if inverse is not None:
+            totals = totals[inverse]
         return totals[:, 0], totals[:, 1], np.ones(len(sites), dtype=np.int8)
 
     def materialise(
         self, store: CheckpointStore, contigs: Sequence[str] | None = None, budget: Any = 1, *, cores: int | None = None
     ) -> SimulationManifest:
-        """Bind the seed and publish all configured contigs, resuming interrupted writes."""
+        """Bind the seed and publish all configured contigs, resuming interrupted writes.
+
+        If ``contigs`` is supplied, it must match every configured contig of the simulation:
+        the COMPLETE simulation manifest binds all configured contigs together, so unknown or
+        missing contigs are rejected with InputError rather than silently ignored.
+        """
         selected = self.contigs() if contigs is None else tuple(contigs)
-        if set(selected) - set(self.contigs()):
-            raise InputError(f"contigs not in the simulation: {sorted(set(selected) - set(self.contigs()))}")
+        unknown = sorted(set(selected) - set(self.contigs()))
+        if unknown:
+            raise InputError(f"contigs not in the simulation: {unknown}")
+        missing = sorted(set(self.contigs()) - set(selected))
+        if missing:
+            raise InputError(
+                f"simulation materialisation must cover all configured contigs; missing: {missing}"
+            )
         self._store = store
         team = int(cores if cores is not None else budget.threads() if hasattr(budget, "threads") else budget)
         manifest = load_manifest(store)

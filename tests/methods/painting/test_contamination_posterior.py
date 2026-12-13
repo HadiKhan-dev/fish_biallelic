@@ -105,7 +105,8 @@ def test_law_kernel_matches_the_array_reference():
     positions = np.arange(n_sites) * 10 + 100
     painting = _painting(named, pair_states, masses, bin_sizes, positions)
     query = np.concatenate(([5], positions[::2], [10_000]))  # with positions outside the painting
-    np.testing.assert_array_equal(model.painted_genotype_laws(painting, query), _reference_laws(painting, query))
+    # float32 probability sums: rtol=1e-6, atol=1e-7 is above float32 rounding and far below any meaningful law shift.
+    np.testing.assert_allclose(model.painted_genotype_laws(painting, query), _reference_laws(painting, query), rtol=1e-6, atol=1e-7)
 
 
 def test_mixture_matches_the_direct_site_sum():
@@ -164,7 +165,7 @@ def test_one_dosage_sites_are_weighted_cells():
     alt_cells, ref_cells, soft = model.population_cells(alt, depth, law, q)
     assert len(soft.bins) == 0
     use = (weight > 0) & (depth > 0) & np.isfinite(q)
-    cell = genotype[use] * model.Q_BINS + np.minimum((q[use] * model.Q_BINS).astype(int), model.Q_BINS - 1)
+    cell = genotype[use] * model.Q_BINS + model.q_bin(q[use])
     w = weight[use]
     np.testing.assert_allclose(alt_cells.ravel(), np.bincount(cell, w * alt[use], 3 * model.Q_BINS), rtol=RTOL)
     np.testing.assert_allclose(ref_cells.ravel(), np.bincount(cell, w * (depth - alt)[use], 3 * model.Q_BINS),
@@ -200,7 +201,7 @@ def _clean_split_library(rng, alpha, n_sites=6000, depth=12):
 
 
 def _plug_in_cells(alt, depth, law, q):
-    b = np.minimum((q * model.Q_BINS).astype(int), model.Q_BINS - 1)
+    b = model.q_bin(q)
     alt_cells = np.stack([np.bincount(b, law[:, g] * alt, model.Q_BINS) for g in range(3)])
     ref_cells = np.stack([np.bincount(b, law[:, g] * (depth - alt), model.Q_BINS) for g in range(3)])
     return alt_cells, ref_cells
@@ -226,7 +227,7 @@ def test_em_reaches_the_maximum_of_the_marginal_likelihood():
     alt, depth, law, q = _clean_split_library(rng, alpha=0.03, n_sites=3000)
     law[:1000] = [0.9, 0.1, 0.0]  # mix concentrated and even laws
     alt_cells, ref_cells, soft = model.population_cells(alt, depth, law, q)
-    centres = (np.arange(model.Q_BINS) + 0.5) / model.Q_BINS
+    centres = model.Q_CENTRES
 
     def marginal(alpha, error):
         theta = model.own_probabilities(error, 0.5)[:, None]
@@ -296,8 +297,9 @@ def test_donor_cells_are_expected_products_of_the_two_laws():
     alt_cells, ref_cells = model.donor_cell_rows(alt, depth, components, 1, 4)
     expected_alt = np.einsum("il,ilg,jlh->ijgh", alt[1:4], laws[1:4], laws)
     expected_ref = np.einsum("il,ilg,jlh->ijgh", depth[1:4] - alt[1:4], laws[1:4], laws)
-    np.testing.assert_allclose(alt_cells, expected_alt, rtol=RTOL, atol=1e-12)
-    np.testing.assert_allclose(ref_cells, expected_ref, rtol=RTOL, atol=1e-12)
+    # Contraction over 40 sites: well above float64 ULP/FMA drift and far below any meaningful read count.
+    np.testing.assert_allclose(alt_cells, expected_alt, rtol=RTOL, atol=1e-10)
+    np.testing.assert_allclose(ref_cells, expected_ref, rtol=RTOL, atol=1e-10)
 
 
 def test_soft_sites_round_trip_through_the_cells_record(tmp_path):

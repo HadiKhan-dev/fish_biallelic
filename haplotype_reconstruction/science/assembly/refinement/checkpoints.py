@@ -130,7 +130,7 @@ def read(source, x):
     if tags[slot] != t:
         if forward:
             if lex:
-                values, costs, _, _, _, _, _ = M.forward_chain_lex(haps, win, offsets, data[t], counts[t], a, c)
+                values, costs = M.forward_boundaries_lex(haps, win, offsets, data[t], counts[t], a, c)
             else:
                 values = M.forward_boundaries(haps, win, offsets, data[t], a, c)
                 costs = counts
@@ -173,17 +173,17 @@ class BoundaryMessages:
     def nbytes(self):
         return self.data.nbytes
 
-    def source(self):
+    def source(self, *, private_view: bool = False):
         samples, states = self.data.shape[1:]
         lex = self.counts is not None
         width = int(np.max(np.diff(self.bounds))) + 1
         shape = (1, 1, 1, 1) if self.dense else (CACHE_SEGMENTS, width, samples, states)
-        # On a reversed pass over checkpointed forward messages, the pass itself holds the leased
-        # streaming window in reverse orientation (COST_ORIENT=1) while checkpoint reconstruction reads
-        # forward orientation (COST_ORIENT=0). Use a segment-sized private forward window so the two
-        # orientations do not ping-pong COST_ORIENT and refill costs twice per checkpoint miss.
+        # On a reversed pass over checkpointed forward messages (COST_ORIENT ping-pong) or a
+        # checkpointed forward pass (backward segment reconstruction vs forward pass walk),
+        # give checkpoint reconstruction a segment-sized private streaming window so it never
+        # thrashes the pass's leased streaming window.
         windows = self.orientation.workspace.windows
-        if not self.dense and self.reverse and not windows.resident and hasattr(windows, "private_view"):
+        if not self.dense and (self.reverse or private_view) and not windows.resident and hasattr(windows, "private_view"):
             seg_sites = int(np.max(self.orientation.offsets[self.bounds[1:]] - self.orientation.offsets[self.bounds[:-1]]))
             win = windows.private_view(len(self.haps), self.orientation.reverse, capacity=seg_sites)
         else:

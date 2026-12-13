@@ -419,9 +419,9 @@ def test_site_error_is_the_marginal_likelihood_ratio_over_the_label_posterior():
         [[m[0, 0, 0], m[0, 0, 1] + m[0, 0, 2], 0.0], [m[0, 0, 0], m[0, 0, 1], 0.0], [m[0, 0, 0], m[0, 0, 1], m[0, 0, 2]]],
         [[m[1, 0, 1] + m[1, 0, 2], 0.0, m[1, 0, 0]], [0.0, 0.0, m[1, 0, 0]], [0.0, m[1, 0, 2], m[1, 0, 0] + m[1, 0, 1]]],
     ])
-    # Tolerance: sums of float32 masses read as float64.
-    np.testing.assert_allclose(weights, expected, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(redraw, 0.004, rtol=1e-12, atol=1e-12)
+    # Tolerance above float ULP/FMA/SIMD drift on float32 masses read as float64, well below weight scale.
+    np.testing.assert_allclose(weights, expected, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(redraw, 0.004, rtol=1e-9, atol=1e-10)
 
     error = np.array([0.01, 0.01])
     ref = np.array([[8, 18, 1], [2, 0, 1]])

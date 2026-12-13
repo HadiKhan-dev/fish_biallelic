@@ -64,8 +64,12 @@ class NamespacedFile(CheckpointFile):
     def info(self, key):
         return super().info(self.physical_key(key))
 
+    def _records_snapshot(self):
+        records, verified = super()._records_snapshot()
+        return dict(_Names(records, self)), verified
+
     def _records(self):
-        return dict(_Names(super()._records(), self))
+        return self._records_snapshot()[0]
 
     @contextmanager
     def _append_lock(self):

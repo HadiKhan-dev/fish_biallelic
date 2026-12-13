@@ -844,6 +844,25 @@ def apply_same_count(search: SearchState, new_panel, new_scores):
     search.set_panel(new_panel, new_scores, float(new_scores.sum()))
 
 
+class _LayeredRefitScores:
+    """Per-seed score cache view: reads a frozen pass snapshot plus seed-local writes,
+    then merges into the shared dict in deterministic seed order after each concurrent round."""
+
+    __slots__ = ("_snapshot", "local")
+
+    def __init__(self, snapshot: dict[Any, Any]):
+        self._snapshot = snapshot
+        self.local: dict[Any, Any] = {}
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if key in self.local:
+            return self.local[key]
+        return self._snapshot.get(key, default)
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self.local[key] = value
+
+
 def refit_seeds(search: SearchState, seeds, refit_scores):
     """The duplicate-seed refits: for each seed, certified best-improvement from P plus a copy
     of the seed over the same-count moves that change the seed or its copy (both exempt from
@@ -863,6 +882,7 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
     candidates = search.candidates
 
     step = search.count_steps
+    round_locals: dict[int, _LayeredRefitScores] = {}
 
     def certify_pass(index):
         panel, _, panel_ll, slots, passes = states[index]
@@ -874,7 +894,7 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
             len(candidates) + 1,
             panel_ll=panel_ll,
             slots=slots,
-            refit_scores=refit_scores,
+            refit_scores=round_locals[index],
             key=f"c{step}/seed{seeds[index]}/p{len(passes)}",
         )[:2]
 
@@ -897,7 +917,14 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
                     search.claim()
                     forwards.birth_values(search.rows(outside), search.block_offsets)
             moved = []
+            # Each concurrent seed reads a frozen snapshot of completed rounds and writes only to its
+            # own local buffer, then merges into refit_scores in deterministic active-seed order.
+            snapshot = dict(refit_scores)
+            round_locals = {index: _LayeredRefitScores(snapshot) for index in active}
             outcomes = search.concurrent(certify_pass, active)
+            for index in active:
+                for shared_key, shared_value in round_locals[index].local.items():
+                    refit_scores.setdefault(shared_key, shared_value)
             for index, (best_move, record) in zip(active, outcomes, strict=False):
                 state = states[index]
                 cast("list[dict[str, Any]]", state[4]).append(
@@ -1034,6 +1061,7 @@ def count_decision(search: SearchState, forwards, pool, seeds) -> bool:
         ):
             count["seed_refits"] += 1
             settled_ll = float(settled_scores.sum())
+            decided = settle_record.get("decided")
             seed_record = dict(
                 kind="seed_birth",
                 seed=seed,
@@ -1042,6 +1070,7 @@ def count_decision(search: SearchState, forwards, pool, seeds) -> bool:
                 settled_size=len(settled),
                 survives=bool(survives),
                 likelihood_change=settled_ll - search.likelihood,
+                ambiguous=bool(decided.get("ambiguous")) if isinstance(decided, dict) else False,
                 settle=settle_record,
             )
             search.events.append(dict(stage="count_seed", **seed_record))

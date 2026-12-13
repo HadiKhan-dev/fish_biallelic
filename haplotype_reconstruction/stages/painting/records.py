@@ -30,9 +30,7 @@ from ...store.store import CheckpointStore
 
 __all__ = [
     "PAINTING",
-    "REFERENCE",
     "reference_key",
-    "reference_derivation",
     "SUMMARY",
     "CACHE",
     "DIAGNOSTICS",
@@ -43,7 +41,6 @@ __all__ = [
     "load",
 ]
 PAINTING = "painting"
-REFERENCE = "painting/reference"
 SUMMARY = "painting/summary"
 CACHE = "painting/cache"
 DIAGNOSTICS = "painting/diagnostics"
@@ -82,16 +79,9 @@ def derivation(
 
 
 def reference_key(parameters: PaintingParameters) -> str:
-    """No second product when fine and reference grids coincide."""
-    return PAINTING if parameters.reference_grid else REFERENCE
-
-
-def reference_derivation(fine_identity: str, *, numerical_policy: NumericalPolicy | None = None) -> str:
-    """The reference decode shares every fine input and its published label-continuity outcome."""
-    return Derivation(
-        code_dependency_identity(("stages.painting.records", "stages.painting.tasks")),
-        dict(product=REFERENCE), numerical_policy or NumericalPolicy.current(), dict(painting=fine_identity),
-    ).identity
+    """Compatibility alias: the retired ``painting/reference`` product maps to ``PAINTING``."""
+    del parameters
+    return PAINTING
 
 
 def progress(file: CheckpointFile) -> dict[str, Any]:
@@ -221,13 +211,23 @@ class Reader:
         return painting
 
 
-# One contig's bound upstream per process: (run directory, contig, record-reuse pin generation) -> (manifest,
-# bound_upstream's value), and the lock its first binding holds. Published records never change, the manifest binds
-# every setting the identities derive from, and the pin generation the code identities (store.identity). Every contig's painting identity includes the run calibration's, which derives from every analysed contig's
-# assembly: unshared, each painting reader bound every contig again (contigs squared bindings, each a chain of header
-# reads back to discovery, in every process that reads paintings: a pedigree step, a report, an evaluation).
-_UPSTREAM: dict[tuple[str, str, int], tuple[Any, tuple[str, str, str, str, str]]] = {}
-_UPSTREAM_LOCKS: dict[tuple[str, str, int], threading.Lock] = {}
+def _path_inode(path: os.PathLike[str] | str) -> int:
+    """Inode of ``path`` or -1 when absent, separating a container recreated at the same path."""
+    try:
+        return os.stat(path).st_ino
+    except OSError:
+        return -1
+
+
+# One contig's bound upstream per process: (run directory, run container inode, record-reuse pin generation, contig,
+# contig container inode) -> (manifest, bound_upstream's value), and the lock its first binding holds. Published
+# records never change, the manifest binds every setting the identities derive from, the inodes separate containers
+# recreated at the same path, and the pin generation fixes the code identities (store.identity). Every contig's
+# painting identity includes the run calibration's, which derives from every analysed contig's assembly: unshared,
+# each painting reader bound every contig again (contigs squared bindings, each a chain of header reads back to
+# discovery, in every process that reads paintings: a pedigree step, a report, an evaluation).
+_UPSTREAM: dict[tuple[str, int, int, str, int], tuple[Any, tuple[str, str, str, str, str]]] = {}
+_UPSTREAM_LOCKS: dict[tuple[str, int, int, str, int], threading.Lock] = {}
 _UPSTREAM_GUARD = threading.Lock()
 
 
@@ -244,7 +244,7 @@ def bound_upstream(
     from ..evidence import records as evidence_records
     from ..relatedness.working_map import map_identity
 
-    key = (os.path.realpath(store.root), contig, pin_generation())
+    key = (*run_binding(store), contig, _path_inode(store.contig(contig).path))
     with _UPSTREAM_GUARD:
         lock = _UPSTREAM_LOCKS.setdefault(key, threading.Lock())
     with lock:
@@ -264,11 +264,10 @@ def run_binding(store: CheckpointStore) -> tuple[str, int, int]:
     """The per-process cache key of a run folder's derived identities: (run directory, its run container's inode,
     record-reuse pin generation). Published records never change and the pin generation fixes the code identities the
     derivations bind; the inode separates a run folder made again at the same path. Callers also check the manifest."""
-    run = store.run.path
-    return os.path.realpath(store.root), os.stat(run).st_ino if os.path.exists(run) else -1, pin_generation()
+    return os.path.realpath(store.root), _path_inode(store.run.path), pin_generation()
 
 
-# Painting requests this process derived: run_binding + (contig, product) -> (manifest, Reader). The identity is a
+# Painting requests this process derived: run_binding + (contig, contig_inode, product) -> (manifest, Reader). The identity is a
 # pure function of the manifest, the checked upstream headers (bound_upstream, and the assembly, evidence and run
 # calibration publications, which never change once published) and the contig's bound payload; a failed check
 # raises and is never remembered. The contamination decision, the refit priors and the run calibration bind every
@@ -289,7 +288,12 @@ def expected(
     Never read an expected identity from this product's own envelope. Physical
     cache presence is independent of the scientific identity and its schema. Derived once per process and run
     folder (_EXPECTED)."""
-    key = (*run_binding(store), contig, product)
+    contig_inode = (
+        -1
+        if contig is None or contig not in manifest.get("contigs", ())
+        else _path_inode(store.contig(contig).path)
+    )
+    key = (*run_binding(store), contig, contig_inode, product)
     with _EXPECTED_GUARD:
         cached = _EXPECTED.get(key)
     if cached is not None and (cached[0] is manifest or cached[0] == manifest):
@@ -344,12 +348,6 @@ def _derive_expected(
         numerical_policy=NumericalPolicy(**manifest["numerical_policy"]),
     )
     key = SUMMARY if product == "summary" else PAINTING
-    if product == "reference":
-        key = reference_key(parameters)
-        if key == REFERENCE:
-            expected_identity = reference_derivation(
-                expected_identity, numerical_policy=NumericalPolicy(**manifest["numerical_policy"])
-            )
     return Reader(expected_identity, product, key=key,
                   schema=PAINTING_SUMMARY_SCHEMA if product == "summary" else PAINTING_SCHEMA)
 
@@ -374,14 +372,6 @@ def result_reader(
     expected_identity = request.identity
     if not file.has(request.key):
         return None
-    if product == "painting":
-        # A fine publication may precede an interrupted reference decode. Workflow
-        # receipts must not skip this contig until both required products exist.
-        reference = expected(store, manifest, product="reference", contig=contig)
-        if reference.key == REFERENCE and read_items(
-            file, reference.key, reference.identity, ("schema",)
-        ) is None:
-            return None
     if product == "summary":
         return request
     assembly = None

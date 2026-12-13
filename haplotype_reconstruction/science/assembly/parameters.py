@@ -150,6 +150,32 @@ class LinkerParameters:
         },
     )
 
+    def __post_init__(self) -> None:
+        if self.max_sites < 1:
+            raise SettingsError("max_sites must be >= 1")
+        if self.endpoint_anchors < 0:
+            raise SettingsError("endpoint_anchors must be >= 0")
+        if self.coldspot_cap < 0:
+            raise SettingsError("coldspot_cap must be >= 0")
+        if self.max_iterations < 1:
+            raise SettingsError("max_iterations must be >= 1")
+        if not math.isfinite(self.error_fraction) or not (0.0 <= self.error_fraction < 1.0):
+            raise SettingsError("error_fraction must be finite and in [0, 1)")
+        if not math.isfinite(self.error_tract_bp) or self.error_tract_bp <= 0.0:
+            raise SettingsError("error_tract_bp must be finite and positive")
+        if not math.isfinite(self.min_log_probability) or self.min_log_probability > 0.0:
+            raise SettingsError("min_log_probability must be finite and <= 0")
+        if not math.isfinite(self.pseudo_count) or self.pseudo_count < 0.0:
+            raise SettingsError("pseudo_count must be finite and >= 0")
+        if not math.isfinite(self.uniform_mix) or not (0.0 <= self.uniform_mix <= 1.0):
+            raise SettingsError("uniform_mix must be finite and in [0, 1]")
+        if not math.isfinite(self.min_change) or self.min_change < 0.0:
+            raise SettingsError("min_change must be finite and >= 0")
+        if not math.isfinite(self.learning_rate_decay) or not (0.0 < self.learning_rate_decay <= 1.0):
+            raise SettingsError("learning_rate_decay must be finite and in (0, 1]")
+        if not math.isfinite(self.minimum_learning_rate) or not (0.0 < self.minimum_learning_rate <= 1.0):
+            raise SettingsError("minimum_learning_rate must be finite and in (0, 1]")
+
 
 @dataclass(frozen=True)
 class JoinParameters:
@@ -385,6 +411,18 @@ class AssemblyParameters:
         },
     )
 
+    def __post_init__(self) -> None:
+        if self.batch_size < 3:
+            raise SettingsError("batch_size must be >= 3")
+        if self.minimum_levels < 1:
+            raise SettingsError("minimum_levels must be >= 1")
+        if self.min_boundary_informative_samples < 0:
+            raise SettingsError("min_boundary_informative_samples must be >= 0")
+        if not math.isfinite(self.recombination_tolerance) or self.recombination_tolerance < 0.0:
+            raise SettingsError("recombination_tolerance must be finite and >= 0")
+        if self.read_classes not in (1, 3, 5, 7, 9):
+            raise SettingsError("read_classes must be one of (1, 3, 5, 7, 9)")
+
 
 # The path strength of assembly's binned objectives where their evidence carries the read-sharing correction
 # (release 4.35): the multiplier of the copying process's cost of a change in the join's per-edge penalties
@@ -452,6 +490,23 @@ LINKER_MIN_ROUND_CELLS = 50000
 LINKER_MAX_PRODUCT_LOG_RANGE = 500.0
 LINKER_PROPAGATION_PRODUCT_FOUNDERS = 16
 LINKER_EDGE_PRODUCT_FOUNDERS = 32
+
+# --- Diplotype and site exchange settings (science.assembly.exchange) -------------------------------------------
+
+# Maximum genetic spacing (0.025 cM = 0.00025 M) between consecutive cuts on the symmetric coarse site-exchange grid.
+SITE_EXCHANGE_MAX_COARSE_MORGANS = 0.00025
+# Maximum objective-site count between consecutive cuts on the symmetric coarse site-exchange grid.
+SITE_EXCHANGE_MAX_COARSE_SITES = 25
+# Relative tolerance on the coarse-grid Morgan cap preventing floating-point step-sum drift from splitting a boundary.
+SITE_EXCHANGE_COARSE_SNAP_REL = 1e-10
+# Per-sample site-exchange trial gain buffer budget (bytes) awaiting reduction across samples.
+SITE_EXCHANGE_GAIN_BATCH_BYTES = 256 << 20
+# Memory ceiling (bytes) per site-exchange pricing chunk for workers' backward messages and refinement request arrays.
+SITE_EXCHANGE_PRICE_CHUNK_BYTES = 1 << 30
+# Maximum refined site-exchange cuts shortlisted per round as a multiple of the founder count (2 * K).
+SITE_EXCHANGE_SHORTLIST_PER_FOUNDER = 2
+# Relative/absolute tie-detection tolerance in exchange maximum-path painting triggering mirror-symmetric tie breaking.
+EXCHANGE_PAINT_TIE_TOL = 1e-11
 
 # --- Cavity-zipper unmasking and single-carrier non-dropout gap refit (release 4.38) -----------------------------
 # Shared by the final assembly's post-exchange gap refit (science.assembly.alleles.gap_refit) and local selection's

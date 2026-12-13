@@ -1,17 +1,17 @@
-"""The reference painting decoded again on the founder refit's founders: the painting the pedigree reads.
+"""Reference-grid painting decoded on the founder refit's founders: the painting the pedigree reads.
 
 Owns stage "repaint": its record key, identity, reader and contig action. Order of the run:
 painting -> founder refit -> repaint -> pedigree. The refit keeps the ORIGINAL painting as its input and never reads
 this product; nothing here feeds back upstream.
 
-The decode is the reference painting's (stages.painting.tasks) with one input replaced: the founder panels are the
-refit's (the fine painting's panels with the refit's allele changes). Parameters, evidence, working map and run
-calibration are those of the first painting. The fine painting's label-continuity outcome is passed without row maps,
-because the refit's panels already carry them. A selected allele change triggers new held-out redraw and
-foreign-arrival predictions on that contig for the read-state repaint.
+The decode runs on the reference-window grid (``reference_grid=True``) using the founder refit's panels (the fine
+painting's panels with the refit's allele changes). Parameters, evidence, working map and run calibration are those of
+the first painting. The fine painting's label-continuity outcome is passed without row maps, because the refit's panels
+already carry them, and the redraw law stays the calibration's reference law.
 
-The record identity binds the reference painting's identity (hence the final assembly, the evidence and its payload,
-the working map, the run calibration, the painting parameters and the fine painting) and the refit's identity.
+The record identity binds the fine painting's identity (hence the final assembly, the evidence and its payload, the
+working map, the run calibration and the painting parameters), the refit's identity and the run's contamination
+decision.
 """
 
 from __future__ import annotations
@@ -30,8 +30,9 @@ from ...core.errors import InputError, InvariantError
 from ...core.ties import TieSettings
 from ...science.painting.diagnostics import summarise
 from ...science.painting.parameters import LABEL_ERROR_CORRELATION
+from ...store.container import CheckpointMismatch
 from ...store.identity import code_dependency_identity
-from ...store.protocol import Derivation, NumericalPolicy, claim, mark_complete, resume
+from ...store.protocol import Derivation, NumericalPolicy, claim, is_complete, mark_complete, resume
 from ...store.store import CheckpointStore
 from ..framework import RecordKey, ResourceRequest, Task
 from . import records
@@ -50,34 +51,34 @@ SCHEMA = records.SCHEMA
 __all__ = ["REFIT_REFERENCE", "SCHEMA", "derivation", "expected", "result_reader", "run", "task"]
 
 
-def derivation(reference_identity: str, refit_identity: str, contamination_identity: str, *,
+def derivation(painting_identity: str, refit_identity: str, contamination_identity: str, *,
                numerical_policy: NumericalPolicy | None = None) -> str:
-    """The second reference decode's identity: the reference painting's, the founder refit's and the run's
+    """The reference-grid repaint's identity: the fine painting's, the founder refit's and the run's
     contamination decision (4.22 QC A: flagged libraries are decoded on corrected likelihoods)."""
     return Derivation(
         code_dependency_identity(("stages.painting.repaint",)),
         dict(product=REFIT_REFERENCE), numerical_policy or NumericalPolicy.current(),
-        dict(reference=reference_identity, refit=refit_identity, contamination=contamination_identity),
+        dict(painting=painting_identity, refit=refit_identity, contamination=contamination_identity),
     ).identity
 
 
 def expected(
     store: CheckpointStore, manifest: Mapping[str, Any], *, product: str, contig: str | None = None
 ) -> records.Reader:
-    """Rebuild the identity from the checked reference painting and refit requests; never read it from this
+    """Rebuild the identity from the checked painting and refit requests; never read it from this
     product's own envelope."""
     from ..refit import records as refit_records
     from . import contamination_records
 
     if product != "refit_reference":
         raise InputError(f"unsupported refit painting reader product {product!r}")
-    reference = records.expected(store, manifest, product="reference", contig=contig)
+    painting = records.expected(store, manifest, product="painting", contig=contig)
     refit = refit_records.expected(store, manifest, product="refit", contig=contig)
-    if reference is None or refit is None:
-        raise InvariantError("the refit painting requires the reference painting and the founder refit")
+    if painting is None or refit is None:
+        raise InvariantError("the refit painting requires the painting and the founder refit")
     contamination = contamination_records.expected(store, manifest, product="contamination")
     identity = derivation(
-        reference.identity, refit.identity, contamination.identity,
+        painting.identity, refit.identity, contamination.identity,
         numerical_policy=NumericalPolicy(**manifest["numerical_policy"]),
     )
     return records.Reader(identity, product, key=REFIT_REFERENCE)
@@ -175,7 +176,7 @@ def run(
                     panels, source, parameters, genetic_map,
                     batch_samples=batch, reverse=ties.reverse,
                     # the painting's read state (read_classes > 1) as in stages.painting.tasks: the pedigree reads this
-                    # painting, so it carries the same emission model as the run's fine and reference paintings
+                    # painting, so it carries the same emission model as the run's painting
                     emission_builder=stage_builder(
                         partial(
                             _at_batch_boundary,
@@ -186,9 +187,10 @@ def run(
                         file, evidence_identity, cohort, calibration["confidence_correlation"],
                         parameters, unit_batches=True, label_correlation=LABEL_ERROR_CORRELATION, read_setup=read_setup,
                         corrected_rows=corrected_rows, allele_misread=calibration["allele_misread"],
+                        fixed_error=resolved.parameters.evidence.read_model.fixed_error,
                     ),
                     progress=_Progress(file, identity), label_continuity=continuity,
-                    label_errors=True,  # as the reference painting: the pedigree's painting carries the label errors
+                    label_errors=True,  # the pedigree's painting carries the label errors
                     robustness_epsilon=calibration["robustness_epsilon"], allele_misread=calibration["allele_misread"],
                     site_correlation=calibration["path_correlation"],
                     confidence_correlation=calibration["confidence_correlation"],
@@ -199,11 +201,11 @@ def run(
 
             _, decided = contamination_stage.decision(store, reader.manifest)
             if np.any(decided["flagged"]):
-                # 4.22 QC A: the flagged libraries' rows corrected; a dense projection replaces the windows
-                # (the uncorrected projection is not kept alive beside the corrected one during the decode). The
-                # corrected rows carry no uniform foreign class (stage_builder): their likelihoods hold QC A's model
+                # 4.22 QC A: replace only flagged libraries via copy-on-write CorrectedLikelihoods over compact
+                # CodedLikelihoods without materialising a full dense N x L x 3 array. The corrected rows carry
+                # no uniform foreign class (stage_builder): their likelihoods hold QC A's model.
                 source, corrected_rows = contamination_stage.corrected_evidence_with_rows(
-                    store, reader.manifest, contig, evidence_records.load_dense(file, expected_identity=evidence_identity),
+                    store, reader.manifest, contig, evidence_records.load(file, expected_identity=evidence_identity),
                     evidence_identity=evidence_identity)
                 result = compute(source, corrected_rows)
                 del source
@@ -216,15 +218,37 @@ def run(
     return {RecordKey(contig, name): identity for name in complete}
 
 
+def _has_matching_repaint(context: StageRun, contig: str, names: tuple[str, ...]) -> bool:
+    """True only when ``contig`` already holds REFIT_REFERENCE records matching the expected derivation identity."""
+    store = CheckpointStore(context.root)
+    file = store.contig(contig)
+    if not file.has(REFIT_REFERENCE):
+        return False
+    manifest = context.manifest
+    if manifest is None:
+        try:
+            from ..inputs.products import task_inputs
+
+            manifest = task_inputs(context.root)[0].manifest
+        except Exception:
+            return False
+    try:
+        identity = expected(store, manifest, product="refit_reference", contig=contig).identity
+        return is_complete(file, {name: identity for name in names})
+    except (CheckpointMismatch, InputError, InvariantError, KeyError, FileNotFoundError):
+        return False
+
+
 def task(key, context: StageRun) -> Task:
     """Declare the second reference decode of one contig."""
     names = (REFIT_REFERENCE, REFIT_REFERENCE + "/summary", "identity/" + REFIT_REFERENCE)
-    # Saved repaints check headers independently on one worker per contig.
-    # A new decode still uses the scheduler's full available team.
-    existing = CheckpointStore(context.root).contig(key.scope).has(REFIT_REFERENCE)
+    # Saved repaints matching the current derivation check headers independently on one worker per contig.
+    # A new or stale decode still uses the scheduler's full available team.
+    existing = _has_matching_repaint(context, key.scope, names)
+    max_cores = 1 if existing else context.cores
     return Task(
         key, run, (context.root, key.scope, context.resolved, context.maps, context.ties),
-        kwargs={"cores": context.cores},
+        kwargs={"cores": max_cores},
         outputs=tuple(RecordKey(key.scope, name) for name in names),
-        resources=ResourceRequest(1, 1 if existing else context.cores), thread_argument="team",
+        resources=ResourceRequest(1, max_cores), thread_argument="team",
     )

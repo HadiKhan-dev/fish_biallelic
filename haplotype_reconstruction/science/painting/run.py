@@ -101,10 +101,6 @@ class ComponentDecoding:
     pair_masses: np.ndarray | None = record_field(
         "state", axes=("N", "B", "P"), dtype="float32", units="probability", default=None, kw_only=True
     )
-    held_out: tuple | None = record_field("state", axes=(), dtype="tuple | None", units="1", default=None,
-                                          kw_only=True)
-    """(first, second int16[N, L_s] states of the leave-one-site-out carrier pair, -1 none; route int8[N, L_s];
-    mass float32[N, L_s]) of every sample and selected site (painting.held_out), or None."""
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -142,11 +138,6 @@ def _raw_batches(states, bins, likelihoods, observed, sites, config, size, emiss
             yield raw, eligible, start, stop, informative, batch_observed
 
     return batches
-
-
-def robustness_choice(likelihoods: tuple[tuple[float, float], ...]) -> float:
-    """Contig maximum of the final recorded component likelihood sum; exact ties prefer smaller epsilon."""
-    return min(likelihoods, key=lambda item: (-item[1], item[0]))[0]
 
 
 def error_capable(states: PaintingStates) -> np.ndarray:
@@ -298,9 +289,6 @@ def release_component(
     published_status, published_member_ids, member_sets = _published_release(states, decoding, member_sets)
     switch_counts = decoding.switch_counts.copy()
     switch_counts[~decoding.eligible] = 0
-    held_cells = held_rows = held_routes = None
-    if decoding.held_out is not None:
-        held_cells, held_rows, held_routes = _held_out_overrides(states, decoding, labels)
     # The decoded pair path (family phase's guarded tie boundaries); ineligible samples have none (-1).
     paths = np.asarray(decoding.paths).astype(np.int8)
     paths[~decoding.eligible] = -1
@@ -334,9 +322,6 @@ def release_component(
         paths=paths,
         pair_states=decoding.pair_states,
         pair_masses=decoding.pair_masses,
-        held_out_cells=held_cells,
-        held_out_rows=held_rows,
-        held_out_routes=held_routes,
     )
 
 
@@ -364,29 +349,6 @@ def _published_release(states, decoding, member_sets):
             merged.append(rows)
         remap[position] = index[rows]
     return published.astype(np.uint8), remap[ids], tuple(merged)
-
-
-def _held_out_overrides(states, decoding, labels):
-    """(cells int32[K, 2], rows int16[K, 2], routes int64[3]): the cells (sample, selected-site index) whose held-out
-    carrier (decoding.held_out, states) differs from the released labels at the site's bin (labels int32[N, 2, B],
-    founder rows), with the carrier's rows; and the eligible samples' cells by route."""
-    first, second, route, _ = decoding.held_out
-    row_of = np.asarray([members[0] if len(members) == 1 and states.anchored[index] else -1
-                         for index, members in enumerate(states.classes)] + [-1], dtype=np.int64)
-    site_bin = np.repeat(np.arange(decoding.bins.n_bins, dtype=np.int64), decoding.bins.stops - decoding.bins.starts)
-    first = np.asarray(first, dtype=np.int64)
-    second = np.asarray(second, dtype=np.int64)
-    held = np.stack((np.where(first >= 0, row_of[np.maximum(first, 0)], -1),
-                     np.where(second >= 0, row_of[np.maximum(second, 0)], -1)), axis=1)      # [N, 2, L_s]
-    released = np.asarray(labels)[:, :, site_bin].astype(np.int64)
-    released = np.where((released >= 0).all(axis=1, keepdims=True), released, -1)
-    differs = np.any(np.sort(held, axis=1) != np.sort(released, axis=1), axis=1)            # [N, L_s]
-    samples, sites = np.nonzero(differs)
-    cells = np.stack((samples, sites), axis=1).astype(np.int32)
-    rows = held[samples, :, sites].astype(np.int16)
-    eligible = np.asarray(decoding.eligible, dtype=bool)
-    routes = np.bincount(np.asarray(route)[eligible].ravel().astype(np.int64), minlength=3)[:3].astype(np.int64)
-    return cells, rows, routes
 
 
 def decoding_grid(panel, config, genetic_map, *, reference_only: bool | None = None):
@@ -426,16 +388,8 @@ def read_decoder_for(raw):
     return fidelity
 
 
-def named_states(states: PaintingStates) -> np.ndarray:
-    """bool[S]: the singleton anchored classes (each names one founder row, painting.release), BACKGROUND last (no)."""
-    anchored = states.anchored
-    return np.asarray([len(members) == 1 and bool(anchored[index]) for index, members in enumerate(states.classes)]
-                      + [False], dtype=np.bool_)
-
-
 def decode_batch(raw, batch_eligible, batch_observed, informative, states, bins, model, capable,
-                 local_keys, public_ids, config, *, reverse, confidence=None, errors=False, label=None, genotypes=None,
-                 held_out=False, genotype_rows=None):
+                 local_keys, public_ids, config, *, reverse, confidence=None, errors=False, label=None, genotypes=None):
     """Compute one batch's candidate paths, release masses and direct support.
 
     ``raw`` and ``model``: emissions and copying model at the path strength (they decode). ``confidence``: None when
@@ -445,10 +399,7 @@ def decode_batch(raw, batch_eligible, batch_observed, informative, states, bins,
     strength, parameters.LABEL_ERROR_CORRELATION) when that strength differs from the release chain's (a second
     forward-backward pass; the release masses stay the release chain's), else from the release pass itself
     (fidelity.release_posteriors). The release chain's PAIR_MASS_TOP largest faithful pair masses (states, masses)
-    follow the direct support. ``held_out``: also the leave-one-site-out carriers of every sample and selected site
-    from the release pass (painting.held_out: first, second, route, mass), returned last; on the genotype-likelihood
-    route ``genotype_rows`` = (mixed genotype likelihoods float64[n, L_s, 3], observed bool[n, L_s]) of the batch at
-    the selected sites (decode_component)."""
+    follow the direct support."""
     # Combine switch intervals from both traceback conventions, canonical track order and faithful-copy
     # release masses of the chain's Viterbi labels.
     if hasattr(raw, "path_only"):                  # read state carried (painting.read_decode)
@@ -470,26 +421,10 @@ def decode_batch(raw, batch_eligible, batch_observed, informative, states, bins,
     )
     chain_raw, chain_model = (raw, model) if confidence is None else (confidence[1], confidence[0])
     own_errors = errors and label is None
-    request = None
-    if held_out:
-        # held_out == "complete" (checks only): exact cells process every track pair (painting.held_out)
-        request = (named_states(states), float(config.minimum_release_posterior), float(config.emission_log_floor),
-                   held_out == "complete")
-        if not hasattr(chain_raw, "path_only"):
-            from .read_inputs import design_weights
-
-            mixed, seen = genotype_rows
-            weight = design_weights(informative, bins.starts, float(chain_model.site_correlation), bins.window_index)
-            alt = np.vstack((states.alt_probability(), states.background_frequency[None, :]))
-            request = request + ((alt, mixed, weight, np.asarray(seen, dtype=bool) & np.asarray(informative, dtype=bool),
-                                  np.asarray(bins.starts, dtype=np.int64), np.asarray(bins.stops, dtype=np.int64)),)
     released = (read_decoder_for(chain_raw)).release_posteriors(
         chain_raw, chain_model, capable, batch_paths, other_paths, public_ids, local_keys,
-        errors=own_errors, genotypes=genotypes, pairs=PAIR_MASS_TOP, held_out=request,
+        errors=own_errors, genotypes=genotypes, pairs=PAIR_MASS_TOP,
     )
-    found = None
-    if held_out:
-        found, released = released[-1], released[:-1]
     batch_qf, batch_qaf = released[:2]
     pair_index = 4 if own_errors else 2
     batch_pairs = released[pair_index : pair_index + 2]
@@ -503,9 +438,7 @@ def decode_batch(raw, batch_eligible, batch_observed, informative, states, bins,
         batch_paths, states.named_alleles, informative, bins.starts, bins.stops, states.n_classes
     )
     batch_support[~batch_eligible] = False
-    extra = () if found is None else (found,)
     if errors:
         return (batch_paths, batch_masks, batch_switches, batch_qf, batch_qaf, batch_support, *batch_pairs,
-                released[2], released[3], *laws, *extra)
-    return (batch_paths, batch_masks, batch_switches, batch_qf, batch_qaf, batch_support, *batch_pairs, *laws,
-            *extra)
+                released[2], released[3], *laws)
+    return (batch_paths, batch_masks, batch_switches, batch_qf, batch_qaf, batch_support, *batch_pairs, *laws)

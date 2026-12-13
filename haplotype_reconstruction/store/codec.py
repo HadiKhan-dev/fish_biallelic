@@ -22,6 +22,7 @@ from __future__ import annotations
 import bisect
 import os
 import pickle
+import socket
 import struct
 import sys
 import tempfile
@@ -29,6 +30,7 @@ import threading
 import zlib
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from threading import RLock
 
 import numpy as np
@@ -453,30 +455,54 @@ def encode(handle, obj, nthreads, clevel):
     return metadata_offset, buffer_writer.n_buffers, buffer_writer.decoded_bytes + metadata_size
 
 
-def _create(path):
-    """Open a new file, creating its directory only when it is missing.
+def _host_tag() -> str:
+    return socket.gethostname().split(".")[0].replace(os.sep, "_")[:48] or "host"
 
-    Retried: concurrent scratch cleanup can remove an empty parent between its creation and the open.
+
+def _create_unique(base_path):
+    """Create a unique sibling temporary file with O_CREAT | O_EXCL, retrying on collision or missing parent.
+
+    Retried on FileNotFoundError: concurrent scratch cleanup can remove an empty parent between its creation
+    and the open. Retried on FileExistsError with a fresh nonce so multi-node writers never collide.
     """
-    for attempt in range(3):
-        try:
-            return open(path, "w+b")
-        except FileNotFoundError:
-            parent = os.path.dirname(path)
-            if not parent or attempt == 2:
-                raise
+    base = os.fspath(base_path)
+    host = _host_tag()
+    pid = os.getpid()
+    tid = threading.get_ident()
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+    for _collision in range(16):
+        tmp = f"{base}.{host}.{pid}.{tid}.{os.urandom(8).hex()}.tmp"
+        for attempt in range(3):
             try:
-                os.makedirs(parent, exist_ok=True)
+                fd = os.open(tmp, flags, 0o666)
+                try:
+                    return tmp, os.fdopen(fd, "w+b")
+                except BaseException:
+                    os.close(fd)
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
             except FileNotFoundError:
-                pass
+                parent = os.path.dirname(tmp)
+                if not parent or attempt == 2:
+                    raise
+                try:
+                    os.makedirs(parent, exist_ok=True)
+                except FileNotFoundError:
+                    pass
+            except FileExistsError:
+                break
+    raise FileExistsError(f"could not create a unique temporary file for {base}")
 
 
 def write_payload(path, obj, *, nthreads=1, clevel=CLEVEL) -> int:
     """Write a standalone payload file atomically and durably; return its size in bytes."""
     nthreads = cpu_threads(nthreads)
-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp, handle = _create_unique(path)
     try:
-        with _create(tmp) as handle:
+        with handle:
             handle.write(_HEADER.pack(_MAGIC, 0, 0))
             metadata_offset, n_buffers, _decoded = encode(handle, obj, nthreads, clevel)
             end = handle.tell()
@@ -703,8 +729,26 @@ def _plain_arrays(value):
     raise TypeError(f"selective reads select plain data, not {type(value).__name__}")
 
 
+_SCOPED_CHECK = threading.local()
+
+
+@contextmanager
+def _record_check(check):
+    """Run ``check(record)`` once on the next ``_select_path`` call in this thread."""
+    previous = getattr(_SCOPED_CHECK, "fn", None)
+    _SCOPED_CHECK.fn = check
+    try:
+        yield
+    finally:
+        _SCOPED_CHECK.fn = previous
+
+
 def _select_path(payload, path, context):
     """Descend plain dictionary metadata without touching any array buffer."""
+    check = getattr(_SCOPED_CHECK, "fn", None)
+    if check is not None:
+        _SCOPED_CHECK.fn = None
+        check(payload)
     for key in path:
         if type(payload) is not dict:
             raise TypeError(f"{context}: selection path requires plain dictionaries")
@@ -771,6 +815,12 @@ def decode_items(
             if out or _plain_arrays(items):
                 raise TypeError(f"{context}: status metadata cannot contain arrays or output buffers")
             return items
+        if not out:
+            selected_arrays = _plain_arrays(items)
+            if not selected_arrays:
+                return items
+        else:
+            selected_arrays = None
         spans = sorted(
             (buffer.ctypes.data, buffer.nbytes, index) for index, buffer in enumerate(buffers) if buffer.nbytes
         )
@@ -804,7 +854,9 @@ def decode_items(
                 and source.strides == target.strides
             ):
                 destinations[index] = memoryview(target.ravel(order="K")).cast("B")
-        needed = {index for array in _plain_arrays(items) if (index := buffer_index(array)) is not None}
+        if selected_arrays is None:
+            selected_arrays = _plain_arrays(items)
+        needed = {index for array in selected_arrays if (index := buffer_index(array)) is not None}
         first = 0
         for descriptors, offsets, total, n_chunks, chunk_list in groups:
             indices = range(first, first + len(descriptors))
@@ -818,10 +870,13 @@ def decode_items(
             )
             # Detach selected buffers from a multi-buffer packed group so callers holding one item
             # (e.g. one sample out of a 130 MiB packed group) do not pin the entire decompressed group.
+            # Compare against unpadded payload bytes so 64-byte alignment padding never forces a copy
+            # when every buffer in the group is selected.
+            group_bytes = sum(size for size, _readonly in descriptors)
             selected_bytes = sum(
                 size for index, (size, _readonly) in zip(indices, descriptors, strict=False) if index in needed
             )
-            detach = len(descriptors) > 1 and selected_bytes < total
+            detach = len(descriptors) > 1 and selected_bytes < group_bytes
             for index, (size, readonly), offset in zip(indices, descriptors, offsets, strict=False):
                 if index not in needed:
                     continue

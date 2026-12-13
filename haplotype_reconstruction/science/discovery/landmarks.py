@@ -225,6 +225,30 @@ def select(
     return _select(rows, budget, kind=kind, minimum_joint=minimum_joint, omissions=omissions, scope=scope)
 
 
+def _second_moment_centrality(unique: np.ndarray, counts: np.ndarray, cand: np.ndarray) -> np.ndarray:
+    """0/1-swap and chromosome-mirror invariant second-moment centrality via BLAS:
+    ``c2[u] = (1 / R) * sum_r (<x_u, x_r> / L)^2``, with ``x in {-1, 0, +1}``."""
+    n_sites = unique.shape[1]
+    total_records = int(counts.sum())
+    if n_sites == 0 or total_records == 0:
+        return np.zeros(len(cand), dtype=np.float64)
+    # Map {-1, 0, 1} -> {0.0, -1.0, +1.0}; under 0/1 swap x -> -x, leaving (<x_u, x_r>)^2 invariant.
+    x_all = np.where(unique == 1, 1.0, np.where(unique == 0, -1.0, 0.0)).astype(np.float64, copy=False)
+    x_cand = x_all[cand]
+    weights = counts.astype(np.float64) / float(total_records)
+    inv_l2 = 1.0 / float(n_sites * n_sites)
+    if n_sites <= len(unique):
+        gram = (x_all.T * weights[None, :]) @ x_all
+        return np.einsum("ij,ij->i", x_cand @ gram, x_cand) * inv_l2
+    dots = x_cand @ x_all.T
+    return ((dots * dots) @ weights) * inv_l2
+
+
+def _hamming_swap_symmetric_key(row: np.ndarray) -> bytes:
+    """Order-reversing content key under 0/1 swap (0 -> 0, -1 -> 1, 1 -> 2), so {min, max} is swap-equivariant."""
+    return np.where(row < 0, 1, np.where(row == 0, 0, 2)).astype(np.uint8, copy=False).tobytes()
+
+
 def _select(rows, budget, *, kind, minimum_joint=1, omissions=None, scope="global"):
     """O(R log R * L + A*R log R + R*A*L) work; linear-in-R live arrays.
 
@@ -235,10 +259,42 @@ def _select(rows, budget, *, kind, minimum_joint=1, omissions=None, scope="globa
     """
     from .residual_births import sample_sum
 
+    if kind not in ("agreement", "hamming"):
+        raise ValueError(kind)
     rows = np.ascontiguousarray(rows)
     shape = rows.shape[1:]
-    unique, inverse = np.unique(rows.reshape(len(rows), -1), axis=0, return_inverse=True)
+    if rows.shape[0] == 0 or rows.size == 0:
+        unique = np.empty((0,) + shape, dtype=rows.dtype)
+        inverse = np.zeros(len(rows), dtype=np.int64)
+        anchors_arr = np.empty(0, dtype=np.int64)
+        matrix = np.empty((0, 0), dtype=np.float64)
+        ties = np.empty((0, 0), dtype=bool)
+        return LandmarkSet(
+            unique,
+            inverse,
+            anchors_arr,
+            matrix,
+            ties,
+            dict(
+                records=len(rows),
+                unique=0,
+                anchors=0,
+                budget=int(budget),
+                omitted_class=0,
+                unrepresented=0,
+                distance_entries=0,
+                kind=kind,
+                scope=scope,
+                retained_array_bytes=int(unique.nbytes + inverse.nbytes + matrix.nbytes + ties.nbytes),
+            ),
+        )
+    unique, inverse, counts = np.unique(
+        rows.reshape(len(rows), -1), axis=0, return_inverse=True, return_counts=True
+    )
     unique = np.ascontiguousarray(unique.reshape((-1,) + shape))
+    proto_called = 0
+    fraction = None
+    ref_fraction = None
     if kind == "agreement":
         prototype = (sample_sum(rows.reshape(len(rows), -1)) / len(rows)).reshape((1,) + shape)
         ceiling = _agreement_ceiling(unique)
@@ -251,8 +307,11 @@ def _select(rows, budget, *, kind, minimum_joint=1, omissions=None, scope="globa
     elif kind == "hamming":
         called = (rows >= 0).sum(axis=0)
         alt_count = (rows == 1).sum(axis=0)
+        ref_count = called - alt_count
         fraction = np.divide(alt_count, called, out=np.full(shape, 0.5), where=called > 0)
+        ref_fraction = np.divide(ref_count, called, out=np.full(shape, 0.5), where=called > 0)
         prototype = np.where(fraction > 0.5 + QUANTUM, 1, np.where(fraction < 0.5 - QUANTUM, 0, -1)).astype(np.int8)
+        proto_called = int(np.count_nonzero(prototype >= 0))
         known, alt = _pack(unique)
         pk, pa = _pack(prototype[None, :])
         initial = _hamming_to(known, alt, pk, pa, minimum_joint)[:, 0]
@@ -269,10 +328,58 @@ def _select(rows, budget, *, kind, minimum_joint=1, omissions=None, scope="globa
     omitted = 0
     while available.any() and len(anchors) < budget:
         eligible = np.flatnonzero(available)
-        scores = initial[eligible] if not anchors else nearest[eligible]
-        group = eligible[_winning(scores, descending=bool(anchors))]
+        if not anchors and kind == "hamming":
+            cand = eligible if proto_called < minimum_joint else eligible[_winning(initial[eligible], descending=False)]
+            if proto_called < minimum_joint or len(cand) > budget:
+                assert fraction is not None and ref_fraction is not None
+                # 1. 0/1-invariant expected mismatch to population allele fraction, then -n_called, then -counts.
+                if np.any(np.abs(fraction - 0.5) > QUANTUM):
+                    sub = unique[cand]
+                    n_cal = (sub >= 0).sum(axis=1)
+                    mismatch = np.where(
+                        sub == 0, fraction[None, :], np.where(sub == 1, ref_fraction[None, :], 0.0)
+                    ).sum(axis=1)
+                    e_dist = np.where(n_cal >= minimum_joint, mismatch / np.maximum(n_cal, 1), 1.0)
+                    cand = cand[_winning(e_dist, descending=False)]
+                if len(cand) > budget:
+                    n_called = (unique[cand] >= 0).sum(axis=1)
+                    cand = cand[n_called == int(n_called.max())]
+                if len(cand) > budget:
+                    cand_counts = counts[cand]
+                    cand = cand[cand_counts == int(cand_counts.max())]
+                # 2. 0/1-swap and mirror-invariant second-moment centrality via BLAS.
+                if len(cand) > budget:
+                    c2 = _second_moment_centrality(unique, counts, cand)
+                    cand = cand[_winning(c2, descending=True)]
+                # 3. Canonical 0/1-swap-equivariant min/max content-key pair backstop (<= 2 anchors).
+                if len(cand) > budget:
+                    cand_list = cand.tolist()
+                    min_u = min(cand_list, key=lambda idx: _hamming_swap_symmetric_key(unique[idx]))
+                    max_u = max(cand_list, key=lambda idx: _hamming_swap_symmetric_key(unique[idx]))
+                    if budget >= 2 and min_u != max_u:
+                        chosen_pair = sorted((int(min_u), int(max_u)))
+                    else:
+                        chosen_pair = [int(min_u)]
+                    dropped = len(cand) - len(chosen_pair)
+                    if dropped > 0:
+                        omitted += dropped
+                        if omissions is not None:
+                            omissions.append(
+                                dict(
+                                    kind="tie_class_at_budget",
+                                    cause=kind + "_landmark_tie_class_at_budget",
+                                    count=int(dropped),
+                                    count_kind="exact",
+                                    scope=f"{scope}; A={budget}; admitted={len(anchors)}",
+                                )
+                            )
+                    cand = np.asarray(chosen_pair, dtype=np.int64)
+            group = cand
+        else:
+            scores = initial[eligible] if not anchors else nearest[eligible]
+            group = eligible[_winning(scores, descending=bool(anchors))]
         if len(anchors) + len(group) > budget:
-            omitted = len(group)
+            omitted += len(group)
             if omissions is not None:
                 omissions.append(
                     dict(

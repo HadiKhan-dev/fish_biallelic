@@ -180,6 +180,24 @@ def propagate_pair_priors(scores: np.ndarray, log_transition: np.ndarray) -> np.
 
 
 @kernel(
+    overloads=((types.Array(types.float64, 2, "C", readonly=False),),),
+    cache=True,
+    inline="always",
+    nogil=True,
+)
+def _is_symmetric(matrix: np.ndarray) -> bool:
+    """True when square matrix satisfies matrix[i, j] == matrix[j, i] for every off-diagonal pair."""
+    n = matrix.shape[0]
+    if n != matrix.shape[1]:
+        return False
+    for i in range(n):
+        for j in range(i + 1, n):
+            if not (matrix[i, j] == matrix[j, i]):
+                return False
+    return True
+
+
+@kernel(
     overloads=(
         (
             types.Array(types.float64, 2, "C", readonly=False),
@@ -191,9 +209,20 @@ def propagate_pair_priors(scores: np.ndarray, log_transition: np.ndarray) -> np.
     nogil=True,
 )
 def _log_sample_counts(a, b, log_t):
-    """One sample's log edge counts by the stable cubic log path (zero transitions, impossible states)."""
-    w1 = log_matmul(log_matmul(a, log_t), b.T)
-    w2 = log_matmul(log_matmul(a.T, log_t), b)
+    """One sample's log edge counts by the stable cubic log path (zero transitions, impossible states).
+
+    When both boundary score matrices ``a`` and ``b`` are symmetric (all BlockScans outputs),
+    ``W2 = A^T T B == A T B^T = W1`` identically, halving the O(K^3) log-domain contractions.
+    """
+    sym_a = _is_symmetric(a)
+    sym_b = _is_symmetric(b)
+    at = log_matmul(a, log_t)
+    w1 = log_matmul(at, b) if sym_b else log_matmul(at, b.T)
+    if sym_a and sym_b:
+        w2 = w1
+    else:
+        att = at if sym_a else log_matmul(a.T, log_t)
+        w2 = log_matmul(att, b)
     peak = np.max(log_t + w1)
     out = np.full(log_t.shape, -np.inf)
     if not np.isfinite(peak):
@@ -224,25 +253,70 @@ def _log_sample_counts(a, b, log_t):
     nogil=True,
 )
 def _probability_sample_counts(a, b, log_t):
-    """One sample's log edge counts by max-scaled cubic contractions (deterministic reduction order)."""
+    """One sample's log edge counts by max-scaled cubic contractions (deterministic reduction order).
+
+    When both boundary score matrices ``a`` and ``b`` are symmetric (all BlockScans outputs),
+    ``W2 = A^T T B == A T B^T = W1`` identically, halving the O(K^3) matmuls and skipping ``att``/``w2``.
+    """
     left, right = log_t.shape
+    sym_a = _is_symmetric(a)
+    sym_b = _is_symmetric(b)
+    both_sym = sym_a and sym_b
     top_t = np.max(log_t)
     t = np.exp(log_t - top_t)
     aa = np.exp(a - np.max(a))
     bb = np.exp(b - np.max(b))
+    if both_sym:
+        if max(left, right) >= _EDGE_PRODUCT_FOUNDERS:
+            at = aa @ t
+            w1 = at @ bb
+        else:
+            at = np.zeros((left, right))
+            for i in range(left):
+                for k in range(left):
+                    aik = aa[i, k]
+                    for j in range(right):
+                        at[i, j] += aik * t[k, j]
+            w1 = np.zeros((left, right))
+            for i in range(left):
+                for j in range(right):
+                    acc = 0.0
+                    for k in range(right):
+                        acc += at[i, k] * bb[j, k]
+                    w1[i, j] = acc
+        z = 0.0
+        for i in range(left):
+            for j in range(right):
+                z += t[i, j] * w1[i, j]
+        out = np.empty((left, right))
+        log_z = math.log(z)
+        for i in range(left):
+            for j in range(right):
+                out[i, j] = math.log(2.0 * w1[i, j]) - log_z
+                # Z contains two factors exp(-top_t), W contains one.
+                out[i, j] += log_t[i, j] - top_t
+        return out
     if max(left, right) >= _EDGE_PRODUCT_FOUNDERS:
         at = aa @ t
-        att = aa.T @ t
-        w1 = at @ bb.T
+        att = at if sym_a else aa.T @ t
+        w1 = at @ bb if sym_b else at @ bb.T
         w2 = att @ bb
     else:
         at = np.zeros((left, right))
-        att = np.zeros((left, right))
-        for i in range(left):
-            for k in range(left):
-                for j in range(right):
-                    at[i, j] += aa[i, k] * t[k, j]
-                    att[i, j] += aa[k, i] * t[k, j]
+        if sym_a:
+            for i in range(left):
+                for k in range(left):
+                    aik = aa[i, k]
+                    for j in range(right):
+                        at[i, j] += aik * t[k, j]
+            att = at
+        else:
+            att = np.zeros((left, right))
+            for i in range(left):
+                for k in range(left):
+                    for j in range(right):
+                        at[i, j] += aa[i, k] * t[k, j]
+                        att[i, j] += aa[k, i] * t[k, j]
         w1 = np.zeros((left, right))
         w2 = np.zeros((left, right))
         for i in range(left):
@@ -376,4 +450,45 @@ def regularised_rows(
     return final_p
 
 
-__all__ = ["entrywise_log", "log_matmul", "propagate_pair_priors", "edge_log_counts", "regularised_rows"]
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.float64,
+            types.float64,
+            types.float64,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def regularised_symmetric(
+    log_counts: np.ndarray, log_pseudo: float, min_log_probability: float, uniform_mix: float
+) -> np.ndarray:
+    """float64[K_l, K_r] orientation-symmetric transition weights from log edge counts:
+    entrywise geometric mean ``sqrt(P_fwd * P_bwd.T)`` of row-regularised forward and
+    column-regularised backward transition matrices (exact transpose under chromosome reversal)."""
+    rows, cols = log_counts.shape
+    if rows == 0 or cols == 0:
+        return np.zeros((rows, cols), dtype=np.float64)
+    p_fwd = regularised_rows(log_counts, log_pseudo, min_log_probability, uniform_mix)
+    log_counts_t = np.empty((cols, rows), dtype=np.float64)
+    for i in range(rows):
+        for j in range(cols):
+            log_counts_t[j, i] = log_counts[i, j]
+    p_bwd = regularised_rows(log_counts_t, log_pseudo, min_log_probability, uniform_mix)
+    out = np.empty((rows, cols), dtype=np.float64)
+    for i in range(rows):
+        for j in range(cols):
+            out[i, j] = math.sqrt(p_fwd[i, j] * p_bwd[j, i])
+    return out
+
+
+__all__ = [
+    "entrywise_log",
+    "log_matmul",
+    "propagate_pair_priors",
+    "edge_log_counts",
+    "regularised_rows",
+    "regularised_symmetric",
+]

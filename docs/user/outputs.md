@@ -105,8 +105,8 @@ missing alleles. The header's exact descriptions are visible in the captured
 rows and fixed fields.
 Columns are input sample names; FORMAT is `GT:PS`. A cell is `a|b:POSITION` inside
 a released phase set, or `a/b:.` when unphased. Alleles are `0`, `1` or `.`;
-partial calls such as `0|.:123` and wholly missing `.|.:123` are possible. Removed
-full-length sites are `./.:.`. There is no r5 common-allele fill in sample calls.
+partial calls such as `0|.:123` are possible, while wholly missing calls and removed
+full-length sites are written `./.:.` without a phase set. There is no r5 common-allele fill in sample calls.
 Unphased genotypes are written in ascending allele order, missing first (`0/1:.`, `./1:.`);
 their order carries no phase.
 
@@ -462,15 +462,26 @@ the joint estimate. The assessment table retains `partial_risk` for the anchor a
 
 `pedigree/summary.json` records `regime` as `budget` and explains the fitted target in `release`.
 `informative_contigs`, `omitted` and `eligibility` describe the data and candidate universe. The
-working length and nominal units in `reach` are descriptive. The painting estimate in `map_scale`
-is diagnostic. `material`, `birth_order`, `sibling_guard` and `label_allowances` are null. `exclusion`
-reports that the individual dyad test was not applied. All calls come from the one [budgeted
-decision](../methods/pedigree.md#pd18). Separate resampling, guard-vote, junction and configuration-fit
-summaries contain no measurements. An empty table does not imply a measured value of zero.
+working length and nominal units in `reach` are descriptive (`assessable_morgans` and
+`standard_morgans` are `null`, as the budgeted decision uses no length-cut thresholds). The painting
+estimate in `map_scale` is diagnostic (`null` when unavailable). `material`, `birth_order`,
+`sibling_guard` and `label_allowances` are `null`; `painted_junctions_per_morgan` records `null`
+for `median`, `minimum` and `maximum` alongside its `definition` because no configuration-fit score
+object is retained. `exclusion` reports that the individual dyad test was not applied. All calls
+come from the one [budgeted decision](../methods/pedigree.md#pd18). Separate resampling, guard-vote,
+junction and configuration-fit summaries contain no measurements. An empty table does not imply a
+measured value of zero.
+
+Pedigree rejects `N < 3` analysed samples (`InputError`). At `N = 3` (`n < 4`, or when zero
+informative contigs or bins exist), the budgeted predictor abstains on every sample: `reach.assessable`
+is `false`, every row of `pedigree/budget_assessment.csv` has `assertion` set to `unresolved`, a
+blank `estimated_error` and candidate risks of `1`, no edges or second-parent sets are issued, and
+`pedigree/search_diagnostics.csv` records zero `m2_panel_parents` and zero `scored_m2_pairs` (with
+`m2_panel_capped` set to `False`).
 
 The per-row `regime` suffix identifies the budgeted release. `pedigree/parent_state_calls.csv` flags
 resolved counts, including second-parent sets. The local winner and displacement diagnostics of a configuration fit are inapplicable.
-`pedigree/search_diagnostics.csv` counts eligible donors and scanned pairs, with no score-panel cap.
+`pedigree/search_diagnostics.csv` counts eligible donors and scanned pairs, with `m2_panel_capped` set to `False` under the budgeted release (no score-panel cap).
 `pedigree/chromosome_summary.csv` describes the contributing components and markers.
 
 ### Recombination and ties
@@ -544,7 +555,7 @@ and identity columns are listed in their own sections.
 | `pedigree/diagnostics.csv` | `sample`, `structure_child_evaluable`, `structure_selected_row_exposure_testable`, `structure_selected_row_cx_compatible`, `structure_parent1_coverage`, `structure_parent2_coverage`, `structure_pair_explainability`, `structure_parent1_direction_probability`, `structure_parent2_direction_probability`, `best_m1_parent`, `best_m1_conditional_identity_margin`, `best_m2_parent1`, `best_m2_parent2`, `best_m2_conditional_identity_margin`, `local_parent1`, `local_parent2`, `eligible_child`, `eligible_parent_count`, `eligible_parent_pair_count`, `complete_parent1`, `complete_parent2`, `selected_parent_state`, `local_winner_parent_state`, `observed_parent_count`, `local_observed_parent_count`, `identifiable`, `dag_displaced`, `graph_conflict`, `order_restricted`, `graph_direction_resolved_alternative`, `local_parent_role_probability`, `selected_parent_role_probability`, `raw_ancestry_junction_count`, `callable_ancestry_haplotype_bin_count`, `painted_junctions_per_morgan`, `adjusted_ancestry_junction_burden`, `ancestry_painting_callability_fraction`, `informative_unit_count`, `informative_morgans`, `local_state_bootstrap_fraction`, `local_configuration_bootstrap_fraction`, `graph_configuration_bootstrap_fraction`, `selected_graph_configuration_bootstrap_fraction`, `selected_graph_parent1_bootstrap_fraction`, `selected_graph_parent2_bootstrap_fraction`, `parent1_bootstrap_fraction`, `parent2_bootstrap_fraction`, `local_state_lobo_fraction`, `local_configuration_lobo_fraction`, `graph_configuration_lobo_fraction`, `selected_graph_configuration_lobo_fraction`, `selected_graph_parent1_lobo_fraction`, `selected_graph_parent2_lobo_fraction`, `parent1_lobo_fraction`, `parent2_lobo_fraction`, `state_winner_margin`, `conditional_identity_margin`, `unconstrained_winner_margin`, `selected_aggregate_utility`, `selected_minus_unconstrained_best`, `state_log_evidence0`, `state_log_evidence1`, `state_log_evidence2`, `state_support0`, `state_support1`, `state_support2`, `scored_candidate_count2`, `m2_candidate_screen_incomplete`, `inference_status`, `released_state_call`, `released_exact_configuration`, `released_exact_pair`, `released_parent1`, `released_parent2`, `configuration_support_set`, `parent1_candidate_set`, `parent2_candidate_set`, `evidence_configuration_set`, `final_state_call`, `release_evidence` |
 | `pedigree/call_explanations.csv` | `sample`, `parent_state`, `observed_parent_count`, `parent1`, `parent2`, `parent1_candidates`, `parent2_candidates`, `configuration_candidates`, `exact_configuration_resolved`, `inference_status`, `parent1_supported`, `parent2_supported`, `observed_parent_count_minimum`, `observed_parent_count_maximum`, `local_winner_parent_state`, `selected_parent_state`, `local_parent1`, `local_parent2`, `graph_conflict`, `state_winner_margin`, `conditional_identity_margin`, `local_state_bootstrap_fraction`, `local_state_lobo_fraction`, `eligible_m2_pairs`, `scored_m2_pairs`, `incomplete_m2_search`, `graph_changed_local_configuration`, `interpretation`, `final_state_call`, `release_evidence` |
 | `pedigree/alternative_explanations.csv` | `sample`, `parent_state`, `parent1`, `parent2`, `local_winner`, `graph_winner`, `within_state_rank`, `genetic_log_evidence`, `structural_state_log_evidence`, `structural_identity_eligible`, `direction_log_contribution`, `birth_order_log_contribution`, `adjusted_state_log_evidence`, `adjusted_identity_log_evidence`, `parent_state_log_prior`, `log_eligible_identity_multiplicity`, `marginal_state_log_evidence`, `graph_decision_utility` |
-| `pedigree/search_diagnostics.csv` | `sample`, `eligible_parents`, `scored_m2_pairs`, `m2_panel_parents`, `screen_boundary_rank`, `screen_boundary_gap`, `omitted_parent_count`, `strongest_omitted_parent`, `parent1_screen_rank`, `parent2_screen_rank`, `selected_parent_at_screen_boundary` |
+| `pedigree/search_diagnostics.csv` | `sample`, `eligible_parents`, `scored_m2_pairs`, `m2_panel_parents`, `screen_boundary_rank`, `screen_boundary_gap`, `omitted_parent_count`, `strongest_omitted_parent`, `parent1_screen_rank`, `parent2_screen_rank`, `selected_parent_at_screen_boundary`, `m2_panel_capped` |
 | `pedigree/exclusion_evidence.csv` | `sample`, `candidate_parent`, `log_e`, `observed_sites` |
 | `pedigree/exclusion_diagnostics.csv` | `sample`, `eligible_candidates`, `compatible_candidates`, `supported_reverse_candidates`, `remaining_candidates`, `weakest_exclusion_log_e`, `threshold_log_e`, `complete_candidate_evidence`, `released`, `release_conditional_on_supported_directions` |
 | `pedigree/evidence_summary.csv` | `contig`, `informative_markers`, `mean_minimum_ancestry_junctions`, `mean_callable_haplotype_bins` |

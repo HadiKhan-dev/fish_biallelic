@@ -157,7 +157,7 @@ def expected(
     product: str,
     contig: str | None = None,
     parameters: RecombinationParameters | None = None,
-) -> Reader | None:
+) -> Derivation:
     """Rebuild identity from checked upstreams and the immutable RC parameter choice.
 
     Alias preflight passes its explicit requested parameters. Ordinary Results

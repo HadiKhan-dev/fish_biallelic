@@ -8,6 +8,7 @@ No stock, source-panel, settings, I/O or engine dependency is required.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numba as nb
@@ -252,23 +253,6 @@ def _summary(n, root, parent, left, right, time):
     return out
 
 
-@kernel(overloads=((nb.int64, nb.int64, _I, _I, _I, _F, _BR, nb.int64),), cache=True)
-def _separating_masses(n, root, parent, left, right, time, carried, j):
-    below = np.zeros(len(parent), np.int64)
-    total = 0
-    for c in range(n):
-        below[c] = int(carried[j, c])
-        total += below[c]
-    for v in _postorder(root, left, right):
-        if v >= n:
-            below[v] = below[left[v]] + below[right[v]]
-    masses = np.zeros(len(parent))
-    for c in range(len(parent)):
-        if parent[c] >= 0 and 0 < below[c] < total:
-            masses[c] = time[parent[c]] - time[c]
-    return masses
-
-
 @kernel(overloads=((_I, _F, nb.float64),), cache=True)
 def _cut(parent, time, u):
     b, t = -1, 0.0
@@ -365,17 +349,6 @@ def _reattach_cached(n, root, lam, pp, ps, pz, rng, parent, left, right, time, n
     return root, 2
 
 
-@kernel(overloads=((nb.int64, nb.int64, nb.float64, _IR, _FR, _FR, _G, *_TREE),), cache=True)
-def _reattach(n, root, lam, pp, ps, pz, rng, parent, left, right, time, npop):
-    """Standalone transition helper, with the traversal's identical stable order."""
-    postorder = _postorder(root, left, right)
-    internal = postorder[postorder >= n]
-    order = internal[np.argsort(time[internal], kind='mergesort')]
-    counts, targets = np.empty(len(pp)), np.empty(len(parent), np.int64)
-    return _reattach_cached(
-        n, root, lam, pp, ps, pz, rng, parent, left, right, time, npop, order, counts, targets)[0]
-
-
 @kernel(overloads=((nb.int64, nb.float64, _IR, _FR, _FR, _G, _FR, _BR, _FR, _FR, _FR, _FR,
                     nb.boolean, nb.int64, nb.int64, *_TREE),), cache=True)
 def _traverse(root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
@@ -409,7 +382,12 @@ def _traverse(root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
                 raise ValueError('tree length must be positive and finite')
             _time_order_into(n, postorder, time, order, order_scratch)
             tree_changed = False
-        change = min(length, x + rng.exponential(1.0 / lam)) if length > x else length
+        if length > x:
+            change = min(length, x + rng.exponential(1.0 / lam))
+            if change <= x:
+                change = min(length, math.nextafter(x, math.inf))
+        else:
+            change = length
         while True:
             x1 = min(change, seg_x[j + 1])
             carry_boundary = x1 == seg_x[j + 1]
@@ -419,11 +397,13 @@ def _traverse(root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
                 # A tree change at a plateau precedes its markers. The terminal
                 # tree, in contrast, includes all physical bases at length.
                 tree_bp = np.inf if change == length else -np.inf
-                bp1 = tree_bp if tree_boundary else seg_bp[j + 1]
-                if carry_boundary:
-                    bp1 = min(bp1, seg_bp[j + 1])
+                has_next_carry = j < len(seg_x) - 2
+                carry_bp = seg_bp[j + 1] if has_next_carry else np.inf
+                bp1 = tree_bp if tree_boundary else carry_bp
+                if carry_boundary and has_next_carry:
+                    bp1 = min(bp1, carry_bp)
                 tree_boundary = tree_boundary and bp1 == tree_bp
-                carry_boundary = carry_boundary and bp1 == seg_bp[j + 1]
+                carry_boundary = carry_boundary and has_next_carry and bp1 == carry_bp
             if masses_changed:
                 _masses_into(
                     n, root, parent, left, right, time, carried, j, postorder, below, masses, np.bool_(below_changed))
@@ -501,8 +481,19 @@ def _inputs(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carri
     if seg_bp is None:
         if (length > 0 and np.any(np.diff(sx) <= 0)) or (length == 0 and len(sx) != 2):
             raise InputError('carried-set boundaries must increase; a zero-length extent uses [0, 0]')
-    elif np.any(np.diff(sx) < 0) or seg_bp.shape != sx.shape or np.any(np.diff(seg_bp) <= 0):
-        raise InputError('carried-set bounds must increase physically and be nondecreasing in Morgans')
+    else:
+        sb = frozen_array(seg_bp, np.float64)
+        if (
+            np.any(np.diff(sx) < 0)
+            or sb.shape != sx.shape
+            or sb[0] != -np.inf
+            or sb[-1] != np.inf
+            or not np.all(np.isfinite(sb[1:-1]))
+            or np.any(np.diff(sb) <= 0)
+        ):
+            raise InputError(
+                'carried-set bounds must span [-inf, inf] physically (strictly increasing) and be nondecreasing in Morgans'
+            )
     if car.shape != (len(sx) - 1, len(lp)):
         raise InputError('carried must have shape (intervals, sample leaves)')
     if sites.ndim != 1 or uniforms.shape != sites.shape or np.any(~np.isfinite(sites)) or np.any(np.diff(sites) < 0):

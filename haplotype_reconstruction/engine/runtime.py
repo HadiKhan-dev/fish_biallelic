@@ -121,6 +121,43 @@ def resident_bytes() -> int:
         return 0
 
 
+def _process_tree_rss_bytes(root: int | None = None) -> int:
+    """Sum resident set size in bytes across this run's process tree from /proc."""
+    if root is None:
+        root = os.getpid()
+        from .memory import current_governor
+
+        governor = current_governor()
+        if governor is not None and not governor._owner:
+            owner_pid = governor.owner[0]
+            if Path(f"/proc/{owner_pid}/statm").exists():
+                root = owner_pid
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError):
+        return 0
+    pending, seen, total = [root], set(), 0
+    while pending:
+        pid = pending.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            with open(f"/proc/{pid}/statm", encoding="ascii") as handle:
+                total += int(handle.readline().split()[1]) * page_size
+        except (OSError, ValueError, IndexError):
+            continue
+        try:
+            for task in Path(f"/proc/{pid}/task").iterdir():
+                try:
+                    pending.extend(map(int, (task / "children").read_text().split()))
+                except (OSError, ValueError):
+                    continue
+        except OSError:
+            continue
+    return total
+
+
 def memory_pressure() -> tuple[int, int, int] | None:
     """(working set, capacity, available bytes) for this job, with MemAvailable fallback.
 
@@ -171,7 +208,9 @@ def memory_pressure() -> tuple[int, int, int] | None:
         slurm = os.environ.get("SLURM_MEM_PER_NODE", "")
         if slurm.isdigit() and int(slurm) > 0:
             cap = min(cap, int(slurm) << 20)
-        return (0, cap, min(cap, available))
+        used = _process_tree_rss_bytes()
+        available = max(0, min(available, cap - used))
+        return (used, cap, available)
     return None
 
 
@@ -579,15 +618,23 @@ def isolated(
             # Let the coordinator unwind pools and unlink their semaphores first. Signalling its whole
             # session also kills the forkserver/resource tracker before owners can release their resources.
             if process.poll() is None:
-                process.send_signal(signal.SIGTERM)
+                try:
+                    process.send_signal(signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
             try:
-                process.wait(timeout=COORDINATOR_GRACE_SECONDS)
-            except subprocess.TimeoutExpired:
+                with signal_boundary(lambda: None):
+                    process.wait(timeout=COORDINATOR_GRACE_SECONDS)
+            except BaseException:
+                # Timeout or a second interrupt during the grace wait: force-stop the child process group.
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                process.wait()
+                try:
+                    process.wait(timeout=5.0)
+                except BaseException:
+                    pass
             raise
         if result.exists():
             kind, value = pickle.loads(result.read_bytes())

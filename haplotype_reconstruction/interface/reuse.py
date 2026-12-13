@@ -103,7 +103,7 @@ def state(checkpoints: str | Path) -> dict[str, Any]:
 
 
 def _save_snapshot(checkpoints: str | Path) -> str:
-    """Save the installed package sources once per distinct content; returns their digest."""
+    """Save the installed package sources and packaged model assets once per distinct content; returns their digest."""
     from ..store.identity import package_sources, source_digest
 
     digest = source_digest()
@@ -145,7 +145,7 @@ def requested(value: Iterable[str]) -> tuple[str, ...] | None:
 
 
 def _pin(checkpoints: str | Path, stages: Iterable[str], remembered: dict[str, str]) -> dict[str, str]:
-    from ..store.identity import pin_stage_sources
+    from ..store.identity import PACKAGED_ASSET_DIRECTORY, PACKAGED_ASSET_NAMES, pin_stage_sources
 
     stages = tuple(stages)
     missing = [stage for stage in stages if stage not in remembered]
@@ -155,6 +155,15 @@ def _pin(checkpoints: str | Path, stages: Iterable[str], remembered: dict[str, s
             "only after a command of this version has read or written its records without the override"
         )
     snapshots = {digest: _load_snapshot(checkpoints, digest) for digest in {remembered[stage] for stage in stages}}
+    if "pedigree" in stages:
+        pedigree_snapshot = snapshots[remembered["pedigree"]]
+        prefix = PACKAGED_ASSET_DIRECTORY.as_posix() + "/"
+        present = {name for name in PACKAGED_ASSET_NAMES if prefix + name in pedigree_snapshot}
+        if present and len(present) != len(PACKAGED_ASSET_NAMES):
+            absent = [name for name in PACKAGED_ASSET_NAMES if name not in present]
+            raise SettingsError(
+                f"reuse_records: remembered pedigree snapshot is missing model assets: {', '.join(absent)}"
+            )
     pin_stage_sources({stage: snapshots[remembered[stage]] for stage in stages})
     return {stage: remembered[stage] for stage in stages}
 

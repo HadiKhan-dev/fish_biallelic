@@ -8,17 +8,26 @@ order. No model fitting, I/O, memory reservation, logging or environment access.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, is_dataclass, replace
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.typing import NDArray
 
-from haplotype_reconstruction.science.evidence.quality.parameters import SampleQualityParameters
-
+from ..core.errors import InputError
 from ..core.ties import TieCounts
 from .likelihoods import CodedLikelihoods, LikelihoodView
 from .observations import PairArray
 from .roles import freeze_record_arrays, frozen_array, record_field, schema_field
+
+if TYPE_CHECKING:
+    from ..science.evidence.quality.parameters import SampleQualityParameters
+
+
+def _default_sample_quality_parameters() -> SampleQualityParameters:
+    from ..science.evidence.quality.parameters import SampleQualityParameters
+
+    return SampleQualityParameters()
 
 
 @dataclass(frozen=True)
@@ -470,8 +479,12 @@ class SampleQualityDecision:
     segments: tuple[InheritedSegment, ...] = record_field(
         "report", axes=(), units="1", dtype="tuple[InheritedSegment, ...]", default=()
     )
-    config: SampleQualityParameters = record_field(
-        "report", axes=(), units="1", dtype="SampleQualityParameters", default_factory=SampleQualityParameters
+    config: Any = record_field(
+        "report",
+        axes=(),
+        units="1",
+        dtype="SampleQualityParameters",
+        default_factory=_default_sample_quality_parameters,
     )
     tie_events: TieCounts = record_field(
         "diagnostic", axes=(), units="1", dtype="TieCounts", default_factory=lambda: TieCounts(())
@@ -480,6 +493,18 @@ class SampleQualityDecision:
     version: str = record_field("report", dtype="str", default="private-allele-artefact-mixture-qc-v7")
 
     def __post_init__(self) -> None:
+        if isinstance(self.config, Mapping):
+            from ..science.evidence.quality.parameters import SampleQualityParameters
+            from .payload import from_payload
+
+            object.__setattr__(self, "config", from_payload(SampleQualityParameters, self.config))
+        elif (
+            not is_dataclass(self.config)
+            or isinstance(self.config, type)
+            or type(self.config).__name__ != "SampleQualityParameters"
+            or type(self.config).__module__ != "haplotype_reconstruction.science.evidence.quality.parameters"
+        ):
+            raise InputError("SampleQualityDecision.config must be SampleQualityParameters or a mapping")
         freeze_record_arrays(self)
 
 

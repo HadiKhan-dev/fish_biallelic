@@ -5,8 +5,8 @@ selects the pedigree release rule. Each task reads one painting and keeps only t
 samples (members and sequenced slots of the families of >= 2). The frames read the painting's emissions at the path
 strength: without read state, a component's packed emission cache when it is at that strength, else recomputed from
 the contig's evidence for those samples (science.pedigree.map_scale_reads.ScalarFrames); with the read state, the
-frames' emissions are rebuilt by the painting's read builder over the pedigree's scalar emissions (the source chain's
-builder, stages.pedigree.prepare.read_state_builder) for the requested frames only, the contig's evidence read again
+frames' emissions are rebuilt by the painting's read builder over the pedigree's scalar emissions
+(stages.painting.read_state.stage_builder over science.pedigree.prepare.scalar_emissions) for the requested frames only, the contig's evidence read again
 for each such pass (map_scale_reads.ReadFrames). The derivation binds every painting, the evidence, the families
 product, the working map identities and the map-scale parameters, so resume follows each cause.
 
@@ -42,6 +42,7 @@ from ...science.pedigree import map_scale as science
 from ...science.pedigree import map_scale_frames as frames_science
 from ...science.pedigree import map_scale_reads as reads_science
 from ...science.pedigree.map_scale_operators import full_sib
+from ...science.pedigree.map_scale_parameters import MapScaleParameters
 from ...science.pedigree.parameters import PedigreeParameters
 from ...store.identity import code_dependency_identity
 from ...store.protocol import Derivation, NumericalPolicy, claim, publish, read_items, resume
@@ -70,6 +71,11 @@ class MapScaleAdapter:
         return from_payload(MapScaleEstimate, {k: v for k, v in payload.items() if k != "schema"})
 
 
+def normalized_parameters(parameters: MapScaleParameters) -> MapScaleParameters:
+    """Normalize ``veto`` and ``ignore`` to one mode: both execute identically as pedigree diagnostics."""
+    return replace(parameters, mode="ignore") if parameters.mode == "veto" else parameters
+
+
 def derivation(
     parameters: PedigreeParameters, upstream: Mapping[str, str], *, numerical_policy: NumericalPolicy | None = None
 ) -> str:
@@ -77,7 +83,8 @@ def derivation(
     material = parameters.material
     return Derivation(
         code_dependency_identity((__name__,)),
-        dict(map_scale=parameters.map_scale, unit=(material.unit_morgans, material.tail_morgans),
+        dict(map_scale=normalized_parameters(parameters.map_scale),
+             unit=(material.unit_morgans, material.tail_morgans),
              schema=MapScaleAdapter.schema),
         numerical_policy or NumericalPolicy.current(),
         dict(upstream),
@@ -263,8 +270,7 @@ def _frame_evidence(store, manifest, contig, identity, contamination):
 def _contig_reads(store, manifest, contig: str, context: tuple, *,
                   evidence_identity=None, contamination=None) -> reads_science.ContigReads:
     """One contig's read-state inputs for the frames: its evidence and the painting's read builder over the
-    pedigree's scalar emissions at the path strength (as stages.pedigree.prepare.read_state_builder builds it for
-    the source chain; QC A's corrected rows without the uniform foreign class)."""
+    pedigree's scalar emissions at the path strength (QC A's corrected rows without the uniform foreign class)."""
     from ...science.pedigree.prepare import scalar_emissions
     from ..evidence import records as evidence_records
     from ..painting.read_state import stage_builder
@@ -694,7 +700,7 @@ def _after_inputs(inputs, root, manifest, maps, parameters, identity, families, 
 
 
 def _finish(store, identity, maps, parameters, contigs, final, guard):
-    p = parameters.map_scale
+    p = normalized_parameters(parameters.map_scale)
     chromosome_maps = {k: maps.for_contig(c) for k, c in enumerate(contigs)}
     free = tuple(c for c in contigs if not maps.for_contig(c).has_map)
     filed = tuple(c for c in contigs if maps.for_contig(c).has_map)

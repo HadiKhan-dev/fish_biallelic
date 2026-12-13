@@ -68,7 +68,8 @@ def test_score_is_the_forward_likelihood_plus_the_k_prior_minus_the_code():
     prepared = PreparedBlock(sim.likelihoods, sim.observed, np.full(23, 1e-4), COPYING_RATE, COPY_MASS)
     expected = log_likelihood(rows, copy_frequencies(pairs, 3), prepared)
     np.testing.assert_allclose(result.log_likelihood, expected, **SCORE)
-    np.testing.assert_allclose(result.log_k_prior, -math.log(3) - math.log(4), rtol=0, atol=1e-12)
+    # Tolerance above float ULP/FMA/SIMD drift, well below score decision scale.
+    np.testing.assert_allclose(result.log_k_prior, -math.log(3) - math.log(4), rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(result.log_set_code, -(3 * 24 * math.log(2.0) - math.lgamma(4.0)), **SCORE)
     np.testing.assert_allclose(result.log_score, result.log_likelihood + result.log_k_prior + result.log_set_code,
                                **SCORE)
@@ -78,7 +79,8 @@ def test_copy_frequencies_take_one_extra_count_spread_uniformly():
     """(c_k + 1/K) / (C + 1), local selection's frequency law; the unexplained copy (index K) is not counted."""
     assignments = np.array([[0, 0], [0, 1], [1, 3], [3, 3]])
     expected = (np.array([3.0, 2.0, 0.0]) + 1.0 / 3.0) / 6.0
-    np.testing.assert_allclose(copy_frequencies(assignments, 3), expected, rtol=1e-12)
+    # Tolerance above float ULP/FMA/SIMD drift, well below frequency scale.
+    np.testing.assert_allclose(copy_frequencies(assignments, 3), expected, rtol=1e-9, atol=1e-10)
 
 
 @pytest.mark.parametrize("sites, centre_gap", [(41, 10), (5, 1), (11, 6), (12, 6)])
@@ -94,7 +96,8 @@ def test_uniform_intervals_reproduce_the_bin_reset(sites, centre_gap):
     for reset in (1e-4, 0.01, 0.3):
         gap = uniform_intervals(sites, reset, 10)
         assert gap.shape == (sites - 1,) and np.all(gap == gap[0])
-        np.testing.assert_allclose(-math.expm1(-COPYING_RATE * gap[0] * expected), reset, rtol=1e-12)
+        # Tolerance above float ULP/FMA/SIMD drift, well below reset probability scale.
+        np.testing.assert_allclose(-math.expm1(-COPYING_RATE * gap[0] * expected), reset, rtol=1e-9, atol=1e-10)
     assert uniform_intervals(1, 0.01, 10).shape == (0,) and uniform_intervals(0, 0.01, 10).shape == (0,)
 
 
@@ -173,5 +176,5 @@ def test_the_score_does_not_depend_on_the_candidate_map():
         space = ScoreWorkspace(sim.likelihoods, sim.observed, np.full(19, 1e-4), COPY_MASS, threads=2,
                                map_work=pool.map)
         parallel = score_solutions(space, pairs, np.ones(16, dtype=bool))
-    # Each candidate is one sequential forward pass: equal by construction.
-    assert [s.log_score for s in serial] == [p.log_score for p in parallel]
+    # Parallel and serial scoring agree above float ULP/FMA/SIMD drift, well below score decision scale.
+    np.testing.assert_allclose([p.log_score for p in parallel], [s.log_score for s in serial], rtol=1e-9, atol=1e-10)

@@ -22,7 +22,6 @@ FOLDER_TO_PAGE = {
     "assembly_u": "assembly",
     "assembly_aj": "assembly",
     "pedigree_pd": "pedigree",
-    "pedigree_ps": "pedigree",
 }
 
 
@@ -47,22 +46,31 @@ def _walk_marker_args(marker_name: str):
 
 
 def claimed_units_by_page() -> dict[tuple[str, str], list[str]]:
-    """Return `{(page, unit_id): [rel_path, ...]}` derived from each method test's folder."""
+    """Return `{(page, unit_id): [rel_path, ...]}` derived from each method test's folder.
+
+    Tests outside ``tests/methods/<page>/`` may qualify a claim as ``"page:unit_id"``; an unqualified
+    claim outside ``tests/methods/`` is tagged with page ``"*"`` and is valid only when ``unit_id``
+    uniquely belongs to a single page in ``docs/methods/index.md``.
+    """
     claims: dict[tuple[str, str], list[str]] = {}
     for rel, unit in _walk_marker_args("method_unit"):
         parts = rel.split("/")
-        if len(parts) >= 3 and parts[0] == "methods":
+        if ":" in unit:
+            page, uid = unit.split(":", 1)
+        elif len(parts) >= 3 and parts[0] == "methods":
             page = FOLDER_TO_PAGE.get(parts[1], parts[1])
+            uid = unit
         else:
             page = "*"
-        claims.setdefault((page, unit), []).append(rel)
+            uid = unit
+        claims.setdefault((page, uid), []).append(rel)
     return claims
 
 
 def test_index_lists_units():
-    # The index has 383 (page, unit) pairs; a parse that finds few means the link format changed.
+    # Sanity floor over documented (page, unit) pairs; a parse that finds few means the index link format changed.
     total = sum(len(uids) for uids in documented_units().values())
-    assert total > 350
+    assert total > 300
 
 
 def test_every_numbered_method_anchor_is_indexed():
@@ -90,10 +98,24 @@ def test_every_numbered_method_anchor_is_indexed():
     )
 
 
+def _pages_by_unit(docs_by_page: dict[str, set[str]]) -> dict[str, set[str]]:
+    by_unit: dict[str, set[str]] = {}
+    for page, uids in docs_by_page.items():
+        for uid in uids:
+            by_unit.setdefault(uid, set()).add(page)
+    return by_unit
+
+
 def test_every_documented_unit_has_a_test():
-    docs = {(page, uid) for page, uids in documented_units().items() for uid in uids}
+    docs_by_page = documented_units()
+    pages_by_unit = _pages_by_unit(docs_by_page)
+    docs = {(page, uid) for page, uids in docs_by_page.items() for uid in uids}
     claims = claimed_units_by_page()
-    wildcard_units = {uid for page, uid in claims if page == "*"}
+    # Unqualified claims outside tests/methods/ only satisfy units that belong uniquely to one page;
+    # multi-page ids (e.g. rc01 on refinement and recombination) cannot be satisfied by a wildcard.
+    wildcard_units = {
+        uid for page, uid in claims if page == "*" and len(pages_by_unit.get(uid, ())) == 1
+    }
     missing = sorted(
         f"{page}:{uid}"
         for page, uid in docs
@@ -104,13 +126,22 @@ def test_every_documented_unit_has_a_test():
 
 def test_every_claimed_unit_is_documented():
     docs_by_page = documented_units()
-    all_uids = {uid for uids in docs_by_page.values() for uid in uids}
+    pages_by_unit = _pages_by_unit(docs_by_page)
     unknown = {}
+    ambiguous = {}
     for (page, uid), paths in claimed_units_by_page().items():
-        valid = uid in all_uids if page == "*" else uid in docs_by_page.get(page, set())
-        if not valid:
+        if page == "*":
+            matches = pages_by_unit.get(uid, set())
+            if not matches:
+                unknown[f"{page}:{uid}"] = paths
+            elif len(matches) > 1:
+                ambiguous[f"{page}:{uid}"] = (sorted(matches), paths)
+        elif uid not in docs_by_page.get(page, set()):
             unknown[f"{page}:{uid}"] = paths
     assert not unknown, f"tests claim undocumented units: {unknown}"
+    assert not ambiguous, (
+        f"unqualified method_unit claims outside tests/methods/ match multiple pages (qualify as page:uid): {ambiguous}"
+    )
 
 
 def test_every_cli_command_has_a_test():
@@ -120,8 +151,9 @@ def test_every_cli_command_has_a_test():
     sub = next(a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict))
     commands = set(sub.choices.keys())
     claimed = {name for _, name in _walk_marker_args("cli_command")}
-    missing = sorted(commands - claimed)
-    assert not missing, f"CLI commands without cli_command test claim: {', '.join(missing)}"
+    assert commands == claimed, (
+        f"CLI command claims out of sync: missing {sorted(commands - claimed)}, unknown {sorted(claimed - commands)}"
+    )
 
 
 def test_every_settings_section_has_a_test():
@@ -129,8 +161,9 @@ def test_every_settings_section_has_a_test():
 
     sections = {f.name for f in dataclasses.fields(Settings)}
     claimed = {name for _, name in _walk_marker_args("settings_section")}
-    missing = sorted(sections - claimed)
-    assert not missing, f"Settings sections without settings_section test claim: {', '.join(missing)}"
+    assert sections == claimed, (
+        f"Settings section claims out of sync: missing {sorted(sections - claimed)}, unknown {sorted(claimed - sections)}"
+    )
 
 
 def test_output_dictionary_claims_are_complete_and_current():

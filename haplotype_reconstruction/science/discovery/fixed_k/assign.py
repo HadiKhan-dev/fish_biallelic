@@ -8,10 +8,11 @@ simultaneously pays ``2 * penalties[e]``, plus ``unknown_entry`` for each unknow
 state holds beyond its source's.
 
 The exact O(B * K^2) forward-backward max-marginal Viterbi DP computes the optimal path score V*
-and every bin's max-marginal M[st, b] = alpha[st, b] + beta[st, b] (exact for either sign of
-``unknown_entry``). When ``unknown_entry >= 0`` and ``(sum_b max_st e[st, b] - min_e c1[e]) <
-V_const - tie``, the non-switching certificate proves that no switching path can enter the tie
-band, avoiding the forward-backward pass with bit-identical results.
+and every bin's max-marginal M[b, st] = alpha[b, st] + beta[b, st] (exact for either sign of
+``unknown_entry``). When ``min_e c1[e] > 0`` and ``min_e c1[e] + unknown_entry > 0``, the exact
+non-switching certificate ``(sum_b max_st e[b, st] + max(0, -2 * unknown_entry) - min_e c1[e]) <
+V_const - tie`` proves that no switching path can enter the tie band, avoiding the forward-backward
+pass with identical results.
 
 At each bin b, ``band_meet`` selects the fewest-unknown-copies category inside the tie band
 [V* - tie, V*] and records both its meet pair and (when tied) the full tied state set,
@@ -87,40 +88,6 @@ def chunk_patterns(haplotypes, first, second, chunk_starts, chunk_stops):
         j = second[p]
         for c in range(n_chunks):
             pair_patterns[p, c] = row_patterns[i, c] & row_patterns[j, c]
-    return row_patterns, pair_patterns
-
-
-@kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=h_ro),
-            numba.types.Array(numba.int64, 1, "C", readonly=p_ro),
-            numba.types.Array(numba.int64, 1, "C", readonly=p_ro),
-            numba.int64,
-            numba.int64,
-        )
-        for h_ro in (False, True)
-        for p_ro in (False, True)
-    ),
-    cache=True,
-    nogil=True,
-)
-def haplotype_patterns(haplotypes, first, second, snps_per_bin, n_bins):
-    """Legacy fixed-width allele patterns (bit t = site t of the bin), retained for compatibility."""
-    k, length = haplotypes.shape
-    row_patterns = np.zeros((k, n_bins), dtype=np.int64)
-    pair_patterns = np.empty((first.shape[0], n_bins), dtype=np.int64)
-    for row in range(k):
-        for b in range(n_bins):
-            pattern = 0
-            for t in range(snps_per_bin):
-                site = b * snps_per_bin + t
-                if site < length and haplotypes[row, site] == 1:
-                    pattern |= 1 << t
-            row_patterns[row, b] = pattern
-    for p in range(first.shape[0]):
-        for b in range(n_bins):
-            pair_patterns[p, b] = row_patterns[first[p], b] & row_patterns[second[p], b]
     return row_patterns, pair_patterns
 
 
@@ -238,26 +205,31 @@ def band_meet(state_cost, threshold, first, second, n_pairs, k):
 def _viterbi_12_fb_inplace(
     emissions, first, second, penalties, unknown_entry, k, alpha, beta, best_wk, best_ku, g, g_wk, g_ku
 ):
-    """Exact O(B * K^2) 1+2-homologue forward-backward max-marginal Viterbi writing alpha & beta in place."""
-    n_states, n_bins = emissions.shape
+    """Exact O(B * K^2) 1+2-homologue forward-backward max-marginal Viterbi on (n_bins, n_states) layout."""
+    n_bins, n_states = emissions.shape
     n_pairs = len(first)
 
-    # Bin 0
+    # Bin 0 (unit-stride over states)
+    em0 = emissions[0]
+    a0 = alpha[0]
     for p in range(n_pairs):
-        alpha[p, 0] = emissions[p, 0]
+        a0[p] = em0[p]
     for r in range(k):
-        alpha[n_pairs + r, 0] = emissions[n_pairs + r, 0] - unknown_entry
-    alpha[n_pairs + k, 0] = emissions[n_pairs + k, 0] - 2.0 * unknown_entry
+        a0[n_pairs + r] = em0[n_pairs + r] - unknown_entry
+    a0[n_pairs + k] = em0[n_pairs + k] - 2.0 * unknown_entry
 
     # Forward pass
     for b in range(1, n_bins):
         c1 = penalties[b - 1]
         c2 = 2.0 * c1
+        a_prev = alpha[b - 1]
+        a_cur = alpha[b]
+        em_b = emissions[b]
         for r in range(k):
             best_wk[r] = -np.inf
         best0 = -np.inf
         for p in range(n_pairs):
-            v = alpha[p, b - 1]
+            v = a_prev[p]
             if v > best0:
                 best0 = v
             i = first[p]
@@ -268,17 +240,18 @@ def _viterbi_12_fb_inplace(
                 best_wk[j] = v
         best1 = -np.inf
         for r in range(k):
-            v = alpha[n_pairs + r, b - 1]
+            v = a_prev[n_pairs + r]
             best_ku[r] = v
             if v > best1:
                 best1 = v
-        best2 = alpha[n_pairs + k, b - 1]
+        best2 = a_prev[n_pairs + k]
         all_best = best0
         if best1 > all_best:
             all_best = best1
         if best2 > all_best:
             all_best = best2
 
+        all_best_c2 = all_best - c2
         for p in range(n_pairs):
             i = first[p]
             j = second[p]
@@ -289,51 +262,65 @@ def _viterbi_12_fb_inplace(
                 s1 = best_ku[i]
             if best_ku[j] > s1:
                 s1 = best_ku[j]
-            m = alpha[p, b - 1]
+            m = a_prev[p]
             v1 = s1 - c1
             if v1 > m:
                 m = v1
-            v2 = all_best - c2
-            if v2 > m:
-                m = v2
-            alpha[p, b] = emissions[p, b] + m
+            if all_best_c2 > m:
+                m = all_best_c2
+            a_cur[p] = em_b[p] + m
 
         b12 = best1 if best1 > best2 else best2
+        b12_c1 = b12 - c1
+        c1_ku = c1 + unknown_entry
+        if c1_ku < 0.0:
+            c1_ku = 0.0
+        c2_ku = c2 + unknown_entry
+        if c2_ku < 0.0:
+            c2_ku = 0.0
+        c2_2u = c2 + 2.0 * unknown_entry
+        if c2_2u < 0.0:
+            c2_2u = 0.0
+        best0_c2_u = best0 - c2_ku
         for r in range(k):
-            m = alpha[n_pairs + r, b - 1]
-            v1 = best_wk[r] - c1 - unknown_entry
+            st = n_pairs + r
+            m = a_prev[st]
+            v1 = best_wk[r] - c1_ku
             if v1 > m:
                 m = v1
-            v2 = b12 - c1
-            if v2 > m:
-                m = v2
-            v3 = best0 - c2 - unknown_entry
-            if v3 > m:
-                m = v3
-            alpha[n_pairs + r, b] = emissions[n_pairs + r, b] + m
+            if b12_c1 > m:
+                m = b12_c1
+            if best0_c2_u > m:
+                m = best0_c2_u
+            a_cur[st] = em_b[st] + m
 
-        m = alpha[n_pairs + k, b - 1]
-        v1 = best1 - c1 - unknown_entry
+        m = a_prev[n_pairs + k]
+        v1 = best1 - c1_ku
         if v1 > m:
             m = v1
-        v2 = best0 - c2 - 2.0 * unknown_entry
+        v2 = best0 - c2_2u
         if v2 > m:
             m = v2
-        alpha[n_pairs + k, b] = emissions[n_pairs + k, b] + m
+        a_cur[n_pairs + k] = em_b[n_pairs + k] + m
 
     v_star = -np.inf
     last = n_bins - 1
+    a_last = alpha[last]
+    b_last = beta[last]
     for st in range(n_states):
-        beta[st, last] = 0.0
-        if alpha[st, last] > v_star:
-            v_star = alpha[st, last]
+        b_last[st] = 0.0
+        if a_last[st] > v_star:
+            v_star = a_last[st]
 
     # Backward pass
     for b in range(n_bins - 2, -1, -1):
         c1 = penalties[b]
         c2 = 2.0 * c1
+        b_next = beta[b + 1]
+        em_next = emissions[b + 1]
+        b_cur = beta[b]
         for st in range(n_states):
-            g[st] = beta[st, b + 1] + emissions[st, b + 1]
+            g[st] = b_next[st] + em_next[st]
         for r in range(k):
             g_wk[r] = -np.inf
         g0 = -np.inf
@@ -355,12 +342,22 @@ def _viterbi_12_fb_inplace(
                 g1 = v
         g2 = g[n_pairs + k]
 
+        c1_ku = c1 + unknown_entry
+        if c1_ku < 0.0:
+            c1_ku = 0.0
+        c2_ku = c2 + unknown_entry
+        if c2_ku < 0.0:
+            c2_ku = 0.0
+        c2_2u = c2 + 2.0 * unknown_entry
+        if c2_2u < 0.0:
+            c2_2u = 0.0
+
         # Source p = {i, j}
         d2_pair = g0 - c2
-        v_tmp = g1 - c2 - unknown_entry
+        v_tmp = g1 - c2_ku
         if v_tmp > d2_pair:
             d2_pair = v_tmp
-        v_tmp = g2 - c2 - 2.0 * unknown_entry
+        v_tmp = g2 - c2_2u
         if v_tmp > d2_pair:
             d2_pair = v_tmp
         for p in range(n_pairs):
@@ -372,29 +369,30 @@ def _viterbi_12_fb_inplace(
             if v1 > m:
                 m = v1
             ku_ij = g_ku[i] if g_ku[i] > g_ku[j] else g_ku[j]
-            v2 = ku_ij - c1 - unknown_entry
+            v2 = ku_ij - c1_ku
             if v2 > m:
                 m = v2
             if d2_pair > m:
                 m = d2_pair
-            beta[p, b] = m
+            b_cur[p] = m
 
         # Source (r, U)
         tail_ku = g1 - c1
-        v_tmp = g2 - c1 - unknown_entry
+        v_tmp = g2 - c1_ku
         if v_tmp > tail_ku:
             tail_ku = v_tmp
         v_tmp = g0 - c2
         if v_tmp > tail_ku:
             tail_ku = v_tmp
         for r in range(k):
-            m = g[n_pairs + r]
+            st = n_pairs + r
+            m = g[st]
             v1 = g_wk[r] - c1
             if v1 > m:
                 m = v1
             if tail_ku > m:
                 m = tail_ku
-            beta[n_pairs + r, b] = m
+            b_cur[st] = m
 
         # Source (U, U)
         m = g[n_pairs + k]
@@ -404,7 +402,7 @@ def _viterbi_12_fb_inplace(
         v2 = g0 - c2
         if v2 > m:
             m = v2
-        beta[n_pairs + k, b] = m
+        b_cur[n_pairs + k] = m
 
     return v_star
 
@@ -429,23 +427,34 @@ def _viterbi_12_fb_inplace(
 def viterbi_12_forward_backward(emissions, first, second, penalties, unknown_entry, k):
     """Exact O(B * K^2) 1+2-homologue forward-backward max-marginal Viterbi.
 
-    Returns ``(alpha, beta, marginals, v_star)`` where ``marginals = alpha + beta`` satisfies
-    ``max_st marginals[st, b] == v_star`` at every bin ``b`` and matches brute-force O(B * S^2)
-    multiset-edit-distance DP for any sign of ``unknown_entry`` and any ``penalties >= 0``.
+    Accepts and returns ``(n_states, n_bins)`` arrays; internally computes on cache-contiguous
+    ``(n_bins, n_states)`` DP state layout.
     """
     n_states, n_bins = emissions.shape
-    em_work = np.ascontiguousarray(emissions)
-    alpha = np.empty((n_states, n_bins), dtype=np.float64)
-    beta = np.empty((n_states, n_bins), dtype=np.float64)
+    em_work = np.empty((n_bins, n_states), dtype=np.float64)
+    for st in range(n_states):
+        for b in range(n_bins):
+            em_work[b, st] = emissions[st, b]
+    alpha_t = np.empty((n_bins, n_states), dtype=np.float64)
+    beta_t = np.empty((n_bins, n_states), dtype=np.float64)
     best_wk = np.empty(k, dtype=np.float64)
     best_ku = np.empty(k, dtype=np.float64)
     g = np.empty(n_states, dtype=np.float64)
     g_wk = np.empty(k, dtype=np.float64)
     g_ku = np.empty(k, dtype=np.float64)
     v_star = _viterbi_12_fb_inplace(
-        em_work, first, second, penalties, unknown_entry, k, alpha, beta, best_wk, best_ku, g, g_wk, g_ku
+        em_work, first, second, penalties, unknown_entry, k, alpha_t, beta_t, best_wk, best_ku, g, g_wk, g_ku
     )
-    marginals = alpha + beta
+    alpha = np.empty((n_states, n_bins), dtype=np.float64)
+    beta = np.empty((n_states, n_bins), dtype=np.float64)
+    marginals = np.empty((n_states, n_bins), dtype=np.float64)
+    for b in range(n_bins):
+        for st in range(n_states):
+            a_val = alpha_t[b, st]
+            b_val = beta_t[b, st]
+            alpha[st, b] = a_val
+            beta[st, b] = b_val
+            marginals[st, b] = a_val + b_val
     return alpha, beta, marginals, v_star
 
 
@@ -472,7 +481,8 @@ def viterbi_12_forward_backward(emissions, first, second, penalties, unknown_ent
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.types.Array(numba.int64, 1, "C", readonly=True),
             numba.int64,
-            numba.types.Array(numba.float64, 2, "C", readonly=False),
+            numba.types.Array(numba.float64, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
             numba.types.Array(numba.float64, 2, "C", readonly=False),
         )
         for tab_ro, sl_ro in ((False, False),)
@@ -492,8 +502,8 @@ def _fill_emissions_sample(
     d_tab,
     w_tab,
     k_tab,
-    row_slots,
-    pair_slots,
+    row_slots_t,
+    pair_slots_t,
     bin_starts,
     bin_stops,
     bin_cstart,
@@ -503,13 +513,14 @@ def _fill_emissions_sample(
     second,
     k,
     f_d1,
+    h_col,
     em,
 ):
-    """Fill em[n_states, n_bins] for sample s across all Option 4B modes:
+    """Fill cache-contiguous em[n_bins, n_states] for sample s across all Option 4B modes:
     0: all_unit & one_chunk_per_bin (1 site per bin, direct log_probs lookup, 0 table reads)
     1: all_unit & multi-site bins (direct per-site log_probs sum, 0 table reads)
-    2: one_chunk_per_bin (direct chunk-table read, no inner chunk loop)
-    3: multi-chunk bins (sum over bin's chunks)
+    2: one_chunk_per_bin (direct chunk-table read via (n_chunks, state) slots, no inner chunk loop)
+    3: multi-chunk bins (sum over bin's chunks via (n_chunks, state) slots)
     """
     n_bins = c0b.shape[1]
     n_pairs = len(first)
@@ -521,68 +532,72 @@ def _fill_emissions_sample(
             lp2 = log_probs[s, b, 2]
             u0 = -unknown_cost_by_sample[s, 0, b]
             u1 = -unknown_cost_by_sample[s, 1, b]
-            for p in range(n_pairs):
-                g = haplotypes[first[p], b] + haplotypes[second[p], b]
-                em[p, b] = lp0 if g == 0 else (lp1 if g == 1 else lp2)
+            em_b = em[b]
             for row in range(k):
-                em[n_pairs + row, b] = u0 if haplotypes[row, b] == 0 else u1
-            em[st_uu, b] = ww_b[s, b]
+                h_col[row] = haplotypes[row, b]
+            for p in range(n_pairs):
+                g = h_col[first[p]] + h_col[second[p]]
+                em_b[p] = lp0 if g == 0 else (lp1 if g == 1 else lp2)
+            for row in range(k):
+                em_b[n_pairs + row] = u0 if h_col[row] == 0 else u1
+            em_b[st_uu] = ww_b[s, b]
     elif em_mode == 1:
         for b in range(n_bins):
             s0 = bin_starts[b]
             s1 = bin_stops[b]
-            for p in range(n_pairs):
-                i = first[p]
-                j = second[p]
-                acc = 0.0
-                for l in range(s0, s1):
-                    acc += log_probs[s, l, haplotypes[i, l] + haplotypes[j, l]]
-                em[p, b] = acc
-            for row in range(k):
-                acc = 0.0
-                for l in range(s0, s1):
-                    acc -= unknown_cost_by_sample[s, haplotypes[row, l], l]
-                em[n_pairs + row, b] = acc
-            em[st_uu, b] = ww_b[s, b]
+            em_b = em[b]
+            for st in range(st_uu):
+                em_b[st] = 0.0
+            for l in range(s0, s1):
+                lp0 = log_probs[s, l, 0]
+                lp1 = log_probs[s, l, 1]
+                lp2 = log_probs[s, l, 2]
+                u0 = -unknown_cost_by_sample[s, 0, l]
+                u1 = -unknown_cost_by_sample[s, 1, l]
+                for row in range(k):
+                    h_col[row] = haplotypes[row, l]
+                for p in range(n_pairs):
+                    g = h_col[first[p]] + h_col[second[p]]
+                    em_b[p] += lp0 if g == 0 else (lp1 if g == 1 else lp2)
+                for row in range(k):
+                    em_b[n_pairs + row] += u0 if h_col[row] == 0 else u1
+            em_b[st_uu] = ww_b[s, b]
     elif em_mode == 2:
-        for row in range(k):
-            for b in range(n_bins):
-                f_d1[row, b] = d_tab[row_slots[row, b], s]
-        for p in range(n_pairs):
-            i = first[p]
-            j = second[p]
-            for b in range(n_bins):
-                em[p, b] = (c0b[s, b] + w_tab[pair_slots[p, b], s]) + (f_d1[i, b] + f_d1[j, b])
-        for row in range(k):
-            st = n_pairs + row
-            for b in range(n_bins):
-                em[st, b] = kw_cb[s, b] + k_tab[row_slots[row, b], s]
         for b in range(n_bins):
-            em[st_uu, b] = ww_b[s, b]
+            c0 = c0b[s, b]
+            kw_c = kw_cb[s, b]
+            em_b = em[b]
+            r_sl = row_slots_t[b]
+            p_sl = pair_slots_t[b]
+            for row in range(k):
+                sl = r_sl[row]
+                f_d1[row] = d_tab[sl, s]
+                em_b[n_pairs + row] = kw_c + k_tab[sl, s]
+            for p in range(n_pairs):
+                em_b[p] = (c0 + w_tab[p_sl[p], s]) + (f_d1[first[p]] + f_d1[second[p]])
+            em_b[st_uu] = ww_b[s, b]
     else:
-        for row in range(k):
-            for b in range(n_bins):
-                acc = 0.0
-                for c in range(bin_cstart[b], bin_cstop[b]):
-                    acc += d_tab[row_slots[row, c], s]
-                f_d1[row, b] = acc
-        for p in range(n_pairs):
-            i = first[p]
-            j = second[p]
-            for b in range(n_bins):
-                w_acc = 0.0
-                for c in range(bin_cstart[b], bin_cstop[b]):
-                    w_acc += w_tab[pair_slots[p, c], s]
-                em[p, b] = (c0b[s, b] + w_acc) + (f_d1[i, b] + f_d1[j, b])
-        for row in range(k):
-            st = n_pairs + row
-            for b in range(n_bins):
-                k_acc = 0.0
-                for c in range(bin_cstart[b], bin_cstop[b]):
-                    k_acc += k_tab[row_slots[row, c], s]
-                em[st, b] = kw_cb[s, b] + k_acc
         for b in range(n_bins):
-            em[st_uu, b] = ww_b[s, b]
+            c0 = c0b[s, b]
+            kw_c = kw_cb[s, b]
+            em_b = em[b]
+            cs = bin_cstart[b]
+            ce = bin_cstop[b]
+            for row in range(k):
+                d_acc = 0.0
+                k_acc = 0.0
+                for c in range(cs, ce):
+                    sl = row_slots_t[c, row]
+                    d_acc += d_tab[sl, s]
+                    k_acc += k_tab[sl, s]
+                f_d1[row] = d_acc
+                em_b[n_pairs + row] = kw_c + k_acc
+            for p in range(n_pairs):
+                w_acc = 0.0
+                for c in range(cs, ce):
+                    w_acc += w_tab[pair_slots_t[c, p], s]
+                em_b[p] = (c0 + w_acc) + (f_d1[first[p]] + f_d1[second[p]])
+            em_b[st_uu] = ww_b[s, b]
 
 
 @kernel(
@@ -614,7 +629,8 @@ def _fill_emissions_sample(
             numba.float64,
             numba.types.Array(numba.boolean, 1, "C", readonly=True),
             numba.types.Array(numba.int32, 2, "C", readonly=True),
-            numba.types.Array(numba.float64, 2, "C", readonly=False),
+            numba.types.Array(numba.float64, 1, "C", readonly=False),
+            numba.types.Array(numba.int64, 1, "C", readonly=False),
             numba.types.Array(numba.float64, 2, "C", readonly=False),
             numba.types.Array(numba.float64, 1, "C", readonly=False),
             numba.types.Array(numba.float64, 1, "C", readonly=False),
@@ -657,8 +673,8 @@ def _assign_sample_rle(
     d_tab,
     w_tab,
     k_tab,
-    row_slots,
-    pair_slots,
+    row_slots_t,
+    pair_slots_t,
     bin_starts,
     bin_stops,
     bin_cstart,
@@ -674,6 +690,7 @@ def _assign_sample_rle(
     uninformative,
     obs_bin_counts,
     f_d1,
+    h_col,
     em,
     const_tot,
     state_cost,
@@ -735,8 +752,8 @@ def _assign_sample_rle(
         d_tab,
         w_tab,
         k_tab,
-        row_slots,
-        pair_slots,
+        row_slots_t,
+        pair_slots_t,
         bin_starts,
         bin_stops,
         bin_cstart,
@@ -746,42 +763,58 @@ def _assign_sample_rle(
         second,
         k,
         f_d1,
+        h_col,
         em,
     )
 
-    # Constant-path scores and proven zero-forward-zero-backward non-switching certificate.
+    # Constant-path scores and per-bin emission maxima in one L1-contiguous (b, st) sweep.
+    for st in range(n_states):
+        const_tot[st] = 0.0
+    m_all = 0.0
+    for b in range(n_bins):
+        em_b = em[b]
+        mb = em_b[0]
+        const_tot[0] += mb
+        for st in range(1, n_states):
+            v = em_b[st]
+            const_tot[st] += v
+            if v > mb:
+                mb = v
+        m_all += mb
+
     v_const = -np.inf
     for st in range(n_states):
-        tot = 0.0
-        for b in range(n_bins):
-            tot += em[st, b]
+        tot = const_tot[st]
         if st >= n_pairs:
             if st < n_pairs + k:
                 tot -= unknown_entry
             else:
                 tot -= 2.0 * unknown_entry
-        const_tot[st] = tot
+            const_tot[st] = tot
         if tot > v_const:
             v_const = tot
 
     certified = False
     if n_bins == 1:
         certified = True
-    elif unknown_entry >= 0.0 and min_pen > 0.0:
-        m_all = 0.0
-        for b in range(n_bins):
-            mb = em[0, b]
-            for st in range(1, n_states):
-                if em[st, b] > mb:
-                    mb = em[st, b]
-            m_all += mb
+    elif min_pen > 0.0 and (min_pen + unknown_entry) > 0.0:
+        # Exact upper bound on ANY switching path:
+        # - unknown_entry >= 0: initial cost >= 0 and every switching edge costs >= min_pen -> m_all - min_pen.
+        # - unknown_entry < 0 and min_pen + unknown_entry > 0: every edge costs >= 0; starting at (U, U) gains
+        #   -2*unknown_entry and pays >= min_pen on its first departure; starting at (r, U) gains -unknown_entry and
+        #   pays >= min_pen + unknown_entry on a switch; starting at (i, j) pays >= min_pen + unknown_entry.
+        #   In all cases, initial + edge transitions <= -2*unknown_entry - min_pen.
+        u_bonus = -2.0 * unknown_entry if unknown_entry < 0.0 else 0.0
+        switch_upper = m_all + u_bonus - min_pen
         scale = abs(v_const)
         if abs(m_all) > scale:
             scale = abs(m_all)
+        if abs(switch_upper) > scale:
+            scale = abs(switch_upper)
         if 1.0 > scale:
             scale = 1.0
         cert_tol = tie + 1e-11 * scale
-        if (m_all - min_pen) < (v_const - cert_tol):
+        if switch_upper < (v_const - cert_tol):
             certified = True
 
     if certified:
@@ -821,8 +854,10 @@ def _assign_sample_rle(
     obs_unk = 0.0
 
     for b in range(n_bins):
+        a_b = alpha[b]
+        b_b = beta[b]
         for st in range(n_states):
-            bin_cost[st] = -(alpha[st, b] + beta[st, b])
+            bin_cost[st] = -(a_b[st] + b_b[st])
         a0, a1, cat, tied = band_meet(bin_cost, thr, first, second, n_pairs, k)
         nb_obs = obs_bin_counts[s, b]
         obs_tot += nb_obs
@@ -873,16 +908,52 @@ def _assign_sample_rle(
             prev_n_ties = tied
             n_segs += 1
 
-    # Dominant segment by observed site count for summary assignment and summary_mask.
-    best_seg_obs = -1
+    # Dominant segment for summary assignment and summary_mask using mirror-symmetric 4-level key:
+    # (1) larger observed site count, (2) larger bin span, (3) smaller distance to center,
+    # (4) smaller canonical state (cat, a, b).
     best_seg = 0
+    best_obs = -1
+    best_span = -1
+    best_cdist = 0
+    best_cat = 0
+    best_sa = 0
+    best_sb = 0
     for idx in range(n_segs):
+        bs = int(out_bstart[idx])
+        be = int(out_bstop[idx])
         cnt_obs = 0
-        for bb in range(out_bstart[idx], out_bstop[idx]):
-            cnt_obs += obs_bin_counts[s, bb]
-        if cnt_obs > best_seg_obs:
-            best_seg_obs = cnt_obs
+        for bb in range(bs, be):
+            cnt_obs += int(obs_bin_counts[s, bb])
+        seg_span = be - bs
+        cdist = (bs + be) - n_bins
+        if cdist < 0:
+            cdist = -cdist
+        s_cat = int(out_cat[idx])
+        s_a = int(out_a[idx])
+        s_b = int(out_b[idx])
+        better = False
+        if idx == 0:
+            better = True
+        elif cnt_obs != best_obs:
+            better = cnt_obs > best_obs
+        elif seg_span != best_span:
+            better = seg_span > best_span
+        elif cdist != best_cdist:
+            better = cdist < best_cdist
+        elif s_cat != best_cat:
+            better = s_cat < best_cat
+        elif s_a != best_sa:
+            better = s_a < best_sa
+        elif s_b != best_sb:
+            better = s_b < best_sb
+        if better:
             best_seg = idx
+            best_obs = cnt_obs
+            best_span = seg_span
+            best_cdist = cdist
+            best_cat = s_cat
+            best_sa = s_a
+            best_sb = s_b
 
     best_a0 = int(out_a[best_seg])
     best_a1 = int(out_b[best_seg])
@@ -902,11 +973,13 @@ def _assign_sample_rle(
             summary_mask[s, n_pairs + k] = 1
     else:
         b_rep = out_bstart[best_seg]
+        a_rep = alpha[b_rep]
+        b_rep_row = beta[b_rep]
         cat_rep = int(out_cat[best_seg])
         lo = 0 if cat_rep == 0 else (n_pairs if cat_rep == 1 else n_pairs + k)
         hi = n_pairs if cat_rep == 0 else (n_pairs + k if cat_rep == 1 else n_states)
         for st in range(lo, hi):
-            if -(alpha[st, b_rep] + beta[st, b_rep]) <= thr:
+            if -(a_rep[st] + b_rep_row[st]) <= thr:
                 summary_mask[s, st] = 1
 
     has_multi_seg_ties = (n_segs > 1) and any_tied
@@ -1004,13 +1077,14 @@ def assign_serial(
 
     b_alloc = max(1, n_bins)
     k_alloc = max(1, k)
-    f_d1 = np.empty((k_alloc, b_alloc), dtype=np.float64)
-    em = np.empty((n_states, b_alloc), dtype=np.float64)
+    f_d1 = np.empty(k_alloc, dtype=np.float64)
+    h_col = np.empty(k_alloc, dtype=np.int64)
+    em = np.empty((b_alloc, n_states), dtype=np.float64)
     const_tot = np.empty(n_states, dtype=np.float64)
     state_cost = np.empty(n_states, dtype=np.float64)
     bin_cost = np.empty(n_states, dtype=np.float64)
-    alpha = np.empty((n_states, b_alloc), dtype=np.float64)
-    beta = np.empty((n_states, b_alloc), dtype=np.float64)
+    alpha = np.empty((b_alloc, n_states), dtype=np.float64)
+    beta = np.empty((b_alloc, n_states), dtype=np.float64)
     best_wk = np.empty(k_alloc, dtype=np.float64)
     best_ku = np.empty(k_alloc, dtype=np.float64)
     g_buf = np.empty(n_states, dtype=np.float64)
@@ -1060,6 +1134,7 @@ def assign_serial(
             uninformative,
             obs_bin_counts,
             f_d1,
+            h_col,
             em,
             const_tot,
             state_cost,
@@ -1110,11 +1185,13 @@ def assign_serial(
                             tie_len += 1
                 else:
                     b_rep = out_bstart[idx]
+                    a_rep = alpha[b_rep]
+                    b_rep_row = beta[b_rep]
                     cat_rep = int(out_cat[idx])
                     lo = 0 if cat_rep == 0 else (n_pairs if cat_rep == 1 else n_pairs + k)
                     hi = n_pairs if cat_rep == 0 else (n_pairs + k if cat_rep == 1 else n_states)
                     for st in range(lo, hi):
-                        if -(alpha[st, b_rep] + beta[st, b_rep]) <= thr:
+                        if -(a_rep[st] + b_rep_row[st]) <= thr:
                             tie_states[tie_len] = st
                             tie_len += 1
             tie_offsets[seg_cnt + 1] = tie_len
@@ -1167,6 +1244,7 @@ def assign_serial(
             numba.float64,
             numba.types.Array(numba.boolean, 1, "C", readonly=True),
             numba.types.Array(numba.int32, 2, "C", readonly=True),
+            numba.int64,
         )
         for tab_ro, sl_ro in ((False, False),)
         for h_ro in (False,)
@@ -1185,8 +1263,8 @@ def _assign_parallel_pass(
     d_tab,
     w_tab,
     k_tab,
-    row_slots,
-    pair_slots,
+    row_slots_t,
+    pair_slots_t,
     bin_starts,
     bin_stops,
     bin_cstart,
@@ -1200,8 +1278,9 @@ def _assign_parallel_pass(
     tie,
     uninformative,
     obs_bin_counts,
+    workers,
 ):
-    """Sample-parallel pass filling per-sample RLE scratch (bit-identical to assign_serial)."""
+    """Sample-parallel pass with preallocated per-worker scratch slabs (zero allocations inside prange)."""
     n = c0b.shape[0]
     n_bins = c0b.shape[1]
     n_pairs = len(first)
@@ -1232,79 +1311,116 @@ def _assign_parallel_pass(
     cert_hits = 0
     active_cnt = 0
 
-    for s in prange(n):
-        f_d1 = np.empty((k_alloc, b_alloc), dtype=np.float64)
-        em = np.empty((n_states, b_alloc), dtype=np.float64)
-        const_tot = np.empty(n_states, dtype=np.float64)
-        state_cost = np.empty(n_states, dtype=np.float64)
-        bin_cost = np.empty(n_states, dtype=np.float64)
-        alpha = np.empty((n_states, b_alloc), dtype=np.float64)
-        beta = np.empty((n_states, b_alloc), dtype=np.float64)
-        best_wk = np.empty(k_alloc, dtype=np.float64)
-        best_ku = np.empty(k_alloc, dtype=np.float64)
-        g_buf = np.empty(n_states, dtype=np.float64)
-        g_wk = np.empty(k_alloc, dtype=np.float64)
-        g_ku = np.empty(k_alloc, dtype=np.float64)
-        cur_ties = np.empty(n_states, dtype=np.int32)
-        prev_ties = np.empty(n_states, dtype=np.int32)
-        n_segs, ch, act, multi_tied, thr = _assign_sample_rle(
-            np.int64(s),
-            em_mode,
-            log_probs,
-            unknown_cost_by_sample,
-            c0b,
-            kw_cb,
-            ww_b,
-            d_tab,
-            w_tab,
-            k_tab,
-            row_slots,
-            pair_slots,
-            bin_starts,
-            bin_stops,
-            bin_cstart,
-            bin_cstop,
-            haplotypes,
-            first,
-            second,
-            penalties,
-            min_pen,
-            unknown_entry,
-            k,
-            tie,
-            uninformative,
-            obs_bin_counts,
-            f_d1,
-            em,
-            const_tot,
-            state_cost,
-            bin_cost,
-            alpha,
-            beta,
-            best_wk,
-            best_ku,
-            g_buf,
-            g_wk,
-            g_ku,
-            cur_ties,
-            prev_ties,
-            assignments,
-            per_sample_cost,
-            unknown_slots,
-            unknown_float,
-            summary_mask,
-            p_bstart[s],
-            p_bstop[s],
-            p_a[s],
-            p_b[s],
-            p_cat[s],
-            p_n_ties[s],
-        )
-        p_n_segs[s] = n_segs
-        p_multi_tied[s] = multi_tied
-        p_thr[s] = thr
-        cert_hits += ch
-        active_cnt += act
+    if n > 0:
+        n_workers = workers if workers > 1 else 1
+        if n_workers > n:
+            n_workers = n
+        block_size = 8 if n >= 8 * n_workers else max(1, n // n_workers)
+        n_blocks = (n + block_size - 1) // block_size
+        if n_workers > n_blocks:
+            n_workers = n_blocks
+
+        w_f_d1 = np.empty((n_workers, k_alloc), dtype=np.float64)
+        w_h_col = np.empty((n_workers, k_alloc), dtype=np.int64)
+        w_em = np.empty((n_workers, b_alloc, n_states), dtype=np.float64)
+        w_const_tot = np.empty((n_workers, n_states), dtype=np.float64)
+        w_state_cost = np.empty((n_workers, n_states), dtype=np.float64)
+        w_bin_cost = np.empty((n_workers, n_states), dtype=np.float64)
+        w_alpha = np.empty((n_workers, b_alloc, n_states), dtype=np.float64)
+        w_beta = np.empty((n_workers, b_alloc, n_states), dtype=np.float64)
+        w_best_wk = np.empty((n_workers, k_alloc), dtype=np.float64)
+        w_best_ku = np.empty((n_workers, k_alloc), dtype=np.float64)
+        w_g_buf = np.empty((n_workers, n_states), dtype=np.float64)
+        w_g_wk = np.empty((n_workers, k_alloc), dtype=np.float64)
+        w_g_ku = np.empty((n_workers, k_alloc), dtype=np.float64)
+        w_cur_ties = np.empty((n_workers, n_states), dtype=np.int32)
+        w_prev_ties = np.empty((n_workers, n_states), dtype=np.int32)
+
+        for w in prange(n_workers):
+            f_d1 = w_f_d1[w]
+            h_col = w_h_col[w]
+            em = w_em[w]
+            const_tot = w_const_tot[w]
+            state_cost = w_state_cost[w]
+            bin_cost = w_bin_cost[w]
+            alpha = w_alpha[w]
+            beta = w_beta[w]
+            best_wk = w_best_wk[w]
+            best_ku = w_best_ku[w]
+            g_buf = w_g_buf[w]
+            g_wk = w_g_wk[w]
+            g_ku = w_g_ku[w]
+            cur_ties = w_cur_ties[w]
+            prev_ties = w_prev_ties[w]
+            local_hits = 0
+            local_act = 0
+            for blk in range(w, n_blocks, n_workers):
+                s_lo = blk * block_size
+                s_hi = s_lo + block_size
+                if s_hi > n:
+                    s_hi = n
+                for s in range(s_lo, s_hi):
+                    n_segs, ch, act, multi_tied, thr = _assign_sample_rle(
+                        np.int64(s),
+                        em_mode,
+                        log_probs,
+                        unknown_cost_by_sample,
+                        c0b,
+                        kw_cb,
+                        ww_b,
+                        d_tab,
+                        w_tab,
+                        k_tab,
+                        row_slots_t,
+                        pair_slots_t,
+                        bin_starts,
+                        bin_stops,
+                        bin_cstart,
+                        bin_cstop,
+                        haplotypes,
+                        first,
+                        second,
+                        penalties,
+                        min_pen,
+                        unknown_entry,
+                        k,
+                        tie,
+                        uninformative,
+                        obs_bin_counts,
+                        f_d1,
+                        h_col,
+                        em,
+                        const_tot,
+                        state_cost,
+                        bin_cost,
+                        alpha,
+                        beta,
+                        best_wk,
+                        best_ku,
+                        g_buf,
+                        g_wk,
+                        g_ku,
+                        cur_ties,
+                        prev_ties,
+                        assignments,
+                        per_sample_cost,
+                        unknown_slots,
+                        unknown_float,
+                        summary_mask,
+                        p_bstart[s],
+                        p_bstop[s],
+                        p_a[s],
+                        p_b[s],
+                        p_cat[s],
+                        p_n_ties[s],
+                    )
+                    p_n_segs[s] = n_segs
+                    p_multi_tied[s] = multi_tied
+                    p_thr[s] = thr
+                    local_hits += ch
+                    local_act += act
+            cert_hits += local_hits
+            active_cnt += local_act
 
     return (
         assignments,
@@ -1360,11 +1476,13 @@ def _assign_parallel_pass(
             numba.types.Array(numba.int32, 1, "C", readonly=False),
             numba.types.Array(numba.boolean, 1, "C", readonly=False),
             numba.types.Array(numba.float64, 1, "C", readonly=False),
+            numba.int64,
         )
         for tab_ro, sl_ro in ((False, False),)
         for h_ro in (False,)
     ),
     cache=True,
+    parallel=True,
     nogil=True,
 )
 def _compact_parallel_rle(
@@ -1377,8 +1495,8 @@ def _compact_parallel_rle(
     d_tab,
     w_tab,
     k_tab,
-    row_slots,
-    pair_slots,
+    row_slots_t,
+    pair_slots_t,
     bin_starts,
     bin_stops,
     bin_cstart,
@@ -1399,23 +1517,33 @@ def _compact_parallel_rle(
     p_n_segs,
     p_multi_tied,
     p_thr,
+    workers,
 ):
-    """Compact per-sample parallel RLE outputs into flat CSR arrays; refill rare multi-segment ties."""
+    """Parallel compaction of per-sample RLE outputs into flat CSR arrays; parallel refill for multi-segment ties."""
     n = c0b.shape[0]
     n_bins = c0b.shape[1]
     n_pairs = len(first)
     n_states = n_pairs + k + 1
 
-    total_segs = 0
-    total_ties = 0
+    seg_offsets = np.zeros(n + 1, dtype=np.int32)
+    tie_base = np.zeros(n + 1, dtype=np.int32)
+    multi_idx = np.empty(n, dtype=np.int64)
+    n_multi = 0
     for s in range(n):
         ns = p_n_segs[s]
-        total_segs += ns
+        seg_offsets[s + 1] = seg_offsets[s] + ns
+        sties = 0
         for idx in range(ns):
-            if p_n_ties[s, idx] > 1:
-                total_ties += p_n_ties[s, idx]
+            nt = p_n_ties[s, idx]
+            if nt > 1:
+                sties += nt
+        tie_base[s + 1] = tie_base[s] + sties
+        if p_multi_tied[s]:
+            multi_idx[n_multi] = s
+            n_multi += 1
 
-    seg_offsets = np.zeros(n + 1, dtype=np.int32)
+    total_segs = int(seg_offsets[n])
+    total_ties = int(tie_base[n])
     seg_bstart = np.empty(total_segs, dtype=np.int32)
     seg_bstop = np.empty(total_segs, dtype=np.int32)
     seg_a = np.empty(total_segs, dtype=np.int16)
@@ -1424,101 +1552,115 @@ def _compact_parallel_rle(
     tie_offsets = np.zeros(total_segs + 1, dtype=np.int32)
     tie_states = np.empty(total_ties, dtype=np.int32)
 
-    has_any_refill = False
-    for s in range(n):
-        if p_multi_tied[s]:
-            has_any_refill = True
-            break
+    if n > 0:
+        n_copy_workers = workers if workers > 1 else 1
+        if n_copy_workers > n:
+            n_copy_workers = n
+        for w in prange(n_copy_workers):
+            s_lo = (w * n) // n_copy_workers
+            s_hi = ((w + 1) * n) // n_copy_workers
+            for s in range(s_lo, s_hi):
+                if p_multi_tied[s]:
+                    continue
+                ns = p_n_segs[s]
+                seg_pos = int(seg_offsets[s])
+                tie_pos = int(tie_base[s])
+                for idx in range(ns):
+                    seg_bstart[seg_pos] = p_bstart[s, idx]
+                    seg_bstop[seg_pos] = p_bstop[s, idx]
+                    seg_a[seg_pos] = p_a[s, idx]
+                    seg_b[seg_pos] = p_b[s, idx]
+                    seg_cat[seg_pos] = p_cat[s, idx]
+                    if p_n_ties[s, idx] > 1:
+                        for st in range(n_states):
+                            if summary_mask[s, st] != 0:
+                                tie_states[tie_pos] = st
+                                tie_pos += 1
+                    tie_offsets[seg_pos + 1] = tie_pos
+                    seg_pos += 1
 
-    b_alloc = max(1, n_bins)
-    k_alloc = max(1, k)
-    if has_any_refill:
-        f_d1 = np.empty((k_alloc, b_alloc), dtype=np.float64)
-        em = np.empty((n_states, b_alloc), dtype=np.float64)
-        alpha = np.empty((n_states, b_alloc), dtype=np.float64)
-        beta = np.empty((n_states, b_alloc), dtype=np.float64)
-        best_wk = np.empty(k_alloc, dtype=np.float64)
-        best_ku = np.empty(k_alloc, dtype=np.float64)
-        g_buf = np.empty(n_states, dtype=np.float64)
-        g_wk = np.empty(k_alloc, dtype=np.float64)
-        g_ku = np.empty(k_alloc, dtype=np.float64)
-    else:
-        f_d1 = np.empty((1, 1), dtype=np.float64)
-        em = np.empty((1, 1), dtype=np.float64)
-        alpha = np.empty((1, 1), dtype=np.float64)
-        beta = np.empty((1, 1), dtype=np.float64)
-        best_wk = np.empty(1, dtype=np.float64)
-        best_ku = np.empty(1, dtype=np.float64)
-        g_buf = np.empty(1, dtype=np.float64)
-        g_wk = np.empty(1, dtype=np.float64)
-        g_ku = np.empty(1, dtype=np.float64)
+    if n_multi > 0:
+        b_alloc = max(1, n_bins)
+        k_alloc = max(1, k)
+        refill_workers = workers if workers > 1 else 1
+        if refill_workers > n_multi:
+            refill_workers = n_multi
+        w_f_d1 = np.empty((refill_workers, k_alloc), dtype=np.float64)
+        w_h_col = np.empty((refill_workers, k_alloc), dtype=np.int64)
+        w_em = np.empty((refill_workers, b_alloc, n_states), dtype=np.float64)
+        w_alpha = np.empty((refill_workers, b_alloc, n_states), dtype=np.float64)
+        w_beta = np.empty((refill_workers, b_alloc, n_states), dtype=np.float64)
+        w_best_wk = np.empty((refill_workers, k_alloc), dtype=np.float64)
+        w_best_ku = np.empty((refill_workers, k_alloc), dtype=np.float64)
+        w_g_buf = np.empty((refill_workers, n_states), dtype=np.float64)
+        w_g_wk = np.empty((refill_workers, k_alloc), dtype=np.float64)
+        w_g_ku = np.empty((refill_workers, k_alloc), dtype=np.float64)
 
-    seg_pos = 0
-    tie_pos = 0
-    for s in range(n):
-        seg_offsets[s] = seg_pos
-        ns = p_n_segs[s]
-        if p_multi_tied[s]:
-            _fill_emissions_sample(
-                s,
-                em_mode,
-                log_probs,
-                unknown_cost_by_sample,
-                c0b,
-                kw_cb,
-                ww_b,
-                d_tab,
-                w_tab,
-                k_tab,
-                row_slots,
-                pair_slots,
-                bin_starts,
-                bin_stops,
-                bin_cstart,
-                bin_cstop,
-                haplotypes,
-                first,
-                second,
-                k,
-                f_d1,
-                em,
-            )
-            _viterbi_12_fb_inplace(
-                em, first, second, penalties, unknown_entry, k, alpha, beta, best_wk, best_ku, g_buf, g_wk, g_ku
-            )
-            thr = p_thr[s]
-            for idx in range(ns):
-                seg_bstart[seg_pos] = p_bstart[s, idx]
-                seg_bstop[seg_pos] = p_bstop[s, idx]
-                seg_a[seg_pos] = p_a[s, idx]
-                seg_b[seg_pos] = p_b[s, idx]
-                seg_cat[seg_pos] = p_cat[s, idx]
-                if p_n_ties[s, idx] > 1:
-                    b_rep = p_bstart[s, idx]
-                    cat_rep = int(p_cat[s, idx])
-                    lo = 0 if cat_rep == 0 else (n_pairs if cat_rep == 1 else n_pairs + k)
-                    hi = n_pairs if cat_rep == 0 else (n_pairs + k if cat_rep == 1 else n_states)
-                    for st in range(lo, hi):
-                        if -(alpha[st, b_rep] + beta[st, b_rep]) <= thr:
-                            tie_states[tie_pos] = st
-                            tie_pos += 1
-                tie_offsets[seg_pos + 1] = tie_pos
-                seg_pos += 1
-        else:
-            for idx in range(ns):
-                seg_bstart[seg_pos] = p_bstart[s, idx]
-                seg_bstop[seg_pos] = p_bstop[s, idx]
-                seg_a[seg_pos] = p_a[s, idx]
-                seg_b[seg_pos] = p_b[s, idx]
-                seg_cat[seg_pos] = p_cat[s, idx]
-                if p_n_ties[s, idx] > 1:
-                    for st in range(n_states):
-                        if summary_mask[s, st] != 0:
-                            tie_states[tie_pos] = st
-                            tie_pos += 1
-                tie_offsets[seg_pos + 1] = tie_pos
-                seg_pos += 1
-    seg_offsets[n] = seg_pos
+        for rw in prange(refill_workers):
+            f_d1 = w_f_d1[rw]
+            h_col = w_h_col[rw]
+            em = w_em[rw]
+            alpha = w_alpha[rw]
+            beta = w_beta[rw]
+            best_wk = w_best_wk[rw]
+            best_ku = w_best_ku[rw]
+            g_buf = w_g_buf[rw]
+            g_wk = w_g_wk[rw]
+            g_ku = w_g_ku[rw]
+            for mi in range(rw, n_multi, refill_workers):
+                s = multi_idx[mi]
+                ns = p_n_segs[s]
+                seg_pos = int(seg_offsets[s])
+                tie_pos = int(tie_base[s])
+                _fill_emissions_sample(
+                    s,
+                    em_mode,
+                    log_probs,
+                    unknown_cost_by_sample,
+                    c0b,
+                    kw_cb,
+                    ww_b,
+                    d_tab,
+                    w_tab,
+                    k_tab,
+                    row_slots_t,
+                    pair_slots_t,
+                    bin_starts,
+                    bin_stops,
+                    bin_cstart,
+                    bin_cstop,
+                    haplotypes,
+                    first,
+                    second,
+                    k,
+                    f_d1,
+                    h_col,
+                    em,
+                )
+                _viterbi_12_fb_inplace(
+                    em, first, second, penalties, unknown_entry, k, alpha, beta, best_wk, best_ku, g_buf, g_wk, g_ku
+                )
+                thr = p_thr[s]
+                for idx in range(ns):
+                    seg_bstart[seg_pos] = p_bstart[s, idx]
+                    seg_bstop[seg_pos] = p_bstop[s, idx]
+                    seg_a[seg_pos] = p_a[s, idx]
+                    seg_b[seg_pos] = p_b[s, idx]
+                    seg_cat[seg_pos] = p_cat[s, idx]
+                    if p_n_ties[s, idx] > 1:
+                        b_rep = p_bstart[s, idx]
+                        a_rep = alpha[b_rep]
+                        b_rep_row = beta[b_rep]
+                        cat_rep = int(p_cat[s, idx])
+                        lo = 0 if cat_rep == 0 else (n_pairs if cat_rep == 1 else n_pairs + k)
+                        hi = n_pairs if cat_rep == 0 else (n_pairs + k if cat_rep == 1 else n_states)
+                        for st in range(lo, hi):
+                            if -(a_rep[st] + b_rep_row[st]) <= thr:
+                                tie_states[tie_pos] = st
+                                tie_pos += 1
+                    tie_offsets[seg_pos + 1] = tie_pos
+                    seg_pos += 1
+
     return seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, seg_cat, tie_offsets, tie_states
 
 
@@ -1568,17 +1710,25 @@ def assign_from_slots(
     pair_slots: np.ndarray,
     *,
     parallel: bool | None = None,
+    slots_transposed: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, BinAssignments]:
     """Run the Option 4B + H4 A-step from already-populated chunk slots."""
     h = np.ascontiguousarray(haplotypes, dtype=np.int64)
     if not h.flags.writeable:
         h = h.copy()
-    row_slots = np.ascontiguousarray(row_slots, dtype=np.int32)
-    if not row_slots.flags.writeable:
-        row_slots = row_slots.copy()
-    pair_slots = np.ascontiguousarray(pair_slots, dtype=np.int32)
-    if not pair_slots.flags.writeable:
-        pair_slots = pair_slots.copy()
+    if workspace.all_unit:
+        row_slots_t = _EMPTY_SLOTS
+        pair_slots_t = _EMPTY_SLOTS
+    elif slots_transposed:
+        row_slots_t = np.ascontiguousarray(row_slots, dtype=np.int32)
+        pair_slots_t = np.ascontiguousarray(pair_slots, dtype=np.int32)
+    else:
+        row_slots_t = np.ascontiguousarray(row_slots.T, dtype=np.int32)
+        pair_slots_t = np.ascontiguousarray(pair_slots.T, dtype=np.int32)
+    if not row_slots_t.flags.writeable:
+        row_slots_t = row_slots_t.copy()
+    if not pair_slots_t.flags.writeable:
+        pair_slots_t = pair_slots_t.copy()
     k = h.shape[0]
     first, second = pair_indices(k)
     penalties = workspace.edge_penalties(k)
@@ -1587,7 +1737,8 @@ def assign_from_slots(
     d_tab = _EMPTY_TABLE if workspace.all_unit else tables.diff1_table
     w_tab = _EMPTY_TABLE if workspace.all_unit else tables.w_table
     k_tab = _EMPTY_TABLE if workspace.all_unit else tables.kw_diff_table
-    use_parallel = (workspace.threads > 1) if parallel is None else bool(parallel)
+    threads = workspace.threads
+    use_parallel = (threads > 1) if parallel is None else bool(parallel)
 
     if not use_parallel:
         (
@@ -1616,8 +1767,8 @@ def assign_from_slots(
             d_tab,
             w_tab,
             k_tab,
-            row_slots,
-            pair_slots,
+            row_slots_t,
+            pair_slots_t,
             workspace.bin_starts,
             workspace.bin_stops,
             workspace.bin_chunk_starts,
@@ -1633,6 +1784,7 @@ def assign_from_slots(
             workspace.obs_bin_counts,
         )
     else:
+        workers = max(1, int(threads))
         (
             assignments,
             cost,
@@ -1660,8 +1812,8 @@ def assign_from_slots(
             d_tab,
             w_tab,
             k_tab,
-            row_slots,
-            pair_slots,
+            row_slots_t,
+            pair_slots_t,
             workspace.bin_starts,
             workspace.bin_stops,
             workspace.bin_chunk_starts,
@@ -1675,6 +1827,7 @@ def assign_from_slots(
             workspace.a_policy.quantum(),
             workspace.uninformative,
             workspace.obs_bin_counts,
+            workers,
         )
         (
             seg_offsets,
@@ -1695,8 +1848,8 @@ def assign_from_slots(
             d_tab,
             w_tab,
             k_tab,
-            row_slots,
-            pair_slots,
+            row_slots_t,
+            pair_slots_t,
             workspace.bin_starts,
             workspace.bin_stops,
             workspace.bin_chunk_starts,
@@ -1717,6 +1870,7 @@ def assign_from_slots(
             p_n_segs,
             p_multi_tied,
             p_thr,
+            workers,
         )
 
     workspace.fit_schedule_counts["cert_hits"] += int(cert_hits)
@@ -1785,7 +1939,6 @@ __all__ = [
     "tie_mask",
     "pair_indices",
     "chunk_patterns",
-    "haplotype_patterns",
     "band_meet",
     "meet_pairs",
     "viterbi_12_forward_backward",

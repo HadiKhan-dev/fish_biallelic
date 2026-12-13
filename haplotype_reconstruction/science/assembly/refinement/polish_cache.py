@@ -13,8 +13,68 @@ import threading
 from collections import OrderedDict
 
 import numpy as np
+from numba import prange, types
 
+from haplotype_reconstruction.core.kernels import kernel
+
+from .objective import pair_founders, transition
 from .parameters import LONG_CORRECTION_MIN, LONG_WINDOW_MAX
+from .window import switch_cost
+
+_F64 = types.float64
+_F64_1 = types.Array(_F64, 1, "C", readonly=False)
+_F64_2 = types.Array(_F64, 2, "C", readonly=False)
+
+# Snap finite effective flanks to a 1e-11 nat grid so 1-4 ULP block-normalisation subtraction noise
+# does not defeat cache reuse across near-identical alternatives, while preserving every difference
+# >= 1e-11 nats (5 orders of magnitude below refine_F / CANONICAL_TOL).
+_FLANK_SNAP = 1e11
+_FLANK_MAX = 4.0e7
+
+
+def _snap_flank(arr: np.ndarray) -> np.ndarray:
+    """Canonical byte-stable representation of an effective flank array."""
+    if arr.size == 0:
+        return np.empty(arr.shape, np.int64)
+    if np.all(np.isfinite(arr)) and float(np.max(np.abs(arr))) <= _FLANK_MAX:
+        return np.rint(arr * _FLANK_SNAP).astype(np.int64)
+    return np.ascontiguousarray(arr + 0.0, np.float64)
+
+
+@kernel(overloads=((_F64_2, _F64_1),), cache=True, parallel=True, nogil=True)
+def clamp_entering(msg, costs):
+    """Apply exact idempotent per-homologue transition T_c to msg[s] for each sample s
+    with finite switch cost c = costs[s] (max-0 normalized, +0.0 canonicalized). O(S Q)."""
+    samples, states = msg.shape
+    K = pair_founders(states)
+    out = np.empty((samples, states), np.float64)
+    for s in prange(samples):
+        row = out[s]
+        top = msg[s, 0]
+        for q in range(1, states):
+            v = msg[s, q]
+            if v > top:
+                top = v
+        for q in range(states):
+            row[q] = (msg[s, q] - top) + 0.0
+        c = costs[s]
+        if c < np.inf:
+            R = np.empty(K, np.float64)
+            transition(row, c, R)
+            for q in range(states):
+                row[q] = row[q] + 0.0
+    return out
+
+
+def _clamp_entering(msg: np.ndarray, costs: np.ndarray) -> np.ndarray:
+    """Wrapper ensuring writable C-contiguous float64 inputs for clamp_entering."""
+    m = np.ascontiguousarray(msg, np.float64)
+    if not m.flags.writeable:
+        m = m.copy()
+    c = np.ascontiguousarray(costs, np.float64)
+    if not c.flags.writeable:
+        c = c.copy()
+    return clamp_entering(m, c)
 
 
 def digest(*parts) -> bytes:
@@ -29,15 +89,53 @@ def digest(*parts) -> bytes:
     return key.digest()
 
 
-def label_frame(rows):
+def label_frame(rows, left=None, right=None):
     """Window row order, inverse founder map and unordered-pair state map.
 
-    Equal local rows retain founder-index order. Such ties may lose a hit; equal
-    complete framed keys still identify the same problem under one permutation.
+    Distinct local rows determine a unique founder order. Equal local rows (IBD
+    founders inside the window) break ties using permutation-invariant signatures
+    of the effective flanks (homozygous diagonal entries, then sorted partner
+    pair entries), falling back to founder index only on exact symmetry. Equal
+    complete framed keys always identify the same problem under one permutation.
     No row aliases or block-specific permutations enter the comparison.
     """
     founders = len(rows)
-    order = np.asarray(sorted(range(founders), key=lambda f: (rows[f].tobytes(), f)), np.int64)
+    row_keys = [rows[f].tobytes() for f in range(founders)]
+    if left is None or right is None or len(set(row_keys)) == founders:
+        order = np.asarray(sorted(range(founders), key=lambda f: (row_keys[f], f)), np.int64)
+    else:
+        counts: dict[bytes, int] = {}
+        for rk in row_keys:
+            counts[rk] = counts.get(rk, 0) + 1
+        diag = [f * founders - f * (f - 1) // 2 for f in range(founders)]
+        sig1: list[bytes] = [b""] * founders
+        for f in range(founders):
+            if counts[row_keys[f]] > 1:
+                z = diag[f]
+                sig1[f] = digest(row_keys[f], left[:, z], right[:, z])
+        if len({(row_keys[f], sig1[f]) for f in range(founders)}) == founders:
+            order = np.asarray(sorted(range(founders), key=lambda f: (row_keys[f], sig1[f], f)), np.int64)
+        else:
+            pair_idx = np.empty((founders, founders), np.int64)
+            q = 0
+            for i in range(founders):
+                for j in range(i, founders):
+                    pair_idx[i, j] = pair_idx[j, i] = q
+                    q += 1
+            counts2: dict[tuple[bytes, bytes], int] = {}
+            for f in range(founders):
+                k2 = (row_keys[f], sig1[f])
+                counts2[k2] = counts2.get(k2, 0) + 1
+            sig2: list[bytes] = [b""] * founders
+            for f in range(founders):
+                if counts2[(row_keys[f], sig1[f])] > 1:
+                    nbrs = sorted(
+                        digest(row_keys[g], sig1[g], left[:, int(pair_idx[f, g])], right[:, int(pair_idx[f, g])])
+                        for g in range(founders)
+                        if g != f
+                    )
+                    sig2[f] = digest(sig1[f], nbrs)
+            order = np.asarray(sorted(range(founders), key=lambda f: (row_keys[f], sig1[f], sig2[f], f)), np.int64)
     position = np.empty(founders, np.int64)
     position[order] = np.arange(founders)
     lo, hi = np.minimum(order[:, None], order), np.maximum(order[:, None], order)
@@ -72,9 +170,12 @@ def search_store_bytes(
     long_correction=LONG_CORRECTION_MIN,
 ):
     """Store residence for the component's fixed beam templates and long windows."""
+    # Import at call time: proposals imports costs, which imports search_store_bytes.
+    from .proposals import symmetric_window_starts
+
     lw = int(long_window)
     ls = max(1, lw // 4) if long_stride is None else max(1, int(long_stride))
-    starts = sorted(set(range(0, max(1, blocks - lw + 1), ls)) | {max(0, blocks - lw)})
+    starts = symmetric_window_starts(blocks, lw, ls)
     long = [min(blocks, a + lw) - a for a in starts]
     return store_bytes(
         founders,
@@ -118,16 +219,81 @@ class PolishStores:
     bounded separately (PolishShare); the slots keep this bound.
     """
 
-    def __init__(self):
+    def __init__(self, beam=None):
         self.beam = {}
         self.gains = {}
         self.bridge = {}
         self.share = None
+        self._beam_source = beam
+        self._beam_window_meta = {}
+
+    def _beam_window(self, kind, a, c, states):
+        """Cached (active_samples int64, first_bin_switch_costs float64) for beam template (kind, a, c)."""
+        token = (kind, int(a), int(c), int(states))
+        if self.share is not None:
+            with self.share.lock:
+                found = self.share._beam_window_meta.get(token)
+            if found is not None:
+                return found
+        else:
+            found = self._beam_window_meta.get(token)
+            if found is not None:
+                return found
+        wb = self._beam_source
+        if kind == "fine":
+            A, C = int(a), int(c)
+        else:
+            groups = wb.coarse[0]
+            A, C = int(groups[int(a)][0]), int(groups[int(c) - 1][1])
+        lo, hi = int(wb.bin_offsets[A]), int(wb.bin_offsets[C])
+        sub_inf = wb.logs[:, lo:hi, 0] != 0.0
+        active = np.flatnonzero(sub_inf.any(axis=1)).astype(np.int64)
+        c_first = np.empty(len(active), np.float64)
+        q = int(states)
+        for idx, s in enumerate(active):
+            j0 = lo + int(np.argmax(sub_inf[int(s)]))
+            c_first[idx] = switch_cost(float(wb.rho[int(s), j0]), q)
+        entry = (active, c_first)
+        if self.share is not None:
+            with self.share.lock:
+                self.share._beam_window_meta.setdefault(token, entry)
+        else:
+            self._beam_window_meta[token] = entry
+        return entry
 
     def beam_problem(self, kind, a, c, width, convention, X, left, right):
-        """Framed key and founder maps of a beam template (a/c are unit indices)."""
-        order, position, states = label_frame(X)
-        key = digest(kind, int(a), int(c), int(width), bool(convention), X[order], left[:, states], right[:, states])
+        """Framed key and founder maps of a beam template (a/c are unit indices).
+
+        Effective boundary signature:
+        - Restricts to samples with at least one informative bin in [A, C) (inactive samples add an
+          identical path-independent constant that cancels from every offer contrast and gap).
+        - Clamps left[s] to max(left[s] - max(left[s]), -bin_cost(rho, s, j_first(s), Q)), which is
+          algebraically exact for beam_template (every entry below -c_first is immediately clamped at
+          j_first and cannot win any sum-max against the c_first-Lipschitz box upper bound).
+        - Snaps 1-4 ULP block-normalisation noise and uses flank-aware label_frame for IBD ties.
+        """
+        wb = self._beam_source
+        if wb is not None and left.shape[0] == wb.logs.shape[0]:
+            active, c_first = self._beam_window(kind, a, c, left.shape[1])
+            l_sub = left[active]
+            r_sub = right[active]
+            if len(active):
+                l_eff = np.maximum(l_sub - np.max(l_sub, axis=1, keepdims=True), -c_first[:, None]) + 0.0
+                r_eff = (r_sub - np.max(r_sub, axis=1, keepdims=True)) + 0.0
+            else:
+                l_eff = np.empty((0, left.shape[1]), np.float64)
+                r_eff = np.empty((0, right.shape[1]), np.float64)
+        else:
+            if left.shape[0]:
+                l_eff = (left - np.max(left, axis=1, keepdims=True)) + 0.0
+                r_eff = (right - np.max(right, axis=1, keepdims=True)) + 0.0
+            else:
+                l_eff = np.empty((0, left.shape[1]), np.float64)
+                r_eff = np.empty((0, right.shape[1]), np.float64)
+        l_sig = _snap_flank(l_eff)
+        r_sig = _snap_flank(r_eff)
+        order, position, states = label_frame(X, l_sig, r_sig)
+        key = digest(kind, int(a), int(c), int(width), bool(convention), X[order], l_sig[:, states], r_sig[:, states])
         return key, order, position
 
     def _name(self, table):
@@ -156,10 +322,17 @@ class PolishStores:
 
     def gain_table(self, slot, key):
         """Scalar answers for this window problem, replaced together on a miss."""
-        table = self.lookup(self.gains, slot, key)
-        if table is None:
-            table = {} if self.share is None else SharedGains(self.share, key)
-            self.put(self.gains, slot, key, table)
+        entry = self.gains.get(slot)
+        if entry is not None:
+            if entry[0] == key:
+                return entry[1]
+            del self.gains[slot]
+        if self.share is None:
+            table = {}
+            self.gains[slot] = key, table
+            return table
+        table = self.share.get_or_create_gains(key)
+        self.gains[slot] = key, table
         return table
 
 
@@ -169,6 +342,8 @@ def _answer_bytes(value) -> int:
         return 128 + int(value.nbytes)
     if isinstance(value, (tuple, list)):
         return 64 + 8 * len(value) + sum(_answer_bytes(item) for item in value)
+    if isinstance(value, SharedGains):
+        return 256 + sum(_answer_bytes(k) + _answer_bytes(v) for k, v in value.items())
     if isinstance(value, dict):
         return 256 + sum(_answer_bytes(k) + _answer_bytes(v) for k, v in value.items())
     if isinstance(value, (bytes, str)):
@@ -177,7 +352,10 @@ def _answer_bytes(value) -> int:
 
 
 class SharedGains(dict):
-    """A scalar-gain table held in the component's share: every new candidate charges its bytes there."""
+    """A scalar-gain table held in the component's share: every new candidate charges its bytes there.
+
+    All mutations and reads synchronize on ``share.lock`` so concurrent fits sharing one table never
+    race on dict mutation or double-charge ``share.used``."""
 
     __slots__ = ("share", "token")
 
@@ -186,10 +364,32 @@ class SharedGains(dict):
         self.share, self.token = share, ("gains", key)
 
     def __setitem__(self, key, value):
-        fresh = key not in self
-        dict.__setitem__(self, key, value)
-        if fresh:
-            self.share.grow(self.token, _answer_bytes(key) + 64)
+        delta = _answer_bytes(key) + 64
+        with self.share.lock:
+            fresh = not dict.__contains__(self, key)
+            dict.__setitem__(self, key, value)
+            if fresh:
+                self.share._grow_locked(self.token, self, delta)
+
+    def __getitem__(self, key):
+        with self.share.lock:
+            return dict.__getitem__(self, key)
+
+    def get(self, key, default=None):
+        with self.share.lock:
+            return dict.get(self, key, default)
+
+    def __contains__(self, key):
+        with self.share.lock:
+            return dict.__contains__(self, key)
+
+    def __len__(self):
+        with self.share.lock:
+            return dict.__len__(self)
+
+    def items(self):
+        with self.share.lock:
+            return list(dict.items(self))
 
 
 class PolishShare:
@@ -207,11 +407,12 @@ class PolishShare:
     """
 
     def __init__(self, limit):
-        self.limit = int(limit)
+        self.limit = max(0, int(limit))
         self.entries = OrderedDict()
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.used = 0
         self.statistics = dict(calls=0, hits=0, evictions=0, peak_entry_bytes=0)
+        self._beam_window_meta = {}
 
     def get(self, name, key):
         with self.lock:
@@ -223,11 +424,33 @@ class PolishShare:
             self.statistics["hits"] += 1
             return entry[0]
 
+    def get_or_create_gains(self, key):
+        """Atomically fetch or install the single SharedGains table for ``key`` (no split-brain)."""
+        token = ("gains", key)
+        size = 128 + len(key) + 256
+        with self.lock:
+            self.statistics["calls"] += 1
+            entry = self.entries.get(token)
+            if entry is not None:
+                self.entries.move_to_end(token)
+                self.statistics["hits"] += 1
+                return entry[0]
+            table = SharedGains(self, key)
+            if size <= self.limit:
+                self.entries[token] = [table, size]
+                self.used += size
+                self._evict(keep=token)
+                self.statistics["peak_entry_bytes"] = max(self.statistics["peak_entry_bytes"], self.used)
+            return table
+
     def _evict(self, keep=None):
         while self.used > self.limit and self.entries:
             token = next(iter(self.entries))
             if token == keep:
                 if len(self.entries) == 1:
+                    _, size = self.entries.pop(token)
+                    self.used -= size
+                    self.statistics["evictions"] += 1
                     break
                 self.entries.move_to_end(token)
                 continue
@@ -245,19 +468,31 @@ class PolishShare:
             self._evict(keep=(name, key))
             self.statistics["peak_entry_bytes"] = max(self.statistics["peak_entry_bytes"], self.used)
 
-    def grow(self, token, size):
+    def _grow_locked(self, token, owner, size):
+        entry = self.entries.get(token)
+        if entry is None or (owner is not None and entry[0] is not owner):
+            return  # Evicted or orphan: never charge a replacement entry sharing the same token.
+        new_size = entry[1] + size
+        if new_size > self.limit:
+            # A single growing entry cannot bypass self.limit: evict it from the share (slots keep it locally).
+            _, old_size = self.entries.pop(token)
+            self.used -= old_size
+            self.statistics["evictions"] += 1
+            return
+        entry[1] = new_size
+        self.used += size
+        self.entries.move_to_end(token)
+        self._evict(keep=token)
+        self.statistics["peak_entry_bytes"] = max(self.statistics["peak_entry_bytes"], self.used)
+
+    def grow(self, token, size, owner=None):
         with self.lock:
-            entry = self.entries.get(token)
-            if entry is None:
-                return  # Evicted: the table lives on only in the slots that hold it.
-            entry[1] += size
-            self.used += size
-            self._evict(keep=token)
-            self.statistics["peak_entry_bytes"] = max(self.statistics["peak_entry_bytes"], self.used)
+            self._grow_locked(token, owner, size)
 
     def clear(self):
         with self.lock:
             self.entries.clear()
+            self._beam_window_meta.clear()
             self.used = 0
 
 
@@ -271,16 +506,41 @@ class GainBook:
     tables survive this view. Donor screening and best-variant selection stay fresh.
     """
 
-    def __init__(self, stores, X, fwd, bwd):
+    def __init__(self, stores, X, fwd, bwd, *, entering=None, block_inf=None):
         self.stores, self.X, self.fwd, self.bwd = stores, X, fwd, bwd
+        self.entering = entering
+        self.block_inf = block_inf
         self.tables = {}
 
     def table(self, a, c):
         """Gain table and current-to-framed focal map of window [a,c)."""
         slot = int(a), int(c)
         if slot not in self.tables:
-            order, position, states = label_frame(self.X[:, a:c])
-            key = digest(int(a), int(c), self.X[order, a:c], self.fwd[a][:, states], self.bwd[c][:, states])
+            left = self.fwd[a]
+            right = self.bwd[c]
+            if self.block_inf is not None:
+                active = np.flatnonzero(self.block_inf[a:c].any(axis=0))
+                l_sub = left[active]
+                r_sub = right[active]
+                costs = None if self.entering is None else self.entering[a, active]
+            else:
+                l_sub = left
+                r_sub = right
+                costs = None if self.entering is None else self.entering[a]
+            if len(l_sub):
+                l_eff = (
+                    _clamp_entering(l_sub, costs)
+                    if costs is not None
+                    else (l_sub - np.max(l_sub, axis=1, keepdims=True)) + 0.0
+                )
+                r_eff = (r_sub - np.max(r_sub, axis=1, keepdims=True)) + 0.0
+            else:
+                l_eff = np.empty((0, left.shape[1]), np.float64)
+                r_eff = np.empty((0, right.shape[1]), np.float64)
+            l_sig = _snap_flank(l_eff)
+            r_sig = _snap_flank(r_eff)
+            order, position, states = label_frame(self.X[:, a:c], l_sig, r_sig)
+            key = digest(int(a), int(c), self.X[order, a:c], l_sig[:, states], r_sig[:, states])
             self.tables[slot] = self.stores.gain_table(slot, key), position
         return self.tables[slot]
 
@@ -306,15 +566,35 @@ class GainBook:
         table, key = self.candidate(cand)
         table[key] = float(gain)
 
-    def window_key(self, a, c, focal, rows, gain):
-        """Plain bridge key; index-dependent precursor/pair choices cannot map."""
+    def window_key(self, a, c, focal, rows, gain, reverse=False):
+        """Plain bridge key; index-dependent precursor/pair choices cannot map.
+
+        Uses exact T_{entering[a]} clamping on fwd[a] (which commutes with founder
+        transpositions and is self-adjoint against T-closed bwd[a]) and ULP snapping
+        while retaining all samples (exchange_gains reads every sample's flank).
+        """
+        left = self.fwd[a]
+        right = self.bwd[c]
+        if left.shape[0]:
+            l_eff = (
+                _clamp_entering(left, self.entering[a])
+                if self.entering is not None
+                else (left - np.max(left, axis=1, keepdims=True)) + 0.0
+            )
+            r_eff = (right - np.max(right, axis=1, keepdims=True)) + 0.0
+        else:
+            l_eff = np.empty((0, left.shape[1]), np.float64)
+            r_eff = np.empty((0, right.shape[1]), np.float64)
+        g_val = float(gain)
+        g_key = int(round(g_val * _FLANK_SNAP)) if np.isfinite(g_val) and abs(g_val) <= _FLANK_MAX else g_val.hex()
         return digest(
             int(a),
             int(c),
             self.X[:, a:c],
-            self.fwd[a],
-            self.bwd[c],
+            _snap_flank(l_eff),
+            _snap_flank(r_eff),
             int(focal),
             np.asarray(rows, np.int64),
-            float(gain).hex(),
+            g_key,
+            bool(reverse),
         )

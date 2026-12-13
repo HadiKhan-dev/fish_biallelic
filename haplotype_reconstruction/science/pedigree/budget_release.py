@@ -8,33 +8,60 @@ the number of observed markers only determine the order of an already selected p
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
+
 import numpy as np
 
 from ...contracts import pedigree as records
 from ...core.errors import InputError
 from ..shared.parameters import RELEASE_ERROR
-from .api import released_order
-from .junctions import local_classes
+from . import slots
+from .junctions import _pooled_labels, local_classes
 
 # Model columns, followed by abstention (-1).
 _ASSERTIONS = ("pair", "zero", "single", "partial", "unresolved")
 _STATES = (records.M2, records.M0, records.M1, records.UNRESOLVED, records.UNRESOLVED)
 
 
+def released_order(
+    observed_counts: np.ndarray,
+    sample_ids: Sequence[str],
+    parent_arrays: Iterable[np.ndarray],
+    *,
+    reverse: bool = False,
+) -> slots.ParentOrientation:
+    """Order released parent pairs by observed counts, with name as the final convention."""
+    pairs = set()
+    for parents in parent_arrays:
+        for first, second in np.asarray(parents, dtype=np.int64).tolist():
+            if first >= 0 and second >= 0:
+                pairs.add((first, second))
+    ranks = (
+        slots.canonical_ranks(observed_counts, sample_ids, pairs)
+        if pairs
+        else np.arange(len(sample_ids), dtype=np.int64)
+    )
+    return slots.ParentOrientation(ranks, reverse=reverse)
+
+
 def class_data(prepared):
     """Local IBS class and whole-path labels by component. Unknown paint remains missing."""
     pieces = []
     for component in prepared.components:
-        raw = component.state_classes
+        raw = np.ascontiguousarray(component.state_classes, dtype=np.int16)
         end = np.cumsum(component.bin_sizes, dtype=np.int64)
         if not len(end):
             continue
         mapping = local_classes(component.named_alleles, end - component.bin_sizes, end)
+        if raw.ndim != 3 or raw.shape[1] != mapping.shape[0] or raw.shape[2] != 2:
+            raise InputError("prepared state_classes shape does not match component bins and diploid tracks")
         if mapping.shape[1]:
-            pooled = np.where(raw >= 0, mapping[np.arange(len(end))[None, :, None], np.maximum(raw, 0)], -1).astype(
-                np.int16
-            )
+            if raw.size and int(raw.max()) >= mapping.shape[1]:
+                raise InputError("prepared state_classes contains a class label outside named_alleles")
+            pooled = _pooled_labels(raw, mapping)
         else:
+            if raw.size and int(raw.max()) >= 0:
+                raise InputError("prepared state_classes contains a class label with empty named_alleles")
             pooled = np.full(raw.shape, -1, np.int16)
         pieces.append((pooled, raw.copy()))
     return pieces
@@ -57,17 +84,44 @@ def collect(prepared, n):
 
 
 def _calls(ids, observed_counts, claims, reverse):
-    if len(ids) != len(claims.kind):
+    ids = tuple(ids)
+    n = len(ids)
+    kind = np.asarray(claims.kind)
+    if kind.ndim != 1 or len(kind) != n:
         raise InputError("pedigree assertions and sample axis disagree")
-    if claims.second_set.shape != (len(ids), len(ids)) or claims.set_risk.shape != (len(ids),):
+    if kind.dtype.kind not in "iu" or np.any((kind < -1) | (kind > 3)):
+        raise InputError("pedigree assertion kinds must lie in {-1, 0, 1, 2, 3}")
+    kind = kind.astype(np.int64, copy=False)
+    second_set = np.asarray(claims.second_set, dtype=np.bool_)
+    set_risk = np.asarray(claims.set_risk, dtype=np.float64)
+    if second_set.shape != (n, n) or set_risk.shape != (n,):
         raise InputError("second-parent set axes differ from the pedigree")
-    has_set = np.any(claims.second_set, axis=1)
-    if np.any(has_set & (claims.kind != 3)):
-        raise InputError("a second-parent set must accompany one individually supported parent")
-    state = np.asarray(_STATES, dtype=np.int8)[claims.kind]
     parents = np.asarray(claims.edges, dtype=np.int64)
+    if parents.shape != (n, 2):
+        raise InputError("pedigree assertion edges differ from the sample axis")
+    has_set = np.any(second_set, axis=1)
+    if np.any(has_set & (kind != 3)):
+        raise InputError("a second-parent set must accompany one individually supported parent")
+    state = np.asarray(_STATES, dtype=np.int8)[kind]
     order = released_order(observed_counts, ids, [parents], reverse=reverse)
     parents, _, bases = order.orient(parents)
+    for i in np.flatnonzero(has_set):
+        idx = int(i)
+        members = np.flatnonzero(second_set[idx])
+        anchor = int(parents[idx, 0])
+        risk_val = float(set_risk[idx])
+        if (
+            len(members) < 2
+            or anchor < 0
+            or anchor >= n
+            or anchor == idx
+            or int(parents[idx, 1]) != records.NO_PARENT
+            or bool(second_set[idx, idx])
+            or bool(second_set[idx, anchor])
+            or not np.isfinite(risk_val)
+            or not (0.0 <= risk_val <= RELEASE_ERROR)
+        ):
+            raise InputError("second-parent set violates anchor, membership or risk invariants")
     status = tuple("unresolved" if s < 0 else f"released_{records.STATE_NAMES[s]}" for s in state)
     exact = np.where(state[:, None] >= 0, parents, records.NO_PARENT)
     calls = records.PedigreeCalls(state, exact, status)
@@ -89,7 +143,8 @@ def _views(summary, claims, calls, edges, parents, bases, searched):
     nan = float("nan")
     eligible = len(calls.state) - 1
     scored = eligible if searched else 0
-    for i, kind in enumerate(claims.kind):
+    for i, raw_kind in enumerate(claims.kind):
+        kind = int(raw_kind)
         exact_state = int(calls.state[i])
         exact = exact_state >= 0
         a, b = map(int, parents[i])
@@ -214,11 +269,22 @@ def _views(summary, claims, calls, edges, parents, bases, searched):
     )
 
 
-def assemble(ids, summary, axis, map_scale, parameters, claims, observed_counts):
+def assemble(ids, summary, axis, map_scale, parameters, claims, observed_counts, *, bins=None):
     """Assemble the released graph. Map length is reported, never passed to the predictor."""
+    ids = tuple(ids)
     calls, edges, parents, bases = _calls(ids, observed_counts, claims, parameters.reverse_conventions)
     informative = tuple(row.contig for row in summary if row.omitted_reason is None)
-    searched = bool(informative) and len(ids) >= 4
+    claim_bins = getattr(claims, "bins", None) if bins is None else bins
+    has_bins = (
+        any(
+            row.scored_component_count > 0 and row.informative_markers > 0
+            for row in summary
+            if row.omitted_reason is None
+        )
+        if claim_bins is None
+        else int(claim_bins) > 0
+    )
+    searched = bool(informative) and has_bins and len(ids) >= 4
     views = _views(summary, claims, calls, edges, parents, bases, searched)
     reach = records.MaterialReach(
         axis.morgans,

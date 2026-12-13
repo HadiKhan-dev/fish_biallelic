@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -32,7 +32,7 @@ from ...core.errors import InvariantError
 from ...core.ties import TieCensus, TieSettings
 from ...science.painting.diagnostics import ModelTrajectory, PaintingDiagnostics, summarise
 from ...science.shared.cohort import gather_laws
-from ...science.shared.observation import background_likelihoods
+from ...science.shared.observation import background_likelihoods, coded_source
 from ...science.painting.emissions import (
     ArraySource,
     contig_columns,
@@ -44,7 +44,6 @@ from ...science.painting.emissions import (
 from ...science.painting.fidelity import ChainModel
 from ...science.painting.parameters import (
     EMISSION_CACHE_MAX_BYTES,
-    LABEL_ERROR_CORRELATION,
     WINDOW_BYTES,
     PaintingParameters,
 )
@@ -149,7 +148,8 @@ def windowed_emissions(
     w_starts = np.r_[window_bin_starts(win_idx), len(bin_starts)]
     n_wins = len(w_starts) - 1
     part_bins = np.arange(len(bin_starts), dtype=np.int64) if parts is None else np.asarray(parts[2], dtype=np.int64)
-    if isinstance(likelihoods, WindowArray):
+    windowed = isinstance(coded_source(likelihoods), WindowArray)
+    if windowed:
         # Flags are already a returned output. Fill them once before GL work so
         # a large mask chunk cannot evict the GL chunk between every site window.
         flag_sites = max(1, window_bytes)  # One byte per flag; keep its temporary within the existing workspace.
@@ -185,7 +185,7 @@ def windowed_emissions(
                 else (int(np.searchsorted(parts[2], first_bin)), int(np.searchsorted(parts[2], last_bin)))
             )
             selection = slice(start + first_sample, start + last_sample)
-            if isinstance(likelihoods, WindowArray):
+            if windowed:
                 values = likelihoods.gather(selection, sites[left:right])
                 seen = np.ascontiguousarray(flags[first_sample:last_sample, left:right])
             else:
@@ -268,6 +268,7 @@ def run_contig(
     read_setup: Any = None,
     reference_law: Callable | None = None,
     copy_mass: float,
+    fixed_error: float | None = None,
 ) -> Painting:
     """Resume or execute model -> continuity -> decode -> release; publish product last. ``reference_law`` maps the
     evidence law to the redraw law the painting's emissions read. ``copy_mass``: the contig's estimate of the
@@ -276,8 +277,7 @@ def run_contig(
     builders: dict[str, Callable[..., Any]] = {}
 
     def emission_builder(source: ContigEvidence | WindowEvidence, batch: int) -> Callable[..., Any]:
-        """The contig's emission builder, made once per task: the reference painting reuses the fine painting's
-        (the same read_classes and read_state; the read state's cached label-independent parts serve both)."""
+        """The contig's emission builder, made once per task."""
         if "builder" not in builders:
             from functools import partial
 
@@ -290,9 +290,7 @@ def run_contig(
             builders["builder"] = stage_builder(
                 base, file, evidence_identity, cohort, confidence_correlation, parameters,
                 unit_batches=True, allele_misread=allele_misread,
-                # the reference painting reads the label-error statistic at its own strength (deferred matrices: the
-                # fine painting never builds them)
-                label_correlation=LABEL_ERROR_CORRELATION, read_setup=read_setup,
+                read_setup=read_setup, fixed_error=fixed_error,
             )
         return builders["builder"]
     with claim(file, records.PAINTING, expected, blocking=False) as needed:
@@ -334,7 +332,6 @@ def run_contig(
                     progress=_Progress(file, expected),
                     robustness_epsilon=robustness_epsilon, allele_misread=allele_misread, site_correlation=site_correlation,
                     confidence_correlation=confidence_correlation,
-                    held_out=True,  # the site allele-loss estimator's carriers (painting.held_out, refit fr09)
                     copy_mass=copy_mass,
                 )
 
@@ -348,36 +345,6 @@ def run_contig(
             diagnostics.update(wall_seconds=time.perf_counter() - wall, cpu_seconds=time.process_time() - cpu)
             publish(file, records.DIAGNOSTICS, expected, diagnostics)
             records.write(file, expected, result, summarise(result), evidence_identity=evidence_identity)
-        if records.reference_key(parameters) == records.REFERENCE:
-            reference_identity = records.reference_derivation(expected)
-            complete.update({key: reference_identity for key in (
-                records.REFERENCE, records.REFERENCE + "/summary", "identity/" + records.REFERENCE
-            )})
-            with claim(file, records.REFERENCE, reference_identity, blocking=False) as needed:
-                if needed:
-                    reference_parameters = replace(parameters, reference_grid=True)
-                    batch = max(1, max(threads, max_threads or threads) if batch_samples is None else batch_samples)
-
-                    def compute_reference(source: ContigEvidence | WindowEvidence) -> Painting:
-                        if source.payload_identity != payload_identity:
-                            raise InvariantError("reference painting evidence payload binding differs")
-                        return paint_chromosome(
-                            materialise_released(assembly[1], assembly[0]), source, reference_parameters, genetic_map,
-                            batch_samples=batch, reverse=ties.reverse, emission_cache_bytes=emission_cache_bytes,
-                            emission_builder=emission_builder(source, batch),
-                            progress=_Progress(file, reference_identity), label_continuity=result.label_continuity,
-                            label_errors=True,  # the painting the pedigree reads carries the label errors (A9, A10)
-                            robustness_epsilon=robustness_epsilon, allele_misread=allele_misread, site_correlation=site_correlation,
-                            confidence_correlation=confidence_correlation, copy_mass=copy_mass,
-                        )
-
-                    if evidence is None:
-                        with read_evidence(file, evidence_identity) as source:
-                            reference = compute_reference(source)
-                    else:
-                        reference = compute_reference(evidence)
-                    records.write(file, reference_identity, reference, summarise(reference),
-                                  evidence_identity=evidence_identity, key=records.REFERENCE)
         mark_complete(file, "painting", complete)
         return result
 
@@ -437,23 +404,16 @@ def run(
         read_setup=read_setup,
         reference_law=lambda evidence: calibration_records.reference_law(store, reader.manifest, contig, evidence),
         copy_mass=discovery_records.copy_mass(store, reader.manifest, contig).mass,
+        fixed_error=resolved.parameters.evidence.read_model.fixed_error,
     )
-    identities = {RecordKey(contig, key): expected for key in (
+    return {RecordKey(contig, key): expected for key in (
         records.PAINTING, records.SUMMARY, records.IDENTITY
     )}
-    if records.reference_key(resolved.parameters.painting) == records.REFERENCE:
-        reference = records.expected(store, reader.manifest, product="reference", contig=contig)
-        identities.update({RecordKey(contig, key): reference.identity for key in (
-            records.REFERENCE, records.REFERENCE + "/summary", "identity/" + records.REFERENCE
-        )})
-    return identities
 
 
 def task(key, context: StageRun) -> Task:
     """Declare painting's production window-capable contig action."""
     outputs = (records.PAINTING, records.SUMMARY, records.IDENTITY)
-    if records.reference_key(context.resolved.parameters.painting) == records.REFERENCE:
-        outputs += (records.REFERENCE, records.REFERENCE + "/summary", "identity/" + records.REFERENCE)
     return Task(
         key, run, (context.root, key.scope, context.resolved, context.maps, context.ties),
         kwargs={"cores": context.cores},

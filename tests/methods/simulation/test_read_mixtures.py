@@ -194,10 +194,16 @@ def test_paired_contamination_and_duplicates_leave_donor_molecules_at_recipient_
         contamination_donor=np.array([1, -1, -1]),
     )
     output = read_rows(combined, 0, 3)
-    assert output[0, inside, 1].sum() > 180 and output[0, inside, 0].sum() <= 1
+    # Donor sample 1 carries a REF extra copy inside the recipient's homozygous deletion; B-113
+    # propagates donor/foreign extra-copy reads alongside donor ALT molecules (~503 expected REF).
+    assert output[0, inside, 1].sum() > 180 and output[0, inside, 0].sum() > 200
     assert output[0, ~inside, 0].sum() > 95
     assert output[1, inside, 0].mean() > 2.0  # a REF extra copy is expressed against the ALT homologues
     assert_array_equal(output[0], read_rows(combined, 0, 1)[0])
+    # Without donor 1's REF extra copy, recipient 0's deletion carries only donor/foreign ALT reads.
+    no_copy_structure = StructureReads(present, np.full_like(copies, -1), np.array([0]), np.array([], dtype=np.int64))
+    no_copy = read_rows(replace(combined, structure=no_copy_structure), 0, 1)
+    assert no_copy[0, inside, 1].sum() > 180 and no_copy[0, inside, 0].sum() <= 1
 
 
 @pytest.mark.parametrize("mismap", [0.0, 1.0])

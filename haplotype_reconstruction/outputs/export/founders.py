@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import io
 from pathlib import Path
 
 import numpy as np
@@ -29,24 +30,44 @@ from .records import SiteTable
 from .vcf import FILEFORMAT, RecordWriter, common_allele_line, contig_line, site_header_lines
 
 _TEXT = np.array([".", "0", "1"])
+_ALLELE_BYTES = np.array([46, 48, 49], dtype=np.uint8)  # '.', '0', '1'
 # Sites formatted at once: the text temporaries stay below ~20 bytes x founder rows x CHUNK_SITES.
 CHUNK_SITES = 1 << 16
 # Founder VCF rows formatted at once per component (text lists of founder rows x VCF_CHUNK_SITES).
 VCF_CHUNK_SITES = 4096
 
 
+def _csv_escape(value: str) -> str:
+    """Format one scalar cell using csv.writer rules (escaping quotes/commas/newlines identically)."""
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="").writerow([value])
+    return buf.getvalue()
+
+
 def write_founder_tracks(path: Path, contig: str, panels) -> None:
     """One wide CSV per contig; component distinguishes the segment-local founder rows."""
     path = Path(path)
     width = max((len(calls) for _, calls in panels), default=0)
+    escaped_contig = _csv_escape(str(contig))
     with atomic_path(path) as temporary, gzip.open(temporary, "wt", compresslevel=6, newline="") as handle:
         writer = csv.writer(handle, lineterminator="\n")
         writer.writerow(["contig", "component", "pos", *(f"h{row}" for row in range(width))])
         for component, (positions, calls) in enumerate(panels):
-            for start in range(0, len(positions), CHUNK_SITES):
-                text = _TEXT[calls[:, start : start + CHUNK_SITES].astype(np.int64) + 1]
-                for site, position in enumerate(positions[start : start + CHUNK_SITES].tolist()):
-                    writer.writerow([contig, component, int(position), *text[:, site], *([""] * (width - len(calls)))])
+            n_founders = len(calls)
+            pad = width - n_founders
+            row_suffix_bytes = 2 * n_founders + pad + 1
+            prefix = f"{escaped_contig},{component},"
+            n_sites = len(positions)
+            for start in range(0, n_sites, CHUNK_SITES):
+                stop = min(n_sites, start + CHUNK_SITES)
+                chunk_len = stop - start
+                buf = np.full((chunk_len, row_suffix_bytes), 44, dtype=np.uint8)  # ','
+                if n_founders:
+                    buf[:, 1 : 2 * n_founders : 2] = _ALLELE_BYTES[calls[:, start:stop].T + 1]
+                buf[:, -1] = 10  # '\n'
+                tails = buf.tobytes().decode("ascii").splitlines(True)
+                pos_list = positions[start:stop].tolist()
+                handle.write("".join(f"{prefix}{pos}{tail}" for pos, tail in zip(pos_list, tails, strict=True)))
 
 
 def vcf_column(component: int, row: int) -> str:
@@ -218,37 +239,69 @@ def write_founder_vcf(
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO" + ("\tFORMAT\t" + "\t".join(columns) if columns else "") + "\n"
     )
     rows = sites.positions.tolist()
+    refs = sites.ref.tolist()
+    alts = sites.alt.tolist()
     filters = sites.filters()
-    dots = ["\t".join(["."] * len(calls)) for _, calls in panels]
+    col_offsets: list[int] = []
+    total_cols = 0
+    for _, calls in panels:
+        col_offsets.append(total_cols)
+        total_cols += len(calls)
     # Row ranges with one set of covering components (spans are disjoint in practice; overlaps are handled).
     boundaries = sorted({0, len(rows), *(lo for lo, _, _ in blocks), *(hi for _, hi, _ in blocks)})
     writer = RecordWriter(path, header, file_format, threads=threads)
+    dot_tail = ("\tGT\t" + "\t".join(["."] * total_cols) + "\n") if total_cols else "\n"
+    is_bcf = file_format == "bcf"
 
-    def emit(row: int, genotypes: str | None) -> None:
-        line = f"{contig}\t{rows[row]}\t.\t{sites.ref[row]}\t{sites.alt[row]}\t.\t{filters[row]}\t."
-        writer.write(line if genotypes is None else line + "\tGT\t" + genotypes)
+    def write_lines(lines: list[str]) -> None:
+        if not lines:
+            return
+        if is_bcf:
+            write_line = writer.write
+            for line in lines:
+                write_line(line[:-1])
+            return
+        joined = "".join(lines)
+        raw = joined.encode()
+        if len(raw) == len(joined):
+            line_ends = np.cumsum([len(line) for line in lines], dtype=np.int64)
+        else:
+            line_ends = np.cumsum([len(line.encode()) for line in lines], dtype=np.int64)
+        writer.write_chunk(np.frombuffer(raw, dtype=np.uint8), line_ends)
 
     try:
         for a, b in zip(boundaries[:-1], boundaries[1:], strict=False):
             cover = [index for index, (lo, hi, _) in enumerate(blocks) if lo <= a and b <= hi]
-            if not columns or not cover:
-                text = "\t".join(dots) if columns else None
-                for row in range(a, b):
-                    emit(row, text)
+            if not total_cols or not cover:
+                for start in range(a, b, VCF_CHUNK_SITES):
+                    stop = min(b, start + VCF_CHUNK_SITES)
+                    lines = [
+                        f"{contig}\t{rows[row]}\t.\t{refs[row]}\t{alts[row]}\t.\t{filters[row]}\t.{dot_tail}"
+                        for row in range(start, stop)
+                    ]
+                    write_lines(lines)
                 continue
-            template = list(dots)
+            suffix_width = 4 + 2 * total_cols
             for start in range(a, b, VCF_CHUNK_SITES):
                 stop = min(b, start + VCF_CHUNK_SITES)
-                texts = {
-                    index: _TEXT[
-                        blocks[index][2][:, start - blocks[index][0] : stop - blocks[index][0]].astype(np.int64) + 1
-                    ].T.tolist()
-                    for index in cover
-                }
-                for row in range(start, stop):
-                    for index in cover:
-                        template[index] = "\t".join(texts[index][row - start])
-                    emit(row, "\t".join(template))
+                chunk_len = stop - start
+                # Vectorized byte formatting of "\tGT\t<c0>\t<c1>...\n" for all rows in chunk.
+                geno = np.full((chunk_len, suffix_width), 9, dtype=np.uint8)  # '\t'
+                geno[:, 1] = 71  # 'G'
+                geno[:, 2] = 84  # 'T'
+                geno[:, 4::2] = 46  # '.'
+                geno[:, -1] = 10  # '\n'
+                for index in cover:
+                    lo, _, values = blocks[index]
+                    c0 = col_offsets[index]
+                    c1 = c0 + values.shape[0]
+                    geno[:, 4 + 2 * c0 : 4 + 2 * c1 : 2] = _ALLELE_BYTES[values[:, start - lo : stop - lo].T + 1]
+                tails = geno.tobytes().decode("ascii").splitlines(True)
+                lines = [
+                    f"{contig}\t{rows[row]}\t.\t{refs[row]}\t{alts[row]}\t.\t{filters[row]}\t.{tail}"
+                    for row, tail in zip(range(start, stop), tails, strict=True)
+                ]
+                write_lines(lines)
     finally:
         writer.close()
 

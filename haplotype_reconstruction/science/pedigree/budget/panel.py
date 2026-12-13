@@ -14,8 +14,59 @@ from numba import prange
 
 from ....core.kernels import kernel
 from ..kernels.budget import OVERLOADS
+from .cluster import signatures
 from .decide import decide
+from .directional import error_rates
+from .lineage import exposure_from_tables, paths
 from .occupancy import occupancy
+from .parameters import (
+    D_DONOR_CHANGES,
+    D_DONOR_HOMO,
+    D_EXPOSED,
+    D_FORCED_EXCHANGES,
+    D_IDENTICAL,
+    D_INCOMPATIBLE,
+    D_KNOWN,
+    D_LONGEST_TRACT,
+    ER_COVERAGE,
+    KIND_UNRESOLVED,
+    X_COPARENT_CONFLICT,
+    X_COPARENT_VOTE,
+    X_OPPORTUNITY,
+    X_PAIR_COVERAGE,
+    X_PAIR_ERROR,
+    X_PAIR_EXCHANGE_DIFF,
+    X_PAIR_FAMILY_VOTES,
+    X_PAIR_GAP,
+    X_PAIR_LONGEST_TRACT,
+    X_PAIR_MIN_NOVELTY,
+    X_PAIR_NOVELTY,
+    X_PAIR_REPEAT,
+    X_PAIR_REVERSE,
+    X_PANEL_ERROR,
+    X_PANEL_HET,
+    X_PANEL_MASS,
+    X_PANEL_MEAN_NOVELTY,
+    X_PANEL_UNEXPLAINED,
+    X_SINGLE_CHANGE_DIFF,
+    X_SINGLE_CHANGE_RATIO,
+    X_SINGLE_CHANGES,
+    X_SINGLE_COVERAGE,
+    X_SINGLE_DONOR,
+    X_SINGLE_ERROR,
+    X_SINGLE_EXCHANGE_DIFF,
+    X_SINGLE_EXCHANGES,
+    X_SINGLE_EXPOSED,
+    X_SINGLE_FAMILY_VOTES,
+    X_SINGLE_IDENTICAL,
+    X_SINGLE_IN_BEST_PAIR,
+    X_SINGLE_REV_EXCHANGES,
+    X_SINGLE_REVERSE_SCORE,
+    X_SINGLE_RUNNER,
+    X_SINGLE_SCORE,
+    X_SINGLE_TRACT,
+    X_WIDTH,
+)
 from .resolution import reduced
 from .second import release as release_sets
 
@@ -69,33 +120,34 @@ def scan(local, raw, ends):
                         masks[p, 1, w] |= bit
                     if r:
                         masks[p, 2, w] |= bit
-                    dyad[c, p, 0] += 1
-                    dyad[c, p, 2] += int((x == a and y == d) or (y == a and x == d))
-                    dyad[c, p, 3] += int(a == d)
-                    dyad[c, p, 4] += int(l != r)
+                    dyad[c, p, D_KNOWN] += 1
+                    dyad[c, p, D_IDENTICAL] += int((x == a and y == d) or (y == a and x == d))
+                    dyad[c, p, D_DONOR_HOMO] += int(a == d)
+                    dyad[c, p, D_EXPOSED] += int(l != r)
                     if l or r:
                         run = 0
                     else:
                         run += 1
-                        dyad[c, p, 1] += 1
-                        dyad[c, p, 7] = max(run, dyad[c, p, 7])
+                        dyad[c, p, D_INCOMPATIBLE] += 1
+                        dyad[c, p, D_LONGEST_TRACT] = max(run, dyad[c, p, D_LONGEST_TRACT])
                     u, v = raw[p, k]
                     sa, sb = min(u, v), max(u, v)
                     if sa != pa or sb != pb:
                         if pa >= 0:
-                            dyad[c, p, 5] += 1
+                            dyad[c, p, D_DONOR_CHANGES] += 1
                         old = -1
                         pa, pb = sa, sb
                     if a != d and l != r:
                         h = x if l else y
                         hit = u if h == a else v
                         if old >= 0 and hit != old:
-                            dyad[c, p, 6] += 1
+                            dyad[c, p, D_FORCED_EXCHANGES] += 1
                         old = hit
                 lo = hi
         # The identity of the best two rows and the best row containing
         # each possible donor suffice for all reverse and competitor terms.
         # Accepted best must be unique. No donor may be its own target.
+        seen = np.zeros(n, np.bool_)
         for p in range(n):
             if p == c:
                 continue
@@ -107,13 +159,15 @@ def scan(local, raw, ends):
                 for w in range(masks.shape[2]):
                     known += np.int64(popcount(masks[p, 0, w] & masks[q, 0, w]))
                     correct += np.int64(popcount((masks[p, 1, w] & masks[q, 2, w]) | (masks[p, 2, w] & masks[q, 1, w])))
-                mis = max(0, known - correct - dyad[c, p, 7] - dyad[c, q, 7])
+                if known == 0:
+                    continue
+                seen[p] = True
+                seen[q] = True
+                mis = max(0, known - correct - dyad[c, p, D_LONGEST_TRACT] - dyad[c, q, D_LONGEST_TRACT])
                 residual[c, p] = min(residual[c, p], mis)
                 residual[c, q] = min(residual[c, q], mis)
                 callable_bins[c, p] = min(callable_bins[c, p], known)
                 callable_bins[c, q] = min(callable_bins[c, q], known)
-                if known == 0:
-                    continue
                 rate = (known - correct + 0.5) / (known + 1.0)
                 if rate < best[c]:
                     second[c] = best[c]
@@ -125,8 +179,14 @@ def scan(local, raw, ends):
                     second[c] = rate
                 containing[c, p] = min(containing[c, p], rate)
                 containing[c, q] = min(containing[c, q], rate)
+        for p in range(n):
+            if not seen[p]:
+                residual[c, p] = 0
+                callable_bins[c, p] = 0
         if second[c] >= 2 or best[c] == second[c]:
             pair[c, 0] = pair[c, 1] = -1
+            overlap[c] = 0.0
+            mismatch[c] = 0.0
     return pair, dyad, best, second, containing, mismatch, overlap, residual, callable_bins
 
 
@@ -136,81 +196,106 @@ def proposal_weight(pair, w, i, j):
 
 
 @kernel(overloads=OVERLOADS["panel.observed"], cache=True, nogil=True)
-def observed(pair, d, best, second, containing, err, coverage, b, h):
+def observed(pair, d, best, second, containing, err, coverage, b, h, own_coverage=None):
     """Reconstruct only the dense-reference features needed by the fitted law."""
     n = len(pair)
     mass = np.zeros(n)
     vote = np.zeros(n)
     nov = np.zeros(n)
     sums = np.zeros((n, 8))
-    x = np.zeros((n, 118))
-    x[:, 78] = -1.0
+    x = np.zeros((n, X_WIDTH))
+    x[:, X_SINGLE_DONOR] = -1.0
     # Per-child summary includes evidence from each competing reverse assignment.
     for c in range(n):
-        nov[c] = np.max(d[:, c, 5])
+        nov[c] = np.max(d[:, c, D_DONOR_CHANGES])
         p, q = pair[c]
         if p < 0:
             continue
         gap = second[c] - best[c]
         mass[c] = math.exp(-40 * err[c]) * (-math.expm1(-30 * gap))
         vote[c] = math.exp(-25 * err[c]) * (-math.expm1(-40 * gap))
-        x[c, 0] = err[c]
-        x[c, 1] = gap
-        x[c, 2] = min(containing[p, c], containing[q, c])
-        x[c, 12] = max(d[c, p, 7] / d[c, p, 0], d[c, q, 7] / d[c, q, 0])
-        x[c, 14] = coverage[c]
-        x[c, 42] = (d[p, c, 5] + d[q, c, 5] - d[c, p, 5] - d[c, q, 5]) * 0.25
-        x[c, 45] = (d[c, p, 6] + d[c, q, 6] - d[p, c, 6] - d[q, c, 6]) * 0.5
-        x[c, 68] = d[p, q, 1] / max(1, d[p, q, 0])
-        hetero = 1.0 - max(d[c, p, 3] / d[c, p, 0], d[c, q, 3] / d[c, q, 0])
+        x[c, X_PAIR_ERROR] = err[c]
+        x[c, X_PAIR_GAP] = gap
+        x[c, X_PAIR_REVERSE] = min(containing[p, c], containing[q, c])
+        x[c, X_PAIR_LONGEST_TRACT] = max(
+            d[c, p, D_LONGEST_TRACT] / max(1, d[c, p, D_KNOWN]),
+            d[c, q, D_LONGEST_TRACT] / max(1, d[c, q, D_KNOWN]),
+        )
+        x[c, X_PAIR_COVERAGE] = coverage[c]
+        x[c, X_PAIR_NOVELTY] = (
+            d[p, c, D_DONOR_CHANGES]
+            + d[q, c, D_DONOR_CHANGES]
+            - d[c, p, D_DONOR_CHANGES]
+            - d[c, q, D_DONOR_CHANGES]
+        ) * 0.25
+        x[c, X_PAIR_EXCHANGE_DIFF] = (
+            d[c, p, D_FORCED_EXCHANGES]
+            + d[c, q, D_FORCED_EXCHANGES]
+            - d[p, c, D_FORCED_EXCHANGES]
+            - d[q, c, D_FORCED_EXCHANGES]
+        ) * 0.5
+        x[c, X_COPARENT_CONFLICT] = d[p, q, D_INCOMPATIBLE] / max(1, d[p, q, D_KNOWN])
+        hetero = 1.0 - max(
+            d[c, p, D_DONOR_HOMO] / max(1, d[c, p, D_KNOWN]),
+            d[c, q, D_DONOR_HOMO] / max(1, d[c, q, D_KNOWN]),
+        )
         sums[c, 0] = mass[c]
-        sums[c, 1] = mass[c] * x[c, 42]
-        sums[c, 2] = mass[c] * x[c, 45]
+        sums[c, 1] = mass[c] * x[c, X_PAIR_NOVELTY]
+        sums[c, 2] = mass[c] * x[c, X_PAIR_EXCHANGE_DIFF]
         sums[c, 3] = mass[c] * hetero
         sums[c, 4] = mass[c] * err[c]
     kids = np.zeros(n)
     sg = np.zeros((n, n))
+    b_safe = max(1, b)
     for c in range(n):
         for j in range(n):
-            v = d[c, j, 0]
+            v = d[c, j, D_KNOWN]
             if not v:
                 continue
-            use = v / b
+            use = v / b_safe
             left = proposal_weight(pair, mass, c, j)
             right = proposal_weight(pair, mass, j, c)
-            share = math.exp(-40 * d[c, j, 1] / v) * use
+            share = math.exp(-40 * d[c, j, D_INCOMPATIBLE] / v) * use
             sums[c, 5] += share
             sums[c, 6] += share * (1.0 - left) * (1.0 - right)
             kids[j] += proposal_weight(pair, vote, c, j)
-            u = (d[j, c, 5] - d[c, j, 5]) / 2.0
-            w = d[c, j, 6] - d[j, c, 6]
+            u = (d[j, c, D_DONOR_CHANGES] - d[c, j, D_DONOR_CHANGES]) / 2.0
+            w = d[c, j, D_FORCED_EXCHANGES] - d[j, c, D_FORCED_EXCHANGES]
             orientation = 1.0 / (1.0 + math.exp(min(700.0, -0.5 * u - 0.5 * w)))
-            rate = (d[c, j, 1] + 0.5) / (v + 1.0)
+            rate = (d[c, j, D_INCOMPATIBLE] + 0.5) / (v + 1.0)
             sg[c, j] = (
-                math.exp(-32 * rate - 32 * d[c, j, 7] / v)
+                math.exp(-32 * rate - 32 * d[c, j, D_LONGEST_TRACT] / v)
                 * orientation
                 * use
                 * (1.0 - proposal_weight(pair, vote, j, c))
             )
     totals = sums.sum(axis=0)
+    nov_mean = np.mean(nov) if n > 0 else 0.0
+    denom_n = max(1, n - 1)
     for c in range(n):
         p, q = pair[c]
-        if p < 0:
-            continue
         t = totals - sums[c]
         m = t[0] + 1.0e-6
-        x[c, 25] = max(0.0, t[0] / (n - 1))
-        x[c, 28] = t[3] / m
-        x[c, 30] = t[6] / (t[5] + 1.0)
-        x[c, 32] = t[4] / m
-        x[c, 50] = coverage[c] * (0.5 * (max(0.0, t[1] / m) + max(0.0, t[2] / m)) + h * math.log(2.0))
-        x[c, 69] = max(proposal_weight(pair, vote, p, q), proposal_weight(pair, vote, q, p))
-        x[c, 70] = min(kids[p], kids[q]) - vote[c]
-        x[c, 74] = min(nov[p], nov[q])
-        x[c, 75] = np.mean(nov)
+        x[c, X_PANEL_MASS] = max(0.0, t[0] / denom_n)
+        x[c, X_PANEL_HET] = t[3] / m
+        x[c, X_PANEL_UNEXPLAINED] = t[6] / (t[5] + 1.0)
+        x[c, X_PANEL_ERROR] = t[4] / m
+        if p >= 0:
+            cov_c = coverage[c]
+        elif own_coverage is not None:
+            cov_c = own_coverage[c]
+        else:
+            cov_c = float(np.max(d[c, :, D_KNOWN])) / b_safe
+        x[c, X_OPPORTUNITY] = cov_c * (0.5 * (max(0.0, t[1] / m) + max(0.0, t[2] / m)) + h * math.log(2.0))
+        x[c, X_PANEL_MEAN_NOVELTY] = nov_mean
+        if p < 0:
+            continue
+        x[c, X_COPARENT_VOTE] = max(proposal_weight(pair, vote, p, q), proposal_weight(pair, vote, q, p))
+        x[c, X_PAIR_FAMILY_VOTES] = min(kids[p], kids[q]) - vote[c]
+        x[c, X_PAIR_MIN_NOVELTY] = min(nov[p], nov[q])
         for i in range(n):
             if i != c and pair[i, 0] == p and pair[i, 1] == q:
-                x[c, 36] += mass[i] * mass[i]
+                x[c, X_PAIR_REPEAT] += mass[i] * mass[i]
     for c in range(n):
         j = -1
         runner = 0.0
@@ -223,25 +308,26 @@ def observed(pair, d, best, second, containing, err, coverage, b, h):
                 j = i
             else:
                 runner = max(runner, sg[c, i])
-        if j < 0:
+        if j < 0 or sg[c, j] <= runner:
             continue
-        x[c, 78] = j
-        v = d[c, j, 0]
-        x[c, 80] = d[c, j, 1] / v
-        x[c, 81] = d[c, j, 7] / v
-        x[c, 82] = v / b
-        x[c, 83] = d[c, j, 2] / v
-        x[c, 84] = d[c, j, 4] / v
-        x[c, 85] = d[c, j, 6]
-        x[c, 86] = d[j, c, 6]
-        x[c, 87] = (d[j, c, 5] - d[c, j, 5]) / 2.0
-        x[c, 88] = d[c, j, 5]
-        x[c, 89] = (1.0 + d[j, c, 5]) / (1.0 + d[c, j, 5])
-        x[c, 92] = kids[j] - proposal_weight(pair, vote, c, j)
-        x[c, 93] = sg[c, j]
-        x[c, 96] = runner
-        x[c, 97] = sg[j, c]
-        x[c, 98] = d[c, j, 6] - d[j, c, 6]
+        x[c, X_SINGLE_DONOR] = j
+        x[c, X_SINGLE_IN_BEST_PAIR] = 1.0 if (best[c] < 2.0 and containing[c, j] == best[c]) else 0.0
+        v = d[c, j, D_KNOWN]
+        x[c, X_SINGLE_ERROR] = d[c, j, D_INCOMPATIBLE] / v
+        x[c, X_SINGLE_TRACT] = d[c, j, D_LONGEST_TRACT] / v
+        x[c, X_SINGLE_COVERAGE] = v / b_safe
+        x[c, X_SINGLE_IDENTICAL] = d[c, j, D_IDENTICAL] / v
+        x[c, X_SINGLE_EXPOSED] = d[c, j, D_EXPOSED] / v
+        x[c, X_SINGLE_EXCHANGES] = d[c, j, D_FORCED_EXCHANGES]
+        x[c, X_SINGLE_REV_EXCHANGES] = d[j, c, D_FORCED_EXCHANGES]
+        x[c, X_SINGLE_CHANGE_DIFF] = (d[j, c, D_DONOR_CHANGES] - d[c, j, D_DONOR_CHANGES]) / 2.0
+        x[c, X_SINGLE_CHANGES] = d[c, j, D_DONOR_CHANGES]
+        x[c, X_SINGLE_CHANGE_RATIO] = (1.0 + d[j, c, D_DONOR_CHANGES]) / (1.0 + d[c, j, D_DONOR_CHANGES])
+        x[c, X_SINGLE_FAMILY_VOTES] = kids[j] - proposal_weight(pair, vote, c, j)
+        x[c, X_SINGLE_SCORE] = sg[c, j]
+        x[c, X_SINGLE_RUNNER] = runner
+        x[c, X_SINGLE_REVERSE_SCORE] = sg[j, c]
+        x[c, X_SINGLE_EXCHANGE_DIFF] = d[c, j, D_FORCED_EXCHANGES] - d[j, c, D_FORCED_EXCHANGES]
     return x
 
 
@@ -254,38 +340,67 @@ class Claims:
     indicators: np.ndarray
     second_set: np.ndarray
     set_risk: np.ndarray
+    bins: int | None = None
 
 
-TYPES = ("pair", "none_observed", "single", "partial", "unresolved")
+TYPES = ("pair", "zero", "single", "partial", "unresolved")
 # Base claims only. A released second_set updates the partial count to (2, 2).
 BOUNDS = ((2, 2), (0, 0), (1, 1), (1, 2), (0, 2))
 
 
 def predict(local, raw, sizes, n_contigs, *, curves, model):
     """A nonempty second_set on a partial confirms two parents. Its risk covers the whole assertion."""
+    local = np.asarray(local)
+    raw = np.asarray(raw)
+    if local.ndim != 3 or raw.ndim != 3 or local.shape != raw.shape or local.shape[-1] != 2:
+        raise ValueError("local labels and raw trajectories must be matching [N, B, 2] arrays")
+    if local.dtype.kind not in "iu" or raw.dtype.kind not in "iu":
+        raise ValueError("local labels and raw trajectories must be integer arrays")
     n, b, _ = local.shape
-    if local.shape != raw.shape or local.shape[-1] != 2 or sum(sizes) != b or min(sizes, default=0) < 0:
+    n_contigs = int(n_contigs)
+    if n_contigs < 0:
+        raise ValueError("n_contigs must be non-negative")
+    sizes_arr = np.asarray(sizes, dtype=np.int64)
+    if sizes_arr.ndim != 1 or int(sizes_arr.sum()) != b or (len(sizes_arr) and int(sizes_arr.min()) < 0):
         raise ValueError("local labels, raw trajectories and component partition must agree")
+    if not np.array_equal(local < 0, raw < 0):
+        raise ValueError("local labels and raw trajectories must have matching missingness")
     if b == 0 or n < 4 or n_contigs == 0:
         return Claims(
-            np.full(n, -1, np.int32),
+            np.full(n, KIND_UNRESOLVED, np.int32),
             np.full((n, 2), -1, np.int32),
             np.zeros((n, 4)),
             np.ones((n, 4)),
             np.zeros((n, 8)),
             np.zeros((n, n), np.bool_),
             np.ones(n),
+            bins=b,
         )
-    local, raw, sizes = reduced(local, raw, sizes)
+    if local.dtype != np.int16 and (int(local.min()) < -32768 or int(local.max()) > 32767):
+        raise ValueError("local labels exceed int16 range")
+    if raw.dtype != np.int16 and (int(raw.min()) < -32768 or int(raw.max()) > 32767):
+        raise ValueError("raw trajectories exceed int16 range")
+    local = np.require(local, dtype=np.int16, requirements=("C", "W", "A"))
+    raw = np.require(raw, dtype=np.int16, requirements=("C", "W", "A"))
+    sizes_arr = np.ascontiguousarray(sizes_arr[sizes_arr > 0], dtype=np.int64)
+    local, raw, sizes = reduced(local, raw, sizes_arr)
     b = local.shape[1]
     ends = np.cumsum(sizes, dtype=np.int64)
     flat, reuse = occupancy(raw, ends)
     stats = scan(local, raw, ends)
-    x = observed(*stats[:7], b, int(n_contigs))
+    er = error_rates(raw, ends)
+    x = observed(*stats[:7], b, n_contigs, np.ascontiguousarray(er[:, ER_COVERAGE]))
     row = np.arange(n)
-    donor = x[:, 78].astype(int)
+    donor = x[:, X_SINGLE_DONOR].astype(int)
     co = np.column_stack([a[row, donor] for a in stats[7:]]) / b
     co[donor < 0] = 0.0
-    result = decide(x, stats[0], stats[1], int(n_contigs), b, flat, reuse, co, raw, ends, curves, model)
-    second, risk = release_sets(x, stats[0], stats[1], int(n_contigs), b, raw, ends, result[0], result[1], curves[7])
-    return Claims(*result, second, risk)
+    sig = signatures(raw, ends)
+    lp = paths(x, stats[0], stats[1], n_contigs, b)
+    exp = exposure_from_tables(x, stats[0], stats[1], b, lp, er, sig)
+    result = decide(
+        x, stats[0], stats[1], n_contigs, b, flat, reuse, co, raw, ends, curves, model, (lp, er, sig, exp)
+    )
+    second, risk = release_sets(
+        x, stats[0], stats[1], n_contigs, b, raw, ends, result[0], result[1], curves[7], exp
+    )
+    return Claims(*result, second, risk, bins=b)

@@ -569,6 +569,18 @@ class MemoryGovernor:
         self._sampler: threading.Thread | None = None
         self._watchdog: LedgerWatchdog | None = None
         self._recovery_seen = 0
+        self._diagnostic_io_bytes = 0
+        self._diag_io_lock = threading.Lock()
+
+    def _record_diagnostic_io(self, nbytes: int) -> None:
+        """Exclude the coordinator's own progress/pacing log writes from in-process stall I/O."""
+        if nbytes > 0:
+            with self._diag_io_lock:
+                self._diagnostic_io_bytes += int(nbytes)
+
+    def _diagnostic_io_total(self) -> int:
+        with self._diag_io_lock:
+            return self._diagnostic_io_bytes
 
     @classmethod
     def create(cls, memory_limit: int | None = None, *, diagnostic_directory=None) -> MemoryGovernor:
@@ -586,6 +598,7 @@ class MemoryGovernor:
         limit = node_limit if memory_limit is None else min(node_limit, max(1, int(memory_limit)))
         if sample is not None:
             used = max(used, limit - available)
+            available = max(0, min(available, limit - used))
         with ledger.locked() as h:
             h[_MAGIC_AT] = _MAGIC
             h[_LIMIT] = limit
@@ -629,10 +642,11 @@ class MemoryGovernor:
             self._sample_stop.set()
             if self._sampler is not None:
                 self._sampler.join(timeout=2 * MEMORY_SAMPLE_SECONDS)
-            try:
-                os.unlink(self._ledger.path)
-            except OSError:
-                pass
+            for path in (self._ledger.path, f"{self._ledger.path}.read_headroom"):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
 
     @property
     def limit(self) -> int:
@@ -734,7 +748,9 @@ class MemoryGovernor:
             if sample is None:
                 return
             used, _, available = sample
-            used = max(used, int(h[_LIMIT]) - available)
+            limit = int(h[_LIMIT])
+            used = max(used, limit - available)
+            available = max(0, min(available, limit - used))
             h[_LIVE_BYTES] = used
             h[_AVAILABLE_BYTES] = available
             h[_PEAK_USED] = max(int(h[_PEAK_USED]), used)
@@ -915,11 +931,15 @@ class MemoryGovernor:
     def _log_wait(self, request, limit, live, waiting):
         if not self._first_in_a_while(("wait", request.label)):
             return
+        track = tasks_executing()
+        before = _self_io_bytes() if track else 0
         _LOG.info(
             f"[memory] pacing {request.label}: live {_gib(live)} of {_gib(limit)}, "
             f"{('hard pressure' if live >= MEMORY_HARD_FRACTION * limit else 'spacing outer starts')}; "
             f"{waiting} waiting"
         )
+        if track:
+            self._record_diagnostic_io(_self_io_bytes() - before)
 
     def _release(self, request: AdmissionToken, measured, record: bool) -> None:
         ledger = self._ledger
@@ -1144,6 +1164,15 @@ def memory_statistics() -> dict | None:
     return None if _GOVERNOR is None else _GOVERNOR.statistics()
 
 
+def _self_io_bytes() -> int:
+    """This process's cumulative Linux read_bytes + write_bytes (0 where /proc/self/io is unavailable)."""
+    try:
+        io = dict(line.split(": ", 1) for line in Path("/proc/self/io").read_text().splitlines())
+        return int(io["read_bytes"]) + int(io["write_bytes"])
+    except (OSError, ValueError, KeyError):
+        return 0
+
+
 def process_tree(root: int) -> dict:
     """Read this run's process tree, including children created by non-main threads.
 
@@ -1224,8 +1253,9 @@ class LedgerWatchdog:
                 baseline = None
                 continue
             now = time.monotonic()
+            diag_io = self.governor._diagnostic_io_total()
             if not processes or baseline is None or counters != baseline[0] or (processes.keys() != baseline[2].keys()):
-                baseline = (counters, now, processes, False)
+                baseline = (counters, now, processes, False, diag_io)
                 continue
             elapsed = now - baseline[1]
             if elapsed < self.stall_seconds:
@@ -1234,19 +1264,24 @@ class LedgerWatchdog:
             for key, row in processes.items():
                 seconds = max(0.0, row["cpu_seconds"] - baseline[2][key]["cpu_seconds"])
                 cpu.append(dict(row, window_cpu_seconds=seconds, window_cores=seconds / elapsed))
-            # The owner polls admissions even when no worker can make progress.
-            # Its CPU is useful only while it is itself executing an in-process
-            # task. Worker CPU still protects slow serial/fractional-core work.
+            # The owner polls admissions and emits periodic [progress] logs even when no
+            # worker can make progress. Its CPU and I/O count only while it is itself
+            # executing an in-process task (excluding its own diagnostic log writes).
+            # Worker CPU and I/O still protect slow serial/fractional-core/I/O-bound work.
+            in_process_active = tasks_executing()
             cores = sum(
                 row["window_cores"]
                 for key, row in zip(processes, cpu, strict=True)
-                if key[0] != self.pid or tasks_executing()
+                if key[0] != self.pid or in_process_active
             )
+            diag_delta = max(0, diag_io - baseline[4])
             io_progress = any(
-                row.get("io_bytes", 0) > baseline[2][key].get("io_bytes", 0) for key, row in processes.items()
+                (row.get("io_bytes", 0) - baseline[2][key].get("io_bytes", 0)) > (diag_delta if key[0] == self.pid else 0)
+                for key, row in processes.items()
+                if key[0] != self.pid or in_process_active
             )
             if cores >= MEMORY_STALL_CPU_CORES or io_progress:
-                baseline = (counters, now, processes, False)
+                baseline = (counters, now, processes, False, diag_io)
                 continue
             if tuple(int(h[i]) for i in progress_indices) != counters or int(h[_WAITING]) <= 0 or self.stop.is_set():
                 baseline = None
@@ -1255,7 +1290,7 @@ class LedgerWatchdog:
                 # Ask the executor to drain idle caches before diagnosing a hang.
                 # This aligned write cannot wait on a possibly stuck ledger lock.
                 h[_RECOVERY_REQUEST_NS] = time.monotonic_ns()
-                baseline = (counters, now, processes, True)
+                baseline = (counters, now, processes, True, diag_io)
                 continue
             try:
                 self._fail(elapsed, cores, cpu, processes)

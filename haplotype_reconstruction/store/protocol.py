@@ -13,8 +13,8 @@ import fcntl
 import os
 import platform
 import tempfile
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,7 +23,7 @@ import numpy as np
 
 from ..core.digest import array_digest, json_digest
 from ..core.errors import InputError, InvariantError
-from .container import CheckpointFile, CheckpointMismatch, RecordInfo
+from .container import _MAX_KEY_BYTES, CheckpointFile, CheckpointMismatch, RecordInfo
 from .identity import CodeIdentity
 
 __all__ = [
@@ -38,6 +38,7 @@ __all__ = [
     "bind_payload_identity",
     "cached_payload_identity",
     "publish",
+    "publish_many",
     "resume",
     "read_items",
     "open_windows",
@@ -221,6 +222,11 @@ def cached_payload_identity(file: CheckpointFile, source: Path, compute: Callabl
     return identity
 
 
+def _ensure_verified(file: CheckpointFile) -> None:
+    if hasattr(file, "_ensure_verified"):
+        file._ensure_verified()
+
+
 def bound_payload_identity(file: CheckpointFile) -> str:
     """Read the immutable source binding after checking its schema and contig.
 
@@ -228,6 +234,7 @@ def bound_payload_identity(file: CheckpointFile) -> str:
     Missing or incompatible bindings raise CheckpointMismatch; this is not a
     shortcut for reading a scientific product's own derivation envelope.
     """
+    _ensure_verified(file)
     info = file.info("input/payload")
     if info is None:
         raise CheckpointMismatch(f"{file.label}: no bound contig payload identity")
@@ -273,17 +280,26 @@ def publication_metadata(file: CheckpointFile, key: str, items: tuple[str, ...])
     info = file.info(key)
     if info is None:
         return None
-    envelope = file._read(info, 1, items=("publication_schema", "derivation"), metadata_only=True)
-    if envelope.get("publication_schema") != _PUBLICATION_SCHEMA or not isinstance(envelope.get("derivation"), str):
-        raise CheckpointMismatch(f"{file.label}:{key}: not a supported 4.0 publication")
-    fields = file._read(info, 1, items=items, path=("payload",), metadata_only=True)
-    return PublicationMetadata(envelope["derivation"], fields, info)
+    label = f"{file.label}:{key}"
+    derivation: list[str] = []
+
+    def check_envelope(record: Any) -> None:
+        if (
+            not isinstance(record, dict)
+            or record.get("publication_schema") != _PUBLICATION_SCHEMA
+            or not isinstance(record.get("derivation"), str)
+        ):
+            raise CheckpointMismatch(f"{label}: not a supported 4.0 publication")
+        derivation.append(record["derivation"])
+
+    fields = file._read(info, 1, items=items, path=("payload",), metadata_only=True, check=check_envelope)
+    return PublicationMetadata(derivation[0], fields, info)
 
 
-def _check(envelope: dict, expected: str, label: str) -> None:
-    if envelope.get("publication_schema") != _PUBLICATION_SCHEMA:
+def _check(envelope: Any, expected: str, label: str) -> None:
+    if not isinstance(envelope, dict) or envelope.get("publication_schema") != _PUBLICATION_SCHEMA:
         raise CheckpointMismatch(f"{label}: not a supported 4.0 publication")
-    actual = envelope["derivation"]
+    actual = envelope.get("derivation")
     if actual != expected:
         raise CheckpointMismatch(f"{label}: derivation {actual} differs from expected {expected}")
 
@@ -307,10 +323,74 @@ def publish(file: CheckpointFile, key: str, identity: str, payload: Any) -> Reco
         return file._append(fd, index, key, encoded, None, None)
 
 
+def publish_many(file: CheckpointFile, records: Sequence[tuple[str, str, Any]]) -> tuple[RecordInfo, ...]:
+    """Atomically publish a batch of ``(key, identity, payload)`` records under one lock and sync.
+
+    All payloads are encoded outside ``_append_lock``. Existing keys are verified before any new
+    record is appended: a conflicting derivation (against disk or within the batch itself) raises
+    ``CheckpointMismatch`` without changing the file. Matching duplicates are idempotent no-ops,
+    and all missing records are appended in input order under one ``flock`` and durable header
+    sync.
+    """
+    entries = tuple(records)
+    if not entries:
+        return ()
+    unique: dict[str, tuple[str, Any]] = {}
+    order: list[str] = []
+    for key, identity, payload in entries:
+        key_bytes = str(key).encode()
+        if not key_bytes or len(key_bytes) > _MAX_KEY_BYTES:
+            raise ValueError(f"invalid checkpoint record key: {key!r}")
+        if key in unique:
+            prev_identity, _ = unique[key]
+            if prev_identity != identity:
+                raise CheckpointMismatch(
+                    f"{file.label}:{key}: derivation {prev_identity} differs from expected {identity}"
+                )
+            continue
+        unique[key] = (identity, payload)
+        order.append(key)
+    with ExitStack() as stack:
+        encoded: dict[str, Any] = {}
+        for key in order:
+            identity, payload = unique[key]
+            envelope = dict(publication_schema=_PUBLICATION_SCHEMA, derivation=identity, payload=payload)
+            encoded[key] = stack.enter_context(file.encode(envelope))
+        with file._append_lock() as (fd, index):
+            resolved: dict[str, RecordInfo] = {}
+            existing_checks: list[tuple[str, str, RecordInfo]] = []
+            to_append: list[tuple[str, Any]] = []
+            for key in order:
+                identity, _payload = unique[key]
+                existing = index.records.get(key)
+                if existing is not None:
+                    existing_checks.append((key, identity, existing))
+                else:
+                    to_append.append((key, encoded[key]))
+            if existing_checks:
+                with open(file.path, "rb") as handle:
+                    for key, identity, existing in existing_checks:
+                        saved = file._decode(handle, existing, 1, items=("publication_schema", "derivation"))
+                        _check(saved, identity, f"{file.label}:{key}")
+                        resolved[key] = existing
+            if to_append:
+                appended = file._append_many(fd, index, to_append, None, None)
+                for (key, _enc), info in zip(to_append, appended, strict=True):
+                    resolved[key] = info
+    return tuple(resolved[key] for key, _identity, _payload in entries)
+
+
+def _verified_source(file: CheckpointFile, reader: Any) -> Any:
+    if reader is None or not getattr(reader, "_verified", True):
+        _ensure_verified(file)
+        return file
+    return reader
+
+
 def resume(file: CheckpointFile, key: str, identity: str, *, reader: Any = None) -> PublishedRecord | None:
     """Load a matching complete product; missing returns None, mismatch raises CheckpointMismatch. ``reader``: a
     CheckpointFile.batch() reader of ``file``, for many reads."""
-    source = file if reader is None else reader
+    source = _verified_source(file, reader)
     info = source.info(key)
     if info is None:
         return None
@@ -335,7 +415,7 @@ def read_items(
     on the same metadata decode). ``out`` receives matching selected arrays
     in place; inputs are not mutated. ``reader``: a CheckpointFile.batch() reader of ``file``.
     """
-    source = file if reader is None else reader
+    source = _verified_source(file, reader)
     info = source.info(key)
     if info is None:
         return None
@@ -358,13 +438,15 @@ def open_windows(file: CheckpointFile, key: str, identity: str, items: tuple[str
     Mismatch raises before array decoding. Windows retain this record's snapshot
     and raise ValueError on use after exit, even for empty gathers.
     """
+    _ensure_verified(file)
     info = file.info(key)
     if info is None:
         yield None
         return
-    envelope = file._read(info, 1, items=("publication_schema", "derivation"))
-    _check(envelope, identity, f"{file.label}:{key}")
-    with file._open_arrays(info, items, path=("payload",)) as reader:
+    label = f"{file.label}:{key}"
+    with file._open_arrays(
+        info, items, path=("payload",), check=lambda record: _check(record, identity, label)
+    ) as reader:
         yield reader.arrays
 
 
@@ -403,19 +485,25 @@ def read_output(file: CheckpointFile, key: str, *, identity: Callable[[Any], str
     independent evidence. Schema/kind errors raise InvariantError; a recomputed
     identity mismatch raises CheckpointMismatch. The callback's errors propagate.
     """
+    _ensure_verified(file)
     info = file.info(key)
     if info is None:
         return None
-    envelope = file._read(info, 1, items=("publication_schema", "publication_kind", "derivation"))
-    if envelope.get("publication_kind") != "output":
-        raise InvariantError(f"{file.label}:{key}: current-output reader requires an output publication")
-    token = envelope.get("derivation")
-    if not isinstance(token, str) or not token:
-        raise InvariantError(f"{file.label}:{key}: output derivation must be a nonempty string")
-    _check(envelope, token, f"{file.label}:{key}")
-    payload = file._read(info, 1, items=("payload",))["payload"]
+    label = f"{file.label}:{key}"
+    checked_envelope: list[dict[str, Any]] = []
+
+    def check_output(record: Any) -> None:
+        if not isinstance(record, dict) or record.get("publication_kind") != "output":
+            raise InvariantError(f"{label}: current-output reader requires an output publication")
+        token = record.get("derivation")
+        if not isinstance(token, str) or not token:
+            raise InvariantError(f"{label}: output derivation must be a nonempty string")
+        _check(record, token, label)
+        checked_envelope.append({"publication_schema": record["publication_schema"], "derivation": token})
+
+    payload = file._read(info, 1, items=("payload",), check=check_output)["payload"]
     expected = identity(payload)
-    _check(envelope, expected, f"{file.label}:{key}")
+    _check(checked_envelope[0], expected, label)
     return PublishedRecord(expected, payload, info)
 
 
@@ -424,6 +512,7 @@ def is_complete(file: CheckpointFile, records: Mapping[str, str]) -> bool:
     snapshot and one handle, CheckpointFile.batch)."""
     if not records:
         return True
+    _ensure_verified(file)
     if len(records) == 1:
         ((key, expected),) = records.items()
         return _envelope_matches(file, file, key, expected)
@@ -475,6 +564,38 @@ class ClaimBusy(Exception):
     """A non-blocking record claim is held by a live competing process."""
 
 
+def _acquire_claim_handle(lock: Path, file: CheckpointFile, key: str, identity: str, *, blocking: bool):
+    """Acquire LOCK_EX on the live inode currently at ``lock``, or return None if the record completed."""
+    while True:
+        handle = lock.open("a+b")
+        locked = False
+        try:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+                locked = True
+            except BlockingIOError:
+                raise ClaimBusy(f"{file.label}:{key}") from None
+            fd_stat = os.fstat(handle.fileno())
+            try:
+                path_stat = os.stat(lock)
+            except FileNotFoundError:
+                path_stat = None
+            if path_stat is not None and (fd_stat.st_dev, fd_stat.st_ino) == (path_stat.st_dev, path_stat.st_ino):
+                return handle, fd_stat
+        except BaseException:
+            if locked:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
+            raise
+        # The inode we locked was unlinked while we waited; release it and check if the winner published.
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+        if hasattr(file, "_refresh_reads"):
+            file._refresh_reads()
+        if is_complete(file, {key: identity}):
+            return None
+
+
 @contextmanager
 def claim(file: CheckpointFile, key: str, identity: str, *, blocking: bool = True) -> Iterator[bool]:
     """Claim one result; yield whether it needs computation.
@@ -482,11 +603,12 @@ def claim(file: CheckpointFile, key: str, identity: str, *, blocking: bool = Tru
     With blocking=False, a held incomplete record raises ClaimBusy immediately.
     Completed records still yield False and identity mismatches still raise.
 
-    The kernel releases flock on process death. A lock file stays in place while its record is
-    incomplete, so waiting writers never split across different inodes. Once the record is complete
-    the lock file is removed, still under the lock: any later claimer sees the completed record and
-    computes nothing, whichever inode it locks, so a contig keeps one container file rather than one
-    lock file per record. Lock files hold no completion state.
+    The kernel releases flock on process death. Acquisition re-stats ``lock`` after
+    ``flock`` to confirm it holds the live path inode (retrying if unlinked while
+    waiting), and refreshes the container from data reads (defeating lagging ``st_size``
+    on parallel filesystems) before deciding completion. Once complete, the holder
+    unlinks ``lock`` only if the path still resolves to its own locked inode, so a live
+    competitor's claim target is never unlinked. Lock files hold no completion state.
     """
     if not blocking and is_complete(file, {key: identity}):
         yield False
@@ -495,21 +617,34 @@ def claim(file: CheckpointFile, key: str, identity: str, *, blocking: bool = Tru
     _ensure_directory(path.parent)
     lock_key = file.physical_key(key) if hasattr(file, "physical_key") else key
     lock = path.with_name(f".{path.name}.{json_digest(lock_key)}.claim")
-    with lock.open("a+b") as handle:
+    acquired = _acquire_claim_handle(lock, file, key, identity, blocking=blocking)
+    if acquired is None:
+        yield False
+        return
+    handle, fd_stat = acquired
+    completed = False
+    try:
+        if hasattr(file, "_refresh_reads"):
+            file._refresh_reads()
+        yield not is_complete(file, {key: identity})
+        completed = True
+    finally:
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-        except BlockingIOError:
-            raise ClaimBusy(f"{file.label}:{key}") from None
-        completed = False
-        try:
-            yield not is_complete(file, {key: identity})
-            completed = True
+            if completed and is_complete(file, {key: identity}):
+                try:
+                    path_stat = os.stat(lock)
+                except FileNotFoundError:
+                    path_stat = None
+                if path_stat is not None and (fd_stat.st_dev, fd_stat.st_ino) == (
+                    path_stat.st_dev,
+                    path_stat.st_ino,
+                ):
+                    lock.unlink(missing_ok=True)
         finally:
             try:
-                if completed and is_complete(file, {key: identity}):
-                    lock.unlink(missing_ok=True)
-            finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                handle.close()
 
 
 def mark_complete(

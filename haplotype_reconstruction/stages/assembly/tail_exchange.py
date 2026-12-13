@@ -24,24 +24,36 @@ from time import perf_counter, process_time
 from typing import Any
 
 import numpy as np
+from numba.typed import List
 
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel
+from haplotype_reconstruction.core import ties
 from haplotype_reconstruction.engine.records import record_diagnostic
 from haplotype_reconstruction.science.assembly import orders
-from haplotype_reconstruction.science.assembly.refinement.component_workspace import component_evidence
-from haplotype_reconstruction.science.assembly.refinement.fit import SweepEngine
+from haplotype_reconstruction.science.assembly.refinement.component_workspace import (
+    coded_leaf,
+    component_evidence,
+    frozen,
+    map_hazards,
+)
 from haplotype_reconstruction.science.assembly.refinement.objective import selected_alleles
-from haplotype_reconstruction.science.assembly.refinement.parameters import ACCEPTANCE_GAIN_FLOOR
+from haplotype_reconstruction.science.assembly.refinement.parameters import (
+    ACCEPTANCE_GAIN_FLOOR,
+    DEFAULT_GENOTYPE_ERROR,
+)
 from haplotype_reconstruction.science.assembly.tail_exchange import (
     candidate_price,
     choose_exchange,
+    evidence_profile,
     exchange_tails,
     passing_candidates,
-    site_profile,
     tail_gains,
+    tail_gains_for_samples,
 )
 from haplotype_reconstruction.science.painting.parameters import PaintingParameters
 from haplotype_reconstruction.science.painting.read_pairs import ORDERED_CODES, ordered_pair_terms
+
+_SCIENCE_TAIL_GAINS = tail_gains
 
 __all__ = [
     "TailExchangeSource",
@@ -236,8 +248,6 @@ def tail_exchange_component(
     ``panels`` are the component's prepared panels (exchange rows included) with their latent identities;
     ``evidence`` is its centred scoring view; ``settings`` supplies the map and the site mask F reads.
     """
-    from .exchange import _workspace
-
     rows = np.ascontiguousarray(component.rows, np.int64)
     founders, blocks = rows.shape
     report: dict[str, Any] = dict(
@@ -246,13 +256,31 @@ def tail_exchange_component(
     )
     if founders < 2 or blocks < 2:
         return component, report, None
-    workspace = _workspace(panels, latent, evidence, settings)
-    engine = SweepEngine(workspace, None, replace(settings.config, polish=False))
-    samples = int(workspace.samples)
+    config = settings.config
+    if settings.genetic_map is None:
+        raise ValueError("founder refinement needs the contig's genetic map (map-derived switch costs)")
+    if config.genotype_error != DEFAULT_GENOTYPE_ERROR:
+        raise ValueError("the robust emission's genotype error is fixed at 0.01")
+    # Compute active sites and switch costs directly from evidence without building ComponentWorkspace,
+    # binned surrogate emissions, SweepEngine or a 4+ GiB Windows table.
+    evidence = frozen(evidence, np.float32)
+    samples = int(evidence.shape[0])
+    leaves = List(
+        [coded_leaf(panel, None if latent is None else latent[block]) for block, panel in enumerate(panels)]
+    )
+    offsets = np.ascontiguousarray([0, *np.cumsum([panel.sites for panel in panels])], np.int64)
+    kept = np.ascontiguousarray(
+        np.concatenate([np.asarray(panel.kept, np.bool_) & np.any(panel.inference >= 0, axis=0) for panel in panels]),
+        np.bool_,
+    )
+    positions = np.concatenate([np.asarray(panel.positions, np.int64) for panel in panels])
+    hazards = np.ascontiguousarray(
+        map_hazards(positions, settings.genetic_map, config.reset_rate, config.map_probability_floor),
+        np.float64,
+    )
     with team.scope(min(team.cores, samples)):
-        window = engine.window(engine.forward, founders, team)
-        active, costs = site_profile(window, samples)
-    offsets = np.ascontiguousarray(workspace.offsets, np.int64)
+        active, costs = evidence_profile(evidence, kept, hazards, founders)
+    del kept, positions, hazards
     # contig site index of every site of the component (the axis of the evidence, the scoring view and the builder)
     columns = np.concatenate([
         np.arange(int(panel.site_start), int(panel.site_start) + int(panel.sites), dtype=np.int64) for panel in panels
@@ -286,7 +314,7 @@ def tail_exchange_component(
         opponents = np.zeros((blocks, len(pairs)), np.int64)
         bypassed = 0
         with team.scope(min(team.cores, samples)):
-            alleles = selected_alleles(workspace.leaves, workspace.offsets, rows)
+            alleles = selected_alleles(leaves, offsets, rows)
             for start in range(0, samples, batch):
                 span = slice(start, min(samples, start + batch))
                 mask = np.ascontiguousarray(active[span])
@@ -299,9 +327,20 @@ def tail_exchange_component(
                 step = np.ascontiguousarray(costs[span])
                 gains = tail_gains(alleles, offsets, mask, step, terms, edges, initial, site_laws, bypass,
                                    float(weight), False)
-                # the same score without read memory; the difference is what modelling read memory contributes
-                linked = gains - tail_gains(alleles, offsets, mask, step, terms, edges, initial, site_laws, bypass,
-                                            float(weight), True)
+                # the same score without read memory; the difference is what modelling read memory contributes.
+                # Bypassed samples use one class, so their memoryless score equals gains (read-memory gain == 0).
+                if bypass.all() and tail_gains is _SCIENCE_TAIL_GAINS:
+                    linked = np.zeros_like(gains)
+                elif not bypass.any() or tail_gains is not _SCIENCE_TAIL_GAINS:
+                    linked = gains - tail_gains(alleles, offsets, mask, step, terms, edges, initial, site_laws, bypass,
+                                                float(weight), True)
+                else:
+                    linked = np.zeros_like(gains)
+                    non_bypassed = np.flatnonzero(~bypass).astype(np.int64)
+                    linked[non_bypassed] = gains[non_bypassed] - tail_gains_for_samples(
+                        alleles, offsets, mask, step, terms, edges, initial, site_laws, bypass,
+                        float(weight), True, non_bypassed,
+                    )
                 total += gains.sum(axis=0)
                 np.maximum(strongest, gains.max(axis=0), out=strongest)
                 memory += linked.sum(axis=0)
@@ -309,25 +348,38 @@ def tail_exchange_component(
                 supporters += np.count_nonzero(gains > 0.0, axis=0)
                 opponents += np.count_nonzero(gains < 0.0, axis=0)
                 bypassed += int(bypass.sum())
-                del parts, terms, edges, gains, linked
+                del parts, terms, edges, initial, site_laws, bypass, mask, step, gains, linked
                 read.release_working()
         report["passes"] += 1
         report["bypassed_samples"] = bypassed
         eligible = np.broadcast_to(eligible_cuts[:, None], total.shape)
         offered = np.where(eligible, total, -np.inf)
-        choice = choose_exchange(offered, strongest, quantum, memory, memory_strongest, price)
+        passing = passing_candidates(offered, strongest, quantum, memory, memory_strongest, price)
+        scale = float(np.max(total[passing])) if passing.any() else 0.0
+        tie_q = ties.quantum("refine_F", scale)
+        choice = choose_exchange(
+            offered, strongest, quantum, memory, memory_strongest, price,
+            rows=rows, pairs=pairs, tie_quantum=tie_q,
+        )
         if choice is None:
             report["remaining"] = _remaining(total, strongest, memory, memory_strongest, pairs, quantum, price)
             break
         cut, pair, gain, rest = choice
         a, b = (int(x) for x in pairs[pair])
-        # Where the two rows hold the same prepared row on the block before the cut, the cut one block earlier is
-        # the same panel (equal score up to rounding): commit the earliest cut of the contiguous run of such cuts
-        # that also pass the whole rule, and record the scored cut beside it.
+        # Where the two rows hold the same prepared row on adjacent blocks around the cut, every cut across that
+        # contiguous shared-row run is the same panel (equal score up to rounding): walk symmetrically to both
+        # ends [left_cut, right_cut] of the passing run and commit the midpoint minimizing abs(2 * m - blocks).
         scored = cut
-        passing = passing_candidates(offered, strongest, quantum, memory, memory_strongest, price)
-        while cut > 1 and rows[a, cut - 1] == rows[b, cut - 1] and passing[cut - 1, pair]:
-            cut -= 1
+        left_cut = cut
+        while left_cut > 1 and rows[a, left_cut - 1] == rows[b, left_cut - 1] and passing[left_cut - 1, pair]:
+            left_cut -= 1
+        right_cut = cut
+        while right_cut + 1 < blocks and rows[a, right_cut] == rows[b, right_cut] and passing[right_cut + 1, pair]:
+            right_cut += 1
+        if left_cut < right_cut:
+            mid_sum = left_cut + right_cut
+            mid_cands = (mid_sum // 2,) if mid_sum % 2 == 0 else (mid_sum // 2, mid_sum // 2 + 1)
+            cut = min(mid_cands, key=lambda m: (abs(2 * m - blocks), m))
         report["commitments"].append(dict(
             block=int(cut), scored_block=int(scored), bp=int(np.asarray(panels[cut].positions)[0]), rows=[a, b],
             gain=gain, gain_without_strongest=rest, memory_gain=float(memory[scored, pair]),
@@ -337,6 +389,7 @@ def tail_exchange_component(
         ))
         rows = exchange_tails(rows, cut, a, b)
         origin = exchange_tails(origin, cut, a, b)
+    held.clear()
     wall, cpu = perf_counter() - wall, process_time() - cpu
     record_diagnostic(
         f"tail exchange, component {number} (K = {founders}, {blocks} blocks, {sites} sites, {samples} samples, "

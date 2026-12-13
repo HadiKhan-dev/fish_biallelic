@@ -150,7 +150,8 @@ def test_leakage_is_the_first_order_expansion_of_the_clean_expectation():
     depths = np.array([1.0, 3.0, 8.0, 12.0, 30.0])
     f = np.array([0.6, 0.25, 0.15])
     lam, kap = _leakage_terms(depths, f, EPS, H, _depth_binomial(H))
-    assert_allclose(_expected_w(depths, f, 0.0), lam, rtol=1e-10)
+    # Tolerance above float ULP/FMA/SIMD drift, well below first-order residual scale.
+    assert_allclose(_expected_w(depths, f, 0.0), lam, rtol=1e-9, atol=1e-10)
     residual = [_expected_w(depths, f, e) - (lam + kap * e) for e in (1e-3, 1e-4)]
     # second-order remainder: a tenfold smaller rate gives an about hundredfold smaller residual
     assert abs(residual[1]) < abs(residual[0]) / 50

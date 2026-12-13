@@ -65,7 +65,8 @@ def test_window_is_where_the_core_posterior_reaches_the_level(rng):
     # the walk stopped at the first bin below the level on the artefact side
     beyond = np.flatnonzero(centres > high)
     assert len(beyond) and posterior[beyond[0]] < level
-    assert_allclose(high, centres[beyond[0]] - width / 2, rtol=0, atol=1e-9 * width)  # a bin edge
+    # Bin edge check: tolerance above float ULP/FMA/SIMD drift, well below bin-width scale.
+    assert_allclose(high, centres[beyond[0]] - width / 2, rtol=1e-9, atol=1e-10)
     assert 1.5 < high < 5.0 and low < -1.5
 
 

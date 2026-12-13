@@ -41,7 +41,7 @@ PRODUCTS = dict(
 DIVISOR_FOLD_CORES = 8
 
 
-def _fit(root, contig, resolved, maps, cores, function, *, allele_misread=0.0, reference_background=False, **options):
+def _fit(root, contig, resolved, maps, cores, function, *, allele_misread=0.0, **options):
     """Return a fit's value and elapsed seconds on the final assembly and evidence windows (the scalar emissions:
     the divisor grid runs only without the read state, and the reference folds predict held-out genotypes).
 
@@ -63,8 +63,6 @@ def _fit(root, contig, resolved, maps, cores, function, *, allele_misread=0.0, r
     file = store.contig(contig)
     panels = materialise_released(assembled.components, assembled.prepared)
     with read_evidence(file, ev.identity) as source:
-        if reference_background:
-            source = replace(source, loo_frequencies=records.reference_law(store, manifest, contig, source.loo_frequencies))
         # All fold passes reuse one compact resident evidence view.
         likelihoods = evidence_records.load_likelihoods(file, expected_identity=ev.identity)
         observed = evidence_records.load_observed(file, expected_identity=ev.identity, likelihoods=likelihoods)

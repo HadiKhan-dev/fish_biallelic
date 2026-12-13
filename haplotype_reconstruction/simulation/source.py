@@ -461,8 +461,18 @@ def contig_result(
 ) -> tuple[ContigReads, ContigTruth]:
     """Reads (counts int[N, L, 2] in the observed row order, frozen as int32) and unchanged truth of one contig."""
     if task.artefacts.enabled:
+        if inputs.structure is not None:
+            p0 = inputs.structure.present[:, 0, :]
+            p1 = inputs.structure.present[:, 1, :]
+            ploidy = (p0.astype(np.int8) + p1.astype(np.int8)).astype(np.int8, copy=False)
+            dosage = (
+                np.where(p0, inputs.hap0, np.int8(0)) + np.where(p1, inputs.hap1, np.int8(0))
+            ).astype(np.int8, copy=False)
+        else:
+            ploidy = None
+            dosage = (inputs.hap0 + inputs.hap1).astype(np.int8, copy=False)
         transformed = apply_artefacts(
-            inputs.hap0 + inputs.hap1,
+            dosage,
             np.asarray(counts, np.int32),
             task.positions,
             task.generating_seed,
@@ -471,6 +481,7 @@ def contig_result(
             task.artefacts,
             heterozygote_alt_probability=task.read_model.heterozygote_alt_probability,
             library_factor=inputs.error_factor,
+            ploidy=ploidy,
         )
     else:
         transformed = ArtefactResult(counts, None, None)

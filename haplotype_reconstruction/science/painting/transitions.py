@@ -20,8 +20,6 @@ continuity's gain screen, pedigree's source chain and the family phase use it.
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 
 from ...contracts.painting import PaintingTransitions
@@ -59,16 +57,6 @@ def track_transition(reset: np.ndarray, destination: np.ndarray) -> np.ndarray:
     out[:, 0, :] = 1.0 - reset * (1.0 - destination)
     out[:, 1, :] = reset * destination
     return np.ascontiguousarray(out)
-
-
-def switch_probabilities(morgans: np.ndarray, rate: float, n_states: int) -> np.ndarray:
-    """theta per edge, the probability that a track ends on another label under a UNIFORM destination law (pi = 1 / S):
-    (S - 1) / S (1 - exp(-rate d)), at least MINIMUM_SWITCH_PROBABILITY. A diagnostic of the uniform chain."""
-    morgans = np.asarray(morgans, dtype=np.float64)
-    if n_states < 2:
-        return np.full(len(morgans), MINIMUM_SWITCH_PROBABILITY)
-    reach = (n_states - 1.0) / n_states
-    return np.maximum(MINIMUM_SWITCH_PROBABILITY, -reach * np.expm1(-float(rate) * morgans))
 
 
 def copying_transitions(

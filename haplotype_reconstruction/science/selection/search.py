@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import math
 from collections.abc import Iterator
 from dataclasses import replace
 from typing import TypedDict
@@ -57,21 +58,79 @@ __all__ = [
 ]
 
 
+def _panel_packed_key(panel: np.ndarray) -> tuple[str, tuple[int, ...], bytes]:
+    """Compact exact key of a 2-D integer panel (bit-packed when binary 0/1)."""
+    if panel.size == 0 or (int(panel.min()) >= 0 and int(panel.max()) <= 1):
+        return "b", panel.shape, np.packbits(panel.astype(np.uint8, copy=False), axis=1).tobytes()
+    return "r", panel.shape, np.ascontiguousarray(panel).tobytes()
+
+
 class _Starts:
     """Distinct (panel, frequencies) starts: the same panel bytes with frequencies equal up to
-    PROPOSAL_FREQUENCY_TIE is one start (the first one generated is kept)."""
+    PROPOSAL_FREQUENCY_TIE is one start (the first one generated is kept). Uses an exact spatial
+    grid of width 2 * PROPOSAL_FREQUENCY_TIE on the leading frequency coordinates so duplicate checks
+    stay O(1) amortized instead of O(M) per shared panel."""
+
+    _STEP = 2.0 * PROPOSAL_FREQUENCY_TIE
 
     def __init__(self):
-        self.by_panel: dict[bytes, list] = {}
+        self.by_panel: dict[tuple[str, tuple[int, ...], bytes], dict[tuple[int, ...], list[np.ndarray]]] = {}
+
+    def _bucket(self, frequencies: np.ndarray) -> tuple[int, ...] | None:
+        n = len(frequencies)
+        if n == 0:
+            return ()
+        step = self._STEP
+        f0 = float(frequencies[0])
+        if not math.isfinite(f0):
+            return None
+        b0 = math.floor(f0 / step)
+        if n == 1:
+            return (b0,)
+        f1 = float(frequencies[1])
+        if not math.isfinite(f1):
+            return None
+        return (b0, math.floor(f1 / step))
 
     def add(self, panel, frequencies) -> bool:
         """Record a start; False when an equal one was recorded before."""
         frequencies = np.asarray(frequencies, dtype=np.float64)
-        known = self.by_panel.setdefault(panel.tobytes(), [])
-        for other in known:
-            if other.shape == frequencies.shape and np.max(np.abs(other - frequencies)) <= PROPOSAL_FREQUENCY_TIE:
-                return False
-        known.append(frequencies)
+        buckets = self.by_panel.setdefault(_panel_packed_key(panel), {})
+        bucket = self._bucket(frequencies)
+        if bucket is None:
+            # Non-finite fallback: check every bucket for this panel.
+            for group in buckets.values():
+                for other in group:
+                    if other.shape == frequencies.shape and np.max(np.abs(other - frequencies)) <= PROPOSAL_FREQUENCY_TIE:
+                        return False
+            buckets.setdefault((-1, -1, -1), []).append(frequencies)
+            return True
+        if len(bucket) == 0:
+            neighbors = ((),)
+        elif len(bucket) == 1:
+            b0 = bucket[0]
+            neighbors = ((b0 - 1,), (b0,), (b0 + 1,))
+        else:
+            b0, b1 = bucket
+            neighbors = (
+                (b0 - 1, b1 - 1),
+                (b0 - 1, b1),
+                (b0 - 1, b1 + 1),
+                (b0, b1 - 1),
+                (b0, b1),
+                (b0, b1 + 1),
+                (b0 + 1, b1 - 1),
+                (b0 + 1, b1),
+                (b0 + 1, b1 + 1),
+            )
+        for nb in neighbors:
+            group = buckets.get(nb)
+            if group is None:
+                continue
+            for other in group:
+                if other.shape == frequencies.shape and np.max(np.abs(other - frequencies)) <= PROPOSAL_FREQUENCY_TIE:
+                    return False
+        buckets.setdefault(bucket, []).append(frequencies)
         return True
 
 
@@ -224,6 +283,31 @@ def merge_bounds(panel, drops, merges, prepared, buffers=None):
     return bounds, len(statistics)
 
 
+def _binary_hamming_distances(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Exact [len(a), len(b)] Hamming distance matrix without materialising a 3-D boolean array."""
+    na, length = a.shape
+    nb = b.shape[0]
+    if na == 0 or nb == 0 or length == 0:
+        return np.zeros((na, nb), dtype=np.int64)
+    out = np.empty((na, nb), dtype=np.int64)
+    if int(a.min()) >= 0 and int(a.max()) <= 1 and int(b.min()) >= 0 and int(b.max()) <= 1:
+        a_pack = np.packbits(a == 1, axis=1)
+        b_pack = np.packbits(b == 1, axis=1)
+        n_bytes = max(1, a_pack.shape[1])
+        chunk = max(1, min(na, (256 * 1024) // max(1, nb * n_bytes)))
+        for start in range(0, na, chunk):
+            stop = min(na, start + chunk)
+            out[start:stop] = np.bitwise_count(a_pack[start:stop, None, :] ^ b_pack[None, :, :]).sum(
+                axis=2, dtype=np.int64
+            )
+        return out
+    chunk = max(1, min(na, (256 * 1024) // max(1, nb * length)))
+    for start in range(0, na, chunk):
+        stop = min(na, start + chunk)
+        out[start:stop] = (a[start:stop, None, :] != b[None, :, :]).sum(axis=2)
+    return out
+
+
 def double_removal_merges(
     panel, merges, bounds, tolerance, ties: TieCounter | None = None, *, reverse: bool
 ) -> set[int]:
@@ -243,9 +327,9 @@ def double_removal_merges(
     consensus = np.asarray([origin[2] for _panel, _frequency, origin in merges], dtype=np.int64)
     pairs = np.asarray([origin[:2] for _panel, _frequency, origin in merges], dtype=np.int64)
     order = {(int(i), int(j)): m for m, (i, j) in enumerate(pairs)}
-    rows = (panel[:, None, :] != panel[None, :, :]).sum(axis=2)
+    rows = _binary_hamming_distances(panel, panel)
     np.fill_diagonal(rows, np.iinfo(np.int64).max)
-    distance = (consensus[:, None, :] != panel[None, :, :]).sum(axis=2)
+    distance = _binary_hamming_distances(consensus, panel)
 
     def representative(members):
         members = sorted(set(members))
@@ -286,6 +370,25 @@ def content_key(*arrays: np.ndarray) -> bytes:
         value = np.ascontiguousarray(array)
         digest.update(str((value.shape, value.dtype.str)).encode())
         digest.update(memoryview(value).cast("B"))
+    return digest.digest()
+
+
+def _merge_bounds_key(panel: np.ndarray, frequencies: np.ndarray, merges: list) -> bytes:
+    """Exact memo key for merge bounds: (panel, frequencies) plus the ordered merge origins,
+    consensus rows and canonical merged panels/frequencies so a 1-ULP consensus flip never
+    reuses stale or length-mismatched bounds."""
+    digest = hashlib.blake2b(digest_size=20)
+    for array in (panel, frequencies):
+        value = np.ascontiguousarray(array)
+        digest.update(str((value.shape, value.dtype.str)).encode())
+        digest.update(memoryview(value).cast("B"))
+    digest.update(f"|merges:{len(merges)}|".encode())
+    for merged_panel, merged_frequency, (i, j, consensus) in merges:
+        digest.update(f"|{int(i)},{int(j)}|".encode())
+        for array in (merged_panel, merged_frequency, consensus):
+            value = np.ascontiguousarray(array)
+            digest.update(str((value.shape, value.dtype.str)).encode())
+            digest.update(memoryview(value).cast("B"))
     return digest.digest()
 
 
@@ -622,6 +725,7 @@ def fitted_start(
             context=context,
             reverse=reverse,
             census_sink=census_sink,
+            with_posteriors=False,
         )
         memo.add_fit(memo_key, result)
     return result
@@ -725,6 +829,7 @@ def search_panel(
                 context=context,
                 reverse=reverse,
                 census_sink=census_sink,
+                with_posteriors=False,
             )
             work["fit_calls"] += 1
             memo.add_fit(memo_key, result)
@@ -838,9 +943,9 @@ def search_panel(
             if kind == "drop":
                 drops[origin] = (panel, frequency)
         if merges:
-            # The drop and merge lists, hence the bounds, are functions of the fit's (panel,
-            # frequencies) and the block data only.
-            bounds_key = content_key(fit.panel, fit.frequencies)
+            # Key merge bounds by (panel, frequencies) AND the canonical merge list so a 1-ULP
+            # consensus flip between fresh and completed posteriors cannot reuse mismatched bounds.
+            bounds_key = _merge_bounds_key(fit.panel, fit.frequencies, merges)
             bounds = memo.bounds.get(bounds_key)
             if bounds is None:
                 bounds, passes = merge_bounds(fit.panel, drops, merges, prepared, buffers)

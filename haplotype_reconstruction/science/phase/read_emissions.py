@@ -9,6 +9,7 @@ from numba import prange, types
 
 from ...core.kernels import bounded_team, kernel
 from ..painting.api import apply_bin
+from .parameters import IMPOSSIBLE_LOG_WEIGHT
 
 _F2 = types.float64[:, ::1]
 _F3 = types.float64[:, :, ::1]
@@ -32,10 +33,11 @@ def _predict_pairs(emissions, matrices, log_scale, initial, perm, active, first,
             # Their conjugate action has the same mass, so score the canonical order once.
             apply_bin(matrices, sample, pair, b, False, perm, incoming, moved, work, False)
             mass = moved.sum()
-            score = -np.inf
+            score = IMPOSSIBLE_LOG_WEIGHT
             if mass > 0.0:
                 # The chain scale contains the D5P correction, including the matrix's gauge.
-                score = emissions[sample, x, y, b] + (log_scale[sample, pair, b] + math.log(mass))
+                candidate = emissions[sample, x, y, b] + (log_scale[sample, pair, b] + math.log(mass))
+                score = IMPOSSIBLE_LOG_WEIGHT if candidate <= IMPOSSIBLE_LOG_WEIGHT else candidate
                 incoming[:] = moved / mass
             # As in D5P, keep the incoming law if the action has no mass to normalize.
             emissions[sample, x, y, b] = score

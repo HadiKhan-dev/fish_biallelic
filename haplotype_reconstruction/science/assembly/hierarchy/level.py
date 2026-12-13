@@ -104,7 +104,7 @@ def plan_level(
             if components[first].start <= family["start"] and family["stop"] <= components[end - 1].stop
         ]
         branches, combinations = joint_choices(choices[first:end])
-        if end - first >= 2 and len(samples):
+        if end - first >= 2 and len(samples) >= max(1, int(min_informative)):
             task = _task(index, split.components[first:end], prepared, samples, settings)
             if source:
                 task = replace(
@@ -131,7 +131,7 @@ def plan_level(
                         task,
                         branches=relative,
                         branch_sources=tuple(source),
-                        common_mask_lost=int(nominal_mask.sum()) - len(samples),
+                        common_mask_lost=max(0, int(nominal_mask.sum()) - len(samples)),
                     )
                 else:
                     task = replace(task, overflow=True)

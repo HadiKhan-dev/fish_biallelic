@@ -8,8 +8,8 @@ e_s(x, x if p == r else p) otherwise; ONE shared row-level copying-model mosaic 
 per-carrier mean emissions E_null[x, f] / N_f with assembly's own genetic-map switch cost c(rho_f, K_a); residual
 non-dropout sequence evidence G_free = sum_{f: N_f > 0} [E_r[f] - E_null[z_f, f]]; and the shared mosaic's own
 genetic-map switch cost sw1 = sum_{switches j of z} c(rho_j, K_a). Against an unrefitted subset (joins and the
-refinement self-gate), r is a founder iff G_free > C_K. Against a refit smaller panel Y in refinement, positive
-residuals are summed across absent rows and sw1 (or intermediate L1 preservation) applies only on re-linked refits
+refinement self-gate), r is a founder iff G_free > C_K. Against a refit smaller panel Y in refinement, signed
+residuals are summed across absent rows and mean(sw1) (or intermediate L1 preservation) applies only on re-linked refits
 (len(absent) >= 2) whose larger panel passes bound_skips.
 
 Plumbing: every count decision asks the gate with its kind, the larger panel's rows, its extra row, its path-code
@@ -828,9 +828,9 @@ def test_carrier_evidence_with_switches_tracks_mosaic_switches_and_is_ref_alt_sy
 
 
 def test_refinement_gate_panel_sum_switch_cost_and_intermediate_l1_self_gate():
-    """_gate_admits aggregates positive residuals across absent rows, restores mosaic switch cost only on re-linked
-    refits (len(absent) >= 2) whose larger panel passes bound_skips, and preserves intermediate L1 panels whose rows
-    all clear bound_skips."""
+    """_gate_admits aggregates signed residuals across all absent rows, restores dimensionally normalized mean mosaic
+    switch cost only on re-linked refits (len(absent) >= 2) whose larger panel passes bound_skips, and preserves
+    intermediate L1 panels whose rows all clear bound_skips."""
 
     class StubGate:
         def __init__(self, g_free, g_exact, self_ok):
@@ -856,18 +856,23 @@ def test_refinement_gate_panel_sum_switch_cost_and_intermediate_l1_self_gate():
     relinked = np.array([[0, 0], [1, 2], [2, 3]], dtype=np.int64)  # absent: (1, 2, 3)
     unrelinked = np.array([[0, 0], [1, 1], [2, 2]], dtype=np.int64)  # absent: (3,)
 
-    # 1. Musical-chairs fragmentation: no single absent row > 100, but sum_pos(G_free) = 110 > 100 (negative clamped).
-    g1 = StubGate({1: 60.0, 2: 50.0, 3: -40.0}, {1: 60.0, 2: 50.0, 3: -40.0}, self_ok=False)
+    # 1a. Musical-chairs fragmentation: no single absent row > 100, signed sum(G_free) = 110 > 100.
+    g1 = StubGate({1: 60.0, 2: 50.0, 3: 0.0}, {1: 60.0, 2: 50.0, 3: 0.0}, self_ok=False)
     assert _gate_admits(g1, larger, 3, 100.0, relinked) == (True, (1, 2, 3))
     assert g1.bound_calls == 0
 
-    # 2. High-switch chimeric refit: sum_pos(G_free) = 30 <= 100, sum_pos(G_free + sw1) = 130 > 100.
-    # Admitted iff bound_skips passes; a panel with a recombinant row (self_ok=False) is rejected.
-    g2_true = StubGate({1: 20.0, 2: 10.0, 3: -50.0}, {1: 70.0, 2: 60.0, 3: -10.0}, self_ok=True)
+    # 1b. Signed accumulation (B-051): a negative dropout-shadow row is NOT clamped or hidden by an earlier row > thr.
+    g1_neg = StubGate({1: 120.0, 2: 10.0, 3: -40.0}, {1: 120.0, 2: 10.0, 3: -40.0}, self_ok=True)
+    assert _gate_admits(g1_neg, larger, 3, 100.0, relinked) == (False, (1, 2, 3))
+    assert g1_neg.bound_calls == 0
+
+    # 2. High-switch chimeric refit: signed total_g = 30 <= 100, mean_sw1 = (90 + 90 + 60) / 3 = 80,
+    # total_g + mean_sw1 = 110 > 100. Admitted iff bound_skips passes; a recombinant row (self_ok=False) is rejected.
+    g2_true = StubGate({1: 20.0, 2: 10.0, 3: 0.0}, {1: 110.0, 2: 100.0, 3: 60.0}, self_ok=True)
     assert _gate_admits(g2_true, larger, 3, 100.0, relinked) == (True, (1, 2, 3))
     assert g2_true.bound_calls == 1
 
-    g2_rec = StubGate({1: 20.0, 2: 10.0, 3: -50.0}, {1: 70.0, 2: 60.0, 3: -10.0}, self_ok=False)
+    g2_rec = StubGate({1: 20.0, 2: 10.0, 3: 0.0}, {1: 110.0, 2: 100.0, 3: 60.0}, self_ok=False)
     assert _gate_admits(g2_rec, larger, 3, 100.0, relinked) == (False, (1, 2, 3))
     assert g2_rec.bound_calls == 1
 
@@ -883,6 +888,19 @@ def test_refinement_gate_panel_sum_switch_cost_and_intermediate_l1_self_gate():
     assert _gate_admits(g4_true, larger, 3, 100.0, relinked, preserve_self_gate=True) == (True, (1, 2, 3))
     g4_false = StubGate({1: 0.0, 2: 0.0, 3: 0.0}, {1: 10.0, 2: 10.0, 3: 0.0}, self_ok=False)
     assert _gate_admits(g4_false, larger, 3, 100.0, relinked, preserve_self_gate=True) == (False, (1, 2, 3))
+
+    # 5. Large-K dimensional normalization (B-051): K=20 with 15 re-linked absent rows each having G_free=0, sw1=12
+    # against single-founder C_K=100 -> mean_sw1 = 12 <= 100 (must NOT inflate to 15 * 12 = 180 > 100).
+    k20_larger = np.column_stack([np.arange(20, dtype=np.int64), np.arange(20, dtype=np.int64)])
+    # Keep rows 0..4 unchanged and cyclically re-link 14 rows across 5..19 -> all 15 rows 5..19 are absent.
+    k20_relinked = np.vstack([
+        k20_larger[:5],
+        np.column_stack([np.arange(5, 19, dtype=np.int64), np.arange(6, 20, dtype=np.int64)]),
+    ])
+    absent_15 = tuple(range(5, 20))
+    g5 = StubGate({r: 0.0 for r in absent_15}, {r: 12.0 for r in absent_15}, self_ok=True)
+    assert _gate_admits(g5, k20_larger, 19, 100.0, k20_relinked, preserve_self_gate=False) == (False, absent_15)
+    assert g5.bound_calls == 0
 
 
 def test_mosaic_edge_cases_and_monotonic_working_bytes():
@@ -1149,8 +1167,8 @@ def test_z_seq_lexicographic_tie_break_is_mirror_and_row_order_invariant():
         FLOOR,
         4,
     )
-    assert abs(float(g_fwd[0] - g_rev[0])) < 1e-10
-    assert abs(float(sw_fwd[0] - sw_rev[0])) < 1e-10
+    assert_allclose(g_fwd[0], g_rev[0], rtol=RTOL, atol=ATOL)
+    assert_allclose(sw_fwd[0], sw_rev[0], rtol=RTOL, atol=ATOL)
 
     # 2. Exact row-order permutation invariance (both exclude=True and explicit permuted alternative).
     alt_orig = coded[:founders].copy()
@@ -1162,8 +1180,8 @@ def test_z_seq_lexicographic_tie_break_is_mirror_and_row_order_invariant():
         g_alt2, sw_alt2 = mosaic_evidence_components(
             ev, cols, kept, partial, hazards, coded, tested, alt_perm, False, FLOOR, 4
         )
-        assert abs(float(g_alt1[0] - g_alt2[0])) < 1e-10
-        assert abs(float(sw_alt1[0] - sw_alt2[0])) < 1e-10
+        assert_allclose(g_alt1[0], g_alt2[0], rtol=RTOL, atol=ATOL)
+        assert_allclose(sw_alt1[0], sw_alt2[0], rtol=RTOL, atol=ATOL)
 
 
 def test_z_seq_respects_kept_mask_and_projects_switches_onto_covered_sites():

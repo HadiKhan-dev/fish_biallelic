@@ -44,7 +44,7 @@ from __future__ import annotations
 from collections import namedtuple
 
 import numpy as np
-from numba import prange
+from numba import prange, types
 
 from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.core.kernels import kernel
@@ -54,14 +54,16 @@ from ..orders import _exchange_winner, _move_cmp
 from .checkpoints import read as read_checkpoint
 from .gains import (
     candidate_gains,
+    candidate_gains_indexed,
     candidate_gains_lex,
+    candidate_gains_lex_indexed,
     exchange_gains,
     exchange_pairs,
     parallel_exchanges,
     transposition,
 )
-from .guard import canonical_sites, path_switch_events, removed_events, shared_savings
-from .messages import advance, advance_lex, backward_chain, backward_chain_lex, forward_chain, forward_chain_lex
+from .guard import canonical_sites, path_switch_events, removed_events_raw, shared_savings
+from .messages import advance, advance_lex, backward_chain, backward_chain_lex, forward_boundaries, forward_boundaries_lex
 from .objective import unordered_pairs
 from .overloads import overloads_for
 from .parameters import (
@@ -170,12 +172,8 @@ INTEGER_KEYS = frozenset(ACC_KEYS) - {"fine_gain", "coarse_gain", "exchange_gain
 # Exact current backward messages on boundaries [start, end] (with counts under the guard) and the
 # normalisers of blocks [start, end); valid only when ok.
 Chain = namedtuple("Chain", ["ok", "start", "end", "values", "counts", "scales"])
-# Exact current forward messages on boundaries [start, valid] and block leaders.
-# Per-site leader arrays are empty; counts are populated only under the guard.
-Ahead = namedtuple(
-    "Ahead",
-    ["ok", "start", "valid", "values", "counts", "site_max", "site_lead", "block_max", "block_lead", "site_cnt"],
-)
+# Exact current forward messages on boundaries [start, valid]; counts are populated only under the guard.
+Ahead = namedtuple("Ahead", ["ok", "start", "valid", "values", "counts"])
 
 
 # ------------------------------------------------------------------ message caches
@@ -272,8 +270,8 @@ def _g_at(chain, x, p, frontier, haps, win, offsets, stored, stored_cnt, gperm, 
 
 @kernel(overloads=overloads_for(__name__, "_forward_to"), cache=True, nogil=True)
 def _forward_to(ahead, p, need, f, fcnt, haps, win, offsets, guarded, acc):
-    """The lookahead: current forward messages valid on boundaries [p, need] with the chain's
-    leaders, extended from what is still valid (at least AHEAD_BLOCKS blocks ahead)."""
+    """The lookahead: current forward messages valid on boundaries [p, need], extended from what is still
+    valid (at least AHEAD_BLOCKS blocks ahead)."""
     blocks = len(offsets) - 1
     if ahead.ok and ahead.valid >= need and ahead.start <= p:
         return ahead
@@ -288,26 +286,18 @@ def _forward_to(ahead, p, need, f, fcnt, haps, win, offsets, guarded, acc):
         start_c = fcnt
     stop = min(blocks, max(need, p + AHEAD_BLOCKS))
     if guarded:
-        nv, nc, nsm, nsl, nbm, nbl, nsc = forward_chain_lex(haps, win, offsets, start_v, start_c, a0, stop)
+        nv, nc = forward_boundaries_lex(haps, win, offsets, start_v, start_c, a0, stop)
     else:
-        nv, nsm, nsl, nbm, nbl = forward_chain(haps, win, offsets, start_v, a0, stop)
+        nv = forward_boundaries(haps, win, offsets, start_v, a0, stop)
         nc = ahead.counts
-        nsc = ahead.site_cnt
     acc[_A_AHEAD] += stop - a0
     if keep:
         k0, k1 = p - ahead.start, a0 - ahead.start
-        base = offsets[ahead.start]
-        s0, s1 = offsets[p] - base, offsets[a0] - base
         nv = np.concatenate((ahead.values[k0:k1], nv))
         if guarded:
             nc = np.concatenate((ahead.counts[k0:k1], nc))
-            nsc = np.concatenate((ahead.site_cnt[:, s0:s1], nsc), axis=1)
-        nsm = np.concatenate((ahead.site_max[:, s0:s1], nsm), axis=1)
-        nsl = np.concatenate((ahead.site_lead[:, s0:s1], nsl), axis=1)
-        nbm = np.concatenate((ahead.block_max[k0:k1], nbm))
-        nbl = np.concatenate((ahead.block_lead[k0:k1], nbl))
-        return Ahead(True, p, stop, nv, nc, nsm, nsl, nbm, nbl, nsc)
-    return Ahead(True, a0, stop, nv, nc, nsm, nsl, nbm, nbl, nsc)
+        return Ahead(True, p, stop, nv, nc)
+    return Ahead(True, a0, stop, nv, nc)
 
 
 @kernel(overloads=overloads_for(__name__, "_truncate_ahead"), cache=True, nogil=True)
@@ -319,11 +309,6 @@ def _truncate_ahead(ahead, x):
         min(ahead.valid, x),
         ahead.values,
         ahead.counts,
-        ahead.site_max,
-        ahead.site_lead,
-        ahead.block_max,
-        ahead.block_lead,
-        ahead.site_cnt,
     )
 
 
@@ -347,7 +332,13 @@ G_INSERTS, G_EVICTIONS, G_BAD, G_REUSED = 8, 9, 10, 11
 G_PROBES = 8
 
 
-@kernel(overloads=(), inline="always", nogil=True)
+_F64_2 = types.Array(types.float64, 2, "C", readonly=False)
+_F64_3 = types.Array(types.float64, 3, "C", readonly=False)
+_I64_1 = types.Array(types.int64, 1, "C", readonly=False)
+_U64_2 = types.Array(types.uint64, 2, "C", readonly=False)
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
 def _mix64(h, x):
     h = (h ^ x) * np.uint64(0x9E3779B97F4A7C15)
     h = h ^ (h >> np.uint64(29))
@@ -370,7 +361,7 @@ def _item_key(X, k, p1, p2, rows, r0, seed):
     return h
 
 
-@kernel(overloads=overloads_for(__name__, "_sample_digests"), cache=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "_sample_digests"), cache=True, parallel=True, nogil=True)
 def _sample_digests(fs, gs, ge, sums, out):
     """out[s]: 64-bit digest of the bits of sample s's messages at the item's ends and its backward normalisers."""
     samples, states = fs.shape
@@ -378,7 +369,7 @@ def _sample_digests(fs, gs, ge, sums, out):
     gu = gs.view(np.uint64)
     eu = ge.view(np.uint64)
     su = sums.view(np.uint64)
-    for s in range(samples):
+    for s in prange(samples):
         h = np.uint64(0x243F6A8885A308D3)
         for q in range(states):
             h = _mix64(h, fu[s, q])
@@ -387,6 +378,35 @@ def _sample_digests(fs, gs, ge, sums, out):
         for q in range(states):
             h = _mix64(h, eu[s, q])
         out[s] = _mix64(h, su[s])
+
+
+@kernel(
+    overloads=((_F64_3, _I64_1, _F64_3, _I64_1, _I64_1, _F64_2, _U64_2),),
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def _sample_digests_indexed(f_pool, f_idx, g_pool, gs_idx, ge_idx, sums, out):
+    """Batched parallel 64-bit message digests over all (item, sample) pairs via shared boundary views."""
+    n_mem = len(f_idx)
+    samples, states = f_pool.shape[1], f_pool.shape[2]
+    fu = f_pool.view(np.uint64)
+    gu = g_pool.view(np.uint64)
+    su = sums.view(np.uint64)
+    for task in prange(n_mem * samples):
+        m = task // samples
+        s = task % samples
+        fi = f_idx[m]
+        gsi = gs_idx[m]
+        gei = ge_idx[m]
+        h = np.uint64(0x243F6A8885A308D3)
+        for q in range(states):
+            h = _mix64(h, fu[fi, s, q])
+        for q in range(states):
+            h = _mix64(h, gu[gsi, s, q])
+        for q in range(states):
+            h = _mix64(h, gu[gei, s, q])
+        out[m, s] = _mix64(h, su[m, s])
 
 
 @kernel(overloads=overloads_for(__name__, "_gain_slot"), cache=True, nogil=True)
@@ -548,19 +568,46 @@ def _score_items(
             i = members[m]
             for t in range(row_offsets[m + 1] - row_offsets[m]):
                 flat[row_offsets[m] + t] = cand_rows[it_rs[i] + t]
-        f_start = np.empty((n_mem, samples, states))
+        f_idx = np.empty(n_mem, np.int64)
         for m in range(n_mem):
-            f_start[m] = ahead.values[first_block[m] - a0]
-        g_start = np.empty((n_mem, samples, states))
-        g_end = np.empty((n_mem, samples, states))
-        # Switch counts at the candidates' ends only for the lexicographic kernel.
-        count_rows = n_mem if lex else 1
-        gc_start = np.zeros((count_rows, samples if lex else 1, states if lex else 1))
-        gc_end = np.zeros((count_rows, samples if lex else 1, states if lex else 1))
+            f_idx[m] = first_block[m] - a0
+        # Deduplicate backward boundaries referenced by first_block and end_block:
+        # at a junction, ~90 candidates share only ~2-12 unique boundaries, avoiding ~335 MiB
+        # of duplicated (n_mem, S, Q) copies and redundant g[:, gperm] permutations.
+        u_bounds = np.empty(2 * n_mem, np.int64)
+        n_u = 0
+        gs_idx = np.empty(n_mem, np.int64)
+        ge_idx = np.empty(n_mem, np.int64)
         for m in range(n_mem):
+            bx = first_block[m]
+            pos = -1
+            for t in range(n_u):
+                if u_bounds[t] == bx:
+                    pos = t
+                    break
+            if pos < 0:
+                pos = n_u
+                u_bounds[n_u] = bx
+                n_u += 1
+            gs_idx[m] = pos
+        for m in range(n_mem):
+            bx = end_block[m]
+            pos = -1
+            for t in range(n_u):
+                if u_bounds[t] == bx:
+                    pos = t
+                    break
+            if pos < 0:
+                pos = n_u
+                u_bounds[n_u] = bx
+                n_u += 1
+            ge_idx[m] = pos
+        g_pool = np.empty((n_u, samples, states))
+        gc_pool = np.zeros((n_u if lex else 1, samples if lex else 1, states if lex else 1))
+        for t in range(n_u):
             g, gc, chain = _g_at(
                 chain,
-                first_block[m],
+                u_bounds[t],
                 p,
                 frontier,
                 haps,
@@ -573,21 +620,22 @@ def _score_items(
                 guarded,
                 acc,
             )
-            g_start[m] = g
+            g_pool[t] = g
             if lex:
-                gc_start[m] = gc
-        for m in range(n_mem):
-            g, gc, chain = _g_at(
-                chain, end_block[m], p, frontier, haps, win, offsets, stored, stored_cnt, gperm, permuted, guarded, acc
-            )
-            g_end[m] = g
-            if lex:
-                gc_end[m] = gc
-        # Backward normalisers of each candidate's blocks: from the chain left of the frontier,
-        # the stored ones from it on (added in block order).
+                gc_pool[t] = gc
+        # Backward normalisers of each candidate's blocks: deduplicated by (first_block, end_block),
+        # added in exact block order.
         sums = np.zeros((n_mem, samples))
         for m in range(n_mem):
             lo_b, x = first_block[m], end_block[m]
+            reused_sum = -1
+            for prev_m in range(m):
+                if first_block[prev_m] == lo_b and end_block[prev_m] == x:
+                    reused_sum = prev_m
+                    break
+            if reused_sum >= 0:
+                sums[m] = sums[reused_sum]
+                continue
             if lo_b < min(x, frontier):
                 chain = _ensure_chain(chain, frontier, p, haps, win, offsets, stored, stored_cnt, gperm, guarded, acc)
                 hi_b = min(x, frontier)
@@ -599,25 +647,23 @@ def _score_items(
                 for s in range(samples):
                     sums[m, s] += stored_scale[r, s]
         if lex:
-            fc_start = np.empty((n_mem, samples, states))
-            for m in range(n_mem):
-                fc_start[m] = ahead.counts[first_block[m] - a0]
-            member_gains, member_switches = candidate_gains_lex(
+            member_gains, member_switches = candidate_gains_lex_indexed(
                 haps,
                 leaves,
                 win,
                 offsets,
-                f_start,
-                fc_start,
-                g_start,
-                gc_start,
+                ahead.values,
+                ahead.counts,
+                f_idx,
+                g_pool,
+                gc_pool,
+                gs_idx,
+                ge_idx,
                 focal,
                 first_block,
                 end_block,
                 flat,
                 row_offsets,
-                g_end,
-                gc_end,
                 sums,
             )
             for m in range(n_mem):
@@ -645,11 +691,11 @@ def _score_items(
                 hit = np.zeros(n_mem, np.bool_)
                 dig = np.empty((n_mem, samples), np.uint64)
                 cached = np.empty((n_mem, samples))
+                _sample_digests_indexed(ahead.values, f_idx, g_pool, gs_idx, ge_idx, sums, dig)
                 for m in range(n_mem):
                     i = members[m]
                     k1 = _item_key(X, it_k[i], it_p1[i], it_p2[i], cand_rows, it_rs[i], np.uint64(0x6A09E667F3BCC908))
                     k2 = _item_key(X, it_k[i], it_p1[i], it_p2[i], cand_rows, it_rs[i], np.uint64(0xBB67AE8584CAA73B))
-                    _sample_digests(f_start[m], g_start[m], g_end[m], sums[m], dig[m])
                     j, found = _gain_slot(gkeys, gcheck, gstamp, k1, k2)
                     slot[m] = j
                     gstat[G_LOOKUPS] += 1
@@ -678,19 +724,21 @@ def _score_items(
                     if j >= 0:
                         gstamp[j] = -1
                 if n_hit == 0 or verify:
-                    member_gains = candidate_gains(
+                    member_gains = candidate_gains_indexed(
                         haps,
                         leaves,
                         win,
                         offsets,
-                        f_start,
-                        g_start,
+                        ahead.values,
+                        f_idx,
+                        g_pool,
+                        gs_idx,
+                        ge_idx,
                         focal,
                         first_block,
                         end_block,
                         flat,
                         row_offsets,
-                        g_end,
                         sums,
                     )
                     if verify:
@@ -710,9 +758,9 @@ def _score_items(
                             if not hit[m]:
                                 sub[t] = m
                                 t += 1
-                        sub_f = np.empty((n_miss, samples, states))
-                        sub_g = np.empty((n_miss, samples, states))
-                        sub_e = np.empty((n_miss, samples, states))
+                        sub_f_idx = np.empty(n_miss, np.int64)
+                        sub_gs_idx = np.empty(n_miss, np.int64)
+                        sub_ge_idx = np.empty(n_miss, np.int64)
                         sub_sums = np.empty((n_miss, samples))
                         sub_focal = np.empty(n_miss, np.int64)
                         sub_first = np.empty(n_miss, np.int64)
@@ -720,9 +768,9 @@ def _score_items(
                         sub_offsets = np.zeros(n_miss + 1, np.int64)
                         for t in range(n_miss):
                             m = sub[t]
-                            sub_f[t] = f_start[m]
-                            sub_g[t] = g_start[m]
-                            sub_e[t] = g_end[m]
+                            sub_f_idx[t] = f_idx[m]
+                            sub_gs_idx[t] = gs_idx[m]
+                            sub_ge_idx[t] = ge_idx[m]
                             sub_sums[t] = sums[m]
                             sub_focal[t] = focal[m]
                             sub_first[t] = first_block[m]
@@ -733,19 +781,21 @@ def _score_items(
                             m = sub[t]
                             for r in range(row_offsets[m + 1] - row_offsets[m]):
                                 sub_flat[sub_offsets[t] + r] = flat[row_offsets[m] + r]
-                        sub_gains = candidate_gains(
+                        sub_gains = candidate_gains_indexed(
                             haps,
                             leaves,
                             win,
                             offsets,
-                            sub_f,
-                            sub_g,
+                            ahead.values,
+                            sub_f_idx,
+                            g_pool,
+                            sub_gs_idx,
+                            sub_ge_idx,
                             sub_focal,
                             sub_first,
                             sub_end,
                             sub_flat,
                             sub_offsets,
-                            sub_e,
                             sub_sums,
                         )
                         for t in range(n_miss):
@@ -758,19 +808,21 @@ def _score_items(
                         gdig[j] = dig[m]
                         gstamp[j] = stamp
             else:
-                member_gains = candidate_gains(
+                member_gains = candidate_gains_indexed(
                     haps,
                     leaves,
                     win,
                     offsets,
-                    f_start,
-                    g_start,
+                    ahead.values,
+                    f_idx,
+                    g_pool,
+                    gs_idx,
+                    ge_idx,
                     focal,
                     first_block,
                     end_block,
                     flat,
                     row_offsets,
-                    g_end,
                     sums,
                 )
             for m in range(n_mem):
@@ -881,7 +933,7 @@ def _uncredited_switches(
                 new_c = canonical_sites(
                     new[4][i], new[3][i], s_i, haps, leaves, win, offsets, first, second, k, p1, p2, rows, offsets[lo]
                 )
-                gone, gone_costs = removed_events(old_c, len(old_c), new_c, len(new_c), old[5][i])
+                gone, gone_costs = removed_events_raw(old_c, old[4][i], len(old_c), new_c, len(new_c), old[5][i])
                 if len(gone):
                     rem_sample[n_rem] = affected[i]
                     rem_events = np.concatenate((rem_events, gone))
@@ -1471,7 +1523,7 @@ def accept_pass(
         start_fwd = start_fcnt = None
     stored.clear()
     with budget.scope(sample_threads(stored.shape[1], budget)):
-        stored = stored.source()
+        stored = stored.source(private_view=True)
         samples, states = stored[0].shape[1], stored[0].shape[2]
         haps = orientation.haps(X)
     cands = candidate_arrays(props, blocks)
@@ -1497,11 +1549,6 @@ def accept_pass(
         -1,
         np.zeros((1, 1, 1)),
         count3,
-        np.zeros((1, 0)),
-        np.zeros((1, 0), np.int32),
-        np.zeros((1, 1)),
-        np.zeros((1, 1), np.int32),
-        np.zeros((1, 0)),
     )
     chain = Chain(False, 0, 0, np.zeros((1, 1, 1)), count3, np.zeros((1, 1)))
     pristine = start_fwd is not None

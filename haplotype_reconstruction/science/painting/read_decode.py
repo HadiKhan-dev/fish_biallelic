@@ -75,32 +75,22 @@ class ReadEmissions:
     # returning its (read, read_log), built only when the reference decode asks (at_label)
     label: Callable[[], tuple] | None = None
     bypass: np.ndarray | None = None  # bool[N], rows supported on class zero alone by design
-    # the leave-one-site-out inputs of painting.held_out at a strength ("path", "confidence", "label"): a callable
-    # returning (tape, tempering weights float64[N, B], mixed genotype likelihoods float64[N, L, 3], candidate cells
-    # bool[N, L]); None when the builder supplies none. ``strength`` names these emissions' strength.
-    held_out_at: Callable[[str], tuple] | None = None
-    strength: str = "path"
 
     def with_raw(self, scaled_raw: np.ndarray) -> ReadEmissions:
         """Replace only the scalar label emissions."""
         return replace(self, raw=scaled_raw)
 
-    def _at_strength(self, scaled_raw, build, strength):
+    def _at_strength(self, scaled_raw, build):
         if build is None:
-            return replace(self.path_only(), raw=scaled_raw, strength=strength)
+            return replace(self.path_only(), raw=scaled_raw)
         read, read_log = build()
-        return ReadEmissions(scaled_raw, read, read_log, self.initial, self.minor, bypass=self.bypass,
-                             held_out_at=self.held_out_at, strength=strength)
+        return ReadEmissions(scaled_raw, read, read_log, self.initial, self.minor, bypass=self.bypass)
 
     def at_confidence(self, scaled_raw):
-        return self._at_strength(scaled_raw, self.confidence, "confidence")
+        return self._at_strength(scaled_raw, self.confidence)
 
     def at_label(self, scaled_raw):
-        return self._at_strength(scaled_raw, self.label, "label")
-
-    def held_out_inputs(self):
-        """painting.held_out's inputs at these emissions' strength, or None."""
-        return None if self.held_out_at is None else self.held_out_at(self.strength)
+        return self._at_strength(scaled_raw, self.label)
 
     def path_only(self):
         """Drop deferred strengths when holding the batch for repeated copying fits."""
@@ -117,7 +107,7 @@ class ReadEmissions:
             for array in (self.raw, self.read, self.read_log, self.initial)
         )
         bypass = None if self.bypass is None else np.empty(samples, dtype=np.bool_)
-        return ReadEmissions(raw, read, read_log, initial, self.minor, bypass=bypass, strength=self.strength)
+        return ReadEmissions(raw, read, read_log, initial, self.minor, bypass=bypass)
 
     def copy_fit_slice(self, batch, start, stop):
         """Fill a range of the fit buffer and return its view."""
@@ -128,7 +118,7 @@ class ReadEmissions:
         bypass = None if self.bypass is None else self.bypass[rows]
         if bypass is not None:
             bypass[:] = batch.bypass
-        return ReadEmissions(raw, read, log, initial, self.minor, bypass=bypass, strength=batch.strength)
+        return ReadEmissions(raw, read, log, initial, self.minor, bypass=bypass)
 
     def chain_inputs(self):
         """(read matrices, log scales, entry class law, the class permutation exchanging the homologues): the foreign
@@ -217,42 +207,14 @@ def decode_candidates(emissions: ReadEmissions, model, capable, local_keys, name
 
 
 def release_posteriors(emissions: ReadEmissions, model, capable, paths, other_paths, public_ids, local_keys, *,
-                       errors: bool = False, genotypes=None, pairs: int = 0, held_out=None):
-    """fidelity.release_posteriors from the read-state forward-backward. ``held_out``: None, or (named bool[S] the
-    singleton anchored classes, tau, emission log floor): the same pass then also returns the leave-one-site-out
-    carriers of every sample and selected site last (painting.held_out: first, second, route, mass)."""
+                       errors: bool = False, genotypes=None, pairs: int = 0):
+    """fidelity.release_posteriors from the read-state forward-backward."""
     tracks = track_states(capable)
-    inputs = None if held_out is None else emissions.held_out_inputs()
-    if held_out is not None and inputs is None:
-        raise ValueError("held-out carriers need the read-state builder's held-out inputs")
-    if inputs is None:
-        *_, masses = chain_statistics(
-            emissions, tracks, capable, model.transition, model.fidelity, model.share,
-            np.ones(emissions.raw.shape[0], dtype=np.bool_), model.destination, want_masses=True,
-            label_masses=bool(errors), emission_masses=genotypes is not None, need_stats=False,
-        )
-    else:
-        from .held_out import held_out_read_kernel
-
-        named, tau, log_floor = held_out[:3]
-        complete = bool(held_out[3]) if len(held_out) > 3 else False
-        tape, weight, mixed, candidate = inputs
-        starts, stops, first, second, codes, alt, transition, _, bypass, factors = tape
-        capable_c = np.ascontiguousarray(capable, dtype=np.int64)
-        unordered, swap = _maps(tracks, len(capable_c))
-        read, logs, entry, perm = emissions.chain_inputs()
-        masses, *found = held_out_read_kernel(
-            np.ascontiguousarray(structured_emissions(emissions.raw, tracks)), read, logs, unordered, swap, perm,
-            entry, tracks.labels, tracks.fidelity, tracks.error_of, capable_c,
-            initial_log(tracks, capable_c, model.share, model.destination),
-            np.require(model.transition, dtype=np.float64, requirements=("C", "W")),
-            np.require(model.fidelity, dtype=np.float64, requirements=("C", "W")), float(model.share),
-            np.ones(emissions.raw.shape[0], dtype=np.bool_), True, genotypes is not None, bool(errors),
-            starts, stops, first, second, codes, alt, transition, factors, bypass,
-            np.ascontiguousarray(weight, dtype=np.float64), np.ascontiguousarray(mixed, dtype=np.float64),
-            np.ascontiguousarray(candidate, dtype=np.bool_), np.ascontiguousarray(named, dtype=np.bool_),
-            float(tau), float(log_floor), complete,
-        )
+    *_, masses = chain_statistics(
+        emissions, tracks, capable, model.transition, model.fidelity, model.share,
+        np.ones(emissions.raw.shape[0], dtype=np.bool_), model.destination, want_masses=True,
+        label_masses=bool(errors), emission_masses=genotypes is not None, need_stats=False,
+    )
     width = len(capable) * len(capable)
     faithful = np.ascontiguousarray(masses[:, :width])
     qf, qaf = masses_from_pairs(
@@ -277,6 +239,4 @@ def release_posteriors(emissions: ReadEmissions, model, capable, paths, other_pa
         # The redraw law's dosages from the emission-label pair masses.
         emitted = masses[:, (1 + int(errors)) * width:]
         out += (dosage_laws(emitted, *genotypes),)
-    if held_out is not None:
-        out += (tuple(found),)
     return out

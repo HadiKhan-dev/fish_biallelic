@@ -14,6 +14,7 @@ import numpy as np
 
 from ..contracts.roles import record_field
 from ..contracts.source import ContigReads
+from ..core.concurrency import live_threads
 from ..core.digest import array_digest, jsonable
 from ..core.errors import InputError
 from ..results.truth import (
@@ -24,6 +25,58 @@ from ..results.truth import (
     write_truth,
 )
 from .export.vcf import FILEFORMAT, RecordWriter, build_index, contig_line
+
+_AD_LIMIT = 128
+_AD_CHUNK_SITES = 4096
+_AD_TABLE: list[str] | None = None
+
+
+def _ad_table() -> list[str]:
+    """Cached 'ref,alt' string lookup table for small nonnegative read counts (< _AD_LIMIT)."""
+    global _AD_TABLE
+    if _AD_TABLE is None:
+        _AD_TABLE = [f"{r},{a}" for r in range(_AD_LIMIT) for a in range(_AD_LIMIT)]
+    return _AD_TABLE
+
+
+def _write_ad_records(handle, contig: str, positions: np.ndarray, counts: np.ndarray) -> None:
+    """Write AD VCF text records for one contig in vectorized chunks without per-cell Python formatting."""
+    table = _ad_table()
+    getter = table.__getitem__
+    join = "\t".join
+    prefix = f"{contig}\t"
+    mid = "\t.\tA\tC\t.\tPASS\t.\tAD\t"
+    n_sites = len(positions)
+    for start in range(0, n_sites, _AD_CHUNK_SITES):
+        stop = min(n_sites, start + _AD_CHUNK_SITES)
+        ref = counts[:, start:stop, 0].T  # (M, N)
+        alt = counts[:, start:stop, 1].T  # (M, N)
+        pos_list = positions[start:stop].tolist()
+        big_rows = np.any((ref >= _AD_LIMIT) | (alt >= _AD_LIMIT), axis=1)
+        if not np.any(big_rows):
+            codes = (ref.astype(np.int64) * _AD_LIMIT + alt).tolist()
+            handle.writelines(
+                f"{prefix}{pos}{mid}{join(map(getter, row))}\n"
+                for pos, row in zip(pos_list, codes, strict=True)
+            )
+            continue
+        lines: list[str] = []
+        small_mask = ~big_rows
+        codes_small = (ref[small_mask].astype(np.int64) * _AD_LIMIT + alt[small_mask]).tolist() if np.any(small_mask) else []
+        small_idx = 0
+        for row_i, (pos, is_big) in enumerate(zip(pos_list, big_rows.tolist(), strict=True)):
+            if not is_big:
+                ad = join(map(getter, codes_small[small_idx]))
+                small_idx += 1
+            else:
+                r_row = ref[row_i].tolist()
+                a_row = alt[row_i].tolist()
+                ad = join(
+                    table[r * _AD_LIMIT + a] if r < _AD_LIMIT and a < _AD_LIMIT else f"{r},{a}"
+                    for r, a in zip(r_row, a_row, strict=True)
+                )
+            lines.append(f"{prefix}{pos}{mid}{ad}\n")
+        handle.writelines(lines)
 
 
 @dataclass(frozen=True)
@@ -51,6 +104,7 @@ def write_package(
     *,
     generator: Mapping[str, Any],
     settings_files: Mapping[str, Path] | None = None,
+    threads: int | None = None,
 ) -> Path:
     """Write BCF/index, inference settings and truth, then publish the directory.
 
@@ -58,6 +112,7 @@ def write_package(
     one contig. Refuse malformed/empty axes without drawing replacements. A failed
     write leaves the destination unmodified; an existing nonempty package is refused.
     """
+    worker_threads = max(1, int(live_threads() if threads is None else threads))
     output = Path(output).expanduser().resolve()
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise InputError("observation output directory must be new or empty")
@@ -77,7 +132,7 @@ def write_package(
         # Stage a small header-free text spool while discovering contig lengths.
         # This bounds memory independently of the number of selected contigs.
         spool = stage / ".records.vcf"
-        with spool.open("w") as records:
+        with spool.open("w", buffering=1 << 20) as records:
             for index, contig in enumerate(contigs):
                 item = load_contig(contig)
                 reads, truth = item.reads, item.truth
@@ -104,9 +159,7 @@ def write_package(
                     or not positions[-1] <= item.length_bp <= 2147483647
                 ):
                     raise InputError(f"{contig}: invalid BCF contig length")
-                for column, position in enumerate(positions):
-                    ad = "\t".join(f"{int(ref)},{int(alt)}" for ref, alt in counts[:, column])
-                    records.write(f"{contig}\t{int(position)}\t.\tA\tC\t.\tPASS\t.\tAD\t{ad}\n")
+                _write_ad_records(records, contig, positions, counts)
                 filename = f"contig_{index:06d}.npz"
                 write_truth(truth_dir / filename, truth)
                 entries.append(
@@ -131,16 +184,17 @@ def write_package(
             + "\n"
         )
         bcf = stage / "observations.bcf"
-        writer = RecordWriter(bcf, header, "bcf")
+        writer = RecordWriter(bcf, header, "bcf", threads=worker_threads)
         try:
-            with spool.open() as records:
+            write_line = writer.write
+            with spool.open(buffering=1 << 20) as records:
                 for line in records:
-                    writer.write(line.rstrip("\n"))
+                    write_line(line[:-1] if line.endswith("\n") else line)
         finally:
             writer.close()
         spool.unlink()
         bcf_index = Path(str(bcf) + ".csi")
-        build_index(bcf, bcf_index, csi=True)
+        build_index(bcf, bcf_index, csi=True, threads=worker_threads)
         (stage / "inference.toml").write_text(inference_text)
         copied = []
         for name, source in (settings_files or {}).items():

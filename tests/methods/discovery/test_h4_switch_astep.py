@@ -66,11 +66,11 @@ def _brute_force_viterbi_12_fb(emissions, penalties, unknown_entry, k):
     alpha = np.empty((n_s, n_bins), dtype=np.float64)
     alpha[:, 0] = emissions[:, 0] - unknown_entry * unk
     for b in range(1, n_bins):
-        trans = B._transition_cost_matrix(k, float(penalties[b - 1]), unknown_entry)
+        trans = np.maximum(B._transition_cost_matrix(k, float(penalties[b - 1]), unknown_entry), 0.0)
         alpha[:, b] = (alpha[:, b - 1, None] - trans).max(axis=0) + emissions[:, b]
     beta = np.zeros((n_s, n_bins), dtype=np.float64)
     for b in range(n_bins - 2, -1, -1):
-        trans = B._transition_cost_matrix(k, float(penalties[b]), unknown_entry)
+        trans = np.maximum(B._transition_cost_matrix(k, float(penalties[b]), unknown_entry), 0.0)
         g = beta[:, b + 1] + emissions[:, b + 1]
         beta[:, b] = (g[None, :] - trans).max(axis=1)
     marginals = alpha + beta
@@ -165,11 +165,20 @@ def test_catch3_proven_nonswitching_certificate_catches_5bin_counterexample():
     assign(ws_const, founders, with_bins=True)
     assert ws_const.fit_schedule_counts["cert_hits"] == 1
 
-    # With unknown_entry < 0 (large w > 1/(K+1)), certificate MUST NOT fire on multi-bin blocks!
-    ws_neg = prepare_workspace(
+    # With unknown_entry < 0 and min_pen + unknown_entry > 0 (w=0.6, K=2 -> u=-4.39, c1=8.0),
+    # the exact switching upper bound (m_all - 2*u - min_pen) still certifies non-switching!
+    ws_neg_ok = prepare_workspace(
         gl_const, obs, FixedKModelParameters(pattern_chunk_sites=1), bin_reset=reset, unknown_copy_mass=0.6
     )
-    assert ws_neg.unknown_entry(2) < 0.0
+    assert ws_neg_ok.unknown_entry(2) < 0.0 and 8.0 + ws_neg_ok.unknown_entry(2) > 0.0
+    assign(ws_neg_ok, founders, with_bins=True)
+    assert ws_neg_ok.fit_schedule_counts["cert_hits"] == 1
+
+    # With min_pen + unknown_entry <= 0 (w=0.85, K=2 -> u=-9.71, c1=8.0), certificate MUST NOT fire!
+    ws_neg = prepare_workspace(
+        gl_const, obs, FixedKModelParameters(pattern_chunk_sites=1), bin_reset=reset, unknown_copy_mass=0.85
+    )
+    assert 8.0 + ws_neg.unknown_entry(2) <= 0.0
     assign(ws_neg, founders, with_bins=True)
     assert ws_neg.fit_schedule_counts["cert_hits"] == 0
 
@@ -563,8 +572,11 @@ def test_calibration_hmm_bins_match_blocks_at_1000cm_and_catalog_registration():
     c_s, c_e = cal_mod._cal_hmm_bins(morgans, 0.00025)
     np.testing.assert_array_equal(b_s, c_s)
     np.testing.assert_array_equal(b_e, c_e)
-    # Exact 5 steps of 0.00005 M = 0.00025 M must stay in one bin (6 sites per bin), not split early!
-    assert int(b_e[0] - b_s[0]) == 6
+    # Symmetric Morgan binning (B-135/B-143): 39*0.00005 = 0.00195 M -> ceil(0.00195/0.00025) = 8 equal
+    # symmetric bins of 5 sites each; and an exact 0.00025 M span (6 sites) stays in a single bin!
+    np.testing.assert_array_equal(b_e - b_s, np.full(8, 5, dtype=np.int64))
+    s6, e6 = hmm_bin_layout(morgans[:6], 0.00025)
+    assert len(s6) == 1 and int(e6[0] - s6[0]) == 6
 
 
 def test_viterbi_partner_rows_strand_continuity_and_permutation_invariance():

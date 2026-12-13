@@ -54,7 +54,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from numba import prange
+from numba import prange, types
 
 from haplotype_reconstruction.core.kernels import kernel
 
@@ -571,9 +571,48 @@ __all__ = [
     "stretch",
     "stretch_back",
     "boundary_costs",
+    "block_informative",
     "window_sites",
     "resident_bytes",
 ]
+
+
+_B = types.boolean
+_I64 = types.int64
+_F32 = types.float32
+_B_1 = types.Array(_B, 1, "C", readonly=False)
+_B_1_RO = types.Array(_B, 1, "C", readonly=True)
+_F32_3 = types.Array(_F32, 3, "C", readonly=False)
+_F32_3_RO = types.Array(_F32, 3, "C", readonly=True)
+_I64_1 = types.Array(_I64, 1, "C", readonly=False)
+_I64_1_RO = types.Array(_I64, 1, "C", readonly=True)
+
+
+@kernel(
+    overloads=(
+        (_F32_3, _B_1, _I64_1),
+        (_F32_3_RO, _B_1_RO, _I64_1_RO),
+        (_F32_3_RO, _B_1, _I64_1),
+        (_F32_3_RO, _B_1_RO, _I64_1),
+    ),
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def block_informative(ev, kept, offsets):
+    """bool (B, S): whether sample s has at least one informative kept site in block b."""
+    blocks = len(offsets) - 1
+    samples = ev.shape[0]
+    out = np.zeros((blocks, samples), np.bool_)
+    for s in prange(samples):
+        for b in range(blocks):
+            lo = offsets[b]
+            hi = offsets[b + 1]
+            for f in range(lo, hi):
+                if informative_at(ev, kept, s, f):
+                    out[b, s] = True
+                    break
+    return out
 
 
 @kernel(overloads=overloads_for(__name__, "informative_samples"), cache=True, parallel=True, nogil=True)

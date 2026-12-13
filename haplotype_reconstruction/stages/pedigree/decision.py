@@ -15,7 +15,7 @@ from ...core.concurrency import threaded_each
 from ...core.errors import InputError
 from ...engine.cpu import TASK_THREADS, thread_team
 from ...science.pedigree import budget, budget_release
-from ...science.pedigree.run import precheck
+from ...science.pedigree.precheck import precheck
 from ...store.namespace import StoreLocation
 from ...store.protocol import claim
 from ...store.store import CheckpointStore
@@ -52,7 +52,7 @@ def _observed_counts(readers: CheckpointStore, bound: BoundInputs) -> np.ndarray
     return counts
 
 
-def _predict(readers: CheckpointStore, bound: BoundInputs, workers: int):
+def _predict(readers: CheckpointStore, bound: BoundInputs, workers: int) -> tuple[budget.Claims, int]:
     """Discard each chromosome's emission arrays immediately after extracting the label tracks."""
     references = [
         prepare.PreparedReference(c, identity, summary.omitted_reason)
@@ -60,16 +60,17 @@ def _predict(readers: CheckpointStore, bound: BoundInputs, workers: int):
         if summary.omitted_reason is None
     ]
 
-    def extract(reference):
+    def extract(reference: prepare.PreparedReference) -> list[tuple[np.ndarray, np.ndarray]]:
         return budget_release.class_data(prepare._required_prepared(readers, reference))
 
     with thread_team(default=workers):
         pieces = threaded_each(extract, references)
     arrays = budget_release.collect(pieces, len(bound.sample_ids))
     del pieces
+    bins = int(arrays[0].shape[1])
     # No nested teams: the contig map is complete before the shared scan starts.
     with thread_team(default=workers):
-        return budget.predict(*arrays, curves=model_data.tables(), model=model_data.models())
+        return budget.predict(*arrays, curves=model_data.tables(), model=model_data.models()), bins
 
 
 def run_stored(
@@ -99,10 +100,21 @@ def run_stored(
     readers = store.with_threads(TASK_THREADS)
     with claim(store.run, PRODUCT, identity) as needed:
         if needed:
-            claims = _predict(readers, bound, workers)
-            counts = _observed_counts(readers, bound) if np.any(claims.kind == 0) else ()
+            claims, bins = _predict(readers, bound, workers)
+            if np.any(claims.kind == 0):
+                with thread_team(default=workers):
+                    counts: np.ndarray | tuple[()] = _observed_counts(readers, bound)
+            else:
+                counts = ()
             product = budget_release.assemble(
-                bound.sample_ids, bound.summary, bound.axis, bound.map_scale, bound.parameters, claims, counts
+                bound.sample_ids,
+                bound.summary,
+                bound.axis,
+                bound.map_scale,
+                bound.parameters,
+                claims,
+                counts,
+                bins=bins,
             )
             publish_product(store.run, PRODUCT, identity, product, PedigreeAdapter())
     return product_receipt(identity)

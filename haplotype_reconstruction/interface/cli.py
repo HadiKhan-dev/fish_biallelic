@@ -251,7 +251,12 @@ def _command_workflow(args: argparse.Namespace) -> int:
     output = run_paths(settings).output
     config = None if args.config is None else args.config.expanduser().resolve()
     explicit = any(tuple(parse_override(value)[0]) == ("run", "exclude_contigs") for value in args.overrides)
-    if config is not None and config.name == "config.toml" and not explicit:
+    if (
+        config is not None
+        and config.name == "config.toml"
+        and config.parent.resolve() == output.resolve()
+        and not explicit
+    ):
         active = active_exclusions(config.parent)
         if active is not None:
             settings = replace(settings, run=replace(settings.run, exclude_contigs=active))
@@ -292,7 +297,11 @@ def _command_recombination(args: argparse.Namespace) -> int:
             raise SettingsError("recombination accepts only --set recombination.KEY=VALUE")
     options: dict[str, dict[str, Any]] = {}
     if args.order_breakpoints is not None:
-        options["recombination"] = {"order_breakpoints": str(Path(args.order_breakpoints).resolve())}
+        if not args.order_breakpoints.strip():
+            raise SettingsError("--order-breakpoints must be a non-empty path")
+        options["recombination"] = {
+            "order_breakpoints": str(Path(args.order_breakpoints).expanduser().resolve())
+        }
     settings = _load_recorded_settings(args.run_directory, args.cores, options=options, overrides=args.overrides)
     rerun_recombination(settings, args.run_directory)
     return 0

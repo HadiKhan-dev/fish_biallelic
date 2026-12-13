@@ -268,7 +268,7 @@ def test_ref_alt_swap_equivariance_across_painting_calibration_and_refit():
 
 def test_coldspot_max_bin_sites_64_cap_and_k30_ram_budget():
     """50k sites at Delta M = 0 stay capped at <= 64 sites/fine bin, <= 1024 sites/window, exact window_index
-    nesting, and verify the true live K = 30 held_out._held_out_read_kernel RAM budget after P1 + P2."""
+    nesting, and verify the K = 30 per-active-sample RAM bounds at max_bin_sites = 64."""
     n_sites = 50_000
     # 50k sites over 2.5 Mb (50 bp spacing) inside a Delta M = 0 coldspot.
     positions = np.arange(1, n_sites + 1, dtype=np.int64) * 50
@@ -290,7 +290,7 @@ def test_coldspot_max_bin_sites_64_cap_and_k30_ram_budget():
         assert bins.starts[members[0]] == windows.starts[w]
         assert bins.stops[members[-1]] == windows.stops[w]
 
-    # True live K = 30 held_out._held_out_read_kernel per-active-sample RAM budget after P1 + P2:
+    # K = 30 per-active-sample working RAM budget at max_bin_sites = 64:
     # n_labels = 31 (30 anchored + BG), n_tracks = 61, n_pairs = 3721, named_count = 465, s_tree = 512, c_read = 5.
     # - History (P1 single entering[B, P, C], eliminating forward[B, P, C]): 8 * B * P * C
     # - Rolling / per-bin track-pair buffers (cur_forward, stage_flat, backward, new_backward, weight_c, 1D arrays):

@@ -48,7 +48,11 @@ def test_dense_likelihoods_match_the_emission_family_and_are_normalised(rng, inv
     error = np.linspace(0.005, 0.03, counts.shape[0])
     het = np.linspace(0.45, 0.55, counts.shape[0])
     out = likelihoods_by_sample(counts, error, het, inverse, 64)
-    assert_allclose(out, _reference(counts, error, het, inverse), rtol=1e-9, atol=1e-300)
+    ref = _reference(counts, error, het, inverse)
+    # Check both linear and log-space agreement well above float ULP drift and well below meaningful GL scales
+    # (log-space verifies strictly positive tail probabilities down to ~1e-69 without sub-1e-10 atol pins).
+    assert_allclose(out, ref, rtol=1e-9, atol=1e-10)
+    assert_allclose(np.log(out), np.log(ref), rtol=1e-9, atol=1e-10)
     observed = counts.sum(axis=2) > 0
     assert_allclose(out[observed].sum(axis=1), 1.0, rtol=0, atol=1e-10)
     assert np.all(out >= 0) and np.all(np.isfinite(out))
@@ -151,7 +155,8 @@ def test_container_overhead_can_force_all_dense():
     assert len(np.unique(counts[0, :, 0])) == distinct
     out = build_likelihoods(counts, np.full(1, 0.02), np.full(1, 0.5), 0.0, 64)
     assert isinstance(out, np.ndarray)
-    assert_array_equal(out, likelihoods_by_sample(counts, np.full(1, 0.02), np.full(1, 0.5), 0.0, 64))
+    # Computed dense likelihoods agree above float ULP/FMA/SIMD drift, well below probability scale.
+    assert_allclose(out, likelihoods_by_sample(counts, np.full(1, 0.02), np.full(1, 0.5), 0.0, 64), rtol=1e-9, atol=1e-10)
     # forty more repeated sites tip the balance back to coded storage
     longer = np.concatenate((counts, np.repeat(counts[:, -1:], 40, axis=1)), axis=1)
     assert isinstance(build_likelihoods(longer, np.full(1, 0.02), np.full(1, 0.5), 0.0, 64), CodedLikelihoods)

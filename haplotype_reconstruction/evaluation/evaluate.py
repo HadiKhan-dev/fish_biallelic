@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -100,7 +101,8 @@ def pedigree_counts(
 ) -> MetricRow:
     """Released pedigree calls vs the true pedigree of the analysed samples.
 
-    ``sample_ids``/``calls``: pedigree.records.load_calls (PedigreeCalls: state -1 unresolved, parents -1 none);
+    ``sample_ids``/``calls``: the released ``Pedigree`` product's sample axis and ``PedigreeCalls``
+    (state -1 unresolved, parents -1 none);
     ``truth``: the simulation manifest's PedigreeTable of the analysed samples (parents outside the analysed
     samples are not observable edges); ``names``: the analysed sample axis. The calls' axis may be any order of
     ``names`` (records hold the run's canonical sample order); edges are matched by sample name. Every
@@ -125,7 +127,21 @@ def pedigree_counts(
     issued = dict.fromkeys(PARENT_STATES, 0)
     correct = dict.fromkeys(PARENT_STATES, 0)
     partial = correct_partial = unresolved = 0
-    groups = {sample_ids[group.sample]: group for group in second_parent_sets}
+    n_samples = len(sample_ids)
+    groups: dict[str, SecondParentSet] = {}
+    for group in second_parent_sets:
+        sample_idx = int(group.sample)
+        if not 0 <= sample_idx < n_samples:
+            raise InputError(f"second-parent set sample index out of range: {group.sample}")
+        name = sample_ids[sample_idx]
+        if name in groups:
+            raise InputError(f"duplicate second-parent set for sample {name}")
+        anchor_idx = int(group.anchor)
+        if not 0 <= anchor_idx < n_samples:
+            raise InputError(f"second-parent set anchor index out of range for sample {name}: {group.anchor}")
+        if any(not 0 <= int(j) < n_samples for j in group.candidates):
+            raise InputError(f"second-parent set candidate index out of range for sample {name}")
+        groups[name] = group
     set_count = set_anchor = comparable = set_correct = set_candidates = 0
     exact = correct_states = true_edges = inferred_edges = shared_edges = 0
     expected_states = {state: 0 for state in PARENT_STATES}
@@ -135,11 +151,22 @@ def pedigree_counts(
         expected_state = PARENT_STATES[len(expected)]
         expected_states[expected_state] += 1
         if called_state is not None:
+            if sample in groups:
+                raise InputError(f"sample {sample} cannot have both a resolved exact call and a second-parent set")
             issued[called_state] += 1
             correct[called_state] += int(expected == actual and called_state == expected_state)
         elif sample in groups:
             group = groups[sample]
             anchor = sample_ids[group.anchor]
+            if actual != {anchor}:
+                raise InputError(
+                    f"second-parent set for sample {sample} requires released edges equal to its anchor {anchor}"
+                )
+            bounds = (int(edges.observed_parent_minimum[index]), int(edges.observed_parent_maximum[index]))
+            if bounds != (2, 2):
+                raise InputError(
+                    f"second-parent set for sample {sample} requires observed parent count bounds (2, 2), got {bounds}"
+                )
             candidates = {sample_ids[j] for j in group.candidates}
             both_present = len(expected) == 2
             anchor_correct = anchor in expected
@@ -150,11 +177,13 @@ def pedigree_counts(
             set_candidates += len(candidates)
             correct_states += int(both_present)
         elif actual:
-            if edges.observed_parent_minimum[index] == 2:
+            if int(edges.observed_parent_minimum[index]) == 2:
                 raise InputError("the two-parent count requires its joint set in the evaluation")
             partial += 1
             correct_partial += int(actual <= expected)
         else:
+            if int(edges.observed_parent_minimum[index]) == 2:
+                raise InputError(f"sample {sample} has observed_parent_minimum == 2 with no released edges")
             unresolved += 1
         exact += int(expected == actual and called_state == expected_state)
         correct_states += int(called_state == expected_state)
@@ -402,6 +431,7 @@ def phase_scores(
     positions = np.asarray(truth.positions)
     final_positions = np.asarray(product["positions"])
     removed_sites = 0
+    truth_columns = None
     if len(final_positions) < len(positions):
         # Site QC ran on the simulation ([quality] site_filter on): phase is released on the kept sites only, so the
         # truth is scored on that subset and the removed sites are counted, never scored as uncalled.
@@ -409,18 +439,22 @@ def phase_scores(
         if not np.array_equal(positions[kept], final_positions):
             raise InputError(f"{contig}: final positions are not a subset of the truth positions")
         removed_sites = len(positions) - len(final_positions)
-        true_alleles, positions = true_alleles[:, kept], positions[kept]
-    if true_alleles.shape != calls.shape:
+        truth_columns = kept
+        positions = positions[kept]
+    expected_shape = (true_alleles.shape[0], len(positions), 2)
+    if true_alleles.ndim != 3 or true_alleles.shape[2] != 2 or expected_shape != calls.shape:
         raise InputError(f"{contig}: incompatible true/final allele axes")
     if not np.array_equal(final_positions, positions):
         raise InputError(f"{contig}: final positions differ from truth")
-    absent = None
-    absent_cells = None
+    absent_intervals = None
+    absent_cells: int | None = None
     if truth.structure is not None:
         # A haplotype inside a deletion it carries has no allele there: such cells are scored as uncalled,
         # while truth-free released phase sets and spans continue to read the unmodified released calls.
-        absent = truth.structure.absent(positions).any(axis=2)
-        absent_cells = int(absent.sum())
+        absent_cells = 0
+        del_starts, del_ends, del_carries = truth.structure.deletion_intervals(positions)
+        if len(del_starts):
+            absent_intervals = (del_starts, del_ends, del_carries)
     undetermined = product.get("frame_undetermined")
     breaks, offsets = product.get("phase_breaks"), product.get("phase_break_offsets")
     sample_breaks = (
@@ -437,13 +471,36 @@ def phase_scores(
         sample_breaks,
         sample_order=order,
         undetermined_bit=2,
-        absent=absent if absent_cells else None,
+        truth_columns=truth_columns,
+        absent_intervals=absent_intervals,
     )
-    total_alleles, called_alleles = int(calls.size), int(np.count_nonzero(calls >= 0))
-    if absent_cells:
-        assert absent is not None
-        for sample in np.flatnonzero(absent.any(axis=1)):
-            called_alleles -= int(np.count_nonzero(calls[int(order[sample]), absent[sample]] >= 0))
+    total_alleles = int(calls.size)
+    called_alleles = 0
+    chunk = 65_536
+    absent_scratch = np.empty(min(chunk, len(positions)), dtype=np.bool_) if absent_intervals is not None else None
+    for sample in range(len(names)):
+        source = int(order[sample])
+        sample_dels = np.flatnonzero(absent_intervals[2][sample]) if absent_intervals is not None else ()
+        for left in range(0, len(positions), chunk):
+            right = min(len(positions), left + chunk)
+            sub = calls[source, left:right]
+            if len(sample_dels):
+                assert absent_scratch is not None and absent_intervals is not None and absent_cells is not None
+                mask = absent_scratch[: right - left]
+                mask[:] = False
+                for d in sample_dels:
+                    a_lo = max(left, int(absent_intervals[0][d]))
+                    a_hi = min(right, int(absent_intervals[1][d]))
+                    if a_lo < a_hi:
+                        mask[a_lo - left : a_hi - left] = True
+                n_abs = int(np.count_nonzero(mask))
+                if n_abs:
+                    absent_cells += n_abs
+                    called_alleles += int(np.count_nonzero(sub[~mask] >= 0))
+                else:
+                    called_alleles += int(np.count_nonzero(sub >= 0))
+            else:
+                called_alleles += int(np.count_nonzero(sub >= 0))
     columns: MetricRow = dict(total_alleles=total_alleles, called_alleles=called_alleles)
     if removed_sites:
         columns["site_qc_removed_sites"] = removed_sites
@@ -489,6 +546,72 @@ def identity_flags(panels: Sequence[StagePanel]) -> dict[int, dict[int, np.ndarr
     return result if has_paths else None
 
 
+@dataclass(frozen=True)
+class _PreparedFounderTruth:
+    """Precomputed founder truth tables shared across all founder stages of one contig."""
+
+    positions: np.ndarray
+    founder_truth: np.ndarray
+    represented: np.ndarray
+    counts: Any
+    grid: dict[str, np.ndarray]
+    identity_truth: Any
+    diversity: MetricRow
+
+
+def prepare_founder_truth(truth: ContigTruth) -> _PreparedFounderTruth:
+    """Precompute founder truth tables once per contig for reuse across all evaluated founder stages."""
+    from .founders import represented_ancestry
+    from .identity import copy_counts, identity_window_diversity, prepare_identity_truth
+
+    positions = np.asarray(truth.positions)
+    founder_truth = np.asarray(truth.founder_haplotypes, dtype=np.int8)
+    represented = represented_ancestry(truth.painting, positions, len(founder_truth))
+    founder_absent = None
+    if truth.structure is not None:
+        # A founder haplotype's alleles inside a deletion it carries were never sequenced anywhere.
+        founder_absent = truth.structure.founder_absent(positions)
+        represented = represented & ~founder_absent
+    counts = copy_counts(truth.painting, positions, len(founder_truth), absent=founder_absent)
+    grid = {"haplotypes": founder_truth, "positions": positions}
+    return _PreparedFounderTruth(
+        positions=positions,
+        founder_truth=founder_truth,
+        represented=represented,
+        counts=counts,
+        grid=grid,
+        identity_truth=prepare_identity_truth(grid, counts),
+        diversity=identity_window_diversity(truth, founder_truth),
+    )
+
+
+def score_founder_stage(
+    stage: str, stage_panels: Sequence[StagePanel], *, contig: str, prepared_truth: _PreparedFounderTruth
+) -> tuple[MetricRow, list[MetricRow], list[MetricRow]]:
+    """Score one founder stage using precomputed contig truth tables and one shared mismatch pass."""
+    from .founders import evaluate_founders
+    from .identity import evaluate_identity_stage, stratum_counts
+
+    panels = [(panel.positions, panel.calls) for panel in stage_panels]
+    summary, components, matches = evaluate_founders(
+        panels,
+        prepared_truth.positions,
+        prepared_truth.founder_truth,
+        prepared_truth.represented,
+        contig=contig,
+        stage=stage,
+    )
+    for name, values in stratum_counts(panels, matches, prepared_truth.grid, prepared_truth.counts).items():
+        summary.update({f"{name}_copy_{key}": value for key, value in values.items()})
+    id_counts, id_set_counts = evaluate_identity_stage(
+        panels, prepared_truth.identity_truth, identity_flags(stage_panels)
+    )
+    summary.update({f"identity_{key}": value for key, value in id_counts.items()})
+    summary.update({f"identity_set_{key}": value for key, value in id_set_counts.items()})
+    summary.update(prepared_truth.diversity)
+    return summary, components, matches
+
+
 def evaluate_chromosome(
     inputs: ChromosomeInput, names: Sequence[str], requested: Sequence[str], *, parent_counts: np.ndarray | None = None
 ) -> ChromosomeEvaluation:
@@ -497,8 +620,6 @@ def evaluate_chromosome(
     No I/O, clock, logging or thread-state changes occur here. All inputs are borrowed;
     output row dictionaries are new. Invalid sample/position axes raise InputError.
     """
-    from .founders import evaluate_founders, represented_ancestry
-    from .identity import copy_counts, identity_counts, identity_set_counts, identity_window_diversity, stratum_counts
     from .tasks import ChromosomeEvaluation
 
     contig, truth = inputs.contig, inputs.truth
@@ -512,31 +633,11 @@ def evaluate_chromosome(
         raise InputError(f"{contig}: simulation truth sample axis differs")
     positions = np.asarray(truth.positions)
     if inputs.founders:
-        founder_truth = np.asarray(truth.founder_haplotypes, dtype=np.int8)
-        represented = represented_ancestry(truth.painting, positions, len(founder_truth))
-        if truth.structure is not None:
-            # A founder haplotype's alleles inside a deletion it carries were never sequenced anywhere.
-            represented = represented & ~truth.structure.founder_absent(positions)
-        counts = copy_counts(truth.painting, positions, len(founder_truth))
-        grid = dict(haplotypes=founder_truth, positions=positions)
-        diversity = identity_window_diversity(truth, founder_truth)
+        prepared_truth = prepare_founder_truth(truth)
         for stage, stage_panels in inputs.founders.items():
-            panels = [(panel.positions, panel.calls) for panel in stage_panels]
-            summary, components, matches = evaluate_founders(
-                panels, positions, founder_truth, represented, contig=contig, stage=stage
+            summary, components, matches = score_founder_stage(
+                stage, stage_panels, contig=contig, prepared_truth=prepared_truth
             )
-            for name, values in stratum_counts(panels, matches, grid, counts).items():
-                summary.update({f"{name}_copy_{key}": value for key, value in values.items()})
-            summary.update(
-                {
-                    f"identity_{key}": value
-                    for key, value in identity_counts(panels, grid, counts, identity_flags(stage_panels)).items()
-                }
-            )
-            summary.update(
-                {f"identity_set_{key}": value for key, value in identity_set_counts(panels, grid, counts).items()}
-            )
-            summary.update(diversity)
             founders.append(summary)
             component_rows.extend(components)
             matching_rows.extend(matches)

@@ -42,9 +42,11 @@ therefore tested against known truth where it acts (simulated designs). The tabl
   At the budget the phased share then holds or rises on most designs, while the conservative pair law withheld a
   third of correctly phased heterozygotes.
 
-Two exceptions remain, both outside the phase model:
-- **Simulated "hard" sites.** The variant caller misses the ALT allele at most carriers, and the founder refit
-  follows the corrupted reads. The observation model has no miss process (model audit, section A).
+Two sources of residual error remain, both outside the phase model:
+- **Simulated "hard" sites.** The observation model includes a bidirectional site allele-loss channel
+  ([ob02](observation.md#ob02)) estimated after painting in `founder_refit` ([fr09](refit.md#fr09)) and read by the
+  refit, repaint, pedigree and family phase; residual errors remain at undetected or low-depth hard sites where loss
+  is unidentifiable before painting or masked by symmetric misread and allele-balance shifts.
 - **Realistic long-read and contaminated designs,** where whole stretches are misphased under confident labels. The
   labels come from the panel and the painting.
 

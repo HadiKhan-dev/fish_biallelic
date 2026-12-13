@@ -56,6 +56,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from bisect import bisect_left, bisect_right, insort
 from dataclasses import dataclass
 
 import numpy as np
@@ -115,7 +116,7 @@ class StructuralVariant:
             raise SettingsError("structural variant needs start < end")
         kind = KINDS.index(self.kind)
         if kind in (DUPLICATION, MOVED) and self.start < self.target < self.end:
-            raise SettingsError("a duplication or moved segment's target must lie outside [start, end)")
+            raise SettingsError("a duplication or moved segment's target must lie outside (start, end)")
         if kind in (MOVED,) and self.target in (self.start, self.end):
             raise SettingsError("a moved segment's target must differ from its own boundaries")
         carriers = tuple(int(c) for c in self.carriers)
@@ -208,20 +209,39 @@ class StructureModel:
 
 def _check_layout(kinds, starts, ends, targets, contig) -> None:
     """Order variants never overlap one another, content variants (deletion, duplication) never overlap one another;
-    a duplication's copy never lands inside a deletion and a moved segment's target never inside another order
-    variant. Content variants may lie inside order variants."""
-    order = [(s, e) for k, s, e in zip(kinds, starts, ends) if k in ORDER]
-    content = [(s, e) for k, s, e in zip(kinds, starts, ends) if k not in ORDER]
+    a duplication's copy never lands inside itself or a deletion, a moved segment's target never inside itself or
+    another order variant, and content variants never straddle an order-variant breakpoint. Content variants may lie
+    wholly inside order variants."""
+    order = sorted((s, e) for k, s, e in zip(kinds, starts, ends) if k in ORDER)
+    content = sorted((s, e) for k, s, e in zip(kinds, starts, ends) if k not in ORDER)
     for group, label in ((order, "inversions and misordered segments"), (content, "deletions and duplications")):
-        group = sorted(group)
         if any(a[1] > b[0] for a, b in zip(group, group[1:])):
             raise SettingsError(f"{contig}: structural {label} must not overlap one another")
-    deletions = [(s, e) for k, s, e in zip(kinds, starts, ends) if k == DELETION]
+    deletions = sorted((s, e) for k, s, e in zip(kinds, starts, ends) if k == DELETION)
+    del_starts = [a for a, _ in deletions]
+    order_starts = [a for a, _ in order]
+    order_bps = sorted({p for s, e in order for p in (s, e)} | {t for k, t in zip(kinds, targets) if k == MOVED})
     for k, s, e, t in zip(kinds, starts, ends, targets):
-        if k == DUPLICATION and any(a <= t < b for a, b in deletions):
-            raise SettingsError(f"{contig}: a duplication's copy cannot lie inside a deletion")
-        if k == MOVED and any(a < t < b for a, b in order):
-            raise SettingsError(f"{contig}: a moved segment's target cannot lie inside an order variant")
+        if k == DUPLICATION:
+            if s < t < e:
+                raise SettingsError(f"{contig}: a duplication's copy cannot lie inside (start, end)")
+            if deletions:
+                idx = bisect_right(del_starts, t) - 1
+                if idx >= 0 and t < deletions[idx][1]:
+                    raise SettingsError(f"{contig}: a duplication's copy cannot lie inside a deletion")
+        if k == MOVED:
+            if s <= t <= e:
+                raise SettingsError(f"{contig}: a moved segment's target must lie outside [start, end]")
+            if order:
+                idx = bisect_left(order_starts, t) - 1
+                if idx >= 0 and t < order[idx][1]:
+                    raise SettingsError(f"{contig}: a moved segment's target cannot lie inside an order variant")
+        if k not in ORDER and order_bps:
+            bp_idx = bisect_right(order_bps, s)
+            if bp_idx < len(order_bps) and order_bps[bp_idx] < e:
+                raise SettingsError(
+                    f"{contig}: deletions and duplications must not straddle an order-variant breakpoint"
+                )
 
 
 @dataclass(frozen=True)
@@ -312,6 +332,23 @@ class StructureTruth:
             out[:, lo:hi, :] |= self.sample_carries[:, None, :, v]
         return out
 
+    def deletion_intervals(
+        self, positions: NDArray[np.int64]
+    ) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.bool_]]:
+        """Compact (starts, ends, sample_carries_any [N, D]) for deletions on ``positions`` (no dense [N, L, 2])."""
+        positions = np.asarray(positions)
+        del_idx = np.flatnonzero(self.kind == DELETION)
+        if not len(del_idx):
+            return (
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.int64),
+                np.zeros((self.sample_carries.shape[0], 0), dtype=np.bool_),
+            )
+        starts = np.searchsorted(positions, self.start[del_idx]).astype(np.int64)
+        ends = np.searchsorted(positions, self.end[del_idx]).astype(np.int64)
+        carries = np.asarray(self.sample_carries[:, :, del_idx].any(axis=1), dtype=np.bool_)
+        return starts, ends, carries
+
     def founder_absent(self, positions: NDArray[np.int64]) -> NDArray[np.bool_]:
         """bool [F2, L]: cross-founder haplotype cells inside a deletion that founder haplotype carries."""
         positions = np.asarray(positions)
@@ -334,17 +371,77 @@ def _random_variants(model: StructureModel, rng, first_bp: int, last_bp: int):
     length = last_bp - first_bp + 1
     mb = length / 1e6
     kinds, starts, ends, targets = [], [], [], []
+    # Maintain sorted disjoint interval arrays so each candidate layout check runs in O(log V)
+    # with acceptance/rejection identical to calling _check_layout on the full prefix.
+    order_starts: list[int] = []
+    order_ends: list[int] = []
+    order_bps: list[int] = []
+    moved_targets: list[int] = []
+    content_starts: list[int] = []
+    content_ends: list[int] = []
+    del_starts: list[int] = []
+    del_ends: list[int] = []
+    dup_targets: list[int] = []
 
     def accept(kind, start, end, target):
-        start, end = int(start), int(end)
+        start, end, target = int(start), int(end), int(target)
         if not first_bp <= start < end <= last_bp + 1:
             return
-        trial = (kinds + [kind], starts + [start], ends + [end], targets + [int(target)])
-        try:
-            _check_layout(*trial, "")
-        except SettingsError:
-            return
-        kinds.append(kind); starts.append(start); ends.append(end); targets.append(int(target))
+        if kind in ORDER:
+            idx = bisect_left(order_starts, start)
+            if (idx > 0 and order_ends[idx - 1] > start) or (idx < len(order_starts) and order_starts[idx] < end):
+                return
+            m_idx = bisect_right(moved_targets, start)
+            if m_idx < len(moved_targets) and moved_targets[m_idx] < end:
+                return
+            if kind == MOVED:
+                if start <= target <= end:
+                    return
+                o_idx = bisect_left(order_starts, target) - 1
+                if o_idx >= 0 and target < order_ends[o_idx]:
+                    return
+            order_starts.insert(idx, start)
+            order_ends.insert(idx, end)
+            insort(order_bps, start)
+            insort(order_bps, end)
+            if kind == MOVED:
+                insort(moved_targets, target)
+                insort(order_bps, target)
+        else:
+            idx = bisect_left(content_starts, start)
+            if (idx > 0 and content_ends[idx - 1] > start) or (
+                idx < len(content_starts) and content_starts[idx] < end
+            ):
+                return
+            if order_bps:
+                bp_idx = bisect_right(order_bps, start)
+                if bp_idx < len(order_bps) and order_bps[bp_idx] < end:
+                    return
+            if kind == DELETION:
+                d_idx = bisect_left(dup_targets, start)
+                if d_idx < len(dup_targets) and dup_targets[d_idx] < end:
+                    return
+                content_starts.insert(idx, start)
+                content_ends.insert(idx, end)
+                d_pos = bisect_left(del_starts, start)
+                del_starts.insert(d_pos, start)
+                del_ends.insert(d_pos, end)
+            elif kind == DUPLICATION:
+                if start < target < end:
+                    return
+                d_idx = bisect_right(del_starts, target) - 1
+                if d_idx >= 0 and target < del_ends[d_idx]:
+                    return
+                content_starts.insert(idx, start)
+                content_ends.insert(idx, end)
+                insort(dup_targets, target)
+            else:
+                content_starts.insert(idx, start)
+                content_ends.insert(idx, end)
+        kinds.append(kind)
+        starts.append(start)
+        ends.append(end)
+        targets.append(target)
 
     for _ in range(int(rng.poisson(model.inversion_rate))):
         span = int(round(length * rng.uniform(model.inversion_span_lo, model.inversion_span_hi)))
@@ -639,16 +736,49 @@ class StructureReads:
         freeze_record_arrays(self)
 
 
-def structural_counts(counts, alleles, present, copies, lam, error, rng, thin, duplicate=0.0):
+def _add_copy_reads(out, cells, rate, p_alt, error, rng, duplicate):
+    """Add Poisson(rate) extra-copy reads (and their PCR duplicates when duplicate > 0) at ``cells``."""
+    extra = rng.poisson(rate)
+    alt = rng.binomial(extra, p_alt)
+    out[cells, 0] += extra - alt
+    out[cells, 1] += alt
+    if duplicate:
+        # Duplicates of the ALT-read and REF-read parents (Poisson splitting), each then with its own error.
+        ratio = duplicate / (1.0 - duplicate)
+        dup_alt, dup_ref = rng.poisson(ratio * alt), rng.poisson(ratio * (extra - alt))
+        to_ref, to_alt = rng.binomial(dup_alt, error), rng.binomial(dup_ref, error)
+        out[cells, 1] += dup_alt - to_ref + to_alt
+        out[cells, 0] += dup_ref - to_alt + to_ref
+
+
+def structural_counts(
+    counts,
+    alleles,
+    present,
+    copies,
+    lam,
+    error,
+    rng,
+    thin,
+    duplicate=0.0,
+    *,
+    foreign_copies=None,
+    foreign_lam=None,
+    donor_copies=None,
+    donor_lam=None,
+):
     """Apply deletions and extra copies to one sample's sampled counts int64 [L, 2] (returned new).
 
     alleles int8 [2, L] (the homologues' sequence alleles), present bool [2, L], copies int8 [2, L], lam float64 [L]
-    (expected reads of one homologue copy at each marker), error (probability that a read reports the other allele).
+    (expected reads of one own homologue copy at each marker), error (probability that a read reports the other allele).
     thin: the sampler did not know about deletions, so each sampled read is assigned to a homologue (1/2 each) and
     reads of an absent homologue are removed, the kept reads redrawn per homologue; otherwise the counts already
     exclude absent homologues. Each carried copy adds Poisson(lam) reads of its allele at error ``error``. duplicate:
     the library's PCR duplicate rate d; each copy read then has Poisson(d / (1 - d)) duplicates repeating its read
-    (allele and error), plus their own independent errors (drawn after the copy reads, only when d > 0)."""
+    (allele and error), plus their own independent errors (drawn after the copy reads, only when d > 0). Optional
+    keyword arguments ``foreign_copies`` = (ref_copy_counts [L], alt_copy_counts [L]) with ``foreign_lam`` [L] and
+    ``donor_copies`` [2, L] with ``donor_lam`` [L] add extra-copy reads from uniform foreign samples and a sequenced
+    contamination donor respectively."""
     out = np.array(counts, dtype=np.int64, copy=True)
     if thin:
         cells = np.flatnonzero(~present.all(axis=0))
@@ -662,19 +792,36 @@ def structural_counts(counts, alleles, present, copies, lam, error, rng, thin, d
             kept = reads.sum(axis=0)
             out[cells, 0], out[cells, 1] = kept - alt, alt
     for h in range(2):
-        cells = np.flatnonzero(copies[h] >= 0)
+        cells = np.flatnonzero((copies[h] >= 0) & (lam > 0))
         if len(cells):
-            extra = rng.poisson(lam[cells])
-            alt = rng.binomial(extra, np.where(copies[h, cells] == 1, 1 - error, error))
-            out[cells, 0] += extra - alt
-            out[cells, 1] += alt
-            if duplicate:
-                # Duplicates of the ALT-read and REF-read parents (Poisson splitting), each then with its own error.
-                ratio = duplicate / (1.0 - duplicate)
-                dup_alt, dup_ref = rng.poisson(ratio * alt), rng.poisson(ratio * (extra - alt))
-                to_ref, to_alt = rng.binomial(dup_alt, error), rng.binomial(dup_ref, error)
-                out[cells, 1] += dup_alt - to_ref + to_alt
-                out[cells, 0] += dup_ref - to_alt + to_ref
+            _add_copy_reads(
+                out,
+                cells,
+                lam[cells],
+                np.where(copies[h, cells] == 1, 1 - error, error),
+                error,
+                rng,
+                duplicate,
+            )
+    if foreign_copies is not None and foreign_lam is not None:
+        for allele_val, copy_counts in enumerate(foreign_copies):
+            cells = np.flatnonzero((copy_counts > 0) & (foreign_lam > 0))
+            if len(cells):
+                p_alt = (1.0 - error) if allele_val == 1 else error
+                _add_copy_reads(out, cells, foreign_lam[cells] * copy_counts[cells], p_alt, error, rng, duplicate)
+    if donor_copies is not None and donor_lam is not None:
+        for h in range(2):
+            cells = np.flatnonzero((donor_copies[h] >= 0) & (donor_lam > 0))
+            if len(cells):
+                _add_copy_reads(
+                    out,
+                    cells,
+                    donor_lam[cells],
+                    np.where(donor_copies[h, cells] == 1, 1 - error, error),
+                    error,
+                    rng,
+                    duplicate,
+                )
     return out
 
 

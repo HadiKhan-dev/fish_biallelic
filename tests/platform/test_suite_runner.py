@@ -504,6 +504,9 @@ def _synthetic_truth_summary(
     true_edges: int,
     extra_edges: int = 0,
     one_observed_parent: int = 0,
+    founder_called_error: float | None = None,
+    correct_parent_states: int = 40,
+    exact_configurations: int = 40,
     called_crossovers: int = 90,
     hit_crossovers: int = 88,
     exposed_crossovers: int = 100,
@@ -513,6 +516,7 @@ def _synthetic_truth_summary(
     called_genotypes = called_alleles // 2
     genotype_errors = int(round(called_genotypes * genotype_error))
     truth_alleles = 10_000
+    called_err_rate = founder_error if founder_called_error is None else founder_called_error
     return {
         "totals": {
             "total_alleles": total_alleles,
@@ -527,6 +531,7 @@ def _synthetic_truth_summary(
             {
                 "stage": "founder_refit",
                 "truth_alleles": truth_alleles,
+                "called_allele_errors": int(round(truth_alleles * called_err_rate)),
                 "truth_to_panel_errors_missing": int(round(truth_alleles * founder_error)),
             }
         ],
@@ -535,6 +540,8 @@ def _synthetic_truth_summary(
             "correct_edges": correct_edges,
             "missing_edges": true_edges - correct_edges,
             "true_edges": true_edges,
+            "correct_parent_states": correct_parent_states,
+            "exact_configurations": exact_configurations,
             "expected_states": {"one_observed_parent": one_observed_parent},
         },
         "chromosomes": [
@@ -560,8 +567,26 @@ def test_truth_summary_helper_accepts_perfect_structure_and_rejects_regressions(
         true_edges=54,
         extra_edges=0,
         one_observed_parent=18,
+        correct_parent_states=34,
+        exact_configurations=33,
     )
     test_truth.check_truth_summary(perfect_structure, "structure", *floors["structure"])
+
+    # Structure state/configuration collapse fails even when edge count clears its floor.
+    weak_structure_states = _synthetic_truth_summary(
+        called_fraction=0.97,
+        genotype_error=0.00003,
+        founder_error=0.0005,
+        phased_share=0.94,
+        correct_edges=40,
+        true_edges=54,
+        extra_edges=0,
+        one_observed_parent=18,
+        correct_parent_states=20,
+        exact_configurations=18,
+    )
+    with pytest.raises(AssertionError):
+        test_truth.check_truth_summary(weak_structure_states, "structure", *floors["structure"])
 
     # Any false positive parent edge fails.
     fp_structure = _synthetic_truth_summary(
@@ -573,44 +598,49 @@ def test_truth_summary_helper_accepts_perfect_structure_and_rejects_regressions(
         true_edges=54,
         extra_edges=1,
         one_observed_parent=18,
+        correct_parent_states=34,
+        exact_configurations=33,
     )
     with pytest.raises(AssertionError):
         test_truth.check_truth_summary(fp_structure, "structure", *floors["structure"])
 
     # Healthy lowdepth passes; coverage collapse or phase collapse fails.
     healthy_lowdepth = _synthetic_truth_summary(
-        called_fraction=0.83,
-        genotype_error=0.00015,
+        called_fraction=0.86,
+        genotype_error=0.00012,
         founder_error=0.012,
-        phased_share=0.92,
-        correct_edges=100,
+        founder_called_error=0.002,
+        phased_share=0.94,
+        correct_edges=115,
         true_edges=120,
     )
     test_truth.check_truth_summary(healthy_lowdepth, "lowdepth", *floors["lowdepth"])
 
     lowdepth_call_collapse = _synthetic_truth_summary(
         called_fraction=0.50,
-        genotype_error=0.00015,
+        genotype_error=0.00012,
         founder_error=0.012,
-        phased_share=0.92,
-        correct_edges=100,
+        founder_called_error=0.002,
+        phased_share=0.94,
+        correct_edges=115,
         true_edges=120,
     )
     with pytest.raises(AssertionError):
         test_truth.check_truth_summary(lowdepth_call_collapse, "lowdepth", *floors["lowdepth"])
 
     lowdepth_phase_collapse = _synthetic_truth_summary(
-        called_fraction=0.83,
-        genotype_error=0.00015,
+        called_fraction=0.86,
+        genotype_error=0.00012,
         founder_error=0.012,
+        founder_called_error=0.002,
         phased_share=0.60,
-        correct_edges=100,
+        correct_edges=115,
         true_edges=120,
     )
     with pytest.raises(AssertionError):
         test_truth.check_truth_summary(lowdepth_phase_collapse, "lowdepth", *floors["lowdepth"])
 
-    # Recombination floors reject weak interval recall (<0.75) or hit rate (<0.95).
+    # Recombination floors reject weak interval recall (<0.80) or hit rate (<0.96).
     weak_xo = _synthetic_truth_summary(
         called_fraction=0.97,
         genotype_error=0.00005,

@@ -47,147 +47,150 @@ from ..parameters import FixedKModelParameters
 # Cache bounds by entry count (one block's search stays far below them).
 FIT_CACHE_ENTRIES = 4096
 TRANSITION_CACHE_ENTRIES = 16384
-# Initial pattern slots per chunk of the lazily filled tables (doubled on demand up to 256).
+# Initial pattern slots per chunk of the lazily filled tables (doubled on demand).
 _PATTERN_INITIAL_SLOTS = 32
-_MAX_CHUNK_SLOTS = 256
 
-_COHORT = numba.types.Array(numba.float64, 3, "C", readonly=False)
+_F64_3C_RO = numba.types.Array(numba.float64, 3, "C", readonly=True)
+_BOOL_2C_RO = numba.types.Array(numba.boolean, 2, "C", readonly=True)
+_I64_1C_RO = numba.types.Array(numba.int64, 1, "C", readonly=True)
 _EMPTY_TABLE = np.zeros((1, 1), dtype=np.float64)
 
 
+def _ro_view(array: np.ndarray, dtype) -> np.ndarray:
+    """Zero-copy read-only C-contiguous view for single-overload kernel dispatch."""
+    view = np.ascontiguousarray(array, dtype=dtype).view()
+    view.flags.writeable = False
+    return view
+
+
 @kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.float64, 3, "C", readonly=gl_readonly),
-            numba.types.Array(numba.boolean, 2, "C", readonly=mask_readonly),
-            _COHORT,
-        )
-        for gl_readonly in (False, True)
-        for mask_readonly in (False, True)
-    ),
+    overloads=((_F64_3C_RO, _BOOL_2C_RO, _F64_3C_RO, _I64_1C_RO, _I64_1C_RO),),
     cache=True,
     parallel=True,
     nogil=True,
 )
-def _observed_log_emissions(likelihoods, observed, cohort):
-    """log GL at observed cells (0 elsewhere) and the unknown-unknown cost per cell (0 at unobserved cells): minus
-    the log of the cell's likelihood under the cohort genotype law (cohort[s, l] = its two homozygote shares)."""
+def _prepare_sample_tables(likelihoods, observed, cohort, bin_starts, bin_stops):
+    """Fused single-pass emission, cost and bin-base initialization (zero exp(log(GL)) round-trips)."""
     n, length, _ = likelihoods.shape
+    n_bins = len(bin_starts)
     log_probs = np.empty((n, length, 3), dtype=np.float64)
     cost_ww = np.empty((n, length), dtype=np.float64)
-    for s in prange(n):
-        for l in range(length):
-            if not observed[s, l]:
-                log_probs[s, l, 0] = 0.0
-                log_probs[s, l, 1] = 0.0
-                log_probs[s, l, 2] = 0.0
-                cost_ww[s, l] = 0.0
-                continue
-            q0 = cohort[s, l, 0]
-            q2 = cohort[s, l, 1]
-            q1 = 1.0 - (q0 + q2)
-            if q1 < 0.0:
-                q1 = 0.0
-            v0 = likelihoods[s, l, 0]
-            v1 = likelihoods[s, l, 1]
-            v2 = likelihoods[s, l, 2]
-            v0 = v0 if v0 > 1e-300 else 1e-300
-            v1 = v1 if v1 > 1e-300 else 1e-300
-            v2 = v2 if v2 > 1e-300 else 1e-300
-            log_probs[s, l, 0] = math.log(v0)
-            log_probs[s, l, 1] = math.log(v1)
-            log_probs[s, l, 2] = math.log(v2)
-            mixture = (q0 * v0 + q2 * v2) + q1 * v1
-            cost_ww[s, l] = -math.log(mixture if mixture > 1e-300 else 1e-300)
-    return log_probs, cost_ww
-
-
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.float64, 2, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.types.Array(numba.boolean, 2, "C", readonly=False),
-            _COHORT,
-        ),
-        (
-            numba.types.Array(numba.float64, 2, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.types.Array(numba.boolean, 2, "C", readonly=True),
-            _COHORT,
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
-def _update_costs(cost_ww, log_probs, observed, cohort):
-    """The H step's costs: per genotype (N, L, 3) minus the cell's log likelihood, and per known allele of a row
-    paired with an unknown copy (N, L, 2) minus the log of the cell's likelihood with that copy's allele drawn from
-    the cohort; the unknown-unknown total per sample (summed left to right)."""
-    n, length = cost_ww.shape
     ww_total = np.empty(n, dtype=np.float64)
-    genotype_cost = np.empty((n, length, 3), dtype=np.float64)
-    unknown_cost = np.empty((n, length, 2), dtype=np.float64)
+    genotype_cost_by_sample = np.empty((n, 3, length), dtype=np.float64)
+    unknown_cost_by_sample = np.empty((n, 2, length), dtype=np.float64)
+    c0b = np.empty((n, n_bins), dtype=np.float64)
+    kw_cb = np.empty((n, n_bins), dtype=np.float64)
+    ww_b = np.empty((n, n_bins), dtype=np.float64)
+    obs_bin_counts = np.empty((n, n_bins), dtype=np.int32)
+    sample_max_abs = np.zeros(n, dtype=np.float64)
     for s in prange(n):
-        total = 0.0
-        for l in range(length):
-            total += cost_ww[s, l]
-            lp0 = log_probs[s, l, 0]
-            lp1 = log_probs[s, l, 1]
-            lp2 = log_probs[s, l, 2]
-            genotype_cost[s, l, 0] = -lp0
-            genotype_cost[s, l, 1] = -lp1
-            genotype_cost[s, l, 2] = -lp2
-            if observed[s, l]:
+        ww_sum = 0.0
+        max_abs = 0.0
+        for b in range(n_bins):
+            s0 = bin_starts[b]
+            s1 = bin_stops[b]
+            acc0 = 0.0
+            acck = 0.0
+            accw = 0.0
+            obs_cnt = 0
+            for l in range(s0, s1):
+                if not observed[s, l]:
+                    log_probs[s, l, 0] = 0.0
+                    log_probs[s, l, 1] = 0.0
+                    log_probs[s, l, 2] = 0.0
+                    cost_ww[s, l] = 0.0
+                    genotype_cost_by_sample[s, 0, l] = 0.0
+                    genotype_cost_by_sample[s, 1, l] = 0.0
+                    genotype_cost_by_sample[s, 2, l] = 0.0
+                    unknown_cost_by_sample[s, 0, l] = 0.0
+                    unknown_cost_by_sample[s, 1, l] = 0.0
+                    continue
+                obs_cnt += 1
                 q0 = cohort[s, l, 0]
                 q2 = cohort[s, l, 1]
-                half_q1 = 0.5 * max(0.0, 1.0 - (q0 + q2))
+                q1 = 1.0 - (q0 + q2)
+                if q1 < 0.0:
+                    q1 = 0.0
+                half_q1 = 0.5 * q1
                 f_alt = q2 + half_q1
                 f_ref = q0 + half_q1
-                v0 = f_ref * math.exp(lp0) + f_alt * math.exp(lp1)
-                v1 = f_ref * math.exp(lp1) + f_alt * math.exp(lp2)
-                value0 = -math.log(v0 if v0 > 1e-300 else 1e-300)
-                value1 = -math.log(v1 if v1 > 1e-300 else 1e-300)
-            else:
-                value0 = 0.0
-                value1 = 0.0
-            unknown_cost[s, l, 0] = value0
-            unknown_cost[s, l, 1] = value1
-        ww_total[s] = total
-    return ww_total, genotype_cost, unknown_cost
+                v0 = likelihoods[s, l, 0]
+                v1 = likelihoods[s, l, 1]
+                v2 = likelihoods[s, l, 2]
+                v0 = v0 if v0 > 1e-300 else 1e-300
+                v1 = v1 if v1 > 1e-300 else 1e-300
+                v2 = v2 if v2 > 1e-300 else 1e-300
+                lp0 = math.log(v0)
+                lp1 = math.log(v1)
+                lp2 = math.log(v2)
+                mixture = (q0 * v0 + q2 * v2) + q1 * v1
+                c_ww = -math.log(mixture if mixture > 1e-300 else 1e-300)
+                p01 = f_ref * v0 + f_alt * v1
+                p12 = f_ref * v1 + f_alt * v2
+                m01 = math.log(p01 if p01 > 1e-300 else 1e-300)
+                m12 = math.log(p12 if p12 > 1e-300 else 1e-300)
+                log_probs[s, l, 0] = lp0
+                log_probs[s, l, 1] = lp1
+                log_probs[s, l, 2] = lp2
+                cost_ww[s, l] = c_ww
+                g0 = -lp0
+                g1 = -lp1
+                g2 = -lp2
+                u0 = -m01
+                u1 = -m12
+                genotype_cost_by_sample[s, 0, l] = g0
+                genotype_cost_by_sample[s, 1, l] = g1
+                genotype_cost_by_sample[s, 2, l] = g2
+                unknown_cost_by_sample[s, 0, l] = u0
+                unknown_cost_by_sample[s, 1, l] = u1
+                a0 = abs(g0)
+                if a0 > max_abs:
+                    max_abs = a0
+                a1 = abs(g1)
+                if a1 > max_abs:
+                    max_abs = a1
+                a2 = abs(g2)
+                if a2 > max_abs:
+                    max_abs = a2
+                au0 = abs(u0)
+                if au0 > max_abs:
+                    max_abs = au0
+                au1 = abs(u1)
+                if au1 > max_abs:
+                    max_abs = au1
+                ww_sum += c_ww
+                acc0 += lp0
+                acck += m01
+                accw -= c_ww
+            c0b[s, b] = acc0
+            kw_cb[s, b] = acck
+            ww_b[s, b] = accw
+            obs_bin_counts[s, b] = np.int32(obs_cnt)
+        ww_total[s] = ww_sum
+        sample_max_abs[s] = max_abs
+    return (
+        log_probs,
+        cost_ww,
+        ww_total,
+        genotype_cost_by_sample,
+        unknown_cost_by_sample,
+        c0b,
+        kw_cb,
+        ww_b,
+        obs_bin_counts,
+        sample_max_abs,
+    )
 
 
 @kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.types.Array(numba.boolean, 2, "C", readonly=False),
-            _COHORT,
-        ),
-        (
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.types.Array(numba.boolean, 2, "C", readonly=True),
-            _COHORT,
-        ),
-    ),
+    overloads=((_F64_3C_RO, _F64_3C_RO),),
     cache=True,
     parallel=True,
     nogil=True,
 )
-def _site_contraction_inputs(log_probs, observed, cohort):
-    """Per-site contraction terms for Option 4B chunked pattern tables and unit-bin fast path.
-
-    Returns:
-      a0_mat[N, L] = log_probs[s, l, 0]
-      m01_mat[N, L] = log((1 - f) exp(a0) + f exp(a1)) (0 when unobserved)
-      diff1[L, N] = a1 - a0
-      w[L, N] = a0 - 2 a1 + a2
-      kw_diff[L, N] = m12 - m01
-    """
+def _contraction_diffs_by_site(log_probs, unknown_cost_by_sample):
+    """Site-major contraction inputs from already-computed log_probs and unknown_cost (zero transcendental ops)."""
     n, length, _ = log_probs.shape
-    a0_mat = np.empty((n, length), dtype=np.float64)
-    m01_mat = np.empty((n, length), dtype=np.float64)
     diff1 = np.empty((length, n), dtype=np.float64)
     w = np.empty((length, n), dtype=np.float64)
     kw_diff = np.empty((length, n), dtype=np.float64)
@@ -196,92 +199,11 @@ def _site_contraction_inputs(log_probs, observed, cohort):
             a0 = log_probs[s, l, 0]
             a1 = log_probs[s, l, 1]
             a2 = log_probs[s, l, 2]
-            if observed[s, l]:
-                q0 = cohort[s, l, 0]
-                q2 = cohort[s, l, 1]
-                half_q1 = 0.5 * max(0.0, 1.0 - (q0 + q2))
-                f_alt = q2 + half_q1
-                f_ref = q0 + half_q1
-                p01 = f_ref * math.exp(a0) + f_alt * math.exp(a1)
-                p12 = f_ref * math.exp(a1) + f_alt * math.exp(a2)
-                m01 = math.log(p01 if p01 > 1e-300 else 1e-300)
-                m12 = math.log(p12 if p12 > 1e-300 else 1e-300)
-            else:
-                m01 = 0.0
-                m12 = 0.0
-            a0_mat[s, l] = a0
-            m01_mat[s, l] = m01
             diff1[l, s] = a1 - a0
             w[l, s] = (a0 + a2) - 2.0 * a1
-            kw_diff[l, s] = m12 - m01
-    return a0_mat, m01_mat, diff1, w, kw_diff
-
-
-@kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.float64, 2, "C", readonly=False),
-            numba.types.Array(numba.float64, 2, "C", readonly=False),
-            numba.types.Array(numba.float64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=b_ro),
-            numba.types.Array(numba.int64, 1, "C", readonly=b_ro),
-        )
-        for b_ro in (False, True)
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
-def _bin_base_emissions(a0_mat, m01_mat, cost_ww, bin_starts, bin_stops):
-    """Per-(sample, HMM bin) base log emissions: C0b = sum a0, kW_Cb = sum m01, ww_b = -sum cost_ww."""
-    n = a0_mat.shape[0]
-    n_bins = len(bin_starts)
-    c0b = np.empty((n, n_bins), dtype=np.float64)
-    kw_cb = np.empty((n, n_bins), dtype=np.float64)
-    ww_b = np.empty((n, n_bins), dtype=np.float64)
-    for s in prange(n):
-        for b in range(n_bins):
-            s0 = bin_starts[b]
-            s1 = bin_stops[b]
-            acc0 = 0.0
-            acck = 0.0
-            accw = 0.0
-            for l in range(s0, s1):
-                acc0 += a0_mat[s, l]
-                acck += m01_mat[s, l]
-                accw -= cost_ww[s, l]
-            c0b[s, b] = acc0
-            kw_cb[s, b] = acck
-            ww_b[s, b] = accw
-    return c0b, kw_cb, ww_b
-
-
-@kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.boolean, 2, "C", readonly=o_ro),
-            numba.types.Array(numba.int64, 1, "C", readonly=b_ro),
-            numba.types.Array(numba.int64, 1, "C", readonly=b_ro),
-        )
-        for o_ro in (False, True)
-        for b_ro in (False, True)
-    ),
-    cache=True,
-    nogil=True,
-)
-def _obs_bin_counts(observed, bin_starts, bin_stops):
-    """int32[N, B]: observed site counts per (sample, HMM bin) for observed-site-weighted D-proc."""
-    n = observed.shape[0]
-    n_bins = len(bin_starts)
-    out = np.empty((n, n_bins), dtype=np.int32)
-    for s in range(n):
-        for b in range(n_bins):
-            cnt = 0
-            for l in range(bin_starts[b], bin_stops[b]):
-                if observed[s, l]:
-                    cnt += 1
-            out[s, b] = np.int32(cnt)
-    return out
+            # unknown_cost = -m, so m12 - m01 == unknown_cost[0] - unknown_cost[1]
+            kw_diff[l, s] = unknown_cost_by_sample[s, 0, l] - unknown_cost_by_sample[s, 1, l]
+    return diff1, w, kw_diff
 
 
 @kernel(
@@ -612,9 +534,10 @@ def search_bytes(
     membership = TRANSITION_CACHE_ENTRIES * (8 * (n + 1) + 2 * 4 * n)
     n_states = k * (k + 1) // 2 + k + 1
     dp_slabs = max(4, int(threads))
-    # Per-thread DP scratch (em/alpha/beta across up to length bins) + parallel RLE output + 32 MiB frontier cap.
+    # Per-thread DP scratch (em/alpha/beta across up to length bins) + parallel RLE output + thread-scaled frontier cap.
     dp_scratch = 3 * 8 * n_states * length * dp_slabs + 17 * n * length + n * n_states
-    transient = max(64 << 20, dp_scratch + (32 << 20))
+    frontier_cap = max(32 << 20, (4 << 20) * max(1, int(threads)))
+    transient = max(64 << 20, dp_scratch + frontier_cap)
     return tables + patterns + caches + membership + transient
 
 
@@ -656,7 +579,8 @@ class FixedKWorkspace:
 
     def unknown_entry(self, k: int) -> float:
         """Nats a state pays for each unknown copy it holds at the first bin, and at a switch for each unknown copy
-        it holds beyond its source's: PATH_DIVISOR * log((1 - w) / (K w)), valid for either sign."""
+        it holds beyond its source's (per-edge known->unknown transition costs are clamped non-negative):
+        PATH_DIVISOR * log((1 - w) / (K w)), valid for either sign."""
         w = self.unknown_copy_mass
         return PATH_DIVISOR * math.log((1.0 - w) / (int(k) * w))
 
@@ -759,26 +683,31 @@ class FixedKWorkspace:
         self.n_chunks = int(len(self.chunk_starts))
         self.one_chunk_per_bin = bool(self.n_chunks == self.n_bins)
 
-        self.log_probs, self.cost_ww = _observed_log_emissions(
-            np.ascontiguousarray(likelihoods, dtype=np.float64), self.observed, self.cohort
+        (
+            self.log_probs,
+            self.cost_ww,
+            self.ww_total_cost,
+            self.genotype_cost_by_sample,
+            self.unknown_cost_by_sample,
+            self.c0b,
+            self.kw_cb,
+            self.ww_bin_emissions,
+            self.obs_bin_counts,
+            sample_max_abs,
+        ) = _prepare_sample_tables(
+            _ro_view(likelihoods, np.float64),
+            _ro_view(self.observed, np.bool_),
+            _ro_view(self.cohort, np.float64),
+            _ro_view(self.bin_starts, np.int64),
+            _ro_view(self.bin_stops, np.int64),
         )
-        self.ww_total_cost, genotype_cost, unknown_cost = _update_costs(
-            self.cost_ww, self.log_probs, self.observed, self.cohort
-        )
-        self.h_term_bound = 2.0 * max(
-            float(np.max(np.abs(genotype_cost), initial=0.0)), float(np.max(np.abs(unknown_cost), initial=0.0))
-        )
+        self.h_term_bound = 2.0 * float(np.max(sample_max_abs, initial=0.0))
         self._costs_by_site = None
-        self.genotype_cost_by_sample = np.ascontiguousarray(genotype_cost.transpose(0, 2, 1))
-        self.unknown_cost_by_sample = np.ascontiguousarray(unknown_cost.transpose(0, 2, 1))
 
-        a0_mat, m01_mat, diff1, w_arr, kw_diff = _site_contraction_inputs(
-            self.log_probs, self.observed, self.cohort
+        diff1, w_arr, kw_diff = _contraction_diffs_by_site(
+            _ro_view(self.log_probs, np.float64),
+            _ro_view(self.unknown_cost_by_sample, np.float64),
         )
-        self.c0b, self.kw_cb, self.ww_bin_emissions = _bin_base_emissions(
-            a0_mat, m01_mat, self.cost_ww, self.bin_starts, self.bin_stops
-        )
-        self.obs_bin_counts = _obs_bin_counts(self.observed, self.bin_starts, self.bin_stops)
         self.diff1 = diff1
         self.w = w_arr
         self.kw_diff = kw_diff
@@ -819,7 +748,6 @@ class FixedKWorkspace:
             tied_h_sweeps=0,
             commuting_tied_h_sweeps=0,
             stationary_tied_h_sweeps=0,
-            dense_a_h_reuses=0,
             cert_hits=0,
             cert_total=0,
         )
@@ -853,7 +781,7 @@ class FixedKWorkspace:
 
     @staticmethod
     def state_key(haplotypes) -> tuple:
-        matrix = np.asarray(haplotypes)
+        matrix = np.ascontiguousarray(haplotypes, dtype=np.int64)
         packed = _pack_state(matrix)
         return (int(matrix.shape[0]), int(matrix.shape[1]), packed.tobytes())
 
@@ -885,11 +813,12 @@ class FixedKWorkspace:
     def remember_transition(
         self, key, assignment, next_key, changes, schedule_reverse=False, usage_tie=False, commuting=False
     ):
-        transition = (assignment, next_key, int(changes), bool(usage_tie))
+        effective_tie = bool(usage_tie and not commuting)
+        transition = (assignment, next_key, int(changes), effective_tie)
         self.remember_assignment(key, assignment)
         schedules = self.transitions.setdefault(key, [None, None])
         schedules[int(bool(schedule_reverse))] = transition
-        if not usage_tie or commuting or changes == 0:
+        if not effective_tie or changes == 0:
             schedules[:] = (transition, transition)
         self.transitions.move_to_end(key)
         while len(self.transitions) > TRANSITION_CACHE_ENTRIES:
@@ -902,6 +831,13 @@ class FixedKWorkspace:
         if limit <= 0:
             return (limit,) + FixedKWorkspace.state_key(haplotypes)
         return (limit, bool(schedule_reverse)) + FixedKWorkspace.state_key(haplotypes)
+
+    @staticmethod
+    def fit_key_from_state(state_key: tuple, max_iterations: int, schedule_reverse: bool = False) -> tuple:
+        limit = int(max_iterations)
+        if limit <= 0:
+            return (limit,) + state_key
+        return (limit, bool(schedule_reverse)) + state_key
 
     def cached_fit(self, key):
         """A remembered fit tuple, with its panel stored bit-packed."""
@@ -917,8 +853,9 @@ class FixedKWorkspace:
     def fit_encountered_usage_tie(self, key):
         return bool(self.fits[key][2])
 
-    def remember_fit(self, key, result, *, fixed_point, schedule_reverse=False, usage_tie=False):
-        packed = self.state_key(result[0])
+    def remember_fit(self, key, result, *, fixed_point, schedule_reverse=False, usage_tie=False, packed=None):
+        if packed is None:
+            packed = self.state_key(result[0])
         self.fits[key] = (packed, tuple(result[1:]), bool(usage_tie))
         self.fits.move_to_end(key)
         while len(self.fits) > FIT_CACHE_ENTRIES:
@@ -933,11 +870,13 @@ class FixedKWorkspace:
     def fixed_point_key(haplotypes) -> tuple:
         return FixedKWorkspace.state_key(haplotypes)
 
-    def certifies_fixed_point(self, haplotypes, schedule_reverse=None) -> bool:
-        key = self.fixed_point_key(haplotypes)
+    def certifies_fixed_point_key(self, key: tuple, schedule_reverse=None) -> bool:
         if schedule_reverse is not None:
             return (bool(schedule_reverse), key) in self.fixed_point_keys
         return (False, key) in self.fixed_point_keys and (True, key) in self.fixed_point_keys
+
+    def certifies_fixed_point(self, haplotypes, schedule_reverse=None) -> bool:
+        return self.certifies_fixed_point_key(self.fixed_point_key(haplotypes), schedule_reverse)
 
 
 __all__ = ["FixedKWorkspace", "PatternTables", "search_bytes", "bin_layout", "state_switch_cost"]

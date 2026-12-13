@@ -7,7 +7,8 @@ completed join is durable before the level gather runs.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from time import perf_counter
 from typing import TypeVar
@@ -19,7 +20,7 @@ from haplotype_reconstruction.contracts.panels import FounderComponent, Prepared
 from haplotype_reconstruction.engine.cpu import thread_team
 from haplotype_reconstruction.engine.graph import ResourceRequest, ResultRef, Task, TaskKey
 from haplotype_reconstruction.engine.lanes import minimum_teams
-from haplotype_reconstruction.engine.workers import SharedArrayRef
+from haplotype_reconstruction.engine.workers import SharedArrayRef, attach_shared_array, owned_shared_ref
 from haplotype_reconstruction.science.assembly.evidence import AssemblyEvidence
 from haplotype_reconstruction.science.assembly.hierarchy.batch import run_batch
 from haplotype_reconstruction.science.assembly.hierarchy.costs import (
@@ -39,6 +40,21 @@ from .records import JOINS, RecordCapability, join_code, join_derivation, load_j
 T = TypeVar("T")
 
 
+@contextmanager
+def _attached_view(array: np.ndarray | SharedArrayRef | None) -> Iterator[np.ndarray | None]:
+    """Borrow an array or attach a SharedArrayRef read-only, dropping the view before closing the handle."""
+    if array is None or isinstance(array, np.ndarray):
+        yield array
+        return
+    handle, view = attach_shared_array(array, track=False)
+    view.flags.writeable = False
+    try:
+        yield view
+    finally:
+        del view
+        handle.close()
+
+
 def execute_join(
     task: JoinTask,
     scoring: np.ndarray | SharedArrayRef,
@@ -47,7 +63,7 @@ def execute_join(
     *,
     cores: int = 1,
     cohort: np.ndarray | None = None,
-    plain: np.ndarray | None = None,
+    plain: np.ndarray | SharedArrayRef | None = None,
 ) -> JoinRecord:
     """Execute one whole batch and atomically publish it before returning. ``plain``: the contig's uncorrected
     centred view for the linker when ``scoring`` carries the read-sharing correction (AssemblyEvidence.neutral).
@@ -69,14 +85,20 @@ def execute_join(
 
 
 def _execute(
-    task: JoinTask, scoring: np.ndarray | SharedArrayRef, cores: int, progress, cohort: np.ndarray | None = None,
-    plain: np.ndarray | None = None,
+    task: JoinTask,
+    scoring: np.ndarray | SharedArrayRef,
+    cores: int,
+    progress,
+    cohort: np.ndarray | None = None,
+    plain: np.ndarray | SharedArrayRef | None = None,
 ) -> JoinRecord:
     began = perf_counter()
-    with attached_scoring(scoring) as data, thread_team(default=cores):
+    with attached_scoring(scoring) as data, _attached_view(plain) as plain_data, thread_team(default=cores):
         # The task's live allowance: the join search re-reads it at its boundaries, so a long batch grows into CPUs
         # its finished peers left (a fixed budget kept a tail batch on the cores it started with).
-        result = run_batch(task, data, JoinTeam(batch_threads(task)), progress=progress, cohort=cohort, plain=plain)
+        result = run_batch(
+            task, data, JoinTeam(batch_threads(task)), progress=progress, cohort=cohort, plain=plain_data
+        )
     return replace(result, seconds=perf_counter() - began)
 
 
@@ -123,7 +145,13 @@ def expand_level(
         )
     code = join_code()
     identities = {
-        t.index: join_derivation(t, evidence.scoring, evidence_identity=evidence.identity, code=code).identity
+        t.index: join_derivation(
+            t,
+            evidence.scoring,
+            evidence_identity=evidence.identity,
+            scoring_identity=evidence.scoring_identity,
+            code=code,
+        ).identity
         for t in planned.tasks
     }
     plan = [(a, b, identities.get(index)) for index, (a, b) in enumerate(planned.partition.ranges)]
@@ -139,19 +167,27 @@ def expand_level(
     # The level's straggler batches start on a minimum team of their useful width (engine minimum_teams).
     works = [batch_work(item) for item in missing]
     teams = minimum_teams(works, [batch_team_width(item) for item in missing], max_cores)
+    scoring_arg: np.ndarray | SharedArrayRef = (
+        scoring_ref if scoring_ref is not None else (owned_shared_ref(evidence.scoring) or evidence.scoring)
+    )
+    plain_arg: np.ndarray | SharedArrayRef | None = None
+    if evidence.corrected and evidence.neutral is not None:
+        plain_arg = owned_shared_ref(evidence.neutral) or evidence.neutral
+    # Join search, linker EM and count rule never read cohort; omit it from batch IPC.
+    batch_kwargs = dict(plain=plain_arg) if plain_arg is not None else {}
     pending = []
     for item, work, team in zip(missing, works, teams, strict=True):
         key = replace(parent, unit=f"{parent.unit}.batch{item.index}")
         # Batches are independent (each publishes its own join under a claim; the gather places them by index), so
         # they run side by side across the contig's lane. Pinning them to the parent's worker
         # would serialize independent batches on that worker's threads.
+        # Strip unused PreparedPanel alt_probability/support (~88% of panel bytes) from the batch IPC payload.
         pending.append(
             Task(
                 key,
                 execute_join,
-                args=(item, evidence.scoring if scoring_ref is None else scoring_ref, records, identities[item.index]),
-                # with the read-sharing correction in scoring, the linker reads the uncorrected (neutral) view
-                kwargs=dict(cohort=evidence.cohort, **(dict(plain=evidence.neutral) if evidence.corrected else {})),
+                args=(item.stripped_for_transport(), scoring_arg, records, identities[item.index]),
+                kwargs=batch_kwargs,
                 resources=ResourceRequest(
                     team, max(team, max_cores), batch_memory_bytes(item), cost=work, width=batch_team_width(item)
                 ),

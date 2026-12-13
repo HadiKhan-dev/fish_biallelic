@@ -24,7 +24,6 @@ No truth, pedigree or founder panel enters fitting.
 from __future__ import annotations
 
 import numpy as np
-from numba import prange, types
 
 from haplotype_reconstruction.contracts.evidence import (
     ReadModelComparison,
@@ -32,7 +31,6 @@ from haplotype_reconstruction.contracts.evidence import (
     ReadModelFit,
     SharedFitDetails,
 )
-from haplotype_reconstruction.core.kernels import kernel
 from haplotype_reconstruction.core.ties import TieCount, TieCounts
 
 from . import fit as fits
@@ -240,7 +238,12 @@ def _step(gains, config: ReadModelParameters):
     count = len(gains)
     gain = float(gains.sum())
     error = float(np.sqrt(count * gains.var(ddof=1))) if count > 1 else float("nan")
-    z = gain / error if error > 0 else (float("inf") if gain > 0 else 0.0)
+    if error > 0.0:
+        z = gain / error
+    elif error == 0.0:
+        z = float("inf") if gain > 0.0 else (float("-inf") if gain < 0.0 else 0.0)
+    else:
+        z = float("nan")
     return gain, error, z, bool(count > 0 and gain > 0)
 
 
@@ -291,18 +294,4 @@ def select(blocks, names, config: ReadModelParameters, exposure=None):
     return names[current], steps
 
 
-@kernel(overloads=((types.Array(types.int32, 3, "C", readonly=True),),), cache=True, parallel=True, nogil=True)
-def maximum_depth(counts):
-    n, length = counts.shape[:2]
-    per_sample = np.zeros(n, np.int64)
-    for sample in prange(n):
-        deepest = 0
-        for site in range(length):
-            depth = counts[sample, site, 0] + counts[sample, site, 1]
-            if depth > deepest:
-                deepest = depth
-        per_sample[sample] = deepest
-    return per_sample.max() if n else 0
-
-
-__all__ = ["ReadModelDecision", "histograms", "block_scores", "calibrate", "select", "maximum_depth"]
+__all__ = ["ReadModelDecision", "histograms", "block_scores", "calibrate", "select"]

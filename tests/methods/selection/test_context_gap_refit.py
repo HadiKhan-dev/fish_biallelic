@@ -387,12 +387,23 @@ def test_p3_context_refit_defers_cavity_copy_and_reuses_cohort_law(monkeypatch):
         assert cavity_copy_shapes == []
         assert cohort_calls == [(False, True)]
 
-    # 2. Component with active single-carrier blocks copies ONLY active blocks, not all 10 blocks.
+    # 2. Component with active single-carrier blocks: with B-154 upfront transpose into (B_sub, N, S, S),
+    #    single-bin active blocks already have C-contiguous (N, S, S) slices (0 per-block ascontiguousarray copies),
+    #    while sub-binned active blocks copy only active blocks (< len(starts)).
     fx_act = _build_stretch_fixture(seed=44112, mode="single_carrier")
     cavity_copy_shapes.clear()
     context_refit.refit_component(
         fx_act["h_inf"], fx_act["gl"], fx_act["obs"], fx_act["starts"], fx_act["stops"],
         fx_act["intervals"], COPYING_RATE, cfg, 0.01, cohort=fx_act["cohort"], reverse=False,
+    )
+    assert cavity_copy_shapes == []
+
+    cavity_copy_shapes.clear()
+    sm_act = np.linspace(0.0, 0.12, fx_act["h_inf"].shape[1], dtype=np.float64)
+    context_refit.refit_component(
+        fx_act["h_inf"], fx_act["gl"], fx_act["obs"], fx_act["starts"], fx_act["stops"],
+        fx_act["intervals"], COPYING_RATE, cfg, 0.01, cohort=fx_act["cohort"], reverse=False,
+        site_morgans=sm_act,
     )
     assert 1 <= len(cavity_copy_shapes) < len(fx_act["starts"])
 

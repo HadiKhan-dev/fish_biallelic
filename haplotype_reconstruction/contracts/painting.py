@@ -11,13 +11,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import IntEnum
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 from numba import prange, types
 from numpy.typing import NDArray
-
-from haplotype_reconstruction.science.painting.parameters import PaintingParameters
 
 from ..core.errors import InvariantError
 from ..core.kernels import kernel
@@ -25,6 +23,9 @@ from ..core.ties import TieCounts
 from .panels import ComponentPanel, FounderComponent, PreparedPanel, materialise_released
 from .payload import from_payload, to_payload
 from .roles import freeze_record_arrays, record_field, require_schema, schema_field
+
+if TYPE_CHECKING:
+    from ..science.painting.parameters import PaintingParameters
 
 
 class TrackStatus(IntEnum):
@@ -356,18 +357,15 @@ class ComponentPainting:
     held_out_cells: NDArray[np.int32] | None = record_field(
         "call", axes=("K", "2"), units="1", dtype="int32", default=None, kw_only=True
     )
-    """The fine painting (4.34): the (sample, selected-site index) cells whose leave-one-site-out carrier
-    (painting.held_out: the singleton named pair whose posterior mass without the site's evidence reaches the release
-    gate at the site's bin) differs from the released labels there; ``held_out_rows`` int16[K, 2] their carrier rows
-    (-1, -1: none). None when not computed (every other painting)."""
+    """Optional leave-one-site-out carrier override cells (sample, selected-site index), kept None in current
+    paintings and retained as optional fields for checkpoint compatibility with stored schema-6 records."""
     held_out_rows: NDArray[np.int16] | None = record_field(
         "call", axes=("K", "2"), units="1", dtype="int16", default=None, kw_only=True
     )
     held_out_routes: NDArray[np.int64] | None = record_field(
         "report", axes=("3",), units="cells", dtype="int64", default=None, kw_only=True
     )
-    """Cells of eligible samples by held-out route (painting.held_out): nothing to remove, decided by the mediant
-    bound, computed exactly."""
+    """Optional route counts matching ``held_out_cells`` when present, else None."""
 
     def published_view(self) -> ComponentPainting:
         """This component with its published calls (published_status) in place of the evidence release: the same
@@ -377,11 +375,17 @@ class ComponentPainting:
         tracks name no class. Itself when the product has no published calls."""
         if self.published_status is None:
             return self
+        if self.published_member_ids is None:
+            raise InvariantError("published painting view requires published_member_ids when published_status is set")
         status = np.asarray(self.published_status)
         local = status == int(TrackStatus.LOCAL_ALLELE_EQUIVALENCE)
         stage_one = np.isin(status, _STAGE_ONE_STATUSES)
         classes = np.where(stage_one, self.classes, -1).astype(np.int32)
         if np.any(local):
+            if self.paths is None:
+                raise InvariantError(
+                    "published painting view requires decoded paths for LOCAL_ALLELE_EQUIVALENCE tracks"
+                )
             sample, track, bin_index = np.nonzero(local)
             states = np.asarray(self.paths, dtype=np.int64)[sample, track, bin_index]
             classes[sample, track, bin_index] = np.asarray(self.local_keys)[bin_index, states]
@@ -784,6 +788,8 @@ def painting_from_payload(
         )
     packed = payload.get("packed_emissions", (None,) * count)
     genotypes = payload.get("genotype_laws", (None,) * count)
+    from ..science.painting.parameters import PaintingParameters
+
     return Painting(
         contig=payload["contig"],
         sample_ids=tuple(payload["sample_ids"]),

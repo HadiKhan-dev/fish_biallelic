@@ -13,10 +13,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
+import math
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 import numpy as np
 
+from ...contracts.likelihoods import gather_likelihoods
 from ...contracts.phase import (
     AlleleUncertainty,
     MeiosisChain,
@@ -39,7 +41,14 @@ from ..painting.api import (
     state_alt_probabilities,
     unpack_emissions,
 )
-from .agreement import agreement, edge_chains, high_noncopy, set_start_bins, withhold_local_phase
+from .agreement import (
+    agreed_bin_resets,
+    agreement,
+    edge_chains,
+    high_noncopy,
+    unanchored_frame_bins,
+    withhold_local_phase,
+)
 from .allele_evidence import allele_evidence, allele_prior, flip_probabilities
 from .inputs import _state_alleles, edge_rates
 from .junctions import JunctionInputs, junction_candidates, withheld_joins
@@ -346,7 +355,7 @@ def _solve_models(inputs, parameters, emissions, rates, map_work=None, concurren
     return models, parents
 
 
-def _forced_breaks(inputs, models, parents, bin_edges, painting_ties):
+def _forced_breaks(inputs, models, parents, bin_edges, painting_ties, *, ties=None):
     """Union junctions, parental-pairing ambiguity and painting ties; only isolated ties may bridge (FP10-FP12)."""
     model, mirror = models
     bins = inputs.painting.bins
@@ -367,7 +376,8 @@ def _forced_breaks(inputs, models, parents, bin_edges, painting_ties):
             for child in [parent] + solved.children_of(parent):
                 pairing.setdefault(child, set()).add(int(edge))
     positions = inputs.observations.positions
-    ties = tie_break_bins((inputs.painting,), positions, parents, bin_edges, boundaries=painting_ties)
+    if ties is None:
+        ties = tie_break_bins((inputs.painting,), positions, parents, bin_edges, boundaries=painting_ties)
     break_bins, tie_cuts = [], []
     for sample in range(len(parents)):
         tie_bins = ties[sample]
@@ -404,6 +414,25 @@ def _uncertainty(model, inputs, site_bins, site_alleles, site_gl, site_cohort, m
     )
     prior = allele_prior(inputs.refit.prior_ones, inputs.refit.prior_called)
     return AlleleUncertainty(evidence, flip_probabilities(evidence, site_alleles, prior), prior)
+
+
+def _component_copy_switch_rate(transitions, bin_distance_morgans: np.ndarray) -> float:
+    """Copying-process reset rate (Morgan^-1) from painting's switch_rate, else median -log1p(-reset)/d_m, fallback 1.0."""
+    rate = float(getattr(transitions, "switch_rate", 0.0))
+    if math.isfinite(rate) and rate > 0.0:
+        return rate
+    reset = np.asarray(transitions.reset, dtype=np.float64)
+    dm = np.asarray(bin_distance_morgans, dtype=np.float64)
+    n = min(len(reset), len(dm))
+    if n > 0:
+        r = reset[:n]
+        d = dm[:n]
+        valid = np.isfinite(r) & np.isfinite(d) & (d > 0.0) & (r > 0.0) & (r < 1.0)
+        if np.any(valid):
+            est = float(np.median(-np.log1p(-r[valid]) / d[valid]))
+            if math.isfinite(est) and est > 0.0:
+                return est
+    return 1.0
 
 
 def _resolve_calibration_reference(source: Any) -> CalibrationReference | None:
@@ -567,6 +596,7 @@ def _sample_releases(
                 stack.append(p)
 
     carry_bp = workspace.read_carry_bp
+    copy_switch_rate = _component_copy_switch_rate(inputs.painting.transitions, inputs.genetic_map.distance_morgans)
     parent_states: list[dict[int, ParentHomologues]] = [{} for _ in range(n_solves)]
 
     for wave_idx, wave in enumerate(waves):
@@ -592,6 +622,7 @@ def _sample_releases(
                     p_states,
                     return_parent_state=is_needed_parent,
                     bin_centers=inputs.painting.bins.centers,
+                    copy_switch_rate=copy_switch_rate,
                 )
                 wave_work.append((solve_idx, n, jobs[solve_idx][n], refine_ctx, is_pending, completed))
         if wave_work:
@@ -674,6 +705,10 @@ def phase_component(
 
 
 def _phase_component(inputs, parameters, workspace):
+    return _phase_component_with_ties(inputs, parameters, workspace)[0]
+
+
+def _phase_component_with_ties(inputs, parameters, workspace):
     rates = edge_rates(inputs.painting, inputs.genetic_map, parameters)
 
     def solve():
@@ -697,13 +732,20 @@ def _phase_component(inputs, parameters, workspace):
     painting_ties = tie_boundaries(
         (painting,), inputs.observations.positions, range(model.N), map_work=map_work, solves=(model.X, mirror.X)
     )
-    junctions, withheld, pairing, break_bins, tie_cuts = _forced_breaks(inputs, models, parents, bin_edges, painting_ties)
-    site_indices, site_bins, site_alleles, panel_columns = _release_sites(inputs, bin_edges, model.B)
-    site_gl = (
-        np.ascontiguousarray(inputs.observations.likelihoods[:, site_indices], dtype=np.float32)
-        if workspace.prepare_likelihoods is None
-        else workspace.prepare_likelihoods(inputs.observations, site_indices, site_bins)
+    ties = tie_break_bins((painting,), inputs.observations.positions, parents, bin_edges, boundaries=painting_ties)
+    junctions, withheld, pairing, break_bins, tie_cuts = _forced_breaks(
+        inputs, models, parents, bin_edges, painting_ties, ties=ties
     )
+    site_indices, site_bins, site_alleles, panel_columns = _release_sites(inputs, bin_edges, model.B)
+    if workspace.prepare_likelihoods is None:
+        raw_gl = (
+            inputs.observations.likelihoods[:, site_indices]
+            if isinstance(inputs.observations.likelihoods, np.ndarray)
+            else gather_likelihoods(inputs.observations.likelihoods, site_indices)
+        )
+        site_gl = np.ascontiguousarray(raw_gl, dtype=np.float32)
+    else:
+        site_gl = workspace.prepare_likelihoods(inputs.observations, site_indices, site_bins)
     # The released sites' cohort genotype frequencies: the outlier law of the release's site model (A12).
     site_cohort = CohortColumns(inputs.observations.loo_frequencies, site_indices)
     yield_ctx = (
@@ -748,7 +790,13 @@ def _phase_component(inputs, parameters, workspace):
 
     # Samples' agreements and local masks are independent after the origin scan.
     agreed = tuple(map_work(agree_sample, range(model.N)))
-    starts = tuple(map_work(lambda value: set_start_bins(value.set_starts, site_bins, model.B), agreed))
+    starts = tuple(
+        map_work(
+            lambda sample: agreed_bin_resets(releases[0][sample], releases[1][sample], agreed[sample], site_bins, model.B),
+            range(model.N),
+        )
+    )
+    unanchored = tuple(unanchored_frame_bins(a, site_bins, model.B) for a in agreed)
     chains = edge_chains(
         model,
         mirror,
@@ -757,6 +805,7 @@ def _phase_component(inputs, parameters, workspace):
         rates.theta_m,
         starts,
         parameters.phase_posterior,
+        unanchored=unanchored,
         map_work=workspace.map_work or map,
     )
     result = PhaseComponentResult(
@@ -788,7 +837,7 @@ def _phase_component(inputs, parameters, workspace):
             for p, c, k in zip(inputs.pedigree.parents, inputs.pedigree.children, inputs.pedigree.slots, strict=False)
         ),
     )
-    return PhaseComponentState(
+    state = PhaseComponentState(
         emissions,
         rates,
         parents,
@@ -800,6 +849,7 @@ def _phase_component(inputs, parameters, workspace):
         starts,
         result,
     )
+    return state, ties
 
 
 def phase_contig(
@@ -861,7 +911,24 @@ def phase_contig(
             mirrored.append(None)
             pairing_rows.append(None)
             continue
-        state = phase_component(component, parameters, workspace)
+        if workspace.memo is None:
+            state, ties = _phase_component_with_ties(component, parameters, workspace)
+        else:
+            saved = workspace.memo.lookup((component.component, "component"))
+            if saved is not None:
+                state = saved
+                positions_local = component.observations.positions
+                painting_ties = tie_boundaries(
+                    (painted,),
+                    positions_local,
+                    range(n),
+                    map_work=workspace.map_work or map,
+                    solves=tuple(solve.X for solve in state.result.solves),
+                )
+                ties = tie_break_bins((painted,), positions_local, state.parents, bin_edges, boundaries=painting_ties)
+            else:
+                state, ties = _phase_component_with_ties(component, parameters, workspace)
+                workspace.memo.save((component.component, "component"), state)
         first, second = state.result.solves
         histories.append(len(first.history) - 1)
         settled.append(first.settled and second.settled)
@@ -870,12 +937,6 @@ def phase_contig(
         mirror_row, pairing_row = solve_diagnostics(state, parameters)
         mirrored.append(mirror_row)
         pairing_rows.append(pairing_row)
-        positions_local = component.observations.positions
-        painting_ties = tie_boundaries(
-            (painted,), positions_local, range(n), map_work=workspace.map_work or map,
-            solves=tuple(solve.X for solve in state.result.solves),
-        )
-        ties = tie_break_bins((painted,), positions_local, state.parents, bin_edges, boundaries=painting_ties)
         indices = lo + state.result.site_indices
 
         def write_sample(sample, state=state, ties=ties, indices=indices, lo=lo):

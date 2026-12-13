@@ -81,6 +81,8 @@ __all__ = [
     "release_shared_value",
     "share_output",
     "release_output",
+    "current_affinity",
+    "owned_shared_ref",
     "RecyclingPolicy",
     "WorkerGroup",
 ]
@@ -302,8 +304,12 @@ def empty_shared_array(shape, dtype) -> tuple[SharedMemory, SharedArrayRef, np.n
         raise
 
 
-def attach_shared_array(ref: SharedArrayRef, *, track: bool = True) -> tuple[SharedMemory, np.ndarray]:
-    """Attach to a segment created by create_shared_array; return (handle, array view)."""
+def attach_shared_array(ref: SharedArrayRef, *, track: bool = False) -> tuple[SharedMemory, np.ndarray]:
+    """Attach to a segment created by create_shared_array; return (handle, array view).
+
+    Defaults ``track=False`` because attachers do not own segment unlinking (Python 3.13+
+    otherwise registers attached segments with the attacher's resource tracker).
+    """
     from .memory import mark_in_use
 
     dtype = np.dtype(ref.dtype)
@@ -325,12 +331,12 @@ def close_shared_memory(handles, *, unlink: bool = False) -> None:
     for handle in handles:
         try:
             handle.close()
-        except Exception:
+        except (OSError, BufferError, ValueError):
             pass
         if unlink:
             try:
                 handle.unlink()
-            except Exception:
+            except OSError:
                 pass
 
 
@@ -584,7 +590,14 @@ class _SharedBacking:
         if self.key is not None and _SHARED_BACKINGS.get(self.key) is self:
             del _SHARED_BACKINGS[self.key]
         if isinstance(self.handle, SharedMemory):
-            close_shared_memory([self.handle], unlink=True)
+            try:
+                self.handle.unlink()
+            except OSError:
+                pass
+            if not _close_reply_handle(self.handle):
+                gc.collect()
+                if not _close_reply_handle(self.handle):
+                    _REPLY_UNCLOSED.append(self.handle)
             _announce_shared("shared-", (self.handle.name,))
         else:
             self.handle.close()
@@ -783,6 +796,45 @@ def release_shared_value(reference: SharedValue) -> None:
         backing.release()
 
 
+_OWNED_ARRAY_REFS: dict[int, tuple[weakref.ref, SharedArrayRef, tuple[str, str], int]] = {}
+
+
+def current_affinity() -> str | None:
+    """The running task's affinity key, or None outside an affinity task."""
+    return _ACTIVE_AFFINITY
+
+
+def _register_owned_array(array: np.ndarray, reference: SharedArrayRef, identity: tuple[str, str]) -> None:
+    key = id(array)
+    address = int(array.__array_interface__["data"][0])
+
+    def forget(ref: weakref.ref, key: int = key) -> None:
+        entry = _OWNED_ARRAY_REFS.get(key)
+        if entry is not None and entry[0] is ref:
+            _OWNED_ARRAY_REFS.pop(key, None)
+
+    _OWNED_ARRAY_REFS[key] = (weakref.ref(array, forget), reference, identity, address)
+
+
+def owned_shared_ref(array: np.ndarray) -> SharedArrayRef | None:
+    """The live SharedArrayRef backing ``array`` if created by ``share_output`` on this worker, else None."""
+    if not isinstance(array, np.ndarray) or not array.flags.c_contiguous or not _plain_dtype(array.dtype):
+        return None
+    address = int(array.__array_interface__["data"][0])
+    item: Any = array
+    while isinstance(item, np.ndarray):
+        entry = _OWNED_ARRAY_REFS.get(id(item))
+        if entry is not None and entry[0]() is item and entry[2] in _SHARED_OWNED:
+            reference = entry[1]
+            extent = math.prod(reference.shape) * np.dtype(reference.dtype).itemsize
+            if address == entry[3] and array.nbytes == extent:
+                if tuple(array.shape) == reference.shape and array.dtype.str == reference.dtype:
+                    return reference
+                return SharedArrayRef(reference.name, tuple(array.shape), array.dtype.str)
+        item = item.base
+    return None
+
+
 def share_output(shape, dtype, key: str) -> tuple[SharedArrayRef, np.ndarray]:
     """A writable shared array owned by the calling task's affinity like a SharedValue: subtasks attach
     its reference (attach_shared_array) and each fills its own part; ``release_output(key)`` unlinks it after its last
@@ -799,11 +851,14 @@ def share_output(shape, dtype, key: str) -> tuple[SharedArrayRef, np.ndarray]:
     backing.users = 1
     _SHARED_OWNED[identity] = [backing]
     _announce_shared("shared+", (handle.name,))
+    _register_owned_array(view, reference, identity)
     return reference, view
 
 
-def release_output(key: str) -> None:
+def release_output(key: str, *, missing_ok: bool = False) -> None:
     """Unlink the calling affinity's shared output ``key`` (drop the views of it first)."""
+    if missing_ok and (_ACTIVE_AFFINITY is None or (_ACTIVE_AFFINITY, key) not in _SHARED_OWNED):
+        return
     release_shared_value(SharedValue(_ACTIVE_AFFINITY, key, None, ()))
 
 
@@ -899,7 +954,16 @@ def perform_task(task: Task, token: tuple[int, int], budget: CpuBudget, *, keep_
             ):
                 value = _readonly(task.function(*args, **kwargs))
                 if keep_gathers and task.affinity is not None and isinstance(value, Expansion):
-                    value = replace(value, gather=_kept_gather(value.gather, task.affinity))
+                    subtasks = tuple(
+                        _kept_task(child, task.affinity) if child.affinity == task.affinity else child
+                        for child in value.subtasks
+                    )
+                    gather = (
+                        _kept_task(value.gather, task.affinity)
+                        if value.gather.affinity in (None, task.affinity)
+                        else value.gather
+                    )
+                    value = replace(value, subtasks=subtasks, gather=gather)
         except ClaimBusy as error:
             value = Deferred(str(error))
         except bootstrap.RunInterrupted:
@@ -989,7 +1053,10 @@ def _graph_worker(connection: Any, settings: Any, groups: tuple[PoolCounters, ..
                 # Expanding chain steps return large child arrays; parallel copying keeps their
                 # shared-memory transfer from holding up the contig.
                 team = cpu.authority_threads(_task_peak_threads())
-                packed = _pack_reply(replace(reply, retire=retire), copy_threads=team + cpu.idle_lane_cpus())
+                packed = _pack_reply(
+                    replace(reply, retire=retire), copy_threads=team + cpu.idle_lane_cpus(), affinity=task.affinity
+                )
+                _LIVE_TRANSPORT_SEGMENTS.clear()
                 from .cooperation import Deferred
 
                 seat.end_task(sample=not isinstance(reply.value, Deferred))
@@ -1002,12 +1069,14 @@ def _graph_worker(connection: Any, settings: Any, groups: tuple[PoolCounters, ..
                     return
     except BaseException as error:
         # A failed task fails its graph: release this worker's shared values before reporting.
+        _LIVE_TRANSPORT_SEGMENTS.clear()
         _release_all_shared()
         try:
             connection.send(("error", (error, traceback.format_exc())))
         except BaseException:
             pass
     finally:
+        _LIVE_TRANSPORT_SEGMENTS.clear()
         _release_all_shared()
         _OWNER_CHANNEL = None
         connection.close()
@@ -1059,6 +1128,9 @@ _ATTACHED: dict[int, tuple[weakref.ref, tuple, Any, int]] = {}
 _TASK_NUMBER = 0  # in a graph worker, the number of the task it is running
 # In a graph worker, the current task's attachments by reference (weak: a finished task's arrays are not kept).
 _TASK_ATTACHED: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+# In a graph worker, transport segment names kept alive by the coordinator for the currently executing kept task
+# (PackedCall.names): arrays attached from those segments remain eligible for zero-copy pass-through across levels.
+_LIVE_TRANSPORT_SEGMENTS: set[str] = set()
 
 
 def _attach(reference: SharedArrayRef | MappedArrayRef, transposed: bool, owner: Any) -> np.ndarray:
@@ -1082,8 +1154,10 @@ def _attach(reference: SharedArrayRef | MappedArrayRef, transposed: bool, owner:
 def _register_attached(array: np.ndarray, reference: tuple, owner: Any) -> None:
     key = id(array)
 
-    def forget(_: weakref.ref, key: int = key) -> None:
-        _ATTACHED.pop(key, None)
+    def forget(ref: weakref.ref, key: int = key) -> None:
+        entry = _ATTACHED.get(key)
+        if entry is not None and entry[0] is ref:
+            _ATTACHED.pop(key, None)
 
     _ATTACHED[key] = (weakref.ref(array, forget), reference, owner, int(array.__array_interface__["data"][0]))
 
@@ -1094,7 +1168,8 @@ def _pid(reference: SharedArrayRef | MappedArrayRef, transposed: bool) -> tuple:
 
 def _passed_through(array: np.ndarray, owner: Any) -> tuple | None:
     """The reference ``array`` was attached from, if it may be passed on: attached in this coordinator's transport
-    (``owner``, still open) or, in a worker (``owner`` None), during the current task."""
+    (``owner``, still open) or, in a worker (``owner`` None), during the current task or held alive by the
+    currently executing kept continuation."""
     if not _plain_dtype(array.dtype) or not (array.flags.c_contiguous or array.flags.f_contiguous):
         return None
     address = int(array.__array_interface__["data"][0])
@@ -1104,7 +1179,11 @@ def _passed_through(array: np.ndarray, owner: Any) -> tuple | None:
         if entry is not None and entry[0]() is item:
             reference = entry[1][1]
             extent = math.prod(reference.shape) * np.dtype(reference.dtype).itemsize
-            live = entry[2] == _TASK_NUMBER if owner is None else entry[2] is owner and not owner.closed
+            live = (
+                (entry[2] == _TASK_NUMBER or reference.name in _LIVE_TRANSPORT_SEGMENTS)
+                if owner is None
+                else entry[2] is owner and not owner.closed
+            )
             if live and address == entry[3] and array.nbytes == extent:
                 transposed = not array.flags.c_contiguous
                 contiguous = array.T if transposed else array
@@ -1123,6 +1202,7 @@ class _PackedTask:
         global _TASK_NUMBER
         _TASK_NUMBER += 1
         _TASK_ATTACHED.clear()
+        _LIVE_TRANSPORT_SEGMENTS.clear()
         return cast(Task, _TransportUnpickler(io.BytesIO(self.payload), _TASK_NUMBER).load())
 
 
@@ -1268,7 +1348,7 @@ def _reply_segment(array: np.ndarray, copy_threads: int = 1) -> tuple:
     raise FileExistsError("no free shared-memory segment name")
 
 
-def _pack_reply(reply: WorkerReply, *, copy_threads: int = 1) -> _PackedReply:
+def _pack_reply(reply: WorkerReply, *, copy_threads: int = 1, affinity: str | None = None) -> _PackedReply:
     made: dict[tuple, tuple] = {}
     kept: list[np.ndarray] = []
     used: set[str] = set()
@@ -1278,6 +1358,15 @@ def _pack_reply(reply: WorkerReply, *, copy_threads: int = 1) -> _PackedReply:
             shared = _shared_arrays((*expansion.subtasks, expansion.gather))
             children = tuple(_packed_child(task, made, kept, shared, copy_threads) for task in expansion.subtasks)
             gather = _packed_child(expansion.gather, made, kept, shared, copy_threads)
+            child_used: set[str] = set()
+            for task in (*children, gather):
+                if task.function is _call_packed and task.args and isinstance(task.args[0], PackedCall):
+                    child_used.update(task.args[0].names)
+            if made and child_used:
+                used_made = {span: ref for span, ref in made.items() if ref[1].name in child_used}
+                if used_made:
+                    children = tuple(_attach_made_for_kept(task, used_made, affinity) for task in children)
+                    gather = _attach_made_for_kept(gather, used_made, affinity)
             for task in (*children, gather):
                 if task.function is _call_packed and task.args and isinstance(task.args[0], PackedCall):
                     used.update(task.args[0].names)
@@ -1304,21 +1393,128 @@ def _pack_reply(reply: WorkerReply, *, copy_threads: int = 1) -> _PackedReply:
 _KEPT_NUMBERS = count()
 
 
-def _kept_gather(gather: Task, affinity: str) -> Task:
-    """An affinity task's expansion gather, its call kept in this worker (``_RESIDENT``) rather than pickled.
-
-    A gather shares its parent's affinity, so it runs on this worker, after the children; its arguments are the
-    chain's continuation state (a selection round's blocks, previous selections and evidence; an assembly session),
-    tens of megabytes that the coordinator never reads. Pickled into the reply, they crossed to the coordinator and
-    back to this same worker at every hand-off. Kept here, the coordinator carries only the results the call reads
-    (``refs``), sends them beside the call as for any packed call, and the worker cannot retire while it holds one."""
+def _kept_refs_and_names(root: Any) -> tuple[tuple[TaskKey, ...], tuple[str, ...]]:
+    """Collect ResultRef keys (first-appearance order) and live transport segment names reachable from
+    a kept continuation's arguments so the coordinator keeps those segments alive across hand-offs."""
     from .graph import _references
 
-    kwargs = dict(gather.kwargs)
+    refs = tuple(dict.fromkeys(_references(root)))
+    names: set[str] = set()
+    seen: set[int] = set()
+    pending: list[Any] = [root]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, (str, bytes, int, float, complex, bool, type(None), np.generic)):
+            continue
+        item_id = id(item)
+        if item_id in seen:
+            continue
+        seen.add(item_id)
+        if isinstance(item, np.ndarray):
+            if item.dtype.hasobject:
+                pending.extend(item.flat)
+            else:
+                reference = _passed_through(item, None)
+                if reference is not None:
+                    names.add(reference[1].name)
+            continue
+        if isinstance(item, PackedCall):
+            names.update(item.names)
+            continue
+        if isinstance(item, functools.partial):
+            pending.append(item.args)
+            if item.keywords:
+                pending.append(item.keywords)
+            continue
+        field_names = _field_names(item)
+        if field_names is not None:
+            pending.extend(getattr(item, name) for name in field_names)
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            pending.extend(item)
+        elif isinstance(item, Mapping):
+            pending.extend(item.values())
+    return refs, tuple(sorted(names))
+
+
+def _attach_made_for_kept(task: Task, made: dict[tuple, tuple], affinity: str | None) -> Task:
+    """Bind immutable arrays in a kept continuation to reply segments just created for sibling subtasks,
+    so later levels expanded by that continuation pass the existing /dev/shm segments through without re-copying."""
+    if not (task.function is _call_packed and task.args and isinstance(task.args[0], PackedCall)):
+        return task
+    packed = task.args[0]
+    if packed.kept is None:
+        return task
+    owner_affinity = task.affinity if task.affinity is not None else affinity
+    if owner_affinity is None:
+        return task
+    entry = _RESIDENT.get((owner_affinity, packed.kept))
+    if entry is None:
+        return task
+    _, args, kwargs = entry
+    extra: set[str] = set()
+    seen: set[int] = set()
+    pending: list[Any] = [args, kwargs]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, (str, bytes, int, float, complex, bool, type(None), np.generic)):
+            continue
+        item_id = id(item)
+        if item_id in seen:
+            continue
+        seen.add(item_id)
+        if isinstance(item, np.ndarray):
+            if item.dtype.hasobject:
+                pending.extend(item.flat)
+            elif _fixed(item) and (item.flags.c_contiguous or item.flags.f_contiguous):
+                span = (int(item.__array_interface__["data"][0]), item.nbytes)
+                reference = made.get(span)
+                if reference is not None:
+                    transposed = not item.flags.c_contiguous
+                    bound = _pid(_array_reference(reference[1], item.T if transposed else item), transposed)
+                    _register_attached(item, bound, _TASK_NUMBER)
+                    extra.add(reference[1].name)
+            continue
+        if isinstance(item, functools.partial):
+            pending.append(item.args)
+            if item.keywords:
+                pending.append(item.keywords)
+            continue
+        field_names = _field_names(item)
+        if field_names is not None:
+            pending.extend(getattr(item, name) for name in field_names)
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            pending.extend(item)
+        elif isinstance(item, Mapping):
+            pending.extend(item.values())
+    if not extra:
+        return task
+    names = tuple(sorted(set(packed.names) | extra))
+    return replace(task, args=(replace(packed, names=names),))
+
+
+def _kept_task(task: Task, affinity: str) -> Task:
+    """An affinity task's same-affinity expansion subtask or gather, kept in this worker (``_RESIDENT``)
+    rather than pickled.
+
+    A same-affinity subtask or gather runs on this pinned worker; its arguments are the chain's
+    continuation state (selected panels, prepared panels, evidence views, assembly session), tens to
+    hundreds of megabytes that the coordinator never reads. Kept here, the coordinator carries only
+    the result references (``refs``) and live transport segment names (``names``) so ``_passed_through``
+    stays intact across levels, and the worker cannot retire while it holds one."""
+    if task.function is _call_packed:
+        return task
+    if getattr(task.function, "__module__", None) == "__main__" or "<locals>" in getattr(
+        task.function, "__qualname__", ""
+    ):
+        return task
+    kwargs = dict(task.kwargs)
+    refs, names = _kept_refs_and_names((task.args, kwargs))
     name = f"continuation/{next(_KEPT_NUMBERS)}"
-    _RESIDENT[affinity, name] = (gather.function, gather.args, kwargs)
-    refs = tuple(dict.fromkeys(_references((gather.args, kwargs))))
-    return replace(gather, function=_call_packed, args=(PackedCall(b"", (), refs, kept=name),), kwargs={})
+    _RESIDENT[affinity, name] = (task.function, task.args, kwargs)
+    return replace(task, function=_call_packed, args=(PackedCall(b"", names, refs, kept=name),), kwargs={})
+
+
+_kept_gather = _kept_task
 
 
 SHARED_CHILD_ARRAY_BYTES = 64 << 10  # smaller arrays several packed calls carry are copied into each
@@ -1396,6 +1592,8 @@ def _call_packed(packed: PackedCall, values: tuple = (), /, **extra: Any) -> Any
             function, args, kwargs = _RESIDENT[kept_key]
         except KeyError as error:
             raise InvariantError(f"kept continuation {packed.kept} is not on this worker") from error
+        if packed.names:
+            _LIVE_TRANSPORT_SEGMENTS.update(packed.names)
     # Always, as the coordinator resolved every task (references or not): it rebuilds tuples, lists and mappings.
     results = dict(zip(packed.refs, values, strict=True))
     args, kwargs = resolve_results(args, results), resolve_results(kwargs, results)
@@ -1494,6 +1692,11 @@ class _ArrayTransport:
         pickler = _TransportPickler(buffer, self)
         pickler.dump(task)
         with self.lock:
+            for arg in task.args:
+                if isinstance(arg, PackedCall):
+                    for name in arg.names:
+                        if name in self.segments:
+                            pickler.names.add(name)
             for name in pickler.names:
                 self.segments[name].flight += 1
             self.in_flight[index] = pickler.names
@@ -1872,62 +2075,82 @@ class WorkerGroup:
 
     def receive(self, timeout: float = 0.2) -> list[tuple[int, WorkerReply]]:
         self._reap_retiring()
-        ready = wait([h.connection for h in self.handles], timeout)
-        replies = []
-        for index, handle in enumerate(self.handles):
-            self.failed_task = handle.busy
-            if handle.connection in ready:
-                began = time.perf_counter()
-                try:
-                    kind, value = handle.connection.recv()
-                except (EOFError, OSError) as error:
-                    # Pipe EOF can precede the forkserver's exit-status notification.
-                    # Bound this diagnostic wait even if the worker only closed its pipe.
-                    handle.process.join(timeout=0.2)
-                    status = handle.process.exitcode
+        deadline = time.monotonic() + max(0.0, timeout)
+        replies: list[tuple[int, WorkerReply]] = []
+        woke = False
+        first_wait = True
+        while True:
+            remaining = max(0.0, timeout) if first_wait else max(0.0, deadline - time.monotonic())
+            first_wait = False
+            ready = wait([h.connection for h in self.handles], remaining)
+            saw_message = False
+            for index in range(len(self.handles)):
+                handle = self.handles[index]
+                pending = handle.connection in ready
+                while pending or handle.connection.poll(0):
+                    pending = False
+                    saw_message = True
+                    self.failed_task = handle.busy
+                    began = time.perf_counter()
+                    try:
+                        kind, value = handle.connection.recv()
+                    except (EOFError, OSError) as error:
+                        # Pipe EOF can precede the forkserver's exit-status notification.
+                        # Bound this diagnostic wait even if the worker only closed its pipe.
+                        handle.process.join(timeout=0.2)
+                        status = handle.process.exitcode
+                        raise BrokenProcessPool(
+                            f"worker {handle.process.pid} exited unexpectedly with status "
+                            f"{status if status is not None else 'unknown'}"
+                        ) from error
+                    if kind == "ready":
+                        handle.ready = True
+                        woke = True
+                    elif kind in ("shared+", "shared-"):
+                        self._record_shared(index, kind, value)
+                    elif kind == "error":
+                        task_error, trace = value
+                        if hasattr(task_error, "add_note"):
+                            task_error.add_note(trace)
+                        raise bootstrap.task_failure(task_error)
+                    elif kind == "idle-released":
+                        affinities, retire = value
+                        handle.ready = True
+                        self.released.append((index, affinities))
+                        woke = True
+                        if retire:
+                            self._retired(index, idle=True)
+                            break
+                    elif kind == "result":
+                        received = time.perf_counter()
+                        size = len(value.payload) if isinstance(value, _PackedReply) else 0
+                        value = self.transport.receive(value)
+                        self._count("reply", value.key.stage, size, time.perf_counter() - received, received - began)
+                        if value.key != handle.busy:
+                            raise InvariantError("worker replied for a different task")
+                        handle.busy = None
+                        handle.idle_released = False
+                        self.transport.done(index)
+                        replies.append((index, value))
+                        woke = True
+                        if value.retire:
+                            if value.resident_affinities:
+                                raise InvariantError("worker attempted to recycle live resident state")
+                            self._retired(index)
+                            break
+                    else:
+                        raise InvariantError(f"unknown worker message: {kind}")
+                current = self.handles[index]
+                self.failed_task = current.busy
+                if current.process.exitcode is not None and (not current.announced):
+                    if current.connection.poll():
+                        woke = True
+                        continue
                     raise BrokenProcessPool(
-                        f"worker {handle.process.pid} exited unexpectedly with status "
-                        f"{status if status is not None else 'unknown'}"
-                    ) from error
-                if kind == "ready":
-                    handle.ready = True
-                elif kind in ("shared+", "shared-"):
-                    self._record_shared(index, kind, value)
-                elif kind == "error":
-                    task_error, trace = value
-                    if hasattr(task_error, "add_note"):
-                        task_error.add_note(trace)
-                    raise bootstrap.task_failure(task_error)
-                elif kind == "idle-released":
-                    affinities, retire = value
-                    handle.ready = True
-                    self.released.append((index, affinities))
-                    if retire:
-                        self._retired(index, idle=True)
-                elif kind == "result":
-                    received = time.perf_counter()
-                    size = len(value.payload) if isinstance(value, _PackedReply) else 0
-                    value = self.transport.receive(value)
-                    self._count("reply", value.key.stage, size, time.perf_counter() - received, received - began)
-                    if value.key != handle.busy:
-                        raise InvariantError("worker replied for a different task")
-                    handle.busy = None
-                    handle.idle_released = False
-                    self.transport.done(index)
-                    replies.append((index, value))
-                    if value.retire:
-                        if value.resident_affinities:
-                            raise InvariantError("worker attempted to recycle live resident state")
-                        self._retired(index)
-                else:
-                    raise InvariantError(f"unknown worker message: {kind}")
-            current = self.handles[index]
-            if current.process.exitcode is not None and (not current.announced):
-                if current.connection.poll():
-                    continue
-                raise BrokenProcessPool(
-                    f"worker {current.process.pid} exited unexpectedly with status {current.process.exitcode}"
-                )
+                        f"worker {current.process.pid} exited unexpectedly with status {current.process.exitcode}"
+                    )
+            if woke or not saw_message or time.monotonic() >= deadline:
+                break
         self.failed_task = None
         return replies
 
@@ -1947,17 +2170,23 @@ class WorkerGroup:
                     pass
         retiring = [handle for handle, _ in self.retiring]
         self.retiring = []
-        for handle in self.handles:
+        for handle in (*self.handles, *retiring):
             process = handle.process
             if abort and handle.started is not None and process_alive(process.pid, handle.started):
-                process.terminate()
+                try:
+                    process.terminate()
+                except (ProcessLookupError, OSError):
+                    pass
         deadline = time.monotonic() + GROUP_TERMINATE_GRACE_SECONDS
         for handle in (*self.handles, *retiring):
             handle.process.join(timeout=max(0.0, deadline - time.monotonic()))
         forced = 0
         for handle in (*self.handles, *retiring):
             if handle.started is not None and process_alive(handle.process.pid, handle.started):
-                handle.process.kill()
+                try:
+                    handle.process.kill()
+                except (ProcessLookupError, OSError):
+                    pass
                 forced += 1
             handle.process.join(timeout=1.0)
         if forced and abort:
@@ -1970,9 +2199,15 @@ class WorkerGroup:
         try:
             for index, handle in enumerate(self.handles):
                 self._drain_shared(index, handle)
-                handle.connection.close()
+                try:
+                    handle.connection.close()
+                except OSError:
+                    pass
             for handle in retiring:
-                handle.connection.close()
+                try:
+                    handle.connection.close()
+                except OSError:
+                    pass
             self._unlink_shared()
         finally:
             self.transport.close()
@@ -1998,9 +2233,7 @@ class WorkerGroup:
                 kind, value = handle.connection.recv()
                 if kind in ("shared+", "shared-"):
                     self._record_shared(index, kind, value)
-        except (EOFError, OSError):
-            pass
-        except Exception:
+        except (EOFError, OSError, pickle.UnpicklingError, ValueError, TypeError, AttributeError, ImportError):
             pass
 
     def _record_shared(self, index: int, kind: str, names: tuple[str, ...]) -> None:
@@ -2027,4 +2260,6 @@ class WorkerGroup:
 def release_local_state() -> None:
     """Release resident values and shared backing when an in-process graph closes."""
     _RESIDENT.clear()
+    _LIVE_TRANSPORT_SEGMENTS.clear()
+    _OWNED_ARRAY_REFS.clear()
     _release_all_shared()

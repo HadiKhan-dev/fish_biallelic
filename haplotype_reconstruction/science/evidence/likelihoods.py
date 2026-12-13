@@ -8,6 +8,15 @@ from haplotype_reconstruction.core.kernels import kernel
 from .parameters import ROW_SUM_TOLERANCE as _ROW_SUM_TOLERANCE
 from .read_model.emission import cell_probabilities, prefix
 
+COMPACT_GRID_MAX = 64
+
+_I32_C2_RO = types.Array(types.int32, 2, "C", readonly=True)
+_I32_C2 = types.Array(types.int32, 2, "C", readonly=False)
+_I32_C1 = types.Array(types.int32, 1, "C", readonly=False)
+_U64_C1 = types.Array(types.uint64, 1, "C", readonly=False)
+_U64_C1_RO = types.Array(types.uint64, 1, "C", readonly=True)
+_F64_C2 = types.Array(types.float64, 2, "C", readonly=False)
+
 
 @kernel(
     overloads=(
@@ -40,6 +49,7 @@ def likelihoods_into(counts, error, heterozygote, het_inverse, lookup_depth, out
     scratch instead of O(samples * cap**2), with no second contig-sized output.
     """
     n, length = counts.shape[:2]
+    third = 1.0 / 3.0
     for sample in prange(n):
         deepest = 0
         for site in range(length):
@@ -48,24 +58,38 @@ def likelihoods_into(counts, error, heterozygote, het_inverse, lookup_depth, out
         cap = min(lookup_depth, deepest)
         hom = prefix(error[sample], 0.0, deepest)
         het = prefix(heterozygote[sample], het_inverse, deepest)
-        table = np.empty((cap + 1, cap + 1, 3), np.float64)
-        table[0, 0, :] = 1.0 / 3.0
-        for depth in range(1, cap + 1):
-            for alt in range(depth + 1):
-                table[depth, alt, 0], table[depth, alt, 1], table[depth, alt, 2] = cell_probabilities(
-                    hom, het, alt, depth - alt, depth
-                )
-        for site in range(length):
-            ref = int(counts[sample, site, 0])
-            alt = int(counts[sample, site, 1])
-            depth = ref + alt
-            if depth <= cap:
-                for genotype in range(3):
-                    out[sample, site, genotype] = table[depth, alt, genotype]
-            else:
-                out[sample, site, 0], out[sample, site, 1], out[sample, site, 2] = cell_probabilities(
-                    hom, het, alt, ref, depth
-                )
+        if cap > 0 and length >= ((cap + 1) * (cap + 2)) // 2:
+            table = np.empty((cap + 1, cap + 1, 3), np.float64)
+            table[0, 0, :] = third
+            for depth in range(1, cap + 1):
+                for alt in range(depth + 1):
+                    table[depth, alt, 0], table[depth, alt, 1], table[depth, alt, 2] = cell_probabilities(
+                        hom, het, alt, depth - alt, depth
+                    )
+            for site in range(length):
+                ref = int(counts[sample, site, 0])
+                alt = int(counts[sample, site, 1])
+                depth = ref + alt
+                if depth <= cap:
+                    for genotype in range(3):
+                        out[sample, site, genotype] = table[depth, alt, genotype]
+                else:
+                    out[sample, site, 0], out[sample, site, 1], out[sample, site, 2] = cell_probabilities(
+                        hom, het, alt, ref, depth
+                    )
+        else:
+            for site in range(length):
+                ref = int(counts[sample, site, 0])
+                alt = int(counts[sample, site, 1])
+                depth = ref + alt
+                if depth == 0:
+                    out[sample, site, 0] = third
+                    out[sample, site, 1] = third
+                    out[sample, site, 2] = third
+                else:
+                    out[sample, site, 0], out[sample, site, 1], out[sample, site, 2] = cell_probabilities(
+                        hom, het, alt, ref, depth
+                    )
 
 
 @kernel(
@@ -144,6 +168,232 @@ def _observation_mask(counts):
         for site in range(length):
             observed[sample, site] = counts[sample, site, 0] > 0 or counts[sample, site, 1] > 0
     return observed
+
+
+@kernel(overloads=((_I32_C2_RO, _I32_C2, _U64_C1),), cache=True, nogil=True)
+def _scan_sample_pairs(row_counts, grid_seen, tail_buf):
+    """Single-pass O(L) discovery of distinct (ref, alt) pairs in a 2D grid + bounded tail buffer."""
+    gmax = grid_seen.shape[0] - 1
+    cap = tail_buf.shape[0]
+    n_grid = np.int64(0)
+    n_tail = np.int64(0)
+    deepest = np.int64(0)
+    for site in range(row_counts.shape[0]):
+        r = row_counts[site, 0]
+        a = row_counts[site, 1]
+        d = np.int64(r) + np.int64(a)
+        if d > deepest:
+            deepest = d
+        if 0 <= r <= gmax and 0 <= a <= gmax:
+            if grid_seen[r, a] < 0:
+                grid_seen[r, a] = 1
+                n_grid += 1
+        else:
+            if n_tail < cap:
+                tail_buf[n_tail] = (np.uint64(np.uint32(r)) << np.uint64(32)) | np.uint64(np.uint32(a))
+            n_tail += 1
+    return n_grid, n_tail, deepest
+
+
+@kernel(overloads=((_I32_C2_RO, types.int64, _U64_C1),), cache=True, nogil=True)
+def _collect_tail_keys(row_counts, gmax, out):
+    """Collect packed uint64 keys for sites outside [0, gmax]^2 when tail count exceeded initial buffer."""
+    pos = np.int64(0)
+    for site in range(row_counts.shape[0]):
+        r = row_counts[site, 0]
+        a = row_counts[site, 1]
+        if not (0 <= r <= gmax and 0 <= a <= gmax):
+            out[pos] = (np.uint64(np.uint32(r)) << np.uint64(32)) | np.uint64(np.uint32(a))
+            pos += 1
+
+
+@kernel(overloads=((_I32_C2, _U64_C1_RO, _I32_C2, _I32_C1),), cache=True, nogil=True)
+def _merge_grid_and_tail(grid_map, tail_keys, pairs_out, tail_codes_out):
+    """Assign consecutive codes in ascending uint64 key order across grid and sorted unique tail keys."""
+    gsize = grid_map.shape[0]
+    n_tail = tail_keys.shape[0]
+    ti = np.int64(0)
+    code = np.int32(0)
+    mask32 = np.uint64(0xFFFFFFFF)
+    shift32 = np.uint64(32)
+    for r in range(gsize):
+        r_hi = np.uint64(np.uint32(r)) << shift32
+        for a in range(gsize):
+            if grid_map[r, a] >= 0:
+                gkey = r_hi | np.uint64(np.uint32(a))
+                while ti < n_tail and tail_keys[ti] < gkey:
+                    tk = tail_keys[ti]
+                    pairs_out[code, 0] = np.int32(np.uint32(tk >> shift32))
+                    pairs_out[code, 1] = np.int32(np.uint32(tk & mask32))
+                    tail_codes_out[ti] = code
+                    code += 1
+                    ti += 1
+                pairs_out[code, 0] = np.int32(r)
+                pairs_out[code, 1] = np.int32(a)
+                grid_map[r, a] = code
+                code += 1
+    while ti < n_tail:
+        tk = tail_keys[ti]
+        pairs_out[code, 0] = np.int32(np.uint32(tk >> shift32))
+        pairs_out[code, 1] = np.int32(np.uint32(tk & mask32))
+        tail_codes_out[ti] = code
+        code += 1
+        ti += 1
+
+
+@kernel(
+    overloads=tuple(
+        (_I32_C2_RO, _I32_C2, _U64_C1_RO, _I32_C1, types.Array(dtype, 1, "C", readonly=False))
+        for dtype in (types.uint8, types.uint16, types.uint32)
+    ),
+    cache=True,
+    nogil=True,
+)
+def _encode_sample_codes(row_counts, grid_map, tail_keys, tail_codes, out):
+    """Write per-site codes via O(1) L1-cached 2D grid lookup, binary-searching only rare tail counts."""
+    gmax = grid_map.shape[0] - 1
+    n_tail = tail_keys.shape[0]
+    shift32 = np.uint64(32)
+    for site in range(row_counts.shape[0]):
+        r = row_counts[site, 0]
+        a = row_counts[site, 1]
+        if 0 <= r <= gmax and 0 <= a <= gmax:
+            out[site] = grid_map[r, a]
+        else:
+            key = (np.uint64(np.uint32(r)) << shift32) | np.uint64(np.uint32(a))
+            lo = np.int64(0)
+            hi = n_tail
+            while lo < hi:
+                mid = (lo + hi) >> 1
+                if tail_keys[mid] < key:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            out[site] = tail_codes[lo]
+
+
+@kernel(
+    overloads=((_I32_C2, types.float64, types.float64, types.float64, types.int64, _F64_C2, types.float64),),
+    cache=True,
+    nogil=True,
+)
+def _sample_pair_likelihoods_checked(pairs, error_s, het_s, het_inverse, deepest, out_values, tolerance):
+    """Evaluate and validate normalised GL triples on one sample's unique (ref, alt) pairs."""
+    n_pairs = pairs.shape[0]
+    if n_pairs == 0:
+        return np.int64(0)
+    hom = prefix(error_s, 0.0, deepest)
+    het = prefix(het_s, het_inverse, deepest)
+    third = 1.0 / 3.0
+    bad = np.int64(0)
+    for i in range(n_pairs):
+        ref = int(pairs[i, 0])
+        alt = int(pairs[i, 1])
+        depth = ref + alt
+        if depth == 0:
+            p0 = third
+            p1 = third
+            p2 = third
+        else:
+            p0, p1, p2 = cell_probabilities(hom, het, alt, ref, depth)
+            if (
+                not (np.isfinite(p0) and np.isfinite(p1) and np.isfinite(p2))
+                or p0 < 0.0
+                or p1 < 0.0
+                or p2 < 0.0
+                or abs(p0 + p1 + p2 - 1.0) > tolerance
+            ):
+                bad += 1
+        out_values[i, 0] = p0
+        out_values[i, 1] = p1
+        out_values[i, 2] = p2
+    return bad
+
+
+@kernel(
+    overloads=((_I32_C2_RO, types.float64, types.float64, types.float64, types.int64, _F64_C2, types.float64),),
+    cache=True,
+    nogil=True,
+)
+def _sample_dense_likelihoods_checked(row_counts, error_s, het_s, het_inverse, lookup_depth, out_row, tolerance):
+    """Single-sample non-parallel dense GL evaluation + validation for dense rows inside a mixed container."""
+    length = row_counts.shape[0]
+    if length == 0:
+        return np.int64(0)
+    deepest = np.int64(0)
+    for site in range(length):
+        depth = np.int64(row_counts[site, 0]) + np.int64(row_counts[site, 1])
+        if depth > deepest:
+            deepest = depth
+    cap = min(lookup_depth, deepest)
+    hom = prefix(error_s, 0.0, deepest)
+    het = prefix(het_s, het_inverse, deepest)
+    third = 1.0 / 3.0
+    bad = np.int64(0)
+    if cap > 0 and length >= ((cap + 1) * (cap + 2)) // 2:
+        table = np.empty((cap + 1, cap + 1, 3), np.float64)
+        table_bad = np.zeros((cap + 1, cap + 1), np.bool_)
+        table[0, 0, :] = third
+        for depth in range(1, cap + 1):
+            for alt in range(depth + 1):
+                p0, p1, p2 = cell_probabilities(hom, het, alt, depth - alt, depth)
+                table[depth, alt, 0] = p0
+                table[depth, alt, 1] = p1
+                table[depth, alt, 2] = p2
+                if (
+                    not (np.isfinite(p0) and np.isfinite(p1) and np.isfinite(p2))
+                    or p0 < 0.0
+                    or p1 < 0.0
+                    or p2 < 0.0
+                    or abs(p0 + p1 + p2 - 1.0) > tolerance
+                ):
+                    table_bad[depth, alt] = True
+        for site in range(length):
+            ref = int(row_counts[site, 0])
+            alt = int(row_counts[site, 1])
+            depth = ref + alt
+            if depth <= cap:
+                out_row[site, 0] = table[depth, alt, 0]
+                out_row[site, 1] = table[depth, alt, 1]
+                out_row[site, 2] = table[depth, alt, 2]
+                if table_bad[depth, alt]:
+                    bad += 1
+            else:
+                p0, p1, p2 = cell_probabilities(hom, het, alt, ref, depth)
+                out_row[site, 0] = p0
+                out_row[site, 1] = p1
+                out_row[site, 2] = p2
+                if (
+                    not (np.isfinite(p0) and np.isfinite(p1) and np.isfinite(p2))
+                    or p0 < 0.0
+                    or p1 < 0.0
+                    or p2 < 0.0
+                    or abs(p0 + p1 + p2 - 1.0) > tolerance
+                ):
+                    bad += 1
+    else:
+        for site in range(length):
+            ref = int(row_counts[site, 0])
+            alt = int(row_counts[site, 1])
+            depth = ref + alt
+            if depth == 0:
+                out_row[site, 0] = third
+                out_row[site, 1] = third
+                out_row[site, 2] = third
+            else:
+                p0, p1, p2 = cell_probabilities(hom, het, alt, ref, depth)
+                out_row[site, 0] = p0
+                out_row[site, 1] = p1
+                out_row[site, 2] = p2
+                if (
+                    not (np.isfinite(p0) and np.isfinite(p1) and np.isfinite(p2))
+                    or p0 < 0.0
+                    or p1 < 0.0
+                    or p2 < 0.0
+                    or abs(p0 + p1 + p2 - 1.0) > tolerance
+                ):
+                    bad += 1
+    return bad
 
 
 __all__ = ["likelihoods_by_sample", "_ROW_SUM_TOLERANCE"]

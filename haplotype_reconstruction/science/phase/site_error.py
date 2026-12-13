@@ -107,6 +107,8 @@ def _score(ref, alt, error, balance, inverse, weights, redraw, cohort, eligible,
     def lift(value):
         return value[:, :, None, None]
 
+    adjusted = _adjusted_hom_log_likelihoods(ref, alt, error, rates)
+    adjusted_rated = adjusted[:, :, :, rated] if len(rated) else None
     ratios, nulls = [], []
     for painted in range(3):
         clean = np.zeros(3)
@@ -117,10 +119,11 @@ def _score(ref, alt, error, balance, inverse, weights, redraw, cohort, eligible,
         nulls.append(marginal(log_prior))
         if painted == 1:
             continue
-        ratio = _cell_ratios(raw, log_prior, ref, alt, error, rates)
+        ratio = _cell_ratios(raw, log_prior, adjusted)
         if len(rated):
-            ratio[:, rated] = _missed_ratios(raw[:, rated], log_prior[:, rated], ref[:, rated], alt[:, rated], error,
-                                             rates, miss[rated], homozygote_factor)
+            ratio[:, rated] = _missed_ratios(
+                raw[:, rated], log_prior[:, rated], adjusted_rated, miss[rated], homozygote_factor,
+            )
         ratios.append(ratio)
     unknown = marginal(log_prior_of(np.broadcast_to(cohort, raw.shape)))
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -136,19 +139,28 @@ def _score(ref, alt, error, balance, inverse, weights, redraw, cohort, eligible,
     return np.where(used[:, :, None, None], cell, 0.0).sum(axis=0)
 
 
-def _cell_ratios(raw, log_prior, ref, alt, error, rates):
+def _adjusted_hom_log_likelihoods(ref, alt, error, rates):
+    """[2, R, N, L]: adjusted homozygote log likelihoods for side 0 (hom-REF) and side 1 (hom-ALT) at each rate."""
+    adjusted = np.empty((2, len(rates), *ref.shape), dtype=np.float64)
+    for side, (minor, major) in enumerate(((alt, ref), (ref, alt))):
+        for step, rate in enumerate(rates):
+            excess = (error + (1 - 2 * error) * rate)[:, None]
+            adjusted[side, step] = hom_log_likelihood(minor, major, excess)
+    return adjusted
+
+
+def _cell_ratios(raw, log_prior, adjusted):
     """[N, L, 2, R]: each cell's log likelihood ratio of a homozygote error (side 0 hom-REF, 1 hom-ALT) at each rate
     against the clean law, under the cell's genotype prior ``log_prior`` [N, L, 3]."""
     joint = raw + log_prior
     baseline = logsumexp(joint, axis=2)
-    ratios = np.empty((*ref.shape, 2, len(rates)))
-    for side, (minor, major) in enumerate(((alt, ref), (ref, alt))):
+    n_rates = adjusted.shape[1]
+    ratios = np.empty((*raw.shape[:2], 2, n_rates))
+    for side in range(2):
         genotype = 2 * side
         other = np.logaddexp(joint[:, :, 1], joint[:, :, 2 - genotype])
-        for step, rate in enumerate(rates):
-            excess = (error + (1 - 2 * error) * rate)[:, None]
-            adjusted = hom_log_likelihood(minor, major, excess)
-            ratios[:, :, side, step] = np.logaddexp(other, log_prior[:, :, genotype] + adjusted) - baseline
+        for step in range(n_rates):
+            ratios[:, :, side, step] = np.logaddexp(other, log_prior[:, :, genotype] + adjusted[side, step]) - baseline
     return ratios
 
 
@@ -171,18 +183,18 @@ def _channel_logs(logs, miss, homozygote_factor):
     return out
 
 
-def _missed_ratios(raw, log_prior, ref, alt, error, rates, miss, homozygote_factor):
+def _missed_ratios(raw, log_prior, adjusted, miss, homozygote_factor):
     """_cell_ratios at sites with an allele-loss rate (either direction): both hypotheses (the clean reads and a site
     error's rewritten homozygote) through the same loss law as the consumer, which applies the channel to the
     rewritten likelihoods (stages.phase.tasks): a rewritten homozygote also changes a lost heterozygote."""
     baseline = logsumexp(_channel_logs(raw, miss, homozygote_factor) + log_prior, axis=2)
-    ratios = np.empty((*ref.shape, 2, len(rates)))
-    for side, (minor, major) in enumerate(((alt, ref), (ref, alt))):
+    n_rates = adjusted.shape[1]
+    ratios = np.empty((*raw.shape[:2], 2, n_rates))
+    for side in range(2):
         genotype = 2 * side
-        for step, rate in enumerate(rates):
-            excess = (error + (1 - 2 * error) * rate)[:, None]
+        for step in range(n_rates):
             rewritten = raw.copy()
-            rewritten[..., genotype] = hom_log_likelihood(minor, major, excess)
+            rewritten[..., genotype] = adjusted[side, step]
             ratios[:, :, side, step] = (
                 logsumexp(_channel_logs(rewritten, miss, homozygote_factor) + log_prior, axis=2) - baseline
             )

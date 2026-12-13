@@ -291,12 +291,12 @@ COLUMNS = {
 
 # Empty row-dict frames have no header. Fixed-column frames retain their full header.
 EMPTY_COLUMNS = {
-    "relationships": ("ReleaseEvidence", "RelationshipBasis"),
-    "partial_relationships": ("RelationshipBasis",),
+    "relationships": (),
+    "partial_relationships": (),
     "complete_relationships": (),
-    "candidate_sets": ("FinalStateCall", "ReleaseEvidence"),
-    "diagnostics": ("PaintedJunctionsPerMorgan", "FinalStateCall", "ReleaseEvidence"),
-    "call_explanations": ("FinalStateCall", "ReleaseEvidence"),
+    "candidate_sets": (),
+    "diagnostics": (),
+    "call_explanations": (),
     "alternative_explanations": (),
     "search_diagnostics": (),
     "chromosome_summary": (),
@@ -360,8 +360,6 @@ def _value(column, value, names, table):
             + f":{v.probability:.3f}"
             for v in value
         )
-    if column == "DroppedMembers":
-        return ";".join(f"{names[i]}:{reason}" for i, reason in value)
     return value
 
 
@@ -409,7 +407,11 @@ def _exclusion_frame(view: records.ExclusionEvidenceView, names: Sequence[str], 
 
 
 def render(
-    product: records.PedigreeViews, names: Sequence[str], *, painted_junctions_per_morgan: np.ndarray | None = None
+    product: records.PedigreeViews,
+    names: Sequence[str],
+    *,
+    painted_junctions_per_morgan: np.ndarray | None = None,
+    contamination: Mapping[str, str] | None = None,
 ) -> dict[str, pd.DataFrame | None]:
     """Render numeric rows and text only; never choose or recompute a scientific value."""
     result = {}
@@ -499,9 +501,14 @@ def render(
                 cleaning_converged=guard.cleaning_converged,
                 cleaning_iteration_bound=guard.cleaning_iteration_bound,
             )
+    if contamination is not None:
+        for name in _RELATIONSHIP_TABLES:
+            frame = result.get(name)
+            if frame is not None and len(frame.columns) > 0:
+                frame["ContaminationTier"] = _contamination_tiers(frame, contamination)
     if product.regime != "standard":
         for frame in result.values():
-            if frame is not None:
+            if frame is not None and len(frame.columns) > 0:
                 frame["Regime"] = product.regime
     return result
 
@@ -555,12 +562,12 @@ def _painted_junction_rates(scores: records.GenomeScores) -> np.ndarray:
     )
 
 
-def _painted_junction_summary(rates: np.ndarray) -> dict[str, float | str]:
-    available = rates[~np.isnan(rates)]
+def _painted_junction_summary(rates: np.ndarray) -> dict[str, float | str | None]:
+    available = rates[np.isfinite(rates)]
     return dict(
-        median=float(np.median(available)) if len(available) else float("nan"),
-        minimum=float(np.min(available)) if len(available) else float("nan"),
-        maximum=float(np.max(available)) if len(available) else float("nan"),
+        median=float(np.median(available)) if len(available) else None,
+        minimum=float(np.min(available)) if len(available) else None,
+        maximum=float(np.max(available)) if len(available) else None,
         definition=_PAINTED_JUNCTION_DEFINITION,
     )
 
@@ -592,11 +599,12 @@ def write_pedigree(
 
     rates = (np.full(len(product.sample_ids), np.nan) if product.retained is None
              else _painted_junction_rates(product.retained.decision.scores))
-    frames = render(product.views, product.sample_ids, painted_junctions_per_morgan=rates)
-    if contamination is not None:
-        for name in _RELATIONSHIP_TABLES:
-            if frames.get(name) is not None:
-                frames[name]["ContaminationTier"] = _contamination_tiers(frames[name], contamination)
+    frames = render(
+        product.views,
+        product.sample_ids,
+        painted_junctions_per_morgan=rates,
+        contamination=contamination,
+    )
     exclusion = record_mapping(product.exclusion)
     certifiable = product.views.exclusion_evidence.certifiable
     if certifiable is not None and not np.all(certifiable):
@@ -1311,7 +1319,6 @@ COLLECTION_COLUMNS = {
         "EvidenceConfigurationSet",
     ),
     "exclusion_diagnostics": ("CompatibleCandidates", "SupportedReverseCandidates", "RemainingCandidates"),
-    "sibling_guard": (),
 }
 
 CELL_ITEM_COLUMNS = ("source_table", "sample", "parent", "child", "column", "item", "value")
@@ -1347,10 +1354,8 @@ def separate_collections(frames, views, names, input_ids=None):
         if frame is None or frame.empty:
             continue
         rows = getattr(views, table)
-        if table == "sibling_guard":
-            rows = rows.rows
         order = list(range(len(rows)))
-        if input_ids is not None and table != "sibling_guard":
+        if input_ids is not None:
             position = {name: index for index, name in enumerate(input_ids)}
             order.sort(key=lambda i: position.get(frame.iloc[i]["Sample"], len(position)))
         for column in columns:
@@ -1364,15 +1369,10 @@ def separate_collections(frames, views, names, input_ids=None):
                 elif column in {"Parent1CandidateSet", "Parent2CandidateSet"}:
                     values = tuple(str(names[i]) for i in value)
                 else:
-                    # Each item has at most two parent names (support/configuration)
-                    # or one sample/reason pair (the sibling guard).
+                    # Each item has at most two parent names (support/configuration).
                     values = tuple(_value(column, (item,), names, table) for item in value)
                 counts[index] = len(values)
-                keys = (
-                    dict(sample=None, parent=frame.iloc[index]["Parent"], child=frame.iloc[index]["Child"])
-                    if table == "sibling_guard"
-                    else dict(sample=frame.iloc[index]["Sample"], parent=None, child=None)
-                )
+                keys = dict(sample=frame.iloc[index]["Sample"], parent=None, child=None)
                 for ordinal, item in enumerate(values):
                     items.append(
                         dict(

@@ -24,6 +24,7 @@ from .parameters import (
     LONG_CORRECTION_MIN,
     LONG_WINDOW_MAX,
     LONG_WINDOW_MIN,
+    PAIR_TABLE_BYTES,
     POLISH_BEAM_WIDTH,
     POLISH_SHARE_MAX_BYTES,
     POLISH_SHARE_MIN_BYTES,
@@ -34,6 +35,7 @@ from .parameters import (
     WINDOW_STORE_MIN_BYTES,
     WINDOW_STORE_TEMPLATE_BYTES,
 )
+from .objective import SCORE_DOSAGE_BYTES
 from .polish_cache import search_store_bytes
 from .window import PARTIAL_SITE_BYTES, RESIDENT_BYTES, resident_bytes, window_sites
 
@@ -256,7 +258,11 @@ def component_task_bytes(
     # Beam long repairs may span up to LONG_WINDOW_MAX blocks; coarse spans can be larger.
     beam_bins = max(maximum_total_bins, max(sum(bins[a : a + LONG_WINDOW_MAX]) for a in range(blocks)))
     beam = 8 * samples * q * (6 * POLISH_BEAM_WIDTH + 12 + beam_bins) + 8 * samples * beam_bins * beam_bins
-    score = 2 * maximum_k * sites + min(sites * q, 1 << 31) + 8 * samples
+    table = sites * q
+    # score_panel uses score_direct (0 pair-table bytes) when sites * Q > PAIR_TABLE_BYTES, and
+    # chunks pair_dosages into <= SCORE_DOSAGE_BYTES strips otherwise.
+    score_table = min(table, max(q, SCORE_DOSAGE_BYTES)) if table <= PAIR_TABLE_BYTES else 0
+    score = 2 * maximum_k * sites + score_table + 8 * samples * q + 8 * samples
     # Import at call time: proposals itself imports seeded_search_bytes above.
     # Admission owns only dimensions; it never creates a proposer or a store.
     from .acceptance import gain_cache_bytes, gain_cache_slots

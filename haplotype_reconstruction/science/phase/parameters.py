@@ -8,6 +8,7 @@ founder label process comes from the painting's estimated copying model.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 
 from ...core.errors import SettingsError
 from ..shared.parameters import FAILURE_LENGTH, FAILURE_RATE, RELEASE_LOG_ODDS, RELEASE_POSTERIOR
@@ -296,6 +297,16 @@ class PhaseParameters:
             raise SettingsError("family_phase.junction_pin_nats must be positive")
         if not self.gain_quantum > 0 or not self.tie_quantum >= 0:
             raise SettingsError("family_phase quanta must be positive")
+        if not self.site_error_rates or any(
+            not math.isfinite(rate) or not (0.0 < rate < 0.5) for rate in self.site_error_rates
+        ):
+            raise SettingsError("family_phase.site_error_rates must be non-empty finite probabilities in (0, 0.5)")
+        if not math.isfinite(self.site_error_bic_penalty) or self.site_error_bic_penalty < 0.0:
+            raise SettingsError("family_phase.site_error_bic_penalty must be finite and non-negative")
+        if not math.isfinite(self.site_error_direction_posterior) or not (
+            0.5 <= self.site_error_direction_posterior < 1.0
+        ):
+            raise SettingsError("family_phase.site_error_direction_posterior must lie in [0.5, 1)")
 
     def protected_for(self, contig):
         """Closed bp intervals of ``contig`` where meiosis chains reset (reference-order breakpoints)."""

@@ -142,11 +142,16 @@ def observation_counts(observed: Any, axis: int = 1, *, rows: tuple[int, int] | 
 
     ``rows`` (first, stop; axis 1 only) restricts totals to samples first..stop-1.
     Independent sample ranges can be read concurrently."""
+    if axis not in (0, 1):
+        raise ValueError(f"observation_counts axis must be 0 or 1, got {axis}")
     if rows is not None and axis != 1:
         raise ValueError("a sample range applies to per-sample totals (axis 1) only")
     first, stop = (0, observed.shape[0]) if rows is None else (int(rows[0]), int(rows[1]))
     if isinstance(observed, np.ndarray):
-        return np.count_nonzero(observed if rows is None else observed[first:stop], axis=axis)
+        subset = observed if rows is None else observed[first:stop]
+        if subset.ndim == 3:
+            subset = (subset[..., 0] != 0) | (subset[..., 1] != 0)
+        return np.count_nonzero(subset, axis=axis)
     result = np.zeros(stop - first if axis == 1 else observed.shape[1], dtype=np.int64)
     if (
         isinstance(observed, PairArray)
@@ -173,10 +178,14 @@ def observation_counts(observed: Any, axis: int = 1, *, rows: tuple[int, int] | 
         for left in range(0, observed.shape[1], 65536):
             right = min(observed.shape[1], left + 65536)
             block = observed.gather(slice(sample, sample + 1), np.arange(left, right, dtype=np.int64))
-            if axis == 0:
-                result[left:right] += block[0]
+            if block.ndim == 3:
+                flags = (block[0, :, 0] != 0) | (block[0, :, 1] != 0)
             else:
-                result[sample - first] += np.count_nonzero(block)
+                flags = block[0] if block.dtype == np.bool_ else (block[0] != 0)
+            if axis == 0:
+                result[left:right] += flags
+            else:
+                result[sample - first] += np.count_nonzero(flags)
 
     return result
 

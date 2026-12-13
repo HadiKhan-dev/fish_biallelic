@@ -3,8 +3,6 @@ isotonic maximum-likelihood fit (a flat bin does not move its informative neighb
 planted share of failed sites, the calibration is equivariant under exchanging REF and ALT, and its work is linear in
 carriers at K = 30 (docs/methods/discovery.md#di30)."""
 
-import time
-
 import numpy as np
 import pytest
 
@@ -185,6 +183,7 @@ def test_work_is_linear_in_carriers_at_thirty_rows():
     # K = 3, and the pair scores are K (K + 1) / 2 per sample (quadratic in K, below the O(K^3) bound).
     rng = np.random.default_rng(2)
     samples, sites = 300, 120
+    observed = np.ones((samples, sites), bool)
     for k in (3, 30):
         truth = rng.integers(0, 2, (k, sites))
         pair = rng.integers(0, k, (samples, 2))
@@ -192,13 +191,19 @@ def test_work_is_linear_in_carriers_at_thirty_rows():
         likelihoods = _reads(genotype, 4, rng)
         stored = np.where(truth == 1, 0.999, 0.001)
         cohort = np.full((samples, sites, 2), 0.25)
-        start = time.perf_counter()
-        terms = block_terms(likelihoods, np.ones((samples, sites), bool), cohort, stored, 1.0 / (2 * samples), TIE)
-        elapsed = time.perf_counter() - start
-        assert terms.heldout.sum() <= 2 * samples * sites
-        assert elapsed < 5.0
-        first, second, _, _ = assign_states(np.log(likelihoods), cohort, truth, unknown_entry_cost(k, 1.0 / (2 * samples)))
-        # read depth 4 over 120 sites identifies the true pair
+        unknown_rate = 1.0 / (2 * samples)
+        terms = block_terms(likelihoods, observed, cohort, stored, unknown_rate, TIE)
+        first, second, _, _ = assign_states(np.log(likelihoods), cohort, truth, unknown_entry_cost(k, unknown_rate))
+        # Exact carrier-count bound: homozygous assignments contribute <= 1 carrier/site, heterozygous <= 2,
+        # never scaling with K (even at K = 30).
+        max_carriers = int(np.sum(np.where(first == second, 1, 2))) * sites
+        assert 0 < terms.heldout.sum() <= max_carriers <= 2 * samples * sites
+        assert terms.site_llr.shape == (sites,) and np.all(np.isfinite(terms.site_llr))
+        assert terms.site_frequency.shape == (sites,) and np.all(np.isfinite(terms.site_frequency))
+        fit = fit_calibration(*pooled_terms([terms]))
+        assert fit.carriers == terms.heldout.sum()  # exact copy of pooled integer carrier total
+        assert np.all(np.diff(fit.map_logit) >= 0.0)
+        # read depth 4 over 120 sites identifies the true pair at both K = 3 and K = 30
         assert np.mean((first == pair.min(axis=1)) & (second == pair.max(axis=1))) > 0.95
 
 

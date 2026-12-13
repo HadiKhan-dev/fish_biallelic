@@ -162,17 +162,42 @@ def _polish(engine, result, budget):
             len(panels), [(label, panel, "polish") for label, panel in zip(labels, panels, strict=False)]
         )
         fits[0] = engine.converge(panels[0], labels[0], budget, polish=True, ordinal=ordinals[0])
-        for index, fit in budget.concurrent(
-            [
-                lambda child, panel=panel, label=label, ordinal=ordinal: engine.converge(
-                    panel, label, child, polish=True, ordinal=ordinal
-                )
-                for panel, label, ordinal in zip(panels[1:], labels[1:], ordinals[1:], strict=False)
-            ],
-            0,
-            label="founder_refinement polish",
-        ):
-            fits[1 + index] = fit
+        rest = list(range(1, len(panels)))
+        if len(rest) >= 2:
+            # Prime the opposite side of multi-locus parent-join alternatives on the full budget
+            # before fanning out the remaining alternatives concurrently, so PolishShare holds both
+            # states of every differing locus and eliminates concurrent beam re-solves.
+            base_cols = [frozenset(int(v) for v in panels[0][:, b]) for b in range(panels[0].shape[1])]
+            farthest = max(
+                rest,
+                key=lambda i: (
+                    sum(
+                        frozenset(int(v) for v in panels[i][:, b]) != base_cols[b]
+                        for b in range(panels[0].shape[1])
+                    ),
+                    int(np.count_nonzero(panels[i] != panels[0])),
+                    -i,
+                ),
+            )
+            fits[farthest] = engine.converge(
+                panels[farthest], labels[farthest], budget, polish=True, ordinal=ordinals[farthest]
+            )
+            rest = [i for i in rest if i != farthest]
+        if len(rest) == 1:
+            i = rest[0]
+            fits[i] = engine.converge(panels[i], labels[i], budget, polish=True, ordinal=ordinals[i])
+        elif rest:
+            for pos, fit in budget.concurrent(
+                [
+                    lambda child, i=i: engine.converge(
+                        panels[i], labels[i], child, polish=True, ordinal=ordinals[i]
+                    )
+                    for i in rest
+                ],
+                0,
+                label="founder_refinement polish",
+            ):
+                fits[rest[pos]] = fit
     values = [float(fit.summary.F) for fit in fits]
     contents = [tie_rules.panel_key(fit.rows) for fit in fits]
     classes = ties.fixed_policy(
@@ -378,6 +403,7 @@ def refine_component(
         np.arange(int(view.offsets[-1]), dtype=np.int64),
         reset_rate=settings.config.reset_rate,
         map_probability_floor=settings.config.map_probability_floor,
+        leaves=view.leaves,
     )
     # Deterministic bootstrap streams per component and decision (positions, size).
     seed_key = [int(panels[0].positions[0]), int(panels[-1].positions[-1]), int(blocks), int(founders)]

@@ -18,6 +18,7 @@ import math
 import numba
 import numpy as np
 from numba import prange
+from scipy.optimize import linear_sum_assignment
 
 from ...contracts.discovery import DiscoveredBlock, DiscoveryOmission, DiscoverySearchStatus
 from ...contracts.panels import unknown_copy_mass
@@ -463,49 +464,98 @@ def _release_binned_kernel(
     for founder in prange(k):
         f_start = offsets[founder]
         f_stop = offsets[founder + 1]
-        for site in range(length):
-            support = 0
-            evidence = 0.0
-            last_supporter = -1
-            for member in range(f_start, f_stop):
-                if site < seg_lo[member] or site >= seg_hi[member]:
-                    continue
-                sample = samples[member]
-                if not observed[sample, site]:
-                    continue
-                partner = partners[member]
-                g0 = likelihoods[sample, site, 0]
-                g1 = likelihoods[sample, site, 1]
-                g2 = likelihoods[sample, site, 2]
-                g0 = g0 if g0 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
-                g1 = g1 if g1 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
-                g2 = g2 if g2 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
-                q0 = cohort[sample, site, 0]
-                q2 = cohort[sample, site, 1]
-                half_q1 = 0.5 * max(0.0, 1.0 - (q0 + q2))
-                f_ref = q0 + half_q1
-                f_alt = q2 + half_q1
-                if partner == founder:
-                    cost0 = -math.log(g0)
-                    cost1 = -math.log(g2)
-                elif partner < k:
-                    partner_allele = haplotypes[partner, site]
-                    cost0 = -math.log(g0 if partner_allele == 0 else g1)
-                    cost1 = -math.log(g1 if partner_allele == 0 else g2)
-                else:
+        ev = np.zeros(length, dtype=np.float64)
+        sup = np.zeros(length, dtype=np.int64)
+        last_sup = np.full(length, -1, dtype=np.int64)
+        f_eval = 0
+        f_band = 0
+        for member in range(f_start, f_stop):
+            lo = seg_lo[member]
+            hi = seg_hi[member]
+            if lo < 0:
+                lo = 0
+            if hi > length:
+                hi = length
+            if lo >= hi:
+                continue
+            sample = samples[member]
+            partner = partners[member]
+            w = weights[member]
+            if partner == founder:
+                for site in range(lo, hi):
+                    if not observed[sample, site]:
+                        continue
+                    g0 = likelihoods[sample, site, 0]
+                    g2 = likelihoods[sample, site, 2]
+                    g0 = g0 if g0 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
+                    g2 = g2 if g2 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
+                    contribution = math.log(g2) - math.log(g0)
+                    f_eval += 1
+                    if abs(contribution) > cell_tie:
+                        ev[site] += w * contribution
+                        if sample != last_sup[site]:
+                            sup[site] += 1
+                            last_sup[site] = sample
+                    elif contribution != 0.0:
+                        f_band += 1
+            elif partner < k:
+                for site in range(lo, hi):
+                    if not observed[sample, site]:
+                        continue
+                    g0 = likelihoods[sample, site, 0]
+                    g1 = likelihoods[sample, site, 1]
+                    g2 = likelihoods[sample, site, 2]
+                    g0 = g0 if g0 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
+                    g1 = g1 if g1 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
+                    g2 = g2 if g2 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
+                    if haplotypes[partner, site] == 0:
+                        cost0 = -math.log(g0)
+                        cost1 = -math.log(g1)
+                    else:
+                        cost0 = -math.log(g1)
+                        cost1 = -math.log(g2)
+                    contribution = cost0 - cost1
+                    f_eval += 1
+                    if abs(contribution) > cell_tie:
+                        ev[site] += w * contribution
+                        if sample != last_sup[site]:
+                            sup[site] += 1
+                            last_sup[site] = sample
+                    elif contribution != 0.0:
+                        f_band += 1
+            else:
+                for site in range(lo, hi):
+                    if not observed[sample, site]:
+                        continue
+                    g0 = likelihoods[sample, site, 0]
+                    g1 = likelihoods[sample, site, 1]
+                    g2 = likelihoods[sample, site, 2]
+                    g0 = g0 if g0 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
+                    g1 = g1 if g1 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
+                    g2 = g2 if g2 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
+                    q0 = cohort[sample, site, 0]
+                    q2 = cohort[sample, site, 1]
+                    half_q1 = 0.5 * max(0.0, 1.0 - (q0 + q2))
+                    f_ref = q0 + half_q1
+                    f_alt = q2 + half_q1
                     v0 = f_ref * g0 + f_alt * g1
                     v1 = f_ref * g1 + f_alt * g2
                     cost0 = -math.log(v0 if v0 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR)
                     cost1 = -math.log(v1 if v1 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR)
-                contribution = cost0 - cost1
-                evaluated[founder] += 1
-                if abs(contribution) > cell_tie:
-                    evidence += weights[member] * contribution
-                    if sample != last_supporter:
-                        support += 1
-                        last_supporter = sample
-                elif contribution != 0.0:
-                    banded[founder] += 1
+                    contribution = cost0 - cost1
+                    f_eval += 1
+                    if abs(contribution) > cell_tie:
+                        ev[site] += w * contribution
+                        if sample != last_sup[site]:
+                            sup[site] += 1
+                            last_sup[site] = sample
+                    elif contribution != 0.0:
+                        f_band += 1
+        evaluated[founder] = f_eval
+        banded[founder] = f_band
+        for site in range(length):
+            support = sup[site]
+            evidence = ev[site]
             supporters[founder, site] = support
             if evidence >= 0.0:
                 value = 1.0 / (1.0 + math.exp(-evidence))
@@ -521,32 +571,139 @@ def _release_binned_kernel(
     return probability, supporters, calls, evaluated, banded
 
 
+def align_tied_rows(ref_rows: np.ndarray, other_rows: np.ndarray) -> list[tuple[int, ...]]:
+    """Complete optimal Hamming-distance partner set ``J*(i)`` in ``other_rows`` for each row ``i`` of ``ref_rows``.
+
+    Uses one minimum-weight bipartite matching (``linear_sum_assignment``) over exact integer Hamming mismatch
+    counts plus exact ``O(K^3)`` integer Floyd-Warshall on the contracted residual graph when both panels share
+    the same non-zero founder count ``K``, returning ALL partners ``j`` that belong to at least one globally
+    optimal matching (invariant under founder permutation, 0/1 allele swap and chromosome mirror, independent
+    of solver tie-breaking). Falls back to exact row equality matching when ``ref_rows.shape[0] != other_rows.shape[0]``
+    or ``K == 0``.
+    """
+    ref = np.asarray(ref_rows)
+    other = np.asarray(other_rows)
+    k = int(ref.shape[0])
+    if k == 0:
+        return []
+    if other.shape[0] != k or ref.shape[1] != other.shape[1]:
+        if other.shape[0] == 0 or ref.shape[1] != other.shape[1]:
+            return [() for _ in range(k)]
+        return [tuple(int(j) for j in np.flatnonzero(np.all(other == row, axis=1))) for row in ref]
+    if k == 1:
+        return [(0,)]
+
+    dist = np.empty((k, k), dtype=np.int64)
+    for i in range(k):
+        dist[i] = np.count_nonzero(other != ref[i], axis=1)
+    row_ind, col_ind = linear_sum_assignment(dist)
+    partner = np.empty(k, dtype=np.int64)
+    partner[row_ind] = col_ind
+
+    # Contracted residual graph on matched pairs (i, partner[i]): edge i -> i' replaces (i, partner[i]) with
+    # (i, partner[i']) at incremental integer weight w[i, i']. Optimality of ``partner`` guarantees all directed
+    # cycles have weight >= 0 (no negative cycles), so (i, partner[i']) belongs to some optimal matching iff
+    # w[i, i'] + sp[i', i] == 0, where sp is all-pairs shortest path distance (exact in int64: |sp| <= K * L).
+    w = dist[:, partner] - dist[np.arange(k), partner][:, None]
+    sp = w.copy()
+    for m in range(k):
+        sp = np.minimum(sp, sp[:, m : m + 1] + sp[m : m + 1, :])
+    tight = (w + sp.T) == 0
+    return [tuple(int(j) for j in np.sort(partner[tight[i]])) for i in range(k)]
+
+
 def _shared_alternative_calls(haplotypes, unknown, probability, support, calls, alternatives):
-    """Conservative calls for exact shared known rows; never choose a founder matching."""
-    rows = np.where(unknown, -1, haplotypes).astype(np.int8)
+    """Conservative calls across connected components of optimal founder matchings over all tied winners.
+
+    Builds the undirected graph on every tied panel's rows (panel 0 = representative solution, panels 1..M-1 =
+    alternatives) with edges from every pairwise ``align_tied_rows(P_a, P_b)`` call, then intersects every row
+    in each connected component. Every equal-K component has the exact same multiplicity in every panel, so the
+    released row multiset is invariant to representative choice, panel order and row permutation, and equivariant
+    under 0/1 allele swap and chromosome mirror.
+    """
+    rows0 = np.where(unknown, -1, haplotypes).astype(np.int8)
+    k0 = int(rows0.shape[0])
+    if k0 == 0 or not alternatives:
+        return
+    all_rows = [rows0]
+    all_prob = [np.asarray(probability, dtype=np.float64).copy()]
+    all_sup = [np.asarray(support).copy()]
+    all_calls = [np.asarray(calls, dtype=np.int8).copy()]
     for panel, panel_unknown, panel_probability, panel_support, panel_calls in alternatives:
-        other_rows = np.where(panel_unknown, -1, panel).astype(np.int8)
-        for founder, row in enumerate(rows):
-            matches = np.flatnonzero(np.all(other_rows == row, axis=1))
-            if len(matches) == 0:
+        all_rows.append(np.where(panel_unknown, -1, panel).astype(np.int8))
+        all_prob.append(np.asarray(panel_probability, dtype=np.float64).copy())
+        all_sup.append(np.asarray(panel_support).copy())
+        all_calls.append(np.asarray(panel_calls, dtype=np.int8).copy())
+
+    m = len(all_rows)
+    offsets = [0]
+    for r in all_rows:
+        offsets.append(offsets[-1] + int(r.shape[0]))
+    n_verts = offsets[-1]
+    parent = list(range(n_verts))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: int, y: int) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            if rx < ry:
+                parent[ry] = rx
+            else:
+                parent[rx] = ry
+
+    for a in range(m):
+        off_a = offsets[a]
+        for b in range(a + 1, m):
+            off_b = offsets[b]
+            matches = align_tied_rows(all_rows[a], all_rows[b])
+            for i, js in enumerate(matches):
+                u = off_a + i
+                for j in js:
+                    _union(u, off_b + j)
+
+    components: dict[int, list[tuple[int, int]]] = {}
+    for a in range(m):
+        off_a = offsets[a]
+        for i in range(int(all_rows[a].shape[0])):
+            root = _find(off_a + i)
+            components.setdefault(root, []).append((a, i))
+
+    for members in components.values():
+        panel0_founders = [i for a, i in members if a == 0]
+        if not panel0_founders:
+            continue
+        if len({a for a, _ in members}) < m:
+            for founder in panel0_founders:
                 calls[founder] = -1
                 probability[founder] = 0.5
                 support[founder] = 0
-                continue
-            agreed = (calls[founder] >= 0) & np.all(panel_calls[matches] == calls[founder], axis=0)
-            alt = calls[founder] == 1
-            conservative = np.where(
-                alt, np.min(panel_probability[matches], axis=0), np.max(panel_probability[matches], axis=0)
-            )
-            probability[founder] = np.where(
-                agreed,
-                np.where(
-                    alt, np.minimum(probability[founder], conservative), np.maximum(probability[founder], conservative)
-                ),
-                0.5,
-            )
-            support[founder] = np.where(agreed, np.minimum(support[founder], np.min(panel_support[matches], axis=0)), 0)
-            calls[founder, ~agreed] = -1
+            continue
+        comp_rows = np.asarray([all_rows[a][i] for a, i in members], dtype=np.int8)
+        comp_calls = np.asarray([all_calls[a][i] for a, i in members], dtype=np.int8)
+        comp_prob = np.asarray([all_prob[a][i] for a, i in members], dtype=np.float64)
+        comp_sup = np.asarray([all_sup[a][i] for a, i in members])
+        agreed = (
+            (comp_calls[0] >= 0)
+            & np.all(comp_rows == comp_rows[0:1], axis=0)
+            & np.all(comp_calls == comp_calls[0:1], axis=0)
+        )
+        alt = comp_calls[0] == 1
+        out_prob = np.where(
+            agreed,
+            np.where(alt, np.min(comp_prob, axis=0), np.max(comp_prob, axis=0)),
+            0.5,
+        )
+        out_sup = np.where(agreed, np.min(comp_sup, axis=0), 0)
+        out_calls = np.where(agreed, comp_calls[0], -1).astype(np.int8)
+        for founder in panel0_founders:
+            calls[founder] = out_calls
+            probability[founder] = out_prob
+            support[founder] = out_sup
 
 
 def _search_status(summary: SearchSummary) -> DiscoverySearchStatus:
@@ -737,4 +894,4 @@ def materialise(
     )
 
 
-__all__ = ["DiscoveredBlock", "release_alleles", "materialise"]
+__all__ = ["DiscoveredBlock", "align_tied_rows", "release_alleles", "materialise"]

@@ -216,9 +216,11 @@ def _represented_counts(indices, represented):
 def _segment_rows(panels, indices, truth, tasks, switch_cost):
     """Per row, the Viterbi truth-founder path minimising mismatches + cost x switches.
 
-    Returns mismatches and label switches along that path. Ties keep the
-    current label, then the lowest founder index. An infinite cost reproduces
-    the whole-component nearest-founder error count.
+    Returns mismatches and label switches along that path using O(F) forward-only DP
+    (carrying mismatch and switch counts directly on each founder state instead of
+    an O(sites * F) backpointer table). Ties keep the current label, then the lowest
+    founder index. An infinite cost reproduces the whole-component nearest-founder
+    error count.
     """
     result = np.zeros((len(tasks), 2), dtype=np.int64)
     founders = truth.shape[0]
@@ -226,38 +228,45 @@ def _segment_rows(panels, indices, truth, tasks, switch_cost):
         component, row = tasks[task]
         calls, index = panels[component], indices[component]
         sites = calls.shape[1]
-        cost = np.zeros(founders)
-        following = np.empty(founders)
-        back = np.empty((sites, founders), dtype=np.int16)
+        if sites == 0 or founders == 0:
+            continue
+        cost = np.zeros(founders, dtype=np.float64)
+        following = np.empty(founders, dtype=np.float64)
+        err = np.zeros(founders, dtype=np.int64)
+        next_err = np.empty(founders, dtype=np.int64)
+        sw = np.zeros(founders, dtype=np.int64)
+        next_sw = np.empty(founders, dtype=np.int64)
         for site in range(sites):
             best = 0
             for founder in range(1, founders):
                 if cost[founder] < cost[best]:
                     best = founder
             call = calls[row, site]
+            idx_site = index[site]
+            best_cost = cost[best]
+            best_err = err[best]
+            best_sw = sw[best]
+            move = best_cost + switch_cost
             for founder in range(founders):
-                move = cost[best] + switch_cost
+                mismatch = 1 if (call >= 0 and call != truth[founder, idx_site]) else 0
                 if move < cost[founder]:
-                    following[founder] = move
-                    back[site, founder] = best
+                    following[founder] = move + mismatch
+                    next_err[founder] = best_err + mismatch
+                    next_sw[founder] = best_sw + (1 if (site > 0 and best != founder) else 0)
                 else:
-                    following[founder] = cost[founder]
-                    back[site, founder] = founder
-                if call >= 0 and call != truth[founder, index[site]]:
-                    following[founder] += 1.0
-            cost[:] = following
+                    following[founder] = cost[founder] + mismatch
+                    next_err[founder] = err[founder] + mismatch
+                    next_sw[founder] = sw[founder]
+            for founder in range(founders):
+                cost[founder] = following[founder]
+                err[founder] = next_err[founder]
+                sw[founder] = next_sw[founder]
         founder = 0
         for other in range(1, founders):
             if cost[other] < cost[founder]:
                 founder = other
-        for site in range(sites - 1, -1, -1):
-            call = calls[row, site]
-            if call >= 0 and call != truth[founder, index[site]]:
-                result[task, 0] += 1
-            previous = back[site, founder]
-            if site > 0 and previous != founder:
-                result[task, 1] += 1
-            founder = previous
+        result[task, 0] = err[founder]
+        result[task, 1] = sw[founder]
     return result
 
 
@@ -398,7 +407,7 @@ def evaluate_founders(
     calls_list, indices, spans = [], [], []
     if len(truth) == 0:
         raise InputError("founder truth must not be empty")
-    if cast(Callable[[], np.int8], truth.min)() < 0 or cast(Callable[[], np.int8], truth.max)() > 1:
+    if truth.size and (cast(Callable[[], np.int8], truth.min)() < 0 or cast(Callable[[], np.int8], truth.max)() > 1):
         raise InputError("require -1/0/1 calls and complete 0/1 founder truth")
     if represented.shape != truth.shape:
         raise InputError("ancestry representation mask has the wrong axes")
@@ -407,6 +416,8 @@ def evaluate_founders(
         calls = np.asarray(calls, dtype=np.int8)
         if calls.ndim != 2 or calls.shape[1] != len(sites) or (calls.size and (calls.min() < -1 or calls.max() > 1)):
             raise InputError(f"{contig}/{stage}: founder call and position axes are inconsistent")
+        if len(sites) == 0:
+            continue
         index = np.searchsorted(positions, sites)
         if np.any(index >= len(positions)) or not np.array_equal(positions[index], sites):
             raise InputError(f"{contig}: founder truth and reconstruction positions differ")

@@ -14,7 +14,10 @@ def task(key, context: StageRun) -> Task:
         key, run_stage,
         args=(context.root, context.resolved, context.maps),
         kwargs={"reverse": bool(context.manifest["ties"]["reverse"])},
-        inputs=tuple(RecordKey(c, "evidence") for c in context.resolved.contigs),
+        inputs=(
+            *(RecordKey(c, "evidence") for c in context.resolved.contigs),
+            RecordKey("run", "observation"),
+        ),
         outputs=(RecordKey("run", "relatedness/families"),),
         resources=ResourceRequest(min_cores=1, max_cores=context.cores),
         thread_argument="team",

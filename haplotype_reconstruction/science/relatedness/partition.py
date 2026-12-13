@@ -99,7 +99,7 @@ class _Partition:
         self.singleton_keys = [((int(rank),), (-1, -1)) for rank in self.evidence_rank]
         self._live = None
         self._keys: dict[int, tuple[np.int64, tuple[tuple[int, ...], tuple[int, ...]]]] = {}  # f: (version, key)
-        self._slot_logliks: dict[tuple[int, int], np.ndarray] = {}  # (f, version)
+        self._slot_logliks: dict[tuple[int, int], tuple[bytes, np.ndarray]] = {}  # (f, version) -> (mask_bytes, out)
         self._member_parent: dict[tuple[int, int], dict[int, float]] = {}  # (f, version)
         self._merge_pairs: dict[tuple[int, int, int, int], np.ndarray] = {}  # (f, version f, g, version g)
         self._singleton_slot: dict[tuple[int, int], float] = {}  # (member, kept slot sample), for the fit
@@ -466,18 +466,42 @@ class _Partition:
                 out |= self.ancestors(int(p))
         return out
 
-    def blocked_for(self, c):
-        """The families sample c may not join (c in ``blocked``): those with a sequenced parent that is c or one of
-        c's descendants."""
+    def _children_map(self) -> dict[int, list[int]]:
+        """Families naming each sequenced parent sample in a slot (rebuilt when ``slots`` changes)."""
         if self._children_slots is None or not np.array_equal(self._children_slots, self.slots):
             self._children_slots = self.slots.copy()
             self._children = {}
             for g, x in zip(*np.nonzero(self.slots >= 0), strict=False):
                 self._children.setdefault(int(self.slots[g, x]), []).append(int(g))
+        return self._children
+
+    def descendants_of(self, seeds) -> set[int]:
+        """Samples descending from any sample in ``seeds`` through sequenced parent slots."""
+        children = self._children_map()
+        seen: set[int] = set()
+        visited_families: set[int] = set()
+        stack = [int(s) for s in seeds]
+        while stack:
+            x = stack.pop()
+            for g in children.get(x, ()):
+                if g in visited_families:
+                    continue
+                visited_families.add(g)
+                for m in self.members[g]:
+                    mi = int(m)
+                    if mi not in seen:
+                        seen.add(mi)
+                        stack.append(mi)
+        return seen
+
+    def blocked_for(self, c):
+        """The families sample c may not join (c in ``blocked``): those with a sequenced parent that is c or one of
+        c's descendants."""
+        children = self._children_map()
         out, seen, stack = set(), {int(c)}, [int(c)]
         while stack:
             x = stack.pop()
-            for g in self._children.get(x, ()):
+            for g in children.get(x, ()):
                 if g not in out:
                     out.add(g)
                     for m in self.members[g]:
@@ -574,33 +598,39 @@ class _Partition:
 
     def slot_logliks(self, f, allowed):
         """float64 [N]: family f's log-likelihood with its free slot filled by sample p (slot_gains), for every allowed
-        p whose value may be within the tolerance of the largest (NaN for the others), kept for f's version. A screen
-        (family_kernels.slot_screen) estimates every allowed p; only those whose estimate plus its error bound reaches the
-        largest estimate minus its bound, less the tolerance, are evaluated exactly: they include the largest value and
-        every value tied with it."""
+        p whose value may be within the tolerance of the largest (NaN for the others), kept for f's version and
+        allowed mask. A screen (family_kernels.slot_screen) estimates every allowed p; only those whose estimate plus
+        its error bound reaches the largest estimate minus its bound, less the tolerance, are evaluated exactly: they
+        include the largest value and every value tied with it."""
+        allowed = np.asarray(allowed, dtype=np.bool_)
+        if not allowed.any():
+            return np.full(self.N, np.nan)
+        mask_bytes = allowed.tobytes()
         key = (int(f), int(self.version[f]))
-        out = self._slot_logliks.get(key)
-        if out is None and self.class_prior is not None:
+        cached = self._slot_logliks.get(key)
+        if cached is not None and cached[0] == mask_bytes:
+            return cached[1]
+        if self.class_prior is not None:
             k = int(np.flatnonzero(self.slots[f] == -1)[0])
             candidates = np.flatnonzero(allowed)
             slots = np.stack([np.full(len(candidates), int(self.slots[f][1 - k])), candidates], axis=1)
             out = np.full(self.N, np.nan)
             out[candidates] = self.class_values(FAMILY, np.full(len(candidates), f), slots=slots)
-            self._slot_logliks[key] = out
-        if out is None:
-            k = int(np.flatnonzero(self.slots[f] == -1)[0])
-            law = self.law(int(self.slots[f][1 - k]))
-            if self._posterior is None:
-                self._posterior = np.empty((self.N, self.M, 3), dtype=np.float32)
-                posterior_screen(self.logpost, self._posterior)
-            estimate = np.empty(self.N)
-            slot_screen(self.S[f], law, self._posterior, self.logpost, estimate)
-            estimate[~allowed] = -np.inf
-            error = self.screen_error(np.abs(np.where(allowed, estimate, 0.0)) + 2 * abs(self.ll[f]))
-            exact = allowed & (estimate + error >= (estimate - error).max() - self.parameters.gain_tolerance)
-            out = np.empty(self.N)
-            slot_gains(self.S[f], law, self.logpost, exact, out)
-            self._slot_logliks[key] = out
+            self._slot_logliks[key] = (mask_bytes, out)
+            return out
+        k = int(np.flatnonzero(self.slots[f] == -1)[0])
+        law = self.law(int(self.slots[f][1 - k]))
+        if self._posterior is None:
+            self._posterior = np.empty((self.N, self.M, 3), dtype=np.float32)
+            posterior_screen(self.logpost, self._posterior)
+        estimate = np.empty(self.N)
+        slot_screen(self.S[f], law, self._posterior, self.logpost, estimate)
+        estimate[~allowed] = -np.inf
+        error = self.screen_error(np.abs(np.where(allowed, estimate, 0.0)) + 2 * abs(self.ll[f]))
+        exact = allowed & (estimate + error >= (estimate - error).max() - self.parameters.gain_tolerance)
+        out = np.empty(self.N)
+        slot_gains(self.S[f], law, self.logpost, exact, out)
+        self._slot_logliks[key] = (mask_bytes, out)
         return out
 
     def member_parent(self, f):

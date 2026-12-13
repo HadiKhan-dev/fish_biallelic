@@ -371,61 +371,140 @@ def fractional_buckets(mask, k):
     """Sparse founder/sample entries and integer state counts, with expected-copy usage."""
     n = mask.shape[0]
     n_pairs = k * (k + 1) // 2
-    lookup = np.empty((k, k), dtype=np.int64)
+    pair_a = np.empty(n_pairs, dtype=np.int64)
+    pair_b = np.empty(n_pairs, dtype=np.int64)
     state = 0
     for a in range(k):
         for b in range(a, k):
-            lookup[a, b] = lookup[b, a] = state
+            pair_a[state] = a
+            pair_b[state] = b
             state += 1
+
     sizes = np.zeros(n, dtype=np.int64)
-    partner_count = 0
+    seg_counts = np.zeros(k, dtype=np.int64)
+    founder_partner_counts = np.zeros(k, dtype=np.int64)
+    seen_f = np.empty(k, dtype=np.int64)
+    for f in range(k):
+        seen_f[f] = -1
+
+    # Pass 1: count entries and partners per founder directly from active states.
     for s in range(n):
-        for st in range(mask.shape[1]):
-            sizes[s] += mask[s, st]
-        for a in range(k):
-            for b in range(a + 1, k):
-                partner_count += 2 * int(mask[s, lookup[a, b]])
+        sz = 0
+        for st in range(n_pairs):
+            if mask[s, st] != 0:
+                sz += 1
+                a = pair_a[st]
+                b = pair_b[st]
+                if seen_f[a] != s:
+                    seen_f[a] = s
+                    seg_counts[a] += 1
+                if b != a:
+                    if seen_f[b] != s:
+                        seen_f[b] = s
+                        seg_counts[b] += 1
+                    founder_partner_counts[a] += 1
+                    founder_partner_counts[b] += 1
+        for f in range(k):
+            if mask[s, n_pairs + f] != 0:
+                sz += 1
+                if seen_f[f] != s:
+                    seen_f[f] = s
+                    seg_counts[f] += 1
+        if mask[s, n_pairs + k] != 0:
+            sz += 1
+        sizes[s] = sz
+
     row_ptr = np.zeros(k + 1, dtype=np.int64)
-    samples = np.empty(k * n, dtype=np.int64)
-    homozygous = np.empty(k * n, dtype=np.uint8)
-    unknown = np.empty(k * n, dtype=np.uint8)
-    denominator = np.empty(k * n, dtype=np.int64)
-    partner_ptr = np.empty(k * n + 1, dtype=np.int64)
-    partners = np.empty(partner_count, dtype=np.int64)
+    f_part_ptr = np.zeros(k + 1, dtype=np.int64)
+    for f in range(k):
+        row_ptr[f + 1] = row_ptr[f] + seg_counts[f]
+        f_part_ptr[f + 1] = f_part_ptr[f] + founder_partner_counts[f]
+    total_entries = row_ptr[k]
+    total_partners = f_part_ptr[k]
+
+    samples = np.empty(total_entries, dtype=np.int64)
+    homozygous = np.empty(total_entries, dtype=np.uint8)
+    unknown = np.empty(total_entries, dtype=np.uint8)
+    denominator = np.empty(total_entries, dtype=np.int64)
+    partner_ptr = np.empty(total_entries + 1, dtype=np.int64)
+    partners = np.empty(total_partners, dtype=np.int64)
     usage = np.zeros(k, dtype=np.float64)
-    entry = 0
-    at = 0
-    terms = np.empty(n, dtype=np.float64)
-    for founder in range(k):
-        row_ptr[founder] = entry
-        used = 0
-        for s in range(n):
-            first = at
-            for other in range(k):
-                if other != founder and mask[s, lookup[founder, other]]:
-                    partners[at] = other
-                    at += 1
-            h = mask[s, lookup[founder, founder]]
-            u = mask[s, n_pairs + founder]
-            if at != first or h or u:
-                samples[entry] = s
-                homozygous[entry] = h
-                unknown[entry] = u
-                denominator[entry] = sizes[s]
-                partner_ptr[entry] = first
-                terms[used] = (2 * int(h) + int(u) + at - first) / sizes[s]
-                used += 1
-                entry += 1
-        usage[founder] = _accurate_sum(terms[:used])
-    row_ptr[k] = entry
-    partner_ptr[entry] = at
+    usage_terms = np.empty(total_entries, dtype=np.float64)
+
+    # Pass 2: single sample-outer scatter directly into the active founders' buckets.
+    f_entry = np.empty(k, dtype=np.int64)
+    f_part = np.empty(k, dtype=np.int64)
+    for f in range(k):
+        f_entry[f] = row_ptr[f]
+        f_part[f] = f_part_ptr[f]
+        seen_f[f] = -1
+    active_f = np.empty(k, dtype=np.int64)
+    seg_h = np.empty(k, dtype=np.uint8)
+    seg_u = np.empty(k, dtype=np.uint8)
+    seg_pstart = np.empty(k, dtype=np.int64)
+
+    for s in range(n):
+        n_active = 0
+        for st in range(n_pairs):
+            if mask[s, st] != 0:
+                a = pair_a[st]
+                b = pair_b[st]
+                if seen_f[a] != s:
+                    seen_f[a] = s
+                    active_f[n_active] = a
+                    n_active += 1
+                    seg_h[a] = 0
+                    seg_u[a] = 0
+                    seg_pstart[a] = f_part[a]
+                if a == b:
+                    seg_h[a] = 1
+                else:
+                    if seen_f[b] != s:
+                        seen_f[b] = s
+                        active_f[n_active] = b
+                        n_active += 1
+                        seg_h[b] = 0
+                        seg_u[b] = 0
+                        seg_pstart[b] = f_part[b]
+                    pa = f_part[a]
+                    partners[pa] = b
+                    f_part[a] = pa + 1
+                    pb = f_part[b]
+                    partners[pb] = a
+                    f_part[b] = pb + 1
+        for f in range(k):
+            if mask[s, n_pairs + f] != 0:
+                if seen_f[f] != s:
+                    seen_f[f] = s
+                    active_f[n_active] = f
+                    n_active += 1
+                    seg_h[f] = 0
+                    seg_u[f] = 0
+                    seg_pstart[f] = f_part[f]
+                seg_u[f] = 1
+        denom = sizes[s]
+        for idx in range(n_active):
+            f = active_f[idx]
+            e = f_entry[f]
+            f_entry[f] = e + 1
+            samples[e] = s
+            homozygous[e] = seg_h[f]
+            unknown[e] = seg_u[f]
+            denominator[e] = denom
+            p_start = seg_pstart[f]
+            partner_ptr[e] = p_start
+            usage_terms[e] = (2 * int(seg_h[f]) + int(seg_u[f]) + (f_part[f] - p_start)) / denom
+
+    partner_ptr[total_entries] = total_partners
+    for f in range(k):
+        usage[f] = _accurate_sum(usage_terms[row_ptr[f] : row_ptr[f + 1]])
     return (
         row_ptr,
-        samples[:entry],
-        homozygous[:entry],
-        unknown[:entry],
-        denominator[:entry],
-        partner_ptr[: entry + 1],
+        samples,
+        homozygous,
+        unknown,
+        denominator,
+        partner_ptr,
         partners,
         usage,
     )
@@ -1136,14 +1215,14 @@ def _rle_fractional_buckets(
     second,
     uninformative,
 ):
-    """Build per-founder sparse RLE entries (combining singleton and tied segments) and exact usage."""
+    """Build per-founder sparse RLE entries (combining singleton and tied segments) and exact usage in O(N * segs * K^2)."""
     n = len(uninformative)
     n_pairs = len(first)
     seg_counts = np.zeros(k, dtype=np.int64)
-    total_partners = 0
+    founder_partner_counts = np.zeros(k, dtype=np.int64)
 
-    # Pass 1: count entries per founder and total partner slots.
-    seen_f = np.empty(k, dtype=np.int32)
+    # Pass 1: count entries and partner slots per founder.
+    seen_f = np.empty(k, dtype=np.int64)
     for f in range(k):
         seen_f[f] = -1
     stamp = 0
@@ -1160,7 +1239,8 @@ def _rle_fractional_buckets(
                     seg_counts[a] += 1
                 if b < k and b != a:
                     seg_counts[b] += 1
-                    total_partners += 2
+                    founder_partner_counts[a] += 1
+                    founder_partner_counts[b] += 1
             else:
                 stamp += 1
                 for ti in range(t0, t1):
@@ -1175,7 +1255,8 @@ def _rle_fractional_buckets(
                             if seen_f[b] != stamp:
                                 seen_f[b] = stamp
                                 seg_counts[b] += 1
-                            total_partners += 2
+                            founder_partner_counts[a] += 1
+                            founder_partner_counts[b] += 1
                     elif st < n_pairs + k:
                         a = st - n_pairs
                         if seen_f[a] != stamp:
@@ -1183,9 +1264,12 @@ def _rle_fractional_buckets(
                             seg_counts[a] += 1
 
     row_ptr = np.zeros(k + 1, dtype=np.int64)
+    f_part_ptr = np.zeros(k + 1, dtype=np.int64)
     for f in range(k):
         row_ptr[f + 1] = row_ptr[f] + seg_counts[f]
+        f_part_ptr[f + 1] = f_part_ptr[f] + founder_partner_counts[f]
     total_entries = row_ptr[k]
+    total_partners = f_part_ptr[k]
 
     samples = np.empty(total_entries, dtype=np.int64)
     seg_lo = np.empty(total_entries, dtype=np.int64)
@@ -1196,99 +1280,157 @@ def _rle_fractional_buckets(
     partner_ptr = np.zeros(total_entries + 1, dtype=np.int64)
     partners = np.empty(total_partners, dtype=np.int64)
     usage = np.zeros(k, dtype=np.float64)
+    usage_terms = np.empty(total_entries, dtype=np.float64)
 
-    # Pass 2: fill per founder in ascending (sample, seg) order.
-    max_entries = 0
+    # Pass 2: single pass over (sample, segment) accumulating directly into the two active founders per state.
+    f_entry = np.empty(k, dtype=np.int64)
+    f_part = np.empty(k, dtype=np.int64)
     for f in range(k):
-        if seg_counts[f] > max_entries:
-            max_entries = seg_counts[f]
-    terms = np.empty(max(1, max_entries), dtype=np.float64)
-    entry = 0
-    at = 0
-    for founder in range(k):
-        row_ptr[founder] = entry
-        used = 0
-        for s in range(n):
-            if uninformative[s]:
-                continue
-            for seg in range(seg_offsets[s], seg_offsets[s + 1]):
-                lo = bin_starts[seg_bstart[seg]]
-                hi = bin_stops[seg_bstop[seg] - 1]
-                w_sites = hi - lo
-                t0 = tie_offsets[seg]
-                t1 = tie_offsets[seg + 1]
-                if t1 == t0:
-                    a = int(seg_a[seg])
-                    b = int(seg_b[seg])
-                    if a == founder or b == founder:
-                        p_start = at
-                        h = 0
-                        u = 0
-                        if a == founder and b == founder:
-                            h = 1
-                        elif a == founder and b == k:
-                            u = 1
-                        elif a == founder:
-                            partners[at] = b
-                            at += 1
+        f_entry[f] = row_ptr[f]
+        f_part[f] = f_part_ptr[f]
+        seen_f[f] = -1
+    active_f = np.empty(k, dtype=np.int64)
+    seg_h = np.empty(k, dtype=np.uint8)
+    seg_u = np.empty(k, dtype=np.uint8)
+    seg_pstart = np.empty(k, dtype=np.int64)
+    stamp = 0
+
+    for s in range(n):
+        if uninformative[s]:
+            continue
+        for seg in range(seg_offsets[s], seg_offsets[s + 1]):
+            lo = bin_starts[seg_bstart[seg]]
+            hi = bin_stops[seg_bstop[seg] - 1]
+            w_sites = hi - lo
+            t0 = tie_offsets[seg]
+            t1 = tie_offsets[seg + 1]
+            if t1 == t0:
+                a = int(seg_a[seg])
+                b = int(seg_b[seg])
+                if a < k:
+                    if b == a:
+                        e = f_entry[a]
+                        f_entry[a] = e + 1
+                        samples[e] = s
+                        seg_lo[e] = lo
+                        seg_hi[e] = hi
+                        homozygous[e] = np.uint8(1)
+                        unknown[e] = np.uint8(0)
+                        denominator[e] = 1
+                        partner_ptr[e] = f_part[a]
+                        usage_terms[e] = float(2 * w_sites)
+                    elif b == k:
+                        e = f_entry[a]
+                        f_entry[a] = e + 1
+                        samples[e] = s
+                        seg_lo[e] = lo
+                        seg_hi[e] = hi
+                        homozygous[e] = np.uint8(0)
+                        unknown[e] = np.uint8(1)
+                        denominator[e] = 1
+                        partner_ptr[e] = f_part[a]
+                        usage_terms[e] = float(w_sites)
+                    else:
+                        ea = f_entry[a]
+                        f_entry[a] = ea + 1
+                        pa = f_part[a]
+                        partners[pa] = b
+                        f_part[a] = pa + 1
+                        samples[ea] = s
+                        seg_lo[ea] = lo
+                        seg_hi[ea] = hi
+                        homozygous[ea] = np.uint8(0)
+                        unknown[ea] = np.uint8(0)
+                        denominator[ea] = 1
+                        partner_ptr[ea] = pa
+                        usage_terms[ea] = float(w_sites)
+
+                        eb = f_entry[b]
+                        f_entry[b] = eb + 1
+                        pb = f_part[b]
+                        partners[pb] = a
+                        f_part[b] = pb + 1
+                        samples[eb] = s
+                        seg_lo[eb] = lo
+                        seg_hi[eb] = hi
+                        homozygous[eb] = np.uint8(0)
+                        unknown[eb] = np.uint8(0)
+                        denominator[eb] = 1
+                        partner_ptr[eb] = pb
+                        usage_terms[eb] = float(w_sites)
+            else:
+                stamp += 1
+                n_active = 0
+                for ti in range(t0, t1):
+                    st = tie_states[ti]
+                    if st < n_pairs:
+                        a = first[st]
+                        b = second[st]
+                        if seen_f[a] != stamp:
+                            seen_f[a] = stamp
+                            active_f[n_active] = a
+                            n_active += 1
+                            seg_h[a] = 0
+                            seg_u[a] = 0
+                            seg_pstart[a] = f_part[a]
+                        if a == b:
+                            seg_h[a] = 1
                         else:
-                            partners[at] = a
-                            at += 1
-                        samples[entry] = s
-                        seg_lo[entry] = lo
-                        seg_hi[entry] = hi
-                        homozygous[entry] = np.uint8(h)
-                        unknown[entry] = np.uint8(u)
-                        denominator[entry] = 1
-                        partner_ptr[entry] = p_start
-                        terms[used] = float((2 * h + u + (at - p_start)) * w_sites)
-                        used += 1
-                        entry += 1
-                else:
-                    p_start = at
-                    h = 0
-                    u = 0
-                    for ti in range(t0, t1):
-                        st = tie_states[ti]
-                        if st < n_pairs:
-                            a = first[st]
-                            b = second[st]
-                            if a == founder and b == founder:
-                                h = 1
-                            elif a == founder:
-                                partners[at] = b
-                                at += 1
-                            elif b == founder:
-                                partners[at] = a
-                                at += 1
-                        elif st < n_pairs + k and (st - n_pairs) == founder:
-                            u = 1
-                    if at != p_start or h != 0 or u != 0:
-                        denom = t1 - t0
-                        samples[entry] = s
-                        seg_lo[entry] = lo
-                        seg_hi[entry] = hi
-                        homozygous[entry] = np.uint8(h)
-                        unknown[entry] = np.uint8(u)
-                        denominator[entry] = denom
-                        partner_ptr[entry] = p_start
-                        terms[used] = float((2 * h + u + (at - p_start)) * w_sites) / float(denom)
-                        used += 1
-                        entry += 1
-        usage[founder] = _accurate_sum(terms[:used])
-    row_ptr[k] = entry
-    partner_ptr[entry] = at
+                            if seen_f[b] != stamp:
+                                seen_f[b] = stamp
+                                active_f[n_active] = b
+                                n_active += 1
+                                seg_h[b] = 0
+                                seg_u[b] = 0
+                                seg_pstart[b] = f_part[b]
+                            pa = f_part[a]
+                            partners[pa] = b
+                            f_part[a] = pa + 1
+                            pb = f_part[b]
+                            partners[pb] = a
+                            f_part[b] = pb + 1
+                    elif st < n_pairs + k:
+                        a = st - n_pairs
+                        if seen_f[a] != stamp:
+                            seen_f[a] = stamp
+                            active_f[n_active] = a
+                            n_active += 1
+                            seg_h[a] = 0
+                            seg_u[a] = 0
+                            seg_pstart[a] = f_part[a]
+                        seg_u[a] = 1
+                denom = t1 - t0
+                f_denom = float(denom)
+                for idx in range(n_active):
+                    f = active_f[idx]
+                    e = f_entry[f]
+                    f_entry[f] = e + 1
+                    samples[e] = s
+                    seg_lo[e] = lo
+                    seg_hi[e] = hi
+                    h = int(seg_h[f])
+                    u = int(seg_u[f])
+                    homozygous[e] = np.uint8(h)
+                    unknown[e] = np.uint8(u)
+                    denominator[e] = denom
+                    p_start = seg_pstart[f]
+                    partner_ptr[e] = p_start
+                    usage_terms[e] = float((2 * h + u + (f_part[f] - p_start)) * w_sites) / f_denom
+
+    partner_ptr[total_entries] = total_partners
+    for f in range(k):
+        usage[f] = _accurate_sum(usage_terms[row_ptr[f] : row_ptr[f + 1]])
     commuting = _fractional_usage_commutes(usage, row_ptr, partner_ptr, partners)
     return (
         row_ptr,
-        samples[:entry],
-        seg_lo[:entry],
-        seg_hi[:entry],
-        homozygous[:entry],
-        unknown[:entry],
-        denominator[:entry],
-        partner_ptr[: entry + 1],
-        partners[:at],
+        samples,
+        seg_lo,
+        seg_hi,
+        homozygous,
+        unknown,
+        denominator,
+        partner_ptr,
+        partners,
         usage,
         commuting,
     )

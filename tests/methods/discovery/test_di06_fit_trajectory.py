@@ -193,29 +193,30 @@ def test_the_uncapped_map_descends_to_a_fixed_point_on_the_former_cycle_fixture(
 
 @pytest.mark.parametrize("offsets", [(0.5, 0.5, 0.5), (0.4, 0.5, 0.6)])
 @pytest.mark.parametrize("first", range(6))
-def test_cycle_guard_returns_the_lowest_nll_state_first_visited_within_the_quantum(offsets, first):
-    """The guard for a repeated state (no cycle is known without the cost cap: 44,000 random small fits and the
-    former cycle fixtures all reach fixed points; the H step on tied states is still not a proven descent): among
-    the cycle's states, in the order visited, the lowest NLL wins and NLLs within the block's nll quantum keep the
-    earlier state."""
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cycle_guard_returns_the_lowest_nll_state_canonically_within_the_quantum(offsets, first, reverse):
+    """The guard for a repeated state collects every cycle state within the block's nll quantum of the
+    cycle minimum and selects canonically by row bytes, applying ``cycle_policy.reverse`` independently of
+    the cycle's visit order."""
     gl, observed, model = _cyclic_evidence(offsets)
-    workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET)
+    workspace = prepare_workspace(gl, observed, model, bin_reset=B.BIN_RESET, reverse=reverse)
     order = [SIX_STATES[(first + step) % 6] for step in range(6)]
     keys = [workspace.state_key(np.array([row], dtype=np.int64)) for row in order]
     key, record = _best_cycle_state(workspace, keys)
     nll = [_state_nll(gl, observed, model, workspace, row) for row in order]
-    best = 0
-    for index in range(1, 6):
-        if nll[index] < nll[best] - workspace.quanta.nll:
-            best = index
+    min_nll = min(nll)
+    tied_indices = [index for index in range(6) if nll[index] <= min_nll + workspace.quanta.nll]
+    pick = max if workspace.cycle_policy.reverse else min
+    best = pick(tied_indices, key=lambda idx: np.array([order[idx]], dtype=np.int8).tobytes())
     assert key == keys[best]
     np.testing.assert_allclose(record[3], nll[best], **COST)
     if offsets == (0.5, 0.5, 0.5):
-        # the symmetric block: three states share the lowest NLL, and the first of them visited is returned
-        lowest = [index for index in range(6) if nll[index] <= min(nll) + workspace.quanta.nll]
-        assert len(lowest) == 3 and best == lowest[0]
+        # Symmetric block: 3 tied lowest states; winner is visit-order-invariant and flips under reverse.
+        assert len(tied_indices) == 3
+        expected_row = [1, 1, 0] if reverse else [0, 1, 1]
+        assert order[best] == expected_row
     else:
-        assert sum(value <= min(nll) + workspace.quanta.nll for value in nll) == 1
+        assert len(tied_indices) == 1
 
 
 def test_usage_tie_row_order_changes_single_schedule_trajectory():

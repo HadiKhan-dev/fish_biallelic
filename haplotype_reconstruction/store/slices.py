@@ -20,6 +20,50 @@ from . import codec
 # A miss additionally holds its compressed input while decoding, as the full codec reader does.
 
 CACHE_BYTES = codec._CHUNK_BYTES
+# Coalesce nearby requested columns across small gaps without reading/allocating whole chromosome spans.
+_COALESCE_GAP_BYTES = 4 << 10
+_MAX_COALESCED_RUN_BYTES = 256 << 10
+
+
+def _coalesce_column_runs(columns: np.ndarray, cell_bytes: int) -> list[tuple[int, int, int, int, np.ndarray | None]]:
+    """Partition strictly increasing column indices into bounded read runs.
+
+    Contiguous runs copy directly without scratch (``rel is None``). Small gaps up to
+    ``_COALESCE_GAP_BYTES`` are coalesced up to ``_MAX_COALESCED_RUN_BYTES`` per non-contiguous
+    run; larger gaps split into separate runs so sparse queries skip intervening chunks and avoid
+    whole-chromosome scratch allocations.
+    """
+    n = len(columns)
+    if n == 0:
+        return []
+    left, right = int(columns[0]), int(columns[-1]) + 1
+    if right - left == n:
+        return [(left, right, 0, n, None)]
+    max_gap_cols = _COALESCE_GAP_BYTES // max(1, cell_bytes)
+    max_span_cols = max(1, _MAX_COALESCED_RUN_BYTES // max(1, cell_bytes))
+    diffs = np.diff(columns)
+    splits = np.flatnonzero(diffs > max_gap_cols + 1) + 1
+    boundaries = (0, *splits.tolist(), n)
+    runs: list[tuple[int, int, int, int, np.ndarray | None]] = []
+    for s0, s1 in zip(boundaries[:-1], boundaries[1:], strict=True):
+        seg = columns[s0:s1]
+        seg_left, seg_right = int(seg[0]), int(seg[-1]) + 1
+        if seg_right - seg_left == s1 - s0:
+            runs.append((seg_left, seg_right, s0, s1, None))
+        elif seg_right - seg_left <= max_span_cols:
+            runs.append((seg_left, seg_right, s0, s1, seg - seg_left))
+        else:
+            pos = s0
+            while pos < s1:
+                limit = int(columns[pos]) + max_span_cols
+                nxt = pos + int(np.searchsorted(columns[pos:s1], limit, side="left"))
+                nxt = min(s1, max(pos + 1, nxt))
+                sub = columns[pos:nxt]
+                sub_left, sub_right = int(sub[0]), int(sub[-1]) + 1
+                rel = None if sub_right - sub_left == nxt - pos else (sub - sub_left)
+                runs.append((sub_left, sub_right, pos, nxt, rel))
+                pos = nxt
+    return runs
 
 
 class WindowArray:
@@ -60,28 +104,64 @@ class WindowArray:
             first = last
 
     def gather(self, samples, columns):
-        """Contiguous sample slice x increasing column indices x all trailing axes, in C order."""
+        """Contiguous sample slice x column indices (any order, duplicates allowed) x all trailing axes, in C order."""
         if self.reader.closed:
             raise ValueError("window reader is closed")
         start, stop, step = samples.indices(self.shape[0])
         if step != 1:
             raise ValueError("window reads require a contiguous sample slice")
-        columns = np.asarray(columns, dtype=np.int64)
-        result = np.empty((max(0, stop - start), len(columns), *self.shape[2:]), dtype=self.dtype)
+        if isinstance(columns, slice):
+            columns = np.arange(*columns.indices(self.shape[1]), dtype=np.int64)
+        else:
+            columns = np.asarray(columns, dtype=np.int64)
+        if columns.ndim != 1:
+            raise ValueError("window reads require a 1D column index array")
+        n_rows = max(0, stop - start)
+        n_cols = len(columns)
+        width = self.shape[1]
+        if n_cols:
+            if np.any(columns < 0):
+                columns = np.where(columns < 0, columns + width, columns)
+            if np.any((columns < 0) | (columns >= width)):
+                raise IndexError("window column index out of bounds")
+        result = np.empty((n_rows, n_cols, *self.shape[2:]), dtype=self.dtype)
         if not result.nbytes:
             return result
-        left, right = int(columns[0]), int(columns[-1]) + 1
-        contiguous = right - left == len(columns)
         cell_bytes = self.dtype.itemsize * int(np.prod(self.shape[2:], dtype=np.int64))
         row_bytes = self.shape[1] * cell_bytes
-        scratch = None if contiguous else np.empty((right - left, *self.shape[2:]), dtype=self.dtype)
-        indices = columns - left
+        diffs = np.diff(columns)
+        strictly_increasing = bool(np.all(diffs > 0))
+        if strictly_increasing and int(columns[-1]) - int(columns[0]) + 1 == n_cols:
+            left = int(columns[0])
+            span_bytes = n_cols * cell_bytes
+            for row, sample in enumerate(range(start, stop)):
+                begin = self.offset + sample * row_bytes + left * cell_bytes
+                self.reader.read_range(self.group, begin, begin + span_bytes, memoryview(result[row]).cast("B"))
+            return result
+        if strictly_increasing:
+            ordered = columns
+            inverse = None
+            row_unique = None
+        else:
+            ordered, inverse = np.unique(columns, return_inverse=True)
+            row_unique = np.empty((len(ordered), *self.shape[2:]), dtype=self.dtype)
+        runs = _coalesce_column_runs(ordered, cell_bytes)
+        max_scratch_cols = max((col_right - col_left for col_left, col_right, _, _, rel in runs if rel is not None), default=0)
+        scratch = np.empty((max_scratch_cols, *self.shape[2:]), dtype=self.dtype) if max_scratch_cols else None
         for row, sample in enumerate(range(start, stop)):
-            target = result[row] if contiguous else scratch
-            begin = self.offset + sample * row_bytes + left * cell_bytes
-            self.reader.read_range(self.group, begin, begin + target.nbytes, memoryview(target).cast("B"))
-            if not contiguous:
-                np.take(scratch, indices, axis=0, out=result[row])
+            row_base = self.offset + sample * row_bytes
+            dest = result[row] if row_unique is None else row_unique
+            for col_left, col_right, out_lo, out_hi, rel in runs:
+                begin = row_base + col_left * cell_bytes
+                end_byte = row_base + col_right * cell_bytes
+                if rel is None:
+                    self.reader.read_range(self.group, begin, end_byte, memoryview(dest[out_lo:out_hi]).cast("B"))
+                else:
+                    buf = scratch[: col_right - col_left]
+                    self.reader.read_range(self.group, begin, end_byte, memoryview(buf).cast("B"))
+                    np.take(buf, rel, axis=0, out=dest[out_lo:out_hi])
+            if row_unique is not None:
+                np.take(row_unique, inverse, axis=0, out=result[row])
         return result
 
 
@@ -164,7 +244,7 @@ class ArrayReader:
         if zlib.crc32(blob) != checksum:
             raise ValueError(f"{self.context}: corrupt checkpoint: window chunk checksum mismatch")
         raw = np.empty(raw_size, dtype=np.uint8)
-        codec._decompress_into(blob, raw, 1, "window chunk")
+        codec._decompress_into(blob, raw, 1, "window chunk", borrow=False)
         self.cache[key] = raw
         self.cache_bytes += raw.nbytes
         return raw

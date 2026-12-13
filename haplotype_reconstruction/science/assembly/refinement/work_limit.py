@@ -125,15 +125,8 @@ class WindowWorkState:
         with self._lock:
             self._aborted = True
 
-    def finish(self, solved, panel, kind, spans, sizes, alphabets, convention):
-        """Record a standalone solver invocation (no concurrent driver)."""
-        return self._finish(None, solved, panel, kind, spans, sizes, alphabets, convention)
-
     def finish_bound(self, ordinal, solved, panel, kind, spans, sizes, alphabets, convention):
         """Record one bound template's cumulative work account and whole domain."""
-        return self._finish(ordinal, solved, panel, kind, spans, sizes, alphabets, convention)
-
-    def _finish(self, ordinal, solved, panel, kind, spans, sizes, alphabets, convention):
         if not solved or "work_budget" not in solved[0][2]:
             if ordinal is not None:
                 self.reused(ordinal)
@@ -203,32 +196,25 @@ class WindowWorkState:
             window_work_discarded_focals=sum(int(v.get("work_discarded", 0)) for v in accounts),
         )
 
+    def _snapshot_locked(self):
+        stop = self._bound
+        prefix = sorted(key for key in self._planned if stop is None or key <= stop)
+        if any(key not in self._receipts for key in prefix):
+            raise InvariantError("window-work logical prefix has unfinished templates")
+        if stop is not None and any(fit <= stop.fit for fit in self._open_fits):
+            raise InvariantError("window-work logical prefix has unsealed earlier fits")
+        domains = () if stop is None else (self._receipts[stop][1],)
+        return domains, self._totals([self._receipts[key] for key in prefix])
+
     def snapshot(self):
         """Return canonical domains and logical counters after required workers join.
 
         The complete prefix includes the failed template's terminal receipt.
-        Adaptive earlier fits must be sealed. Physical speculation remains in
-        physical_snapshot/receipt_snapshot and never changes scientific budgets.
+        Adaptive earlier fits must be sealed. Physical speculation stays in
+        stop_record()'s physical_work and never changes scientific budgets.
         """
         with self._lock:
-            stop = self._bound
-            prefix = sorted(key for key in self._planned if stop is None or key <= stop)
-            if any(key not in self._receipts for key in prefix):
-                raise InvariantError("window-work logical prefix has unfinished templates")
-            if stop is not None and any(fit <= stop.fit for fit in self._open_fits):
-                raise InvariantError("window-work logical prefix has unsealed earlier fits")
-            domains = () if stop is None else (self._receipts[stop][1],)
-            return domains, self._totals([self._receipts[key] for key in prefix])
-
-    def physical_snapshot(self):
-        """Return all joined physical work, including speculation past the stop."""
-        with self._lock:
-            return self._totals([self._receipts[key] for key in self._physical])
-
-    def receipt_snapshot(self):
-        """Return bound ordinals and full work accounts, retaining per-account quanta."""
-        with self._lock:
-            return tuple((key, *self._receipts[key]) for key in sorted(self._receipts))
+            return self._snapshot_locked()
 
     @staticmethod
     def account(diagnostic):
@@ -248,11 +234,11 @@ class WindowWorkState:
 
     def stop_record(self):
         """Seal the completed semantic prefix independently of physical speculation."""
-        domains, work = self.snapshot()
-        if not domains:
-            return None
         with self._lock:
+            domains, work = self._snapshot_locked()
             stop = self._bound
+            if not domains or stop is None:
+                return None
             prefix = tuple(
                 LogicalWindowReceipt(key, self.account(self._receipts[key][0]), False)
                 for key in sorted(self._planned)
@@ -261,14 +247,6 @@ class WindowWorkState:
             fits = tuple(self._fits[key] for key in sorted(self._fits) if key <= stop.fit)
             physical = PhysicalWindowWork(**asdict(self._totals([self._receipts[key] for key in self._physical])))
         return WindowStop(stop, fits, prefix, work, domains[0], physical)
-
-    def attach(self, error):
-        """Attach the completed logical prefix and physical audit to a propagated stop."""
-        error.domains, error.work = self.snapshot()
-        error.physical_work = self.physical_snapshot()
-        error.receipts = self.receipt_snapshot()
-        error.logical_prefix = tuple(key for key, _, _ in error.receipts if key <= self._bound)
-        return error
 
 
 __all__ = ["WindowWorkLimit", "WindowWorkState"]

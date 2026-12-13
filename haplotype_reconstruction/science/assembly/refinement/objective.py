@@ -55,7 +55,7 @@ samples. Every sample's chain is its own (samples run in parallel).
 from __future__ import annotations
 
 import numpy as np
-from numba import prange
+from numba import prange, types
 
 from haplotype_reconstruction.core.kernels import kernel
 
@@ -63,9 +63,37 @@ from .emissions import CENTER
 from .overloads import overloads_for
 from .window import capacity, cover, locate, site_cost, site_logs, sites_of
 
+# Largest pair-dosage strip (sites x states int8) allocated by chunked panel scoring
+# (matches messages.DOSAGE_BYTES so pair tables stay L3-resident and concurrent waves fit memory).
+SCORE_DOSAGE_BYTES = 32 * 1024**2
+
+_B = types.boolean
+_I16 = types.int16
+_I64 = types.int64
+_F32 = types.float32
+_F64 = types.float64
+_B_1 = types.Array(_B, 1, "C", readonly=False)
+_B_1_RO = types.Array(_B, 1, "C", readonly=True)
+_F32_2 = types.Array(_F32, 2, "C", readonly=False)
+_F32_3 = types.Array(_F32, 3, "C", readonly=False)
+_F32_3_RO = types.Array(_F32, 3, "C", readonly=True)
+_F64_1 = types.Array(_F64, 1, "C", readonly=False)
+_F64_1_RO = types.Array(_F64, 1, "C", readonly=True)
+_F64_3 = types.Array(_F64, 3, "C", readonly=False)
+_I16_2 = types.Array(_I16, 2, "C", readonly=False)
+_I64_1 = types.Array(_I64, 1, "C", readonly=False)
+_WIN_TUP3 = types.Tuple((_F32_3, _B_1, _B_1, _F64_1, _F64_3, _F64_3, _I64_1, _F32_2, _I64_1, _B))
+_WIN_TUP4 = types.Tuple((_F32_3_RO, _B_1, _B_1, _F64_1, _F64_3, _F64_3, _I64_1, _F32_2, _I64_1, _B))
+_WIN_TUP5 = types.Tuple((_F32_3_RO, _B_1_RO, _B_1_RO, _F64_1_RO, _F64_3, _F64_3, _I64_1, _F32_2, _I64_1, _B))
+_SCORE_CHUNKED_OVERLOADS = (
+    (_I16_2, _WIN_TUP3, _I64, _I64, _I64),
+    (_I16_2, _WIN_TUP4, _I64, _I64, _I64),
+    (_I16_2, _WIN_TUP5, _I64, _I64, _I64),
+)
 
 
-@kernel(overloads=overloads_for(__name__, "pair_code7"), inline="always", nogil=True)
+
+@kernel(overloads=overloads_for(__name__, "pair_code7"), cache=True, inline="always", nogil=True)
 def pair_code7(x, y):
     """Pair code of two coded alleles (called allele 0/1, or -2 - prepared row when uncalled): dosage
     0-2 when both are called, 3 + the known allele when one is, else 6 when both copy the same
@@ -92,7 +120,7 @@ def unordered_pairs(founders):
     return first, second
 
 
-@kernel(overloads=overloads_for(__name__, "pair_founders"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "pair_founders"), cache=True, inline="always", nogil=True)
 def pair_founders(states):
     """K of a row of Q = K(K+1)/2 unordered states."""
     founders = 1
@@ -132,7 +160,7 @@ def pair_dosages(haps, first, second, lo, hi):
 
 
 # ------------------------------------------------------------------ inline site steps
-@kernel(overloads=overloads_for(__name__, "row_max"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "row_max"), cache=True, inline="always", nogil=True)
 def row_max(row):
     """max(row) of a non-empty row (no NaN): eight interleaved running maxima, then combined. The
     maximum of the same values as a sequential scan, without its serial dependence chain (every
@@ -186,7 +214,7 @@ def row_max(row):
     return m0
 
 
-@kernel(overloads=overloads_for(__name__, "transition"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "transition"), cache=True, inline="always", nogil=True)
 def transition(row, c, R):
     """One site's per-homologue transition on unordered states, in place (module docstring):
     row{a, b} = max(row{a, b}, max(R[a], R[b]) - c, G - 2c). c = +inf (no preceding informative
@@ -221,13 +249,13 @@ def transition(row, c, R):
         q += K - a
 
 
-@kernel(overloads=overloads_for(__name__, "lex_better"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "lex_better"), cache=True, inline="always", nogil=True)
 def lex_better(v, k, w, l):
     """(v, k) beats (w, l) lexicographically: higher score, then lower switch cost."""
     return v > w or (v == w and k < l)
 
 
-@kernel(overloads=overloads_for(__name__, "transition_lex"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "transition_lex"), cache=True, inline="always", nogil=True)
 def transition_lex(row, cst, c, R, Rc):
     """transition() on the lexicographic pair (score, switch cost of the maximum path): among exact
     score ties the lower switch cost; a one-homologue change adds c, a change of both 2c (the
@@ -286,7 +314,7 @@ def transition_lex(row, cst, c, R, Rc):
         q += K - a
 
 
-@kernel(overloads=overloads_for(__name__, "transition_count"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "transition_count"), cache=True, inline="always", nogil=True)
 def transition_count(row, cnt, c, R, Rc):
     """transition_lex() with integer homologue-switch counts as the secondary key (the fit tie
     prior: fewest exact-optimal switches). Rc: int64 (K,)."""
@@ -332,7 +360,7 @@ def transition_count(row, cnt, c, R, Rc):
             q += 1
 
 
-@kernel(overloads=overloads_for(__name__, "emit"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "emit"), cache=True, inline="always", nogil=True)
 def emit(row, dos, i, e):
     """row[q] += the centred emission of pair code dos[i, q] (e: the site's uncentred log evidence of
     the seven codes, window.site_logs), every state."""
@@ -340,7 +368,7 @@ def emit(row, dos, i, e):
         row[q] += e[dos[i, q]] - CENTER
 
 
-@kernel(overloads=overloads_for(__name__, "founder_maxima"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "founder_maxima"), cache=True, inline="always", nogil=True)
 def founder_maxima(row, R):
     """R[x] = the maximum of row over the states containing founder x: transition()'s scan (row
     segments {a, b >= a} and their columns, in that order)."""
@@ -358,14 +386,14 @@ def founder_maxima(row, R):
         q += K - a
 
 
-@kernel(overloads=overloads_for(__name__, "centred"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "centred"), cache=True, inline="always", nogil=True)
 def centred(e, ec):
     """ec[code] = e[code] - CENTER, the subtraction emit() makes per state, once per site."""
     for x in range(7):
         ec[x] = e[x] - CENTER
 
 
-@kernel(overloads=overloads_for(__name__, "fused_step"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "fused_step"), cache=True, inline="always", nogil=True)
 def fused_step(row, c, R, Rn, ec, dos, i, scanned):
     """Complete transition(row, c, R) (c finite; R the founder maxima of row when scanned, else
     computed here) then the emission ec[dos[i, q]], in one pass over the states that also collects
@@ -395,7 +423,7 @@ def fused_step(row, c, R, Rn, ec, dos, i, scanned):
         q += K - a
 
 
-@kernel(overloads=overloads_for(__name__, "emit_scan"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "emit_scan"), cache=True, inline="always", nogil=True)
 def emit_scan(row, Rn, ec, dos, i):
     """emit() with centred evidence ec, collecting the emitted row's founder maxima into Rn
     (founder_maxima()'s order)."""
@@ -414,7 +442,7 @@ def emit_scan(row, Rn, ec, dos, i):
         q += K - a
 
 
-@kernel(overloads=overloads_for(__name__, "finish_transition"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "finish_transition"), cache=True, inline="always", nogil=True)
 def finish_transition(row, c, R):
     """transition() given R = the founder maxima of row (c finite)."""
     K = len(R)
@@ -430,7 +458,7 @@ def finish_transition(row, c, R):
         q += K - a
 
 
-@kernel(overloads=overloads_for(__name__, "forward_sites"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "forward_sites"), cache=True, inline="always", nogil=True)
 def forward_sites(row, dos, lo, win, s, j0, j1, R, e):
     """Carry sample s's forward message row over sites [j0, j1) of the window's orientation: per
     informative site the transition entering it (its switch cost) then its emission (dosage rows
@@ -457,7 +485,7 @@ def forward_sites(row, dos, lo, win, s, j0, j1, R, e):
         scanned = True
 
 
-@kernel(overloads=overloads_for(__name__, "backward_sites"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "backward_sites"), cache=True, inline="always", nogil=True)
 def backward_sites(row, dos, lo, win, s, j0, j1, R, e):
     """Carry sample s's backward (stored-convention) row over sites [j0, j1) from right to left:
     per informative site its emission, then the transition entering it.
@@ -488,7 +516,7 @@ def backward_sites(row, dos, lo, win, s, j0, j1, R, e):
         finish_transition(row, owed_c, R)
 
 
-@kernel(overloads=overloads_for(__name__, "lex_founder_maxima"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "lex_founder_maxima"), cache=True, inline="always", nogil=True)
 def lex_founder_maxima(row, cst, R, Rc):
     """(R[x], Rc[x]) = the lexicographic maximum (score, then lower switch cost) of the states containing
     founder x: transition_lex()'s first scan, with its comparisons in its order."""
@@ -516,7 +544,7 @@ def lex_founder_maxima(row, cst, R, Rc):
         q += K - a
 
 
-@kernel(overloads=overloads_for(__name__, "lex_fused_step"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "lex_fused_step"), cache=True, inline="always", nogil=True)
 def lex_fused_step(row, cst, c, R, Rc, Rn, Rcn, ec, dos, i, emit_here):
     """Complete the rest of transition_lex(row, cst, c, R, Rc) given (R, Rc) = lex_founder_maxima(row, cst)
     (c finite), then, when emit_here, emit()'s addition ec[dos[i, q]] (ec = the site's e[code] - CENTER), in one
@@ -572,7 +600,7 @@ def lex_fused_step(row, cst, c, R, Rc, Rn, Rcn, ec, dos, i, emit_here):
         q += K - a
 
 
-@kernel(overloads=overloads_for(__name__, "lex_emit_scan"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "lex_emit_scan"), cache=True, inline="always", nogil=True)
 def lex_emit_scan(row, cst, Rn, Rcn, ec, dos, i):
     """emit() with centred evidence ec, collecting the emitted row's founder maxima into (Rn, Rcn)
     (lex_founder_maxima()'s comparisons in its order)."""
@@ -601,7 +629,7 @@ def lex_emit_scan(row, cst, Rn, Rcn, ec, dos, i):
         q += K - a
 
 
-@kernel(overloads=overloads_for(__name__, "forward_sites_lex"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "forward_sites_lex"), cache=True, inline="always", nogil=True)
 def forward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
     """forward_sites() with the lexicographic switch costs.
 
@@ -631,7 +659,7 @@ def forward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
         scanned = True
 
 
-@kernel(overloads=overloads_for(__name__, "backward_sites_lex"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "backward_sites_lex"), cache=True, inline="always", nogil=True)
 def backward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
     """backward_sites() with the lexicographic switch costs.
 
@@ -664,7 +692,7 @@ def backward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
         lex_fused_step(row, cst, owed_c, R, Rc, Rn, Rcn, ec, dos, 0, False)
 
 
-@kernel(overloads=overloads_for(__name__, "normalise"), inline="always", nogil=True)
+@kernel(overloads=overloads_for(__name__, "normalise"), cache=True, inline="always", nogil=True)
 def normalise(row):
     """Subtract the maximum (returned) so a block-boundary message has maximum 0; x - x = +0, so
     normalised messages hold no negative zero and equal values are equal bits."""
@@ -729,31 +757,155 @@ def score_direct(haps, win, s0, s1):
     return answer
 
 
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def count_founder_maxima(row, cnt, R, Rc):
+    """(R[x], Rc[x]) = lexicographic maximum (score, fewest int64 switches) of states containing founder x."""
+    K = len(R)
+    for x in range(K):
+        R[x] = -np.inf
+        Rc[x] = 0
+    q = 0
+    for a in range(K):
+        m = R[a]
+        mc = Rc[a]
+        for t in range(K - a):
+            v = row[q + t]
+            k = cnt[q + t]
+            take = v > m or (v == m and k < mc)
+            m = v if take else m
+            mc = k if take else mc
+            r = R[a + t]
+            rc = Rc[a + t]
+            take = v > r or (v == r and k < rc)
+            R[a + t] = v if take else r
+            Rc[a + t] = k if take else rc
+        R[a] = m
+        Rc[a] = mc
+        q += K - a
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def count_fused_step(row, cnt, c, R, Rc, Rn, Rcn, ec, dos, i):
+    """Fused transition_count + centred emission + next-site founder maxima scan (bitwise transition_count + emit)."""
+    K = len(R)
+    G = R[0]
+    Gc = Rc[0]
+    for x in range(1, K):
+        take = R[x] > G or (R[x] == G and Rc[x] < Gc)
+        G = R[x] if take else G
+        Gc = Rc[x] if take else Gc
+    both = G - 2.0 * c
+    both_c = Gc + 2
+    for x in range(K):
+        Rn[x] = -np.inf
+        Rcn[x] = 0
+    q = 0
+    for a in range(K):
+        ra = R[a]
+        rac = Rc[a]
+        m = Rn[a]
+        mc = Rcn[a]
+        for t in range(K - a):
+            rb = R[a + t]
+            rbc = Rc[a + t]
+            useb = rb > ra or (rb == ra and rbc < rac)
+            w = (rb if useb else ra) - c
+            wc = (rbc if useb else rac) + 1
+            v = row[q + t]
+            k = cnt[q + t]
+            take = w > v or (w == v and wc < k)
+            v = w if take else v
+            k = wc if take else k
+            take = both > v or (both == v and both_c < k)
+            v = both if take else v
+            k = both_c if take else k
+            v += ec[dos[i, q + t]]
+            row[q + t] = v
+            cnt[q + t] = k
+            take = v > m or (v == m and k < mc)
+            m = v if take else m
+            mc = k if take else mc
+            r = Rn[a + t]
+            rc = Rcn[a + t]
+            take = v > r or (v == r and k < rc)
+            Rn[a + t] = v if take else r
+            Rcn[a + t] = k if take else rc
+        Rn[a] = m
+        Rcn[a] = mc
+        q += K - a
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def count_emit_scan(row, cnt, Rn, Rcn, ec, dos, i):
+    """Centred emission + next-site int64 switch-count founder maxima scan."""
+    K = len(Rn)
+    for x in range(K):
+        Rn[x] = -np.inf
+        Rcn[x] = 0
+    q = 0
+    for a in range(K):
+        m = Rn[a]
+        mc = Rcn[a]
+        for t in range(K - a):
+            v = row[q + t] + ec[dos[i, q + t]]
+            k = cnt[q + t]
+            row[q + t] = v
+            take = v > m or (v == m and k < mc)
+            m = v if take else m
+            mc = k if take else mc
+            r = Rn[a + t]
+            rc = Rcn[a + t]
+            take = v > r or (v == r and k < rc)
+            Rn[a + t] = v if take else r
+            Rcn[a + t] = k if take else rc
+        Rn[a] = m
+        Rcn[a] = mc
+        q += K - a
+
+
 @kernel(overloads=overloads_for(__name__, "score_switches_direct"), cache=True, parallel=True, nogil=True)
 def score_switches_direct(haps, win, s0, s1):
     """Exact score and the fewest homologue switches among its exact maximisers, per sample of
-    [s0, s1)."""
+    [s0, s1). Hoists pair_code7 per <= SCORE_DOSAGE_BYTES strip and fuses transition_count + emit."""
     sites = sites_of(win)
-    first, second = unordered_pairs(len(haps))
-    rows = np.zeros((s1 - s0, len(first)))
-    counts = np.zeros((s1 - s0, len(first)), np.int64)
-    step = capacity(win)
+    if sites == 0:
+        return np.zeros(s1 - s0), np.zeros(s1 - s0, np.int64)
+    founders = len(haps)
+    first, second = unordered_pairs(founders)
+    states = len(first)
+    rows = np.zeros((s1 - s0, states))
+    counts = np.zeros((s1 - s0, states), np.int64)
+    step = min(capacity(win), max(1, SCORE_DOSAGE_BYTES // max(1, states)))
     for lo in range(0, sites, step):
         hi = min(sites, lo + step)
         cover(win, lo, hi, s0, s1, False)
+        dos = pair_dosages(haps, first, second, lo, hi)
         for s in prange(s0, s1):
             row = rows[s - s0]
             count = counts[s - s0]
-            R = np.empty(len(haps))
-            Rc = np.empty(len(haps), np.int64)
+            R = np.empty(founders)
+            Rc = np.empty(founders, np.int64)
+            Rn = np.empty(founders)
+            Rcn = np.empty(founders, np.int64)
             e = np.empty(7)
+            ec = np.empty(7)
+            scanned = False
             for j in range(lo, hi):
                 f, k, r = locate(win, s, j)
                 if not site_logs(win, s, f, k, r, e):
                     continue
-                transition_count(row, count, site_cost(win, s, f, k, r), R, Rc)
-                for q in range(len(first)):
-                    row[q] += e[pair_code7(haps[first[q], j], haps[second[q], j])] - CENTER
+                centred(e, ec)
+                c = site_cost(win, s, f, k, r)
+                if c < np.inf:
+                    if not scanned:
+                        count_founder_maxima(row, count, R, Rc)
+                    count_fused_step(row, count, c, R, Rc, Rn, Rcn, ec, dos, j - lo)
+                else:
+                    count_emit_scan(row, count, Rn, Rcn, ec, dos, j - lo)
+                for x in range(founders):
+                    R[x] = Rn[x]
+                    Rc[x] = Rcn[x]
+                scanned = True
     scores = np.empty(s1 - s0)
     switches = np.empty(s1 - s0, np.int64)
     for s in prange(s0, s1):
@@ -770,14 +922,40 @@ def score_switches_direct(haps, win, s0, s1):
     return scores, switches
 
 
+@kernel(overloads=_SCORE_CHUNKED_OVERLOADS, cache=True, parallel=True, nogil=True)
+def score_chunked(haps, win, s0, s1, strip_bytes):
+    """Per-sample F_s of samples [s0, s1) building pair_dosages in <= strip_bytes L3-resident strips."""
+    sites = sites_of(win)
+    if sites == 0:
+        return np.zeros(s1 - s0)
+    founders = len(haps)
+    first, second = unordered_pairs(founders)
+    states = len(first)
+    rows = np.zeros((s1 - s0, states))
+    step = min(capacity(win), max(1, strip_bytes // max(1, states)))
+    for lo in range(0, sites, step):
+        hi = min(sites, lo + step)
+        cover(win, lo, hi, s0, s1, False)
+        dos = pair_dosages(haps, first, second, lo, hi)
+        for s in prange(s0, s1):
+            R = np.empty(founders)
+            e = np.empty(7)
+            forward_sites(rows[s - s0], dos, lo, win, s, lo, hi, R, e)
+    answer = np.empty(s1 - s0)
+    for s in prange(s0, s1):
+        answer[s - s0] = row_max(rows[s - s0])
+    return answer
+
+
 def score_panel(haps, win, ranges, table_bytes, team):
     """Per-sample F_s of the panel with coded alleles haps (int16 K x L) through the window win (forward
     orientation, the panel's K: stages.assembly.storage.Windows.view).
 
     ranges: consecutive sample ranges (s0, s1, threads) covering every sample
     (workspace.sample_ranges), each scored by its own call at its thread count (a sample's score
-    is its own recursion). The shared pair-dosage table (L x Q int8) is built when it fits
-    table_bytes, else the direct kernel runs; both give the same values."""
+    is its own recursion). When sites * Q <= table_bytes, pair dosages are built once if they fit
+    SCORE_DOSAGE_BYTES (32 MiB) or streamed in <= SCORE_DOSAGE_BYTES strips via score_chunked; above
+    table_bytes, score_direct runs with zero dosage-table bytes. All routes give bitwise equal values."""
     founders, sites = haps.shape
     states = founders * (founders + 1) // 2
     answer = np.empty(win[0].shape[0])
@@ -786,16 +964,23 @@ def score_panel(haps, win, ranges, table_bytes, team):
             with team.scope(threads):
                 answer[s0:s1] = score_direct(haps, win, s0, s1)
         return answer
-    first, second = unordered_pairs(founders)
-    dosages = pair_dosages(haps, first, second, 0, sites)
+    strip_bytes = min(int(table_bytes), SCORE_DOSAGE_BYTES)
+    if sites * states <= strip_bytes:
+        first, second = unordered_pairs(founders)
+        dosages = pair_dosages(haps, first, second, 0, sites)
+        for s0, s1, threads in ranges:
+            with team.scope(threads):
+                answer[s0:s1] = score_dosages(dosages, win, s0, s1)
+        return answer
     for s0, s1, threads in ranges:
         with team.scope(threads):
-            answer[s0:s1] = score_dosages(dosages, win, s0, s1)
+            answer[s0:s1] = score_chunked(haps, win, s0, s1, strip_bytes)
     return answer
 
 
 __all__ = [
     "CENTER",
+    "SCORE_DOSAGE_BYTES",
     "pair_code7",
     "unordered_pairs",
     "pair_founders",
@@ -823,5 +1008,6 @@ __all__ = [
     "score_dosages",
     "score_direct",
     "score_switches_direct",
+    "score_chunked",
     "score_panel",
 ]

@@ -160,10 +160,13 @@ def _flanks_pinned(
                 )
                 if not (within_morgan or need_sites):
                     break
-            llr += E[p, x, y, t] - E[p, z, :, t].max()
+            own = float(E[p, x, y, t])
+            alt = float(E[p, z, :, t].max())
+            if own != alt:
+                llr += own - alt
             flank_sites += int(site_counts[t])
             steps += 1
             t += step
-        if llr < cfg.junction_pin_nats:
+        if not (llr >= cfg.junction_pin_nats):
             return False
     return True

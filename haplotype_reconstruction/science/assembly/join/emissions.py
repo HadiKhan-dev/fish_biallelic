@@ -54,6 +54,7 @@ from haplotype_reconstruction.science.shared.emissions import (
     robust_log_likelihood,
 )
 
+from ...shared.symmetry import ceil_snap as _ceil_snap
 from ..pairs import emission_pair_index as pair_index
 from ..parameters import JoinParameters, path_strength
 from .kernels import overloads_for
@@ -67,19 +68,6 @@ _CEIL_SNAP_TOLERANCE = 1e-11
 _MIDPOINT_TOLERANCE = 1e-11
 _FLOOR_SNAP_TOLERANCE = 1e-11
 _COORD_ULP_SCALE = 1e-13
-
-
-def _ceil_snap(ratio: float, tol: float = _CEIL_SNAP_TOLERANCE) -> int:
-    """Ceiling snapped down when within relative/absolute ``tol`` above an integer.
-
-    Prevents IEEE-754 subtraction drift on exact-cM spans (e.g. ``1.2015 - 1.2000`` yielding
-    ``3.0000000000000004`` bins) from jumping by one bin under chromosome mirroring or coordinate
-    translation.
-    """
-    nearest = round(ratio)
-    if ratio > nearest and ratio - nearest <= tol * max(1.0, abs(nearest)):
-        return int(nearest)
-    return int(math.ceil(ratio))
 
 
 def _symmetric_coalesce_bins(
@@ -552,41 +540,96 @@ def _binned_log_emissions(
     values are the same as with all seven (each code's log is computed alone).
     """
     founders, sites = alleles.shape
-    width = (founders * (founders + 1) // 2) * n_bins
+    pairs = founders * (founders + 1) // 2
+    width = pairs * n_bins
+    if width == 0:
+        return
+    # Group usable sites by bin once before prange(samples) and transpose alleles/source_rows
+    # into contiguous per-site rows, so each sample accumulates per bin in a small L1-resident
+    # acc[pairs] buffer and writes flat once per dirty bin instead of strided per site.
+    counts = np.zeros(n_bins, np.int64)
+    n_usable = 0
+    any_incomplete = False
+    for site in range(sites):
+        if usable[site]:
+            counts[site_bins[site]] += 1
+            n_usable += 1
+            if not complete[site]:
+                any_incomplete = True
+    bin_starts = np.empty(n_bins + 1, np.int64)
+    bin_starts[0] = 0
+    for b in range(n_bins):
+        bin_starts[b + 1] = bin_starts[b] + counts[b]
+    bin_sites = np.empty(n_usable, np.int64)
+    bin_complete = np.empty(n_usable, np.bool_)
+    alleles_t = np.empty((n_usable, founders), np.int8)
+    src_t = np.empty((n_usable if any_incomplete else 1, founders), np.int32)
+    cursor = np.empty(n_bins, np.int64)
+    for b in range(n_bins):
+        cursor[b] = bin_starts[b]
+    for site in range(sites):
+        if usable[site]:
+            b = site_bins[site]
+            pos = cursor[b]
+            cursor[b] = pos + 1
+            bin_sites[pos] = site
+            is_comp = complete[site]
+            bin_complete[pos] = is_comp
+            for f in range(founders):
+                alleles_t[pos, f] = alleles[f, site]
+            if not is_comp:
+                for f in range(founders):
+                    src_t[pos, f] = source_rows[f, site]
     for sample in prange(likelihoods.shape[0]):
         base = start + sample * width
         for index in range(width):
             flat[base + index] = 0.0
         logs = np.empty(7, np.float64)
-        for site in range(sites):
-            if not usable[site]:
+        acc = np.empty(pairs, np.float64)
+        for b in range(n_bins):
+            lo = bin_starts[b]
+            hi = bin_starts[b + 1]
+            if lo == hi:
                 continue
-            p0, p1, p2 = likelihoods[sample, offset + site]
-            informative, p0, p1, p2 = centred_likelihoods(p0, p1, p2)
-            if not informative:
-                continue
-            column = site_bins[site]
-            if complete[site]:
-                for code in range(3):
-                    logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
-                for first in range(founders):
-                    allele = alleles[first, site]
-                    for second in range(first, founders):
-                        value = logs[allele + alleles[second, site]]
-                        flat[base + pair_index(first, second) * n_bins + column] += value
-            else:
-                for code in range(7):
-                    logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
-                for first in range(founders):
-                    for second in range(first, founders):
-                        value = logs[
-                            pair_code(
-                                alleles[first, site],
-                                alleles[second, site],
-                                source_rows[first, site] == source_rows[second, site],
-                            )
-                        ]
-                        flat[base + pair_index(first, second) * n_bins + column] += value
+            dirty = False
+            for u in range(lo, hi):
+                site = bin_sites[u]
+                p0, p1, p2 = likelihoods[sample, offset + site]
+                informative, p0, p1, p2 = centred_likelihoods(p0, p1, p2)
+                if not informative:
+                    continue
+                if not dirty:
+                    for p in range(pairs):
+                        acc[p] = 0.0
+                    dirty = True
+                if bin_complete[u]:
+                    l0 = robust_log_likelihood(np.float64(p0)) - CENTER
+                    l1 = robust_log_likelihood(np.float64(p1)) - CENTER
+                    l2 = robust_log_likelihood(np.float64(p2)) - CENTER
+                    p = 0
+                    for second in range(founders):
+                        if alleles_t[u, second] == 0:
+                            v0 = l0
+                            v1 = l1
+                        else:
+                            v0 = l1
+                            v1 = l2
+                        for first in range(second + 1):
+                            acc[p] += v1 if alleles_t[u, first] else v0
+                            p += 1
+                else:
+                    for code in range(7):
+                        logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
+                    p = 0
+                    for second in range(founders):
+                        a2 = alleles_t[u, second]
+                        s2 = src_t[u, second]
+                        for first in range(second + 1):
+                            acc[p] += logs[pair_code(alleles_t[u, first], a2, src_t[u, first] == s2)]
+                            p += 1
+            if dirty:
+                for p in range(pairs):
+                    flat[base + p * n_bins + b] = acc[p]
 
 
 def binned_emissions(

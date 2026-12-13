@@ -35,9 +35,12 @@ def reference_seed(key):
 
 def reference_band(larger, smaller, shadow, cost, key, resamples, level):
     samples = len(larger)
+    d = larger - smaller
+    q = larger - shadow
+    order = np.lexsort((q, d, larger))
     index = np.random.default_rng(reference_seed(key)).integers(0, samples, size=(resamples, samples))
     values = []
-    for differences, start in ((larger - smaller, cost.start), (larger - shadow, 0.0)):
+    for differences, start in ((d[order], cost.start), (q[order], 0.0)):
         draws = differences[index]
         values.append(draws.sum(axis=1) - samples * start - cost.threshold)
     combined = np.minimum(*values)

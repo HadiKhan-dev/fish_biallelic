@@ -78,7 +78,7 @@ def load_product(file: CheckpointFile, key: str, identity: str, adapter: RecordA
     record = resume(file, key, identity)
     if record is None:
         return None
-    require_schema(record.payload, adapter.schema)
+    require_schema(record.payload, getattr(adapter, "read_schemas", adapter.schema))
     return adapter.decode(record.payload)
 
 

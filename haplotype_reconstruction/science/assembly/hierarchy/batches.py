@@ -76,7 +76,9 @@ def informative_sites(
 
 @kernel(
     overloads=tuple(
-        (types.Array(types.float64, 3, "C", readonly=r), types.ListType(types.int64[::1])) for r in (False, True)
+        (types.Array(dtype, 3, "C", readonly=r), types.ListType(types.int64[::1]))
+        for dtype in (types.float32, types.float64)
+        for r in (False, True)
     ),
     cache=True,
     parallel=True,
@@ -111,7 +113,7 @@ def informative_masks(
     endpoint_anchors: int = DEFAULT_ENDPOINT_ANCHORS,
     coldspot_cap: int = DEFAULT_COLDSPOT_CAP,
 ) -> np.ndarray:
-    """bool[n, N] informative samples of every component (float64 neutral evidence)."""
+    """bool[n, N] informative samples of every component (float32/float64 neutral evidence)."""
     site_sets = List.empty_list(numba.types.int64[::1])
     for index, component in enumerate(components):
         shared = None if usable_masks is None else usable_masks[index]
@@ -148,8 +150,13 @@ def symmetric_ranges(breaks, batch_size: int) -> list:
     form segments; a segment
     of L components is cut into m = ceil(L / batch_size) consecutive batches, one more when L is odd and m even (an
     even number of batches has an even total when sizes mirror), with sizes as equal as possible and the larger ones
-    placed in mirrored pairs from both ends (one in the middle when the remainder is odd). The size sequence is a
+    placed in mirrored pairs from both ends (one in the middle when the remainder is odd). An odd unbroken segment of
+    length 3 with ``batch_size == 2`` has no reducing palindrome of sizes <= 2 (``[1, 1, 1]`` would deadlock the
+    hierarchy) and collapses into one symmetric batch ``[3]``. The size sequence is a
     palindrome, so the partition of the mirrored chromosome is the mirror of this one. Returns [(start, stop)]."""
+    batch_size = int(batch_size)
+    if batch_size < 2:
+        raise ValueError("batch_size must be >= 2")
     n = len(breaks)
     ranges = []
     start = 0
@@ -161,6 +168,8 @@ def symmetric_ranges(breaks, batch_size: int) -> list:
         count = -(-length // batch_size)
         if length % 2 == 1 and count % 2 == 0:
             count += 1
+        if length > 1 and count >= length:
+            count = 1
         base, extra = divmod(length, count)
         sizes = [base] * count
         if extra % 2 == 1:
@@ -212,10 +221,61 @@ def partition(
                 components[boundary] = left = replace(left, break_after=reason)
             if right.break_before != reason:
                 components[boundary + 1] = replace(right, break_before=reason)
-    ranges = symmetric_ranges([component.break_after is not None for component in components], batch_size)
+    batch_size = int(batch_size)
+    if batch_size < 2:
+        raise ValueError("batch_size must be >= 2")
+    breaks = [component.break_after is not None for component in components]
+    n = len(components)
+    ranges: list[tuple[int, int]] = []
+    batch_samples_list: list[np.ndarray] = []
     # NumPy 2.5's reduce stubs omit the plain allocating overload (np.ufunc: same object, generic type).
-    batch_samples: tuple[np.ndarray, ...] = tuple(
-        np.flatnonzero(cast(np.ufunc, np.logical_and).reduce(masks[first:end])).astype(np.int64)
-        for first, end in ranges
-    )
-    return LevelPartition(tuple(components), tuple(ranges), masks, joint, batch_samples)
+    and_reduce = cast(np.ufunc, np.logical_and).reduce
+    seg_start = 0
+    while seg_start < n:
+        seg_end = seg_start + 1
+        while seg_end < n and not breaks[seg_end - 1]:
+            seg_end += 1
+        seg_len = seg_end - seg_start
+        if seg_len == 1:
+            ranges.append((seg_start, seg_end))
+            batch_samples_list.append(np.flatnonzero(masks[seg_start]).astype(np.int64))
+        else:
+            seg_breaks = [False] * seg_len
+            min_batch = max(1, int(min_informative))
+            chosen_ranges: list[tuple[int, int]] | None = None
+            chosen_samples: list[np.ndarray] | None = None
+            nominal_ranges: list[tuple[int, int]] | None = None
+            nominal_samples: list[np.ndarray] | None = None
+            for bs in range(min(batch_size, seg_len), 1, -1):
+                cand_ranges = [(seg_start + a, seg_start + b) for a, b in symmetric_ranges(seg_breaks, bs)]
+                cand_samples = [
+                    np.flatnonzero(and_reduce(masks[first:end])).astype(np.int64)
+                    for first, end in cand_ranges
+                ]
+                if nominal_ranges is None:
+                    nominal_ranges = cand_ranges
+                    nominal_samples = cand_samples
+                if all(
+                    len(samples) >= min_batch
+                    for (first, end), samples in zip(cand_ranges, cand_samples, strict=True)
+                    if end - first >= 2
+                ):
+                    chosen_ranges = cand_ranges
+                    chosen_samples = cand_samples
+                    break
+            if chosen_ranges is None or chosen_samples is None:
+                if seg_len == 3:
+                    # Sole irreducible odd L == 3 case whose 3-way intersection < min_batch:
+                    # use samples informative in >= 2 of the 3 components (mirror-symmetric and >= min_informative).
+                    chosen_ranges = [(seg_start, seg_end)]
+                    chosen_samples = [np.flatnonzero(np.sum(masks[seg_start:seg_end], axis=0) >= 2).astype(np.int64)]
+                else:
+                    # Reachable only when min_informative == 0 and adjacent pairs have zero overlap:
+                    # fall back to the segment's nominal symmetric partition and full-batch intersection.
+                    assert nominal_ranges is not None and nominal_samples is not None
+                    chosen_ranges = nominal_ranges
+                    chosen_samples = nominal_samples
+            ranges.extend(chosen_ranges)
+            batch_samples_list.extend(chosen_samples)
+        seg_start = seg_end
+    return LevelPartition(tuple(components), tuple(ranges), masks, joint, tuple(batch_samples_list))

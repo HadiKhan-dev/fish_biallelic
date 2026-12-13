@@ -107,7 +107,21 @@ def ordered_pair_terms(active, bypass, operators, laws, likelihoods, gl, loo, ep
                 own_count_ratios(likelihoods, laws, sample, site, ratios)
             g0, g1, g2 = np.float64(gl[sample, site, 0]), np.float64(gl[sample, site, 1]), np.float64(gl[sample, site, 2])
             q0, q2 = np.float64(loo[sample, site, 0]), np.float64(loo[sample, site, 1])
-            cohort = q0 * g0 + ((1.0 - q0) - q2) * g1 + q2 * g2
+            if q0 < 0.0:
+                q0 = 0.0
+            if q2 < 0.0:
+                q2 = 0.0
+            q1 = (1.0 - q0) - q2
+            if q1 < 0.0:
+                q1 = 0.0
+            q_sum = q0 + q1 + q2
+            if not q_sum > 0.0:
+                continue
+            if q_sum != 1.0:
+                q0 /= q_sum
+                q1 /= q_sum
+                q2 /= q_sum
+            cohort = q0 * g0 + q1 * g1 + q2 * g2
             if not cohort > 0.0:
                 continue
             for code in range(ORDERED_CODES):

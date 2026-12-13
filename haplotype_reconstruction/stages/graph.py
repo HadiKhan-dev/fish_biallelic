@@ -268,6 +268,8 @@ def workflow_cut(
         # Run and pedigree cuts reconstruct only the included axis. Relatedness
         # still consumes evidence from every configured contig.
         scatter = tuple(c for c in requested if c in graph.analysis.included)
+    if stop_after is not None and (step != "run" or stop_after not in {"relatedness", "discovery", "painting"}):
+        raise SettingsError(f"unsupported stop point: {stop_after}")
     if max_contigs is not None:
         if step != "run" or max_contigs < 0:
             raise SettingsError("max_contigs is a nonnegative run limit")
@@ -275,8 +277,6 @@ def workflow_cut(
         scatter = tuple(pending[:max_contigs])
         serial = True
         stop_after = "painting"
-    if stop_after is not None and (step != "run" or stop_after not in {"relatedness", "discovery", "painting"}):
-        raise SettingsError(f"unsupported stop point: {stop_after}")
     keys = {n.key for n in graph.nodes}
     calibration_round = step == "calibrate" and (calibration_stage is not None or contig is not None)
     if step == "run":
@@ -335,6 +335,13 @@ def workflow_cut(
             raise SettingsError(f"unknown workflow step: {step}")
         if step in {"evidence", "reconstruct", "phase"} and contig is None:
             raise SettingsError(f"{step} requires one contig")
+        if step in {"phase", "recombination"} and graph.analysis is not None:
+            if contig is not None or contigs is not None:
+                excluded_requested = [c for c in requested if c in graph.analysis.excluded]
+                if excluded_requested:
+                    raise SettingsError(f"{', '.join(excluded_requested)}: excluded from the final analysis")
+            else:
+                scatter = tuple(c for c in requested if c in graph.analysis.included)
         selected = {k for k in keys if k.stage in stages and (k.scope == "run" or k.scope in scatter)}
     excluded = graph.analysis is not None and contig in graph.analysis.excluded
     if step == "reconstruct" and (not calibrated or excluded):
@@ -602,13 +609,14 @@ def stage_kernel_modules(task: Task) -> tuple[str, ...]:
 
 def _needs_kernel_warmup(task: Task) -> bool:
     """A checkpoint's presence is a warm-up hint. The stage still verifies its full derivation."""
+    from ..store.namespace import StoreLocation
     from ..store.store import CheckpointStore
 
     stage, scope, round_name = task.key.stage, task.key.scope, task.key.round
     if not task.args or not task.function.__module__.startswith("haplotype_reconstruction.stages."):
         return True
     root = task.args[0]
-    if not isinstance(root, (str, Path)):
+    if not isinstance(root, (str, Path, StoreLocation)):
         return True
     outputs = task.outputs
     if not outputs:

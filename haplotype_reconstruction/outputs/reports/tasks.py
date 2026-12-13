@@ -80,6 +80,29 @@ def _truth(output: Path, results: Results):
     return write_truth_pedigree(output, results.simulation_manifest())
 
 
+def _calibration_working_set_bytes(results: Results) -> int:
+    """Estimate working-set bytes for write_calibration (multi-library read-sharing scan) without decoding arrays."""
+    manifest = getattr(results, "_manifest", None)
+    if manifest is None and hasattr(results, "manifest"):
+        manifest = results.manifest
+    if not isinstance(manifest, Mapping):
+        return 0
+    painting_params = (manifest.get("parameters") or {}).get("painting") or {}
+    if int(painting_params.get("read_classes", 1)) <= 1:
+        return 0
+    store = getattr(results, "_store", None)
+    total = 0
+    if store is not None:
+        for contig in results.contigs:
+            info = store.contig(contig).info("evidence")
+            if info is not None:
+                total += int(info.decoded_bytes)
+    if total > 0:
+        return total
+    n_samples = len(manifest.get("sample_ids", ()))
+    return max(1, len(results.contigs)) * max(1, n_samples) * 8 * 1024
+
+
 def run_tasks(
     results: Results,
     output: Path,
@@ -89,6 +112,7 @@ def run_tasks(
     recombination_bytes: int = 0,
     recombination_seconds: Mapping[str, float] | None = None,
     pair_sharing: GeneticMapSet | None = None,
+    calibration_bytes: int = 0,
 ) -> tuple[Task, ...]:
     """Declare collectors and gathers without probing products or traversing the store.
 
@@ -199,6 +223,11 @@ def run_tasks(
                 kwargs=kwargs,
                 depends_on=after,
                 max_cores=max(1, len(results.contigs)) if name == "calibration" else 1,
+                working_set_bytes=(
+                    (calibration_bytes or _calibration_working_set_bytes(results))
+                    if name == "calibration"
+                    else 0
+                ),
             )
         )
     return tuple(tasks)

@@ -245,6 +245,38 @@ def _site_flips(positive: NDArray[np.float64]) -> NDArray[np.bool_] | None:
     return mask
 
 
+def _batch_halve_size(
+    gains: NDArray[np.float64], *, relative: float | None = None, absolute: float | None = None
+) -> int:
+    """Next batch size strictly below ``len(gains)`` (at least 2), or 0 to break, never splitting
+    a tie class of ``gains`` (sorted descending) around ``half = len(gains) // 2``."""
+    n = len(gains)
+    half = n // 2
+    c_lo = half
+    while c_lo > 0:
+        prev = float(gains[c_lo - 1])
+        curr = float(gains[c_lo])
+        tol = relative * abs(prev) if relative is not None else float(absolute)
+        if prev - curr <= tol:
+            c_lo -= 1
+        else:
+            break
+    c_hi = half + 1
+    while c_hi < n:
+        prev = float(gains[c_hi - 1])
+        curr = float(gains[c_hi])
+        tol = relative * abs(prev) if relative is not None else float(absolute)
+        if prev - curr <= tol:
+            c_hi += 1
+        else:
+            break
+    if c_lo >= 2:
+        return c_lo
+    if 2 <= c_hi < n:
+        return c_hi
+    return 0
+
+
 def _batch_escape(panel, frequencies, exact, tolerance, workspace, objective):
     """Escape a stationary GEM point by every improving exact one-bit flip at once; (trial panel, its log
     likelihood) or None, when the caller takes the single-flip step.
@@ -253,9 +285,10 @@ def _batch_escape(panel, frequencies, exact, tolerance, workspace, objective):
     founder's gain at the site ties it (FLIP_TIE; a tied site keeps its alleles rather than take a row-order
     choice). Flips at different sites interact only through the copying posteriors, so the batch is evaluated by
     the exact objective and kept only when its gain reaches the largest single exact gain, the gain of the
-    single-flip step it replaces; otherwise the half with the larger gains is tried, down to two sites. A batch
-    that would make two rows equal is not taken. The escape condition and the fixed points are unchanged; at low
-    depth, where hundreds of single-bit escapes each cost a full GEM update, one batch takes their place."""
+    single-flip step it replaces; otherwise the prefix of whole gain tie classes around half is tried, down to two
+    sites (never splitting a tied gain class by ascending genomic index). A batch that would make two rows equal
+    is not taken. The escape condition and the fixed points are unchanged; at low depth, where hundreds of
+    single-bit escapes each cost a full GEM update, one batch takes their place."""
     if exact.shape[0] < 1:
         return None
     sites = np.arange(exact.shape[1])
@@ -274,7 +307,10 @@ def _batch_escape(panel, frequencies, exact, tolerance, workspace, objective):
             trial_score = workspace.state(trial, frequencies, COUNTS)["log_likelihood"]
             if trial_score + regularizer(trial, frequencies, site_frequency=workspace.prepared.site_frequency) - objective >= target:
                 return trial, trial_score
-        chosen = chosen[: len(chosen) // 2]
+        next_size = _batch_halve_size(top[chosen], relative=FLIP_TIE)
+        if next_size == 0:
+            break
+        chosen = chosen[:next_size]
     return None
 
 
@@ -286,7 +322,8 @@ def _census_top(kind, key, values, sink):
 
 def _batch_snaps(panel, frequencies, proposals, top, value, tolerance, workspace, selection):
     """Several context snaps at once: (trial panel, its log likelihood, its selection value, flips) or None, when the
-    caller takes the single step. ``proposals``: (bound, row, site) of every snap; ``top``: the largest bound."""
+    caller takes the single step. ``proposals``: (bound, row, site) of every snap; ``top``: the largest bound.
+    Halving never splits a tied bound class around ``len(chosen) // 2``."""
     by_site: dict[int, list[tuple[float, int]]] = {}
     for bound, k, site in proposals:
         by_site.setdefault(site, []).append((bound, k))
@@ -305,7 +342,11 @@ def _batch_snaps(panel, frequencies, proposals, top, value, tolerance, workspace
             trial_value = selection(trial, frequencies, trial_score)
             if trial_value - value >= top:
                 return trial, trial_score, trial_value, len(chosen)
-        chosen = chosen[: len(chosen) // 2]
+        gains = np.fromiter((entry[0] for entry in chosen), dtype=np.float64, count=len(chosen))
+        next_size = _batch_halve_size(gains, absolute=tolerance)
+        if next_size == 0:
+            break
+        chosen = chosen[:next_size]
     return None
 
 
@@ -429,6 +470,7 @@ def fit_fixed(
     *,
     census_sink: Callable[[TieCensus], None] | None = None,
     reverse: bool = False,
+    with_posteriors: bool = True,
 ) -> PathFit:
     """GEM fit from (panel, frequencies) (frequencies None = uniform) at fixed K. ``buffers``: the
     block search's shared trajectory storage (shared.copying_model.WorkspaceBuffers). ``census_key``: when the
@@ -633,14 +675,28 @@ def fit_fixed(
             if endpoint_selection is None:
                 endpoint_selection = selection(panel, frequencies, score)
             objective = score + regularizer(panel, frequencies, site_frequency=prepared.site_frequency)
-    allele_probability, occupancy = posteriors(workspace.state(panel, frequencies, EXACT), panel)
     # Canonical row order on output (the likelihood and the objective are invariant to it).
     order = canonical_order(panel)
+    has_cached_exact = (
+        workspace.cached is not None
+        and workspace.cached_level >= EXACT
+        and workspace.panel is not None
+        and workspace.frequencies is not None
+        and np.array_equal(panel, workspace.panel)
+        and np.array_equal(frequencies, workspace.frequencies)
+    )
+    if with_posteriors or has_cached_exact:
+        allele_probability, occupancy = posteriors(workspace.state(panel, frequencies, EXACT), panel)
+        allele_probability_out: np.ndarray | None = np.ascontiguousarray(allele_probability[order])
+        occupancy_out: np.ndarray | None = np.ascontiguousarray(occupancy[order])
+    else:
+        allele_probability_out = None
+        occupancy_out = None
     return PathFit(
         panel=np.ascontiguousarray(panel[order]),
         frequencies=np.ascontiguousarray(frequencies[order]),
-        allele_probability=np.ascontiguousarray(allele_probability[order]),
-        occupancy=np.ascontiguousarray(occupancy[order]),
+        allele_probability=allele_probability_out,
+        occupancy=occupancy_out,
         log_likelihood=float(score),
         objective=float(objective),
         converged=converged,

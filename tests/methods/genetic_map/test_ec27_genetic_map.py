@@ -81,7 +81,8 @@ def test_fallback_rate_changes_only_the_tails():
     assert fast.interval_morgans(41_000.0, 141_000.0) > slow.interval_morgans(41_000.0, 141_000.0)
     # fallback_bp measures exactly the parts outside the knots
     assert_allclose(slow.fallback_bp(0.0, 141_000.0), 1_000.0 + 100_000.0, rtol=RTOL)
-    assert_allclose(slow.fallback_bp(2_000.0, 40_000.0), 0.0, atol=0)
+    # Tolerance above float ULP/FMA/SIMD drift, well below 1 bp scale.
+    assert_allclose(slow.fallback_bp(2_000.0, 40_000.0), 0.0, rtol=RTOL, atol=1e-10)
     swapped = slow.with_fallback_rate(9.0)
     np.testing.assert_array_equal(swapped.positions_bp, slow.positions_bp)  # knots copied, exact by construction
     np.testing.assert_array_equal(swapped.map_cm, slow.map_cm)

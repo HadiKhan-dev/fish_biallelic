@@ -57,16 +57,17 @@ with and without the strongest sample. See docs/methods/founder_refinement.md#si
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import replace
-from heapq import nsmallest
 from typing import Any
 
 import numpy as np
 from numba import get_num_threads, prange, types
 
 from haplotype_reconstruction.contracts.panels import PreparedPanel
+from haplotype_reconstruction.core import ties
 from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.core.kernels import kernel
 from haplotype_reconstruction.science.shared.emissions import (
@@ -74,20 +75,21 @@ from haplotype_reconstruction.science.shared.emissions import (
     robust_log_likelihood,
 )
 
+from .parameters import (
+    EXCHANGE_PAINT_TIE_TOL as _PAINT_TIE_TOL,
+    SITE_EXCHANGE_COARSE_SNAP_REL as _COARSE_SNAP_REL,
+    SITE_EXCHANGE_GAIN_BATCH_BYTES as _SITE_GAIN_BATCH_BYTES,
+    SITE_EXCHANGE_MAX_COARSE_MORGANS,
+    SITE_EXCHANGE_MAX_COARSE_SITES,
+    SITE_EXCHANGE_PRICE_CHUNK_BYTES as _SITE_PRICE_CHUNK_BYTES,
+    SITE_EXCHANGE_SHORTLIST_PER_FOUNDER,
+)
 from .refinement.component_workspace import LEAF_ROW_CAPACITY, coded_leaf, frozen
 from .refinement.gains import exchange_pairs, pair_index
 from .refinement.objective import pair_code7, pair_dosages, transition, unordered_pairs
 from .refinement.parameters import ACCEPTANCE_GAIN_FLOOR, DEFAULT_RESET_RATE
 from .refinement.reductions import panel_objective
 from .refinement.window import gap_cost, informative_at
-
-# Morgan-capped coarse site-exchange grid (H10): max 0.025 cM (0.00025 M) and at most 25 objective sites per step.
-SITE_EXCHANGE_MAX_COARSE_MORGANS = 0.00025
-SITE_EXCHANGE_MAX_COARSE_SITES = 25
-_COARSE_SNAP_REL = 1e-10
-_SITE_GAIN_BATCH_BYTES = 256 << 20  # Per-sample trial gains awaiting reduction, in bytes.
-# Keep each pricing workspace below the multi-GiB resident scorer and leave room for its other arrays.
-_SITE_PRICE_CHUNK_BYTES = 1 << 30  # All workers' backward messages, and separately the refinement request arrays.
 
 _HAPS = types.Array(types.int16, 2, "C", readonly=True)
 _EVIDENCE = types.Array(types.float32, 3, "C", readonly=True)
@@ -99,7 +101,42 @@ _I64_TABLE = types.int64[:, ::1]
 _F64_ROW = types.float64[::1]
 
 
-@kernel(overloads=((types.Array(types.float32, 1, "C", readonly=True), _F64_ROW),), inline="always")
+def _mirror_row_order(haps: np.ndarray) -> np.ndarray:
+    """int64[K] permutation ordering founder rows by mirror-invariant ``(min(fwd, rev), max(fwd, rev))`` bytes.
+
+    Exact mirror-image pairs (``h1 == h0[::-1]``) intentionally share the same key because reversing the chromosome
+    is indistinguishable from swapping the two rows.
+    """
+    arr = np.asarray(haps, dtype="<i2")
+    keys = []
+    for k in range(arr.shape[0]):
+        fwd = arr[k].tobytes()
+        rev = arr[k, ::-1].tobytes()
+        keys.append((fwd, rev) if fwd <= rev else (rev, fwd))
+    return np.asarray(sorted(range(arr.shape[0]), key=keys.__getitem__), dtype=np.int64)
+
+
+def _row_mirror_digest(row: np.ndarray) -> bytes:
+    """Mirror-invariant SHA-256 digest of one 1-D int8 allele row."""
+    arr = np.ascontiguousarray(row, dtype=np.int8)
+    fwd = arr.tobytes()
+    rev = arr[::-1].tobytes()
+    return hashlib.sha256((fwd + rev) if fwd <= rev else (rev + fwd)).digest()
+
+
+def _panel_mirror_digest(row_digests: Sequence[bytes]) -> bytes:
+    """Row-order- and mirror-invariant SHA-256 digest of a collection of row digests."""
+    return hashlib.sha256(b"".join(sorted(row_digests))).digest()
+
+
+def _pair_swap_mirror_digest(haps_kept: np.ndarray, a: int, b: int, obj_cut: int) -> bytes:
+    """Mirror- and row-order-invariant digest of the two founder rows produced by swapping (a, b) at ``obj_cut``."""
+    ra = np.concatenate((haps_kept[a, :obj_cut], haps_kept[b, obj_cut:]))
+    rb = np.concatenate((haps_kept[b, :obj_cut], haps_kept[a, obj_cut:]))
+    return _panel_mirror_digest((_row_mirror_digest(ra), _row_mirror_digest(rb)))
+
+
+@kernel(overloads=((types.Array(types.float32, 1, "C", readonly=True), _F64_ROW),), cache=True, inline="always")
 def _site_terms(likelihood, terms):
     """Robust log terms of the seven pair classes at one informative objective site."""
     p0, p1, p2 = np.float64(likelihood[0]), np.float64(likelihood[1]), np.float64(likelihood[2])
@@ -107,19 +144,38 @@ def _site_terms(likelihood, terms):
         terms[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code))
 
 
-@kernel(overloads=((_HAPS, _EVIDENCE, _MASK, _HAZARDS),), parallel=True, nogil=True, cache=True)
-def paint(haps, evidence, kept, hazards):
-    """int16 (S, L): the unordered founder-pair state (objective.unordered_pairs order) of every sample's maximum
-    path under the refinement objective.
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _lex_cmp_path(a, rev_a, b, rev_b):
+    """Lexicographic comparison (-1, 0, 1) of int16 1-D paths ``a`` and ``b`` (optionally read in reverse)."""
+    n = len(a)
+    for i in range(n):
+        va = a[n - 1 - i] if rev_a else a[i]
+        vb = b[n - 1 - i] if rev_b else b[i]
+        if va != vb:
+            return -1 if va < vb else 1
+    return 0
 
-    haps: int16 (K, L) coded alleles of the founder paths (component_workspace.coded_leaf gathered along the
-    paths); evidence: float32 (S, L, 3) the component's centred scoring view; kept: bool (L) the objective's
-    sites; hazards: float64 (L) reset hazards (component_workspace.map_hazards). Site terms: the robust log of the
-    pair class's centred likelihood at the sample's informative objective sites; a homologue that changes founder
-    pays c = log(1 - rho (1 - 1/K)) - log(rho / K), rho from the hazard summed since the sample's previous
-    informative site. Ties: stay, then one homologue, then both; the first maximiser in pair order. A site without
-    evidence takes the state of the previous informative site (leading ones the first); -1 for a sample without any.
-    Parallel over samples; a sample's result does not depend on the team.
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _prefer_second_path(p1, p2):
+    """True when ``p2`` has strictly smaller mirror-invariant key ``(min(p, p[::-1]), max(p, p[::-1]))`` than ``p1``."""
+    r1 = _lex_cmp_path(p1, True, p1, False) < 0
+    r2 = _lex_cmp_path(p2, True, p2, False) < 0
+    c = _lex_cmp_path(p2, r2, p1, r1)
+    if c != 0:
+        return c < 0
+    return _lex_cmp_path(p2, not r2, p1, not r1) < 0
+
+
+@kernel(overloads=((_HAPS, _EVIDENCE, _MASK, _HAZARDS),), parallel=True, nogil=True, cache=True)
+def _paint_viterbi(haps, evidence, kept, hazards):
+    """int16 (S, L): maximum-path unordered founder-pair states under the refinement objective with exact
+    chromosome-mirror-symmetric tie breaking and symmetric uninformative-gap interpolation.
+
+    Runs one forward Viterbi pass per sample, tracking whether any transition or terminal tie within
+    ``_PAINT_TIE_TOL * (1 + |best|)`` occurs; only when a tie occurs does a reversed Viterbi pass run on
+    that sample, selecting between the forward and reversed paths by mirror-invariant
+    ``(min(P, P[::-1]), max(P, P[::-1]))`` in canonical founder order.
     """
     founders, sites = haps.shape
     samples = evidence.shape[0]
@@ -127,42 +183,167 @@ def paint(haps, evidence, kept, hazards):
     first, second = unordered_pairs(founders)
     states = np.full((samples, sites), -1, np.int16)
     for s in prange(samples):
-        informative = np.zeros(sites, np.bool_)
+        active = np.empty(sites, np.int64)
+        step_cost = np.empty(sites, np.float64)
         count = 0
-        for f in range(sites):
-            if informative_at(evidence, kept, s, f):
-                informative[f] = True
-                count += 1
-        if count == 0:
-            continue
-        back = np.empty((count, pairs), np.int16)
-        score = np.zeros(pairs)
-        new = np.empty(pairs)
-        best_of = np.empty(founders)
-        arg_of = np.empty(founders, np.int64)
-        e = np.empty(7)
-        index = 0
         mass = 0.0
-        started = False
         for f in range(sites):
-            if started:
+            if count > 0:
                 mass += hazards[f]
-            if not informative[f]:
+            if not informative_at(evidence, kept, s, f):
                 continue
-            _site_terms(evidence[s, f], e)
-            if not started:
-                for z in range(pairs):
-                    score[z] = e[pair_code7(haps[first[z], f], haps[second[z], f])]
-                    back[index, z] = z
-                started = True
+            active[count] = f
+            if count == 0:
+                step_cost[0] = np.inf
             else:
                 rho = -np.expm1(-mass)
                 if rho <= 0.0:
-                    c = np.inf
+                    step_cost[count] = np.inf
                 elif rho >= 1.0:
-                    c = 0.0
+                    step_cost[count] = 0.0
                 else:
-                    c = np.log1p(-rho * (1.0 - 1.0 / founders)) - np.log(rho) + np.log(float(founders))
+                    step_cost[count] = np.log1p(-rho * (1.0 - 1.0 / founders)) - np.log(rho) + np.log(float(founders))
+            mass = 0.0
+            count += 1
+        if count == 0:
+            continue
+
+        back = np.empty((count, pairs), np.int16)
+        score = np.zeros(pairs, np.float64)
+        new = np.empty(pairs, np.float64)
+        best_of = np.empty(founders, np.float64)
+        arg_of = np.empty(founders, np.int64)
+        tie_of = np.zeros(founders, np.bool_)
+        e = np.empty(7, np.float64)
+        had_tie = False
+
+        # Forward Viterbi pass.
+        f0 = active[0]
+        _site_terms(evidence[s, f0], e)
+        for z in range(pairs):
+            score[z] = e[pair_code7(haps[first[z], f0], haps[second[z], f0])]
+            back[0, z] = z
+        for idx in range(1, count):
+            f = active[idx]
+            c = step_cost[idx]
+            _site_terms(evidence[s, f], e)
+            for a in range(founders):
+                best_of[a] = -np.inf
+                arg_of[a] = -1
+                tie_of[a] = False
+            overall = -np.inf
+            overall_arg = -1
+            overall_tie = False
+            for z in range(pairs):
+                value = score[z]
+                a, b = first[z], second[z]
+                if value > best_of[a]:
+                    best_of[a] = value
+                if value > best_of[b]:
+                    best_of[b] = value
+                if value > overall:
+                    overall = value
+            tol_ov = _PAINT_TIE_TOL * (1.0 + abs(overall)) if np.isfinite(overall) else 0.0
+            for z in range(pairs):
+                value = score[z]
+                a, b = first[z], second[z]
+                tol_a = _PAINT_TIE_TOL * (1.0 + abs(best_of[a])) if np.isfinite(best_of[a]) else 0.0
+                if value >= best_of[a] - tol_a:
+                    if arg_of[a] < 0:
+                        arg_of[a] = z
+                    else:
+                        tie_of[a] = True
+                if b != a:
+                    tol_b = _PAINT_TIE_TOL * (1.0 + abs(best_of[b])) if np.isfinite(best_of[b]) else 0.0
+                    if value >= best_of[b] - tol_b:
+                        if arg_of[b] < 0:
+                            arg_of[b] = z
+                        else:
+                            tie_of[b] = True
+                if value >= overall - tol_ov:
+                    if overall_arg < 0:
+                        overall_arg = z
+                    else:
+                        overall_tie = True
+            for z in range(pairs):
+                a, b = first[z], second[z]
+                stay_v = score[z]
+                one_a = best_of[a] - c
+                one_b = best_of[b] - c
+                one_max = one_a if one_a >= one_b else one_b
+                tol_one = _PAINT_TIE_TOL * (1.0 + abs(one_max)) if np.isfinite(one_max) else 0.0
+                if b != a and np.isfinite(one_max) and abs(one_a - one_b) <= tol_one:
+                    one_v = one_max
+                    if arg_of[a] <= arg_of[b]:
+                        one_source = arg_of[a]
+                    else:
+                        one_source = arg_of[b]
+                    one_tied = True
+                elif one_a >= one_b:
+                    one_v = one_a
+                    one_source = arg_of[a]
+                    one_tied = tie_of[a]
+                else:
+                    one_v = one_b
+                    one_source = arg_of[b]
+                    one_tied = tie_of[b]
+                two_v = overall - 2.0 * c
+                top_v = stay_v
+                if one_v > top_v:
+                    top_v = one_v
+                if two_v > top_v:
+                    top_v = two_v
+                tol_top = _PAINT_TIE_TOL * (1.0 + abs(top_v)) if np.isfinite(top_v) else 0.0
+                stay_ok = stay_v >= top_v - tol_top
+                one_ok = one_v >= top_v - tol_top
+                two_ok = two_v >= top_v - tol_top
+                if stay_ok:
+                    source = z
+                    if one_ok or two_ok:
+                        had_tie = True
+                elif one_ok:
+                    source = one_source
+                    if two_ok or one_tied:
+                        had_tie = True
+                else:
+                    source = overall_arg
+                    if overall_tie:
+                        had_tie = True
+                new[z] = top_v + e[pair_code7(haps[a, f], haps[b, f])]
+                back[idx, z] = source
+            for z in range(pairs):
+                score[z] = new[z]
+
+        end_max = -np.inf
+        for z in range(pairs):
+            if score[z] > end_max:
+                end_max = score[z]
+        fwd_end_max = end_max
+        tol_end = _PAINT_TIE_TOL * (1.0 + abs(end_max)) if np.isfinite(end_max) else 0.0
+        state = -1
+        for z in range(pairs):
+            if score[z] >= end_max - tol_end:
+                if state < 0:
+                    state = z
+                else:
+                    had_tie = True
+        path_fwd = np.empty(count, np.int16)
+        cur = state
+        for idx in range(count - 1, -1, -1):
+            path_fwd[idx] = cur
+            cur = int(back[idx, cur])
+
+        # Only when a tie occurred on a multi-site sample: run reversed Viterbi and pick symmetrically.
+        if had_tie and count >= 2:
+            f_last = active[count - 1]
+            _site_terms(evidence[s, f_last], e)
+            for z in range(pairs):
+                score[z] = e[pair_code7(haps[first[z], f_last], haps[second[z], f_last])]
+                back[count - 1, z] = z
+            for idx in range(count - 2, -1, -1):
+                f = active[idx]
+                c = step_cost[idx + 1]
+                _site_terms(evidence[s, f], e)
                 for a in range(founders):
                     best_of[a] = -np.inf
                     arg_of[a] = -1
@@ -170,49 +351,197 @@ def paint(haps, evidence, kept, hazards):
                 overall_arg = -1
                 for z in range(pairs):
                     value = score[z]
-                    if value > best_of[first[z]]:
-                        best_of[first[z]] = value
-                        arg_of[first[z]] = z
-                    if value > best_of[second[z]]:
-                        best_of[second[z]] = value
-                        arg_of[second[z]] = z
+                    a, b = first[z], second[z]
+                    if value > best_of[a]:
+                        best_of[a] = value
+                    if value > best_of[b]:
+                        best_of[b] = value
                     if value > overall:
                         overall = value
-                        overall_arg = z
+                tol_ov = _PAINT_TIE_TOL * (1.0 + abs(overall)) if np.isfinite(overall) else 0.0
                 for z in range(pairs):
                     value = score[z]
-                    source = z
                     a, b = first[z], second[z]
-                    one = best_of[a] - c
-                    one_source = arg_of[a]
-                    if best_of[b] - c > one or (best_of[b] - c == one and arg_of[b] < one_source):
-                        one = best_of[b] - c
+                    tol_a = _PAINT_TIE_TOL * (1.0 + abs(best_of[a])) if np.isfinite(best_of[a]) else 0.0
+                    if arg_of[a] < 0 and value >= best_of[a] - tol_a:
+                        arg_of[a] = z
+                    if b != a:
+                        tol_b = _PAINT_TIE_TOL * (1.0 + abs(best_of[b])) if np.isfinite(best_of[b]) else 0.0
+                        if arg_of[b] < 0 and value >= best_of[b] - tol_b:
+                            arg_of[b] = z
+                    if overall_arg < 0 and value >= overall - tol_ov:
+                        overall_arg = z
+                for z in range(pairs):
+                    a, b = first[z], second[z]
+                    stay_v = score[z]
+                    one_a = best_of[a] - c
+                    one_b = best_of[b] - c
+                    one_max = one_a if one_a >= one_b else one_b
+                    tol_one = _PAINT_TIE_TOL * (1.0 + abs(one_max)) if np.isfinite(one_max) else 0.0
+                    if b != a and np.isfinite(one_max) and abs(one_a - one_b) <= tol_one:
+                        one_v = one_max
+                        one_source = arg_of[a] if arg_of[a] <= arg_of[b] else arg_of[b]
+                    elif one_a >= one_b:
+                        one_v = one_a
+                        one_source = arg_of[a]
+                    else:
+                        one_v = one_b
                         one_source = arg_of[b]
-                    if one > value:
-                        value = one
+                    two_v = overall - 2.0 * c
+                    top_v = stay_v
+                    if one_v > top_v:
+                        top_v = one_v
+                    if two_v > top_v:
+                        top_v = two_v
+                    tol_top = _PAINT_TIE_TOL * (1.0 + abs(top_v)) if np.isfinite(top_v) else 0.0
+                    if stay_v >= top_v - tol_top:
+                        source = z
+                    elif one_v >= top_v - tol_top:
                         source = one_source
-                    if overall - 2.0 * c > value:
-                        value = overall - 2.0 * c
+                    else:
                         source = overall_arg
-                    new[z] = value + e[pair_code7(haps[a, f], haps[b, f])]
-                    back[index, z] = source
+                    new[z] = top_v + e[pair_code7(haps[a, f], haps[b, f])]
+                    back[idx, z] = source
                 for z in range(pairs):
                     score[z] = new[z]
-            mass = 0.0
-            index += 1
-        state = 0
-        for z in range(1, pairs):
-            if score[z] > score[state]:
-                state = z
-        index = count - 1
-        f = sites - 1
-        while f >= 0:
-            states[s, f] = state
-            if informative[f]:
-                state = back[index, state]
-                index -= 1
-            f -= 1
+            end_max = -np.inf
+            for z in range(pairs):
+                if score[z] > end_max:
+                    end_max = score[z]
+            tol_end = _PAINT_TIE_TOL * (1.0 + abs(end_max)) if np.isfinite(end_max) else 0.0
+            state_b = 0
+            for z in range(pairs):
+                if score[z] >= end_max - tol_end:
+                    state_b = z
+                    break
+            path_bwd = np.empty(count, np.int16)
+            cur = state_b
+            for idx in range(count):
+                path_bwd[idx] = cur
+                cur = int(back[idx, cur])
+            if (
+                _lex_cmp_path(path_fwd, False, path_bwd, False) != 0
+                and _lex_cmp_path(path_fwd, False, path_bwd, True) == 0
+            ):
+                # Exact mirror-image ties (path_bwd == path_fwd[::-1] != path_fwd) share identical
+                # (min(p, p[::-1]), max(p, p[::-1])) keys. Splice at the midpoint into the two
+                # palindromic paths q1, q2 (whose summed score is >= S(p_fwd) + S(p_bwd)), verify
+                # optimality in Numba, and pick min(q1, q2) lexicographically.
+                mid = count // 2
+                q1 = np.empty(count, np.int16)
+                q2 = np.empty(count, np.int16)
+                for idx in range(mid):
+                    q1[idx] = path_fwd[idx]
+                    q2[idx] = path_bwd[idx]
+                for idx in range(mid, count):
+                    q1[idx] = path_bwd[idx]
+                    q2[idx] = path_fwd[idx]
+                f0 = active[0]
+                _site_terms(evidence[s, f0], e)
+                z1 = np.int64(q1[0])
+                z2 = np.int64(q2[0])
+                s_q1 = e[pair_code7(haps[first[z1], f0], haps[second[z1], f0])]
+                s_q2 = e[pair_code7(haps[first[z2], f0], haps[second[z2], f0])]
+                for idx in range(1, count):
+                    c = step_cost[idx]
+                    p1 = np.int64(q1[idx - 1])
+                    c1 = np.int64(q1[idx])
+                    if p1 != c1:
+                        a1, b1 = first[p1], second[p1]
+                        a2, b2 = first[c1], second[c1]
+                        if a1 == a2 or a1 == b2 or b1 == a2 or b1 == b2:
+                            s_q1 -= c
+                        else:
+                            s_q1 -= 2.0 * c
+                    p2 = np.int64(q2[idx - 1])
+                    c2 = np.int64(q2[idx])
+                    if p2 != c2:
+                        a1, b1 = first[p2], second[p2]
+                        a2, b2 = first[c2], second[c2]
+                        if a1 == a2 or a1 == b2 or b1 == a2 or b1 == b2:
+                            s_q2 -= c
+                        else:
+                            s_q2 -= 2.0 * c
+                    f = active[idx]
+                    _site_terms(evidence[s, f], e)
+                    s_q1 += e[pair_code7(haps[first[c1], f], haps[second[c1], f])]
+                    s_q2 += e[pair_code7(haps[first[c2], f], haps[second[c2], f])]
+                s_opt = fwd_end_max if fwd_end_max >= end_max else end_max
+                tol_q = _PAINT_TIE_TOL * (1.0 + abs(s_opt)) if np.isfinite(s_opt) else 0.0
+                q1_ok = s_q1 >= s_opt - tol_q
+                q2_ok = s_q2 >= s_opt - tol_q
+                if q1_ok and q2_ok:
+                    if _lex_cmp_path(q2, False, q1, False) < 0:
+                        for idx in range(count):
+                            path_fwd[idx] = q2[idx]
+                    else:
+                        for idx in range(count):
+                            path_fwd[idx] = q1[idx]
+                elif q1_ok:
+                    for idx in range(count):
+                        path_fwd[idx] = q1[idx]
+                elif q2_ok:
+                    for idx in range(count):
+                        path_fwd[idx] = q2[idx]
+                elif _prefer_second_path(path_fwd, path_bwd):
+                    for idx in range(count):
+                        path_fwd[idx] = path_bwd[idx]
+            elif _prefer_second_path(path_fwd, path_bwd):
+                for idx in range(count):
+                    path_fwd[idx] = path_bwd[idx]
+
+        # Fill states symmetrically across leading, interior uninformative, and trailing gaps.
+        first_f = active[0]
+        last_f = active[count - 1]
+        for f in range(first_f + 1):
+            states[s, f] = path_fwd[0]
+        for idx in range(count - 1):
+            f1 = active[idx]
+            f2 = active[idx + 1]
+            st1 = path_fwd[idx]
+            st2 = path_fwd[idx + 1]
+            states[s, f1] = st1
+            for f in range(f1 + 1, f2):
+                dl = f - f1
+                dr = f2 - f
+                if dl < dr:
+                    states[s, f] = st1
+                elif dr < dl:
+                    states[s, f] = st2
+                else:
+                    states[s, f] = st1 if st1 <= st2 else st2
+        for f in range(last_f, sites):
+            states[s, f] = path_fwd[count - 1]
     return states
+
+
+def paint(haps, evidence, kept, hazards):
+    """int16 (S, L): the unordered founder-pair state (objective.unordered_pairs order) of every sample's maximum
+    path under the refinement objective, canonicalising founder row order by mirror-invariant content key before
+    running ``_paint_viterbi`` and unmapping states back to the caller's founder row indices."""
+    haps_ro = frozen(haps, np.int16)
+    evidence_ro = frozen(evidence, np.float32)
+    kept_ro = frozen(kept, np.bool_)
+    hazards_ro = frozen(hazards, np.float64)
+    founders = haps_ro.shape[0]
+    if founders <= 1 or haps_ro.shape[1] == 0:
+        return _paint_viterbi(haps_ro, evidence_ro, kept_ro, hazards_ro)
+    order = _mirror_row_order(haps_ro)
+    if np.array_equal(order, np.arange(founders, dtype=np.int64)):
+        return _paint_viterbi(haps_ro, evidence_ro, kept_ro, hazards_ro)
+    canon_haps = frozen(haps_ro[order], np.int16)
+    canon_states = _paint_viterbi(canon_haps, evidence_ro, kept_ro, hazards_ro)
+    first_c, second_c = pair_tables(founders)
+    oa = order[first_c]
+    ob = order[second_c]
+    lo = np.minimum(oa, ob)
+    hi = np.maximum(oa, ob)
+    state_map = (lo * founders - lo * (lo - 1) // 2 + (hi - lo)).astype(np.int16)
+    return np.where(canon_states >= 0, state_map[np.maximum(canon_states, 0)], np.int16(-1)).astype(np.int16)
+
+
+paint.kernel_declaration = _paint_viterbi.kernel_declaration  # type: ignore[attr-defined]
+paint.overloads = _paint_viterbi.overloads  # type: ignore[attr-defined]
 
 
 @kernel(
@@ -922,7 +1251,7 @@ def exchange_pass(
             trials.append((candidate, _entries(candidate, x, x_released, rows, offsets)))
         if not trials:
             break
-        best = None
+        passing_trials = []
         for batch in _batches(trials, panels, row_capacity):
             trial_panels, trial_latent, paths = list(panels), list(latent), []
             for candidate, entries in batch:
@@ -960,13 +1289,37 @@ def exchange_pass(
                     candidate.update(carrier_backed_gain=backed, carrier_residual=residual,
                                      edit_code_nats=description, component_sites=int(haps.shape[1]))
                     record["passing"] += 1
-                    key = (-gain, candidate["v"], candidate["start"], candidate["stop"], candidate["w"])
-                    if best is None or key < best[0]:
-                        changes = [[int(s), float(delta[s])] for s in np.flatnonzero(delta != 0.0)]
-                        best = (key, candidate, entries, changes)
-        if best is None:
+                    changes = [[int(s), float(delta[s])] for s in np.flatnonzero(delta != 0.0)]
+                    passing_trials.append((gain, candidate, entries, changes))
+        if not passing_trials:
             break
-        _, candidate, entries, changes = best
+        top_gain = max(item[0] for item in passing_trials)
+        tie_q = ties.quantum("refine_F", top_gain)
+        top_class = [item for item in passing_trials if item[0] >= top_gain - tie_q]
+        if len(top_class) == 1:
+            _, candidate, entries, changes = top_class[0]
+        else:
+            kept_arr = np.asarray(kept, dtype=np.bool_)
+            haps_all = np.where(haps >= 0, haps, -1).astype(np.int8)
+            haps_kept = np.ascontiguousarray(haps_all[:, kept_arr])
+            base_digests = [_row_mirror_digest(haps_kept[k]) for k in range(founders)]
+            kept_prefix = np.concatenate([[0], np.cumsum(kept_arr, dtype=np.int64)])
+            n_kept = int(kept_prefix[-1])
+            total_sites = haps.shape[1]
+
+            def _exchange_tie_key(item):
+                _, cand, ent, _ = item
+                v_idx = int(cand["v"])
+                row_v = haps_all[v_idx].copy()
+                left, right = int(cand["start"]), int(cand["stop"])
+                row_v[left:right] = np.concatenate([np.asarray(e[4], dtype=np.int8) for e in ent])
+                digests = list(base_digests)
+                digests[v_idx] = _row_mirror_digest(row_v[kept_arr])
+                kept_center_dist = abs((int(kept_prefix[left]) + int(kept_prefix[right])) - n_kept)
+                site_center_dist = abs((left + right) - total_sites)
+                return (_panel_mirror_digest(digests), kept_center_dist, site_center_dist, right - left)
+
+            _, candidate, entries, changes = min(top_class, key=_exchange_tie_key)
         for block, source, start, stop, alleles, released in entries:
             panel = panels[block]
             latent[block] = extended_identity(latent[block], panel.rows, panel.sites, source, start, stop)
@@ -975,6 +1328,9 @@ def exchange_pass(
             entries_out.append(
                 (block, source, start, stop, -1, np.asarray(alleles, np.int8), np.asarray(released, np.int8))
             )
+        commit = getattr(build, "commit", None)
+        if commit is not None:
+            commit(panels, latent)
         committed = float(candidate["F_after"])
         report["accepted"].append(
             dict(candidate, sample_gains=changes, rows=len(entries), round=len(report["rounds"]) - 1)
@@ -984,17 +1340,29 @@ def exchange_pass(
 
 
 def _refine_site_groups(
-    haps, evidence, kept, hazards, objective, allowed, runs, centres, brackets_lo, brackets_hi, pair_numbers
+    haps,
+    evidence,
+    kept,
+    hazards,
+    objective,
+    allowed,
+    runs,
+    centres,
+    brackets_lo,
+    brackets_hi,
+    pair_numbers,
+    *,
+    is_block_start=None,
 ):
-    """Price the union of each group's exact coarse-grid bracket [prev_coarse, next_coarse] in bounded chunks."""
+    """Price the union of each group's exact coarse-grid bracket in bounded chunks and select each group's
+    best cut symmetrically (preferring block-boundary cuts on flat plateaus, then plateau midpoint, center
+    distance, and mirror-invariant pair content)."""
     founders = len(haps)
     pairs = founders * (founders - 1) // 2
     floor = float(ACCEPTANCE_GAIN_FLOOR)
     chunk = _pricing_chunk_cuts(founders, len(evidence))
     dosages = _pricing_dosages(haps)
-    best_gain = np.full(len(centres), -np.inf)
-    best_deletion = np.empty(len(centres))
-    best_cut = np.empty(len(centres), np.int64)
+    group_cands: list[list[tuple[int, float, float]]] = [[] for _ in range(len(centres))]
 
     span_start = max(1, int(brackets_lo.min()))
     span_stop = min(len(objective), int(brackets_hi.max()) + 1)
@@ -1031,29 +1399,74 @@ def _refine_site_groups(
         deletion_grid[requested] = deletion
         for g, rel_idx, p in group_cuts:
             gains = gain_grid[rel_idx, p]
-            # Chunks and rel_idx visit each group's sites in ascending order; strict '>' preserves earliest tie.
-            pos = int(np.argmax(gains))
-            val = float(gains[pos])
-            if val > best_gain[g]:
-                best_gain[g] = val
-                best_deletion[g] = float(deletion_grid[rel_idx[pos], p])
-                best_cut[g] = int(rel_idx[pos] + lo)
+            for pos in np.flatnonzero(gains > floor).tolist():
+                r_i = int(rel_idx[pos])
+                group_cands[g].append((r_i + lo, float(gains[pos]), float(deletion_grid[r_i, p])))
 
     pa, pb = exchange_pairs(founders)
-    return nsmallest(
-        2 * founders,
-        (
-            (int(pa[pair]), int(pb[pair]), int(objective[best_cut[group]]),
-             float(best_gain[group]), float(best_deletion[group]))
-            for group in np.flatnonzero(best_gain > floor)
-            for pair in (pair_numbers[group],)
-        ),
-        key=lambda item: (-item[3], item[0], item[1], item[2]),
-    )
+    m_sites = len(objective)
+    haps_kept = np.ascontiguousarray(np.where(haps[:, objective] >= 0, haps[:, objective], -1), dtype=np.int8)
+    winners = []
+    for g, cands in enumerate(group_cands):
+        if not cands:
+            continue
+        pair = int(pair_numbers[g])
+        a, b = int(pa[pair]), int(pb[pair])
+        peak = max(item[1] for item in cands)
+        tie_q = ties.quantum("refine_F", peak)
+        tied = [item for item in cands if item[1] >= peak - tie_q]
+        if is_block_start is not None:
+            boundary_tied = [item for item in tied if bool(is_block_start[item[0]])]
+            pool = boundary_tied if boundary_tied else tied
+        else:
+            pool = tied
+        if len(pool) == 1:
+            cut_idx, val, del_val = pool[0]
+        else:
+            mid2 = min(item[0] for item in pool) + max(item[0] for item in pool)
+            cut_idx, val, del_val = min(
+                pool,
+                key=lambda item: (
+                    abs(2 * item[0] - mid2),
+                    abs(2 * item[0] - m_sites),
+                    _pair_swap_mirror_digest(haps_kept, a, b, item[0]),
+                ),
+            )
+        is_bnd = bool(is_block_start[cut_idx]) if is_block_start is not None else False
+        winners.append((a, b, int(objective[cut_idx]), float(val), float(del_val), is_bnd, int(cut_idx)))
+
+    if not winners:
+        return []
+    win_gains = [item[3] for item in winners]
+    short_q = ties.quantum("refine_F", max(abs(v) for v in win_gains))
+    cls_res = ties.tie_classes(win_gains, short_q, descending=True)
+
+    def _shortlist_key(idx: int):
+        a, b, _, gain_v, _, is_bnd, cut_idx = winners[idx]
+        c_id = int(cls_res.classes[idx])
+        wide = float(cls_res.spans[c_id]) > ties.WIDE_CLASS_QUANTA * short_q
+        return (
+            c_id,
+            -gain_v if wide else 0.0,
+            0 if is_bnd else 1,
+            abs(2 * cut_idx - m_sites),
+            _pair_swap_mirror_digest(haps_kept, a, b, cut_idx),
+        )
+
+    ordered = sorted(range(len(winners)), key=_shortlist_key)[: SITE_EXCHANGE_SHORTLIST_PER_FOUNDER * founders]
+    return [winners[idx][:5] for idx in ordered]
 
 
 def _priced_site_candidates(
-    haps, evidence, kept, hazards, family_allowed, capacity_allowed, *, reset_rate: float = DEFAULT_RESET_RATE
+    haps,
+    evidence,
+    kept,
+    hazards,
+    family_allowed,
+    capacity_allowed,
+    *,
+    reset_rate: float = DEFAULT_RESET_RATE,
+    is_block_start=None,
 ):
     """Shortlist the best refined sites from eligible runs of passing Morgan-capped coarse cuts."""
     objective = np.flatnonzero(kept)
@@ -1090,8 +1503,19 @@ def _priced_site_candidates(
         starts = np.flatnonzero(good & np.r_[True, separated | ~good[:-1]])
         stops = np.flatnonzero(good & np.r_[separated | ~good[1:], True]) + 1
         for left, right in zip(starts, stops, strict=True):
-            peak = int(left + np.argmax(total[left:right, pair]))
-            groups_list.append((int(coarse_obj[peak]), int(bracket_lo[peak]), int(bracket_hi[peak]), pair))
+            run_vals = total[left:right, pair]
+            peak_val = float(np.max(run_vals))
+            peak_tol = ties.quantum("refine_F", peak_val)
+            tied_peaks = np.flatnonzero(run_vals >= peak_val - peak_tol)
+            first_peak = int(left + tied_peaks[0])
+            last_peak = int(left + tied_peaks[-1])
+            mid_peak = int(left + tied_peaks[len(tied_peaks) // 2])
+            groups_list.append((
+                int(coarse_obj[mid_peak]),
+                int(bracket_lo[first_peak]),
+                int(bracket_hi[last_peak]),
+                pair,
+            ))
     if not groups_list:
         return [], skipped_family, skipped_capacity
 
@@ -1101,8 +1525,27 @@ def _priced_site_candidates(
     hi_bounds = np.asarray([g[2] for g in groups_list], dtype=np.int64)
     pair_numbers = np.asarray([g[3] for g in groups_list], dtype=np.int64)
     del groups_list, total, strongest, passing
+    if is_block_start is None:
+        block_start_obj = None
+    else:
+        block_of = np.cumsum(np.asarray(is_block_start, dtype=np.bool_), dtype=np.int64)
+        obj_blocks = block_of[objective]
+        block_start_obj = np.zeros(m_sites, dtype=np.bool_)
+        if m_sites > 1:
+            block_start_obj[1:] = obj_blocks[1:] != obj_blocks[:-1]
     offered = _refine_site_groups(
-        haps, evidence, kept, hazards, objective, allowed, runs, centres, lo_bounds, hi_bounds, pair_numbers,
+        haps,
+        evidence,
+        kept,
+        hazards,
+        objective,
+        allowed,
+        runs,
+        centres,
+        lo_bounds,
+        hi_bounds,
+        pair_numbers,
+        is_block_start=block_start_obj,
     )
     return offered, skipped_family, skipped_capacity
 
@@ -1157,6 +1600,22 @@ def site_exchange_pass(
         return rows, panels, latent, entries_out, report
     offsets = np.concatenate([[0], np.cumsum([panel.sites for panel in panels])])
     evidence, kept, hazards = frozen(evidence, np.float32), frozen(kept, np.bool_), frozen(hazards, np.float64)
+    eligible_arr = np.asarray(eligible, dtype=np.bool_)
+    block_starts = np.zeros(len(kept), dtype=np.bool_)
+    start_sites = offsets[:-1]
+    block_starts[start_sites[start_sites < len(kept)]] = True
+    objective = np.flatnonzero(kept)
+    obj_boundary_blocks: dict[int, int] = {}
+    if len(objective) > 1:
+        obj_blocks = np.searchsorted(offsets, objective, side="right") - 1
+        for c in (np.flatnonzero(obj_blocks[1:] != obj_blocks[:-1]) + 1).tolist():
+            obj_boundary_blocks[int(objective[c])] = int(obj_blocks[c])
+    effective_eligible = eligible_arr
+    if obj_boundary_blocks:
+        effective_eligible = eligible_arr.copy()
+        for obj_site, blk in obj_boundary_blocks.items():
+            if bool(eligible_arr[int(offsets[blk])]):
+                effective_eligible[obj_site] = True
     floor = float(ACCEPTANCE_GAIN_FLOOR)
     while True:
         haps = coded_alleles(panels, rows, latent)
@@ -1164,8 +1623,18 @@ def site_exchange_pass(
         for block, panel in enumerate(panels):
             if panel.rows + 2 > row_capacity:
                 capacity_allowed[offsets[block] + 1 : offsets[block + 1]] = False
+        for obj_site, blk in obj_boundary_blocks.items():
+            if bool(eligible_arr[int(offsets[blk])]):
+                capacity_allowed[obj_site] = True
         offered, skipped_family, skipped_capacity = _priced_site_candidates(
-            haps, evidence, kept, hazards, eligible, capacity_allowed, reset_rate=reset_rate
+            haps,
+            evidence,
+            kept,
+            hazards,
+            effective_eligible,
+            capacity_allowed,
+            reset_rate=reset_rate,
+            is_block_start=block_starts,
         )
         record: dict[str, Any] = dict(
             offered=len(offered), scored=0, passing=0,
@@ -1177,6 +1646,9 @@ def site_exchange_pass(
         for a, b, site, priced_gain, priced_without_top in offered:
             block = int(np.searchsorted(offsets, site, side="right") - 1)
             local = int(site - offsets[block])
+            if local > 0 and site in obj_boundary_blocks and bool(eligible_arr[int(offsets[block])]):
+                site = int(offsets[block])
+                local = 0
             trials.append((a, b, site, block, local, priced_gain, priced_without_top))
 
         committed = report["F_committed"]
@@ -1191,7 +1663,7 @@ def site_exchange_pass(
             if current < committed - floor:
                 raise InvariantError("a site exchange commitment lowered the exact objective")
 
-        best = None
+        passing_trials = []
         for a, b, site, block, local, priced_gain, priced_without_top in trials:
             trial = _site_trial(rows, panels, latent, a, b, block, local)
             trial_rows, trial_panels, trial_latent, entries = trial
@@ -1208,19 +1680,42 @@ def site_exchange_pass(
             record["scored"] += 1
             if gain > floor and without_top > floor:
                 record["passing"] += 1
-                key = (-gain, a, b, site)
-                if best is None or key < best[0]:
-                    accepted = dict(
-                        site=site, block=block, block_site=local, rows=[a, b],
-                        samples=int(np.count_nonzero(delta > floor)), gain=gain,
-                        priced_gain=priced_gain, priced_gain_without_top=priced_without_top,
-                        gain_without_top=without_top, F_before=current, F_after=panel_objective(scores),
-                        round=len(report["rounds"]) - 1,
-                    )
-                    best = (key, trial, accepted)
-        if best is None:
+                accepted = dict(
+                    site=site, block=block, block_site=local, rows=[a, b],
+                    samples=int(np.count_nonzero(delta > floor)), gain=gain,
+                    priced_gain=priced_gain, priced_gain_without_top=priced_without_top,
+                    gain_without_top=without_top, F_before=current, F_after=panel_objective(scores),
+                    round=len(report["rounds"]) - 1,
+                )
+                passing_trials.append((gain, bool(entries), a, b, site, trial, accepted))
+        if not passing_trials:
             break
-        _, (rows, panels, latent, entries), accepted = best
+        top_gain = max(item[0] for item in passing_trials)
+        tie_q = ties.quantum("refine_F", top_gain)
+        top_class = [item for item in passing_trials if item[0] >= top_gain - tie_q]
+        if len(top_class) == 1:
+            _, _, _, _, _, (rows, panels, latent, entries), accepted = top_class[0]
+        else:
+            objective = np.flatnonzero(kept)
+            m_sites = len(objective)
+            haps_kept = np.ascontiguousarray(np.where(haps[:, objective] >= 0, haps[:, objective], -1), dtype=np.int8)
+            base_digests = [_row_mirror_digest(haps_kept[k]) for k in range(founders)]
+
+            def _site_tie_key(item):
+                _, has_entries, a_i, b_i, site_i, _, _ = item
+                obj_cut = int(np.searchsorted(objective, site_i))
+                ra = np.concatenate((haps_kept[a_i, :obj_cut], haps_kept[b_i, obj_cut:]))
+                rb = np.concatenate((haps_kept[b_i, :obj_cut], haps_kept[a_i, obj_cut:]))
+                digests = list(base_digests)
+                digests[a_i] = _row_mirror_digest(ra)
+                digests[b_i] = _row_mirror_digest(rb)
+                return (1 if has_entries else 0, _panel_mirror_digest(digests), abs(2 * obj_cut - m_sites))
+
+            _, _, _, _, _, (rows, panels, latent, entries), accepted = min(top_class, key=_site_tie_key)
+        if entries:
+            commit = getattr(build, "commit", None)
+            if commit is not None:
+                commit(panels, latent)
         entries_out.extend(entries)
         report["accepted"].append(accepted)
         report["F_committed"] = accepted["F_after"]

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ...contracts.selection import BankSummary
-from ...core.concurrency import ThreadSource
+from ...core.concurrency import ThreadSource, threaded_each
 from ...core.ties import (
     NOISE_MOTION,
     WIDE_CLASS_QUANTA,
@@ -46,7 +46,14 @@ from ..discovery.api import (
 from ..shared.misfit import cohort_law, site_frequency
 from .fit import canonical as canonical_start
 from .fit import unique_rows as unique_integer_rows
-from .parameters import RACE_KEEP, RACE_MIN_STARTS, RACE_PROBE_ITERATIONS, CandidateBankParameters
+from .parameters import (
+    RACE_KEEP,
+    RACE_MIN_STARTS,
+    RACE_PROBE_ITERATIONS,
+    CandidateBankParameters,
+    race_keep,
+    race_min_starts,
+)
 
 __all__ = ["complete_proposals", "nested_tie_set", "candidate_bank"]
 
@@ -109,15 +116,29 @@ def complete_proposals(
     return tuple(sources), unique_rows(np.vstack(bank)).astype(np.int64), missing, overflow
 
 
-def _race(workspace, starts, selection_score):
-    """The RACE_KEEP starts whose short fits (RACE_PROBE_ITERATIONS fixed-K iterations) reach the best
-    selection score (the panel's marginal likelihood), in start order; ties at the cut are kept whole.
+def _race(
+    workspace,
+    starts,
+    selection_score,
+    ensure_scored=None,
+    *,
+    keep: int = RACE_KEEP,
+    quantum: float | None = None,
+    reverse: bool = False,
+):
+    """The ``keep`` starts whose short fits (RACE_PROBE_ITERATIONS fixed-K iterations) reach the best
+    selection score (the panel's marginal likelihood), in start order; ties at the cut are kept whole
+    via single-linkage ``tie_classes`` (with the wide-class anchored-band guard).
 
     A neighbour round of the bank search can propose thousands of panels at low depth (drops, adds and every
     single-row replacement by a bank row) and fits each to convergence, while only the best-scored endpoints are
     admitted. The short fits share the workspace's cached transitions with the full fits that follow, so the
     probe's work is not repeated. A start whose short fit ranks low is not fitted further: a stated approximation
     that bounds the bank's work per round instead of growing it with the bank."""
+    if keep <= 0:
+        return []
+    if len(starts) <= keep:
+        return starts
 
     class _Entry:
         __slots__ = ("solution",)
@@ -127,15 +148,28 @@ def _race(workspace, starts, selection_score):
 
     synchronized, refitted, families = fit_panels(workspace, starts, RACE_PROBE_ITERATIONS, with_families=True)
     by_key = {solution.key: solution for solution in (*synchronized, *refitted)}
+    if ensure_scored is not None:
+        ensure_scored(by_key[key] for family in families for key in family if key in by_key)
     scores = []
     for family in families:
         values = [selection_score(_Entry(by_key[key])) for key in family if key in by_key]
         scores.append(max(values) if values else -np.inf)
-    order = sorted(range(len(starts)), key=lambda index: -scores[index])
-    if len(order) <= RACE_KEEP:
-        return starts
-    cut = scores[order[RACE_KEEP - 1]]
-    kept = {index for index in range(len(starts)) if scores[index] >= cut}
+    if quantum is None:
+        quantum = float(workspace.quanta.nll)
+    classes = tie_classes(
+        [-float(score) for score in scores],
+        quantum,
+        content=[np.ascontiguousarray(start, dtype=np.int8) for start in starts],
+        motion=NOISE_MOTION["nll"],
+        reverse=fixed_policy("selection.bank.race", quantum, reverse=reverse).reverse,
+    )
+    order = classes.order
+    cut_class = int(classes.classes[int(order[keep - 1])])
+    if classes.spans[cut_class] > WIDE_CLASS_QUANTA * quantum:
+        cut_score = scores[int(order[keep - 1])]
+        kept = {index for index in range(len(starts)) if scores[index] >= cut_score - quantum}
+    else:
+        kept = {index for index in range(len(starts)) if int(classes.classes[index]) <= cut_class}
     return [start for index, start in enumerate(starts) if index in kept]
 
 
@@ -260,6 +294,7 @@ def _bank_search(
     cohort=None,
     census_sink=None,
     threads: ThreadSource = 1,
+    map_work=None,
     unknown_mass: float,
 ):
     """(best-scored tie set (solutions), released starts (calls, latent rows) of the best-scored tie set of
@@ -298,12 +333,27 @@ def _bank_search(
         unknown_mass,
         cohort=None if cohort is None else (np.asarray(cohort) if every else np.asarray(cohort)[active]),
         site_frequency=site_frequency(cohort_law(cohort, likelihood.shape[:2])),
+        threads=threads,
+        map_work=threaded_each if map_work is None else map_work,
     )
     scored: dict = {}
     fitted_starts: set = set()
     endpoint_keys: dict = {}
     state = dict(budget_bound=False, selected=None)
     marginal: dict = {}
+
+    def ensure_scored(solutions):
+        """Batch-score any unscored panels once in parallel through ``scorer``."""
+        unscored = []
+        seen_keys: set[bytes] = set()
+        for solution in solutions:
+            key = solution.key
+            if key not in marginal and key not in seen_keys:
+                seen_keys.add(key)
+                unscored.append(solution)
+        if unscored:
+            for solution, value in zip(unscored, score_solutions(scorer, unscored, active), strict=True):
+                marginal[solution.key] = value
 
     def panel_score(solution):
         """The panel's marginal-likelihood score (PanelScore), computed once per panel key."""
@@ -321,6 +371,7 @@ def _bank_search(
         entries = list(scored.values())
         if not entries:
             return ()
+        ensure_scored(entry.solution for entry in entries)
         if collect:
             census(
                 "ls.bank.marginal",
@@ -372,8 +423,16 @@ def _bank_search(
                 novel, dropped = novel[:start_limit], novel[start_limit:]
             for panel in dropped:
                 fitted_starts.remove(panel.astype(np.int8).tobytes())
-        if not require_score and len(novel) > RACE_MIN_STARTS:
-            novel = _race(workspace, novel, selection_score)
+        if not require_score and len(novel) > race_min_starts(k):
+            novel = _race(
+                workspace,
+                novel,
+                selection_score,
+                ensure_scored=ensure_scored,
+                keep=race_keep(k),
+                quantum=quanta.nll,
+                reverse=reverse,
+            )
         synchronized, refitted, families = fit_panels(workspace, novel, model.max_iterations, with_families=True)
         unique = deduplicate((*synchronized, *refitted), reverse=reverse)
         if len(novel) == 1:
@@ -385,6 +444,7 @@ def _bank_search(
             # Keep-first per key (a convention): the last admitted fit of a key replaces it.
             pending += [solution for solution in unique if solution.key in scored]
         if require_score:
+            ensure_scored(pending)
             for solution in pending:
                 scored[solution.key] = panel_score(solution)
         else:
@@ -536,6 +596,7 @@ def candidate_bank(
     cohort=None,
     census_sink=None,
     threads: ThreadSource = 1,
+    map_work=None,
     unknown_mass: float,
 ):
     """(start panels, bank rows, summary or None) of a block's path search.
@@ -579,6 +640,7 @@ def candidate_bank(
             cohort=cohort,
             census_sink=census_sink,
             threads=threads,
+            map_work=map_work,
             unknown_mass=unknown_mass,
         )
         distinct: dict[bytes, np.ndarray] = {}

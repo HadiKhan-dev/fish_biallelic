@@ -10,30 +10,63 @@ linear log-prior coefficients a (log prior odds; zero for a uniform prior),
 
 m <= MAX_EXACT_BITS: every configuration is enumerated (each caller's exact
 code; local selection's context refit uses ``site_release_marginals``). Above that,
-the uncertain core:
+the uncertain core (Steps A-D in ``_compact_core_support`` / ``_compact_core_support_guarded``):
 
-1. mode: deterministic loopy belief propagation with one factor per sample (a
-   factor-to-bit message uses the preserved signed pairwise expression in
-   _loopy_bp), thresholded at 1/2; steepest ascent over single and
-   pair flips until none improves the log posterior, from that start and from
-   its full allele complement, keeping the better optimum;
-2. multimodal sites abstain: when the two starts end in different optima that
-   lie within the release log odds (``multimodal_nats``, ln 999) of each other, the posterior has at least two
-   comparable basins that no single or pair flip connects (e.g. sites where
-   most carriers look heterozygous, nearly invariant under complementing every
-   allele), the local certainty argument does not hold, and callers release
-   nothing at the site (INFO_MULTIMODAL);
-3. a founder is certain when its single flip and its pair flip with every other
-   founder each cost more than SITE_CERTAIN_NATS at the mode;
-4. the remaining core is enumerated exactly with the certain founders at the
-   mode when it has at most MAX_EXACT_BITS founders; otherwise over the Hamming
-   ball around the core's mode (recentred until its centre is the ball maximum)
-   of the largest radius with at most SITE_BALL_CONFIGURATIONS configurations,
-   but at least SITE_BALL_MINIMUM_RADIUS;
-5. certain founders take their mode allele, core founders their marginal over
+1. Step A (zero-evidence factorization): ``_active_bits`` identifies the exact
+   0/1-swap-invariant mask of bits entering the prior or any used sample's
+   quadratic. ``site_release_marginals`` passes ``factorize_inactive=True`` so
+   zero-evidence bits are factored out of the core and emitted analytically as
+   ``_logistic(prior[i])`` (exact 1/2 under a uniform prior, zero shell).
+   ``completion_site`` passes ``factorize_inactive=False`` so uncarried bits stay
+   inside ``core`` and 7-tuple ``METHOD_CORE_CUBE`` callers (``support_marginals``,
+   ``len(core) <= MAX_EXACT_BITS``) reconstruct exact 1/2 marginals without freezing
+   them to the mode ``b`` (whereas ``METHOD_CORE_BALL`` truncates at radius
+   ``r < len(core)``, so only ``site_release_marginals`` with
+   ``factorize_inactive=True`` guarantees exact 1/2 across arbitrary ``K <= 30``).
+2. Mode & Step B (per-component complement search): deterministic loopy belief
+   propagation with one factor per sample (using the preserved signed pairwise
+   expression in ``_loopy_bp``, or log-space ``_loopy_bp_guarded`` under
+   cancellation guard), thresholded at 1/2; steepest single/pair-flip ascent from
+   that start and from its full allele complement, keeping the better optimum and
+   recording the other in ``cand_b[0]``. Then ``_component_masks`` builds
+   deduplicated size >= 3 connected components on the 0/1-swap-invariant discrete
+   Hessian interaction graph ``|pair[i, j] - single[i] - single[j]|`` at both
+   ``_COMPONENT_INTERACTION_NATS`` (0.05 nats) and
+   ``_STRONG_COMPONENT_INTERACTION_NATS`` (1.5 nats, preventing weak bridge
+   samples from merging disconnected cliques). Each component complement is
+   ascended (testing full active complement ``1 - b`` whenever it does not
+   already match ``cand_b[0]``), upgrading ``b`` (with one component rebuild) or
+   recording competing local optima in ``cand_b``.
+3. Step C (core enumeration & ball-recentre refresh): a founder is certain when
+   its single flip and every pair flip cost more than ``SITE_CERTAIN_NATS`` at
+   the mode. The remaining core is enumerated exactly as a cube when it has at
+   most ``MAX_EXACT_BITS`` founders; otherwise over the Hamming ball around the
+   core's mode (recentred until its centre is the ball maximum) of the largest
+   radius within ``SITE_BALL_CONFIGURATIONS`` configurations (at least
+   ``SITE_BALL_MINIMUM_RADIUS``). Whenever ``_core_ball*`` recentres, the
+   pre-recentre local optimum is recorded in ``cand_b``, ascent and flip gains
+   are refreshed, and the core is rebuilt (up to ``_MAX_CORE_REFRESHES`` times)
+   so newly certain founders shrink out of the core and newly uncertain founders
+   enter it.
+4. Step D (carrier-mass + barrier multimodal gating): ``_detect_multimodal``
+   checks every competing optimum in ``cand_b`` within ``multimodal_nats``
+   (ln 999) of the final mode ``value``. A candidate flags ``INFO_MULTIMODAL``
+   when (i) at least one active differing bit is a carried barrier witness
+   (``carrier_mass[i] >= _MIN_MULTIMODAL_MASS`` and both ``single[i]`` and
+   ``cand_single[idx, i]`` lie below ``-SITE_IMPROVEMENT``), excluding uncarried,
+   weak-only, and 50/50-tied sites from falsely abstaining on their own, AND
+   (ii) the candidate is not covered by the enumerated support (at least one
+   required active differing bit with a barrier in either basin lies outside
+   ``core``, or in ``METHOD_CORE_BALL`` the count of required active differing
+   bits exceeds ``radius``). Every required active differing bit (regardless of
+   ``carrier_mass``) is marked in ``multimodal_bits``, and
+   ``site_release_marginals`` symmetrizes those marginals to exact 1/2 (shell 0)
+   while callers abstain from releasing at ``INFO_MULTIMODAL`` sites.
+5. Certain founders take their mode allele, core founders their marginal over
    the enumerated support. In the ball, a release is withheld when the marginal
-   lies within SITE_SHELL_GUARD x (weight of the outermost-shell configurations
-   that flip the founder) of the release threshold (``guard_withholds``).
+   lies within ``SITE_SHELL_GUARD`` x (weight of the outermost-shell
+   configurations that flip the founder) of the release threshold
+   (``guard_withholds``).
 
 Exact marginals of this model are #P-hard in general: above MAX_EXACT_BITS the
 result is exact over the enumerated support only. Per site the work is
@@ -114,6 +147,17 @@ INFO_MULTIMODAL = 9  # the two starts' optima differ within multimodal_nats: no 
 INFO_FIELDS = 10
 
 _TINY = TINY_LIKELIHOOD
+_LOG_TINY = math.log(_TINY)
+# Minimum expected carrier mass for a founder to qualify as multimodal-trapped (excludes uncarried/tail noise).
+_MIN_MULTIMODAL_MASS = 0.25
+# Minimum discrete Hessian interaction |pair[i, j] - single[i] - single[j]| (nats) connecting active founders
+# in the 0/1-swap-invariant interaction graph for per-component complement search.
+_COMPONENT_INTERACTION_NATS = 0.05
+# Strong-barrier interaction threshold (nats): edges below this cannot trap a multi-nat barrier, so decomposing
+# at both thresholds prevents a weak bridge sample from merging disconnected cliques and hiding a multimodal basin.
+_STRONG_COMPONENT_INTERACTION_NATS = 1.5
+# Maximum ball-recentre core refreshes per site (within SETTING_RECENTRE_BACKSTOP).
+_MAX_CORE_REFRESHES = 2
 
 # Positions in the kernels' settings vector (``settings()``).
 SETTING_EXACT_BITS = 0
@@ -974,27 +1018,63 @@ def _ball_weights(couplings, use, prior, b, core, flips, sizes, base, field, log
     """Log likelihood and log prior of every ball configuration relative to its centre b."""
     n = len(base)
     count = len(sizes)
+    c = len(core)
+    core_sign = np.empty(c, np.float64)
+    signed_prior = np.empty(c, np.float64)
+    for t in range(c):
+        i = core[t]
+        sign = 1.0 - 2.0 * b[i]
+        core_sign[t] = sign
+        signed_prior[t] = sign * prior[i]
     for config in range(count):
         log_likelihood[config] = 0.0
         value = 0.0
         for a in range(sizes[config]):
-            i = core[flips[config, a]]
-            value += (1.0 - 2.0 * b[i]) * prior[i]
+            value += signed_prior[flips[config, a]]
         log_prior[config] = value
+    s_field = np.empty(c, np.float64)
+    s_coup = np.empty((c, c), np.float64)
+    pair_val = np.empty((c, c), np.float64)
     for sample in range(n):
         if not use[sample]:
             continue
         reference = base[sample]
         log_reference = math.log(max(reference, _TINY))
+        for t in range(c):
+            ci = core[t]
+            st = core_sign[t]
+            ft = st * field[sample, ci]
+            s_field[t] = ft
+            s_coup[t, t] = 0.0
+            for u in range(t):
+                cu = core[u]
+                su = core_sign[u]
+                sc_tu = st * su * couplings[sample, ci, cu]
+                sc_ut = st * su * couplings[sample, cu, ci]
+                s_coup[t, u] = sc_tu
+                s_coup[u, t] = sc_ut
+                pair_val[u, t] = (reference + s_field[u]) + ft + sc_tu
+                pair_val[t, u] = (reference + ft) + s_field[u] + sc_ut
         for config in range(1, count):
-            value = reference
-            for a in range(sizes[config]):
-                i = core[flips[config, a]]
-                sign = 1.0 - 2.0 * b[i]
-                value += sign * field[sample, i]
-                for d in range(a):
-                    j = core[flips[config, d]]
-                    value += sign * (1.0 - 2.0 * b[j]) * couplings[sample, i, j]
+            sz = sizes[config]
+            if sz == 0:
+                value = reference
+            elif sz == 1:
+                value = reference + s_field[flips[config, 0]]
+            elif sz == 2:
+                value = pair_val[flips[config, 0], flips[config, 1]]
+            elif sz == 3:
+                t0 = flips[config, 0]
+                t1 = flips[config, 1]
+                t2 = flips[config, 2]
+                value = pair_val[t0, t1] + s_field[t2] + s_coup[t2, t0] + s_coup[t2, t1]
+            else:
+                value = pair_val[flips[config, 0], flips[config, 1]]
+                for a in range(2, sz):
+                    ta = flips[config, a]
+                    value += s_field[ta]
+                    for d in range(a):
+                        value += s_coup[ta, flips[config, d]]
             log_likelihood[config] += math.log(max(value, _TINY)) - log_reference
 
 
@@ -1149,26 +1229,313 @@ def _core_log_prior(rows, core, prior):
 @kernel(
     overloads=(
         (
-            types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.float64, 3, "C", readonly=False),
             types.Array(types.boolean, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
             types.Array(types.float64, 1, "C", readonly=False),
         ),
     ),
     cache=True,
     nogil=True,
 )
-def _compact_core_support(constants, unaries, couplings, use, prior, settings):
+def _active_bits(unaries, couplings, use, prior):
+    """Exact 0/1-swap-invariant mask of bits that enter the prior or at least one used sample's quadratic."""
+    n, m = unaries.shape
+    active = np.zeros(m, np.bool_)
+    for i in range(m):
+        if prior[i] != 0.0:
+            active[i] = True
+    for sample in range(n):
+        if not use[sample]:
+            continue
+        for i in range(m):
+            if active[i]:
+                continue
+            if unaries[sample, i] != 0.0:
+                active[i] = True
+                continue
+            for j in range(m):
+                if couplings[sample, i, j] != 0.0:
+                    active[i] = True
+                    break
+    n_active = 0
+    for i in range(m):
+        if active[i]:
+            n_active += 1
+    return active, n_active
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.float64,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _interaction_components(single, pair, active_bit, threshold):
+    """Connected components of the 0/1-swap-invariant Hessian interaction graph on active founders."""
+    m = len(single)
+    adj = np.zeros((m, m), np.bool_)
+    for i in range(m):
+        if not active_bit[i]:
+            continue
+        for j in range(i + 1, m):
+            if not active_bit[j]:
+                continue
+            if abs(pair[i, j] - single[i] - single[j]) > threshold:
+                adj[i, j] = True
+                adj[j, i] = True
+    comp_id = np.full(m, -1, np.int64)
+    comp_sizes = np.zeros(m, np.int64)
+    queue = np.empty(m, np.int64)
+    n_comps = 0
+    for root in range(m):
+        if not active_bit[root] or comp_id[root] >= 0:
+            continue
+        comp_id[root] = n_comps
+        head = 0
+        tail = 0
+        queue[tail] = root
+        tail += 1
+        while head < tail:
+            u = queue[head]
+            head += 1
+            for v in range(m):
+                if active_bit[v] and comp_id[v] < 0 and adj[u, v]:
+                    comp_id[v] = n_comps
+                    queue[tail] = v
+                    tail += 1
+        comp_sizes[n_comps] = tail
+        n_comps += 1
+    return comp_id, comp_sizes, n_comps
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _component_masks(single, pair, active_bit):
+    """Deduplicated size >= 3 component masks from both weak (0.05) and strong (1.5) Hessian thresholds."""
+    m = len(single)
+    max_masks = 2 * (m // 3)
+    if max_masks < 1:
+        return np.zeros((0, m), np.bool_), np.zeros(0, np.int64), 0
+    masks = np.zeros((max_masks, m), np.bool_)
+    mask_sizes = np.zeros(max_masks, np.int64)
+    n_masks = 0
+    for pass_idx in range(2):
+        threshold = _COMPONENT_INTERACTION_NATS if pass_idx == 0 else _STRONG_COMPONENT_INTERACTION_NATS
+        comp_id, comp_sizes, n_comps = _interaction_components(single, pair, active_bit, threshold)
+        for cid in range(n_comps):
+            sz = comp_sizes[cid]
+            if sz < 3:
+                continue
+            dup = False
+            for prev in range(n_masks):
+                if mask_sizes[prev] != sz:
+                    continue
+                same = True
+                for i in range(m):
+                    if masks[prev, i] != (comp_id[i] == cid):
+                        same = False
+                        break
+                if same:
+                    dup = True
+                    break
+            if not dup:
+                for i in range(m):
+                    masks[n_masks, i] = comp_id[i] == cid
+                mask_sizes[n_masks] = sz
+                n_masks += 1
+    return masks, mask_sizes, n_masks
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.int64, 2, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.int64,
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.float64,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _store_candidate(cand_b, cand_single, cand_vals, n_cands, b_in, single_in, val_in):
+    """Insert a competing optimum into a fixed-cap buffer, replacing the lowest-value entry if full."""
+    cap, m = cand_b.shape
+    if n_cands < cap:
+        slot = n_cands
+        n_cands += 1
+    else:
+        slot = 0
+        worst = cand_vals[0]
+        for idx in range(1, cap):
+            if cand_vals[idx] < worst:
+                worst = cand_vals[idx]
+                slot = idx
+        if val_in <= worst:
+            return n_cands
+    for i in range(m):
+        cand_b[slot, i] = b_in[i]
+        cand_single[slot, i] = single_in[i]
+    cand_vals[slot] = val_in
+    return n_cands
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.boolean,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _build_active_core(single, pair, active_bit, settings, factorize_inactive):
+    """Ordered indices of uncertain founders (excluding zero-evidence bits when ``factorize_inactive`` is True)."""
+    m = len(single)
+    uncertain = _locally_uncertain(single, pair, settings)
+    c = 0
+    for i in range(m):
+        if uncertain[i] and (active_bit[i] or not factorize_inactive):
+            c += 1
+    core = np.empty(c, np.int64)
+    pos = 0
+    for i in range(m):
+        if uncertain[i] and (active_bit[i] or not factorize_inactive):
+            core[pos] = i
+            pos += 1
+    return core
+
+
+@kernel(
+    overloads=tuple(
+        (
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.float64,
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=mass_ro),
+            types.Array(types.int64, 2, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.int64,
+            types.int64,
+            types.int64,
+            types.Array(types.float64, 1, "C", readonly=False),
+        )
+        for mass_ro in (False, True)
+    ),
+    cache=True,
+    nogil=True,
+)
+def _detect_multimodal(
+    b,
+    single,
+    value,
+    core,
+    active_bit,
+    carrier_mass,
+    cand_b,
+    cand_single,
+    cand_vals,
+    n_cands,
+    method,
+    radius,
+    settings,
+):
+    """Flag barrier-trapped carried multimodal basins that are not covered by the enumerated support."""
+    m = len(b)
+    in_core = np.zeros(m, np.bool_)
+    for t in range(len(core)):
+        in_core[core[t]] = True
+    multimodal_bits = np.zeros(m, np.bool_)
+    req_mask = np.zeros(m, np.bool_)
+    improvement = settings[SETTING_IMPROVEMENT]
+    mm_nats = settings[SETTING_MULTIMODAL_NATS]
+    flagged = False
+    for idx in range(n_cands):
+        if cand_vals[idx] < value - mm_nats:
+            continue
+        n_carried_bar = 0
+        d_req = 0
+        req_outside_core = False
+        for i in range(m):
+            if cand_b[idx, i] != b[i] and active_bit[i]:
+                bar_b = single[i] < -improvement
+                bar_c = cand_single[idx, i] < -improvement
+                if bar_b and bar_c and carrier_mass[i] >= _MIN_MULTIMODAL_MASS:
+                    n_carried_bar += 1
+                if bar_b or bar_c:
+                    req_mask[i] = True
+                    d_req += 1
+                    if not in_core[i]:
+                        req_outside_core = True
+                else:
+                    req_mask[i] = False
+            else:
+                req_mask[i] = False
+        if n_carried_bar > 0 and (req_outside_core or (method == METHOD_CORE_BALL and d_req > radius)):
+            flagged = True
+            for i in range(m):
+                if req_mask[i]:
+                    multimodal_bits[i] = True
+    return flagged, multimodal_bits
+
+
+@kernel(
+    overloads=tuple(
+        (
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=mass_ro),
+            types.Array(types.float64, 1, "C", readonly=False),
+            fac_t,
+        )
+        for mass_ro in (False, True)
+        for fac_t in (types.boolean, types.Omitted(True))
+    ),
+    cache=True,
+    nogil=True,
+)
+def _compact_core_support(constants, unaries, couplings, use, prior, carrier_mass, settings, factorize_inactive=True):
     """Uncertain-core support of p(b) ~ exp(prior . b) prod_n Q_n(b) for m > MAX_EXACT_BITS.
 
     The cube returns dense rows; the ball returns only sparse flips and sizes.
     The unused representation is empty. Both return absolute log likelihoods,
-    core log priors and base/field at b. INFO_MULTIMODAL forbids a site release.
+    core log priors, base/field at b, diagnostics, active-bit mask, and multimodal-bit mask.
+    INFO_MULTIMODAL forbids a site release.
     """
     n, m = unaries.shape
     info: np.ndarray = np.zeros(INFO_FIELDS, np.int64)
+    improvement = settings[SETTING_IMPROVEMENT]
+    # Step A: exact 0/1-equivariant zero-evidence bit factorization.
+    active_bit, n_active = _active_bits(unaries, couplings, use, prior)
     total, converged, _ = _loopy_bp(constants, unaries, couplings, use, prior, settings)
     if not converged:
         info[INFO_BP_NONCONVERGED] = 1
@@ -1189,56 +1556,160 @@ def _compact_core_support(constants, unaries, couplings, use, prior, settings):
     info[INFO_ASCENT_STEPS] = steps + steps_o
     if backstop or backstop_o:
         info[INFO_ASCENT_BACKSTOP] = 1
-    if value_o > value + settings[SETTING_IMPROVEMENT]:
+    if value_o > value + improvement:
         # The complement start's optimum replaces the BP start's only when better by more than
         # the improvement quantum (equal optima by symmetry keep the BP start's).
         b, other = other, b
         base = base_o
         field = field_o
-        single = single_o
+        single, single_o = single_o, single
         pair = pair_o
         value, value_o = value_o, value
         info[INFO_COMPLEMENT_MODE] = 1
-    if value_o >= value - settings[SETTING_MULTIMODAL_NATS]:
-        for i in range(m):
-            if other[i] != b[i]:
-                # Two comparable basins no single or pair flip connects.
-                info[INFO_MULTIMODAL] = 1
-                break
-    uncertain = _locally_uncertain(single, pair, settings)
-    c = 0
+    # Step B: per-component / clique complement search on the 0/1-swap-invariant interaction graph
+    # at both weak (0.05 nats) and strong (1.5 nats) Hessian interaction thresholds.
+    cap = 4 * (m // 3) + _MAX_CORE_REFRESHES + 4
+    cand_b = np.empty((cap, m), np.int64)
+    cand_single = np.empty((cap, m), np.float64)
+    cand_vals = np.empty(cap, np.float64)
     for i in range(m):
-        if uncertain[i]:
-            c += 1
-    core = np.empty(c, np.int64)
-    position = 0
-    for i in range(m):
-        if uncertain[i]:
-            core[position] = i
-            position += 1
-    info[INFO_CORE] = c
+        cand_b[0, i] = other[i]
+        cand_single[0, i] = single_o[i]
+    cand_vals[0] = value_o
+    n_cands = np.int64(1)
+    fac = np.bool_(factorize_inactive)
+    rebuilt = False
+    while True:
+        masks, mask_sizes, n_masks = _component_masks(single, pair, active_bit)
+        any_upgraded = False
+        for mid in range(n_masks):
+            sz = mask_sizes[mid]
+            cand_start = b.copy()
+            for i in range(m):
+                if masks[mid, i]:
+                    cand_start[i] = 1 - b[i]
+            if sz == n_active:
+                matches_other = True
+                for i in range(m):
+                    if active_bit[i] and cand_start[i] != cand_b[0, i]:
+                        matches_other = False
+                        break
+                if matches_other:
+                    continue
+            cand, base_c, field_c, single_c, pair_c, val_c, steps_c, backstop_c = _ascended(
+                constants, unaries, couplings, use, prior, cand_start, settings
+            )
+            info[INFO_ASCENT_STEPS] += steps_c
+            if backstop_c:
+                info[INFO_ASCENT_BACKSTOP] = 1
+            if val_c > value + improvement:
+                n_cands = _store_candidate(cand_b, cand_single, cand_vals, n_cands, b, single, value)
+                b = cand
+                base = base_c
+                field = field_c
+                single = single_c
+                pair = pair_c
+                value = val_c
+                any_upgraded = True
+            else:
+                n_cands = _store_candidate(cand_b, cand_single, cand_vals, n_cands, cand, single_c, val_c)
+        if any_upgraded and not rebuilt:
+            rebuilt = True
+        else:
+            break
+    # Step C: core enumeration with ball-recentre core refresh (capped at _MAX_CORE_REFRESHES).
+    core = _build_active_core(single, pair, active_bit, settings, fac)
+    exact_bits = int(settings[SETTING_EXACT_BITS])
+    recentre_limit = int(settings[SETTING_RECENTRE_BACKSTOP])
+    total_recentres = 0
+    refreshes = 0
     rows = np.empty((0, 0), np.int8)
     flips = np.empty((0, 0), np.int8)
     sizes = np.empty(0, np.int8)
-    if c <= settings[SETTING_EXACT_BITS]:
-        info[INFO_METHOD] = METHOD_CORE_CUBE
-        log_likelihood = _core_cube(constants, unaries, couplings, use, b, core)
-        count = len(log_likelihood)
-        rows = np.empty((count, c), np.int8)
-        for code in range(count):
-            for t in range(c):
-                rows[code, t] = (code >> t) & 1
-        log_prior = _core_log_prior(rows, core, prior)
-    else:
+    log_likelihood = np.empty(0, np.float64)
+    log_prior = np.empty(0, np.float64)
+    while True:
+        c = len(core)
+        info[INFO_CORE] = c
+        rows = np.empty((0, 0), np.int8)
+        flips = np.empty((0, 0), np.int8)
+        sizes = np.empty(0, np.int8)
+        if c <= exact_bits:
+            info[INFO_METHOD] = METHOD_CORE_CUBE
+            info[INFO_RADIUS] = 0
+            log_likelihood = _core_cube(constants, unaries, couplings, use, b, core)
+            count = len(log_likelihood)
+            rows = np.empty((count, c), np.int8)
+            for code in range(count):
+                for t in range(c):
+                    rows[code, t] = (code >> t) & 1
+            log_prior = _core_log_prior(rows, core, prior)
+            break
         info[INFO_METHOD] = METHOD_CORE_BALL
+        if total_recentres > 0:
+            ball_settings = settings.copy()
+            remaining = recentre_limit - total_recentres
+            ball_settings[SETTING_RECENTRE_BACKSTOP] = float(remaining if remaining > 0 else 0)
+        else:
+            ball_settings = settings
+        b_before = b.copy()
+        single_before = single.copy()
+        value_before = value
         radius, flips, sizes, log_likelihood, log_prior, recentres, hit = _core_ball(
-            constants, unaries, couplings, use, prior, b, core, base, field, settings
+            constants, unaries, couplings, use, prior, b, core, base, field, ball_settings
         )
         info[INFO_RADIUS] = radius
-        info[INFO_RECENTRES] = recentres
+        total_recentres += recentres
+        info[INFO_RECENTRES] = total_recentres
+        if recentres > 0:
+            n_cands = _store_candidate(cand_b, cand_single, cand_vals, n_cands, b_before, single_before, value_before)
         if hit:
             info[INFO_RECENTRE_BACKSTOP] = 1
-    return b, core, rows, flips, sizes, log_likelihood, log_prior, base, field, info
+            if recentres > 0:
+                _flip_gains(couplings, use, prior, b, base, field, single, pair)
+                value = _log_posterior(base, use, prior, b)
+            break
+        if recentres == 0:
+            break
+        if refreshes >= _MAX_CORE_REFRESHES:
+            _flip_gains(couplings, use, prior, b, base, field, single, pair)
+            value = _log_posterior(base, use, prior, b)
+            break
+        steps_r, backstop_r = _ascend(constants, unaries, couplings, use, prior, b, base, field, single, pair, settings)
+        info[INFO_ASCENT_STEPS] += steps_r
+        if backstop_r:
+            info[INFO_ASCENT_BACKSTOP] = 1
+        value = _log_posterior(base, use, prior, b)
+        new_core = _build_active_core(single, pair, active_bit, settings, fac)
+        core_changed = len(new_core) != c
+        if not core_changed:
+            for t in range(c):
+                if new_core[t] != core[t]:
+                    core_changed = True
+                    break
+        if not core_changed and steps_r == 0:
+            break
+        core = new_core
+        refreshes += 1
+    # Step D: carrier-mass + barrier multimodal test against the final mode and support.
+    flagged, multimodal_bits = _detect_multimodal(
+        b,
+        single,
+        value,
+        core,
+        active_bit,
+        carrier_mass,
+        cand_b,
+        cand_single,
+        cand_vals,
+        n_cands,
+        info[INFO_METHOD],
+        info[INFO_RADIUS],
+        settings,
+    )
+    if flagged:
+        info[INFO_MULTIMODAL] = 1
+    return b, core, rows, flips, sizes, log_likelihood, log_prior, base, field, info, active_bit, multimodal_bits
 
 
 @kernel(
@@ -1345,6 +1816,1034 @@ def _ball_marginals(b, core, flips, sizes, radius, log_likelihood, log_prior):
     return q, shell, boundary, probability
 
 
+@kernel(overloads=((types.float64,),), cache=True, inline="always", nogil=True)
+def _log_sigmoid(x):
+    if x >= 0.0:
+        return -math.log1p(math.exp(-x))
+    return x - math.log1p(math.exp(x))
+
+
+@kernel(overloads=((types.float64, types.float64),), cache=True, inline="always", nogil=True)
+def _lse2(a, b):
+    if a == -np.inf:
+        return b
+    if b == -np.inf:
+        return a
+    if a >= b:
+        return a + math.log1p(math.exp(b - a))
+    return b + math.log1p(math.exp(a - b))
+
+
+@kernel(overloads=((types.float64, types.float64, types.float64),), cache=True, inline="always", nogil=True)
+def _lse_acc(m, s, term):
+    if term == -np.inf:
+        return m, s
+    if m == -np.inf:
+        return term, 1.0
+    if term > m:
+        return term, s * math.exp(m - term) + 1.0
+    return m, s + math.exp(term - m)
+
+
+@kernel(
+    overloads=(
+        (
+            types.float64,
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _eval_positive(c0_s, u_s, p_s, b):
+    """Exact non-negative sum Q_s(b) = c0 + sum_i U[i, b_i] + sum_{i<j} P[i, j, b_i + b_j] (zero subtraction)."""
+    m = len(b)
+    val = c0_s
+    for i in range(m):
+        bi = b[i]
+        val += u_s[i, bi]
+        for j in range(i + 1, m):
+            val += p_s[i, j, bi + b[j]]
+    return val
+
+
+@kernel(
+    overloads=(
+        (
+            types.float64,
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.int64,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _log_q_bp_pair_safe(log_c0, log_u0, log_u1, log_eu, log_p_terms, log_ep, log_p, log_q, bit_i):
+    """Exact log-space (log E[Q_s | b_i = 0], log E[Q_s | b_i = 1]) in one shared (j, k) != i pass,
+    floored at _LOG_TINY (zero cancellation/underflow)."""
+    m = len(log_p)
+    m_base = -np.inf
+    s_base = 0.0
+    if log_c0 > -np.inf:
+        m_base, s_base = _lse_acc(m_base, s_base, log_c0)
+    for j in range(m):
+        if j != bit_i and log_eu[j] > -np.inf:
+            m_base, s_base = _lse_acc(m_base, s_base, log_eu[j])
+    for j in range(m):
+        if j == bit_i:
+            continue
+        for k in range(j + 1, m):
+            if k == bit_i:
+                continue
+            if log_ep[j, k] > -np.inf:
+                m_base, s_base = _lse_acc(m_base, s_base, log_ep[j, k])
+    m0, s0 = m_base, s_base
+    m1, s1 = m_base, s_base
+    if log_u0[bit_i] > -np.inf:
+        m0, s0 = _lse_acc(m0, s0, log_u0[bit_i])
+    if log_u1[bit_i] > -np.inf:
+        m1, s1 = _lse_acc(m1, s1, log_u1[bit_i])
+    for j in range(m):
+        if j == bit_i:
+            continue
+        lo = bit_i if bit_i < j else j
+        hi = j if bit_i < j else bit_i
+        lp0 = log_p_terms[lo, hi, 0]
+        lp1 = log_p_terms[lo, hi, 1]
+        lp2 = log_p_terms[lo, hi, 2]
+        if lp0 > -np.inf:
+            m0, s0 = _lse_acc(m0, s0, log_q[j] + lp0)
+        if lp1 > -np.inf:
+            m0, s0 = _lse_acc(m0, s0, log_p[j] + lp1)
+            m1, s1 = _lse_acc(m1, s1, log_q[j] + lp1)
+        if lp2 > -np.inf:
+            m1, s1 = _lse_acc(m1, s1, log_p[j] + lp2)
+    if s0 <= 0.0:
+        log_abs = _LOG_TINY
+    else:
+        v0 = m0 + math.log(s0)
+        log_abs = v0 if v0 > _LOG_TINY else _LOG_TINY
+    if s1 <= 0.0:
+        log_pres = _LOG_TINY
+    else:
+        v1 = m1 + math.log(s1)
+        log_pres = v1 if v1 > _LOG_TINY else _LOG_TINY
+    return log_abs, log_pres
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 2, "A", readonly=False),
+            types.Array(types.boolean, 1, "A", readonly=False),
+        ),
+        (
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _feedback_needs_guard(gl, observed):
+    """True iff any observed informative sample has min(e) < POLYNOMIAL_CANCELLATION * max(e)."""
+    e = np.empty(3)
+    for sample in range(len(observed)):
+        if not observed[sample]:
+            continue
+        if not _feedback_evidence(gl[sample], e):
+            continue
+        lo = e[0]
+        if e[1] < lo:
+            lo = e[1]
+        if e[2] < lo:
+            lo = e[2]
+        hi = e[0]
+        if e[1] > hi:
+            hi = e[1]
+        if e[2] > hi:
+            hi = e[2]
+        if lo < POLYNOMIAL_CANCELLATION * hi:
+            return True
+    return False
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _completion_needs_guard(evidence, use):
+    """True iff any used completion sample has min(e) < POLYNOMIAL_CANCELLATION * max(e)."""
+    for sample in range(len(use)):
+        if not use[sample]:
+            continue
+        e0 = evidence[sample, 0]
+        e1 = evidence[sample, 1]
+        e2 = evidence[sample, 2]
+        lo = e0
+        if e1 < lo:
+            lo = e1
+        if e2 < lo:
+            lo = e2
+        hi = e0
+        if e1 > hi:
+            hi = e1
+        if e2 > hi:
+            hi = e2
+        if lo < POLYNOMIAL_CANCELLATION * hi:
+            return True
+    return False
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 2, "A", readonly=False),
+            types.Array(types.boolean, 1, "A", readonly=False),
+            types.Array(types.float64, 3, "A", readonly=False),
+            types.Array(types.float64, 2, "A", readonly=False),
+        ),
+        (
+            types.Array(types.float64, 2, "A", readonly=False),
+            types.Array(types.boolean, 1, "A", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 2, "A", readonly=False),
+        ),
+        (
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _feedback_positive_terms(gl, observed, weights, cohort):
+    """Build exact non-negative (c0, u_pos, p_pos, scales) for site_release_marginals (zero subtraction)."""
+    n, s, _ = weights.shape
+    k = s - 1
+    c0 = np.zeros(n)
+    u_pos = np.zeros((n, k, 2))
+    p_pos = np.zeros((n, k, k, 3))
+    scales = np.zeros(n)
+    e = np.empty(3)
+    for sample in range(n):
+        if not observed[sample]:
+            continue
+        if not _feedback_evidence(gl[sample], e):
+            continue
+        w = weights[sample]
+        hi = e[0]
+        if e[1] > hi:
+            hi = e[1]
+        if e[2] > hi:
+            hi = e[2]
+        w_sum = 0.0
+        for i in range(s):
+            for j in range(s):
+                w_sum += w[i, j]
+        scales[sample] = hi * w_sum
+        q0 = cohort[sample, 0]
+        q2 = cohort[sample, 1]
+        q1 = max(0.0, 1.0 - q0 - q2)
+        q_bg = q2 + 0.5 * q1
+        c0[sample] = w[k, k] * (q0 * e[0] + q1 * e[1] + q2 * e[2])
+        f0 = (1.0 - q_bg) * e[0] + q_bg * e[1]
+        f1 = (1.0 - q_bg) * e[1] + q_bg * e[2]
+        for i in range(k):
+            mass_bg = w[i, k] + w[k, i]
+            u_pos[sample, i, 0] += mass_bg * f0 + w[i, i] * e[0]
+            u_pos[sample, i, 1] += mass_bg * f1 + w[i, i] * e[2]
+            for j in range(i + 1, k):
+                mass = w[i, j] + w[j, i]
+                p_pos[sample, i, j, 0] = mass * e[0]
+                p_pos[sample, i, j, 1] = mass * e[1]
+                p_pos[sample, i, j, 2] = mass * e[2]
+    return c0, u_pos, p_pos, scales
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.int64, 2, "C", readonly=False),
+            types.Array(types.int8, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _completion_positive_terms(evidence, use, weights, pairs, fixed, unknown):
+    """Build exact non-negative (c0, u_pos, p_pos, scales) for completion_site (zero subtraction)."""
+    n = len(evidence)
+    bits = len(unknown)
+    bit_index = unknown_bit_index(len(fixed), unknown)
+    c0 = np.zeros(n)
+    u_pos = np.zeros((n, bits, 2))
+    p_pos = np.zeros((n, bits, bits, 3))
+    scales = np.zeros(n)
+    for sample in range(n):
+        if not use[sample]:
+            continue
+        e0 = evidence[sample, 0]
+        e1 = evidence[sample, 1]
+        e2 = evidence[sample, 2]
+        hi = e0
+        if e1 > hi:
+            hi = e1
+        if e2 > hi:
+            hi = e2
+        w_sum = 0.0
+        for state in range(len(pairs)):
+            mass = weights[sample, state]
+            w_sum += mass
+            first, second = pairs[state]
+            a = bit_index[first]
+            b_idx = bit_index[second]
+            if first == second:
+                if a >= 0:
+                    u_pos[sample, a, 0] += mass * e0
+                    u_pos[sample, a, 1] += mass * e2
+                else:
+                    c0[sample] += mass * (e2 if fixed[first] else e0)
+            elif a >= 0 and b_idx >= 0:
+                lo = a if a < b_idx else b_idx
+                hi_i = b_idx if a < b_idx else a
+                p_pos[sample, lo, hi_i, 0] += mass * e0
+                p_pos[sample, lo, hi_i, 1] += mass * e1
+                p_pos[sample, lo, hi_i, 2] += mass * e2
+            elif a >= 0:
+                fb = fixed[second]
+                u_pos[sample, a, 0] += mass * (e1 if fb else e0)
+                u_pos[sample, a, 1] += mass * (e2 if fb else e1)
+            elif b_idx >= 0:
+                fa = fixed[first]
+                u_pos[sample, b_idx, 0] += mass * (e1 if fa else e0)
+                u_pos[sample, b_idx, 1] += mass * (e2 if fa else e1)
+            else:
+                d = fixed[first] + fixed[second]
+                c0[sample] += mass * (e2 if d == 2 else (e1 if d == 1 else e0))
+        scales[sample] = hi * w_sum
+    return c0, u_pos, p_pos, scales
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 4, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _loopy_bp_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, settings):
+    """Damped loopy BP with exact log-space fallback whenever polynomial terms risk cancellation."""
+    n, m = unaries.shape
+    damping = settings[SETTING_BP_DAMPING]
+    tolerance = settings[SETTING_BP_TOLERANCE]
+    message = np.zeros((n, m))
+    total = prior.copy()
+    belief = np.empty(m)
+    field = np.empty(m)
+    log_p = np.empty(m)
+    log_q = np.empty(m)
+    log_u0 = np.empty(m)
+    log_u1 = np.empty(m)
+    log_eu = np.empty(m)
+    log_p_terms = np.empty((m, m, 3))
+    log_ep = np.empty((m, m))
+    converged = False
+    iterations = 0
+    for iteration in range(int(settings[SETTING_BP_ITERATIONS])):
+        iterations = iteration + 1
+        largest = 0.0
+        updated = prior.copy()
+        for sample in range(n):
+            if not use[sample]:
+                continue
+            for j in range(m):
+                belief[j] = _logistic(total[j] - message[sample, j])
+            linear = 0.0
+            for j in range(m):
+                linear += unaries[sample, j] * belief[j]
+            pairwise = 0.0
+            for j in range(m):
+                acc = 0.0
+                for other in range(m):
+                    if other != j:
+                        acc += couplings[sample, j, other] * belief[other]
+                field[j] = acc
+                pairwise += 0.5 * acc * belief[j]
+            guard = POLYNOMIAL_CANCELLATION * scales[sample]
+            have_logs = False
+            log_c0 = -np.inf
+            for i in range(m):
+                absent = constants[sample] + linear - unaries[sample, i] * belief[i] + (pairwise - belief[i] * field[i])
+                present = absent + unaries[sample, i] + field[i]
+                if absent < guard or present < guard:
+                    if not have_logs:
+                        c0_s = c0[sample]
+                        log_c0 = math.log(c0_s) if c0_s > 0.0 else -np.inf
+                        for j in range(m):
+                            xj = total[j] - message[sample, j]
+                            lpj = _log_sigmoid(xj)
+                            lqj = _log_sigmoid(-xj)
+                            log_p[j] = lpj
+                            log_q[j] = lqj
+                            u0 = u_pos[sample, j, 0]
+                            u1 = u_pos[sample, j, 1]
+                            lu0 = math.log(u0) if u0 > 0.0 else -np.inf
+                            lu1 = math.log(u1) if u1 > 0.0 else -np.inf
+                            log_u0[j] = lu0
+                            log_u1[j] = lu1
+                            t0 = lqj + lu0 if lu0 > -np.inf else -np.inf
+                            t1 = lpj + lu1 if lu1 > -np.inf else -np.inf
+                            log_eu[j] = _lse2(t0, t1)
+                        for j in range(m):
+                            lpj = log_p[j]
+                            lqj = log_q[j]
+                            for k in range(j + 1, m):
+                                lpk = log_p[k]
+                                lqk = log_q[k]
+                                p0 = p_pos[sample, j, k, 0]
+                                p1 = p_pos[sample, j, k, 1]
+                                p2 = p_pos[sample, j, k, 2]
+                                lp0 = math.log(p0) if p0 > 0.0 else -np.inf
+                                lp1 = math.log(p1) if p1 > 0.0 else -np.inf
+                                lp2 = math.log(p2) if p2 > 0.0 else -np.inf
+                                log_p_terms[j, k, 0] = lp0
+                                log_p_terms[j, k, 1] = lp1
+                                log_p_terms[j, k, 2] = lp2
+                                acc_ep = lqj + lqk + lp0 if lp0 > -np.inf else -np.inf
+                                if lp1 > -np.inf:
+                                    acc_ep = _lse2(acc_ep, _lse2(lqj + lpk, lpj + lqk) + lp1)
+                                if lp2 > -np.inf:
+                                    acc_ep = _lse2(acc_ep, lpj + lpk + lp2)
+                                log_ep[j, k] = acc_ep
+                        have_logs = True
+                    log_abs, log_pres = _log_q_bp_pair_safe(
+                        log_c0, log_u0, log_u1, log_eu, log_p_terms, log_ep, log_p, log_q, i
+                    )
+                    value = log_pres - log_abs
+                else:
+                    value = math.log(max(present, _TINY)) - math.log(max(absent, _TINY))
+                value = damping * message[sample, i] + (1.0 - damping) * value
+                change = abs(value - message[sample, i])
+                if change > largest:
+                    largest = change
+                message[sample, i] = value
+                updated[i] += value
+        total = updated
+        if largest < tolerance:
+            converged = True
+            break
+    return total, converged, iterations
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 4, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _local_fields_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, b, base, field):
+    """Exact local fields and cancellation-guarded base[n] = Q_n(b)."""
+    n, m = unaries.shape
+    for sample in range(n):
+        if not use[sample]:
+            continue
+        value = constants[sample]
+        for i in range(m):
+            acc = unaries[sample, i]
+            for j in range(m):
+                if j != i and b[j]:
+                    acc += couplings[sample, i, j]
+            field[sample, i] = acc
+            if b[i]:
+                value += unaries[sample, i]
+                for j in range(i + 1, m):
+                    if b[j]:
+                        value += couplings[sample, i, j]
+        if value < POLYNOMIAL_CANCELLATION * scales[sample]:
+            value = _eval_positive(c0[sample], u_pos[sample], p_pos[sample], b)
+        base[sample] = value
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 4, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _flip_gains_guarded(couplings, c0, u_pos, p_pos, scales, use, prior, b, base, field, single, pair):
+    """Cancellation-guarded single- and pair-flip log-posterior gains at b."""
+    n, m = field.shape
+    for i in range(m):
+        sign = 1.0 - 2.0 * b[i]
+        single[i] = sign * prior[i]
+        for j in range(i + 1, m):
+            pair[i, j] = sign * prior[i] + (1.0 - 2.0 * b[j]) * prior[j]
+    for sample in range(n):
+        if not use[sample]:
+            continue
+        reference = base[sample]
+        log_reference = math.log(max(reference, _TINY))
+        guard = POLYNOMIAL_CANCELLATION * scales[sample]
+        for i in range(m):
+            sign = 1.0 - 2.0 * b[i]
+            raw_flipped = reference + sign * field[sample, i]
+            if raw_flipped < guard:
+                b[i] = 1 - b[i]
+                flipped = _eval_positive(c0[sample], u_pos[sample], p_pos[sample], b)
+                b[i] = 1 - b[i]
+            else:
+                flipped = raw_flipped
+            single[i] += math.log(max(flipped, _TINY)) - log_reference
+            for j in range(i + 1, m):
+                other = 1.0 - 2.0 * b[j]
+                value = raw_flipped + other * field[sample, j] + sign * other * couplings[sample, i, j]
+                if value < guard:
+                    b[i] = 1 - b[i]
+                    b[j] = 1 - b[j]
+                    value = _eval_positive(c0[sample], u_pos[sample], p_pos[sample], b)
+                    b[j] = 1 - b[j]
+                    b[i] = 1 - b[i]
+                pair[i, j] += math.log(max(value, _TINY)) - log_reference
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 4, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _ascended_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, start, settings):
+    """Steepest single/pair-flip ascent from ``start`` with exact non-negative cancellation guard."""
+    n, m = unaries.shape
+    b = start.copy()
+    base = np.zeros(n)
+    field = np.zeros((n, m))
+    single = np.empty(m)
+    pair = np.zeros((m, m))
+    limit = int(settings[SETTING_ASCENT_BACKSTOP])
+    improvement = settings[SETTING_IMPROVEMENT]
+    reverse = settings[SETTING_REVERSE] > 0.5
+    steps = 0
+    backstop = False
+    while True:
+        _local_fields_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, b, base, field)
+        _flip_gains_guarded(couplings, c0, u_pos, p_pos, scales, use, prior, b, base, field, single, pair)
+        largest = -np.inf
+        for i in range(m):
+            if single[i] > largest:
+                largest = single[i]
+        for i in range(m):
+            for j in range(i + 1, m):
+                if pair[i, j] > largest:
+                    largest = pair[i, j]
+        first = -1
+        second = -1
+        if largest > improvement:
+            cut = largest - improvement
+            for t in range(m):
+                i = m - 1 - t if reverse else t
+                if single[i] >= cut:
+                    first = i
+                    break
+            if first < 0:
+                for t in range(m):
+                    i = m - 1 - t if reverse else t
+                    for u in range(m):
+                        j = m - 1 - u if reverse else u
+                        if j > i and first < 0 and pair[i, j] >= cut:
+                            first = i
+                            second = j
+        if first < 0:
+            break
+        if steps >= limit:
+            backstop = True
+            break
+        b[first] = 1 - b[first]
+        if second >= 0:
+            b[second] = 1 - b[second]
+        steps += 1
+    return b, base, field, single, pair, _log_posterior(base, use, prior, b), steps, backstop
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 4, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _core_cube_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, b, core):
+    """Cancellation-guarded log likelihood of every core assignment, non-core bits fixed at b."""
+    n, m = unaries.shape
+    c = len(core)
+    count = 1 << c
+    inside = np.zeros(m, np.bool_)
+    for t in range(c):
+        inside[core[t]] = True
+    log_likelihood = np.zeros(count)
+    unary = np.empty(c)
+    coupling = np.zeros((c, c))
+    b_tmp = b.copy()
+    for sample in range(n):
+        if not use[sample]:
+            continue
+        constant = constants[sample]
+        for i in range(m):
+            if not inside[i] and b[i]:
+                constant += unaries[sample, i]
+                for j in range(i + 1, m):
+                    if not inside[j] and b[j]:
+                        constant += couplings[sample, i, j]
+        for t in range(c):
+            i = core[t]
+            acc = unaries[sample, i]
+            for j in range(m):
+                if not inside[j] and b[j]:
+                    acc += couplings[sample, i, j]
+            unary[t] = acc
+            for u in range(t + 1, c):
+                value = couplings[sample, i, core[u]]
+                coupling[t, u] = value
+                coupling[u, t] = value
+        values = quadratic_values(constant, unary, coupling)
+        guard = POLYNOMIAL_CANCELLATION * scales[sample]
+        for code in range(count):
+            val = values[code]
+            if val < guard:
+                for t in range(c):
+                    b_tmp[core[t]] = (code >> t) & 1
+                val = _eval_positive(c0[sample], u_pos[sample], p_pos[sample], b_tmp)
+            log_likelihood[code] += math.log(max(val, _TINY))
+        for t in range(c):
+            b_tmp[core[t]] = b[core[t]]
+    return log_likelihood
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 4, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _core_ball_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, b, core, base, field, settings):
+    """Recentred sparse Hamming ball with exact non-negative cancellation guard."""
+    radius = ball_radius(len(core), settings)
+    limit = int(settings[SETTING_RECENTRE_BACKSTOP])
+    flips, sizes = _ball_flips(len(core), radius)
+    count = len(sizes)
+    n = len(base)
+    log_likelihood = np.empty(count)
+    log_prior = np.empty(count)
+    recentres = 0
+    backstop = False
+    improvement = settings[SETTING_IMPROVEMENT]
+    c = len(core)
+    core_sign = np.empty(c, np.float64)
+    signed_prior = np.empty(c, np.float64)
+    s_field = np.empty(c, np.float64)
+    s_coup = np.empty((c, c), np.float64)
+    pair_val = np.empty((c, c), np.float64)
+    while True:
+        for t in range(c):
+            i = core[t]
+            sign = 1.0 - 2.0 * b[i]
+            core_sign[t] = sign
+            signed_prior[t] = sign * prior[i]
+        for config in range(count):
+            log_likelihood[config] = 0.0
+            pval = 0.0
+            for a in range(sizes[config]):
+                pval += signed_prior[flips[config, a]]
+            log_prior[config] = pval
+        for sample in range(n):
+            if not use[sample]:
+                continue
+            reference = base[sample]
+            log_reference = math.log(max(reference, _TINY))
+            guard = POLYNOMIAL_CANCELLATION * scales[sample]
+            for t in range(c):
+                ci = core[t]
+                st = core_sign[t]
+                ft = st * field[sample, ci]
+                s_field[t] = ft
+                s_coup[t, t] = 0.0
+                for u in range(t):
+                    cu = core[u]
+                    su = core_sign[u]
+                    sc_tu = st * su * couplings[sample, ci, cu]
+                    sc_ut = st * su * couplings[sample, cu, ci]
+                    s_coup[t, u] = sc_tu
+                    s_coup[u, t] = sc_ut
+                    pair_val[u, t] = (reference + s_field[u]) + ft + sc_tu
+                    pair_val[t, u] = (reference + ft) + s_field[u] + sc_ut
+            for config in range(1, count):
+                sz = sizes[config]
+                if sz == 0:
+                    value = reference
+                elif sz == 1:
+                    value = reference + s_field[flips[config, 0]]
+                elif sz == 2:
+                    value = pair_val[flips[config, 0], flips[config, 1]]
+                elif sz == 3:
+                    t0 = flips[config, 0]
+                    t1 = flips[config, 1]
+                    t2 = flips[config, 2]
+                    value = pair_val[t0, t1] + s_field[t2] + s_coup[t2, t0] + s_coup[t2, t1]
+                else:
+                    value = pair_val[flips[config, 0], flips[config, 1]]
+                    for a in range(2, sz):
+                        ta = flips[config, a]
+                        value += s_field[ta]
+                        for d in range(a):
+                            value += s_coup[ta, flips[config, d]]
+                if value < guard:
+                    for a in range(sz):
+                        i = core[flips[config, a]]
+                        b[i] = 1 - b[i]
+                    value = _eval_positive(c0[sample], u_pos[sample], p_pos[sample], b)
+                    for a in range(sz):
+                        i = core[flips[config, a]]
+                        b[i] = 1 - b[i]
+                log_likelihood[config] += math.log(max(value, _TINY)) - log_reference
+        largest = 0.0
+        for config in range(1, count):
+            val = log_likelihood[config] + log_prior[config]
+            if val > largest:
+                largest = val
+        best = 0
+        if largest > improvement:
+            for config in range(1, count):
+                if log_likelihood[config] + log_prior[config] >= largest - improvement:
+                    best = config
+                    break
+            if settings[SETTING_REVERSE] > 0.5:
+                for config in range(best + 1, count):
+                    if sizes[config] != sizes[best]:
+                        break
+                    if log_likelihood[config] + log_prior[config] >= largest - improvement:
+                        best = config
+        if best == 0:
+            break
+        if recentres >= limit:
+            backstop = True
+            break
+        for a in range(sizes[best]):
+            i = core[flips[best, a]]
+            b[i] = 1 - b[i]
+        recentres += 1
+        _local_fields_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, b, base, field)
+    centre = 0.0
+    for sample in range(n):
+        if use[sample]:
+            centre += math.log(max(base[sample], _TINY))
+    for config in range(count):
+        log_likelihood[config] += centre
+    log_prior = _ball_log_prior(b, core, flips, sizes, prior)
+    return radius, flips, sizes, log_likelihood, log_prior, recentres, backstop
+
+
+@kernel(
+    overloads=tuple(
+        (
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 4, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=mass_ro),
+            types.Array(types.float64, 1, "C", readonly=False),
+            fac_t,
+        )
+        for mass_ro in (False, True)
+        for fac_t in (types.boolean, types.Omitted(True))
+    ),
+    cache=True,
+    nogil=True,
+)
+def _compact_core_support_guarded(
+    constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, carrier_mass, settings, factorize_inactive=True
+):
+    """Cancellation-guarded uncertain-core support used when any sample has min(e) < POLYNOMIAL_CANCELLATION * max(e)."""
+    n, m = unaries.shape
+    info: np.ndarray = np.zeros(INFO_FIELDS, np.int64)
+    improvement = settings[SETTING_IMPROVEMENT]
+    # Step A: exact 0/1-equivariant zero-evidence bit factorization.
+    active_bit, n_active = _active_bits(unaries, couplings, use, prior)
+    total, converged, _ = _loopy_bp_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, settings)
+    if not converged:
+        info[INFO_BP_NONCONVERGED] = 1
+    start = np.zeros(m, np.int64)
+    reverse = settings[SETTING_REVERSE] > 0.5
+    for i in range(m):
+        if total[i] > 0.0 or (reverse and total[i] == 0.0):
+            start[i] = 1
+    b, base, field, single, pair, value, steps, backstop = _ascended_guarded(
+        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, start, settings
+    )
+    other, base_o, field_o, single_o, pair_o, value_o, steps_o, backstop_o = _ascended_guarded(
+        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, 1 - start, settings
+    )
+    info[INFO_ASCENT_STEPS] = steps + steps_o
+    if backstop or backstop_o:
+        info[INFO_ASCENT_BACKSTOP] = 1
+    if value_o > value + improvement:
+        b, other = other, b
+        base = base_o
+        field = field_o
+        single, single_o = single_o, single
+        pair = pair_o
+        value, value_o = value_o, value
+        info[INFO_COMPLEMENT_MODE] = 1
+    # Step B: per-component / clique complement search on the 0/1-swap-invariant interaction graph
+    # at both weak (0.05 nats) and strong (1.5 nats) Hessian interaction thresholds.
+    cap = 4 * (m // 3) + _MAX_CORE_REFRESHES + 4
+    cand_b = np.empty((cap, m), np.int64)
+    cand_single = np.empty((cap, m), np.float64)
+    cand_vals = np.empty(cap, np.float64)
+    for i in range(m):
+        cand_b[0, i] = other[i]
+        cand_single[0, i] = single_o[i]
+    cand_vals[0] = value_o
+    n_cands = np.int64(1)
+    fac = np.bool_(factorize_inactive)
+    rebuilt = False
+    while True:
+        masks, mask_sizes, n_masks = _component_masks(single, pair, active_bit)
+        any_upgraded = False
+        for mid in range(n_masks):
+            sz = mask_sizes[mid]
+            cand_start = b.copy()
+            for i in range(m):
+                if masks[mid, i]:
+                    cand_start[i] = 1 - b[i]
+            if sz == n_active:
+                matches_other = True
+                for i in range(m):
+                    if active_bit[i] and cand_start[i] != cand_b[0, i]:
+                        matches_other = False
+                        break
+                if matches_other:
+                    continue
+            cand, base_c, field_c, single_c, pair_c, val_c, steps_c, backstop_c = _ascended_guarded(
+                constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, cand_start, settings
+            )
+            info[INFO_ASCENT_STEPS] += steps_c
+            if backstop_c:
+                info[INFO_ASCENT_BACKSTOP] = 1
+            if val_c > value + improvement:
+                n_cands = _store_candidate(cand_b, cand_single, cand_vals, n_cands, b, single, value)
+                b = cand
+                base = base_c
+                field = field_c
+                single = single_c
+                pair = pair_c
+                value = val_c
+                any_upgraded = True
+            else:
+                n_cands = _store_candidate(cand_b, cand_single, cand_vals, n_cands, cand, single_c, val_c)
+        if any_upgraded and not rebuilt:
+            rebuilt = True
+        else:
+            break
+    # Step C: core enumeration with ball-recentre core refresh (capped at _MAX_CORE_REFRESHES).
+    core = _build_active_core(single, pair, active_bit, settings, fac)
+    exact_bits = int(settings[SETTING_EXACT_BITS])
+    recentre_limit = int(settings[SETTING_RECENTRE_BACKSTOP])
+    total_recentres = 0
+    refreshes = 0
+    rows = np.empty((0, 0), np.int8)
+    flips = np.empty((0, 0), np.int8)
+    sizes = np.empty(0, np.int8)
+    log_likelihood = np.empty(0, np.float64)
+    log_prior = np.empty(0, np.float64)
+    while True:
+        c = len(core)
+        info[INFO_CORE] = c
+        rows = np.empty((0, 0), np.int8)
+        flips = np.empty((0, 0), np.int8)
+        sizes = np.empty(0, np.int8)
+        if c <= exact_bits:
+            info[INFO_METHOD] = METHOD_CORE_CUBE
+            info[INFO_RADIUS] = 0
+            log_likelihood = _core_cube_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, b, core)
+            count = len(log_likelihood)
+            rows = np.empty((count, c), np.int8)
+            for code in range(count):
+                for t in range(c):
+                    rows[code, t] = (code >> t) & 1
+            log_prior = _core_log_prior(rows, core, prior)
+            break
+        info[INFO_METHOD] = METHOD_CORE_BALL
+        if total_recentres > 0:
+            ball_settings = settings.copy()
+            remaining = recentre_limit - total_recentres
+            ball_settings[SETTING_RECENTRE_BACKSTOP] = float(remaining if remaining > 0 else 0)
+        else:
+            ball_settings = settings
+        b_before = b.copy()
+        single_before = single.copy()
+        value_before = value
+        radius, flips, sizes, log_likelihood, log_prior, recentres, hit = _core_ball_guarded(
+            constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, b, core, base, field, ball_settings
+        )
+        info[INFO_RADIUS] = radius
+        total_recentres += recentres
+        info[INFO_RECENTRES] = total_recentres
+        if recentres > 0:
+            n_cands = _store_candidate(cand_b, cand_single, cand_vals, n_cands, b_before, single_before, value_before)
+        if hit:
+            info[INFO_RECENTRE_BACKSTOP] = 1
+            if recentres > 0:
+                _flip_gains_guarded(couplings, c0, u_pos, p_pos, scales, use, prior, b, base, field, single, pair)
+                value = _log_posterior(base, use, prior, b)
+            break
+        if recentres == 0:
+            break
+        if refreshes >= _MAX_CORE_REFRESHES:
+            _flip_gains_guarded(couplings, c0, u_pos, p_pos, scales, use, prior, b, base, field, single, pair)
+            value = _log_posterior(base, use, prior, b)
+            break
+        b, base, field, single, pair, value, steps_r, backstop_r = _ascended_guarded(
+            constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, b, settings
+        )
+        info[INFO_ASCENT_STEPS] += steps_r
+        if backstop_r:
+            info[INFO_ASCENT_BACKSTOP] = 1
+        new_core = _build_active_core(single, pair, active_bit, settings, fac)
+        core_changed = len(new_core) != c
+        if not core_changed:
+            for t in range(c):
+                if new_core[t] != core[t]:
+                    core_changed = True
+                    break
+        if not core_changed and steps_r == 0:
+            break
+        core = new_core
+        refreshes += 1
+    # Step D: carrier-mass + barrier multimodal test against the final mode and support.
+    flagged, multimodal_bits = _detect_multimodal(
+        b,
+        single,
+        value,
+        core,
+        active_bit,
+        carrier_mass,
+        cand_b,
+        cand_single,
+        cand_vals,
+        n_cands,
+        info[INFO_METHOD],
+        info[INFO_RADIUS],
+        settings,
+    )
+    if flagged:
+        info[INFO_MULTIMODAL] = 1
+    return b, core, rows, flips, sizes, log_likelihood, log_prior, base, field, info, active_bit, multimodal_bits
+
+
 @kernel(
     overloads=(
         (
@@ -1391,16 +2890,332 @@ def site_release_marginals(
     constants, unaries, couplings, use, count, mass, inside = _feedback_quadratics(
         gl, observed, weights, cohort, half_band
     )
-    b, core, rows, flips, sizes, log_likelihood, log_prior, _, _, info = _compact_core_support(
-        constants, unaries, couplings, use, np.zeros(k), settings
-    )
+    prior = np.zeros(k)
+    if _feedback_needs_guard(gl, observed):
+        c0, u_pos, p_pos, scales = _feedback_positive_terms(gl, observed, weights, cohort)
+        b, core, rows, flips, sizes, log_likelihood, log_prior, _, _, info, active_bit, multimodal_bits = (
+            _compact_core_support_guarded(
+                constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, mass, settings, np.bool_(True)
+            )
+        )
+    else:
+        b, core, rows, flips, sizes, log_likelihood, log_prior, _, _, info, active_bit, multimodal_bits = (
+            _compact_core_support(constants, unaries, couplings, use, prior, mass, settings, np.bool_(True))
+        )
     if info[INFO_METHOD] == METHOD_CORE_BALL:
         q, shell, boundary, _ = _ball_marginals(b, core, flips, sizes, info[INFO_RADIUS], log_likelihood, log_prior)
     else:
         q, shell, boundary, _ = support_marginals(
             b, core, rows, np.zeros(rows.shape, np.bool_), log_likelihood, log_prior
         )
+    for i in range(k):
+        if not active_bit[i]:
+            q[i] = _logistic(prior[i])
+            shell[i] = 0.0
+        elif multimodal_bits[i]:
+            q[i] = 0.5
+            shell[i] = 0.0
     return q, count, mass, shell, info, boundary, inside
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 4, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.boolean,
+            types.float64,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _completion_sensitive_cube(
+    constants, unaries, couplings, c0, u_pos, p_pos, scales, use, b, core, guarded, sensitivity_tolerance
+):
+    """Exact per-(founder, sample) flip sensitivity across every configuration of a core-cube support."""
+    n, bits = unaries.shape
+    c = len(core)
+    count = 1 << c
+    sensitive = np.zeros((bits, n), np.bool_)
+    inside = np.zeros(bits, np.bool_)
+    core_pos = np.full(bits, -1, np.int64)
+    for t in range(c):
+        inside[core[t]] = True
+        core_pos[core[t]] = t
+    unary = np.empty(c, np.float64)
+    coupling = np.zeros((c, c), np.float64)
+    log_q = np.empty(count, np.float64)
+    diff_i = np.empty(count, np.float64)
+    b_tmp = b.copy()
+    for sample in range(n):
+        if not use[sample]:
+            continue
+        guard = -1.0
+        if guarded:
+            guard = POLYNOMIAL_CANCELLATION * scales[sample]
+        constant = constants[sample]
+        for i in range(bits):
+            if not inside[i] and b[i]:
+                constant += unaries[sample, i]
+                for j in range(i + 1, bits):
+                    if not inside[j] and b[j]:
+                        constant += couplings[sample, i, j]
+        for t in range(c):
+            ci = core[t]
+            acc = unaries[sample, ci]
+            for j in range(bits):
+                if not inside[j] and b[j]:
+                    acc += couplings[sample, ci, j]
+            unary[t] = acc
+            for u in range(t + 1, c):
+                val_c = couplings[sample, ci, core[u]]
+                coupling[t, u] = val_c
+                coupling[u, t] = val_c
+        values = quadratic_values(constant, unary, coupling)
+        for code in range(count):
+            val = values[code]
+            if guarded and val < guard:
+                for t in range(c):
+                    b_tmp[core[t]] = (code >> t) & 1
+                val = _eval_positive(c0[sample], u_pos[sample], p_pos[sample], b_tmp)
+            log_q[code] = math.log(max(val, _TINY))
+        for t in range(c):
+            b_tmp[core[t]] = b[core[t]]
+        for i in range(bits):
+            has_dep = unaries[sample, i] != 0.0
+            if not has_dep:
+                for j in range(bits):
+                    if couplings[sample, i, j] != 0.0:
+                        has_dep = True
+                        break
+            if not has_dep and guarded:
+                if u_pos[sample, i, 0] != u_pos[sample, i, 1]:
+                    has_dep = True
+                else:
+                    for j in range(bits):
+                        if j == i:
+                            continue
+                        lo = i if i < j else j
+                        hi = j if i < j else i
+                        if (
+                            p_pos[sample, lo, hi, 0] != p_pos[sample, lo, hi, 1]
+                            or p_pos[sample, lo, hi, 1] != p_pos[sample, lo, hi, 2]
+                        ):
+                            has_dep = True
+                            break
+            if not has_dep:
+                continue
+            t_i = core_pos[i]
+            if t_i >= 0:
+                bit_mask = 1 << t_i
+                for code in range(count):
+                    if (code & bit_mask) == 0:
+                        if abs(log_q[code | bit_mask] - log_q[code]) > sensitivity_tolerance:
+                            sensitive[i, sample] = True
+                            break
+            else:
+                sign_i = 1.0 - 2.0 * b[i]
+                base_delta = unaries[sample, i]
+                for j in range(bits):
+                    if not inside[j] and j != i and b[j]:
+                        base_delta += couplings[sample, i, j]
+                diff_i[0] = sign_i * base_delta
+                for t in range(c):
+                    width = 1 << t
+                    step = sign_i * couplings[sample, i, core[t]]
+                    for code in range(width):
+                        diff_i[width + code] = diff_i[code] + step
+                for code in range(count):
+                    val = values[code] + diff_i[code]
+                    if guarded and val < guard:
+                        for t in range(c):
+                            b_tmp[core[t]] = (code >> t) & 1
+                        b_tmp[i] = 1 - b_tmp[i]
+                        val = _eval_positive(c0[sample], u_pos[sample], p_pos[sample], b_tmp)
+                        b_tmp[i] = 1 - b_tmp[i]
+                    if abs(math.log(max(val, _TINY)) - log_q[code]) > sensitivity_tolerance:
+                        sensitive[i, sample] = True
+                        break
+                for t in range(c):
+                    b_tmp[core[t]] = b[core[t]]
+    return sensitive
+
+
+@kernel(
+    overloads=(
+        (
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 4, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.int8, 2, "C", readonly=False),
+            types.Array(types.int8, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.boolean,
+            types.float64,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _completion_sensitive_ball(
+    unaries,
+    couplings,
+    c0,
+    u_pos,
+    p_pos,
+    scales,
+    use,
+    b,
+    core,
+    flips,
+    sizes,
+    base,
+    field,
+    guarded,
+    sensitivity_tolerance,
+):
+    """Exact per-(founder, sample) flip sensitivity across every configuration of a Hamming-ball support."""
+    n, bits = unaries.shape
+    c = len(core)
+    count = len(sizes)
+    sensitive = np.zeros((bits, n), np.bool_)
+    core_pos = np.full(bits, -1, np.int64)
+    core_sign = np.empty(c, np.float64)
+    for t in range(c):
+        ci = core[t]
+        core_pos[ci] = t
+        core_sign[t] = 1.0 - 2.0 * b[ci]
+    s_field = np.empty(c, np.float64)
+    s_coup = np.empty((c, c), np.float64)
+    pair_val = np.empty((c, c), np.float64)
+    raw_vals = np.empty(count, np.float64)
+    log_q = np.empty(count, np.float64)
+    sc_i = np.empty(c, np.float64)
+    b_tmp = b.copy()
+    for sample in range(n):
+        if not use[sample]:
+            continue
+        reference = base[sample]
+        guard = -1.0
+        if guarded:
+            guard = POLYNOMIAL_CANCELLATION * scales[sample]
+        raw_vals[0] = reference
+        log_q[0] = math.log(max(reference, _TINY))
+        for t in range(c):
+            ci = core[t]
+            st = core_sign[t]
+            ft = st * field[sample, ci]
+            s_field[t] = ft
+            s_coup[t, t] = 0.0
+            for u in range(t):
+                cu = core[u]
+                su = core_sign[u]
+                sc_tu = st * su * couplings[sample, ci, cu]
+                sc_ut = st * su * couplings[sample, cu, ci]
+                s_coup[t, u] = sc_tu
+                s_coup[u, t] = sc_ut
+                pair_val[u, t] = (reference + s_field[u]) + ft + sc_tu
+                pair_val[t, u] = (reference + ft) + s_field[u] + sc_ut
+        for config in range(1, count):
+            sz = sizes[config]
+            if sz == 0:
+                val = reference
+            elif sz == 1:
+                val = reference + s_field[flips[config, 0]]
+            elif sz == 2:
+                val = pair_val[flips[config, 0], flips[config, 1]]
+            elif sz == 3:
+                t0 = flips[config, 0]
+                t1 = flips[config, 1]
+                t2 = flips[config, 2]
+                val = pair_val[t0, t1] + s_field[t2] + s_coup[t2, t0] + s_coup[t2, t1]
+            else:
+                val = pair_val[flips[config, 0], flips[config, 1]]
+                for a in range(2, sz):
+                    ta = flips[config, a]
+                    val += s_field[ta]
+                    for d in range(a):
+                        val += s_coup[ta, flips[config, d]]
+            raw_vals[config] = val
+            if guarded and val < guard:
+                for a in range(sz):
+                    idx_f = core[flips[config, a]]
+                    b_tmp[idx_f] = 1 - b_tmp[idx_f]
+                val = _eval_positive(c0[sample], u_pos[sample], p_pos[sample], b_tmp)
+                for a in range(sz):
+                    idx_f = core[flips[config, a]]
+                    b_tmp[idx_f] = 1 - b_tmp[idx_f]
+            log_q[config] = math.log(max(val, _TINY))
+        for i in range(bits):
+            has_dep = unaries[sample, i] != 0.0
+            if not has_dep:
+                for j in range(bits):
+                    if couplings[sample, i, j] != 0.0:
+                        has_dep = True
+                        break
+            if not has_dep and guarded:
+                if u_pos[sample, i, 0] != u_pos[sample, i, 1]:
+                    has_dep = True
+                else:
+                    for j in range(bits):
+                        if j == i:
+                            continue
+                        lo = i if i < j else j
+                        hi = j if i < j else i
+                        if (
+                            p_pos[sample, lo, hi, 0] != p_pos[sample, lo, hi, 1]
+                            or p_pos[sample, lo, hi, 1] != p_pos[sample, lo, hi, 2]
+                        ):
+                            has_dep = True
+                            break
+            if not has_dep:
+                continue
+            sign_i = 1.0 - 2.0 * b[i]
+            fi_base = field[sample, i]
+            t_i = core_pos[i]
+            for t in range(c):
+                sc_i[t] = core_sign[t] * couplings[sample, i, core[t]]
+            for config in range(count):
+                sz = sizes[config]
+                s_cur = sign_i
+                delta_f = fi_base
+                for a in range(sz):
+                    ta = flips[config, a]
+                    if ta == t_i:
+                        s_cur = -sign_i
+                    else:
+                        delta_f += sc_i[ta]
+                val = raw_vals[config] + s_cur * delta_f
+                if guarded and val < guard:
+                    for a in range(sz):
+                        idx_f = core[flips[config, a]]
+                        b_tmp[idx_f] = 1 - b_tmp[idx_f]
+                    b_tmp[i] = 1 - b_tmp[i]
+                    val = _eval_positive(c0[sample], u_pos[sample], p_pos[sample], b_tmp)
+                    b_tmp[i] = 1 - b_tmp[i]
+                    for a in range(sz):
+                        idx_f = core[flips[config, a]]
+                        b_tmp[idx_f] = 1 - b_tmp[idx_f]
+                if abs(math.log(max(val, _TINY)) - log_q[config]) > sensitivity_tolerance:
+                    sensitive[i, sample] = True
+                    break
+    return sensitive
 
 
 @kernel(
@@ -1439,40 +3254,83 @@ def completion_site(
     flips and sizes (empty for a bounded cube), each configuration's log
     likelihood sum_{n in use} log Q_n, diagnostics, and, when ``sensitivity_tolerance >= 0``, which used
     samples' log likelihood changes by more than it when one founder flips
-    somewhere in the support. Every support row differs from the mode only in
-    core bits and Q_n is affine in each bit, so the mode and its single core
-    flips decide that.
+    somewhere in the enumerated support (core cube or Hamming ball).
     """
     constants, unaries, couplings = completion_quadratics(evidence, use, weights, pairs, fixed, unknown)
-    b, core, _, flips, sizes, log_likelihood, _, base, field, info = _compact_core_support(
-        constants, unaries, couplings, use, prior, settings
-    )
     bits = len(unknown)
-    c = len(core)
+    # True per-unknown-founder carrier mass: sum over used samples of P(sample carries founder),
+    # matching _carrier_support in site_release_marginals (unordered weights already sum both
+    # ordered het slots, so a homozygote counts once and a heterozygote adds mass to each founder).
+    bit_index = unknown_bit_index(len(fixed), unknown)
+    carrier_mass = np.zeros(bits, np.float64)
     n = len(evidence)
-    sensitive: np.ndarray = np.zeros((bits, n), np.bool_)
-    if sensitivity_tolerance >= 0.0:
-        for sample in range(n):
-            if not use[sample]:
+    n_pairs = len(pairs)
+    for sample in range(n):
+        if not use[sample]:
+            continue
+        for state in range(n_pairs):
+            mass = weights[sample, state]
+            if mass == 0.0:
                 continue
-            reference = base[sample]
-            for i in range(bits):
-                sign = 1.0 - 2.0 * b[i]
-                change = math.log(max(reference + sign * field[sample, i], _TINY)) - math.log(max(reference, _TINY))
-                if abs(change) > sensitivity_tolerance:
-                    sensitive[i, sample] = True
-                    continue
-                for t in range(c):
-                    j = core[t]
-                    if j == i:
-                        continue
-                    other = 1.0 - 2.0 * b[j]
-                    moved = reference + other * field[sample, j]
-                    flipped = moved + sign * field[sample, i] + sign * other * couplings[sample, i, j]
-                    change = math.log(max(flipped, _TINY)) - math.log(max(moved, _TINY))
-                    if abs(change) > sensitivity_tolerance:
-                        sensitive[i, sample] = True
-                        break
+            first = pairs[state, 0]
+            second = pairs[state, 1]
+            a = bit_index[first]
+            if a >= 0:
+                carrier_mass[a] += mass
+            if second != first:
+                b_idx = bit_index[second]
+                if b_idx >= 0:
+                    carrier_mass[b_idx] += mass
+    guarded = _completion_needs_guard(evidence, use)
+    if guarded:
+        c0, u_pos, p_pos, scales = _completion_positive_terms(evidence, use, weights, pairs, fixed, unknown)
+        b, core, _, flips, sizes, log_likelihood, _, base, field, info, _, _ = _compact_core_support_guarded(
+            constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, carrier_mass, settings, np.bool_(False)
+        )
+    else:
+        c0 = np.empty(0, np.float64)
+        u_pos = np.empty((0, 0, 0), np.float64)
+        p_pos = np.empty((0, 0, 0, 0), np.float64)
+        scales = np.empty(0, np.float64)
+        b, core, _, flips, sizes, log_likelihood, _, base, field, info, _, _ = _compact_core_support(
+            constants, unaries, couplings, use, prior, carrier_mass, settings, np.bool_(False)
+        )
+    if sensitivity_tolerance >= 0.0:
+        if info[INFO_METHOD] == METHOD_CORE_BALL:
+            sensitive = _completion_sensitive_ball(
+                unaries,
+                couplings,
+                c0,
+                u_pos,
+                p_pos,
+                scales,
+                use,
+                b,
+                core,
+                flips,
+                sizes,
+                base,
+                field,
+                guarded,
+                sensitivity_tolerance,
+            )
+        else:
+            sensitive = _completion_sensitive_cube(
+                constants,
+                unaries,
+                couplings,
+                c0,
+                u_pos,
+                p_pos,
+                scales,
+                use,
+                b,
+                core,
+                guarded,
+                sensitivity_tolerance,
+            )
+    else:
+        sensitive = np.zeros((bits, n), np.bool_)
     return b, core, flips, sizes, log_likelihood, info, sensitive
 
 

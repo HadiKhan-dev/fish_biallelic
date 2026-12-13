@@ -240,29 +240,127 @@ def _probability_sum(weights, threshold, total, correction):
     return total, correction
 
 
-def _threshold(chunks, target, maximum):
+def _rle_positive(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compress positive entries of ``w`` into consecutive (value, count) runs."""
+    pos = w[w > 0]
+    if not len(pos):
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int64)
+    diff = np.empty(len(pos), dtype=np.bool_)
+    diff[0] = True
+    if len(pos) > 1:
+        np.not_equal(pos[1:], pos[:-1], out=diff[1:])
+    starts = np.flatnonzero(diff)
+    counts = np.diff(np.append(starts, len(pos)))
+    return pos[starts].copy(), counts
+
+
+def _append_rle(val_parts: list[np.ndarray], count_parts: list[np.ndarray], vals: np.ndarray, counts: np.ndarray) -> None:
+    """Append a chunk's positive runs, merging across chunk boundaries for exact chunk-size invariance."""
+    if not len(vals):
+        return
+    if val_parts and val_parts[-1][-1] == vals[0]:
+        count_parts[-1][-1] += counts[0]
+        if len(vals) > 1:
+            val_parts.append(vals[1:])
+            count_parts.append(counts[1:])
+    else:
+        val_parts.append(vals)
+        count_parts.append(counts)
+
+
+def _wide_threshold_compressed(u_vals: np.ndarray, m_counts: np.ndarray, target: float, lower: float):
+    """Extended-range fallback on compressed positive runs for weights requiring c beyond float64."""
+    u_ld = u_vals.astype(np.longdouble)
+    m_ld = m_counts.astype(np.longdouble)
+    target_ld = np.longdouble(target)
+
     def expected(c):
-        total, correction = 0.0, 0.0
-        for _, w in chunks():
-            total, correction = _probability_sum(w, c, total, correction)
-        return total + correction
-    lo, hi = 0.0, 1.0 / maximum
-    if not np.isfinite(hi):
-        hi = np.finfo(float).max
-    while expected(hi) < target:
-        if hi >= np.finfo(float).max / 2:
-            hi = np.finfo(float).max
-            if expected(hi) < target:
-                return _wide_threshold(chunks, target, hi)
-            break
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            return np.sum(m_ld * (-np.expm1(-c * u_ld)))
+
+    lo, hi = np.longdouble(lower), 2 * np.longdouble(lower)
+    while expected(hi) < target_ld:
         hi *= 2
     for _ in range(SITE_BISECTION_STEPS):
         mid = lo + (hi - lo) / 2
-        if expected(mid) < target:
+        if expected(mid) < target_ld:
             lo = mid
         else:
             hi = mid
     return lo + (hi - lo) / 2
+
+
+def _threshold_compressed(u_vals: np.ndarray, m_counts: np.ndarray, target: float, maximum: float):
+    """Solve sum_r m_r * (1 - exp(-c * u_r)) = target via safeguarded Newton on strictly concave f(c)."""
+    m_f = m_counts.astype(np.float64)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        mu_f = m_f * u_vals
+        w_tot = float(mu_f.sum())
+    capacity = float(m_f.sum())
+    use_complement = target > 0.5 * capacity
+    rem_target = capacity - target
+    eps = np.finfo(np.float64).eps
+    tiny = np.finfo(np.float64).tiny
+
+    def residual_and_deriv(c: float) -> tuple[float, float]:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            cw = c * u_vals
+            exp_neg = np.exp(-cw)
+            if use_complement:
+                # f(c) - target = (capacity - sum(m * exp(-cw))) - target = rem_target - sum(m * exp(-cw))
+                residual = rem_target - float(np.dot(m_f, exp_neg))
+            else:
+                residual = float(np.dot(m_f, -np.expm1(-cw))) - target
+            deriv = float(np.dot(mu_f, exp_neg))
+        return residual, deriv
+
+    lo = target / w_tot if (w_tot > 0.0 and np.isfinite(w_tot)) else 0.0
+    if lo > 0.0 and residual_and_deriv(lo)[0] >= 0.0:
+        lo = 0.0
+    hi = 1.0 / maximum if maximum > 0.0 else np.finfo(float).max
+    if not np.isfinite(hi) or hi <= lo:
+        hi = max(2.0 * lo, tiny) if (lo > 0.0 and np.isfinite(2.0 * lo)) else np.finfo(float).max
+    while residual_and_deriv(hi)[0] < 0.0:
+        if hi >= np.finfo(float).max / 2.0:
+            hi = np.finfo(float).max
+            if residual_and_deriv(hi)[0] < 0.0:
+                return _wide_threshold_compressed(u_vals, m_counts, target, hi)
+            break
+        lo = hi
+        hi *= 2.0
+
+    c = lo if lo > 0.0 else 0.5 * hi
+    for _ in range(SITE_BISECTION_STEPS):
+        res, deriv = residual_and_deriv(c)
+        if res == 0.0:
+            return c
+        if res < 0.0:
+            lo = max(lo, c)
+        else:
+            hi = min(hi, c)
+        if hi - lo <= 4.0 * eps * max(hi, tiny):
+            return lo + 0.5 * (hi - lo)
+        if deriv > 0.0 and np.isfinite(deriv):
+            cand = c - res / deriv
+            if lo < cand < hi:
+                if abs(cand - c) <= 4.0 * eps * max(c, tiny):
+                    return cand
+                c = cand
+                continue
+        c = lo + 0.5 * (hi - lo)
+    return lo + 0.5 * (hi - lo)
+
+
+def _threshold(chunks, target, maximum):
+    """Compress chunks in one pass, then solve for the clock threshold via safeguarded Newton."""
+    val_parts: list[np.ndarray] = []
+    count_parts: list[np.ndarray] = []
+    for _, w in chunks():
+        vals, counts = _rle_positive(w)
+        _append_rle(val_parts, count_parts, vals, counts)
+    u_vals = np.concatenate(val_parts) if val_parts else np.empty(0, dtype=np.float64)
+    m_counts = np.concatenate(count_parts) if count_parts else np.empty(0, dtype=np.int64)
+    return _threshold_compressed(u_vals, m_counts, target, maximum)
 
 
 def _wide_threshold(chunks, target, lower):
@@ -331,17 +429,37 @@ def draw_sites(extent, chromosome_map, starts_morgans, S, profile, mode, rng, *,
         idx = _separating_rows(extent, chromosome_map, y, starts, keys)
         keep = sep[idx] > 0
         return y[keep].copy(), y[~keep].copy()
+    excl = (
+        np.sort(np.asarray(exclude_positions, dtype=np.int64))
+        if len(exclude_positions)
+        else np.empty(0, dtype=np.int64)
+    )
+
     def chunks():
         for y, w in weight_chunks(extent, chromosome_map, starts, sep, profile, chunk_size=chunk_size,
                                   starts_bp=starts_bp):
-            if len(exclude_positions):
-                w[np.isin(y, exclude_positions)] = 0
+            if len(excl) and len(y):
+                # y is a contiguous integer bp range [y[0] .. y[-1]], so searchsorted locates all hits in O(log E).
+                left = int(np.searchsorted(excl, int(y[0]), side='left'))
+                right = int(np.searchsorted(excl, int(y[-1]), side='right'))
+                if left < right:
+                    w[excl[left:right] - int(y[0])] = 0.0
             yield y, w
-    # Validate every weight and both capacity refusals before drawing any site clock.
+    # Validate every weight, collect RLE weights for per_mb Newton solve, and check capacity before drawing clocks.
     capacity, maximum = 0, 0.0
-    for _, w in chunks():
+    need_rle = mode.count is None
+    val_parts: list[np.ndarray] = []
+    count_parts: list[np.ndarray] = []
+    cache_single = (hi - lo + 1) <= min(int(chunk_size), 1_000_000)
+    cached_chunks: list[tuple[np.ndarray, np.ndarray]] | None = [] if cache_single else None
+    for y, w in chunks():
         capacity += int(np.count_nonzero(w > 0))
         maximum = max(maximum, float(w.max(initial=0)))
+        if need_rle:
+            vals, counts = _rle_positive(w)
+            _append_rle(val_parts, count_parts, vals, counts)
+        if cached_chunks is not None:
+            cached_chunks.append((y, w))
     threshold = None
     if mode.count is not None:
         if mode.count > capacity:
@@ -351,9 +469,11 @@ def draw_sites(extent, chromosome_map, starts_morgans, S, profile, mode, rng, *,
         target = mode.per_mb * end / 1e6
         if not np.isfinite(target) or not 0 < target < capacity:
             raise InputError(f'per_mb target {target} must be strictly between zero and capacity {capacity}')
-        threshold = _threshold(chunks, target, maximum)
+        u_vals = np.concatenate(val_parts) if val_parts else np.empty(0, dtype=np.float64)
+        m_counts = np.concatenate(count_parts) if count_parts else np.empty(0, dtype=np.int64)
+        threshold = _threshold_compressed(u_vals, m_counts, target, maximum)
     best_c, best_y, retained = np.empty(0, np.longdouble), np.empty(0, np.int64), []
-    for y, w in chunks():
+    for y, w in (cached_chunks if cached_chunks is not None else chunks()):
         eligible = w > 0
         y, w = y[eligible], w[eligible]
         with np.errstate(over='ignore', under='ignore'):
@@ -404,5 +524,9 @@ def draw_site_set(extent, chromosome_map, starts_morgans, S, profile, mode, frac
         SiteMode(count=spurious_count), rng, chunk_size=chunk_size, exclude_positions=excluded
     )
     positions = np.sort(np.concatenate((genealogical, spurious)))
-    mark = np.isin(positions, spurious)
+    if len(spurious):
+        idx = np.searchsorted(spurious, positions)
+        mark = (idx < len(spurious)) & (spurious[np.minimum(idx, len(spurious) - 1)] == positions)
+    else:
+        mark = np.zeros(len(positions), bool)
     return positions, mark, dropped

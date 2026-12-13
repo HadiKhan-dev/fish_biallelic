@@ -119,6 +119,36 @@ def _sample_site_depths(counts, excluded, depth_floor):
     return mu, site_dp
 
 
+@kernel(
+    overloads=(
+        (
+            _ro(_I32, 3),
+            _ro(types.bool_, 1),
+            types.Array(_I64, 1, "C", readonly=False, aligned=True),
+            types.Array(_I64, 1, "C", readonly=False, aligned=True),
+            _I64,
+        ),
+    ),
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def _accumulate_chunk_depths(counts, excluded, sample_totals, site_dp, offset):
+    """Accumulate exact int64 per-sample depth totals and per-site non-excluded depths for a site chunk."""
+    n_samples, chunk_sites, _ = counts.shape
+    for n in prange(n_samples):
+        total = np.int64(0)
+        for s in range(chunk_sites):
+            total += np.int64(counts[n, s, 0]) + np.int64(counts[n, s, 1])
+        sample_totals[n] += total
+    for s in prange(chunk_sites):
+        total = np.int64(0)
+        for n in range(n_samples):
+            if not excluded[n]:
+                total += np.int64(counts[n, s, 0]) + np.int64(counts[n, s, 1])
+        site_dp[offset + s] = total
+
+
 def contig_depth_profile(
     counts: np.ndarray,
     excluded: np.ndarray,
@@ -126,23 +156,39 @@ def contig_depth_profile(
     depth_floor: float = YIELD_DEPTH_FLOOR,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Compute contig-wide per-sample mean depths ``mu[N]``, non-excluded site depth sums ``site_dp[L_ev]``,
-    and the normalization denominator ``denom = sum_{n not excluded} mu[n]`` directly from int32 counts.
+    and the normalization denominator ``denom = sum_{n not excluded} mu[n]`` directly from int32 counts
+    (streaming lazily when ``counts`` is a PairArray so no full [N, L, 2] array is materialised).
     """
-    counts_a = np.asarray(counts)
     excl_a = np.asarray(excluded, dtype=np.bool_)
-    n_samples, n_sites = counts_a.shape[0], counts_a.shape[1]
+    n_samples, n_sites = int(counts.shape[0]), int(counts.shape[1])
     if n_samples == 0 or n_sites == 0:
         return (
             np.full(n_samples, float(depth_floor), dtype=np.float64),
             np.zeros(n_sites, dtype=np.int64),
             0.0,
         )
-    with bounded_team(max(n_samples, n_sites)):
-        mu, site_dp = _sample_site_depths(
-            _frozen(counts_a, np.int32),
-            _frozen(excl_a, np.bool_),
-            float(depth_floor),
-        )
+    if isinstance(counts, np.ndarray):
+        with bounded_team(max(n_samples, n_sites)):
+            mu, site_dp = _sample_site_depths(
+                _frozen(counts, np.int32),
+                _frozen(excl_a, np.bool_),
+                float(depth_floor),
+            )
+    else:
+        excl_ro = _frozen(excl_a, np.bool_)
+        sample_totals = np.zeros(n_samples, dtype=np.int64)
+        site_dp = np.empty(n_sites, dtype=np.int64)
+        chunk_sites = max(1, min(65536, (32 << 20) // max(1, n_samples * 8)))
+        for left in range(0, n_sites, chunk_sites):
+            right = min(n_sites, left + chunk_sites)
+            cols = np.arange(left, right, dtype=np.int64)
+            block = counts.gather(slice(None), cols)
+            with bounded_team(max(n_samples, right - left)):
+                _accumulate_chunk_depths(
+                    _frozen(block, np.int32), excl_ro, sample_totals, site_dp, np.int64(left)
+                )
+        inv_sites = 1.0 / float(n_sites)
+        mu = np.maximum(sample_totals.astype(np.float64) * inv_sites, float(depth_floor))
     denom = float(mu[~excl_a].sum()) if np.any(~excl_a) else 0.0
     return mu, site_dp, denom
 
@@ -209,6 +255,373 @@ def _windowed_dp_from_counts(counts, site_indices, site_dp, denom, positions, ha
     return W_O, W_C
 
 
+def _rw(dtype, ndim: int):
+    return types.Array(dtype, ndim, "C", readonly=False, aligned=True)
+
+
+@kernel(
+    overloads=((_I64, _I64, _rw(_I64, 1), _rw(_I64, 1), _rw(types.bool_, 1), _rw(types.bool_, 1)),),
+    cache=True,
+    inline="always",
+    nogil=True,
+)
+def _bin_dsu_rank(K, n_valid, valid_a, valid_c, active_flag, iso_out):
+    """Iterative Parity Union-Find strictly over active-founder edges; returns rank = k_act - n_bip and fills iso_out."""
+    k_act = np.int64(0)
+    for f in range(K):
+        iso_out[f] = False
+        if active_flag[f]:
+            k_act += 1
+    if k_act < 2:
+        return np.int64(0)
+    parent = np.empty(K, dtype=np.int64)
+    parity = np.zeros(K, dtype=np.int8)
+    odd = np.zeros(K, dtype=np.bool_)
+    comp_size = np.ones(K, dtype=np.int64)
+    for f in range(K):
+        parent[f] = f
+    for i in range(n_valid):
+        a = valid_a[i]
+        c = valid_c[i]
+        if not (active_flag[a] and active_flag[c]):
+            continue
+        if a == c:
+            ra = a
+            while parent[ra] != ra:
+                ra = parent[ra]
+            odd[ra] = True
+        else:
+            ra = a
+            pa = 0
+            while parent[ra] != ra:
+                pa = pa ^ int(parity[ra])
+                ra = parent[ra]
+            cur = a
+            cp = pa
+            while parent[cur] != ra:
+                nxt = parent[cur]
+                edge_p = int(parity[cur])
+                parent[cur] = ra
+                parity[cur] = cp
+                cp = cp ^ edge_p
+                cur = nxt
+            rc = c
+            pc = 0
+            while parent[rc] != rc:
+                pc = pc ^ int(parity[rc])
+                rc = parent[rc]
+            cur = c
+            cp = pc
+            while parent[cur] != rc:
+                nxt = parent[cur]
+                edge_p = int(parity[cur])
+                parent[cur] = rc
+                parity[cur] = cp
+                cp = cp ^ edge_p
+                cur = nxt
+            if ra == rc:
+                if pa == pc:
+                    odd[ra] = True
+            else:
+                if comp_size[ra] < comp_size[rc]:
+                    tmp_r = ra
+                    ra = rc
+                    rc = tmp_r
+                    tmp_p = pa
+                    pa = pc
+                    pc = tmp_p
+                parent[rc] = ra
+                parity[rc] = pa ^ pc ^ 1
+                if odd[rc]:
+                    odd[ra] = True
+                comp_size[ra] += comp_size[rc]
+    n_bip = np.int64(0)
+    for f in range(K):
+        if active_flag[f] and parent[f] == f and not odd[f]:
+            n_bip += 1
+    for f in range(K):
+        if active_flag[f]:
+            rf = f
+            while parent[rf] != rf:
+                rf = parent[rf]
+            if (not odd[rf]) and comp_size[rf] >= 2:
+                iso_out[f] = True
+    return k_act - n_bip
+
+
+@kernel(
+    overloads=(
+        (
+            _I64, _F, _ro(_F, 2), _ro(_F, 1), _I64, _I64, _F,
+            _I64, _rw(_I64, 1), _rw(_I64, 1), _rw(_I64, 1), _rw(_I64, 1),
+            _I64, _rw(_I64, 1), _rw(_I64, 1),
+            _rw(_F, 1), _F, _I64, _rw(types.bool_, 1),
+            _rw(_F, 1), _rw(_F, 1), _rw(_F, 1), _rw(_F, 1), _rw(_F, 1), _rw(_F, 1),
+            _rw(_F, 2), _rw(_F, 1), _rw(_I32, 1), _rw(_I32, 1), _rw(_F, 1), _rw(_F, 2), _rw(types.bool_, 2),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _score_yield_site_fast(
+    s, wc, W_O, mu, K, em_iters, prior_alpha,
+    n_valid, valid_n, valid_a, valid_c, valid_slot,
+    n_het, het_a, het_c,
+    raw_H, tot_mu, rank, iso_bin,
+    H, diag_O, het_O, r, rr, M,
+    rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair,
+):
+    """Per-site EM + deviance reusing bin-level Parity-DSU and pair-aggregated depth sufficient statistics."""
+    for f in range(K):
+        hf = raw_H[f] * wc
+        H[f] = hf
+        exp_hap[f, s] = hf
+        iso_bip_pair[f, s] = iso_bin[f]
+    if rank < 2 or n_valid <= rank:
+        return
+    for f in range(K):
+        diag_O[f] = 0.0
+    for pid in range(n_het):
+        het_O[pid] = 0.0
+    tot_O = 0.0
+    for i in range(n_valid):
+        o = W_O[valid_n[i], s]
+        tot_O += o
+        if o > 0.0:
+            slot = valid_slot[i]
+            if slot < 0:
+                diag_O[valid_a[i]] += o
+            else:
+                het_O[slot] += o
+    tot_E = tot_mu * wc
+    if tot_O <= 0.0 or tot_E <= 0.0:
+        return
+    r_null = tot_O / tot_E
+
+    for f in range(K):
+        r[f] = r_null
+    for _ in range(em_iters):
+        for f in range(K):
+            M[f] = diag_O[f]
+        for pid in range(n_het):
+            o = het_O[pid]
+            if o <= 0.0:
+                continue
+            a = het_a[pid]
+            c = het_c[pid]
+            ra = r[a]
+            rc = r[c]
+            den = ra + rc
+            if den > 1e-30:
+                M[a] += o * (ra / den)
+                M[c] += o * (rc / den)
+        for f in range(K):
+            if H[f] > 1e-9:
+                r[f] = M[f] / H[f]
+            else:
+                r[f] = r_null
+
+    a_o = prior_alpha * r_null
+    for f in range(K):
+        rr[f] = r_null
+    for _ in range(em_iters):
+        for f in range(K):
+            M[f] = diag_O[f]
+        for pid in range(n_het):
+            o = het_O[pid]
+            if o <= 0.0:
+                continue
+            a = het_a[pid]
+            c = het_c[pid]
+            ra = rr[a]
+            rc = rr[c]
+            den = ra + rc
+            if den > 1e-30:
+                M[a] += o * (ra / den)
+                M[c] += o * (rc / den)
+        for f in range(K):
+            if H[f] > 1e-9:
+                rr[f] = (a_o + M[f]) / (prior_alpha + H[f])
+            else:
+                rr[f] = r_null
+
+    inv_rn = 1.0 / (r_null if r_null > 1e-12 else 1e-12)
+    for f in range(K):
+        rho_reg[f, s] = rr[f] * inv_rn
+
+    dev = 0.0
+    chi2 = 0.0
+    for i in range(n_valid):
+        n = valid_n[i]
+        e = mu[n] * wc
+        o = W_O[n, s]
+        lam0 = e * r_null
+        lam1 = 0.5 * e * (r[valid_a[i]] + r[valid_c[i]])
+        if o > 0.0 and lam1 > 1e-30 and lam0 > 1e-30:
+            dev += 2.0 * (o * math.log(lam1 / lam0) - (lam1 - lam0))
+        else:
+            dev += 2.0 * (lam0 - lam1)
+        if lam1 > 1e-6:
+            diff = o - lam1
+            chi2 += (diff * diff) / lam1
+    if dev < 0.0:
+        dev = 0.0
+    df1 = rank - 1
+    df2 = n_valid - rank
+    phi = chi2 / float(df2) if df2 > 0 else 1.0
+    if phi < 1.0:
+        phi = 1.0
+    phi_out[s] = phi
+    df1_out[s] = df1
+    df2_out[s] = df2
+    f_stat[s] = (dev / float(df1)) / phi
+
+
+@kernel(
+    overloads=(
+        (
+            _I64, _I64, _F, _ro(_F, 2), _ro(_F, 1), _ro(_I64, 2), _ro(_I64, 2), _ro(types.bool_, 1),
+            _I64, _I64, _F,
+            _rw(_F, 2), _rw(_F, 1), _rw(_I32, 1), _rw(_I32, 1), _rw(_F, 1), _rw(_F, 2), _rw(types.bool_, 2),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _score_yield_site_slow(
+    s, b, wc, W_O, mu, x0, x1, excluded, K, em_iters, prior_alpha,
+    rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair,
+):
+    """Exact per-site DSU + EM fallback for ultra-low exposure sites where per-sample/founder thresholds filter edges."""
+    n_samples = W_O.shape[0]
+    H = np.zeros(K, dtype=np.float64)
+    tot_O = 0.0
+    tot_E = 0.0
+    valid_n = np.empty(n_samples, dtype=np.int64)
+    valid_a = np.empty(n_samples, dtype=np.int64)
+    valid_c = np.empty(n_samples, dtype=np.int64)
+    n_valid = np.int64(0)
+    for n in range(n_samples):
+        if excluded[n]:
+            continue
+        a = x0[n, b]
+        c = x1[n, b]
+        if a < 0 or a >= K or c < 0 or c >= K:
+            continue
+        e = mu[n] * wc
+        if e <= 1e-12:
+            continue
+        o = W_O[n, s]
+        tot_O += o
+        tot_E += e
+        H[a] += 0.5 * e
+        H[c] += 0.5 * e
+        valid_n[n_valid] = n
+        valid_a[n_valid] = a
+        valid_c[n_valid] = c
+        n_valid += 1
+
+    active_flag = np.zeros(K, dtype=np.bool_)
+    k_act = np.int64(0)
+    for f in range(K):
+        exp_hap[f, s] = H[f]
+        if H[f] > 1e-9:
+            active_flag[f] = True
+            k_act += 1
+    if k_act < 2:
+        return
+    iso_loc = np.zeros(K, dtype=np.bool_)
+    rank = _bin_dsu_rank(K, n_valid, valid_a, valid_c, active_flag, iso_loc)
+    for f in range(K):
+        iso_bip_pair[f, s] = iso_loc[f]
+    if rank < 2 or n_valid <= rank or tot_O <= 0.0 or tot_E <= 0.0:
+        return
+    r_null = tot_O / tot_E
+
+    r = np.full(K, r_null, dtype=np.float64)
+    M = np.empty(K, dtype=np.float64)
+    for _ in range(em_iters):
+        for f in range(K):
+            M[f] = 0.0
+        for i in range(n_valid):
+            o = W_O[valid_n[i], s]
+            if o <= 0.0:
+                continue
+            a = valid_a[i]
+            c = valid_c[i]
+            if a == c:
+                M[a] += o
+            else:
+                ra = r[a]
+                rc = r[c]
+                den = ra + rc
+                if den > 1e-30:
+                    M[a] += o * (ra / den)
+                    M[c] += o * (rc / den)
+        for f in range(K):
+            if H[f] > 1e-9:
+                r[f] = M[f] / H[f]
+            else:
+                r[f] = r_null
+
+    rr = np.full(K, r_null, dtype=np.float64)
+    a_o = prior_alpha * r_null
+    for _ in range(em_iters):
+        for f in range(K):
+            M[f] = 0.0
+        for i in range(n_valid):
+            o = W_O[valid_n[i], s]
+            if o <= 0.0:
+                continue
+            a = valid_a[i]
+            c = valid_c[i]
+            if a == c:
+                M[a] += o
+            else:
+                ra = rr[a]
+                rc = rr[c]
+                den = ra + rc
+                if den > 1e-30:
+                    M[a] += o * (ra / den)
+                    M[c] += o * (rc / den)
+        for f in range(K):
+            if H[f] > 1e-9:
+                rr[f] = (a_o + M[f]) / (prior_alpha + H[f])
+            else:
+                rr[f] = r_null
+
+    inv_rn = 1.0 / (r_null if r_null > 1e-12 else 1e-12)
+    for f in range(K):
+        rho_reg[f, s] = rr[f] * inv_rn
+
+    dev = 0.0
+    chi2 = 0.0
+    for i in range(n_valid):
+        n = valid_n[i]
+        e = mu[n] * wc
+        o = W_O[n, s]
+        lam0 = e * r_null
+        lam1 = 0.5 * e * (r[valid_a[i]] + r[valid_c[i]])
+        if o > 0.0 and lam1 > 1e-30 and lam0 > 1e-30:
+            dev += 2.0 * (o * math.log(lam1 / lam0) - (lam1 - lam0))
+        else:
+            dev += 2.0 * (lam0 - lam1)
+        if lam1 > 1e-6:
+            diff = o - lam1
+            chi2 += (diff * diff) / lam1
+    if dev < 0.0:
+        dev = 0.0
+    df1 = rank - 1
+    df2 = n_valid - rank
+    phi = chi2 / float(df2) if df2 > 0 else 1.0
+    if phi < 1.0:
+        phi = 1.0
+    phi_out[s] = phi
+    df1_out[s] = df1
+    df2_out[s] = df2
+    f_stat[s] = (dev / float(df1)) / phi
+
+
 @kernel(
     overloads=(
         (
@@ -230,15 +643,12 @@ def _windowed_dp_from_counts(counts, site_indices, site_dp, denom, positions, ha
 )
 def _founder_yield_em(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, prior_alpha):
     """Simultaneous full-K Quasi-Poisson EM per site with exact rank degrees of freedom, residual dispersion
-    phi_resid, omnibus F-stat, and isolated size-2 bipartite pair indicator.
+    phi_resid, omnibus F-stat, and unidentifiable bipartite component indicator (size >= 2).
 
-    Computes active founder exposures ``H[f] > 1e-9`` first, then runs an iterative Parity Union-Find strictly
-    over active-founder edges ``(H[a] > 1e-9 and H[c] > 1e-9)`` so inactive founders cannot bridge active
-    components, yielding the exact unsigned incidence-matrix rank ``rank = k_act - n_bip`` and flagging
-    founders belonging to an isolated size-2 bipartite pair (whose individual yields are unidentifiable).
-    Parallel over independent sites s in prange(m) with fixed 0..N-1 sample summation order: strictly
-    O(N * em_iters + K) per site (linear in K, tested to K = 30), core-count invariant, and bit-identical
-    under 0/1 REF/ALT swap.
+    Runs Parity Union-Find and builds compact unordered carrier-pair sufficient statistics ONCE per distinct
+    painting bin (B-204), broadcasting rank/iso_bip_pair to all sites in that bin whose exposures clear the
+    active thresholds and falling back to exact per-site DSU on ultra-low exposure sites. Bit-identical under
+    0/1 REF/ALT swap and invariant to core count.
     """
     n_samples, m = W_O.shape
     n_bins = x0.shape[1]
@@ -249,131 +659,63 @@ def _founder_yield_em(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, pri
     phi_out = np.ones(m, dtype=np.float64)
     exp_hap = np.zeros((K, m), dtype=np.float64)
     iso_bip_pair = np.zeros((K, m), dtype=np.bool_)
+    if m == 0 or K < 2 or n_samples == 0 or n_bins == 0:
+        return rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair
 
-    for s in prange(m):
+    bin_counts = np.zeros(n_bins, dtype=np.int64)
+    for s in range(m):
         b = site_bin[s]
-        wc = W_C[s]
-        if b < 0 or b >= n_bins or wc <= 0.0:
-            continue
-        H = np.zeros(K, dtype=np.float64)
-        tot_O = 0.0
-        tot_E = 0.0
-        n_valid = 0
-        for n in range(n_samples):
-            if excluded[n]:
-                continue
-            a = x0[n, b]
-            c = x1[n, b]
-            if a < 0 or a >= K or c < 0 or c >= K:
-                continue
-            e = mu[n] * wc
-            if e <= 1e-12:
-                continue
-            o = W_O[n, s]
-            tot_O += o
-            tot_E += e
-            H[a] += 0.5 * e
-            H[c] += 0.5 * e
-            n_valid += 1
+        if 0 <= b < n_bins and W_C[s] > 0.0:
+            bin_counts[b] += 1
+    n_used = np.int64(0)
+    bin_to_ub = np.full(n_bins, -1, dtype=np.int64)
+    for b in range(n_bins):
+        if bin_counts[b] > 0:
+            bin_to_ub[b] = n_used
+            n_used += 1
+    if n_used == 0:
+        return rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair
 
-        k_act = 0
-        for f in range(K):
-            exp_hap[f, s] = H[f]
-            if H[f] > 1e-9:
-                k_act += 1
-        if k_act < 2:
-            continue
+    used_bins = np.empty(n_used, dtype=np.int64)
+    ub_off = np.empty(n_used + 1, dtype=np.int64)
+    ub_off[0] = 0
+    for b in range(n_bins):
+        ub = bin_to_ub[b]
+        if ub >= 0:
+            used_bins[ub] = b
+            ub_off[ub + 1] = ub_off[ub] + bin_counts[b]
+    cursor = np.empty(n_used, dtype=np.int64)
+    for ub in range(n_used):
+        cursor[ub] = ub_off[ub]
+    ub_sites = np.empty(ub_off[n_used], dtype=np.int64)
+    for s in range(m):
+        b = site_bin[s]
+        if 0 <= b < n_bins and W_C[s] > 0.0:
+            ub = bin_to_ub[b]
+            pos = cursor[ub]
+            ub_sites[pos] = s
+            cursor[ub] = pos + 1
 
-        parent = np.empty(K, dtype=np.int64)
-        parity = np.zeros(K, dtype=np.int8)
-        odd = np.zeros(K, dtype=np.bool_)
-        comp_size = np.ones(K, dtype=np.int64)
-        for f in range(K):
-            parent[f] = f
-        for n in range(n_samples):
-            if excluded[n]:
-                continue
-            a = x0[n, b]
-            c = x1[n, b]
-            if a < 0 or a >= K or c < 0 or c >= K:
-                continue
-            if mu[n] * wc <= 1e-12:
-                continue
-            if H[a] <= 1e-9 or H[c] <= 1e-9:
-                continue
-            if a == c:
-                ra = a
-                while parent[ra] != ra:
-                    ra = parent[ra]
-                odd[ra] = True
-            else:
-                ra = a
-                pa = 0
-                while parent[ra] != ra:
-                    pa = pa ^ int(parity[ra])
-                    ra = parent[ra]
-                cur = a
-                cp = pa
-                while parent[cur] != ra:
-                    nxt = parent[cur]
-                    edge_p = int(parity[cur])
-                    parent[cur] = ra
-                    parity[cur] = cp
-                    cp = cp ^ edge_p
-                    cur = nxt
-                rc = c
-                pc = 0
-                while parent[rc] != rc:
-                    pc = pc ^ int(parity[rc])
-                    rc = parent[rc]
-                cur = c
-                cp = pc
-                while parent[cur] != rc:
-                    nxt = parent[cur]
-                    edge_p = int(parity[cur])
-                    parent[cur] = rc
-                    parity[cur] = cp
-                    cp = cp ^ edge_p
-                    cur = nxt
-                if ra == rc:
-                    if pa == pc:
-                        odd[ra] = True
-                else:
-                    if comp_size[ra] < comp_size[rc]:
-                        tmp_r = ra
-                        ra = rc
-                        rc = tmp_r
-                        tmp_p = pa
-                        pa = pc
-                        pc = tmp_p
-                    parent[rc] = ra
-                    parity[rc] = pa ^ pc ^ 1
-                    if odd[rc]:
-                        odd[ra] = True
-                    comp_size[ra] += comp_size[rc]
+    max_het = max(np.int64(1), min(np.int64(n_samples), K * (K - 1) // 2))
 
-        n_bip = 0
-        for f in range(K):
-            if H[f] > 1e-9 and parent[f] == f and not odd[f]:
-                n_bip += 1
-        for f in range(K):
-            if H[f] > 1e-9:
-                rf = f
-                while parent[rf] != rf:
-                    rf = parent[rf]
-                if (not odd[rf]) and comp_size[rf] == 2:
-                    iso_bip_pair[f, s] = True
-        rank = k_act - n_bip
-        if rank < 2 or n_valid <= rank or tot_O <= 0.0 or tot_E <= 0.0:
-            continue
-        r_null = tot_O / tot_E
-
-        # 1. Unpenalized Poisson MLE EM for exact deviance and residual dispersion
-        r = np.full(K, r_null, dtype=np.float64)
-        M = np.empty(K, dtype=np.float64)
-        for _ in range(em_iters):
-            for f in range(K):
-                M[f] = 0.0
+    if n_used >= 64:
+        # Many distinct bins (real chromosomes): parallelize across bins with O(N + K^2) thread-local buffers.
+        for ub in prange(n_used):
+            b = used_bins[ub]
+            raw_H = np.zeros(K, dtype=np.float64)
+            active_flag = np.zeros(K, dtype=np.bool_)
+            iso_bin = np.zeros(K, dtype=np.bool_)
+            valid_n = np.empty(n_samples, dtype=np.int64)
+            valid_a = np.empty(n_samples, dtype=np.int64)
+            valid_c = np.empty(n_samples, dtype=np.int64)
+            valid_slot = np.empty(n_samples, dtype=np.int64)
+            het_map = np.full(K * K, -1, dtype=np.int64)
+            het_a = np.empty(max_het, dtype=np.int64)
+            het_c = np.empty(max_het, dtype=np.int64)
+            n_valid = np.int64(0)
+            n_het = np.int64(0)
+            tot_mu = 0.0
+            min_mu = math.inf
             for n in range(n_samples):
                 if excluded[n]:
                     continue
@@ -381,32 +723,93 @@ def _founder_yield_em(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, pri
                 c = x1[n, b]
                 if a < 0 or a >= K or c < 0 or c >= K:
                     continue
-                if mu[n] * wc <= 1e-12:
+                mn = mu[n]
+                if mn <= 0.0:
                     continue
-                o = W_O[n, s]
-                if o <= 0.0:
-                    continue
+                tot_mu += mn
+                if mn < min_mu:
+                    min_mu = mn
+                raw_H[a] += 0.5 * mn
+                raw_H[c] += 0.5 * mn
+                valid_n[n_valid] = n
+                valid_a[n_valid] = a
+                valid_c[n_valid] = c
                 if a == c:
-                    M[a] += o
+                    valid_slot[n_valid] = -1
                 else:
-                    ra = r[a]
-                    rc = r[c]
-                    den = ra + rc
-                    if den > 1e-30:
-                        M[a] += o * (ra / den)
-                        M[c] += o * (rc / den)
+                    lo_r = a if a < c else c
+                    hi_r = c if a < c else a
+                    key = lo_r * K + hi_r
+                    pid = het_map[key]
+                    if pid < 0:
+                        pid = n_het
+                        het_map[key] = pid
+                        het_a[pid] = lo_r
+                        het_c[pid] = hi_r
+                        n_het += 1
+                    valid_slot[n_valid] = pid
+                n_valid += 1
+            min_raw_H = math.inf
             for f in range(K):
-                if H[f] > 1e-9:
-                    r[f] = M[f] / H[f]
+                if raw_H[f] > 0.0:
+                    active_flag[f] = True
+                    if raw_H[f] < min_raw_H:
+                        min_raw_H = raw_H[f]
+            if n_valid == 0:
+                min_mu = 0.0
+                min_raw_H = 0.0
+                rank = np.int64(0)
+            else:
+                if math.isinf(min_raw_H):
+                    min_raw_H = 0.0
+                rank = _bin_dsu_rank(K, n_valid, valid_a, valid_c, active_flag, iso_bin)
+            H = np.empty(K, dtype=np.float64)
+            diag_O = np.empty(K, dtype=np.float64)
+            het_O = np.empty(max_het, dtype=np.float64)
+            r = np.empty(K, dtype=np.float64)
+            rr = np.empty(K, dtype=np.float64)
+            M = np.empty(K, dtype=np.float64)
+            for idx in range(ub_off[ub], ub_off[ub + 1]):
+                s = ub_sites[idx]
+                wc = W_C[s]
+                if n_valid > 0 and min_mu * wc > 2e-12 and min_raw_H * wc > 2e-9:
+                    _score_yield_site_fast(
+                        s, wc, W_O, mu, K, em_iters, prior_alpha,
+                        n_valid, valid_n, valid_a, valid_c, valid_slot,
+                        n_het, het_a, het_c,
+                        raw_H, tot_mu, rank, iso_bin,
+                        H, diag_O, het_O, r, rr, M,
+                        rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair,
+                    )
                 else:
-                    r[f] = r_null
-
-        # 2. Gamma(prior_alpha, prior_alpha)-regularized EM around r_null
-        rr = np.full(K, r_null, dtype=np.float64)
-        a_o = prior_alpha * r_null
-        for _ in range(em_iters):
-            for f in range(K):
-                M[f] = 0.0
+                    _score_yield_site_slow(
+                        s, b, wc, W_O, mu, x0, x1, excluded, K, em_iters, prior_alpha,
+                        rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair,
+                    )
+    else:
+        # Few distinct bins: precompute per-bin DSU + pair tables once, then parallelize across all sites s.
+        bin_raw_H = np.zeros((n_used, K), dtype=np.float64)
+        bin_iso = np.zeros((n_used, K), dtype=np.bool_)
+        bin_valid_n = np.empty((n_used, n_samples), dtype=np.int64)
+        bin_valid_a = np.empty((n_used, n_samples), dtype=np.int64)
+        bin_valid_c = np.empty((n_used, n_samples), dtype=np.int64)
+        bin_valid_slot = np.empty((n_used, n_samples), dtype=np.int64)
+        bin_het_a = np.empty((n_used, max_het), dtype=np.int64)
+        bin_het_c = np.empty((n_used, max_het), dtype=np.int64)
+        bin_n_valid = np.zeros(n_used, dtype=np.int64)
+        bin_n_het = np.zeros(n_used, dtype=np.int64)
+        bin_tot_mu = np.zeros(n_used, dtype=np.float64)
+        bin_min_mu = np.zeros(n_used, dtype=np.float64)
+        bin_min_raw_H = np.zeros(n_used, dtype=np.float64)
+        bin_rank = np.zeros(n_used, dtype=np.int64)
+        for ub in prange(n_used):
+            b = used_bins[ub]
+            active_flag = np.zeros(K, dtype=np.bool_)
+            het_map = np.full(K * K, -1, dtype=np.int64)
+            n_valid = np.int64(0)
+            n_het = np.int64(0)
+            tot_mu = 0.0
+            min_mu = math.inf
             for n in range(n_samples):
                 if excluded[n]:
                     continue
@@ -414,64 +817,76 @@ def _founder_yield_em(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, pri
                 c = x1[n, b]
                 if a < 0 or a >= K or c < 0 or c >= K:
                     continue
-                if mu[n] * wc <= 1e-12:
+                mn = mu[n]
+                if mn <= 0.0:
                     continue
-                o = W_O[n, s]
-                if o <= 0.0:
-                    continue
+                tot_mu += mn
+                if mn < min_mu:
+                    min_mu = mn
+                bin_raw_H[ub, a] += 0.5 * mn
+                bin_raw_H[ub, c] += 0.5 * mn
+                bin_valid_n[ub, n_valid] = n
+                bin_valid_a[ub, n_valid] = a
+                bin_valid_c[ub, n_valid] = c
                 if a == c:
-                    M[a] += o
+                    bin_valid_slot[ub, n_valid] = -1
                 else:
-                    ra = rr[a]
-                    rc = rr[c]
-                    den = ra + rc
-                    if den > 1e-30:
-                        M[a] += o * (ra / den)
-                        M[c] += o * (rc / den)
+                    lo_r = a if a < c else c
+                    hi_r = c if a < c else a
+                    key = lo_r * K + hi_r
+                    pid = het_map[key]
+                    if pid < 0:
+                        pid = n_het
+                        het_map[key] = pid
+                        bin_het_a[ub, pid] = lo_r
+                        bin_het_c[ub, pid] = hi_r
+                        n_het += 1
+                    bin_valid_slot[ub, n_valid] = pid
+                n_valid += 1
+            min_raw_H = math.inf
             for f in range(K):
-                if H[f] > 1e-9:
-                    rr[f] = (a_o + M[f]) / (prior_alpha + H[f])
-                else:
-                    rr[f] = r_null
-
-        inv_rn = 1.0 / (r_null if r_null > 1e-12 else 1e-12)
-        for f in range(K):
-            rho_reg[f, s] = rr[f] * inv_rn
-
-        # 3. Exact Poisson deviance 2*(ll1 - ll0) and across-sample residual Pearson dispersion
-        dev = 0.0
-        chi2 = 0.0
-        for n in range(n_samples):
-            if excluded[n]:
+                if bin_raw_H[ub, f] > 0.0:
+                    active_flag[f] = True
+                    if bin_raw_H[ub, f] < min_raw_H:
+                        min_raw_H = bin_raw_H[ub, f]
+            bin_n_valid[ub] = n_valid
+            bin_n_het[ub] = n_het
+            bin_tot_mu[ub] = tot_mu
+            if n_valid > 0:
+                bin_min_mu[ub] = min_mu
+                bin_min_raw_H[ub] = 0.0 if math.isinf(min_raw_H) else min_raw_H
+                bin_rank[ub] = _bin_dsu_rank(
+                    K, n_valid, bin_valid_a[ub], bin_valid_c[ub], active_flag, bin_iso[ub]
+                )
+        for s in prange(m):
+            b = site_bin[s]
+            wc = W_C[s]
+            if b < 0 or b >= n_bins or wc <= 0.0:
                 continue
-            a = x0[n, b]
-            c = x1[n, b]
-            if a < 0 or a >= K or c < 0 or c >= K:
+            ub = bin_to_ub[b]
+            if ub < 0:
                 continue
-            e = mu[n] * wc
-            if e <= 1e-12:
-                continue
-            o = W_O[n, s]
-            lam0 = e * r_null
-            lam1 = 0.5 * e * (r[a] + r[c])
-            if o > 0.0 and lam1 > 1e-30 and lam0 > 1e-30:
-                dev += 2.0 * (o * math.log(lam1 / lam0) - (lam1 - lam0))
+            n_valid = bin_n_valid[ub]
+            if n_valid > 0 and bin_min_mu[ub] * wc > 2e-12 and bin_min_raw_H[ub] * wc > 2e-9:
+                H = np.empty(K, dtype=np.float64)
+                diag_O = np.empty(K, dtype=np.float64)
+                het_O = np.empty(max_het, dtype=np.float64)
+                r = np.empty(K, dtype=np.float64)
+                rr = np.empty(K, dtype=np.float64)
+                M = np.empty(K, dtype=np.float64)
+                _score_yield_site_fast(
+                    np.int64(s), wc, W_O, mu, K, em_iters, prior_alpha,
+                    n_valid, bin_valid_n[ub], bin_valid_a[ub], bin_valid_c[ub], bin_valid_slot[ub],
+                    bin_n_het[ub], bin_het_a[ub], bin_het_c[ub],
+                    bin_raw_H[ub], bin_tot_mu[ub], bin_rank[ub], bin_iso[ub],
+                    H, diag_O, het_O, r, rr, M,
+                    rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair,
+                )
             else:
-                dev += 2.0 * (lam0 - lam1)
-            if lam1 > 1e-6:
-                diff = o - lam1
-                chi2 += (diff * diff) / lam1
-        if dev < 0.0:
-            dev = 0.0
-        df1 = rank - 1
-        df2 = n_valid - rank
-        phi = chi2 / float(df2) if df2 > 0 else 1.0
-        if phi < 1.0:
-            phi = 1.0
-        phi_out[s] = phi
-        df1_out[s] = df1
-        df2_out[s] = df2
-        f_stat[s] = (dev / float(df1)) / phi
+                _score_yield_site_slow(
+                    np.int64(s), b, wc, W_O, mu, x0, x1, excluded, K, em_iters, prior_alpha,
+                    rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair,
+                )
 
     return rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair
 
@@ -525,14 +940,10 @@ def estimate_component_yields(
     per_window_alpha = float(f_alpha) / float(len(windows))
     site_bin = (np.searchsorted(np.asarray(bin_edges, dtype=np.int64), pos_a, side="right") - 1).astype(np.int64)
 
-    counts_ro = _frozen(counts, np.int32)
-    site_idx_ro = _frozen(site_idx, np.int64)
-    site_dp_ro = _frozen(site_dp, np.int64)
-    pos_ro = _frozen(pos_a, np.int64)
+    site_dp_arr = np.asarray(site_dp, dtype=np.int64)
     mu_ro = _frozen(mu, np.float64)
     x0_ro = _frozen(x0, np.int64)
     x1_ro = _frozen(x1, np.int64)
-    bin_ro = _frozen(site_bin, np.int64)
     excl_ro = _frozen(excluded, np.bool_)
 
     best_active = np.zeros(m, dtype=np.bool_)
@@ -541,55 +952,100 @@ def estimate_component_yields(
     best_f = np.zeros(m, dtype=np.float64)
     best_rho = np.ones((K, m), dtype=np.float64)
 
-    for half_bp in windows:
-        with bounded_team(n_samples):
-            W_O, W_C = _windowed_dp_from_counts(counts_ro, site_idx_ro, site_dp_ro, float(denom), pos_ro, int(half_bp))
-        with bounded_team(m):
+    def _apply_window(c0: int, c1: int, W_O_chunk: np.ndarray, W_C_chunk: np.ndarray) -> None:
+        cm = c1 - c0
+        with bounded_team(cm):
             rho_reg, f_stat, df1, df2, phi, exp_hap, iso_bip_pair = _founder_yield_em(
-                _frozen(W_O, np.float64),
+                _frozen(W_O_chunk, np.float64),
                 mu_ro,
-                _frozen(W_C, np.float64),
+                _frozen(W_C_chunk, np.float64),
                 x0_ro,
                 x1_ro,
-                bin_ro,
+                _frozen(site_bin[c0:c1], np.int64),
                 excl_ro,
                 K,
                 int(em_iters),
                 float(prior_alpha),
             )
         valid = (df1 > 0) & (df2 > 0) & (f_stat > 0.0)
-        pval = np.ones(m, dtype=np.float64)
+        pval = np.ones(cm, dtype=np.float64)
         if np.any(valid):
             pval[valid] = f_dist.sf(f_stat[valid], df1[valid], df2[valid])
         win_active = pval < per_window_alpha
 
+        ba = best_active[c0:c1]
+        bp = best_pval[c0:c1]
         # Keep the best-p-value diagnostic everywhere, and update active rho_loss whenever a window improves pval
-        take = win_active & (~best_active | (pval < best_pval))
+        take = win_active & (~ba | (pval < bp))
         if np.any(take):
             cols = np.flatnonzero(take)
             r_act = rho_reg[:, cols]
             h_act = exp_hap[:, cols]
+            bip_act = iso_bip_pair[:, cols]
             ref_scale = np.ones(len(cols), dtype=np.float64)
             for j in range(len(cols)):
-                ok = h_act[:, j] > float(min_exposure)
+                ok = (h_act[:, j] > float(min_exposure)) & (~bip_act[:, j])
                 vals = r_act[ok, j] if np.any(ok) else r_act[:, j]
                 if len(vals) > 0:
                     ref_scale[j] = max(1e-6, float(np.quantile(vals, float(ref_quantile))))
             r_norm = np.clip(r_act / ref_scale[None, :], float(rho_floor), float(rho_ceiling))
             r_loss = np.minimum(r_norm, 1.0)
             r_loss[h_act <= float(min_exposure)] = 1.0
-            r_loss[iso_bip_pair[:, cols]] = 1.0
-            best_rho[:, cols] = r_loss
-            best_active[cols] = True
-            best_pval[cols] = pval[cols]
-            best_phi[cols] = phi[cols]
-            best_f[cols] = f_stat[cols]
+            r_loss[bip_act] = 1.0
+            gcols = c0 + cols
+            best_rho[:, gcols] = r_loss
+            best_active[gcols] = True
+            best_pval[gcols] = pval[cols]
+            best_phi[gcols] = phi[cols]
+            best_f[gcols] = f_stat[cols]
         # Track best p-value on inactive sites for diagnostics without touching rho
-        diag_better = (~best_active) & (pval < best_pval)
+        diag_better = (~best_active[c0:c1]) & (pval < best_pval[c0:c1])
         if np.any(diag_better):
-            best_pval[diag_better] = pval[diag_better]
-            best_phi[diag_better] = phi[diag_better]
-            best_f[diag_better] = f_stat[diag_better]
+            dcols = np.flatnonzero(diag_better)
+            gdcols = c0 + dcols
+            best_pval[gdcols] = pval[dcols]
+            best_phi[gdcols] = phi[dcols]
+            best_f[gdcols] = f_stat[dcols]
+
+    # Stream halo-padded site chunks when counts are lazy (PairArray) or W_O would exceed 128 MiB.
+    chunk_target_bytes = 128 << 20
+    need_chunk = (not isinstance(counts, np.ndarray)) or (n_samples * m * 8 > chunk_target_bytes)
+    if not need_chunk:
+        counts_ro = _frozen(counts, np.int32)
+        site_idx_ro = _frozen(site_idx, np.int64)
+        site_dp_ro = _frozen(site_dp_arr, np.int64)
+        pos_ro = _frozen(pos_a, np.int64)
+        for half_bp in windows:
+            with bounded_team(n_samples):
+                W_O, W_C = _windowed_dp_from_counts(
+                    counts_ro, site_idx_ro, site_dp_ro, float(denom), pos_ro, int(half_bp)
+                )
+            _apply_window(0, m, W_O, W_C)
+            del W_O, W_C
+    else:
+        max_half_bp = max(windows)
+        chunk_sites = max(1, chunk_target_bytes // max(1, n_samples * 16))
+        for c0 in range(0, m, chunk_sites):
+            c1 = min(m, c0 + chunk_sites)
+            h0 = int(np.searchsorted(pos_a, pos_a[c0] - max_half_bp, side="left"))
+            h1 = int(np.searchsorted(pos_a, pos_a[c1 - 1] + max_half_bp, side="right"))
+            halo_ev = site_idx[h0:h1]
+            halo_counts = (
+                counts[:, halo_ev] if isinstance(counts, np.ndarray) else counts.gather(slice(None), halo_ev)
+            )
+            halo_counts_ro = _frozen(halo_counts, np.int32)
+            local_idx_ro = _frozen(np.arange(h1 - h0, dtype=np.int64), np.int64)
+            halo_dp_ro = _frozen(site_dp_arr[halo_ev], np.int64)
+            halo_pos_ro = _frozen(pos_a[h0:h1], np.int64)
+            i0, i1 = c0 - h0, c1 - h0
+            for half_bp in windows:
+                with bounded_team(n_samples):
+                    W_O_h, W_C_h = _windowed_dp_from_counts(
+                        halo_counts_ro, local_idx_ro, halo_dp_ro, float(denom), halo_pos_ro, int(half_bp)
+                    )
+                _apply_window(c0, c1, W_O_h[:, i0:i1], W_C_h[i0:i1])
+                del W_O_h, W_C_h
+            del halo_counts, halo_counts_ro
 
     active_cols = np.flatnonzero(best_active & (best_rho.min(axis=0) < 1.0 - 1e-12)).astype(np.int64)
     rho_sparse = np.ascontiguousarray(best_rho[:, active_cols], dtype=np.float64)
@@ -819,7 +1275,10 @@ def refit_yield_loss(
 
     flag_cols = y_sites[eligible]
     flag_ev = np.asarray(site_indices, dtype=np.int64)[flag_cols]
-    obs_sub = np.array(observed[:, flag_cols], dtype=np.bool_, copy=True)
+    # Support compact per-active-site sample arrays (shape [..., len(y_sites)]) alongside full [..., L] arrays.
+    packed_active = observed.shape[1] == len(y_sites) and len(y_sites) < released_base.shape[1]
+    sample_cols = eligible if packed_active else flag_cols
+    obs_sub = np.array(observed[:, sample_cols], dtype=np.bool_, copy=True)
     if len(excluded_rows):
         obs_sub[np.asarray(excluded_rows, dtype=np.int64)] = False
 
@@ -827,18 +1286,21 @@ def refit_yield_loss(
     ms_arr = pair_mass if mass_second is None else mass_second
 
     laws_sub = np.ascontiguousarray(gather_laws(cohort, flag_ev), dtype=np.float64)
-    cnt_sub = np.ascontiguousarray(counts[:, flag_ev], dtype=np.int32)
+    cnt_sub = np.ascontiguousarray(
+        counts[:, flag_ev] if isinstance(counts, np.ndarray) else counts.gather(slice(None), flag_ev),
+        dtype=np.int32,
+    )
     rho_sub = np.ascontiguousarray(y_rho[:, eligible], dtype=np.float64)
     err_f, log_e, log_1me, b_alt, b_ref = sample_read_scalars(error, het)
 
     with bounded_team(len(flag_cols)):
         new_sub = _refit_yield_loss_kernel(
             _frozen(released_base[:, flag_cols], np.int8),
-            _frozen(labels[:, 0, flag_cols], np.int64),
-            _frozen(labels[:, 1, flag_cols], np.int64),
-            _frozen(pair_mass[:, flag_cols], np.float64),
-            _frozen(mf_arr[:, flag_cols], np.float64),
-            _frozen(ms_arr[:, flag_cols], np.float64),
+            _frozen(labels[:, 0, sample_cols], np.int64),
+            _frozen(labels[:, 1, sample_cols], np.int64),
+            _frozen(pair_mass[:, sample_cols], np.float64),
+            _frozen(mf_arr[:, sample_cols], np.float64),
+            _frozen(ms_arr[:, sample_cols], np.float64),
             _frozen(obs_sub, np.bool_),
             _frozen(cnt_sub, np.int32),
             _frozen(laws_sub, np.float64),

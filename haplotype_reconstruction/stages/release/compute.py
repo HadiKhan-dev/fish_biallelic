@@ -28,13 +28,22 @@ from .records import RELEASE
 
 
 @dataclass(frozen=True)
+class ReleaseEvidence:
+    """Minimal evidence slice required by founder release (no genotype likelihoods)."""
+
+    positions: np.ndarray
+    observed: np.ndarray
+    search_alleles_reversed: bool = False
+
+
+@dataclass(frozen=True)
 class ReleaseInputs:
     """Identity-checked upstream products with refit/painting panel views reconstructed."""
 
     assembly: AssemblyProduct
     painting: Painting
     refit: FounderRefit
-    evidence: ContigEvidence
+    evidence: ContigEvidence | ReleaseEvidence
 
 
 def _tail_release_source(

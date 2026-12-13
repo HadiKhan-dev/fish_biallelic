@@ -497,9 +497,11 @@ def evidence_differences(orig_run: Path, swap_run: Path) -> list[str]:
             for field in ("identifiable_sample_effects", "polish_failures", "sample_fit_failures",
                           "polish_steps", "polish_converged"):
                 va, vb = getattr(da, field, None), getattr(db, field, None)
-                if va is not None and va != vb:
+                if va != vb:
                     problems.append(f"{contig} {name}.{field}: {va} != {vb}")
-            if hasattr(da, "hyper_mean"):
+            if hasattr(da, "hyper_mean") != hasattr(db, "hyper_mean"):
+                problems.append(f"{contig} {name}.hyper_mean presence differs")
+            elif hasattr(da, "hyper_mean"):
                 if not _close(float(da.hyper_mean[0]), float(db.hyper_mean[0])):
                     problems.append(f"{contig} {name}.hyper_mean[0] differs")
                 if not _close(float(da.hyper_mean[1]), -float(db.hyper_mean[1])):
@@ -592,6 +594,8 @@ def vcf_differences(orig_run: Path, swap_run: Path, contigs: tuple[str, ...]) ->
         if not np.array_equal(sa["positions"], sb["positions"]) or sa["samples"] != sb["samples"]:
             problems.append(f"{contig}.samples.vcf.gz: axis differs")
             continue
+        if sa["filters"] != sb["filters"]:
+            problems.append(f"{contig}.samples.vcf.gz: FILTER values differ")
         ga, gb = sa["gt"], sb["gt"]
         a0, a1, pha = ga[..., 0], ga[..., 1], ga[..., 2].astype(bool)
         b0 = _flip_calls(gb[..., 0])
@@ -610,7 +614,9 @@ def vcf_differences(orig_run: Path, swap_run: Path, contigs: tuple[str, ...]) ->
             problems.append(f"{contig}.samples.vcf.gz: partial calls differ")
         if not np.array_equal(pha, phb):
             problems.append(f"{contig}.samples.vcf.gz: phased flags differ")
-        if sa["ps"] is not None and sb["ps"] is not None:
+        if (sa["ps"] is None) != (sb["ps"] is None):
+            problems.append(f"{contig}.samples.vcf.gz: PS presence differs")
+        elif sa["ps"] is not None and sb["ps"] is not None:
             if not np.array_equal(sa["ps"], sb["ps"]):
                 problems.append(f"{contig}.samples.vcf.gz: phase sets differ")
             both_het = pha & phb & full & (a0 != a1) & (b0 != b1)

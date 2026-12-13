@@ -17,6 +17,7 @@ import numpy as np
 from numba import get_num_threads, prange, types
 
 from ....core.kernels import kernel
+from ...shared.symmetry import ceil_snap as _ceil_snap
 from ..parameters import GAP_REFIT_CAVITY_MAX_BIN_MORGANS
 from .parameters import TINY_LIKELIHOOD
 
@@ -49,16 +50,6 @@ _MIN_NORMAL = 2.2250738585072014e-308
 # when every edge meets this floor, every reachable state satisfies predicted >= 1e-100 and
 # beta >= 1e-100 / s^2 so no competitive state can silently underflow to 0.0 before total <= _MIN_NORMAL.
 _MIN_EDGE_FLOOR = 1e-50
-
-
-def _ceil_snap(value: float, tol: float = _SNAP_TOL) -> int:
-    """``math.ceil(value)`` snapped to an exact integer when within ``tol`` relative rounding."""
-    if value <= 0.0:
-        return 0
-    nearest = round(value)
-    if nearest > 0 and abs(value - nearest) <= tol * max(1.0, abs(nearest)):
-        return int(nearest)
-    return math.ceil(value)
 
 
 def endpoint_midpoint_intervals(site_morgans: np.ndarray, starts: np.ndarray, stops: np.ndarray) -> np.ndarray:
@@ -327,7 +318,7 @@ def _emission_grid(h, gl, observed, cohort, starts, stops):
     emission = np.zeros((n, len(starts), s, s))
     background = np.empty(length)
     informative = np.empty(length, dtype=np.bool_)
-    code = np.empty((s, length), dtype=np.int64)
+    code = np.empty((k, length), dtype=np.int8)
     for site in range(length):
         called = 0
         alt = 0
@@ -338,18 +329,20 @@ def _emission_grid(h, gl, observed, cohort, starts, stops):
                 code[i, site] = h[i, site]
             else:
                 code[i, site] = 2
-        code[k, site] = 3
         background[site] = (1.0 + alt) / (2.0 + called)
         informative[site] = called > 0
     width = 0
     for b in range(len(starts)):
         width = max(width, stops[b] - starts[b])
-    pair_term = np.array(_CODE_PAIR_TERM)
+    pair_term = np.array(_CODE_PAIR_TERM, dtype=np.int8)
     tiny = TINY_LIKELIHOOD
     for sample in prange(n):
         terms = np.empty((width, _EMISSION_TERMS))
+        active_sites = np.empty(width, dtype=np.int64)
+        active_code = np.empty((k, width), dtype=np.int8)
         for b in range(len(starts)):
             start, stop = starts[b], stops[b]
+            n_active = 0
             for site in range(start, stop):
                 if not observed[sample, site] or not informative[site]:
                     continue
@@ -359,21 +352,35 @@ def _emission_grid(h, gl, observed, cohort, starts, stops):
                     cohort[sample, site, 1],
                     background[site],
                     tiny,
-                    terms[site - start],
+                    terms[n_active],
                 )
-            for i in range(s):
-                for j in range(i, s):
+                active_sites[n_active] = site
+                n_active += 1
+            if n_active == 0:
+                continue
+            for i in range(k):
+                for m_idx in range(n_active):
+                    active_code[i, m_idx] = code[i, active_sites[m_idx]]
+            for i in range(k):
+                value = 0.0
+                for m_idx in range(n_active):
+                    value += terms[m_idx, _SELF_TERM + active_code[i, m_idx]]
+                emission[sample, b, i, i] = value
+                for j in range(i + 1, k):
                     value = 0.0
-                    for site in range(start, stop):
-                        if not observed[sample, site] or not informative[site]:
-                            continue
-                        if i == j and i < k:
-                            term = _SELF_TERM + code[i, site]
-                        else:
-                            term = pair_term[4 * code[i, site] + code[j, site]]
-                        value += terms[site - start, term]
+                    for m_idx in range(n_active):
+                        value += terms[m_idx, pair_term[4 * active_code[i, m_idx] + active_code[j, m_idx]]]
                     emission[sample, b, i, j] = value
                     emission[sample, b, j, i] = value
+                value = 0.0
+                for m_idx in range(n_active):
+                    value += terms[m_idx, pair_term[4 * active_code[i, m_idx] + 3]]
+                emission[sample, b, i, k] = value
+                emission[sample, b, k, i] = value
+            value = 0.0
+            for m_idx in range(n_active):
+                value += terms[m_idx, _BACKGROUND_PAIR_TERM]
+            emission[sample, b, k, k] = value
     return emission, background
 
 
@@ -414,7 +421,7 @@ def _emission_grid_with_code2(h, gl, observed, cohort, starts, stops):
     em_self_c2 = np.zeros((n, bins))
     background = np.empty(length)
     informative = np.empty(length, dtype=np.bool_)
-    code = np.empty((s, length), dtype=np.int64)
+    code = np.empty((k, length), dtype=np.int8)
     for site in range(length):
         called = 0
         alt = 0
@@ -425,19 +432,21 @@ def _emission_grid_with_code2(h, gl, observed, cohort, starts, stops):
                 code[i, site] = h[i, site]
             else:
                 code[i, site] = 2
-        code[k, site] = 3
         background[site] = (1.0 + alt) / (2.0 + called)
         informative[site] = called > 0
     width = 0
     for b in range(bins):
         width = max(width, stops[b] - starts[b])
-    pair_term = np.array(_CODE_PAIR_TERM)
+    pair_term = np.array(_CODE_PAIR_TERM, dtype=np.int8)
     tiny = TINY_LIKELIHOOD
     for sample in prange(n):
         terms = np.empty((width, _EMISSION_TERMS))
+        active_sites = np.empty(width, dtype=np.int64)
+        active_code = np.empty((k, width), dtype=np.int8)
         for b in range(bins):
             start, stop = starts[b], stops[b]
             self_val = 0.0
+            n_active = 0
             for site in range(start, stop):
                 if not observed[sample, site] or not informative[site]:
                     continue
@@ -447,30 +456,47 @@ def _emission_grid_with_code2(h, gl, observed, cohort, starts, stops):
                     cohort[sample, site, 1],
                     background[site],
                     tiny,
-                    terms[site - start],
+                    terms[n_active],
                 )
-                self_val += terms[site - start, _SELF_UNCALLED_TERM]
+                self_val += terms[n_active, _SELF_UNCALLED_TERM]
+                active_sites[n_active] = site
+                n_active += 1
+            if n_active == 0:
+                continue
             em_self_c2[sample, b] = self_val
-            for j in range(s):
+            for i in range(k):
+                for m_idx in range(n_active):
+                    active_code[i, m_idx] = code[i, active_sites[m_idx]]
+            for j in range(k):
                 uval = 0.0
-                for site in range(start, stop):
-                    if not observed[sample, site] or not informative[site]:
-                        continue
-                    uval += terms[site - start, pair_term[8 + code[j, site]]]
+                for m_idx in range(n_active):
+                    uval += terms[m_idx, pair_term[8 + active_code[j, m_idx]]]
                 em_unc[sample, b, j] = uval
-            for i in range(s):
-                for j in range(i, s):
+            uval = 0.0
+            bg_unc_term = pair_term[11]
+            for m_idx in range(n_active):
+                uval += terms[m_idx, bg_unc_term]
+            em_unc[sample, b, k] = uval
+            for i in range(k):
+                value = 0.0
+                for m_idx in range(n_active):
+                    value += terms[m_idx, _SELF_TERM + active_code[i, m_idx]]
+                emission[sample, b, i, i] = value
+                for j in range(i + 1, k):
                     value = 0.0
-                    for site in range(start, stop):
-                        if not observed[sample, site] or not informative[site]:
-                            continue
-                        if i == j and i < k:
-                            term = _SELF_TERM + code[i, site]
-                        else:
-                            term = pair_term[4 * code[i, site] + code[j, site]]
-                        value += terms[site - start, term]
+                    for m_idx in range(n_active):
+                        value += terms[m_idx, pair_term[4 * active_code[i, m_idx] + active_code[j, m_idx]]]
                     emission[sample, b, i, j] = value
                     emission[sample, b, j, i] = value
+                value = 0.0
+                for m_idx in range(n_active):
+                    value += terms[m_idx, pair_term[4 * active_code[i, m_idx] + 3]]
+                emission[sample, b, i, k] = value
+                emission[sample, b, k, i] = value
+            value = 0.0
+            for m_idx in range(n_active):
+                value += terms[m_idx, _BACKGROUND_PAIR_TERM]
+            emission[sample, b, k, k] = value
     return emission, em_unc, em_self_c2
 
 
@@ -506,7 +532,7 @@ def _emission_grid_blocks(h, gl, observed, cohort, starts, stops, blocks, emissi
         width = max(width, stops[b] - starts[b])
     background = np.empty((m, width))
     informative = np.empty((m, width), dtype=np.bool_)
-    code = np.empty((m, s, width), dtype=np.int8)
+    code = np.empty((m, k, width), dtype=np.int8)
     for idx in range(m):
         b = blocks[idx]
         start, stop = starts[b], stops[b]
@@ -521,17 +547,19 @@ def _emission_grid_blocks(h, gl, observed, cohort, starts, stops, blocks, emissi
                     code[idx, i, off] = h[i, site]
                 else:
                     code[idx, i, off] = 2
-            code[idx, k, off] = 3
             background[idx, off] = (1.0 + alt) / (2.0 + called)
             informative[idx, off] = called > 0
-    pair_term = np.array(_CODE_PAIR_TERM)
+    pair_term = np.array(_CODE_PAIR_TERM, dtype=np.int8)
     tiny = TINY_LIKELIHOOD
     for sample in prange(n):
         terms = np.empty((width, _EMISSION_TERMS))
+        active_offs = np.empty(width, dtype=np.int64)
+        active_code = np.empty((k, width), dtype=np.int8)
         for idx in range(m):
             b = blocks[idx]
             start, stop = starts[b], stops[b]
             length_b = stop - start
+            n_active = 0
             for off in range(length_b):
                 site = start + off
                 if not observed[sample, site] or not informative[idx, off]:
@@ -542,22 +570,38 @@ def _emission_grid_blocks(h, gl, observed, cohort, starts, stops, blocks, emissi
                     cohort[sample, site, 1],
                     background[idx, off],
                     tiny,
-                    terms[off],
+                    terms[n_active],
                 )
-            for i in range(s):
-                for j in range(i, s):
+                active_offs[n_active] = off
+                n_active += 1
+            if n_active == 0:
+                for i in range(s):
+                    for j in range(s):
+                        emission[sample, b, i, j] = 0.0
+                continue
+            for i in range(k):
+                for m_idx in range(n_active):
+                    active_code[i, m_idx] = code[idx, i, active_offs[m_idx]]
+            for i in range(k):
+                value = 0.0
+                for m_idx in range(n_active):
+                    value += terms[m_idx, _SELF_TERM + active_code[i, m_idx]]
+                emission[sample, b, i, i] = value
+                for j in range(i + 1, k):
                     value = 0.0
-                    for off in range(length_b):
-                        site = start + off
-                        if not observed[sample, site] or not informative[idx, off]:
-                            continue
-                        if i == j and i < k:
-                            term = _SELF_TERM + code[idx, i, off]
-                        else:
-                            term = pair_term[4 * code[idx, i, off] + code[idx, j, off]]
-                        value += terms[off, term]
+                    for m_idx in range(n_active):
+                        value += terms[m_idx, pair_term[4 * active_code[i, m_idx] + active_code[j, m_idx]]]
                     emission[sample, b, i, j] = value
                     emission[sample, b, j, i] = value
+                value = 0.0
+                for m_idx in range(n_active):
+                    value += terms[m_idx, pair_term[4 * active_code[i, m_idx] + 3]]
+                emission[sample, b, i, k] = value
+                emission[sample, b, k, i] = value
+            value = 0.0
+            for m_idx in range(n_active):
+                value += terms[m_idx, _BACKGROUND_PAIR_TERM]
+            emission[sample, b, k, k] = value
 
 
 @kernel(
@@ -853,9 +897,14 @@ def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, co
     background copies (0, 1, 2): the smallest count among state pairs whose posterior weight is
     within ``count_band`` times the largest weight (the conservative side)."""
     n, bins, s, _ = weights.shape
-    pi = np.full(s, (1 - background_mass) / (s - 1))
-    pi[-1] = background_mass
+    if s <= 0:
+        return np.zeros((n, bins), dtype=np.int8)
     slots = np.empty((n, bins), dtype=np.int8)
+    if s == 1:
+        pi = np.ones(1, dtype=np.float64)
+    else:
+        pi = np.full(s, (1.0 - background_mass) / (s - 1))
+        pi[-1] = background_mass
     min_pos_pi = 1.0
     has_pos_pi = False
     for i in range(s):
@@ -865,12 +914,13 @@ def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, co
                 has_pos_pi = True
     if not has_pos_pi:
         min_pos_pi = 0.0
-    has_tiny_edge = False
-    for b in range(1, bins):
-        u = rate * intervals_morgans[b - 1]
-        if not (u > 0.0 and -math.expm1(-u) * min_pos_pi >= _MIN_EDGE_FLOOR):
-            has_tiny_edge = True
-            break
+    has_tiny_edge = (not has_pos_pi) or (min_pos_pi < _MIN_EDGE_FLOOR)
+    if not has_tiny_edge:
+        for b in range(1, bins):
+            u = rate * intervals_morgans[b - 1]
+            if not (u > 0.0 and -math.expm1(-u) * min_pos_pi >= _MIN_EDGE_FLOOR):
+                has_tiny_edge = True
+                break
     active = min(n, max(1, lanes))
     for lane in prange(active):
         predicted = np.empty((bins, s, s))
@@ -883,30 +933,74 @@ def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, co
                     if b:
                         x = _redraw_forward(x, pi, -np.expm1(-(rate * intervals_morgans[b - 1])))
                     predicted[b] = x
-                    e_b[:, :] = np.exp(weights[sample, b] - np.max(weights[sample, b]))
+                    m_e = -np.inf
+                    for i in range(s):
+                        if pi[i] > 0.0:
+                            for j in range(s):
+                                if pi[j] > 0.0:
+                                    v = weights[sample, b, i, j]
+                                    if math.isnan(v) or v == np.inf:
+                                        ok = False
+                                        break
+                                    if v > m_e:
+                                        m_e = v
+                        if not ok:
+                            break
+                    if not ok or not math.isfinite(m_e):
+                        ok = False
+                        break
+                    for i in range(s):
+                        for j in range(s):
+                            if pi[i] > 0.0 and pi[j] > 0.0:
+                                v = weights[sample, b, i, j]
+                                e_b[i, j] = 0.0 if v == -np.inf else math.exp(v - m_e)
+                            else:
+                                e_b[i, j] = 0.0
                     x = x * e_b
                     total = x.sum()
                     if not (total > _MIN_NORMAL and math.isfinite(total)):
                         ok = False
                         break
-                    x /= total
+                    x = x / total
             if ok:
                 beta = np.ones((s, s))
                 for b in range(bins - 1, -1, -1):
-                    e_b[:, :] = np.exp(weights[sample, b] - np.max(weights[sample, b]))
+                    m_e = -np.inf
+                    for i in range(s):
+                        if pi[i] > 0.0:
+                            for j in range(s):
+                                if pi[j] > 0.0:
+                                    v = weights[sample, b, i, j]
+                                    if math.isnan(v) or v == np.inf:
+                                        ok = False
+                                        break
+                                    if v > m_e:
+                                        m_e = v
+                        if not ok:
+                            break
+                    if not ok or not math.isfinite(m_e):
+                        ok = False
+                        break
+                    for i in range(s):
+                        for j in range(s):
+                            if pi[i] > 0.0 and pi[j] > 0.0:
+                                v = weights[sample, b, i, j]
+                                e_b[i, j] = 0.0 if v == -np.inf else math.exp(v - m_e)
+                            else:
+                                e_b[i, j] = 0.0
                     w = predicted[b] * beta
                     total = w.sum()
                     if not (total > _MIN_NORMAL and math.isfinite(total)):
                         ok = False
                         break
-                    w /= total
+                    w = w / total
                     predicted[b] = w
                     post = w * e_b
                     total = post.sum()
                     if not (total > _MIN_NORMAL and math.isfinite(total)):
                         ok = False
                         break
-                    post /= total
+                    post = post / total
                     best = post[0, 0]
                     for i in range(s):
                         for j in range(s):
@@ -927,7 +1021,7 @@ def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, co
                         if not (total > _MIN_NORMAL and math.isfinite(total)):
                             ok = False
                             break
-                        beta /= total
+                        beta = beta / total
             if ok:
                 weights[sample] = predicted
             else:
@@ -945,18 +1039,23 @@ def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, co
                     predicted[b] = log_x
                     m_e = -np.inf
                     for i in range(s):
-                        for j in range(s):
-                            v = weights[sample, b, i, j]
-                            if v > m_e:
-                                m_e = v
+                        if pi[i] > 0.0:
+                            for j in range(s):
+                                if pi[j] > 0.0:
+                                    v = weights[sample, b, i, j]
+                                    if v > m_e:
+                                        m_e = v
                     if math.isfinite(m_e):
                         for i in range(s):
                             for j in range(s):
-                                log_e[i, j] = weights[sample, b, i, j] - m_e
+                                if pi[i] > 0.0 and pi[j] > 0.0:
+                                    log_e[i, j] = weights[sample, b, i, j] - m_e
+                                else:
+                                    log_e[i, j] = -np.inf
                     else:
                         for i in range(s):
                             for j in range(s):
-                                log_e[i, j] = 0.0
+                                log_e[i, j] = 0.0 if (pi[i] > 0.0 and pi[j] > 0.0) else -np.inf
                     for i in range(s):
                         for j in range(s):
                             log_x[i, j] = log_x[i, j] + log_e[i, j]
@@ -975,18 +1074,23 @@ def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, co
                 for b in range(bins - 1, -1, -1):
                     m_e = -np.inf
                     for i in range(s):
-                        for j in range(s):
-                            v = weights[sample, b, i, j]
-                            if v > m_e:
-                                m_e = v
+                        if pi[i] > 0.0:
+                            for j in range(s):
+                                if pi[j] > 0.0:
+                                    v = weights[sample, b, i, j]
+                                    if v > m_e:
+                                        m_e = v
                     if math.isfinite(m_e):
                         for i in range(s):
                             for j in range(s):
-                                log_e[i, j] = weights[sample, b, i, j] - m_e
+                                if pi[i] > 0.0 and pi[j] > 0.0:
+                                    log_e[i, j] = weights[sample, b, i, j] - m_e
+                                else:
+                                    log_e[i, j] = -np.inf
                     else:
                         for i in range(s):
                             for j in range(s):
-                                log_e[i, j] = 0.0
+                                log_e[i, j] = 0.0 if (pi[i] > 0.0 and pi[j] > 0.0) else -np.inf
                     for i in range(s):
                         for j in range(s):
                             log_w[i, j] = predicted[b, i, j] + log_beta[i, j]
@@ -996,10 +1100,9 @@ def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, co
                             for j in range(s):
                                 weights[sample, b, i, j] = math.exp(log_w[i, j] - lse_w)
                     else:
-                        inv_ss = 1.0 / (s * s)
                         for i in range(s):
                             for j in range(s):
-                                weights[sample, b, i, j] = inv_ss
+                                weights[sample, b, i, j] = pi[i] * pi[j]
                     for i in range(s):
                         for j in range(s):
                             log_post[i, j] = log_w[i, j] + log_e[i, j]
@@ -1157,11 +1260,12 @@ def _cavity_block_stats(cavity, em_full, em_unc, em_self_c2, block_recomb):
 
 
 def cavity_workspace_bytes(samples: int, sites: int, blocks: int, founders: int, threads: int = 1) -> int:
-    """Peak additional bytes of the cavity-zipper HMM: GL/mask slices, em_full and cav (two N x B x S x S
-    arrays, zero third 4D tensor), em_unc, thread forward buffers and refit outputs."""
+    """Peak additional bytes of the cavity-zipper HMM: GL, float64[N, L, 2] cohort law and mask slices,
+    em_full and cav (two N x B_sub x S x S arrays, zero third 4D tensor), em_unc, thread forward buffers
+    and refit outputs."""
     s = int(founders) + 1
     active = min(int(samples), max(1, int(threads)))
-    slices = int(samples) * int(sites) * (3 * 8 + 1)
+    slices = int(samples) * int(sites) * (3 * 8 + 2 * 8 + 1)
     grids = 2 * 8 * int(samples) * int(blocks) * s * s
     code2 = 8 * int(samples) * int(blocks) * (s + 1)
     scratch = 8 * int(blocks) * s * s * active

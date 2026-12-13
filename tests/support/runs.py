@@ -17,8 +17,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from importlib import metadata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,7 +28,16 @@ PACKAGE = ROOT / "haplotype_reconstruction"
 CACHE = Path(os.environ.get("HR_SUITE_RUNS") or Path.home() / ".cache/haplotype-reconstruction/suite-runs")
 # Threads are the package's to set inside a run (engine/runtime.py); the one-thread limits of test workers must not
 # leak into the builds.
-_THREAD_VARIABLES = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS")
+_THREAD_VARIABLES = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "NUMBA_NUM_THREADS",
+)
+_DIGEST_PACKAGES = ("numpy", "numba", "llvmlite", "scipy", "cyvcf2", "blosc2", "hdbscan")
+_OPERATIONAL_NUMBA_VARS = frozenset({"NUMBA_CACHE_DIR", "NUMBA_NUM_THREADS", "NUMBA_THREADING_LAYER"})
 
 
 # Exceeds engine.runtime.COORDINATOR_GRACE_SECONDS (20 s) so an isolated coordinator session finishes
@@ -56,8 +67,26 @@ class CancelScope:
 
 def code_digest() -> str:
     digest = hashlib.sha256()
-    for path in sorted(PACKAGE.rglob("*.py")) + sorted(PACKAGE.rglob("*.toml")):
-        digest.update(path.relative_to(PACKAGE).as_posix().encode() + b"\0" + path.read_bytes() + b"\0")
+    for pattern in ("*.py", "*.toml", "*.csv", "*.npz"):
+        for path in sorted(PACKAGE.rglob(pattern), key=lambda item: item.relative_to(PACKAGE).as_posix()):
+            rel = path.relative_to(PACKAGE)
+            if not path.is_file() or "__pycache__" in rel.parts:
+                continue
+            digest.update(rel.as_posix().encode("utf-8", "surrogateescape") + b"\0" + path.read_bytes() + b"\0")
+    support_dir = Path(__file__).resolve().parent
+    for helper_name in ("designs.py", "swap.py"):
+        helper = support_dir / helper_name
+        if helper.is_file():
+            digest.update(f"tests/support/{helper_name}".encode() + b"\0" + helper.read_bytes() + b"\0")
+    for pkg in _DIGEST_PACKAGES:
+        try:
+            ver = metadata.version(pkg)
+        except metadata.PackageNotFoundError:
+            ver = "missing"
+        digest.update(f"pkg:{pkg}={ver}".encode("utf-8", "surrogateescape") + b"\0")
+    for name in sorted(os.environ):
+        if name.startswith("NUMBA_") and name not in _OPERATIONAL_NUMBA_VARS:
+            digest.update(f"env:{name}={os.environ[name]}".encode("utf-8", "surrogateescape") + b"\0")
     return digest.hexdigest()
 
 
@@ -166,8 +195,7 @@ def build(name: str, cores: int, code: str | None = None, *, cancel: CancelScope
     if cancel is not None and cancel.cancelled:
         raise BuildCancelled(f"build of {name} cancelled before start")
     CACHE.mkdir(parents=True, exist_ok=True)
-    partial = CACHE / f"{final.name}.partial-{os.uname().nodename}-{os.getpid()}"
-    partial.mkdir()
+    partial = Path(tempfile.mkdtemp(prefix=f"{final.name}.partial-{os.uname().nodename}-{os.getpid()}-", dir=CACHE))
     started = time.time()
     try:
         steps = DESIGNS[name].build(partial, cores=cores, scratch=scratch(), cancel=cancel)

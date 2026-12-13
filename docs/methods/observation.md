@@ -140,9 +140,7 @@ How a copy comes to be unexplained is a separate process in each of three forms 
   painting's panel-error chain, the same two-state process in base pairs whose share and rate each component
   estimates ([pr06](painting.md#pr06), [pr08](painting.md#pr08));
 - a painting failure, a stretch over which a painted homologue is not its relative's, with entry rate `FAILURE_RATE`
-  per Morgan of the working map and mean length `FAILURE_LENGTH` Morgans: read by the pedigree's relationship model,
-  its parent scoring (each candidate's transmitted law, with the painting's estimated tract chain,
-  [ps06](pedigree.md#ps06)) and the family phase.
+  per Morgan of the working map and mean length `FAILURE_LENGTH` Morgans: read by the family phase.
 
 On the standing simulated crosses, without injected stretches, every unexplained stretch of a sample copy is a panel error shared by all carriers (share of
 copy-windows $10^{-5}$ to $10^{-3}$, about 1 % at 16 founder haplotypes, runs of about 25 kb), and parent-child painted

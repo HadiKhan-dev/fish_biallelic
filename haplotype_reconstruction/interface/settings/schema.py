@@ -293,6 +293,7 @@ class ExportSection:
         "Write every input biallelic SNP that reached the site filter (FILTER "
         "PASS for kept sites, the rule codes r1-r5 for removed ones); false writes only "
         "the kept sites.",
+        affects_results=False,
     )
 
 
@@ -684,7 +685,7 @@ class Settings:
     quality: QualitySection = section(QualitySection, "Evidence quality control and read model.")
     genetic_map: GeneticMapSection = section(GeneticMapSection, "Inference genetic map.")
     assembly: AssemblySection = section(AssemblySection, "Founder assembly.")
-    painting: PaintingSection = section(PaintingSection, "Optional painting outputs.")
+    painting: PaintingSection = section(PaintingSection, "Haplotype painting model and optional painting outputs.")
     family_phase: FamilyPhaseSection = section(FamilyPhaseSection, "Family phase.")
     recombination: RecombinationSection = section(RecombinationSection, "Recombination maps.")
     export: ExportSection = section(ExportSection, "Final products: founder and sample VCFs.")
@@ -757,6 +758,7 @@ __all__ = [
     "InputSection",
     "QualitySection",
     "GeneticMapSection",
+    "AssemblySection",
     "PaintingSection",
     "FamilyPhaseSection",
     "RecombinationSection",

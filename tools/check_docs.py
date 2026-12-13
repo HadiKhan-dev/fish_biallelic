@@ -33,11 +33,11 @@ from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1]
 DOCS = SOURCE / "docs"
+TOOLS = SOURCE / "tools"
 PACKAGE = SOURCE / "haplotype_reconstruction"
-if str(SOURCE) not in sys.path:
-    sys.path.insert(0, str(SOURCE))
-if str(DOCS) not in sys.path:
-    sys.path.insert(0, str(DOCS))
+for directory in (SOURCE, DOCS, TOOLS):
+    if str(directory) not in sys.path:
+        sys.path.insert(0, str(directory))
 
 HISTORY_PAGES = ("CHANGELOG.md",)
 HISTORY_PHRASES = re.compile(
@@ -45,8 +45,13 @@ HISTORY_PHRASES = re.compile(
     r"has been removed|now replaced|earlier (?:release|version)s?|in (?:release |version )?3\.\d+)\b",
     re.IGNORECASE,
 )
-# Methods pages describe the current model only (WP_IN4 §3): any release number there is history.
-METHODS_VERSION = re.compile(r"\b(?:release|version) \d+(?:\.\d+)*\b|\b[34]\.\d+(?:\.\d+)?(?= (?:did|used|had|kept))")
+# Methods pages describe the current model only (WP_IN4 §3): flag release/version history prose.
+METHODS_VERSION = re.compile(
+    r"\b(?:release|version)\s+\d+(?:\.\d+)*\b"
+    r"|\bv[34]\.\d+(?:\.\d+)?\b"
+    r"|\b[34]\.\d+(?:\.\d+)?(?=\s+(?:did|used|had|kept|was|were)\b)",
+    re.IGNORECASE,
+)
 SITE_PATH = re.compile(r"/(?:rds|home)/|\b(?:CSD3|Cambridge)\b")
 TODO = re.compile(r"TODO\(([^)]*)\)")
 CODE_SPAN = re.compile(r"(`+)(.+?)\1")
@@ -58,7 +63,7 @@ TOML_KEY_SPAN = re.compile(r"^\[([a-z_][\w.]*)\](?:\s+([a-z_]\w*)(?:\s*=\s*(.+))
 CONSTANT_SPAN = re.compile(r"^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)(?:\s*=\s*(.+))?$")
 MODULE_FILE_SPAN = re.compile(r"^(?:haplotype_reconstruction/)?([\w/]+\.py)$")
 DOCS_REFERENCE = re.compile(r"\bdocs/([\w/.-]+?\.md)(?:#([\w.-]+))?")
-OUTPUT_NAME = re.compile(r"\.(?:csv|tsv|json|png|pdf|csv\.gz|tsv\.gz|npz|vcf\.gz|bcf|csi|tbi)$")
+OUTPUT_NAME = re.compile(r"\.(?:csv|tsv|json|png|pdf|csv\.gz|tsv\.gz|npz|vcf\.gz|bcf|csi|tbi)\Z")
 
 # Package subtrees allowed to touch the process environment: the runtime only (ARCHITECTURE_40 §1, WP_IN4 §4.6).
 ENVIRONMENT_OWNERS = ("engine",)
@@ -155,15 +160,26 @@ def evaluation_keys(package: Path = PACKAGE) -> dict[str, str]:
     return {column_name(key): where for key, where in keys.items() if key not in EVALUATION_INTERNAL_KEYS}
 
 
+EVALUATION_FAMILY_PREFIXES = ("identity_", "identity_set_")
+
+
 def undefined_evaluation_keys(dictionary: str, package: Path = PACKAGE) -> list[tuple[str, str]]:
-    """Evaluation keys absent from the D7 section's code spans (a family member matches by suffix)."""
+    """Evaluation keys absent from the D7 section's code spans (identity families match explicit prefixes)."""
     start = dictionary.find("## D7")
-    section = dictionary[start : dictionary.find("\n## ", start + 1)] if start >= 0 else ""
+    if start < 0:
+        section = ""
+    else:
+        end = dictionary.find("\n## ", start + 1)
+        section = dictionary[start:] if end < 0 else dictionary[start:end]
     tokens = {span[1] for span in CODE_SPAN.findall(section)}
     return [
         (key, where)
         for key, where in sorted(evaluation_keys(package).items())
-        if not any(token == key or token.endswith("_" + key) for token in tokens)
+        if key not in tokens
+        and not (
+            where.startswith("evaluation/identity.py:")
+            and any(prefix + key in tokens for prefix in EVALUATION_FAMILY_PREFIXES)
+        )
     ]
 
 
@@ -253,7 +269,7 @@ def name_patterns(path: Path) -> list[tuple[int, str]]:
             )
         else:
             continue
-        if text.endswith(".tmp") or "/" in text or " " in text or not OUTPUT_NAME.search(text):
+        if "/" in text or any(ch.isspace() for ch in text) or not OUTPUT_NAME.search(text):
             continue
         if text.startswith("*") or not text.startswith("."):
             found.append((node.lineno, text))
@@ -346,7 +362,15 @@ class Checker:
         self.keys = {(row["section"], row["key"]): row for row in rows}
         self.sections = {row["section"] for row in rows if row["section"]}
         self.parameter_rows = generate_references.parameter_catalog()
-        self.roots = {row["owner"]: row["module"] for row in self.parameter_rows if row["owner"]}
+        # Key by qualified module.ClassName so identically named classes (e.g. SelectionParameters) never collide.
+        self.roots = {
+            f"{row['module']}.{row['owner']}": (row["module"], row["owner"])
+            for row in self.parameter_rows
+            if row["owner"]
+        }
+        self.owners_by_name: dict[str, list[str]] = {}
+        for qualified_owner, (_, owner) in self.roots.items():
+            self.owners_by_name.setdefault(owner, []).append(qualified_owner)
         self.parameter_names = {row["name"] for row in self.parameter_rows} | {
             row["owner"] for row in self.parameter_rows
         }
@@ -404,7 +428,7 @@ class Checker:
                 import tomllib
 
                 cursor[key] = tomllib.loads(f"value = {value}")["value"]
-            except Exception:
+            except tomllib.TOMLDecodeError:
                 cursor[key] = value
             self.check_toml_mapping(page, number, mapping, f"[{section}] {key} = {value}")
 
@@ -537,17 +561,40 @@ class Checker:
             or re.fullmatch(r"[A-Z][A-Z0-9_]*(\.[A-Z]+)?", value) is not None
         )
 
+    def _is_parameter_root(self, dotted: str) -> bool:
+        head = dotted.split(".")[0]
+        return head in self.owners_by_name or any(dotted.startswith(prefix + ".") for prefix in self.roots)
+
+    @staticmethod
+    def _resolve_owner_attr(module_name: str, owner_name: str, tail: str):
+        module = importlib.import_module("haplotype_reconstruction." + module_name)
+        value = getattr(module, owner_name)()
+        for part in tail.split("."):
+            if not hasattr(value, part):
+                return False, None
+            value = getattr(value, part)
+        return True, value
+
     def resolve_constant(self, dotted: str):
         """Resolve only parameter declarations, never arbitrary science imports."""
+        for qualified_owner, (module_name, owner_name) in self.roots.items():
+            prefix = qualified_owner + "."
+            if dotted.startswith(prefix):
+                return self._resolve_owner_attr(module_name, owner_name, dotted[len(prefix) :])
         head, _, tail = dotted.partition(".")
-        if head in self.roots:
-            module = importlib.import_module("haplotype_reconstruction." + self.roots[head])
-            value = getattr(module, head)()
-            for part in tail.split("."):
-                if not hasattr(value, part):
-                    return False, None
-                value = getattr(value, part)
-            return True, value
+        if head in self.owners_by_name:
+            matches = []
+            for qualified_owner in self.owners_by_name[head]:
+                module_name, owner_name = self.roots[qualified_owner]
+                found, value = self._resolve_owner_attr(module_name, owner_name, tail)
+                if found:
+                    matches.append((qualified_owner, value))
+            if len(matches) == 1:
+                return True, matches[0][1]
+            if len(matches) > 1:
+                candidates = ", ".join(owner for owner, _ in matches)
+                raise ValueError(f"ambiguous constant {dotted}; qualify with module name ({candidates})")
+            return False, None
         for row in self.parameter_rows:
             qualified = ".".join(part for part in (row["module"], row["owner"], row["name"]) if part)
             if dotted == qualified:
@@ -614,16 +661,21 @@ class Checker:
                 and value_text.strip() not in ("True", "False", "None")
             ):
                 value_text = None  # a placeholder value: check only that the name exists
-            if value_text is None and head not in self.roots:
+            is_root = self._is_parameter_root(dotted)
+            if value_text is None and not is_root:
                 return  # module paths, attribute names in prose: not checked
-            if head not in self.roots:
+            if not is_root:
                 section, _, key = dotted.rpartition(".")
                 if (section, key) in self.keys:
                     self.check_key_span(page, number, section, key, value_text)
                     return
-            found, actual = self.resolve_constant(dotted)
+            try:
+                found, actual = self.resolve_constant(dotted)
+            except ValueError as error:
+                self.error(page, number, str(error))
+                return
             if not found:
-                if head in self.roots or value_text is not None:
+                if is_root or value_text is not None:
                     self.error(page, number, f"no such constant: {dotted}")
                 return
             if value_text is None:
@@ -701,12 +753,14 @@ class Checker:
                     phrase = HISTORY_PHRASES.search(without_code)
                     if phrase:
                         self.warn(page, number, f"history phrasing: {phrase.group(0)!r}")
-                    if methods and METHODS_VERSION.search(without_code):
-                        self.warn(
-                            page,
-                            number,
-                            f"release history in a methods page: {METHODS_VERSION.search(without_code).group(0)!r}",
-                        )
+                    if methods:
+                        version_match = METHODS_VERSION.search(without_code)
+                        if version_match:
+                            self.warn(
+                                page,
+                                number,
+                                f"release history in a methods page: {version_match.group(0)!r}",
+                            )
                 if not historical_links:
                     for target in LINK.findall(without_code):
                         self.check_link(page, number, target)
@@ -759,6 +813,8 @@ class Checker:
 
     def check_generated(self, pages: dict[str, str] | None = None):
         """Every committed generated reference equals the generators' current output."""
+        import generate_kernel_table
+
         if pages is None:
             try:
                 import generate_docs
@@ -767,10 +823,30 @@ class Checker:
             except Exception as error:  # a generator refusing the source is a documentation failure
                 self.errors.append(f"docs/generate_docs.py: generators failed: {type(error).__name__}: {error}")
                 return
+        discovered = set(generate_kernel_table.discover_kernel_modules(PACKAGE))
+        kernels_page = "docs/developer/kernels.md"
+        if kernels_page in pages:
+            missing_generated = sorted(discovered - set(generate_kernel_table.page_roots(pages[kernels_page])))
+            if missing_generated:
+                self.errors.append(
+                    f"{kernels_page}: generator omitted {len(missing_generated)} @kernel module(s): "
+                    + ", ".join(missing_generated[:5])
+                    + (" ..." if len(missing_generated) > 5 else "")
+                )
         for name, expected in pages.items():
             path = SOURCE / name
             if not path.exists() or path.read_text() != expected:
                 self.errors.append(f"{name}: stale generated reference; run python docs/generate_docs.py")
+        committed_kernels = SOURCE / kernels_page
+        if committed_kernels.exists():
+            committed_roots = set(generate_kernel_table.page_roots(committed_kernels.read_text()))
+            missing_committed = sorted(discovered - committed_roots)
+            if missing_committed:
+                self.errors.append(
+                    f"{kernels_page}: missing {len(missing_committed)} auto-discovered @kernel module(s): "
+                    + ", ".join(missing_committed[:5])
+                    + (" ..." if len(missing_committed) > 5 else "")
+                )
 
     def check_environment(self, package: Path = PACKAGE):
         """Every runtime environment read is in the generated environment reference; nothing else reads it."""
@@ -788,21 +864,6 @@ class Checker:
                 self.errors.append(f"{row['source']}:{row['line']}: environment read {row['name']} is undocumented")
         for access in environment_access(package):
             self.errors.append(f"haplotype_reconstruction/{access}: only the runtime may use the process environment")
-
-    def section(self, path: Path, anchor: str) -> list[str] | None:
-        """Lines from an explicit anchor up to the next explicit anchor or same-or-higher heading."""
-        lines = path.read_text().splitlines()
-        marker = f'<a id="{anchor}"></a>'
-        try:
-            start = lines.index(marker)
-        except ValueError:
-            return None
-        body = []
-        for line in lines[start + 1 :]:
-            if EXPLICIT_ANCHOR.search(line) or (body and re.match(r"^#{1,2}\s", line)):
-                break
-            body.append(line)
-        return body
 
     def check_docstring_links(self):
         """Documentation paths cited in package source resolve to a page and, when given, an anchor."""

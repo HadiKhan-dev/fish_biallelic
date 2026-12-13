@@ -1,10 +1,12 @@
 """Equal-material units of a working genetic map, shared by relatedness support and pedigree resampling.
 
 A genome axis is the working-map coordinate (Morgans) of ordered points (painting bins or family sites), in
-configured contig order, with no gap between consecutive pieces of the axis. It is cut at every whole multiple of
-the unit length; a point exactly at a cut belongs to the unit on its right, and a final piece shorter than the tail
-length joins the unit before it (``unit_count``). Empty nominal units are omitted. Units may straddle contigs:
-chromosomes assort independently, so straddling only weakens the dependence between units.
+configured contig order, with no gap between consecutive pieces of the axis. ``unit_count`` sets the nominal unit
+count (whole ``unit_morgans`` pieces plus one for a final piece of at least ``tail_morgans``), and
+``partition_coordinates`` partitions the axis symmetrically across those equal-length buckets via
+``split_symmetric_distances`` (omitting empty buckets), assigning each occupied unit its telescoping midpoint-cut
+working length. Units may straddle contigs: chromosomes assort independently, so straddling only weakens the
+dependence between units.
 
 Method: docs/methods/pedigree.md#material-units; docs/methods/relatedness.md#rl16.
 """
@@ -14,6 +16,8 @@ from __future__ import annotations
 import math
 
 import numpy as np
+
+from .symmetry import split_symmetric_distances
 
 __all__ = ["haldane_coordinates", "unit_count", "partition_coordinates"]
 
@@ -35,21 +39,26 @@ def unit_count(total: float, unit: float, tail: float) -> int:
 def partition_coordinates(
     coordinates: np.ndarray, unit: float, tail: float
 ) -> tuple[np.ndarray, tuple[tuple[int, int, float, int], ...]]:
-    """Partition nondecreasing axis coordinates ``coordinates`` [P] (the first point at 0 or the axis start).
+    """Partition nondecreasing axis coordinates ``coordinates`` [P] symmetrically across ``unit_count`` equal-length
+    buckets (omitting empties), with exact telescoping midpoint-cut weights summing to ``coordinates[-1] - coordinates[0]``.
 
     Returns the dense unit index of every point (int64 [P]) and one (first, stop, morgans, nominal) per occupied
-    unit: its half-open point range, its working length (the coordinate of its last point minus that of the last
-    point of the unit before it, or minus 0 for the first unit, so that a gap without points is carried by the next
-    occupied unit and the lengths sum to the last coordinate) and its nominal grid index."""
-    coordinates = np.asarray(coordinates, dtype=np.float64)
-    total = float(coordinates[-1])
-    count = unit_count(total, unit, tail)
-    nominal = np.minimum(np.floor(coordinates / unit).astype(np.int64), count - 1)
-    occupied, dense = np.unique(nominal, return_inverse=True)
-    parts = []
-    for index, value in enumerate(occupied):
-        points = np.flatnonzero(dense == index)
-        first, stop = int(points[0]), int(points[-1]) + 1
-        start = coordinates[first - 1] if first else 0.0
-        parts.append((first, stop, float(coordinates[stop - 1] - start), int(value)))
+    unit: its half-open point range, its symmetric working length (bounded by midpoint cuts between adjacent occupied
+    units and by the axis endpoints), and its occupied bucket index."""
+    c = np.asarray(coordinates, dtype=np.float64)
+    n = len(c)
+    if n == 0:
+        return np.empty(0, dtype=np.int64), ()
+    c0, c1 = float(c[0]), float(c[-1])
+    span = c1 - c0
+    count = unit_count(span, unit, tail)
+    coord_scale = max(1.0, span, abs(c0), abs(c1))
+    buckets = split_symmetric_distances(0, n, c - c0, c1 - c, span, count, coord_scale)
+    dense = np.empty(n, dtype=np.int64)
+    parts: list[tuple[int, int, float, int]] = []
+    for index, (first, stop) in enumerate(buckets):
+        dense[first:stop] = index
+        left_edge = c0 if first == 0 else 0.5 * (float(c[first - 1]) + float(c[first]))
+        right_edge = c1 if stop == n else 0.5 * (float(c[stop - 1]) + float(c[stop]))
+        parts.append((first, stop, float(right_edge - left_edge), index))
     return np.ascontiguousarray(dense, dtype=np.int64), tuple(parts)

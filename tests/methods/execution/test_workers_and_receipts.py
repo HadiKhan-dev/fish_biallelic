@@ -229,16 +229,21 @@ def test_package_cache_key_matches_suite_and_tracks_package_and_codegen_env(tmp_
     after_toml = kernels.package_cache_key(package_root=pkg)
     assert after_toml != after_py
 
-    monkeypatch.setenv("NUMBA_CPU_NAME", "generic" if os.environ.get("NUMBA_CPU_NAME") != "generic" else "native")
-    assert kernels.package_cache_key(package_root=pkg) != after_toml
+    orig_cpu_name = os.environ.get("NUMBA_CPU_NAME")
+    monkeypatch.setenv("NUMBA_CPU_NAME", "generic" if orig_cpu_name != "generic" else "native")
+    after_cpu = kernels.package_cache_key(package_root=pkg)
+    assert after_cpu != after_toml
 
     # MINOR #8: __pycache__ entries and non-file paths matching *.py/*.toml are ignored.
     pycache = pkg / "__pycache__"
     pycache.mkdir()
     (pycache / "shadow.py").write_text("X = 99\n")
     (pkg / "dir.toml").mkdir()
-    assert kernels.package_cache_key(package_root=pkg) == kernels.package_cache_key(package_root=pkg)
-    monkeypatch.delenv("NUMBA_CPU_NAME")
+    assert kernels.package_cache_key(package_root=pkg) == after_cpu
+    if orig_cpu_name is None:
+        monkeypatch.delenv("NUMBA_CPU_NAME", raising=False)
+    else:
+        monkeypatch.setenv("NUMBA_CPU_NAME", orig_cpu_name)
     assert kernels.package_cache_key(package_root=pkg) == after_toml
 
 

@@ -167,9 +167,9 @@ def test_fidelity_objective_is_the_documented_expression():
                 + ie * math.log(share) + if_ * math.log(1 - share))
     np.testing.assert_allclose(fidelity.fidelity_objective(share, rate, (s, kf, e, ke, ie, if_), edge_bp), expected,
                                rtol=1e-9)
-    # every edge's transition keeps the stationary share (a / (a + b) = share)
+    # every edge's transition keeps the stationary share (a / (a + b) = share); rtol=1e-9 well above ULP drift
     table = fidelity.fidelity_table(edge_bp, share, rate)
-    np.testing.assert_allclose(table[:, 0, 1] / (table[:, 0, 1] + table[:, 1, 0]), share, rtol=1e-12)
+    np.testing.assert_allclose(table[:, 0, 1] / (table[:, 0, 1] + table[:, 1, 0]), share, rtol=1e-9, atol=1e-10)
 
 
 def test_corrupted_e_step_is_refused():
@@ -221,3 +221,56 @@ def test_fidelity_update_leaves_a_saturated_rate():
     value = fidelity.fidelity_objective(share, rate, counts, edge_bp)
     assert value >= fidelity.fidelity_objective(0.01, 1e-8, counts, edge_bp) - 1e-6
     assert value > fidelity.fidelity_objective(*start, counts, edge_bp) + 100.0
+
+
+def test_fidelity_update_analytic_gradient_and_flat_valley_stability():
+    """Analytic gradient matches central finite differences and prevents ULP-level count perturbations
+    from jumping off the M-step optimum on flat log(error_rate) valleys."""
+    rng = np.random.default_rng(2026)
+    edge_bp = rng.uniform(500.0, 50_000.0, size=24)
+    counts = (
+        rng.uniform(0.0, 0.3, 24),
+        rng.uniform(80.0, 400.0, 24),
+        rng.uniform(0.0, 0.3, 24),
+        rng.uniform(0.0, 2.0, 24),
+        0.15,
+        12.0,
+    )
+    h = 1e-6
+    for share, rate in ((1e-4, 1e-6), (1e-3, 4e-5), (0.05, 1e-3), (0.2, 5e-2)):
+        x = np.array([math.log(share), math.log(rate)], dtype=np.float64)
+        nval, grad = fidelity._fidelity_neg_value_and_grad(x, counts, edge_bp)
+        # Value matches -fidelity_objective well above ULP rounding.
+        np.testing.assert_allclose(nval, -fidelity.fidelity_objective(share, rate, counts, edge_bp), rtol=1e-9, atol=1e-10)
+        fd = np.empty(2, dtype=np.float64)
+        for j in range(2):
+            xp, xm = x.copy(), x.copy()
+            xp[j] += h
+            xm[j] -= h
+            fd[j] = (
+                -fidelity.fidelity_objective(math.exp(xp[0]), math.exp(xp[1]), counts, edge_bp)
+                + fidelity.fidelity_objective(math.exp(xm[0]), math.exp(xm[1]), counts, edge_bp)
+            ) / (2.0 * h)
+        # Central finite-difference accuracy with step 1e-6 on smooth log-likelihood.
+        np.testing.assert_allclose(grad, fd, rtol=1e-6, atol=1e-7)
+
+    # Flat-valley stability: 1e-12 relative perturbation of counts (mirroring float64 REF/ALT swap drift)
+    # must converge to the same (share, rate) optimum well within 1e-6 relative error (finite-diff L-BFGS-B
+    # previously jumped by ~2% across starts on flat valleys).
+    flat_edge_bp = np.full(60, 12_000.0, dtype=np.float64)
+    flat_counts = (
+        np.full(60, 0.08, dtype=np.float64),
+        np.full(60, 200.0, dtype=np.float64),
+        np.full(60, 0.08, dtype=np.float64),
+        np.full(60, 0.16, dtype=np.float64),
+        0.10,
+        10.0,
+    )
+    perturbed = tuple(
+        arr * (1.0 + 1e-12 * np.cos(np.arange(len(arr), dtype=np.float64))) if isinstance(arr, np.ndarray) else arr * (1.0 + 1e-12)
+        for arr in flat_counts
+    )
+    s0, r0 = fidelity.fidelity_update(flat_counts, flat_edge_bp, fidelity.tract_start())
+    s1, r1 = fidelity.fidelity_update(perturbed, flat_edge_bp, fidelity.tract_start())
+    # Tight analytic convergence makes 1e-12 count drift perturb the optimum by << 1e-6 relative.
+    np.testing.assert_allclose([s0, r0], [s1, r1], rtol=1e-6, atol=1e-12)

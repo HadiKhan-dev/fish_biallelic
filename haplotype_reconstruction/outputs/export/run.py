@@ -376,17 +376,33 @@ def export_records(
     return entry
 
 
-def write_founder_identity(destination: Path, results, contigs, products, *, collected=None) -> Path | None:
+def _read_identity_flags(results, contig: str):
+    """Read only the small identity_flags list from a checked release record when possible."""
+    reader = getattr(results, "release_identity_flags", None)
+    if reader is not None:
+        flags = reader(contig)
+        if flags is None:
+            raise InvariantError(f"{contig}: missing released founder identity flags")
+        return flags
+    release = results.release(contig)
+    if release is None:
+        raise InvariantError(f"{contig}: missing released founder identity flags")
+    return release.identity_flags
+
+
+def write_founder_identity(destination: Path, results, contigs, products, *, collected=None, map_work=None) -> Path | None:
     """Gather the checked release flags for both pipeline export and standalone re-export."""
     if not {"founders", "tracks"}.intersection(products):
         return None
 
     def record(contig):
-        release = results.release(contig)
-        if release is None:
-            raise InvariantError(f"{contig}: missing released founder identity flags")
-        return contig, "founder_refit", release.identity_flags
+        return contig, "founder_refit", _read_identity_flags(results, contig)
 
-    records = collected if collected is not None else map(record, contigs)
+    if collected is not None:
+        records = collected
+    elif map_work is not None:
+        records = map_work(record, contigs)
+    else:
+        records = map(record, contigs)
 
     return write_identity_flags(Path(destination) / FOUNDER_IDENTITY_FILE, records)

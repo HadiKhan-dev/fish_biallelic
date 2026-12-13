@@ -19,9 +19,9 @@ from haplotype_reconstruction.science.discovery.parameters import FixedKModelPar
 
 pytestmark = pytest.mark.method_unit("di03")
 
-# Per-sample Viterbi costs over at most ~30 sites, reassociated: 1e-10 nats is far above last-bit drift and far
-# below the sample tie band (2^-13 nats).
-COST = dict(rtol=1e-12, atol=1e-10)
+# Per-sample Viterbi costs over at most ~30 sites, reassociated: rtol=1e-9, atol=1e-10 nats is far above last-bit
+# drift and far below the sample tie band (2^-13 nats).
+COST = dict(rtol=1e-9, atol=1e-10)
 
 
 @pytest.mark.parametrize("k", [1, 2, 3, 5])

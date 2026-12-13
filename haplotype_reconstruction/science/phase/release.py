@@ -254,7 +254,21 @@ def sample_flips(model, n, ctx):
     return ctx.flips, state, flip
 
 
-def _piece_orientation(lp, site_bin, alleles, gl, flips, tau_g, lo_bin, hi_bin, windowed=True, allele_misread=0.0):
+def _piece_orientation(
+    lp,
+    site_bin,
+    alleles,
+    gl,
+    flips,
+    tau_g,
+    lo_bin,
+    hi_bin,
+    windowed=True,
+    allele_misread=0.0,
+    *,
+    yield_ctx: PhaseYieldContext | None = None,
+    sample: int = 0,
+):
     """The set statistic of the bins [lo_bin, hi_bin), float64 [hi_bin - lo_bin], under their label-pair posteriors
     ``lp`` [hi_bin - lo_bin, S, S]: bin_orientation of the release's site posteriors at no departure (epsilon 0, so
     no genotype law enters), using whole-bin site windows as the workspace bound."""
@@ -264,14 +278,41 @@ def _piece_orientation(lp, site_bin, alleles, gl, flips, tau_g, lo_bin, hi_bin, 
     orientation = np.full(bins, np.nan)
     if hi <= lo:
         return orientation
+    y_active = yield_ctx is not None and not bool(yield_ctx.corrected[sample])
+    if y_active:
+        y_slot = yield_ctx.table.site_slot
+        y_rho = yield_ctx.table.state_rho
+        y_counts = yield_ctx.counts_active[sample]
+        y_err = float(yield_ctx.error[sample])
+        y_het = float(yield_ctx.het[sample])
+        y_inv = yield_ctx.inverse
     for left, right in site_windows(site_bin, lo, hi, window=RELEASE_WINDOW) if windowed else ((lo, hi),):
         local = site_bin[left:right] - lo_bin
         window_alleles = np.ascontiguousarray(alleles[:, left:right])
         window_flips = tuple(np.ascontiguousarray(a[:, left:right]) for a in flips)
         window_gl = gl[left:right]
+        law = dosage_window(None, left, right)
         label_only = kernels.site_posteriors(
-            lp, local, window_alleles, window_gl, dosage_window(None, left, right), 0.0, *window_flips, allele_misread
+            lp, local, window_alleles, window_gl, law, 0.0, *window_flips, allele_misread
         )
+        if y_active and bool(np.any(y_slot[left:right] >= 0)):
+            patch_site_posteriors_yield(
+                label_only,
+                lp,
+                local,
+                window_alleles,
+                window_gl,
+                law,
+                0.0,
+                window_flips,
+                allele_misread,
+                y_slot[left:right],
+                y_rho,
+                y_counts,
+                y_err,
+                y_het,
+                y_inv,
+            )
         values = bin_orientation(label_only, local, tau_g, bins)
         orientation[local[0] : local[-1] + 1] = values[local[0] : local[-1] + 1]
     return orientation
@@ -308,7 +349,7 @@ def compute_parent_state_only(
     eps_rel = float(ctx.robust_epsilon if ctx.release_epsilon is None else ctx.release_epsilon)
     _, _, parent_state = refine_sample_posteriors(
         model, n, tables, alpha, beta, post, gposts, flips, ctx.site_bin, ctx.site_alleles,
-        ctx.site_gl, ctx.site_cohort, eps_rel, ctx.allele_misread, refine,
+        ctx.site_gl, ctx.site_cohort, eps_rel, ctx.allele_misread, refine, yield_ctx=ctx.yield_ctx,
     )
     assert parent_state is not None
     return parent_state
@@ -357,6 +398,41 @@ def release_sample_with_refine(
     else:
         post = kernels.forward_backward(em, T0, T1, TG, -1, np.ones((1, 1), dtype=np.bool_))
     gposts = label_pair_posterior(post, labs0, labs1, S)
+    # Windows contain complete bins, so every output slice and median is independent.
+    windows = (
+        tuple(site_windows(site_bin, window=RELEASE_WINDOW))
+        if windowed or map_work is not None
+        else ((0, len(site_bin)),)
+    )
+    shared = ctx.shared_windows
+    yctx = ctx.yield_ctx
+    y_active = yctx is not None and not bool(yctx.corrected[n])
+    if y_active:
+        y_slot = yctx.table.site_slot
+        y_rho = yctx.table.state_rho
+        y_counts = yctx.counts_active[n]
+        y_err = float(yctx.error[n])
+        y_het = float(yctx.het[n])
+        y_inv = yctx.inverse
+
+    def _window_alleles_flips(left, right):
+        if left == 0 and right == len(site_bin):
+            return alleles, flips
+        win = None if shared is None else shared.get((left, right))
+        if win is None:
+            win = (np.ascontiguousarray(alleles[:, left:right]), np.ascontiguousarray(flips[0][:, left:right]))
+        return win[0], (
+            win[1],
+            np.ascontiguousarray(flips[1][:, left:right]),
+            np.ascontiguousarray(flips[2][:, left:right]),
+        )
+
+    def _patch_yield(out, post_arr, loc_bin, al_arr, gl_arr, law_arr, fl_tuple, lo_s, hi_s, eps_val=eps_rel):
+        patch_site_posteriors_yield(
+            out, post_arr, loc_bin, al_arr, gl_arr, law_arr, eps_val, fl_tuple, ctx.allele_misread,
+            y_slot[lo_s:hi_s], y_rho, y_counts, y_err, y_het, y_inv,
+        )
+
     cuts = sorted({int(b) for b in forced if 0 < b < B})
     set_breaks: list[int] = []
     frame_breaks: tuple[int, ...] = ()
@@ -364,58 +440,145 @@ def release_sample_with_refine(
         posts = np.zeros((B, S, S))  # bins of a partition without an anchor: no phase
         het_conf = 1.0 - np.einsum("bxx->b", gposts)  # P(the label pair is heterozygous)
         candidates = het_bins[het_conf[het_bins] >= tau_p]  # ascending
+        n_het_sites = np.zeros(B, dtype=np.int64)
+        if len(site_bin) > 0 and len(candidates) > 0:
+            def _count_het_window(bounds):
+                left, right = bounds
+                if right <= left:
+                    return
+                bins_w = site_bin[left:right]
+                first_b, last_b = int(bins_w[0]), int(bins_w[-1]) + 1
+                law_0 = dosage_window(None, left, right)
+                label_only = _site_posteriors(
+                    gposts, site_bin, alleles, gl, law_0, 0.0, flips, left, right,
+                    shared=shared, allele_misread=ctx.allele_misread,
+                )
+                if y_active and bool(np.any(y_slot[left:right] >= 0)):
+                    win_al, win_fl = _window_alleles_flips(left, right)
+                    _patch_yield(label_only, gposts, bins_w, win_al, gl[left:right], law_0, win_fl, left, right, 0.0)
+                het_w = (label_only[1] + label_only[2]) >= tau_g
+                if het_w.any():
+                    n_het_sites[first_b:last_b] = np.bincount(bins_w[het_w] - first_b, minlength=last_b - first_b)
+
+            if map_work is not None and len(windows) > 1:
+                map_work(_count_het_window, windows)
+            else:
+                for bounds in windows:
+                    _count_het_window(bounds)
+        if S >= 2 and B > 0:
+            sym_gp = gposts + gposts.transpose(0, 2, 1)
+            iu, iv = np.triu_indices(S, 1)
+            pair_dom = sym_gp[:, iu, iv].max(axis=1)
+        else:
+            pair_dom = np.zeros(B, dtype=np.float64)
         n0, n1, G = em.shape[1:]
         advance = max(1, RELEASE_ADVANCE_TERMS // (n0 * n1 * (n0 + n1) * G))
+        all_true = np.ones((n0, n1), dtype=np.bool_)
 
         def anchored(first, messages, lo, hi):
             """Label-pair posteriors [hi - lo, S, S] of the bins [lo, hi) of the anchored chain from its forward
             (``first``) and backward (``messages``) messages there."""
             return label_pair_posterior(kernels.posterior_bins(first, messages), labs0[lo:hi], labs1[lo:hi], S)
 
+        def _best_anchor(lo, hi):
+            c_lo = int(np.searchsorted(candidates, lo, side="left"))
+            c_hi = int(np.searchsorted(candidates, hi, side="left"))
+            if c_lo >= c_hi:
+                return -1
+            mid2 = lo + hi - 1
+            rev = model.reverse
+            return int(
+                max(
+                    (int(b) for b in candidates[c_lo:c_hi]),
+                    key=lambda b: (
+                        round(float(het_conf[b]), 6),
+                        int(n_het_sites[b]),
+                        round(float(pair_dom[b]), 6),
+                        -abs(2 * b - mid2),
+                        b if rev else -b,
+                    ),
+                )
+            )
+
         def partition(bounds):
-            # Hard cuts fix independent release intervals. Each anchored posterior is that of the complete chain
-            # restricted at the anchor bin, with the same anchor search and continuation tests inside its interval;
-            # it is evaluated where the interval reads it: back to the interval's start, and forward piece by piece
-            # until the continuation test fails (the restriction changes neither alpha before the anchor nor beta
-            # at and after it, and a bin's orientation certainty depends on that bin's posterior alone).
-            start, hard = bounds
-            breaks = []
-            while start < hard:
-                if start > 0:
-                    breaks.append(start)
-                following = int(np.searchsorted(candidates, start))
-                if following == len(candidates) or candidates[following] >= hard:
-                    break
-                anchor = int(candidates[following])
+            # Hard cuts fix independent release intervals. Within each sub-interval [lo, hi), anchor from the
+            # strongest-information candidate bin and expand symmetrically both right (forward_from) and left
+            # (backward_to) until the continuation test fails on either side, pushing remaining sub-intervals
+            # onto a stack (B-224).
+            start0, hard0 = bounds
+            breaks = [start0] if start0 > 0 else []
+            stack = [(start0, hard0)]
+            while stack:
+                lo_iv, hi_iv = stack.pop()
+                if lo_iv >= hi_iv:
+                    continue
+                anchor = _best_anchor(lo_iv, hi_iv)
+                if anchor < 0:
+                    continue
                 first_site, end_site = np.searchsorted(site_bin, (anchor, anchor + 1))
                 mask = anchor_mask(gposts[anchor], labs0[anchor], labs1[anchor], alleles[:, first_site:end_site])
-                if anchor > start:
-                    before = kernels.backward_to(beta[anchor], em, T0, T1, TG, start, anchor, mask)
-                    posts[start:anchor] = anchored(alpha[start:anchor], before, start, anchor)
-                last = kernels.restricted(alpha[anchor], mask)
-                posts[anchor] = anchored(last[None], beta[anchor : anchor + 1], anchor, anchor + 1)[0]
-                stop, lo = hard, anchor + 1
-                # When sets fragment, most of a large initial piece would be
-                # recomputed at every new anchor. Grow after successful tests.
+                last_r = kernels.restricted(alpha[anchor], mask)
+                posts[anchor] = anchored(last_r[None], beta[anchor : anchor + 1], anchor, anchor + 1)[0]
+
+                # Expand RIGHT from anchor + 1 up to hi_iv
+                right_stop = hi_iv
+                cur_lo = anchor + 1
+                last_fwd = last_r
                 width = 1
-                while lo < hard:
-                    hi = min(hard, lo + width)
-                    forward = kernels.forward_from(last, em, T0, T1, TG, lo, hi)
-                    lp = anchored(forward, beta[lo:hi], lo, hi)
-                    orientation = _piece_orientation(lp, site_bin, alleles, gl, flips, tau_g, lo, hi, windowed, ctx.allele_misread)
-                    tested = het_bins[np.searchsorted(het_bins, lo) : np.searchsorted(het_bins, hi)]
+                while cur_lo < hi_iv:
+                    cur_hi = min(hi_iv, cur_lo + width)
+                    forward = kernels.forward_from(last_fwd, em, T0, T1, TG, cur_lo, cur_hi)
+                    lp = anchored(forward, beta[cur_lo:cur_hi], cur_lo, cur_hi)
+                    orientation = _piece_orientation(
+                        lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
+                        yield_ctx=yctx, sample=n,
+                    )
+                    tested = het_bins[np.searchsorted(het_bins, cur_lo) : np.searchsorted(het_bins, cur_hi)]
                     failing = next(
-                        (int(b) for b in tested if het_conf[b] >= tau_g and orientation[b - lo] < tau_s), None
+                        (int(b) for b in tested if het_conf[b] >= tau_g and orientation[b - cur_lo] < tau_s), None
                     )
                     if failing is not None:
-                        posts[lo:failing] = lp[: failing - lo]
-                        stop = failing
+                        posts[cur_lo:failing] = lp[: failing - cur_lo]
+                        right_stop = failing
                         break
-                    posts[lo:hi] = lp
-                    lo, last = hi, forward[-1]
+                    posts[cur_lo:cur_hi] = lp
+                    cur_lo, last_fwd = cur_hi, forward[-1]
                     width = min(advance, 2 * width)
-                start = stop
-            return breaks
+
+                # Expand LEFT from anchor down to lo_iv
+                left_stop = lo_iv
+                cur_hi = anchor
+                last_bwd = beta[anchor]
+                cur_mask = mask
+                width = 1
+                while cur_hi > lo_iv:
+                    cur_lo = max(lo_iv, cur_hi - width)
+                    backward = kernels.backward_to(last_bwd, em, T0, T1, TG, cur_lo, cur_hi, cur_mask)
+                    lp = anchored(alpha[cur_lo:cur_hi], backward, cur_lo, cur_hi)
+                    orientation = _piece_orientation(
+                        lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
+                        yield_ctx=yctx, sample=n,
+                    )
+                    tested = het_bins[np.searchsorted(het_bins, cur_lo) : np.searchsorted(het_bins, cur_hi)]
+                    failing = next(
+                        (int(b) for b in tested[::-1] if het_conf[b] >= tau_g and orientation[b - cur_lo] < tau_s),
+                        None,
+                    )
+                    if failing is not None:
+                        posts[failing + 1 : cur_hi] = lp[failing + 1 - cur_lo :]
+                        left_stop = failing + 1
+                        break
+                    posts[cur_lo:cur_hi] = lp
+                    cur_hi, last_bwd, cur_mask = cur_lo, backward[0], all_true
+                    width = min(advance, 2 * width)
+
+                if right_stop < hi_iv:
+                    breaks.append(right_stop)
+                    stack.append((right_stop, hi_iv))
+                if left_stop > lo_iv:
+                    breaks.append(left_stop)
+                    stack.append((lo_iv, left_stop))
+            return sorted(breaks)
 
         boundaries = [0, *cuts, B]
         intervals = list(zip(boundaries[:-1], boundaries[1:], strict=True))
@@ -499,7 +662,7 @@ def release_sample_with_refine(
         assert alpha is not None and beta is not None
         prop_bin, zones, parent_state = refine_sample_posteriors(
             model, n, tables, alpha, beta, post, gposts, flips, site_bin, alleles, gl, cohort,
-            eps_rel, ctx.allele_misread, refine,
+            eps_rel, ctx.allele_misread, refine, yield_ctx=yctx,
         )
         ord_bin = prop_bin if anchored_by_parent else posts
     else:
@@ -508,16 +671,9 @@ def release_sample_with_refine(
     alpha = beta = None  # the chain messages are not read below
 
     ties = ctx.tie_bins
-    # Windows contain complete bins, so every output slice and median is independent.
-    windows = (
-        tuple(site_windows(site_bin, window=RELEASE_WINDOW))
-        if windowed or map_work is not None
-        else ((0, len(site_bin)),)
-    )
-    shared = ctx.shared_windows
-    if children and not anchored_by_parent and len(ties):
-        # Compute tie bridging before site release so unbridged painting tie cuts enter frame_breaks and switch-zone
-        # orientation projection never borrows orientation across an unbridged tie break.
+    if framed or (children and not anchored_by_parent and len(ties)):
+        # Compute bin orientation before site release so unbridged painting tie cuts and framed unoriented-stretch
+        # transitions enter set_breaks / frame_breaks and switch-zone orientation projection never borrows across them.
         orientation = np.full(B, np.nan)
 
         def orient_window(bounds):
@@ -526,11 +682,15 @@ def release_sample_with_refine(
                 return
             bins = site_bin[left:right]
             first, last = int(bins[0]), int(bins[-1]) + 1
-            # Tie bridging uses the gauge set statistic: the site model at no departure (no genotype law enters).
+            # Set orientation uses the gauge set statistic: the site model at no departure (no genotype law enters).
+            law_0 = dosage_window(None, left, right)
             label_only = _site_posteriors(
-                posts, site_bin, alleles, gl, dosage_window(None, left, right), 0.0, flips, left, right,
+                posts, site_bin, alleles, gl, law_0, 0.0, flips, left, right,
                 shared=shared, allele_misread=ctx.allele_misread,
             )
+            if y_active and bool(np.any(y_slot[left:right] >= 0)):
+                win_al, win_fl = _window_alleles_flips(left, right)
+                _patch_yield(label_only, posts, bins, win_al, gl[left:right], law_0, win_fl, left, right, 0.0)
             orientation[first:last] = bin_orientation(label_only, bins - first, tau_g, last - first)
 
         if map_work is not None and len(windows) > 1:
@@ -538,30 +698,20 @@ def release_sample_with_refine(
         else:
             for bounds in windows:
                 orient_window(bounds)
-        bridged = _bridged_ties(ties, orientation, tau_s)
-        set_breaks = [c for c in cuts if c not in bridged]
+        if children and not anchored_by_parent and len(ties):
+            bridged = _bridged_ties(ties, orientation, tau_s)
+            set_breaks = [c for c in cuts if c not in bridged]
         if framed:
+            unoriented = orientation < tau_s
+            if B > 1:
+                trans = np.flatnonzero(unoriented[1:] != unoriented[:-1]) + 1
+                if len(trans):
+                    set_breaks = sorted(set(set_breaks) | {int(b) for b in trans})
             frame_breaks = tuple(set_breaks)
 
     calls = np.full((len(site_bin), 2), -1, dtype=np.int8)
     undetermined = np.zeros(len(site_bin), dtype=bool)
     scores = np.empty((2, len(site_bin)), dtype=np.float32) if ctx.scores else None
-
-    yctx = ctx.yield_ctx
-    y_active = yctx is not None and not bool(yctx.corrected[n])
-    if y_active:
-        y_slot = yctx.table.site_slot
-        y_rho = yctx.table.state_rho
-        y_counts = yctx.counts_active[n]
-        y_err = float(yctx.error[n])
-        y_het = float(yctx.het[n])
-        y_inv = yctx.inverse
-
-    def _patch_yield(out, post_arr, loc_bin, al_arr, gl_arr, law_arr, fl_tuple, lo_s, hi_s):
-        patch_site_posteriors_yield(
-            out, post_arr, loc_bin, al_arr, gl_arr, law_arr, eps_rel, fl_tuple, ctx.allele_misread,
-            y_slot[lo_s:hi_s], y_rho, y_counts, y_err, y_het, y_inv,
-        )
 
     def release_sites(bounds):
         left, right = bounds
@@ -576,15 +726,7 @@ def release_sample_with_refine(
                 prop_bin, site_bin, alleles, gl, law, eps_rel, flips, left, right, shared=shared, allele_misread=ctx.allele_misread
             )
         if y_active and bool(np.any(y_slot[left:right] >= 0)):
-            if left == 0 and right == len(site_bin):
-                win_al = alleles
-                win_fl = flips
-            else:
-                win = None if shared is None else shared.get((left, right))
-                if win is None:
-                    win = (np.ascontiguousarray(alleles[:, left:right]), np.ascontiguousarray(flips[0][:, left:right]))
-                win_al = win[0]
-                win_fl = (win[1], np.ascontiguousarray(flips[1][:, left:right]), np.ascontiguousarray(flips[2][:, left:right]))
+            win_al, win_fl = _window_alleles_flips(left, right)
             win_bin = site_bin[left:right]
             win_gl = gl[left:right]
             _patch_yield(ordered, ord_bin, win_bin, win_al, win_gl, law, win_fl, left, right)

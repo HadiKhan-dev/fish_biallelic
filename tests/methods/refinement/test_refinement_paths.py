@@ -182,13 +182,15 @@ def test_beam_escape_maps_the_improving_focal_back_to_current_labels_and_checks_
 
 @pytest.mark.method_unit("rs16")
 def test_long_repair_enumerates_private_corrections_and_selects_the_exact_gain_winner():
-    fixture = known_paths([[0, 0, 0, 0], [1, 0, 0, 1]])
+    # Use a 5-block changed span (> long_correction=4) so symmetric private-correction windows
+    # strictly subdivide [c0, c1) without leaking past the changed span boundary.
+    fixture = known_paths([[0, 0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0, 1]], blocks=7)
     engine = B.engine(B.workspace(fixture), polish=True)
     budget = B.team()
     rows = fixture.component.rows.astype(np.int64)
     start = engine.per_sample(rows, budget).sum()
     found, scores, gain, report = engine.long_repair(rows, start, budget, False)
-    assert_array_equal(found, [[0, 0, 0, 0], [1, 1, 1, 1]])
+    assert_array_equal(found, [[0, 0, 0, 0, 0, 0, 0], [1, 1, 1, 1, 1, 1, 1]])
     assert report["candidates"] > report["offers"] >= 1 and report["accepted"] >= 1
     expected = independent_scores(fixture, found).sum() - independent_scores(fixture, rows).sum()
     assert expected > 10

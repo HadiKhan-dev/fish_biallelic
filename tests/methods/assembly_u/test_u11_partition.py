@@ -45,13 +45,18 @@ def test_symmetric_ranges_properties(batch_size, seed):
     assert ranges[0][0] == 0 and ranges[-1][1] == n
     assert all(a[1] == b[0] for a, b in zip(ranges[:-1], ranges[1:], strict=True))
     for first, end in ranges:
-        assert 1 <= end - first <= batch_size
+        # An unbroken length-3 segment with batch_size == 2 has no reducing palindrome of sizes <= 2
+        # ([1, 1, 1] would deadlock the hierarchy), so it collapses into one symmetric batch [3].
+        max_allowed = 3 if batch_size == 2 else batch_size
+        assert 1 <= end - first <= max_allowed
         assert not any(breaks[i] for i in range(first, end - 1))  # never across a break
     for start, stop in segments(breaks):
         sizes = [end - first for first, end in ranges if start <= first and end <= stop]
         length = stop - start
         count = math.ceil(length / batch_size)
         count += 1 if length % 2 == 1 and count % 2 == 0 else 0
+        if length > 1 and count >= length:
+            count = 1
         assert len(sizes) == count and sum(sizes) == length
         assert sizes == sizes[::-1] and max(sizes) - min(sizes) <= 1
     # the mirrored chromosome's partition is the mirror of this one

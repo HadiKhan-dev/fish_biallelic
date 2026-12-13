@@ -27,15 +27,23 @@ import numba
 import numpy as np
 from numpy.typing import NDArray
 
-from ...core.kernels import kernel
+from ...core.kernels import bounded_team, kernel
 from ...core.ties import BlockQuanta
 from .copying import reset_probability, switch_cost
 from .parameters import (
     CALIBRATION_EVIDENCE_EDGES,
+    CALIBRATION_FAILURE_BOUNDS as _FAILURE_BOUNDS,
+    CALIBRATION_FAILURE_ITERATIONS as _FAILURE_ITERATIONS,
+    CALIBRATION_FAILURE_START as _FAILURE_START,
+    CALIBRATION_FAILURE_TOLERANCE as _FAILURE_TOLERANCE,
+    CALIBRATION_LIKELIHOOD_FLOOR as _FLOOR,
     CALIBRATION_LOGIT_MAX,
+    CALIBRATION_MAX_BIN_MORGANS as _DEFAULT_MAX_BIN_MORGANS,
+    CALIBRATION_PAVA_BISECTION_STEPS as _PAVA_BISECTION_STEPS,
     CALIBRATION_TERM_EDGES,
     PATH_DIVISOR,
 )
+from .symmetry import symmetric_morgan_bins
 
 __all__ = [
     "BlockTerms",
@@ -50,14 +58,7 @@ __all__ = [
     "calibrate_rows",
 ]
 
-_FLOOR = 1e-300  # the smallest likelihood a logarithm reads (an unobserved or impossible cell), numerical only
-_FAILURE_START = 1e-3  # EM start of the failed-site share s; the EM's fixed point does not depend on it
-_FAILURE_ITERATIONS = 500
-_FAILURE_TOLERANCE = 1e-14
-_FAILURE_BOUNDS = (1e-12, 0.5)  # s stays a proper minority share; 1e-12 only keeps log s finite
 _SAMPLE_TIE = float(BlockQuanta.floors().sample)  # 2^-13 nats: state-assignment tie quantum in assign_states
-_PAVA_BISECTION_STEPS = 52  # CALIBRATION_LOGIT_MAX / 2^52 ~ 6.7e-15 nats (< 1e-12 target)
-_DEFAULT_MAX_BIN_MORGANS = 0.00025  # 0.025 cM Option 4B HMM bin resolution
 
 _TERM_CENTRES = np.concatenate([
     [CALIBRATION_TERM_EDGES[1] - 0.5 * (CALIBRATION_TERM_EDGES[2] - CALIBRATION_TERM_EDGES[1])],
@@ -159,22 +160,7 @@ def _ro_view(array: NDArray, dtype) -> NDArray:
 
 
 def _cal_hmm_bins(morgans: NDArray[np.float64], max_bin_morgans: float) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
-    length = len(morgans)
-    if length == 0:
-        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
-    limit = max(0.0, float(max_bin_morgans))
-    eps = 1e-11 * max(1.0, float(morgans[-1] - morgans[0]), abs(float(morgans[0])), abs(float(morgans[-1])))
-    starts: list[int] = []
-    stops: list[int] = []
-    i = 0
-    while i < length:
-        j = i
-        while j + 1 < length and (float(morgans[j + 1]) - float(morgans[i])) <= limit + eps:
-            j += 1
-        starts.append(i)
-        stops.append(j + 1)
-        i = j + 1
-    return np.ascontiguousarray(starts, dtype=np.int64), np.ascontiguousarray(stops, dtype=np.int64)
+    return symmetric_morgan_bins(morgans, max_bin_morgans)
 
 
 def _cal_edge_penalties(
@@ -272,24 +258,33 @@ def _cal_viterbi_12_fb(emissions, first, second, penalties, entry, k, alpha, bet
             alpha[p, b] = emissions[p, b] + m
 
         b12 = best1 if best1 > best2 else best2
+        c1_ku = c1 + entry
+        if c1_ku < 0.0:
+            c1_ku = 0.0
+        c2_ku = c2 + entry
+        if c2_ku < 0.0:
+            c2_ku = 0.0
+        c2_2u = c2 + 2.0 * entry
+        if c2_2u < 0.0:
+            c2_2u = 0.0
         for r in range(k):
             m = alpha[n_pairs + r, b - 1]
-            v1 = best_wk[r] - c1 - entry
+            v1 = best_wk[r] - c1_ku
             if v1 > m:
                 m = v1
             v2 = b12 - c1
             if v2 > m:
                 m = v2
-            v3 = best0 - c2 - entry
+            v3 = best0 - c2_ku
             if v3 > m:
                 m = v3
             alpha[n_pairs + r, b] = emissions[n_pairs + r, b] + m
 
         m = alpha[n_pairs + k, b - 1]
-        v1 = best1 - c1 - entry
+        v1 = best1 - c1_ku
         if v1 > m:
             m = v1
-        v2 = best0 - c2 - 2.0 * entry
+        v2 = best0 - c2_2u
         if v2 > m:
             m = v2
         alpha[n_pairs + k, b] = emissions[n_pairs + k, b] + m
@@ -327,11 +322,21 @@ def _cal_viterbi_12_fb(emissions, first, second, penalties, entry, k, alpha, bet
                 g1 = v
         g2 = g[n_pairs + k]
 
+        c1_ku = c1 + entry
+        if c1_ku < 0.0:
+            c1_ku = 0.0
+        c2_ku = c2 + entry
+        if c2_ku < 0.0:
+            c2_ku = 0.0
+        c2_2u = c2 + 2.0 * entry
+        if c2_2u < 0.0:
+            c2_2u = 0.0
+
         d2_pair = g0 - c2
-        v_tmp = g1 - c2 - entry
+        v_tmp = g1 - c2_ku
         if v_tmp > d2_pair:
             d2_pair = v_tmp
-        v_tmp = g2 - c2 - 2.0 * entry
+        v_tmp = g2 - c2_2u
         if v_tmp > d2_pair:
             d2_pair = v_tmp
         for p in range(n_pairs):
@@ -343,7 +348,7 @@ def _cal_viterbi_12_fb(emissions, first, second, penalties, entry, k, alpha, bet
             if v1 > m:
                 m = v1
             ku_ij = g_ku[i] if g_ku[i] > g_ku[j] else g_ku[j]
-            v2 = ku_ij - c1 - entry
+            v2 = ku_ij - c1_ku
             if v2 > m:
                 m = v2
             if d2_pair > m:
@@ -351,7 +356,7 @@ def _cal_viterbi_12_fb(emissions, first, second, penalties, entry, k, alpha, bet
             beta[p, b] = m
 
         tail_ku = g1 - c1
-        v_tmp = g2 - c1 - entry
+        v_tmp = g2 - c1_ku
         if v_tmp > tail_ku:
             tail_ku = v_tmp
         v_tmp = g0 - c2
@@ -393,7 +398,8 @@ def _cal_transition_cost(ua, ub, va, vb, k, c1, entry):
     unk_v = (1 if va == k else 0) + (1 if vb == k else 0)
     add_unk = unk_v - unk_u
     if add_unk > 0:
-        return d * c1 + float(add_unk) * entry
+        cost = d * c1 + float(add_unk) * entry
+        return cost if cost > 0.0 else 0.0
     return d * c1
 
 
@@ -491,24 +497,39 @@ def _cal_site_em(aa, bb, s, l, k, rows, logl, one_ref, one_alt, cohort_ll):
             numba.types.Array(numba.float64, 1, "C", readonly=False),
             numba.float64,
             numba.float64,
+            numba.boolean,
         ),
     ),
     cache=True,
+    parallel=True,
     nogil=True,
 )
-def _cal_assign_binned_kernel(
-    logl, cohort_ll, one_ref, one_alt, rows, bin_starts, bin_stops, first_idx, second_idx, penalties, entry, sample_tie
+def _cal_assign_binned_core(
+    logl,
+    cohort_ll,
+    one_ref,
+    one_alt,
+    rows,
+    bin_starts,
+    bin_stops,
+    first_idx,
+    second_idx,
+    penalties,
+    entry,
+    sample_tie,
+    compute_path,
 ):
-    """Per-bin switch-aware coherent Viterbi path, symmetric tie-band carrier meet, and per-site panel log-likelihood
-    (strictly row-permutation invariant and 0/1-swap invariant)."""
+    """Sample-parallel per-bin switch-aware forward-backward max-marginal, symmetric tie-band carrier meet,
+    per-site panel log-likelihood, and optional coherent Viterbi path ``(a_bin, b_bin)``.
+    Strictly row-permutation invariant, 0/1-swap invariant, and thread-count invariant."""
     n, length, _ = logl.shape
     k = rows.shape[0]
     n_bins = len(bin_starts)
     n_pairs = len(first_idx)
     n_states = n_pairs + k + 1
 
-    a_bin = np.empty((n, n_bins), dtype=np.int64)
-    b_bin = np.empty((n, n_bins), dtype=np.int64)
+    a_bin = np.empty((n, n_bins), dtype=np.int64) if compute_path else np.empty((0, 0), dtype=np.int64)
+    b_bin = np.empty((n, n_bins), dtype=np.int64) if compute_path else np.empty((0, 0), dtype=np.int64)
     car_a = np.empty((n, n_bins), dtype=np.int64)
     car_b = np.empty((n, n_bins), dtype=np.int64)
     panel_ll = np.empty((n, length), dtype=np.float64)
@@ -516,20 +537,21 @@ def _cal_assign_binned_kernel(
     dom_second = np.empty(n, dtype=np.int64)
 
     k_alloc = max(1, k)
-    em = np.empty((n_states, n_bins), dtype=np.float64)
-    alpha = np.empty((n_states, n_bins), dtype=np.float64)
-    beta = np.empty((n_states, n_bins), dtype=np.float64)
-    best_wk = np.empty(k_alloc, dtype=np.float64)
-    best_ku = np.empty(k_alloc, dtype=np.float64)
-    g_buf = np.empty(n_states, dtype=np.float64)
-    g_wk = np.empty(k_alloc, dtype=np.float64)
-    g_ku = np.empty(k_alloc, dtype=np.float64)
-    state_sites = np.empty(n_states, dtype=np.int64)
-    cand = np.empty(n_states, dtype=np.float64)
-    tied_buf = np.empty(n_states, dtype=np.int64)
-    site_vals = np.empty(n_states, dtype=np.float64)
 
-    for s in range(n):
+    for s in numba.prange(n):
+        em = np.empty((n_states, n_bins), dtype=np.float64)
+        alpha = np.empty((n_states, n_bins), dtype=np.float64)
+        beta = np.empty((n_states, n_bins), dtype=np.float64)
+        best_wk = np.empty(k_alloc, dtype=np.float64)
+        best_ku = np.empty(k_alloc, dtype=np.float64)
+        g_buf = np.empty(n_states, dtype=np.float64)
+        g_wk = np.empty(k_alloc, dtype=np.float64)
+        g_ku = np.empty(k_alloc, dtype=np.float64)
+        state_sites = np.empty(n_states, dtype=np.int64)
+        cand = np.empty(n_states, dtype=np.float64) if compute_path else np.empty(0, dtype=np.float64)
+        tied_buf = np.empty(n_states, dtype=np.int64)
+        site_vals = np.empty(n_states, dtype=np.float64)
+
         for bi in range(n_bins):
             lo = bin_starts[bi]
             hi = bin_stops[bi]
@@ -576,80 +598,81 @@ def _cal_assign_binned_kernel(
         prefix_score = 0.0
 
         for bi in range(n_bins):
-            # 1. Coherent forward Viterbi decoding (exact prefix_score >= v_star - sample_tie).
-            if bi == 0:
-                for st in range(n_states):
-                    cand[st] = alpha[st, 0] + beta[st, 0]
-                best_st = -1
-                if sample_tie > 0.0:
+            # 1. Optional coherent forward Viterbi decoding (exact prefix_score >= v_star - sample_tie).
+            if compute_path:
+                if bi == 0:
                     for st in range(n_states):
-                        if cand[st] >= thr:
-                            best_st = st
-                            break
-                if best_st < 0:
-                    best_st = 0
-                    best_v = cand[0]
-                    for st in range(1, n_states):
-                        if cand[st] > best_v:
-                            best_v = cand[st]
-                            best_st = st
-                prefix_score = alpha[best_st, 0]
-                prev_st = best_st
-                if best_st < n_pairs:
-                    ua = first_idx[best_st]
-                    ub = second_idx[best_st]
-                elif best_st < n_pairs + k:
-                    ua = best_st - n_pairs
-                    ub = k
+                        cand[st] = alpha[st, 0] + beta[st, 0]
+                    best_st = -1
+                    if sample_tie > 0.0:
+                        for st in range(n_states):
+                            if cand[st] >= thr:
+                                best_st = st
+                                break
+                    if best_st < 0:
+                        best_st = 0
+                        best_v = cand[0]
+                        for st in range(1, n_states):
+                            if cand[st] > best_v:
+                                best_v = cand[st]
+                                best_st = st
+                    prefix_score = alpha[best_st, 0]
+                    prev_st = best_st
+                    if best_st < n_pairs:
+                        ua = first_idx[best_st]
+                        ub = second_idx[best_st]
+                    elif best_st < n_pairs + k:
+                        ua = best_st - n_pairs
+                        ub = k
+                    else:
+                        ua = k
+                        ub = k
                 else:
-                    ua = k
-                    ub = k
-            else:
-                c1 = penalties[bi - 1]
-                for st in range(n_states):
-                    if st < n_pairs:
-                        va = first_idx[st]
-                        vb = second_idx[st]
-                    elif st < n_pairs + k:
-                        va = st - n_pairs
+                    c1 = penalties[bi - 1]
+                    for st in range(n_states):
+                        if st < n_pairs:
+                            va = first_idx[st]
+                            vb = second_idx[st]
+                        elif st < n_pairs + k:
+                            va = st - n_pairs
+                            vb = k
+                        else:
+                            va = k
+                            vb = k
+                        tc = _cal_transition_cost(ua, ub, va, vb, k, c1, entry)
+                        cand[st] = prefix_score - tc + em[st, bi] + beta[st, bi]
+                    best_st = -1
+                    if sample_tie > 0.0:
+                        if cand[prev_st] >= thr:
+                            best_st = prev_st
+                        else:
+                            for st in range(n_states):
+                                if cand[st] >= thr:
+                                    best_st = st
+                                    break
+                    if best_st < 0:
+                        best_st = prev_st
+                        best_v = cand[prev_st]
+                        for st in range(n_states):
+                            if cand[st] > best_v:
+                                best_v = cand[st]
+                                best_st = st
+                    if best_st < n_pairs:
+                        va = first_idx[best_st]
+                        vb = second_idx[best_st]
+                    elif best_st < n_pairs + k:
+                        va = best_st - n_pairs
                         vb = k
                     else:
                         va = k
                         vb = k
                     tc = _cal_transition_cost(ua, ub, va, vb, k, c1, entry)
-                    cand[st] = prefix_score - tc + em[st, bi] + beta[st, bi]
-                best_st = -1
-                if sample_tie > 0.0:
-                    if cand[prev_st] >= thr:
-                        best_st = prev_st
-                    else:
-                        for st in range(n_states):
-                            if cand[st] >= thr:
-                                best_st = st
-                                break
-                if best_st < 0:
-                    best_st = prev_st
-                    best_v = cand[prev_st]
-                    for st in range(n_states):
-                        if cand[st] > best_v:
-                            best_v = cand[st]
-                            best_st = st
-                if best_st < n_pairs:
-                    va = first_idx[best_st]
-                    vb = second_idx[best_st]
-                elif best_st < n_pairs + k:
-                    va = best_st - n_pairs
-                    vb = k
-                else:
-                    va = k
-                    vb = k
-                tc = _cal_transition_cost(ua, ub, va, vb, k, c1, entry)
-                prefix_score = prefix_score - tc + em[best_st, bi]
-                prev_st = best_st
-                ua = va
-                ub = vb
-            a_bin[s, bi] = ua
-            b_bin[s, bi] = ub
+                    prefix_score = prefix_score - tc + em[best_st, bi]
+                    prev_st = best_st
+                    ua = va
+                    ub = vb
+                a_bin[s, bi] = ua
+                b_bin[s, bi] = ub
 
             # 2. Symmetric fewest-unknown-copies tie-band meet & uniform-mixture panel_ll.
             bin_max = alpha[0, bi] + beta[0, bi]
@@ -758,6 +781,40 @@ def _cal_assign_binned_kernel(
     return dom_first, dom_second, panel_ll, a_bin, b_bin, car_a, car_b
 
 
+def _cal_assign_binned_kernel(
+    logl,
+    cohort_ll,
+    one_ref,
+    one_alt,
+    rows,
+    bin_starts,
+    bin_stops,
+    first_idx,
+    second_idx,
+    penalties,
+    entry,
+    sample_tie,
+    compute_path: bool = True,
+):
+    """Per-bin switch-aware assignment wrapper; computes Viterbi ``(a_bin, b_bin)`` only when requested."""
+    with bounded_team(max(1, int(logl.shape[0]))):
+        return _cal_assign_binned_core(
+            logl,
+            cohort_ll,
+            one_ref,
+            one_alt,
+            rows,
+            bin_starts,
+            bin_stops,
+            first_idx,
+            second_idx,
+            penalties,
+            entry,
+            sample_tie,
+            bool(compute_path),
+        )
+
+
 @kernel(
     overloads=(
         (
@@ -773,15 +830,17 @@ def _cal_assign_binned_kernel(
             numba.float64,
             numba.types.Array(numba.float64, 1, "C", readonly=True),
             numba.types.Array(numba.float64, 1, "C", readonly=True),
+            numba.int64,
         ),
     ),
     cache=True,
+    parallel=True,
     nogil=True,
 )
 def _cal_heldout_binned_kernel(
-    logl, observed, one_ref, one_alt, rows, bin_starts, bin_stops, a_bin, b_bin, cell_tie, ev_edges, tm_edges
+    logl, observed, one_ref, one_alt, rows, bin_starts, bin_stops, a_bin, b_bin, cell_tie, ev_edges, tm_edges, lanes
 ):
-    """Exact swap-symmetric held-out carrier histogram from per-bin assignments."""
+    """Parallel, exact swap-symmetric held-out carrier histogram from per-bin assignments with O(log E) bin lookup."""
     n = logl.shape[0]
     k = rows.shape[0]
     n_bins = len(bin_starts)
@@ -791,52 +850,71 @@ def _cal_heldout_binned_kernel(
     if k == 0 or n_bins == 0:
         return heldout
 
-    ds = np.empty(n, dtype=np.float64)
-    for bi in range(n_bins):
-        lo = bin_starts[bi]
-        hi = bin_stops[bi]
-        for l in range(lo, hi):
-            for r in range(k):
-                cnt = 0
-                tot_e = 0.0
-                for s in range(n):
-                    if not observed[s, l]:
+    n_lanes = max(1, min(lanes, n_bins))
+    lane_hist = np.zeros((n_lanes, n_e, n_d), dtype=np.float64)
+    for lane in numba.prange(n_lanes):
+        b_lo = (lane * n_bins) // n_lanes
+        b_hi = ((lane + 1) * n_bins) // n_lanes
+        ds = np.empty(n, dtype=np.float64)
+        for bi in range(b_lo, b_hi):
+            lo = bin_starts[bi]
+            hi = bin_stops[bi]
+            for l in range(lo, hi):
+                for r in range(k):
+                    cnt = 0
+                    tot_e = 0.0
+                    for s in range(n):
+                        if not observed[s, l]:
+                            continue
+                        aa = a_bin[s, bi]
+                        bb = b_bin[s, bi]
+                        if aa == r and bb == r:
+                            d = logl[s, l, 2] - logl[s, l, 0]
+                        elif aa == r and bb < k:
+                            hb = rows[bb, l]
+                            d = (one_alt[s, l] - one_ref[s, l]) if hb < 0 else (logl[s, l, hb + 1] - logl[s, l, hb])
+                        elif bb == r and aa < k:
+                            ha = rows[aa, l]
+                            d = (one_alt[s, l] - one_ref[s, l]) if ha < 0 else (logl[s, l, ha + 1] - logl[s, l, ha])
+                        elif aa == r and bb == k:
+                            d = one_alt[s, l] - one_ref[s, l]
+                        else:
+                            continue
+                        if abs(d) > cell_tie:
+                            ds[cnt] = d
+                            tot_e += d
+                            cnt += 1
+                    if cnt < 2:
                         continue
-                    aa = a_bin[s, bi]
-                    bb = b_bin[s, bi]
-                    if aa == r and bb == r:
-                        d = logl[s, l, 2] - logl[s, l, 0]
-                    elif aa == r and bb < k:
-                        hb = rows[bb, l]
-                        d = (one_alt[s, l] - one_ref[s, l]) if hb < 0 else (logl[s, l, hb + 1] - logl[s, l, hb])
-                    elif bb == r and aa < k:
-                        ha = rows[aa, l]
-                        d = (one_alt[s, l] - one_ref[s, l]) if ha < 0 else (logl[s, l, ha + 1] - logl[s, l, ha])
-                    elif aa == r and bb == k:
-                        d = one_alt[s, l] - one_ref[s, l]
-                    else:
-                        continue
-                    if abs(d) > cell_tie:
-                        ds[cnt] = d
-                        tot_e += d
-                        cnt += 1
-                if cnt < 2:
-                    continue
-                for ci in range(cnt):
-                    d_n = ds[ci]
-                    e_rest = tot_e - d_n
-                    mag = abs(e_rest)
-                    if mag <= cell_tie:
-                        continue
-                    aligned = d_n if e_rest > 0.0 else -d_n
-                    # Right-search bin index matching _bin(edges, value)
-                    eb = 0
-                    while eb + 1 < n_e and mag >= ev_edges[eb + 1]:
-                        eb += 1
-                    db = 0
-                    while db + 1 < n_d and aligned >= tm_edges[db + 1]:
-                        db += 1
-                    heldout[eb, db] += 1.0
+                    for ci in range(cnt):
+                        d_n = ds[ci]
+                        e_rest = tot_e - d_n
+                        mag = abs(e_rest)
+                        if mag <= cell_tie:
+                            continue
+                        aligned = d_n if e_rest > 0.0 else -d_n
+                        # Exact binary search matching _bin(edges, value) = clip(searchsorted(..., 'right') - 1, 0, n - 1).
+                        lo_e = 0
+                        hi_e = n_e - 1
+                        while lo_e < hi_e:
+                            mid = (lo_e + hi_e + 1) >> 1
+                            if mag >= ev_edges[mid]:
+                                lo_e = mid
+                            else:
+                                hi_e = mid - 1
+                        lo_d = 0
+                        hi_d = n_d - 1
+                        while lo_d < hi_d:
+                            mid = (lo_d + hi_d + 1) >> 1
+                            if aligned >= tm_edges[mid]:
+                                lo_d = mid
+                            else:
+                                hi_d = mid - 1
+                        lane_hist[lane, lo_e, lo_d] += 1.0
+    for lane in range(n_lanes):
+        for eb in range(n_e):
+            for db in range(n_d):
+                heldout[eb, db] += lane_hist[lane, eb, db]
     return heldout
 
 
@@ -895,6 +973,7 @@ def assign_states(
                 penalties,
                 float(entry),
                 float(sample_tie),
+                compute_path=False,
             )
             return first, second, panel, cohort_ll
 
@@ -1103,24 +1182,28 @@ def block_terms(
                 penalties,
                 float(entry),
                 float(sample_tie),
+                compute_path=False,
             )
             site_llr = np.where(observed, cohort_ll - panel, 0.0).sum(axis=0)
             ev_edges = _ro_view(CALIBRATION_EVIDENCE_EDGES, np.float64)
             tm_edges = _ro_view(CALIBRATION_TERM_EDGES, np.float64)
-            heldout = _cal_heldout_binned_kernel(
-                logl,
-                _ro_view(observed, np.bool_),
-                one_ref,
-                one_alt,
-                rows,
-                bin_starts,
-                bin_stops,
-                car_a,
-                car_b,
-                float(cell_tie),
-                ev_edges,
-                tm_edges,
-            )
+            lanes = max(1, min(len(bin_starts), int(numba.get_num_threads())))
+            with bounded_team(lanes):
+                heldout = _cal_heldout_binned_kernel(
+                    logl,
+                    _ro_view(observed, np.bool_),
+                    one_ref,
+                    one_alt,
+                    rows,
+                    bin_starts,
+                    bin_stops,
+                    car_a,
+                    car_b,
+                    float(cell_tie),
+                    ev_edges,
+                    tm_edges,
+                    lanes,
+                )
             return BlockTerms(heldout, np.ascontiguousarray(site_llr), frequency)
 
     first, second, panel, cohort_ll = assign_states(logl, cohort, rows, entry, sample_tie=sample_tie)
@@ -1167,13 +1250,22 @@ def pooled_terms(terms: Iterable[BlockTerms]) -> tuple[NDArray[np.float64], NDAr
 def _failure_rate(site_llr: NDArray[np.float64]) -> float:
     """Maximum-likelihood share s of failed sites by EM over the two-class mixture of site log-likelihood ratios."""
     llr = np.asarray(site_llr, dtype=np.float64)
+    llr = llr[~np.isnan(llr)]
     if llr.size == 0:
         return 0.0
+    posinf = np.isposinf(llr)
+    finite_or_neginf = llr[~posinf]
+    n_posinf = int(posinf.sum())
+    total_n = int(llr.size)
     s = _FAILURE_START
     for _ in range(_FAILURE_ITERATIONS):
-        a = math.log(s) + llr
-        posterior = np.exp(a - np.logaddexp(a, math.log1p(-s)))
-        updated = float(np.clip(posterior.mean(), *_FAILURE_BOUNDS))
+        log_not_s = math.log1p(-s)
+        if finite_or_neginf.size:
+            a = math.log(s) + finite_or_neginf
+            mean_posterior = (float(np.exp(a - np.logaddexp(a, log_not_s)).sum()) + n_posinf) / total_n
+        else:
+            mean_posterior = 1.0
+        updated = float(np.clip(mean_posterior, *_FAILURE_BOUNDS))
         if abs(updated - s) < _FAILURE_TOLERANCE:
             s = updated
             break

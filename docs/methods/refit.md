@@ -186,42 +186,6 @@ fr08 measured it within a mean 6.8e-5 of the single-site cavity mass). Every cla
 site's founder alleles is discounted by its mass (otherwise its reads count as a cohort draw, which still carries the
 class's allele loss), and a carrier of mass 1 is scored by its own law alone; cells with w = 0 are not scored. There is no gate at the release level, which counted every carrier above it fully.
 
-**The painting's leave-one-site-out carriers (the estimator's carriers until 4.35; no consumer reads them since 4.36).**
-They are computed inside the fine painting's own release pass (`science/painting/held_out.py`): a sample carries the founder pair $\{a, b\}$ at selected site $j$
-when the faithful-copy posterior mass of the unordered pair of singleton named classes $\{a, b\}$ at $j$'s bin, without
-$j$'s evidence, reaches the painting's release gate $\tau$ (`minimum_release_posterior`; with $\tau \ge 1/2$ the pair is
-unique). This is the estimator's own rule, a posterior statement ("the founder pair here is known without the site's
-reads"): the Viterbi tracks, switch intervals and direct-support gates of the painting's release are not part of it,
-and the painting's own release is unchanged. Held out conditional on the run's fitted inputs: the copying model, the
-design effects, the tempering corrections of the read matrices, the calibration's reference law and read setup, the
-panel, the label-continuity outcome and the start alleles were fitted with every site, and that dependence remains.
-With those fixed, removing $j$ changes only bin $b$'s emission of each ordered track pair $p$, so
-$\gamma_b^{-j}(p) = \gamma_b(p) r_j(p) / \sum_q \gamma_b(q) r_j(q)$ with
-$r_j(p) = e^{-w \ell_j(p)} (A_j \cdot S_j) / (A_j \cdot (\phi_j \odot S_j))$: $A_j$ the class-resolved forward vector
-after site $j$'s class transition (from the message entering the bin), $S_j$ the backward vector after $j$ (from the
-message leaving it), $\phi_j$ the site's tempered read-class factors of $p$'s emission-label pair, $\ell_j$ its floored
-log genotype-likelihood term and $w$ the bin's tempering weight at the release strength. The read class and the
-panel-error state are carried across bins, so the class-resolved messages are needed; they are live in the decode,
-which is why the carriers are computed there and stored with the painting (`ComponentPainting.held_out_cells`, only
-the cells where the carrier differs from the release; `held_out_labels`). Every cell ends exact; pruning only skips
-work: (a) a cell without reads and without an informative likelihood at $j$ has nothing to remove; (b) by the mediant
-inequality $r_j(p)$ lies between $e^{-w\ell_j}/\max_c \phi_j(c)$ and $e^{-w\ell_j}/\min_c \phi_j(c)$ whatever the
-boundary classes, so with $R_j$ the log range of the site's total factor the best named pair's held-out mass lies in
-$[M/(M + (1-M)e^{R_j}), M/(M + (1-M)e^{-R_j})]$, and an interval on one side of $\tau$ keeps the full-data decision; (c)
-every other cell is computed exactly, the within-bin walks taken for the track pairs in decreasing full-data mass until
-the bounds of the rest cannot change the decision. On the genotype-likelihood route (`read_classes = 1`) $r_j$ depends
-only on the emission-label pair and the emission-label masses give every cell exactly. Checks: on synthetic batches a
-unit test compares every cell with the production chain run on the same emissions without the site (matrices
-recompiled, correction held), both routes; on b_famhsd chr1 the same comparison on 180 real cells agreed in every
-decision and to 2.7e-9 in mass; explicit single-site cavity decodes of the whole fine painting (one site per 25th bin,
-corrections, class chain, design effects and copying models fixed) agreed with the rule at every hidden cell (b_famhsd
-chr1 31,620, TroMau chr8 10,788). Of the cells, 0.7 % (b_famhsd chr1) and 4.9 % (TroMau chr8) needed the exact pass.
-
-Tried and replaced: the carriers came first from `observation_fit_folds` further decodes of the contig on the reference
-grid, each hiding every fold-th site of each reference window (interleaved; the calibration's contiguous parts called
-38 sites against 16 on the no-loss control b_d3p_f0). They cost 13 to 22 % of the run's CPU and hid a third of the
-sites at once, so a site's carriers came from a decode that also lacked its neighbours' evidence.
-
 **Cell laws under the deployed read model.** Each carrier cell is scored on its REF/ALT counts under the library read
 model the evidence stage fitted and made the genotype likelihoods with (per library hom error $e$, heterozygote ALT
 mean $h$, the heterozygote's beta-binomial inverse concentration), so the ordinary class's cell likelihood is the

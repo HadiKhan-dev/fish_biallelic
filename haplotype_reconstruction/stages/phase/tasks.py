@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from ...science.painting.read_inputs import ReadEmissionBuilder
     from ..configure import ResolvedConfiguration
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from functools import cache, partial
 from pathlib import Path
 from typing import Any, TypeVar
@@ -29,6 +29,7 @@ import numpy as np
 from ...core.concurrency import threaded_each
 from ...contracts.evidence import ContigEvidence
 from ...contracts.genetic_map import ChromosomeGeneticMap
+from ...contracts.likelihoods import gather_likelihoods
 from ...contracts.painting import Painting
 from ...contracts.pedigree import ParentEdges
 from ...contracts.phase import PhasedSamples, PhaseInputIdentities, PhaseObservations
@@ -43,7 +44,7 @@ from ...store.protocol import Derivation
 from ..context import StageRun, default_scratch
 from ..framework import RecordKey, ResourceRequest, Task, TaskKey
 from ..inputs.products import required_product, task_inputs
-from .boundaries import validate_parent_edges, validate_sample_order
+from .boundaries import chromosome_prior_counts
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -236,20 +237,23 @@ def execute_contig(
     if windowed and root is None:
         raise InvariantError("windowed phase requires a task-owned scratch root")
     cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
+    prior_counts = chromosome_prior_counts([c.inference for c in refit.components])
     components = tuple(
         canonical_component_inputs(
-            evidence, painting, refit, edges, genetic_map, parameters, component=index, identities=identities,
+            evidence,
+            painting,
+            refit,
+            edges,
+            genetic_map,
+            parameters,
+            component=index,
+            identities=identities,
             cohort=cohort,
+            validated=True,
+            prior_counts=prior_counts,
         )
         for index in range(len(painting.components))
     )
-    # Empty contigs still validate independent upstream sample axes and pedigree.
-    validate_sample_order(
-        evidence.sample_ids, painting=painting.sample_ids, refit=refit.sample_ids, pedigree=edges.sample_ids
-    )
-    validate_parent_edges(edges)
-    if len(painting.components) != len(refit.components):
-        raise InvariantError("phase painting/refit component counts differ")
 
     def allocate(shape: tuple[int, ...], fill: int, *, dtype: Any) -> np.ndarray:
         return mapped_array(shape, dtype, fill, root=root)
@@ -358,9 +362,20 @@ def execute_contig(
                     miss, homozygote_factor = miss_rates(evidence.likelihoods, sites)
                     updates.append((active, sites, direction[active], site_error.rate[sites], miss, homozygote_factor))
 
+        # Stream lazy coded/missed likelihood slices in bounded chunks (< PARALLEL_GATHER_CELLS) so
+        # each worker thread uses <200 KiB transient float64 scratch and never nests Numba parallel teams.
+        copy_chunk = 8192
+
         def row(sample: int) -> None:
-            for left, right in windows:
-                output[sample, left:right] = likelihoods[sample, indices[left:right]]
+            if isinstance(likelihoods, np.ndarray):
+                for left, right in windows:
+                    output[sample, left:right] = likelihoods[sample, indices[left:right]]
+            else:
+                sample_slice = slice(sample, sample + 1)
+                for left, right in windows:
+                    for lo in range(left, right, copy_chunk):
+                        hi = min(right, lo + copy_chunk)
+                        output[sample, lo:hi] = gather_likelihoods(likelihoods, indices[lo:hi], sample_slice)[0]
             if sample not in corrected:
                 for active, sites, direction, rate, miss, homozygote_factor in updates:
                     adjust_likelihoods(
@@ -467,9 +482,10 @@ def publish_contig(
     root: str | Path | None = None,
 ) -> PhasedSamples:
     """Validate external identities before resume; write completion after all scientific records."""
+    from ...contracts.roles import require_schema
     from ...core.errors import InvariantError
     from ...engine.records import record_diagnostic
-    from ...store.protocol import mark_complete
+    from ...store.protocol import mark_complete, read_items
     from . import records
 
     records.validate_canonical_inputs(evidence, painting, refit, edges, genetic_map, identities)
@@ -498,9 +514,13 @@ def publish_contig(
         read_carry_bp=read_carry_bp, calibration_reference=calibration_reference,
     )
     records.write(file, expected, product)
-    mark_complete(file, records.KEY, {records.KEY: expected.identity})
-    if records.load(file, expected) is None:
+    # Header + schema readability check without re-decoding full PhasedSamples arrays into RAM (B-225)
+    # before publishing completion.
+    saved = read_items(file, records.KEY, expected.identity, ("schema",))
+    if saved is None:
         raise InvariantError("completed phase record is not readable")
+    require_schema(saved.payload, records.PhasedSamplesAdapter.schema)
+    mark_complete(file, records.KEY, {records.KEY: expected.identity})
     memo.remove()
     record_diagnostic(f"{evidence.contig}: family phase reused {memo.reused} intermediate units")
     return product
@@ -617,16 +637,48 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
     return expected.identity
 
 
+def phase_working_set_bytes(file: CheckpointFile, context: StageRun) -> int:
+    """Estimate resident working-set bytes for one contig phase task from O(1) metadata."""
+    from .records import KEY
+
+    if file.has(KEY):
+        return 0
+    upstream = 0
+    for name in ("evidence", "painting", "founder_refit"):
+        info = file.info(name)
+        if info is not None:
+            upstream += int(info.decoded_bytes)
+    manifest = getattr(context, "manifest", None)
+    n_samples = len(manifest.get("sample_ids", ())) if isinstance(manifest, Mapping) else 0
+    cores = max(1, int(getattr(context, "cores", 1)))
+    active_threads = max(1, min(cores, n_samples)) if n_samples > 0 else cores
+    # Conservative K = 30 design ceiling (AGENTS.md §2.5; S = K + 1 labels plus 2 linked-slot states).
+    max_founders = 30
+    n_states = max_founders + 3
+    # Compact factorized per-thread release messages (em + alpha + beta_cur/beta + compact T0/T1) for ~1024 bins.
+    per_thread_bytes = 3 * 1024 * n_states * n_states * 2 * 8
+    if upstream > 0:
+        return upstream + min(upstream, RESIDENT_EVIDENCE_BYTES) + active_threads * per_thread_bytes
+    if n_samples == 0:
+        return 0
+    return max(64 << 20, n_samples * (256 << 10) + active_threads * per_thread_bytes)
+
+
 def task(key: TaskKey, context: StageRun) -> Task:
     """Declare the production complete-contig phase publisher."""
     from ...store.store import CheckpointStore
     from .records import KEY
 
-    existing = CheckpointStore(context.root).contig(key.scope).has(KEY)
+    file = CheckpointStore(context.root).contig(key.scope)
+    existing = file.has(KEY)
     return Task(
         key,
         run,
         (context.root, key.scope, context.resolved, context.maps, context.scratch),
         outputs=(RecordKey(key.scope, KEY),),
-        resources=ResourceRequest(1, 1 if existing else context.cores),
+        resources=ResourceRequest(
+            1,
+            1 if existing else context.cores,
+            working_set_bytes=phase_working_set_bytes(file, context),
+        ),
     )

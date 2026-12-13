@@ -310,10 +310,12 @@ def load_arrays(
     names: Sequence[str],
     *,
     expected_identity: str | None = None,
-    nthreads: int | None = None,
     out: Mapping[str, np.ndarray] | None = None,
 ) -> dict[str, np.ndarray]:
-    """Decode selected evidence arrays, optionally directly into caller-owned destinations."""
+    """Decode selected evidence arrays, optionally directly into caller-owned destinations.
+
+    The container's configured decoder team is used.
+    """
     names = tuple(names)
     unknown = sorted(set(names) - set(ARRAYS))
     if unknown:

@@ -34,7 +34,7 @@ def _decide(clean, candidate):
 def test_large_contamination_with_zero_cohort_median(share, flag):
     columns = np.array([50, 200])
     depth = 20_000
-    q = (columns + 0.5) / model.Q_BINS
+    q = model.Q_CENTRES[columns]
     error = model.ERROR_GRID[9]
     clean = _fit(0, columns, np.zeros_like(q), depth)
     candidate = _fit(0, columns, np.rint(depth * ((1 - share) * error + share * q)), depth)

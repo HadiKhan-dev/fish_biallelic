@@ -38,13 +38,8 @@ Each round fits O(K) candidates, costing O(N L K³) under the quadratic fixed-K 
 | [painting](../methods/painting.md) | O(N L S²) emissions; O(N B S'²) chain; O(N B S³) masks; S'≤2K+1; with R read classes, read matrices O(N L U R³) over the U ≤ S(S+1)/2 label pairs with distinct alleles in a bin (pairs with equal alleles share one) and chain O(N B S'² R²) | 40 S'² B+16 S² B+24 L/sample; pointers 4 S'² B; read matrices 4 S(S+1)/2 B R² per strength (R counts the foreign class when carried) | ≤ K³ | S'=61; pointers 148840000 bytes B10000; ≈1.6GB/sample |
 | [painting.pair_sharing](../methods/painting.md#pr20) | O(N² B) per contig in NumPy row passes; optional report | 48 P per contig + O(N B) workspace; P = N(N − 1)/2 | no K term | N2800 B900: 28 s and 1.2 GB per contig on one core (8 ns per pair-bin); 3.9 M rows, 0.7 GB CSV per table and contig |
 | [founder_refit](../methods/refit.md) | Finite: O(N+(S+1)K³+K sum_r Uu_r)/site over S sweeps; worst K⁴/sweep. Non-finite: up to K⁵/round | 4 N L label expansion; O(K²) table/candidate scratch per tile | above cubic: exception 0e ([FR04](../methods/refit.md#fr04)) | K³=27000 base; K⁴=810000 worst/sweep; K⁵=24300000 non-finite/round |
-| [pedigree.prepare](../methods/pedigree.md) | O(N B S² R²) sources (R read classes, 1 without read state); O(N L S R²) BACKGROUND ALT; O(N B(S²+128S)) bridges | 8 n B S² R backward vectors per batch of n + the batch's read matrices and per-site read parts; stored 4 N B S(S+1)+32 N B S+8 N M; evidence+painting+2GiB | ≤ K³ | S31 R5: stored 4960 bytes/sample/bin; backward 38440 bytes/sample/bin in a batch |
+| [pedigree.prepare](../methods/pedigree.md) | O(B log L + K M + N M) local-marker selection, allele slicing and GL-uniformity screen (no source-law HMM or child-read projection in schema 10); map-scale diagnostics build scalar/read frames separately | stored 4 N B + K M + 24 B bytes (`state_classes` int16 [N, B, 2], `named_alleles` int8 [K, M], `bin_sizes`, selector switches); resident painting + evidence | ≤ K | S31 B1000 M4000: ~0.14 MB + 4 N B bytes/contig (schema 10 drops 12 retired fields) |
 | [pedigree.decision](../methods/pedigree.md#pd18) | O(N² B + N³ ceil(B/64)) packed donor scan, up to O(N³) for set graph checks | O(N B + N²) plus three N × ceil(B/64) 64-bit masks per active worker | no founder search in the donor scan | every other sample remains eligible |
-| Supplied scores only · [pedigree.screen_pair_bound](../methods/pedigree.md) | one full-data M2 likelihood pass per eligible pair of a capped child ([PS14](../methods/pedigree.md#ps14)); O(C² P) panel; O(D L) exclusion | 16 N(B-1)S² geometry; 4 P/contig; stack streamed | ≤ K³ | N2500 B1000 S31≈38GB geometry; 414M pairs≈1.7GB/contig |
-| Supplied scores only · [pedigree.child_read_state](../methods/pedigree.md#child-read-state) | worst case per configuration O(B R S² + K' (R² + R) S²), K' the child's observed markers whose pair is not cached; class-transfer cache O(K R³ W²) per child (W ≤ S allele words per bin); M1 screen certificates = one exact chain per eligible pair (no class bound). Equal-row transitions reduce the live edge width to one and their class mix to O(R) per pair | stored 4 K (R² + 4R) bytes per component (K observed child markers, float32); resident layout adds K flag bytes and 8 N(B+1) width bytes; class cache 16 B S² R² bytes per child within 1 GiB per batch | ≤ K³ | S31 R5 B320: class cache 123 MB/child; famhs S7 R5 B2727: 53 MB/child |
-| Supplied scores only · [pedigree.scores_exposure](../methods/pedigree.md) | O((E/2+T)B S(S+1)/2) exposure; O(N B J²) junctions; O(C N²) order/fit | 8 N B S(S+1)/2 masses; 32 N² outputs; 40 N² family | ≤ K³ | S31:496 features×3123750 unordered edges×B |
-| Supplied scores only · [pedigree.decision](../methods/pedigree.md) | O(C(N²+T)) stack; graph O(N(N+edges)+A) | four 8 C E arrays+likelihood/junction; N² dominant | no K term | N2500 C22 each 8 C E≈1.1GB |
-| Supplied scores only · [pedigree.resampling_release](../methods/pedigree.md) | ≤1000+C fits; O(C A+C N²+I(A+N²)+R A+R N²+R² T+graph)/fit | ≈80 N²/worker | no K term | N2500≈500000000 bytes/fit worker |
 | [phase.solve](../methods/phase.md) | O(B(N S³+S² sum A_n))/sweep; O(children B S³) pairing | 8 N S² B emissions; O(B(S+2)²G) pointers | ≤ K³ | N2500 S31 B3000–3300:57.66–63.426GB emissions |
 | [phase.release](../methods/phase.md) | O(N B(S+2)³ G) posterior; O(N L S²) site; O(E B) chains | 12 N L spool+5 N L site+E | ≤ K³ | K30 S31 L330000≈3e8 pair visits/sample |
 | [recombination](../methods/recombination.md) | O(E M) following; O(E Bm+calls) aggregate; O(loci² E+loci² parents grid) | 16 E Bm+phase chains | no K term | quadratic loci detector separate |
@@ -63,15 +58,8 @@ Each round fits O(K) candidates, costing O(N L K³) under the quadratic fixed-K 
 ## Pedigree record binding and mixed libraries
 
 A fixed runtime checks the upstream dependencies of each refit contig once per store. The shared run-priors
-request gathers the checked histogram identities in the included contig order. Decision binding also reuses its
-checked painting, evidence and map identities for the map-scale record. The report and the fit still check
-the requested publication identities independently.
-
-Pedigree source recurrence work in a mixed evidence slice is the sum over the two sample groups.
-For N₁ scalar samples and Nᵣ read-state samples, the term is O(B S² (N₁ + Nᵣ R²)).
-A carried group can require a compact copy of its input matrices and site arrays. The preparation's batch
-budget includes that copy. The prepared child record retains the configured class width, with no slots for
-scalar samples.
+request gathers the checked histogram identities in the included contig order. Decision binding also reuses its checked painting, evidence and map identities for the map-scale record. The report and
+the fit still check the requested publication identities independently.
 
 ## Founder refit
 

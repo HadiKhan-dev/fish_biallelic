@@ -13,7 +13,7 @@ from __future__ import annotations
 import functools
 import types
 from collections.abc import Callable, Mapping
-from dataclasses import MISSING, fields, is_dataclass
+from dataclasses import MISSING, fields, is_dataclass, replace
 from enum import Enum
 from typing import Any, Literal, TypeVar, Union, get_args, get_origin, get_type_hints
 
@@ -69,9 +69,21 @@ def to_payload(record: Any) -> dict[str, Any]:
 
 def _readonly(value: Any) -> Any:
     if isinstance(value, np.ndarray):
+        if not value.flags.writeable:
+            return value
         result = value.view()
         result.flags.writeable = False
         return result
+    if is_dataclass(value) and not isinstance(value, type):
+        updates = {}
+        for item in fields(value):
+            if not item.init:
+                continue
+            current = getattr(value, item.name)
+            frozen = _readonly(current)
+            if frozen is not current:
+                updates[item.name] = frozen
+        return replace(value, **updates) if updates else value
     if isinstance(value, Mapping):
         return {key: _readonly(item) for key, item in value.items()}
     if isinstance(value, list):
@@ -149,11 +161,14 @@ def _build_decoder(annotation: Any) -> Callable[[Any], Any]:
             return _readonly(value)
 
         return decode_array
-    if origin in (tuple, list):
-        build = tuple if origin is tuple else list
+    if origin in (tuple, list) or annotation in (tuple, list):
+        kind = origin or annotation
+        build = tuple if kind is tuple else list
         if not args:
             items = None
-        elif origin is tuple and len(args) > 1 and args[-1] is not Ellipsis:
+        elif kind is tuple and args == ((),):
+            items = ()
+        elif kind is tuple and args[-1] is not Ellipsis:
             items = tuple(args)
         else:
             items = args[0]

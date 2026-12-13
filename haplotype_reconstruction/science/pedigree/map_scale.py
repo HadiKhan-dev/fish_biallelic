@@ -78,12 +78,20 @@ class MapScaleFit:
     delta: float
 
 
+def _profile_max(table: np.ndarray) -> np.ndarray:
+    """Profile log-likelihood over nuisances with NaN masked to -inf (matching argmax_refined)."""
+    t2 = table.reshape(table.shape[0], -1)
+    safe = np.where(np.isnan(t2), -np.inf, t2) if np.isnan(t2).any() else t2
+    return safe.max(axis=1)
+
+
 def _max_refined(profile: np.ndarray) -> float:
     """Maximum of a 1-D log-likelihood profile on the log grid (parabola through the 3 points at the maximum)."""
-    i = int(np.argmax(profile))
-    if i == 0 or i == len(profile) - 1:
-        return float(profile[i])
-    y0, y1, y2 = profile[i - 1], profile[i], profile[i + 1]
+    safe = np.where(np.isnan(profile), -np.inf, profile) if np.isnan(profile).any() else profile
+    i = int(np.argmax(safe))
+    if i == 0 or i == len(safe) - 1:
+        return float(safe[i])
+    y0, y1, y2 = safe[i - 1], safe[i], safe[i + 1]
     if not (np.isfinite(y0) and np.isfinite(y1) and np.isfinite(y2)):
         return float(y1)
     den = y0 - 2 * y1 + y2
@@ -95,13 +103,15 @@ def _max_refined(profile: np.ndarray) -> float:
 
 def _curvature_variance(table: np.ndarray, grid: np.ndarray) -> float:
     """var(log r) from the profile log-likelihood curvature at its maximum (nuisance profiled)."""
-    profile = table.reshape(table.shape[0], -1).max(axis=1)
+    profile = _profile_max(table)
     i = int(np.argmax(profile))
     if i == 0 or i == len(grid) - 1:
         return math.inf
+    if not (np.isfinite(profile[i - 1]) and np.isfinite(profile[i]) and np.isfinite(profile[i + 1])):
+        return math.inf
     h = math.log(grid[1]) - math.log(grid[0])
     c = (profile[i - 1] - 2 * profile[i] + profile[i + 1]) / h ** 2
-    return -1.0 / c if c < 0 else math.inf
+    return -1.0 / c if (c < 0 and math.isfinite(c)) else math.inf
 
 
 def _dispersion(cells: np.ndarray, families: Sequence[int], nuisance: int) -> tuple[float, int]:
@@ -110,14 +120,27 @@ def _dispersion(cells: np.ndarray, families: Sequence[int], nuisance: int) -> tu
     deviance = 0.0
     df = 0
     for u in range(cells.shape[0]):
-        rows = [cells[u, k, :, nuisance] for k in families if np.any(cells[u, k] != 0)]
+        rows = []
+        for k in families:
+            if not np.any(cells[u, k] != 0):
+                continue
+            row = cells[u, k, :, nuisance]
+            if np.any(np.isfinite(row)) and not np.any(np.isnan(row)):
+                rows.append(row)
         if len(rows) < 2:
             continue
-        deviance += 2.0 * (sum(_max_refined(x) for x in rows) - _max_refined(np.sum(rows, axis=0)))
+        pooled_row = np.sum(rows, axis=0)
+        if not np.any(np.isfinite(pooled_row)) or np.any(np.isnan(pooled_row)):
+            continue
+        d_u = 2.0 * (sum(_max_refined(x) for x in rows) - _max_refined(pooled_row))
+        if not math.isfinite(d_u):
+            continue
+        deviance += max(0.0, d_u)
         df += len(rows) - 1
     if df == 0:
         return 1.0, 0
-    return max(1.0, deviance / df), df
+    val = deviance / df
+    return (max(1.0, val) if math.isfinite(val) else 1.0), df
 
 
 def consistency(cells: np.ndarray, grid: np.ndarray, p: MapScaleParameters):
@@ -126,8 +149,6 @@ def consistency(cells: np.ndarray, grid: np.ndarray, p: MapScaleParameters):
     df, z_crit), z_crit, consistent, near."""
     U, F, R = cells.shape[:3]
     fam = [cells[:, f].reshape(U, R, -1) for f in range(F)]
-    total = sum(fam)
-    nuisance = int(np.unravel_index(int(np.argmax(total.sum(axis=0))), total.shape[1:])[1])
     flat = cells.reshape(U, F, R, -1)
     active = list(range(F))
     dropped: list[tuple[int, float]] = []
@@ -135,25 +156,40 @@ def consistency(cells: np.ndarray, grid: np.ndarray, p: MapScaleParameters):
     z_crit, near = math.nan, False
     while len(active) >= 2:
         pooled = sum(fam[f] for f in active)
+        _, nuisance, _ = argmax_refined(pooled.sum(axis=0), grid)
         phi_all = _dispersion(flat, active, nuisance)
         rows = []
         for f in active:
-            rest = pooled - fam[f]
-            ef = argmax_refined(fam[f].sum(axis=0), grid)[0]
-            er_ = argmax_refined(rest.sum(axis=0), grid)[0]
-            d = math.log(ef) - math.log(er_)
-            phi, df = _dispersion(flat, [k for k in active if k != f], nuisance) if len(active) >= 3 else phi_all
-            v = _curvature_variance(fam[f].sum(axis=0), grid) + _curvature_variance(rest.sum(axis=0), grid)
-            if math.isfinite(v):
-                sd = math.sqrt(phi * v)
-                z = d / sd if sd > 0 else math.inf
+            others = [k for k in active if k != f]
+            rest = sum(fam[k] for k in others)
+            fam_sum = fam[f].sum(axis=0)
+            rest_sum = rest.sum(axis=0)
+            ef = argmax_refined(fam_sum, grid)[0]
+            er_ = argmax_refined(rest_sum, grid)[0]
+            d = (
+                math.log(ef) - math.log(er_)
+                if (math.isfinite(ef) and ef > 0.0 and math.isfinite(er_) and er_ > 0.0)
+                else math.nan
+            )
+            phi, df = _dispersion(flat, others, nuisance) if len(active) >= 3 else phi_all
+            if not math.isfinite(d):
+                z, sd = math.nan, math.nan
             else:
-                pf = fam[f].sum(axis=0).reshape(R, -1).max(axis=1)
-                pr = rest.sum(axis=0).reshape(R, -1).max(axis=1)
-                dev = max(0.0, 2.0 * (_max_refined(pf) + _max_refined(pr) - _max_refined(pf + pr)))
-                mag = math.sqrt(dev / phi) if phi > 0 else math.inf
-                z = math.copysign(mag, d) if d != 0.0 else 0.0
-                sd = abs(d) / mag if mag > 0 and math.isfinite(mag) else math.inf
+                v = _curvature_variance(fam_sum, grid) + _curvature_variance(rest_sum, grid)
+                if math.isfinite(v):
+                    sd = math.sqrt(phi * v)
+                    z = d / sd if sd > 0 else math.inf
+                else:
+                    pf = _profile_max(fam_sum)
+                    pr = _profile_max(rest_sum)
+                    raw_dev = 2.0 * (_max_refined(pf) + _max_refined(pr) - _max_refined(pf + pr))
+                    if math.isnan(raw_dev):
+                        z, sd = math.nan, math.nan
+                    else:
+                        dev = max(0.0, raw_dev)
+                        mag = math.sqrt(dev / phi) if phi > 0 else math.inf
+                        z = math.copysign(mag, d) if d != 0.0 else (math.inf if math.isinf(mag) else 0.0)
+                        sd = abs(d) / mag if mag > 0 and math.isfinite(mag) else math.inf
             crit = float(student_t.ppf(1 - p.consistency_alpha / (2 * len(active)), max(1, df)))
             rows.append((f, z, d, sd, phi, df, crit))
         rows.sort(key=lambda x: 0.0 if math.isnan(x[1]) else -abs(x[1]) / x[6])
@@ -162,27 +198,51 @@ def consistency(cells: np.ndarray, grid: np.ndarray, p: MapScaleParameters):
             near = True
         if len(active) >= 3 and abs(z_worst) > z_crit * p.drop_margin:
             active.remove(worst)
-            dropped.append((int(worst), round(float(z_worst), 2)))
+            dropped.append((int(worst), round(float(z_worst), 2) if math.isfinite(z_worst) else float(z_worst)))
             continue
-        return active, dropped, rows, z_crit, abs(z_worst) <= z_crit, near
+        consistent = (not any(math.isnan(r[1]) for r in rows)) and (abs(z_worst) <= z_crit)
+        return active, dropped, rows, z_crit, consistent, near
     return active, dropped, rows, z_crit, len(active) >= 1, near
 
 
 def joint_interval(cells: np.ndarray, grid: np.ndarray, p: MapScaleParameters) -> tuple[float, float] | None:
     """Crossed percentile bootstrap of [U, F, R, N] tables: units and families each drawn with replacement, every cell
     weighted by the product of its unit's and family's draw counts; None with fewer than minimum_interval_units
-    units or two families."""
-    U, F = cells.shape[:2]
+    non-empty units or two non-empty families, or when fewer than half of replicates yield a finite estimate."""
+    if cells.size == 0:
+        return None
+    flat = cells.reshape(cells.shape[0], cells.shape[1], cells.shape[2], -1)
+    nonempty_cell = np.any(flat != 0, axis=(2, 3))
+    keep_u = np.any(nonempty_cell, axis=1)
+    keep_f = np.any(nonempty_cell, axis=0)
+    flat = flat[np.ix_(keep_u, keep_f)]
+    nonempty_cell = nonempty_cell[np.ix_(keep_u, keep_f)]
+    U, F = flat.shape[:2]
     if U < max(2, p.minimum_interval_units) or F < 2:
         return None
     rng = np.random.default_rng(p.bootstrap_seed)
-    flat = cells.reshape(U, F, cells.shape[2], -1)
-    draws = np.empty(p.bootstrap_replicates)
-    for b in range(p.bootstrap_replicates):
-        wu = np.bincount(rng.integers(0, U, U), minlength=U).astype(float)
-        wf = np.bincount(rng.integers(0, F, F), minlength=F).astype(float)
-        draws[b] = argmax_refined(np.einsum("u,f,ufrd->rd", wu, wf, flat), grid)[0]
-    return float(np.quantile(draws, 0.025)), float(np.quantile(draws, 0.975))
+    replicates = int(p.bootstrap_replicates)
+    draws: list[float] = []
+    for _ in range(replicates):
+        wu = np.bincount(rng.integers(0, U, U), minlength=U)
+        wf = np.bincount(rng.integers(0, F, F), minlength=F)
+        iu = np.flatnonzero(wu > 0)
+        jf = np.flatnonzero(wf > 0)
+        if not np.any(nonempty_cell[np.ix_(iu, jf)]):
+            continue
+        table = np.einsum(
+            "u,f,ufrd->rd",
+            wu[iu].astype(np.float64),
+            wf[jf].astype(np.float64),
+            flat[np.ix_(iu, jf)],
+        )
+        est = argmax_refined(table, grid)[0]
+        if math.isfinite(est):
+            draws.append(float(est))
+    if len(draws) < max(1, replicates // 2):
+        return None
+    arr = np.asarray(draws, dtype=np.float64)
+    return float(np.quantile(arr, 0.025)), float(np.quantile(arr, 0.975))
 
 
 def unit_segments(contig: np.ndarray, coordinate: np.ndarray, offsets: np.ndarray, material: MaterialParameters):
@@ -295,7 +355,8 @@ def fit(frames: Frames, coordinate_maps: Mapping[int, ChromosomeGeneticMap] | No
     kept, dropped, rows, z_crit, consistent, near = consistency(unit_cells, grid, p)
     sub = unit_cells[:, kept]
     estimate, _n, at_edge = argmax_refined(sub.sum(axis=(0, 1)), grid)
-    interval = joint_interval(sub, grid, p)
+    sub_nonempty = sub[np.any(sub != 0, axis=(1, 2, 3))] if sub.size else sub
+    interval = joint_interval(sub_nonempty, grid, p)
     span = np.asarray([float(x[-1] - x[0]) for x in frames.positions])
     span_family = np.zeros(len(families))
     np.add.at(span_family, seq_family, span)

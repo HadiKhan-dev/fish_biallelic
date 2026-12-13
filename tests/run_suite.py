@@ -16,6 +16,7 @@ The default runs the whole suite. --fast selects methods, platform, docs and tra
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -126,14 +127,157 @@ def build_runs(cores, names=None):
     return rows
 
 
-def _test_paths(arguments):
-    """Recognize paths in the suite, including absolute paths and pytest node IDs."""
+_PYTEST_VALUE_FLAGS = frozenset({
+    "-k", "-m", "-c", "-o", "-p", "-n", "-W", "-r",
+    "--maxfail", "--tb", "--show-capture", "--capture", "--color", "--code-highlight",
+    "--durations", "--durations-min", "--ignore", "--ignore-glob", "--deselect",
+    "--confcutdir", "--rootdir", "--basetemp", "--import-mode", "--override-ini",
+    "--junitxml", "--junit-prefix", "--result-log", "--log-level", "--log-format",
+    "--log-date-format", "--log-cli-level", "--log-cli-format", "--log-cli-date-format",
+    "--log-file", "--log-file-level", "--log-file-format", "--log-file-date-format",
+    "--dist", "--tx", "--numprocesses", "--maxprocesses", "--max-worker-restart",
+    "--rsyncdir", "--rsyncignore", "--lfnf", "--last-failed-no-failures", "--lf-nf",
+    "--cache-show", "--pastebin", "--assert", "--pythonwarnings",
+})
+_TEST_DEF_RE = re.compile(r"^\s*(?:async\s+)?def\s+test_", re.MULTILINE)
+_PER_FILE_MAX_WORKERS = 4
+
+
+def _relative_suite_path(token: str) -> Path | None:
+    path = (ROOT / token.split("::", 1)[0]).resolve()
+    if path.is_relative_to(ROOT / "tests"):
+        return path.relative_to(ROOT / "tests")
+    return None
+
+
+def _test_path_specs(arguments):
+    """Yield ``(relative_path, has_node_id)`` for positional suite paths, skipping pytest flag values."""
+    skip_next = False
+    after_double_dash = False
     for argument in arguments:
-        if argument.startswith("-"):
+        if skip_next:
+            skip_next = False
             continue
-        path = (ROOT / argument.split("::", 1)[0]).resolve()
-        if path.is_relative_to(ROOT / "tests"):
-            yield path.relative_to(ROOT / "tests")
+        if not after_double_dash:
+            if argument == "--":
+                after_double_dash = True
+                continue
+            if argument.startswith("-"):
+                if "=" not in argument and argument in _PYTEST_VALUE_FLAGS:
+                    skip_next = True
+                continue
+        rel = _relative_suite_path(argument)
+        if rel is not None:
+            yield rel, ("::" in argument)
+
+
+def _test_paths(arguments):
+    """Recognize positional paths in the suite, including absolute paths and pytest node IDs."""
+    for rel, _ in _test_path_specs(arguments):
+        yield rel
+
+
+def _ignored_paths(arguments):
+    """Yield suite-relative paths passed to ``--ignore <path>`` or ``--ignore=<path>``."""
+    expect_ignore = False
+    for argument in arguments:
+        if argument == "--":
+            break
+        if expect_ignore:
+            expect_ignore = False
+            rel = _relative_suite_path(argument)
+            if rel is not None:
+                yield rel
+            continue
+        if argument == "--ignore":
+            expect_ignore = True
+        elif argument.startswith("--ignore="):
+            rel = _relative_suite_path(argument.split("=", 1)[1])
+            if rel is not None:
+                yield rel
+
+
+def _explicit_numprocesses(arguments) -> tuple[bool, int | None]:
+    """Return ``(present, parsed_int_or_none)`` when caller passed ``-n`` / ``--numprocesses``."""
+    found = False
+    raw: str | None = None
+    iterator = iter(arguments)
+    for argument in iterator:
+        if argument == "--":
+            break
+        if argument in ("-n", "--numprocesses"):
+            found = True
+            raw = next(iterator, None)
+        elif argument.startswith("--numprocesses="):
+            found = True
+            raw = argument.split("=", 1)[1]
+        elif argument.startswith("-n="):
+            found = True
+            raw = argument[3:]
+        elif argument.startswith("-n") and len(argument) > 2:
+            found = True
+            raw = argument[2:]
+        elif "=" not in argument and argument in _PYTEST_VALUE_FLAGS:
+            next(iterator, None)
+    if not found or raw is None:
+        return found, None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return True, None
+    return True, max(1, parsed)
+
+
+def _has_explicit_numprocesses(arguments) -> bool:
+    return _explicit_numprocesses(arguments)[0]
+
+
+def _xdist_workers(cores: int, specs: tuple[tuple[Path, bool], ...], *, fast: bool, collect_only: bool) -> int:
+    """Choose xdist worker count (0 = in-process) without over-spawning workers for narrow explicit paths."""
+    if collect_only:
+        return 0
+    if fast or not specs:
+        return 0 if cores <= 1 else cores
+    if any(not rel.parts for rel, _ in specs):
+        return 0 if cores <= 1 else cores
+
+    files: set[Path] = set()
+    node_specs = 0
+    for rel, has_node_id in specs:
+        if has_node_id:
+            node_specs += 1
+            continue
+        full = ROOT / "tests" / rel
+        if full.is_dir():
+            for candidate in full.rglob("test_*.py"):
+                files.add(candidate)
+                if len(files) >= cores:
+                    return 0 if cores <= 1 else cores
+        else:
+            files.add(full)
+
+    if not files:
+        workers = 0 if node_specs <= 1 else min(cores, node_specs)
+        return 0 if workers <= 1 else workers
+    if len(files) >= cores:
+        return 0 if cores <= 1 else cores
+    if len(files) == 1 and node_specs == 0:
+        only_file = next(iter(files))
+        try:
+            text = only_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            workers = min(cores, _PER_FILE_MAX_WORKERS)
+        else:
+            test_defs = len(_TEST_DEF_RE.findall(text))
+            has_parametrize = "parametrize" in text
+            if test_defs <= 1 and not has_parametrize:
+                return 0
+            cap = _PER_FILE_MAX_WORKERS if has_parametrize else min(_PER_FILE_MAX_WORKERS, max(1, test_defs))
+            workers = min(cores, cap)
+        return 0 if workers <= 1 else workers
+
+    workers = min(cores, max(1, len(files) * _PER_FILE_MAX_WORKERS + node_specs))
+    return 0 if workers <= 1 else workers
 
 
 def main(argv):
@@ -148,7 +292,9 @@ def main(argv):
     parser.add_argument("--warm-only", action="store_true")
     parser.add_argument("--timing-dir", default=None)
     options, pytest_args = parser.parse_known_args(argv)
-    paths = tuple(_test_paths(pytest_args))
+    specs = tuple(_test_path_specs(pytest_args))
+    paths = tuple(rel for rel, _ in specs)
+    ignored = tuple(_ignored_paths(pytest_args))
     if not 1 <= options.cores <= affinity:
         parser.error(f"--cores must be between 1 and the CPU affinity ({affinity})")
     if options.warm_only and (options.no_warm or options.build_only):
@@ -179,8 +325,9 @@ def main(argv):
         return 0
 
     # Build only when the selection can include pipeline tests: no explicit paths (the whole suite) or a path under
-    # tests/pipeline. A run of tests/methods/<page> never builds.
-    wants_runs = not paths or any(not path.parts or path.parts[0] == "pipeline" for path in paths)
+    # tests/pipeline, unless tests/pipeline is explicitly excluded via --ignore. A run of tests/methods/<page> never builds.
+    pipeline_ignored = any(not path.parts or path.parts == ("pipeline",) for path in ignored)
+    wants_runs = (not paths or any(not path.parts or path.parts[0] == "pipeline" for path in paths)) and not pipeline_ignored
     collect_only = any(flag in pytest_args for flag in ("--collect-only", "--collectonly", "--co"))
     if options.build_only or (wants_runs and not options.fast and not options.no_build and not collect_only):
         build_runs(options.cores)
@@ -193,38 +340,43 @@ def main(argv):
         timing_root.mkdir(parents=True, exist_ok=True)
     timing_dir = Path(tempfile.mkdtemp(prefix="hr-suite-timing-", dir=timing_root))
 
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(ROOT / "tests"), str(ROOT))),
-               PYTHONDONTWRITEBYTECODE="1")
-    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
-                 "NUMEXPR_NUM_THREADS", "NUMBA_NUM_THREADS"):
-        env[name] = "1"
-    env["NUMBA_DISABLE_INTEL_SVML"] = "1"
-    env["NUMBA_THREADING_LAYER"] = "omp"
-    env["OMP_WAIT_POLICY"] = "PASSIVE"
-    env["HR_SUITE_KERNEL_CACHE"] = str(cache_dir)
-    env["NUMBA_CACHE_DIR"] = str(cache_dir)
-    env["HR_SUITE_TIMING_DIR"] = str(timing_dir)
-
-    selection = [*FAST_PATHS, *pytest_args] if options.fast else (pytest_args or ["tests"])
-    command = [
-        sys.executable, "-P", "-m", "pytest",
-        "-c", str(ROOT / "tests/pytest.ini"),
-        "--rootdir", str(ROOT),
-        "-p", "support.timing",
-        "-n", str(options.cores),
-        *selection,
-    ]
-    t_pytest = time.perf_counter()
-    code = subprocess.call(command, cwd=ROOT, env=env)
-    pytest_wall = time.perf_counter() - t_pytest
-
     try:
-        summary = timing.summarize(timing_dir, options.cores, pytest_wall)
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(ROOT / "tests"), str(ROOT))),
+                   PYTHONDONTWRITEBYTECODE="1")
+        for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+                     "NUMEXPR_NUM_THREADS", "NUMBA_NUM_THREADS"):
+            env[name] = "1"
+        env["NUMBA_DISABLE_INTEL_SVML"] = "1"
+        env["NUMBA_THREADING_LAYER"] = "omp"
+        env["OMP_WAIT_POLICY"] = "PASSIVE"
+        env["HR_SUITE_KERNEL_CACHE"] = str(cache_dir)
+        env["NUMBA_CACHE_DIR"] = str(cache_dir)
+        env["HR_SUITE_TIMING_DIR"] = str(timing_dir)
+
+        selection = [*FAST_PATHS, *pytest_args] if options.fast else (pytest_args or ["tests"])
+        explicit_n, explicit_cores = _explicit_numprocesses(pytest_args)
+        workers = (explicit_cores or options.cores) if explicit_n else _xdist_workers(
+            options.cores, specs, fast=options.fast, collect_only=collect_only
+        )
+        effective_cores = max(1, workers)
+        command = [
+            sys.executable, "-P", "-m", "pytest",
+            "-c", str(ROOT / "tests/pytest.ini"),
+            "--rootdir", str(ROOT),
+            "-p", "support.timing",
+            *([] if explicit_n else ["-n", str(workers)]),
+            *selection,
+        ]
+        t_pytest = time.perf_counter()
+        code = subprocess.call(command, cwd=ROOT, env=env)
+        pytest_wall = time.perf_counter() - t_pytest
+
+        summary = timing.summarize(timing_dir, effective_cores, pytest_wall)
         if keep_timing:
             (timing_dir / "summary.json").write_text(json.dumps(summary, indent=1))
             print(f"[suite] timing receipt: {timing_dir / 'summary.json'}", flush=True)
         print(
-            f"[suite] pytest: {summary['tests']} tests in {pytest_wall:.1f} s on {options.cores} cores "
+            f"[suite] pytest: {summary['tests']} tests in {pytest_wall:.1f} s on {effective_cores} cores "
             f"(worker CPU {summary['worker_cpu_seconds']:.1f} s, test CPU {summary['test_cpu_seconds']:.1f} s, "
             f"core use {summary['core_use']:.2f}, >2s: {summary['over_2s']}, total {time.perf_counter() - t_all:.1f} s)",
             flush=True,

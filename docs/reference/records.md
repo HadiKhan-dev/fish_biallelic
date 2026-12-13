@@ -182,7 +182,7 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `offsets` | `NDArray[np.int64]` | state | ('n+1',) | site | int64 | True | `required` |
 | `samples` | `NDArray[np.int64]` | state | ('S',) | 1 | int64 | True | `required` |
 | `cohort` | `NDArray[np.float64] &#124; None` | state | ('L', '3') | probability | float64 | True | `None` |
-| `plain` | `NDArray[np.float64] &#124; None` | evidence | ('N', 'L_contig', '3') | 1 | float64 | True | `None` |
+| `plain` | `NDArray[np.float32] &#124; NDArray[np.float64] &#124; None` | evidence | ('N', 'L_contig', '3') | 1 | float32 | True | `None` |
 | `columns` | `NDArray[np.int64] &#124; None` | state | ('L',) | site | int64 | True | `None` |
 
 ## assembly.ReleaseFamily
@@ -478,28 +478,28 @@ Extends `RefinementCounterAccess`.
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `windows` | `int` | state | () | 1 | int | True | `required` |
-| `templates_solved` | `int` | state | () | 1 | int | True | `required` |
-| `templates_reused` | `int` | state | () | 1 | int | True | `required` |
-| `dp` | `int` | state | () | 1 | int | True | `required` |
-| `fixing_dps` | `int` | state | () | 1 | int | True | `required` |
-| `beam_truncations` | `int` | state | () | 1 | int | True | `required` |
-| `beam_fallbacks` | `int` | state | () | 1 | int | True | `required` |
-| `guard_shared_tests` | `int` | state | () | 1 | int | True | `required` |
-| `guard_traced_blocks` | `int` | state | () | 1 | int | True | `required` |
-| `content_rounds` | `int` | state | () | 1 | int | True | `required` |
-| `round_cap` | `int` | state | () | 1 | int | True | `required` |
-| `stale_evaluated` | `int` | state | () | 1 | int | True | `required` |
-| `exchange_cap` | `int` | state | () | 1 | int | True | `required` |
-| `escape_windows` | `int` | state | () | 1 | int | True | `required` |
-| `escape_beam_cut` | `int` | state | () | 1 | int | True | `required` |
-| `escape_beam_binding` | `int` | state | () | 1 | int | True | `required` |
-| `long_windows` | `int` | state | () | 1 | int | True | `required` |
-| `long_beam_cut` | `int` | state | () | 1 | int | True | `required` |
-| `long_beam_binding` | `int` | state | () | 1 | int | True | `required` |
-| `long_candidates` | `int` | state | () | 1 | int | True | `required` |
-| `lex_items` | `int` | state | () | 1 | int | True | `required` |
-| `lex_abort` | `int` | state | () | 1 | int | True | `required` |
+| `windows` | `int` | state | () | 1 | int | True | `0` |
+| `templates_solved` | `int` | state | () | 1 | int | True | `0` |
+| `templates_reused` | `int` | state | () | 1 | int | True | `0` |
+| `dp` | `int` | state | () | 1 | int | True | `0` |
+| `fixing_dps` | `int` | state | () | 1 | int | True | `0` |
+| `beam_truncations` | `int` | state | () | 1 | int | True | `0` |
+| `beam_fallbacks` | `int` | state | () | 1 | int | True | `0` |
+| `guard_shared_tests` | `int` | state | () | 1 | int | True | `0` |
+| `guard_traced_blocks` | `int` | state | () | 1 | int | True | `0` |
+| `content_rounds` | `int` | state | () | 1 | int | True | `0` |
+| `round_cap` | `int` | state | () | 1 | int | True | `0` |
+| `stale_evaluated` | `int` | state | () | 1 | int | True | `0` |
+| `exchange_cap` | `int` | state | () | 1 | int | True | `0` |
+| `escape_windows` | `int` | state | () | 1 | int | True | `0` |
+| `escape_beam_cut` | `int` | state | () | 1 | int | True | `0` |
+| `escape_beam_binding` | `int` | state | () | 1 | int | True | `0` |
+| `long_windows` | `int` | state | () | 1 | int | True | `0` |
+| `long_beam_cut` | `int` | state | () | 1 | int | True | `0` |
+| `long_beam_binding` | `int` | state | () | 1 | int | True | `0` |
+| `long_candidates` | `int` | state | () | 1 | int | True | `0` |
+| `lex_items` | `int` | state | () | 1 | int | True | `0` |
+| `lex_abort` | `int` | state | () | 1 | int | True | `0` |
 
 ## assembly.FitSummary
 
@@ -524,7 +524,7 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `tied_scores` | `tuple[float, ...]` | state | ('A',) | nats | float64 | True | `()` |
 | `tied_switches` | `tuple[int, ...]` | state | ('A',) | switch | int64 | True | `()` |
 | `minimum_switches` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `work_counters` | `FitWorkCounters` | state | () | 1 | FitWorkCounters | True | `dict()` |
+| `work_counters` | `FitWorkCounters` | state | () | 1 | FitWorkCounters | True | `FitWorkCounters()` |
 
 ## assembly.Fit
 
@@ -1108,7 +1108,7 @@ Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconst
 | `carrier_level` | `float &#124; None` | report | () | 1 | float &#124; None | True | `required` |
 | `artefact_regions` | `int` | report | () | 1 | int | True | `required` |
 | `segments` | `tuple[InheritedSegment, ...]` | report | () | 1 | tuple[InheritedSegment, ...] | True | `()` |
-| `config` | `SampleQualityParameters` | report | () | 1 | SampleQualityParameters | True | `SampleQualityParameters()` |
+| `config` | `Any` | report | () | 1 | SampleQualityParameters | True | `_default_sample_quality_parameters()` |
 | `tie_events` | `TieCounts` | diagnostic | () | 1 | TieCounts | True | `lambda: TieCounts(())()` |
 | `version` | `str` | report | () | 1 | str | True | `'private-allele-artefact-mixture-qc-v7'` |
 
@@ -1409,7 +1409,6 @@ Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconst
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `__payload_view__` | `ClassVar[bool]` | — | () | 1 | See type | True | `True` |
 | `start` | `int` | call | () | bp | int | False | `required` |
 | `end` | `int` | call | () | bp | int | False | `required` |
 | `labels` | `tuple[int, int]` | call | ('2',) | 1 | int | False | `required` |
@@ -1525,7 +1524,6 @@ Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconst
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `__payload_custom__` | `ClassVar[bool]` | — | () | 1 | See type | True | `True` |
 | `schema` | `int` | diagnostic | () | 1 | int | True | `PAINTING_SCHEMA` |
 | `contig` | `str` | obs | () | 1 | str | True | `required` |
 | `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | True | `required` |
@@ -1576,7 +1574,6 @@ Source: [haplotype_reconstruction/contracts/pair_sharing.py](../../haplotype_rec
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `__payload_view__` | `ClassVar[bool]` | — | () | 1 | See type | True | `True` |
 | `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | False | `required` |
 | `contigs` | `tuple[str, ...]` | obs | ('C',) | 1 | str | False | `required` |
 | `lengths` | `NDArray[np.float64]` | report | ('P', '6') | Morgans | float64 | False | `required` |
@@ -1641,7 +1638,6 @@ Source: [haplotype_reconstruction/contracts/panels.py](../../haplotype_reconstru
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `__payload_view__` | `ClassVar[bool]` | — | () | 1 | See type | True | `True` |
 | `index` | `int` | state | () | 1 | int | False | `required` |
 | `start` | `int` | call | () | block | int | False | `required` |
 | `stop` | `int` | call | () | block | int | False | `required` |
@@ -1764,22 +1760,6 @@ Decision input: the run's material units, summed from every informative contig's
 | `pair_chance_exposure` | `np.ndarray &#124; None` | evidence | ('H', 'D') | painting bins | float64 | True | `None` |
 | `pair_bins` | `np.ndarray &#124; None` | evidence | ('H', 'D') | painting bins | float64 | True | `None` |
 | `label_allowances` | `LabelAllowances &#124; None` | state | () | 1 | LabelAllowances &#124; None | True | `None` |
-
-## pedigree.ExclusionEvidence
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | state | () | 1 | str | True | `required` |
-| `dyads` | `np.ndarray` | state | ('D', '2') | 1 | int64 | True | `required` |
-| `log_e` | `np.ndarray` | state | ('D',) | nats | float64 | True | `required` |
-| `observed_sites` | `np.ndarray` | obs | ('D',) | 1 | int64 | True | `required` |
-| `markers` | `int` | obs | () | 1 | int | True | `required` |
-| `log_e_upper` | `np.ndarray &#124; None` | state | ('D',) | nats | float64 | True | `None` |
-| `log_weight` | `float` | state | () | 1 | float | True | `float('nan')` |
-| `certifiable` | `np.ndarray &#124; None` | state | ('D',) | 1 | bool | True | `None` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `4` |
 
 ## pedigree.PedigreeCalls
 
@@ -1932,16 +1912,6 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `identity_margin` | `np.ndarray` | state | ('N',) | nats | float64 | True | `required` |
 | `unresolved_reason` | `tuple[str &#124; None, ...]` | state | () | 1 | tuple[str &#124; None, ...] | True | `required` |
 
-## pedigree.GraphSelection
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `rows` | `dict[int, int]` | state | ('selected_child',) | 1 | int64 | True | `required` |
-| `direction_resolved` | `frozenset[int]` | state | () | 1 | frozenset[int] | True | `required` |
-| `role_probability` | `dict[int, float]` | state | ('selected_child',) | probability | float64 | True | `required` |
-
 ## pedigree.EdgeCounts
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
@@ -2043,32 +2013,6 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `configurations` | `tuple[tuple[tuple[int, ...], ...], ...]` | report | () | 1 | tuple[tuple[tuple[int, ...], ...], ...] | True | `required` |
 | `exact` | `np.ndarray` | report | ('N',) | 1 | bool | True | `required` |
 | `status` | `tuple[str, ...]` | report | () | 1 | tuple[str, ...] | True | `required` |
-
-## pedigree.CountReleaseBasis
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `calls` | `ConfigurationCalls` | call | () | 1 | ConfigurationCalls | True | `required` |
-| `partial` | `PartialEdges` | call | () | 1 | PartialEdges | True | `required` |
-| `complete` | `ConfigurationCalls` | state | () | 1 | ConfigurationCalls | True | `required` |
-| `graph_conflict` | `np.ndarray` | state | ('N',) | 1 | bool | True | `required` |
-| `informative_units` | `np.ndarray` | state | ('N',) | map units | float64 | True | `required` |
-| `rows` | `np.ndarray` | state | ('A', '3') | 1 | int64 | True | `required` |
-| `eligibility` | `ParentEligibility` | state | () | 1 | ParentEligibility | True | `required` |
-
-## pedigree.CountExclusion
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `dyads` | `np.ndarray` | state | ('D', '2') | 1 | int64 | True | `required` |
-| `log_e` | `np.ndarray` | state | ('D',) | nats | float64 | True | `required` |
-| `observed_sites` | `np.ndarray` | obs | ('D',) | count | int64 | True | `required` |
-| `log_e_upper` | `np.ndarray &#124; None` | state | ('D',) | nats | float64 | True | `None` |
-| `certifiable` | `np.ndarray &#124; None` | state | ('D',) | 1 | bool | True | `None` |
 
 ## pedigree.CountDiagnostic
 
@@ -2194,17 +2138,6 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `cleaning_converged` | `bool` | state | () | 1 | bool | True | `required` |
 | `cleaning_iteration_bound` | `int` | state | () | 1 | int | True | `required` |
 | `sibship` | `SibshipPrior` | evidence | () | 1 | SibshipPrior | True | `required` |
-
-## pedigree.GuardRelatedness
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample_ids` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `family` | `np.ndarray` | evidence | ('N',) | 1 | int64 | True | `required` |
-| `member_support` | `np.ndarray` | evidence | ('N',) | 1 | float64 | True | `required` |
-| `support_units` | `int` | evidence | () | count | int | True | `required` |
 
 ## pedigree.Pedigree
 
@@ -2344,18 +2277,6 @@ Extends `SummaryMapping`.
 | `birth_order` | `np.ndarray` | state | ('A',) | nats | float64 | True | `required` |
 | `orientation_log_odds` | `np.ndarray` | state | ('N', 'N') | nats | float64 | True | `required` |
 | `birth_order_sweeps` | `int` | state | () | 1 | int | True | `required` |
-
-## pedigree.StructuralCompatibility
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `coverage` | `np.ndarray` | report | ('E',) | probability | float64 | True | `required` |
-| `explainability` | `np.ndarray` | report | ('T',) | probability | float64 | True | `required` |
-| `compatible` | `np.ndarray` | report | ('A',) | 1 | bool | True | `required` |
-| `testable` | `np.ndarray` | report | ('A',) | 1 | bool | True | `required` |
-| `evaluable` | `np.ndarray` | report | ('N',) | 1 | bool | True | `required` |
 
 ## pedigree.ConfigurationSupport
 
@@ -2777,16 +2698,6 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `orientation_ranks` | `np.ndarray` | state | ('N',) | 1 | int64 | True | `required` |
 | `exclusion_request` | `ExclusionRequest` | state | () | 1 | ExclusionRequest | True | `required` |
 
-## pedigree.PedigreeReportInputs
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `search` | `tuple[SearchDiagnosticView, ...]` | report | () | 1 | tuple[SearchDiagnosticView, ...] | True | `required` |
-| `chromosomes` | `tuple[ChromosomeSummaryView, ...]` | report | () | 1 | tuple[ChromosomeSummaryView, ...] | True | `required` |
-| `relatives` | `RelativeContrasts` | report | () | 1 | RelativeContrasts | True | `required` |
-
 ## pedigree.RelationshipRequest
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
@@ -2799,60 +2710,6 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `trios` | `np.ndarray` | state | ('T', '3') | 1 | int64 | True | `required` |
 | `pair_error` | `float &#124; None` | state | () | probability | float &#124; None | True | `None` |
 | `label_mismatch` | `float &#124; None` | state | () | probability | float &#124; None | True | `None` |
-
-## pedigree.RelationshipChance
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `component_index` | `int` | obs | () | 1 | int64 | True | `required` |
-| `pair_chance` | `np.ndarray` | evidence | ('B',) | probability | float64 | True | `required` |
-| `pair_persistence` | `float` | evidence | () | probability | float64 | True | `required` |
-| `trio_chance` | `np.ndarray` | evidence | ('B',) | probability | float64 | True | `required` |
-| `trio_persistence` | `float` | evidence | () | probability | float64 | True | `required` |
-| `reference_triples` | `np.ndarray` | state | ('K', '3') | 1 | int64 | True | `required` |
-
-## pedigree.RelationshipEvidence
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | obs | () | 1 | str | True | `required` |
-| `sample_ids` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `dyads` | `np.ndarray` | state | ('D', '2') | 1 | int64 | True | `required` |
-| `trios` | `np.ndarray` | state | ('T', '3') | 1 | int64 | True | `required` |
-| `pair_log_likelihoods` | `np.ndarray` | evidence | ('D', '4') | nats | float64 | True | `required` |
-| `trio_log_likelihoods` | `np.ndarray` | evidence | ('T', '4') | nats | float64 | True | `required` |
-| `components` | `tuple[RelationshipChance, ...]` | evidence | () | 1 | tuple[RelationshipChance, ...] | True | `required` |
-
-## pedigree.TransmissionRequest
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample_ids` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `contigs` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `parents` | `np.ndarray` | state | ('E',) | 1 | int64 | True | `required` |
-| `children` | `np.ndarray` | state | ('E',) | 1 | int64 | True | `required` |
-| `offsets` | `np.ndarray` | state | ('E+1',) | 1 | int64 | True | `required` |
-| `members` | `np.ndarray` | state | ('M',) | 1 | int64 | True | `required` |
-| `delta` | `float &#124; None` | state | () | probability | float &#124; None | True | `None` |
-
-## pedigree.TransmissionEvidence
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | obs | () | 1 | str | True | `required` |
-| `sample_ids` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `request_digest` | `str` | state | () | 1 | str | True | `required` |
-| `offsets` | `np.ndarray` | state | ('E+1',) | 1 | int64 | True | `required` |
-| `log_likelihoods` | `np.ndarray` | evidence | ('U', '3') | nats | float64 | True | `required` |
-| `morgans` | `np.ndarray` | evidence | ('U',) | Morgan | float64 | True | `required` |
 
 ## pedigree.ExclusionRequest
 
@@ -2877,80 +2734,17 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `samples` | `int` | obs | () | 1 | int64 | True | `required` |
 | `basis` | `str` | diagnostic | () | 1 | str | True | `required` |
 
-## pedigree.ReleasedDecision
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `decision` | `Decision` | state | () | 1 | Decision | True | `required` |
-| `request` | `ExclusionRequest` | state | () | 1 | ExclusionRequest | True | `required` |
-| `count_release` | `CountRelease` | state | () | 1 | CountRelease | True | `required` |
-| `orientation_ranks` | `np.ndarray` | state | ('N',) | 1 | int64 | True | `required` |
-| `pre_guard_calls` | `PedigreeCalls` | state | () | 1 | PedigreeCalls | True | `required` |
-| `calls` | `PedigreeCalls` | call | () | 1 | PedigreeCalls | True | `required` |
-| `edges` | `ParentEdges` | call | () | 1 | ParentEdges | True | `required` |
-| `complete` | `PedigreeCalls` | call | () | 1 | PedigreeCalls | True | `required` |
-| `guard` | `GuardRecord` | call | () | 1 | GuardRecord | True | `required` |
-| `exclusion` | `ExclusionSummary` | state | () | 1 | ExclusionSummary | True | `required` |
-
-## pedigree.HammingTransition
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `reset` | `np.ndarray` | state | ('B-1',) | probability | float64 | True | `required` |
-| `destination` | `np.ndarray` | state | ('S',) | probability | float64 | True | `required` |
-
-## pedigree.SourceLaws
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `pair_mass` | `np.ndarray` | state | ('N', 'B', 'F') | probability | float64 | True | `required` |
-| `pi` | `np.ndarray` | state | ('N', 'B', 'S') | probability | float64 | True | `required` |
-| `diagonal_flow` | `np.ndarray` | state | ('N', 'B-1', 'S') | probability | float64 | True | `required` |
-| `outgoing_flow` | `np.ndarray` | state | ('N', 'B-1', 'S') | probability | float64 | True | `required` |
-| `incoming_flow` | `np.ndarray` | state | ('N', 'B-1', 'S') | probability | float64 | True | `required` |
-| `background_alt` | `np.ndarray` | state | ('N', 'M') | probability | float64 | True | `required` |
-| `available` | `np.ndarray` | state | ('N',) | 1 | bool | True | `required` |
-
-## pedigree.ChildReads
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `offsets` | `np.ndarray` | state | ('N+1',) | 1 | int64 | True | `required` |
-| `initial` | `np.ndarray` | state | ('N', 'C') | probability | float64 | True | `required` |
-| `operator` | `np.ndarray` | state | ('K', 'R', 'D') | probability | float32 | True | `required` |
-| `ratio` | `np.ndarray` | state | ('K', '4', 'C') | 1 | float32 | True | `required` |
-
 ## pedigree.PreparedComponent
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `component_index` | `int` | state | () | 1 | int64 | True | `required` |
 | `named_alleles` | `np.ndarray` | state | ('S-1', 'M') | 1 | int8 | True | `required` |
 | `bin_sizes` | `np.ndarray` | state | ('B',) | 1 | int64 | True | `required` |
-| `anchored_states` | `np.ndarray` | state | ('S',) | 1 | bool | True | `required` |
-| `transition` | `HammingTransition` | state | () | 1 | HammingTransition | True | `required` |
-| `sources` | `SourceLaws` | state | () | 1 | SourceLaws | True | `required` |
-| `robustness_epsilon` | `float` | state | () | 1 | float64 | True | `required` |
 | `selector_switch_probability` | `np.ndarray` | state | ('B-1',) | 1 | float64 | True | `required` |
-| `genotype_likelihoods` | `np.ndarray` | state | ('N', 'M', '3') | probability | float64 | True | `required` |
-| `observed` | `np.ndarray` | state | ('N', 'M') | 1 | bool | True | `required` |
 | `state_classes` | `np.ndarray` | state | ('N', 'B', '2') | 1 | int16 | True | `required` |
 | `selector_fallback_bp` | `np.ndarray &#124; None` | state | ('B-1',) | bp | float64 | True | `None` |
-| `label_error` | `np.ndarray &#124; None` | state | ('N', 'B', '3') | probability | float32 | True | `None` |
-| `child_reads` | `ChildReads &#124; None` | state | () | 1 | ChildReads &#124; None | True | `None` |
-| `background_frequency` | `np.ndarray &#124; None` | state | ('M',) | probability | float64 | True | `None` |
-| `panel_error_share` | `float` | state | () | probability | float64 | True | `0.0` |
-| `panel_error_edges` | `np.ndarray &#124; None` | state | ('B-1', '2') | probability | float64 | True | `None` |
 
 ## pedigree.PreparedChromosome
 
@@ -2964,27 +2758,7 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `omitted_reason` | `str &#124; None` | state | () | 1 | str &#124; None | True | `None` |
 | `configured_morgans` | `float` | state | () | Morgans | float64 | True | `float('nan')` |
 | `search_alleles_reversed` | `bool` | obs | () | 1 | bool | True | `False` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `8` |
-
-## pedigree.ChromosomeScores
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-Composite evidence of one informative contig as its pieces of the genome's material units (record ``pedigree/floored_scores``, schema 6; DESIGN_417 I1). A piece is the run of a painting component's bins between two whole-Morgan cuts of the genome axis (MaterialParameters.unit_morgans); ``offset_morgans`` is the genome coordinate of the contig's first scored bin (the working Morgans of every earlier informative contig, configured order) and ``end_morgans`` the coordinate after its last component. Every piece field is a sum of per-bin increments of one never-restarted chain, so the stacking sums pieces into units exactly; the units (and the tail rule) never enter this record. floor: float64 [N] the screen's M1 floor of each child on this contig (CompactM1.floors); the stacking spreads the genome deficit of the floors over all units by bins (DESIGN_417 D7). component_count, scored_component_count: painting components / prepared components. junction_dyads: int64 [D, 2] (child c, parent p) dyads the decision orients: both directions of every eligible edge, in row-major order (the same for every contig of a run). working_morgans: the contig's configured working-map distance (its scored components' Haldane length).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | state | () | 1 | str | True | `required` |
-| `offset_morgans` | `float` | state | () | Morgans | float64 | True | `required` |
-| `end_morgans` | `float` | state | () | Morgans | float64 | True | `required` |
-| `informative_markers` | `int` | state | () | 1 | int64 | True | `required` |
-| `component_count` | `int` | state | () | 1 | int64 | True | `required` |
-| `scored_component_count` | `int` | state | () | 1 | int64 | True | `required` |
-| `junction_dyads` | `np.ndarray` | state | ('D', '2') | 1 | int64 | True | `required` |
-| `floor` | `np.ndarray` | state | ('N',) | nats | float64 | True | `required` |
-| `working_morgans` | `float` | report | () | Morgans | float64 | True | `required` |
-| `pieces` | `BlockScores` | state | () | 1 | BlockScores | True | `required` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `6` |
+| `schema` | `int` | diagnostic | () | 1 | int | True | `10` |
 
 ## pedigree.MapBlock
 
@@ -2997,117 +2771,6 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `stop_bin` | `int` | obs | () | 1 | int | True | `required` |
 | `working_morgans` | `float` | report | () | Morgans | float | True | `required` |
 | `nominal_index` | `int` | obs | () | 1 | int | True | `required` |
-
-## pedigree.BlockScores
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `descriptors` | `tuple[MapBlock, ...]` | obs | () | 1 | tuple[MapBlock, ...] | True | `required` |
-| `retained_pairs` | `np.ndarray` | state | ('R', '2') | 1 | int64 | True | `required` |
-| `one_raw` | `np.ndarray` | evidence | ('P', 'R') | nats | float64 | True | `required` |
-| `zero` | `np.ndarray` | evidence | ('P', 'N') | nats | float64 | True | `required` |
-| `two` | `np.ndarray` | evidence | ('P', 'T') | nats | float64 | True | `required` |
-| `edge_matched` | `np.ndarray` | evidence | ('P', 'E') | painting bins | float64 | True | `required` |
-| `edge_exposed` | `np.ndarray` | evidence | ('P', 'E') | painting bins | float64 | True | `required` |
-| `pair_explained` | `np.ndarray` | evidence | ('P', 'T') | painting bins | float64 | True | `required` |
-| `pair_exposed` | `np.ndarray` | evidence | ('P', 'T') | painting bins | float64 | True | `required` |
-| `total_bins` | `np.ndarray` | obs | ('P',) | painting bins | float64 | True | `required` |
-| `informative_markers` | `np.ndarray` | obs | ('P',) | 1 | int64 | True | `required` |
-| `junctions` | `np.ndarray` | evidence | ('P', 'N') | painting bins | float64 | True | `required` |
-| `callable_bins` | `np.ndarray` | evidence | ('P', 'N') | painting bins | float64 | True | `required` |
-| `transmission_log_likelihood` | `np.ndarray` | evidence | ('P', 'D') | nats | float64 | True | `required` |
-| `transmission_grid` | `np.ndarray &#124; None` | evidence | ('P', 'D', 'G') | nats | float64 | True | `None` |
-| `pair_incompatible` | `np.ndarray &#124; None` | evidence | ('P', 'D') | painting bins | float64 | True | `None` |
-| `pair_chance_exposure` | `np.ndarray &#124; None` | evidence | ('P', 'D') | painting bins | float64 | True | `None` |
-| `pair_bins` | `np.ndarray &#124; None` | evidence | ('P', 'D') | painting bins | float64 | True | `None` |
-
-## pedigree.CompactM1
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `indptr` | `np.ndarray` | state | ('N+1',) | 1 | int64 | True | `required` |
-| `parents` | `np.ndarray` | state | ('R',) | 1 | int64 | True | `required` |
-| `raw` | `np.ndarray` | state | ('C', 'R') | nats | float64 | True | `required` |
-| `best` | `np.ndarray` | state | ('N',) | nats | float64 | True | `required` |
-| `cutoff` | `np.ndarray` | state | ('N',) | nats | float64 | True | `required` |
-| `chromosome_best` | `np.ndarray` | state | ('C', 'N') | nats | float64 | True | `required` |
-| `floors` | `np.ndarray` | state | ('C', 'N') | nats | float64 | True | `required` |
-| `markers` | `np.ndarray` | obs | ('C',) | 1 | float64 | True | `required` |
-| `eligible_counts` | `np.ndarray` | state | ('N',) | 1 | int64 | True | `required` |
-
-## pedigree.ScreenBatchCounts
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `global_queries` | `int` | state | () | 1 | int64 | True | `required` |
-| `local_max_queries` | `int` | state | () | 1 | int64 | True | `required` |
-| `rounds` | `int` | state | () | 1 | int64 | True | `required` |
-| `seed_queries` | `int` | state | () | 1 | int64 | True | `required` |
-| `B_frontier_queries` | `int` | state | () | 1 | int64 | True | `required` |
-| `floor_frontier_queries` | `int` | state | () | 1 | int64 | True | `required` |
-| `nonfinite_upper_pairs` | `int` | state | () | 1 | int64 | True | `required` |
-| `eligible_chromosome_pairs` | `int` | state | () | 1 | int64 | True | `required` |
-| `queried_chromosome_pairs` | `int` | state | () | 1 | int64 | True | `required` |
-| `retained_pairs` | `int` | state | () | 1 | int64 | True | `required` |
-
-## pedigree.ScreenPhase
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | diagnostic | () | 1 | str | True | `required` |
-| `phase` | `str` | diagnostic | () | 1 | str | True | `required` |
-| `wall_seconds` | `float` | diagnostic | () | s | float64 | True | `required` |
-| `cpu_seconds` | `float` | diagnostic | () | s | float64 | True | `required` |
-| `state_bytes` | `int` | diagnostic | () | bytes | int64 | True | `required` |
-| `retained` | `bool` | diagnostic | () | 1 | bool | True | `required` |
-
-## pedigree.ScreenWork
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `batches` | `tuple[ScreenBatchCounts, ...]` | state | () | 1 | tuple[ScreenBatchCounts, ...] | True | `required` |
-| `phases` | `tuple[ScreenPhase, ...]` | diagnostic | () | 1 | tuple[ScreenPhase, ...] | True | `()` |
-
-## pedigree.ScreenRecord
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contigs` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `compact` | `CompactM1` | state | () | 1 | CompactM1 | True | `required` |
-| `zero` | `np.ndarray` | state | ('C', 'N') | nats | float64 | True | `required` |
-| `work` | `ScreenWork` | state | () | 1 | ScreenWork | True | `required` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
-
-## pedigree.PairBounds
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | obs | () | 1 | str | True | `required` |
-| `bounds` | `np.ndarray` | state | ('P',) | nats | float32 | True | `required` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
-
-## pedigree.RelativeRequest
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `pairs` | `np.ndarray` | report | ('Q', '2') | 1 | int64 | True | `required` |
-| `views` | `tuple[tuple[str, ...], ...]` | report | () | 1 | tuple[tuple[str, ...], ...] | True | `required` |
 
 ## pedigree.GuardSummary
 
@@ -3198,6 +2861,7 @@ Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruc
 | `reset` | `np.ndarray` | state | ('M-1',) | probability | float64 | True | `required` |
 | `destination` | `np.ndarray` | state | ('S',) | probability | float64 | True | `required` |
 | `site_correlation` | `float` | state | () | 1 | float64 | True | `required` |
+| `switch_rate` | `float` | state | () | Morgan^-1 | float64 | True | `0.0` |
 
 ## phase.PhasePainting
 
@@ -3632,7 +3296,7 @@ Source: [haplotype_reconstruction/contracts/refit.py](../../haplotype_reconstruc
 
 | Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
 |---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `2` |
+| `schema` | `int` | diagnostic | () | 1 | int | True | `7` |
 | `contig` | `str` | obs | () | 1 | str | True | `required` |
 | `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | True | `required` |
 | `components` | `tuple[ComponentRefit, ...]` | call | ('C',) | 1 | ComponentRefit | True | `required` |

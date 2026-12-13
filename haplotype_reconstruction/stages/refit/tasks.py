@@ -109,7 +109,7 @@ def run_contig(
         return result
 
 
-from ..inputs.products import task_inputs, required_product, required_dense_evidence
+from ..inputs.products import task_inputs, required_product
 from ..context import StageRun
 
 
@@ -143,7 +143,7 @@ def run(
 
     evidence_request = reader.request(evidence_records, "evidence", contig)
     reader.require_receipt(evidence_request, contig)
-    evidence = evidence_records.load_dense(file, counts=True, expected_identity=evidence_request.identity)
+    evidence = evidence_records.load(file, counts=True, expected_identity=evidence_request.identity)
     read_model = _read_model(reader, reader.manifest, contig, len(evidence.sample_ids))
     _, contamination = contamination_records.decision(store, reader.manifest)
     corrected_rows = tuple(int(i) for i in np.flatnonzero(np.asarray(contamination["flagged"], dtype=bool)))
@@ -197,9 +197,13 @@ def histogram_run(root: str, contig: str, resolved: ResolvedConfiguration, *, te
     file = store.contig(contig)
     with claim(file, request.key, request.identity, blocking=False) as needed:
         if needed:
+            from ..evidence import records as evidence_records
             from ..painting import calibration_records
+
             painting = required_product(reader, painting_records, "painting", contig)
-            evidence = required_dense_evidence(reader, contig)
+            evidence_request = reader.request(evidence_records, "evidence", contig)
+            reader.require_receipt(evidence_request, contig)
+            evidence = evidence_records.load(file, counts=False, expected_identity=evidence_request.identity)
             # the carrier masses read the painting's emission law (the calibration's held-out redraw law), as the refit
             cohort = calibration_records.reference_law(store, reader.manifest, contig, evidence.loo_frequencies)
             site = records.site_miss(store, reader.manifest, contig)
@@ -246,7 +250,7 @@ def miss_profile_run(root: str, contig: str, resolved: ResolvedConfiguration, *,
             evidence_request = reader.request(evidence_records, "evidence", contig)
             reader.require_receipt(evidence_request, contig)
             # the profiles score read counts (the genotype likelihoods have no conversion term)
-            evidence = evidence_records.load_dense(file, counts=True, expected_identity=evidence_request.identity)
+            evidence = evidence_records.load(file, counts=True, expected_identity=evidence_request.identity)
             model = _read_model(reader, manifest, contig, len(evidence.sample_ids))
             error, heterozygote = model.error_and_heterozygote()
             wall, cpu = time.perf_counter(), time.process_time()
@@ -335,6 +339,29 @@ def priors_run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> 
     return request.identity
 
 
+def _has_matching_refit(context: StageRun, contig: str, names: tuple[str, ...]) -> bool:
+    """True only when ``contig`` already holds FOUNDER_REFIT records matching the expected derivation identity."""
+    from ...core.errors import InputError
+    from ...store.container import CheckpointMismatch
+    from ...store.protocol import is_complete
+
+    store = CheckpointStore(context.root)
+    file = store.contig(contig)
+    if not file.has(records.FOUNDER_REFIT):
+        return False
+    manifest = context.manifest
+    if manifest is None:
+        try:
+            manifest = task_inputs(context.root)[0].manifest
+        except Exception:
+            return False
+    try:
+        identity = records.expected(store, manifest, product="refit", contig=contig).identity
+        return is_complete(file, {name: identity for name in names})
+    except (CheckpointMismatch, InputError, InvariantError, KeyError, FileNotFoundError):
+        return False
+
+
 def task(key, context: StageRun) -> Task:
     """Declare the production founder-refit action and its published record spellings (the histogram and priors
     stages of the same module dispatch on the key's stage)."""
@@ -347,9 +374,9 @@ def task(key, context: StageRun) -> Task:
     if key.stage == "miss_fit":
         return miss_fit_task(key, context)
     names = (records.FOUNDER_REFIT, records.SUMMARY, records.IDENTITY)
-    # Checking a published refit uses only record headers. Independent contigs
-    # can check them on separate workers while fresh refits retain their teams.
-    existing = CheckpointStore(context.root).contig(key.scope).has(records.FOUNDER_REFIT)
+    # Checking a published refit under the current derivation uses only record headers.
+    # Independent contigs can check them on separate workers while fresh or stale refits retain their teams.
+    existing = _has_matching_refit(context, key.scope, names)
     return Task(
         key, run, (context.root, key.scope, context.resolved, context.ties),
         outputs=tuple(RecordKey(key.scope, name) for name in names),
@@ -389,5 +416,5 @@ def miss_fit_task(key, context: StageRun) -> Task:
     return Task(
         key, miss_fit_run, (context.root, context.resolved),
         outputs=(RecordKey("run", records.MISS_FIT),),
-        resources=ResourceRequest(1, 1), thread_argument="team",
+        resources=ResourceRequest(1, context.cores), thread_argument="team",
     )

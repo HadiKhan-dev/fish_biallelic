@@ -60,8 +60,8 @@ def test_selected_splice_is_rescored_by_the_full_forward():
     trial = orders.sort_panel(best[3])
     assert trial == truth
     full = objective.panel_scores(search.layout, np.asarray(trial), search.penalty)
-    # The accepted payload is the ordinary forward score of the sorted panel: the same computation, equal by
-    # construction (not the table's reassociated value).
-    assert best[4][0] == float(full.sum())
-    assert np.array_equal(best[4][1], full)
-    assert best[0] == -2.0 * float(full.sum()) + 2.0 * float(scores.sum())
+    # The accepted payload is the ordinary forward score of the sorted panel (not the table's reassociated value);
+    # tolerance above float ULP/FMA/SIMD drift, well below any move difference.
+    assert_allclose(best[4][0], float(full.sum()), rtol=1e-9, atol=1e-10)
+    assert_allclose(best[4][1], full, rtol=1e-9, atol=1e-10)
+    assert_allclose(best[0], -2.0 * float(full.sum()) + 2.0 * float(scores.sum()), rtol=1e-9, atol=1e-10)

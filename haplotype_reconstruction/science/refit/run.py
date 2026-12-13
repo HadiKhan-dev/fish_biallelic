@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 from ...contracts.likelihoods import gather_likelihoods
+from ...contracts.observations import gather_observed
+from ...contracts.painting import state_alt_probabilities
 from ...contracts.refit import ComponentRefit, FounderRefit, RefitMoveSource, SiteMiss
 from ...contracts.roles import record_field
 from ...core.errors import InvariantError
@@ -16,12 +19,88 @@ from ..shared.observation import apply_site_overrides, background_likelihoods, m
 from ..shared.parameters import RELEASE_LOG_ODDS
 from .parameters import CARRIER_CLASS_EDGES, RefitParameters
 from .refit import AcceptancePriors, class_priors, refit_alleles, start_gain_histogram, withhold_unidentified
-from .weights import carrier_labels, carrier_masses
+from .weights import (
+    _carrier_bin_masses,
+    _divisors,
+    _frozen,
+    _held_out_kernel,
+    carrier_labels,
+    carrier_masses,
+    carrier_pairs,
+    painting_mixed,
+)
 from .yield_loss import contig_depth_profile, estimate_component_yields, refit_yield_loss
 
 if TYPE_CHECKING:
     from ...contracts.evidence import ContigEvidence
     from ...contracts.painting import Painting
+
+# Target working-set cap per streamed site chunk in chromosome_histogram and refit_chromosome (B-201).
+_REFIT_CHUNK_BYTES = 256 << 20
+_NATIVE_CARRIER_MASSES = carrier_masses
+
+
+def _chunk_plan(
+    n_sites: int, n_samples: int, component, gl_route: bool, chunk_bytes: int = _REFIT_CHUNK_BYTES
+) -> list[tuple[int, int, int, int, int, int]]:
+    """Partition panel columns [0, n_sites) into bounded-RAM chunks (c0, c1, b0, b1, sel0, sel1).
+
+    On the genotype-likelihood route, chunks containing painted bins align strictly on reference-window
+    boundaries so _divisors and _held_out_kernel produce bit-identical held-out carrier masses.
+    """
+    if n_sites <= 0:
+        return []
+    target = max(1, int(chunk_bytes) // max(1, 120 * max(1, n_samples)))
+    bins = component.bins
+    if not gl_route or bins.n_bins == 0:
+        return [(c0, min(n_sites, c0 + target), 0, 0, 0, 0) for c0 in range(0, n_sites, target)]
+    selected = np.asarray(component.states.site_indices, dtype=np.int64)
+    n_sel = len(selected)
+    if n_sel == 0:
+        return [(c0, min(n_sites, c0 + target), 0, 0, 0, 0) for c0 in range(0, n_sites, target)]
+    if n_sites <= target or (n_sel > 1 and np.any(selected[1:] <= selected[:-1])):
+        return [(0, n_sites, 0, bins.n_bins, 0, n_sel)]
+
+    w_idx = np.asarray(bins.window_index, dtype=np.int64)
+    w_starts = np.r_[0, np.flatnonzero(w_idx[1:] != w_idx[:-1]) + 1, bins.n_bins]
+    starts = np.asarray(bins.starts, dtype=np.int64)
+    stops = np.asarray(bins.stops, dtype=np.int64)
+    chunks: list[tuple[int, int, int, int, int, int]] = []
+    # Split any long non-selected prefix before the first selected site.
+    first_sel_col = int(selected[0])
+    c0 = 0
+    while first_sel_col - c0 >= target:
+        chunks.append((c0, c0 + target, 0, 0, 0, 0))
+        c0 += target
+    w = 0
+    n_win = len(w_starts) - 1
+    while w < n_win:
+        b0 = int(w_starts[w])
+        sel0 = int(starts[b0])
+        w_end = w + 1
+        while w_end < n_win:
+            cand_b1 = int(w_starts[w_end + 1])
+            cand_sel1 = int(stops[cand_b1 - 1])
+            cand_c1 = int(selected[cand_sel1 - 1]) + 1 if cand_sel1 > 0 else c0
+            if cand_c1 - c0 > target:
+                break
+            w_end += 1
+        b1 = int(w_starts[w_end])
+        sel1 = int(stops[b1 - 1])
+        c1 = int(selected[sel1 - 1]) + 1 if sel1 > 0 else c0
+        if c1 < c0:
+            c1 = c0
+        if w_end == n_win and n_sites - c0 <= target:
+            c1 = n_sites
+        if c1 > c0:
+            chunks.append((c0, c1, b0, b1, sel0, sel1))
+            c0 = c1
+        w = w_end
+    while c0 < n_sites:
+        c1 = min(n_sites, c0 + target)
+        chunks.append((c0, c1, 0, 0, 0, 0))
+        c0 = c1
+    return chunks
 
 
 def _components(painting: Painting, evidence: ContigEvidence, config: RefitParameters, site_miss: SiteMiss | None = None,
@@ -49,19 +128,6 @@ def _components(painting: Painting, evidence: ContigEvidence, config: RefitParam
     has_nan_override = False if override_gl is None else bool(np.isnan(override_gl).any())
 
     def inputs(component, panel, sites):
-        """(carrier labels, mixed likelihoods, observed, carrier masses) of one component. The carriers are the decoded
-        pair path wherever both tracks name a singleton anchored class (science.refit.weights.carrier_labels, no
-        release gate); each carrier cell is the mixture w P' + (1 - w) B of its pair's mass w (FR08,
-        science.refit.weights.carrier_masses: on the genotype-likelihood route the fixed-model GL division with a
-        top-four remainder approximation, on the read-state route the full-data read-state mass), and the masses of
-        each track's row are what the refit's counts read.
-
-        The cell is scored under the refit's observation law: gated conversion/misfit class overrides and the
-        allele-loss channel at the site rates (FR09: L_m before the misread and the redraw, so P' and B are both on
-        the updated law; ordinary sites keep raw L unchanged). The weight w is the painting's label posterior with the
-        focal site removed: the division removes the factor the painting itself multiplied in, which the first painting
-        computed on raw L, so w reads the raw likelihoods. It does not depend on the focal site's observation law (the
-        site is held out)."""
         labels = carrier_labels(component, panel.positions)
         raw = gather_likelihoods(founder.likelihoods, sites)
         gl = (
@@ -75,17 +141,161 @@ def _components(painting: Painting, evidence: ContigEvidence, config: RefitParam
             gl = miss_likelihoods(gl, rates[sites], site_miss.homozygote_factor)
         background = background_likelihoods(gl, gather_laws(cohort, sites))
         likelihoods = mix_likelihoods(gl, background, painting.robustness_epsilon, painting.allele_misread)
-        masses = carrier_masses(painting, component, panel, raw, evidence.observed[:, sites], sites, emission_cohort)
-        # one [N, L] temporary: (1 - w) B in place
+        masses = carrier_masses(painting, component, panel, raw, gather_observed(evidence.observed, sites), sites,
+                                emission_cohort)
         w = masses[:, :, 0]
         wb = np.subtract(1.0, w)
         wb *= background
         likelihoods *= w[:, :, None]
         likelihoods += wb[:, :, None]
         del wb, gl, raw, background
-        return labels, likelihoods, np.ascontiguousarray(founder.observed[:, sites]), masses
+        return labels, likelihoods, gather_observed(founder.observed, sites), masses
 
     return units, inputs
+
+
+def _component_streams(painting: Painting, evidence: ContigEvidence, config: RefitParameters,
+                       site_miss: SiteMiss | None = None, emission_cohort=None):
+    """(units, stream): the painted components with their panels and sites, and the chunked streamer of
+    (c0, c1, carrier labels, mixed likelihoods, observed cells, carrier masses) per component (B-201)."""
+    if carrier_masses is not _NATIVE_CARRIER_MASSES or not hasattr(painting, "parameters"):
+        units, inputs = _components(painting, evidence, config, site_miss, emission_cohort)
+
+        def single_chunk(component, panel, sites):
+            labels, likelihoods, observed, masses = inputs(component, panel, sites)
+            yield 0, len(sites), labels, likelihoods, observed, masses
+
+        return units, single_chunk
+
+    if emission_cohort is None:
+        emission_cohort = evidence.loo_frequencies
+    founder = evidence.founder_view()
+    units = []
+    for component in painting.components:
+        panel = component.panel
+        if panel is None:
+            raise InvariantError("refit requires the painted component panel")
+        units.append((component, panel, panel.site_indices()))
+
+    cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
+    rates = None if site_miss is None else site_miss.dense(evidence.n_sites)
+    if site_miss is not None and site_miss.has_classes and not site_miss.has_overrides:
+        raise InvariantError("site_miss carries gated class sites whose override likelihoods were not materialized")
+    override_sites = site_miss.override_sites if site_miss is not None and site_miss.has_overrides else None
+    override_gl = site_miss.override_gl if override_sites is not None else None
+    has_nan_override = False if override_gl is None else bool(np.isnan(override_gl).any())
+    gl_route = painting.parameters.read_classes == 1
+    floor_prob = float(math.exp(painting.parameters.emission_log_floor))
+
+    def stream_chunks(component, panel, sites):
+        """Yield (c0, c1, labels, likelihoods, observed, masses) across bounded-RAM site chunks of one component."""
+        n_sites = len(sites)
+        n_samples = len(component.eligible)
+        positions = np.asarray(panel.positions, dtype=np.int64)
+        bins = component.bins
+        full_bin_masses = None
+        site_bin = None
+        carriers = None
+        alt_all = None
+        bg_all = None
+        selected_all = None
+        sel_bin_all = None
+        if bins.n_bins > 0:
+            if component.pair_masses is None or component.pair_states is None:
+                raise InvariantError("the refit's posterior carrier masses need the painting's pair masses")
+            carriers = carrier_pairs(component)
+            full_bin_masses = _carrier_bin_masses(
+                _frozen(component.pair_states, np.uint8),
+                _frozen(component.pair_masses, np.float32),
+                _frozen(carriers, np.int64),
+            )
+            site_bin = np.searchsorted(bins.edges, positions, side="right") - 1
+            if gl_route:
+                alt_all = np.vstack((
+                    state_alt_probabilities(component.states.named_alleles),
+                    np.asarray(component.states.background_frequency)[None, :],
+                ))
+                bg_all = np.asarray(component.states.background_frequency, dtype=np.float64)
+                selected_all = np.asarray(component.states.site_indices, dtype=np.int64)
+                sel_bin_all = np.repeat(
+                    np.arange(bins.n_bins, dtype=np.int64),
+                    np.asarray(bins.stops) - np.asarray(bins.starts),
+                )
+
+        plan = _chunk_plan(n_sites, n_samples, component, gl_route, _REFIT_CHUNK_BYTES)
+        if not plan:
+            empty_labels = np.full((n_samples, 2, 0), -1, dtype=np.int16)
+            empty_lik = np.empty((n_samples, 0, 3), dtype=np.float64)
+            empty_obs = np.zeros((n_samples, 0), dtype=np.bool_)
+            empty_m = np.ones((n_samples, 0, 3), dtype=np.float64)
+            yield 0, 0, empty_labels, empty_lik, empty_obs, empty_m
+            return
+
+        for c0, c1, b0, b1, sel0, sel1 in plan:
+            chunk_sites = sites[c0:c1]
+            chunk_len = c1 - c0
+            labels = carrier_labels(component, positions[c0:c1])
+            raw = gather_likelihoods(founder.likelihoods, chunk_sites)
+            gl = (
+                raw
+                if override_sites is None
+                else apply_site_overrides(
+                    raw, chunk_sites, evidence.likelihoods.shape[1], override_sites, override_gl,
+                    has_nan=has_nan_override,
+                )
+            )
+            if rates is not None:
+                gl = miss_likelihoods(gl, rates[chunk_sites], site_miss.homozygote_factor)
+            background = background_likelihoods(gl, gather_laws(cohort, chunk_sites))
+            likelihoods = mix_likelihoods(gl, background, painting.robustness_epsilon, painting.allele_misread)
+            masses = np.ones((n_samples, chunk_len, 3), dtype=np.float64)
+            if full_bin_masses is not None and site_bin is not None:
+                sb = site_bin[c0:c1]
+                inside = np.flatnonzero((sb >= 0) & (sb < bins.n_bins))
+                if len(inside):
+                    masses[:, inside, :] = full_bin_masses[:, sb[inside], :]
+            if gl_route and b1 > b0 and sel1 > sel0:
+                assert selected_all is not None and alt_all is not None and bg_all is not None
+                assert sel_bin_all is not None and carriers is not None
+                local_sel = selected_all[sel0:sel1] - c0
+                ev_sel = sites[selected_all[sel0:sel1]]
+                obs_chunk = gather_observed(evidence.observed, chunk_sites)
+                local_starts = np.asarray(bins.starts[b0:b1], dtype=np.int64) - sel0
+                local_sel_bin = sel_bin_all[sel0:sel1] - b0
+                laws_sel = gather_laws(emission_cohort, ev_sel)
+                mixed, counts = painting_mixed(
+                    raw, local_sel, laws_sel, obs_chunk,
+                    painting.robustness_epsilon, painting.allele_misread, local_starts,
+                )
+                div = _divisors(
+                    counts, component.transitions.site_correlation,
+                    np.asarray(bins.window_index[b0:b1], dtype=np.int64),
+                )
+                held = _held_out_kernel(
+                    _frozen(mixed, np.float64),
+                    _frozen(obs_chunk[:, local_sel], np.bool_),
+                    _frozen(alt_all[:, sel0:sel1], np.float64),
+                    _frozen(bg_all[sel0:sel1], np.float64),
+                    _frozen(local_sel_bin, np.int64),
+                    _frozen(div, np.float64),
+                    _frozen(component.pair_states[:, b0:b1], np.uint8),
+                    _frozen(component.pair_masses[:, b0:b1], np.float32),
+                    _frozen(carriers[:, b0:b1], np.int64),
+                    floor_prob,
+                )
+                masses[:, local_sel, :] = held
+                del obs_chunk, laws_sel, mixed, counts, div, held
+            # one [N, chunk_len] temporary: (1 - w) B in place
+            w = masses[:, :, 0]
+            wb = np.subtract(1.0, w)
+            wb *= background
+            likelihoods *= w[:, :, None]
+            likelihoods += wb[:, :, None]
+            del wb, gl, raw, background
+            observed = gather_observed(founder.observed, chunk_sites)
+            yield c0, c1, labels, likelihoods, observed, masses
+
+    return units, stream_chunks
 
 
 def chromosome_histogram(painting: Painting, evidence: ContigEvidence, config: RefitParameters,
@@ -96,16 +306,17 @@ def chromosome_histogram(painting: Painting, evidence: ContigEvidence, config: R
     the posterior carriers with each cell mixed by its pair mass and the classes of the expected carrier counts
     (4.36). ``site_miss``: the run's site allele-loss rates (the refit's observation law); ``emission_cohort``: the
     redraw law of the painting's emissions (the carrier masses; None: the evidence's cohort law)."""
-    units, inputs = _components(painting, evidence, config, site_miss, emission_cohort)
+    units, stream_chunks = _component_streams(painting, evidence, config, site_miss, emission_cohort)
     histogram = None
     for component, panel, sites in units:
-        labels, likelihoods, observed, masses = inputs(component, panel, sites)
-        part = start_gain_histogram(
-            panel.released, labels[:, 0], labels[:, 1], likelihoods, observed, np.arange(len(sites), dtype=np.int64),
-            mass_first=masses[:, :, 1], mass_second=masses[:, :, 2],
-        )
-        histogram = part if histogram is None else histogram + part
-        del labels, likelihoods, observed, masses
+        for c0, c1, labels, likelihoods, observed, masses in stream_chunks(component, panel, sites):
+            part = start_gain_histogram(
+                panel.released[:, c0:c1], labels[:, 0], labels[:, 1], likelihoods, observed,
+                np.arange(c1 - c0, dtype=np.int64),
+                mass_first=masses[:, :, 1], mass_second=masses[:, :, 2],
+            )
+            histogram = part if histogram is None else histogram + part
+            del labels, likelihoods, observed, masses
     return histogram if histogram is not None else np.zeros((len(CARRIER_CLASS_EDGES) + 1, 1), dtype=np.int64)
 
 
@@ -143,21 +354,18 @@ def refit_chromosome(
     """
     if emission_cohort is None:
         emission_cohort = evidence.loo_frequencies
-    units, inputs = _components(painting, evidence, config, site_miss, emission_cohort)
+    units, stream_chunks = _component_streams(painting, evidence, config, site_miss, emission_cohort)
     if priors is None:
         priors = run_priors([chromosome_histogram(painting, evidence, config, site_miss, emission_cohort)])
 
     use_yield = evidence.counts is not None and read_model is not None
     if use_yield:
-        counts_all = np.asarray(
-            evidence.counts if isinstance(evidence.counts, np.ndarray) else evidence.counts.materialise(),
-            dtype=np.int32,
-        )
+        counts_source = evidence.counts
         positions_all = np.asarray(evidence.positions, dtype=np.int64)
         yield_excluded = np.asarray(evidence.founder_excluded, dtype=np.bool_).copy()
         if corrected_rows:
             yield_excluded[np.asarray(corrected_rows, dtype=np.int64)] = True
-        mu, site_dp, denom = contig_depth_profile(counts_all, yield_excluded)
+        mu, site_dp, denom = contig_depth_profile(counts_source, yield_excluded)
         err_s, het_s = read_model.error_and_heterozygote()
         inv_conc = float(read_model.heterozygote_inverse_concentration)
         yield_cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
@@ -178,46 +386,20 @@ def refit_chromosome(
     certificate = np.zeros(3, dtype=np.int64)
     components = []
     for component, panel, sites in units:
-        labels, likelihoods, observed, masses = inputs(component, panel, sites)
-        refit_calls, gain, guard, cell_class, residual = refit_alleles(
-            panel.released,
-            labels[:, 0],
-            labels[:, 1],
-            likelihoods,
-            observed,
-            np.arange(len(sites), dtype=np.int64),
-            thresholds=priors.threshold,
-            release_log_odds=RELEASE_LOG_ODDS,
-            # A flat fill prior (ADVICE2 section 16): with the cohort allele frequency as the prior, wrong fills
-            # exceeded the flat arm's on the development replays, so a fill weighs the carriers' evidence alone.
-            cohort_alt=np.full(len(sites), 0.5),
-            coordinate_sweeps=config.coordinate_sweeps,
-            min_supporters=config.min_supporters,
-            reverse=reverse,
-            mass_first=masses[:, :, 1],
-            mass_second=masses[:, :, 2],
-            pair_mass=masses[:, :, 0],
-        )
-        inference = np.where(panel.inference >= 0, refit_calls, -1).astype(np.int8)
-        # Published calls: a called cell the refit scores but cannot identify (one scoring carrier) is released
-        # unknown; the inference keeps it (withhold_unidentified). The changed cells and class counts above are the
-        # refit's moves.
-        published = withhold_unidentified(refit_calls, cell_class, priors.threshold)
-        primary_moved = refit_calls != panel.released
-        yield_moved = np.zeros(refit_calls.shape, dtype=np.bool_)
-
-        yield_sites: np.ndarray | None = None
-        yield_rho: np.ndarray | None = None
+        n_rows_p, n_cols_p = panel.released.shape
+        n_samples = len(component.eligible)
+        active_cols = np.zeros(0, dtype=np.int64)
+        active_rho = np.ones((n_rows_p, 0), dtype=np.float64)
         if use_yield:
             y_est = estimate_component_yields(
-                counts_all,
+                counts_source,
                 sites,
                 positions_all[sites],
                 component.labels[:, 0, :],
                 component.labels[:, 1, :],
                 component.bins.edges,
                 yield_excluded,
-                panel.released.shape[0],
+                n_rows_p,
                 mu,
                 site_dp,
                 denom,
@@ -228,39 +410,97 @@ def refit_chromosome(
                 keep_yield = ~np.isin(sites[active_cols], skip_ev_sites)
                 active_cols = active_cols[keep_yield]
                 active_rho = np.ascontiguousarray(active_rho[:, keep_yield], dtype=np.float64)
-            if len(active_cols):
-                yield_sites = active_cols
-                yield_rho = active_rho
-                published_before = published
-                published, inference = refit_yield_loss(
-                    published,
-                    inference,
-                    panel.inference,
-                    labels,
-                    masses[:, :, 0],
-                    observed,
-                    counts_all,
-                    sites,
-                    yield_cohort,
-                    yield_sites,
-                    yield_rho,
-                    err_s,
-                    het_s,
-                    inv_conc,
-                    float(painting.robustness_epsilon),
-                    float(painting.allele_misread),
-                    int(config.min_supporters),
-                    mass_first=masses[:, :, 1],
-                    mass_second=masses[:, :, 2],
-                    excluded_rows=corrected_rows,
-                    skip_ev_sites=skip_ev_sites,
-                )
-                yield_moved = published != published_before
-                if np.any(yield_moved):
-                    refit_calls = np.array(refit_calls, dtype=np.int8, copy=True)
-                    refit_calls[yield_moved] = published[yield_moved]
 
-        del labels, likelihoods, observed, masses
+        n_active = len(active_cols)
+        active_labels = np.empty((n_samples, 2, n_active), dtype=np.int16) if n_active else None
+        active_masses = np.empty((n_samples, n_active, 3), dtype=np.float64) if n_active else None
+        active_observed = np.empty((n_samples, n_active), dtype=np.bool_) if n_active else None
+
+        refit_calls = np.empty((n_rows_p, n_cols_p), dtype=np.int8)
+        gain = np.empty((n_rows_p, n_cols_p), dtype=np.float64)
+        guard = np.empty(n_cols_p, dtype=np.bool_)
+        cell_class = np.empty((n_rows_p, n_cols_p), dtype=np.int8)
+        residual = np.empty((3, n_cols_p), dtype=np.int32)
+        for c0, c1, labels, likelihoods, observed, masses in stream_chunks(component, panel, sites):
+            c_calls, c_gain, c_guard, c_class, c_res = refit_alleles(
+                panel.released[:, c0:c1],
+                labels[:, 0],
+                labels[:, 1],
+                likelihoods,
+                observed,
+                np.arange(c1 - c0, dtype=np.int64),
+                thresholds=priors.threshold,
+                release_log_odds=RELEASE_LOG_ODDS,
+                # A flat fill prior (ADVICE2 section 16): with the cohort allele frequency as the prior, wrong fills
+                # exceeded the flat arm's on the development replays, so a fill weighs the carriers' evidence alone.
+                cohort_alt=np.full(c1 - c0, 0.5),
+                coordinate_sweeps=config.coordinate_sweeps,
+                min_supporters=config.min_supporters,
+                reverse=reverse,
+                mass_first=masses[:, :, 1],
+                mass_second=masses[:, :, 2],
+                pair_mass=masses[:, :, 0],
+            )
+            if c1 > c0:
+                refit_calls[:, c0:c1] = c_calls
+                gain[:, c0:c1] = c_gain
+                guard[c0:c1] = c_guard
+                cell_class[:, c0:c1] = c_class
+                residual[:, c0:c1] = c_res
+                if n_active:
+                    a0 = int(np.searchsorted(active_cols, c0, side="left"))
+                    a1 = int(np.searchsorted(active_cols, c1, side="left"))
+                    if a1 > a0:
+                        local_a = active_cols[a0:a1] - c0
+                        assert active_labels is not None and active_masses is not None and active_observed is not None
+                        active_labels[:, :, a0:a1] = labels[:, :, local_a]
+                        active_masses[:, a0:a1, :] = masses[:, local_a, :]
+                        active_observed[:, a0:a1] = observed[:, local_a]
+            del labels, likelihoods, observed, masses
+
+        inference = np.where(panel.inference >= 0, refit_calls, -1).astype(np.int8)
+        # Published calls: a called cell the refit scores but cannot identify (one scoring carrier) is released
+        # unknown; the inference keeps it (withhold_unidentified). The changed cells and class counts above are the
+        # refit's moves.
+        published = withhold_unidentified(refit_calls, cell_class, priors.threshold)
+        primary_moved = refit_calls != panel.released
+        yield_moved = np.zeros(refit_calls.shape, dtype=np.bool_)
+
+        yield_sites: np.ndarray | None = None
+        yield_rho: np.ndarray | None = None
+        if n_active:
+            assert active_labels is not None and active_masses is not None and active_observed is not None
+            yield_sites = active_cols
+            yield_rho = active_rho
+            published_before = published
+            published, inference = refit_yield_loss(
+                published,
+                inference,
+                panel.inference,
+                active_labels,
+                active_masses[:, :, 0],
+                active_observed,
+                counts_source,
+                sites,
+                yield_cohort,
+                yield_sites,
+                yield_rho,
+                err_s,
+                het_s,
+                inv_conc,
+                float(painting.robustness_epsilon),
+                float(painting.allele_misread),
+                int(config.min_supporters),
+                mass_first=active_masses[:, :, 1],
+                mass_second=active_masses[:, :, 2],
+                excluded_rows=corrected_rows,
+                skip_ev_sites=skip_ev_sites,
+            )
+            yield_moved = published != published_before
+            if np.any(yield_moved):
+                refit_calls = np.array(refit_calls, dtype=np.int8, copy=True)
+                refit_calls[yield_moved] = published[yield_moved]
+            del active_labels, active_masses, active_observed
         rows, columns = np.nonzero(refit_calls != panel.released)
         pm_at = primary_moved[rows, columns]
         ym_at = yield_moved[rows, columns]

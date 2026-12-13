@@ -7,13 +7,14 @@ import numpy as np
 from ....core.kernels import kernel
 from ..kernels.budget import OVERLOADS
 from .pair_features import pairview
-from .strength import ranks
+from .strength import components, ranks
 
 
 @kernel(overloads=OVERLOADS["pair_model.pair_evidence"], cache=True, nogil=True)
 def pair_evidence(x, p, d, h, b, f, r, base, trees):
+    a = components(x, p, f, r)
+    proposal = ranks(a)
     v = pairview(x, p, d, h, b, f, r)
-    proposal = ranks(v[:, :16])
     z = v.astype(np.float32)
     out = np.zeros((len(p), 5))
     for i in range(len(p)):
@@ -32,6 +33,6 @@ def pair_evidence(x, p, d, h, b, f, r, base, trees):
         out[i, 0] = proposal[i]
         out[i, 1] = math.exp(min(700.0, value))
         out[i, 2] = v[i, 14]
-        out[i, 3] = r
-        out[i, 4] = v[i, 12]
+        out[i, 3] = v[i, 15]
+        out[i, 4] = a[i, 12]
     return out

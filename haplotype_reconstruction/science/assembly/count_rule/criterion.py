@@ -54,7 +54,8 @@ proven statement, not a default.
 Owns: the founder code, the count tests, bootstrap bands, cycle origin and safe count bounds.
 Must not: read files, environment, live memory or clocks, or emit logs/warnings.
 Method: docs/methods/assembly.md#aj30.
-Invariant: strict zero tests use input sample order; one keyed PCG64 draw matrix is shared within a decision.
+Invariant: bootstrap draws index samples in canonical ``(larger, total, sequence)`` order (sample-order invariant);
+one keyed PCG64 draw matrix is shared within a decision.
 """
 
 from __future__ import annotations
@@ -196,10 +197,49 @@ def _replicate_margins(differences, index, cost: CountCost, start: bool):
     return draws.sum(axis=1) - charge - cost.threshold
 
 
-def _joint_bootstrap(total, sequence, cost, resamples, level, seed):
-    """Percentile interval of min(m_total, m_sequence) over the same resampled individuals."""
-    index = _resampled_individuals(seed, resamples, len(total))
-    values = np.minimum(_replicate_margins(total, index, cost, True), _replicate_margins(sequence, index, cost, False))
+def _has_ties(values: np.ndarray) -> bool:
+    """True when ``values`` contains any non-finite entry or duplicate value."""
+    if len(values) <= 1:
+        return False
+    ordered = np.sort(values)
+    return bool(not np.all(np.isfinite(ordered)) or np.any(ordered[1:] == ordered[:-1]))
+
+
+def _resolve_sample_keys(sample_keys, length: int):
+    """Evaluate an optional lazy/array per-sample canonical tie-breaker of length ``length``."""
+    if sample_keys is None:
+        return None
+    keys = sample_keys() if callable(sample_keys) else sample_keys
+    if keys is None:
+        return None
+    arr = np.asarray(keys)
+    if len(arr) != length:
+        raise ValueError(f"sample_keys length {len(arr)} does not match sample count {length}")
+    return arr
+
+
+def _joint_bootstrap(larger, total, sequence, cost, resamples, level, seed, sample_keys=None):
+    """Percentile interval of min(m_total, m_sequence) over the same resampled individuals.
+
+    Samples are canonically sorted by ``(larger, [sample_keys,] total, sequence)`` before draw
+    indexing so the band and ``CountDecision.ambiguous`` are strictly sample-order invariant while
+    keeping exact replicate-wise coupling with :func:`deletion_bound_excludes`. ``sample_keys``
+    (optional array or lazy zero-arg callable) is only evaluated when ``larger`` has ties."""
+    larger = np.asarray(larger, np.float64)
+    total = np.asarray(total, np.float64)
+    sequence = np.asarray(sequence, np.float64)
+    keys = _resolve_sample_keys(sample_keys, len(larger)) if _has_ties(larger) else None
+    if keys is None:
+        order = np.lexsort((sequence, total, larger))
+    else:
+        order = np.lexsort((sequence, total, keys, larger))
+    total_sorted = total[order]
+    sequence_sorted = sequence[order]
+    index = _resampled_individuals(seed, resamples, len(total_sorted))
+    values = np.minimum(
+        _replicate_margins(total_sorted, index, cost, True),
+        _replicate_margins(sequence_sorted, index, cost, False),
+    )
     tail = (1.0 - level) / 2.0
     low, high = np.quantile(values, [tail, 1.0 - tail])
     return float(low), float(high)
@@ -235,6 +275,7 @@ def decide(
     kind: str,
     config: CountRuleParameters,
     seed_key,
+    sample_keys=None,
 ) -> CountDecision:
     """The pipeline's count decision: the code test on the total gain (with the start terms) AND on its
     sequence part.
@@ -253,7 +294,14 @@ def decide(
     sequence = _test(larger - shadow, cost, False)
     seed = bootstrap_seed(seed_key)
     band = _joint_bootstrap(
-        larger - smaller, larger - shadow, cost, int(config.bootstrap_resamples), float(config.bootstrap_level), seed
+        larger,
+        larger - smaller,
+        larger - shadow,
+        cost,
+        int(config.bootstrap_resamples),
+        float(config.bootstrap_level),
+        seed,
+        sample_keys=sample_keys,
     )
     return CountDecision(
         kind=kind,
@@ -289,17 +337,23 @@ class ShadowDecisionFamily:
         kind: str,
         config: CountRuleParameters,
         seed_key,
+        sample_keys=None,
     ):
         self.larger = np.asarray(per_sample_larger, np.float64)
-        differences = self.larger - np.asarray(per_sample_smaller, np.float64)
+        self._total_diff = self.larger - np.asarray(per_sample_smaller, np.float64)
         self.samples = len(self.larger)
         self.cost = cost
         self.kind = kind
         self.seed = bootstrap_seed(seed_key)
         self.level = float(config.bootstrap_level)
-        self.total = _test(differences, cost, True)
+        self.total = _test(self._total_diff, cost, True)
         self.index = _resampled_individuals(self.seed, int(config.bootstrap_resamples), self.samples)
-        self.total_replicates = _replicate_margins(differences, self.index, cost, True)
+        self._sample_keys = _resolve_sample_keys(sample_keys, self.samples) if _has_ties(self.larger) else None
+        if self._sample_keys is None:
+            order_t = np.lexsort((self._total_diff, self.larger))
+        else:
+            order_t = np.lexsort((self._total_diff, self._sample_keys, self.larger))
+        self.total_replicates = _replicate_margins(self._total_diff[order_t], self.index, cost, True)
         self._decisions: dict[bytes, CountDecision] = {}
 
     def decide(self, per_sample_shadow) -> CountDecision:
@@ -310,7 +364,13 @@ class ShadowDecisionFamily:
             return found
         differences = self.larger - shadow
         sequence = _test(differences, self.cost, False)
-        values = np.minimum(self.total_replicates, _replicate_margins(differences, self.index, self.cost, False))
+        if self._sample_keys is None:
+            order = np.lexsort((differences, self._total_diff, self.larger))
+        else:
+            order = np.lexsort((differences, self._total_diff, self._sample_keys, self.larger))
+        values = np.minimum(
+            self.total_replicates, _replicate_margins(differences[order], self.index, self.cost, False)
+        )
         tail = (1.0 - self.level) / 2.0
         low, high = np.quantile(values, [tail, 1.0 - tail])
         band = float(low), float(high)
@@ -386,7 +446,7 @@ def _summed_optimum(option_scores, option_starts, weights):
 
 def deletion_bound_excludes(
     per_sample_score, option_scores, option_starts, normalisers, cost: CountCost,
-    *, tolerance, config: CountRuleParameters, seed_key
+    *, tolerance, config: CountRuleParameters, seed_key, sample_keys=None
 ):
     """Whether optimistic K-1 scores prove that every deletion keeps the larger panel and that the
     call is not ambiguous. Returns (excluded, band_bound).
@@ -435,6 +495,32 @@ def deletion_bound_excludes(
     whole = float(score.sum()) - float(_summed_optimum(sigma, starts, ones)[0] + norm.sum())
     if not whole - samples * cost.start - cost.threshold > tolerance:
         return False, None
+    # Match _joint_bootstrap's canonical sample order (primary key = larger score, optional
+    # candidate-independent sample_keys tie-breaker): when (score[, sample_keys]) resolves every
+    # distinct sample, the ordering matches _joint_bootstrap for every candidate, preserving
+    # replicate-wise coupling and sample-order invariance. On unresolved score ties (or non-finite
+    # scores), secondary tie-breakers depend on the candidate, so decline to skip and let the exact
+    # criterion run.
+    if not np.all(np.isfinite(score)):
+        return False, None
+    if not _has_ties(score):
+        order = np.argsort(score, kind="stable")
+        score = score[order]
+        sigma = sigma[:, order]
+        norm = norm[order]
+    else:
+        keys = _resolve_sample_keys(sample_keys, samples)
+        if keys is None:
+            return False, None
+        order = np.lexsort((keys, score))
+        score = score[order]
+        keys_ord = keys[order]
+        sigma = sigma[:, order]
+        norm = norm[order]
+        for idx in range(samples - 1):
+            if score[idx] == score[idx + 1] and keys_ord[idx] == keys_ord[idx + 1]:
+                if norm[idx] != norm[idx + 1] or not np.array_equal(sigma[:, idx], sigma[:, idx + 1]):
+                    return False, None
     index = _resampled_individuals(bootstrap_seed(seed_key), int(config.bootstrap_resamples), samples)
     replicates = len(index)
     offsets = np.repeat(np.arange(replicates) * samples, index.shape[1])

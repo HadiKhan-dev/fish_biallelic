@@ -3,18 +3,104 @@
 import math
 
 import numpy as np
+from numba import prange
 
 from ....core.kernels import kernel
 from ..kernels.budget import OVERLOADS
+from .parameters import (
+    D_DONOR_CHANGES,
+    D_DONOR_HOMO,
+    D_EXPOSED,
+    D_FORCED_EXCHANGES,
+    D_IDENTICAL,
+    D_INCOMPATIBLE,
+    D_KNOWN,
+    D_LONGEST_TRACT,
+    H_SCALE,
+)
+
+_SIGNATURE_NAMES: tuple[str, ...] = (
+    "obs_fraction",
+    "unique_genotype_rate",
+    "low_freq_genotype_weight",
+    "genotype_freq_mean",
+    "genotype_freq_sq_mean",
+    "low_allele_rarity_weight",
+    "private_allele_rate",
+    "min_allele_freq_mean",
+    "max_allele_freq_mean",
+    "homozygosity_rate",
+    "panel_allele_entropy",
+    "panel_allele_hhi",
+    "genotype_deficit_mean",
+    "genotype_deficit_sq_mean",
+    "unique_genotype_rarity_mean",
+    "smoothed_genotype_freq",
+    "log_genotype_enrichment",
+    "het_genotype_freq_mean",
+)
+_PEER_NAMES: tuple[str, ...] = (
+    "peer_conflict_mean",
+    "peer_identical_mean",
+    "peer_close_mean",
+    "peer_conflict_sq_mean",
+    "peer_identical_sq_mean",
+    "peer_close_sq_mean",
+    "peer_coverage_mean",
+    "peer_conflict_max",
+    "peer_identical_max",
+    "peer_close_max",
+    "peer_exchanges_mean",
+    "max_reverse_changes_per_contig",
+)
+# Authoritative feature names for columns 0..97 of `describe` entering `sib.npz` (col 98 is eligibility gate only).
+NAMES: tuple[str, ...] = (
+    _SIGNATURE_NAMES
+    + _PEER_NAMES
+    + tuple(f"panel_mean_{name}" for name in _SIGNATURE_NAMES)
+    + tuple(f"panel_max_{name}" for name in _PEER_NAMES)
+    + (
+        "scaled_contigs",
+        "panel_mean_max_reverse_changes",
+        "panel_mean_peer_conflict",
+        "panel_mean_peer_identical",
+        "panel_mean_peer_close",
+        "best_peer_rate",
+        "second_peer_rate",
+        "max_peer_close_support",
+        "eligible_peer_close_mean",
+        "weighted_peer_close_support",
+        "min_peer_dispersed_conflict",
+        "panel_isolation_mean",
+        "top_conflict",
+        "top_dispersed_conflict",
+        "top_longest_tract",
+        "top_coverage",
+        "top_identical",
+        "top_donor_homo",
+        "top_exposed",
+        "top_donor_changes",
+        "top_change_diff",
+        "top_exchanges",
+        "top_reverse_exchanges",
+        "top_exchange_diff",
+        "top_close",
+    )
+    + tuple(f"top_{name}" for name in _PEER_NAMES)
+    + ("panel_max_low_freq_genotype_weight",)
+)
+assert len(NAMES) == 98 and len(set(NAMES)) == 98
 
 
 @kernel(overloads=OVERLOADS["cluster.signatures"], cache=True, nogil=True)
 def signatures(r, ends):
     n, b, _ = r.shape
+    moments = np.zeros((n, 18))
+    if b == 0 or n == 0:
+        return moments
     k = max(1, int(np.max(r)) + 1)
     pairs = np.zeros((k, k), np.int32)
     count = np.zeros(k, np.int32)
-    moments = np.zeros((n, 18))
     # For a simple sibship, apparent donor genotypes may be depleted or
     # over-represented relative to the otherwise common segregating products.
     for j in range(b):
@@ -60,12 +146,13 @@ def signatures(r, ends):
             m0[9] += int(x == y)
             m0[10] += diversity
             m0[11] += concentration
-            deficit = max(0.0, saturation * low * (1.0 if x == y else 2.0) - freq)
+            expected = saturation * low * (1.0 if x == y else 2.0)
+            deficit = max(0.0, expected - freq)
             m0[12] += deficit
             m0[13] += deficit**2
             m0[14] += int(copies == 0) * rarity
             m0[15] += (1 + copies) / (1.0 + m)
-            m0[16] += math.log((1.0 + copies) / (1.0 + (m - 1) * saturation * low))
+            m0[16] += math.log((1.0 + copies) / (1.0 + (m - 1) * expected))
             m0[17] += int(x != y) * freq
     for i in range(n):
         moments[i, 1:] /= max(1.0, moments[i, 0])
@@ -73,62 +160,78 @@ def signatures(r, ends):
     return moments
 
 
-@kernel(overloads=OVERLOADS["cluster.describe"], cache=True, nogil=True)
-def describe(d, r, ends, edges, h):
-    n, b, _ = r.shape
-    m = signatures(r, ends)
+@kernel(overloads=OVERLOADS["cluster._describe_core"], cache=True, nogil=True, parallel=True)
+def _describe_core(d, m, edges, h, b):
+    n = len(m)
+    z = np.zeros((n, 99))
+    if b == 0 or n == 0 or h <= 0:
+        return z
     x = np.zeros((n, 12))
-    y = np.zeros((n, n, 13))
-    for i in range(n):
+    denom_n = max(1, n - 1)
+    for i in prange(n):
         maxchg = 0.0
+        s0 = s1 = s2 = s3 = s4 = s5 = s6 = s10 = 0.0
+        m7 = m8 = m9 = 0.0
         for j in range(n):
             if i == j:
                 continue
-            v = d[i, j, 0]
-            q = y[i, j]
+            v = d[i, j, D_KNOWN]
+            mv = max(1, v)
             coverage = v / b
-            conflict = d[i, j, 1] / max(1, v)
-            q[0] = conflict
-            q[1] = (d[i, j, 1] - d[i, j, 7]) / b
-            q[2] = d[i, j, 7] / max(1, v)
-            q[3] = coverage
-            q[4] = d[i, j, 2] / max(1, v)
-            q[5] = d[i, j, 3] / max(1, v)
-            q[6] = d[i, j, 4] / max(1, v)
-            q[7] = d[i, j, 5] / h
-            q[8] = (d[j, i, 5] - d[i, j, 5]) / h
-            q[9] = d[i, j, 6] / h
-            q[10] = d[j, i, 6] / h
-            q[11] = q[9] - q[10]
-            q[12] = math.exp(-40.0 * conflict) * coverage
-            maxchg = max(maxchg, d[j, i, 5])
-            x[i, 0] += q[0]
-            x[i, 1] += q[4]
-            x[i, 2] += q[12]
-            x[i, 3] += q[0] ** 2
-            x[i, 4] += q[4] ** 2
-            x[i, 5] += q[12] ** 2
-            x[i, 6] += q[3]
-            x[i, 7] = max(x[i, 7], q[0])
-            x[i, 8] = max(x[i, 8], q[4])
-            x[i, 9] = max(x[i, 9], q[12])
-            x[i, 10] += q[9] + q[10]
-        x[i, :7] /= n - 1
-        x[i, 10] /= n - 1
+            conflict = d[i, j, D_INCOMPATIBLE] / mv
+            q4 = d[i, j, D_IDENTICAL] / mv
+            q9 = d[i, j, D_FORCED_EXCHANGES] / h
+            q10 = d[j, i, D_FORCED_EXCHANGES] / h
+            q12 = math.exp(-40.0 * conflict) * coverage
+            maxchg = max(maxchg, d[j, i, D_DONOR_CHANGES])
+            s0 += conflict
+            s1 += q4
+            s2 += q12
+            s3 += conflict * conflict
+            s4 += q4 * q4
+            s5 += q12 * q12
+            s6 += coverage
+            if conflict > m7:
+                m7 = conflict
+            if q4 > m8:
+                m8 = q4
+            if q12 > m9:
+                m9 = q12
+            s10 += q9 + q10
+        x[i, 0] = s0 / denom_n
+        x[i, 1] = s1 / denom_n
+        x[i, 2] = s2 / denom_n
+        x[i, 3] = s3 / denom_n
+        x[i, 4] = s4 / denom_n
+        x[i, 5] = s5 / denom_n
+        x[i, 6] = s6 / denom_n
+        x[i, 7] = m7
+        x[i, 8] = m8
+        x[i, 9] = m9
+        x[i, 10] = s10 / denom_n
         x[i, 11] = maxchg / h
-    z = np.zeros((n, 99))
     allmean = m.sum(axis=0) / n
-    for i in range(n):
-        z[i, 0:18] = m[i]
-        z[i, 18:30] = x[i]
-        z[i, 30:48] = allmean
-        for j in range(12):
-            z[i, 48 + j] = np.max(x[:, j])
-        z[i, 60] = h
-        z[i, 61] = np.mean(x[:, 11])
-        z[i, 62] = np.mean(x[:, 0])
-        z[i, 63] = np.mean(x[:, 1])
-        z[i, 64] = np.mean(x[:, 2])
+    xmax = np.empty(12)
+    for k in range(12):
+        xmax[k] = np.max(x[:, k])
+    xmean0 = np.mean(x[:, 0])
+    xmean1 = np.mean(x[:, 1])
+    xmean2 = np.mean(x[:, 2])
+    xmean9_clamped = min(1.0, max(0.0, 1.0 - np.mean(x[:, 9])))
+    xmean11 = np.mean(x[:, 11])
+    max_m2 = np.max(m[:, 2])
+    for i in prange(n):
+        for k in range(18):
+            z[i, k] = m[i, k]
+            z[i, 30 + k] = allmean[k]
+        for k in range(12):
+            z[i, 18 + k] = x[i, k]
+            z[i, 48 + k] = xmax[k]
+        z[i, 60] = h / (h + H_SCALE)
+        z[i, 61] = xmean11
+        z[i, 62] = xmean0
+        z[i, 63] = xmean1
+        z[i, 64] = xmean2
         best = 2.0
         second = 2.0
         top = -1
@@ -140,32 +243,68 @@ def describe(d, r, ends, edges, h):
         for j in range(n):
             if i == j or edges[j, 0] == i or edges[j, 1] == i:
                 continue
-            q = y[i, j]
-            if q[3] <= 0:
+            v = d[i, j, D_KNOWN]
+            coverage = v / b
+            if coverage <= 0:
                 gate = 0.0
                 continue
             # Small cost at low coverage. Ties are compared symmetrically.
-            value = (d[i, j, 1] + 0.5) / (d[i, j, 0] + 1.0)
+            value = (d[i, j, D_INCOMPATIBLE] + 0.5) / (v + 1.0)
             if value < best:
                 second = best
                 best = value
                 top = j
             elif value < second:
                 second = value
-            least = min(least, q[1])
-            weak = max(weak, q[12] * x[j, 2])
-            near += q[12]
-            support += q[12] * x[j, 2]
+            q1 = (d[i, j, D_INCOMPATIBLE] - d[i, j, D_LONGEST_TRACT]) / b
+            conflict = d[i, j, D_INCOMPATIBLE] / v
+            q12 = math.exp(-40.0 * conflict) * coverage
+            least = min(least, q1)
+            xj2 = x[j, 2]
+            weak = max(weak, q12 * xj2)
+            near += q12
+            support += q12 * xj2
         z[i, 65] = best
         z[i, 66] = second
         z[i, 67] = weak
-        z[i, 68] = near / max(1, n - 1)
+        z[i, 68] = near / denom_n
         z[i, 69] = support / max(0.01, near)
         z[i, 70] = least
-        z[i, 71] = min(1.0, max(0.0, 1.0 - np.mean(x[:, 9])))
+        z[i, 71] = xmean9_clamped
         if top >= 0 and best < second:
-            z[i, 72:85] = y[i, top]
-            z[i, 85:97] = x[top]
-        z[i, 97] = max(m[:, 2])
+            v = d[i, top, D_KNOWN]
+            mv = max(1, v)
+            coverage = v / b
+            conflict = d[i, top, D_INCOMPATIBLE] / mv
+            q9 = d[i, top, D_FORCED_EXCHANGES] / h
+            q10 = d[top, i, D_FORCED_EXCHANGES] / h
+            z[i, 72] = conflict
+            z[i, 73] = (d[i, top, D_INCOMPATIBLE] - d[i, top, D_LONGEST_TRACT]) / b
+            z[i, 74] = d[i, top, D_LONGEST_TRACT] / mv
+            z[i, 75] = coverage
+            z[i, 76] = d[i, top, D_IDENTICAL] / mv
+            z[i, 77] = d[i, top, D_DONOR_HOMO] / mv
+            z[i, 78] = d[i, top, D_EXPOSED] / mv
+            z[i, 79] = d[i, top, D_DONOR_CHANGES] / h
+            z[i, 80] = (d[top, i, D_DONOR_CHANGES] - d[i, top, D_DONOR_CHANGES]) / h
+            z[i, 81] = q9
+            z[i, 82] = q10
+            z[i, 83] = q9 - q10
+            z[i, 84] = math.exp(-40.0 * conflict) * coverage
+            for k in range(12):
+                z[i, 85 + k] = x[top, k]
+        z[i, 97] = max_m2
         z[i, 98] = int(top >= 0 and gate > 0 and edges[i, 0] < 0)
     return z
+
+
+@kernel(overloads=OVERLOADS["cluster.describe"], cache=True, nogil=True)
+def describe(d, r, ends, edges, h, sig=None):
+    n, b, _ = r.shape
+    if b == 0 or n == 0 or h <= 0:
+        return np.zeros((n, 99))
+    if sig is None:
+        m = signatures(r, ends)
+    else:
+        m = sig
+    return _describe_core(d, m, edges, h, b)

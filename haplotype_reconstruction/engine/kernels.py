@@ -329,16 +329,22 @@ def _seed(cache_directory: Path, snapshot: Path) -> int:
     from numba.core.compiler_lock import global_compiler_lock
     from ..core.kernels import _compile_lock
 
-    payload = snapshot.read_bytes()
     try:
         os.utime(snapshot)  # most recently used, for pruning
     except OSError:
         pass
     functions: dict[tuple[str, str], list[tarfile.TarInfo]] = {}
-    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as archive:
+    with tarfile.open(snapshot, mode="r:") as archive:
         for member in archive.getmembers():
-            parts = Path(member.name).parts
-            if not member.isfile() or len(parts) != 2 or ".." in parts:
+            member_path = Path(member.name)
+            parts = member_path.parts
+            if (
+                not member.isfile()
+                or member_path.is_absolute()
+                or len(parts) != 2
+                or ".." in parts
+                or parts[0] in ("", ".")
+            ):
                 continue
             name = parts[1]
             if name.endswith(".nbi"):
@@ -358,10 +364,11 @@ def _seed(cache_directory: Path, snapshot: Path) -> int:
             with global_compiler_lock, _compile_lock(f"{index}.lock"):
                 if index.exists():  # saved meanwhile by another process
                     continue
-                for member in sorted(members, key=lambda item: item.name.endswith(".nbi")):
-                    handle = archive.extractfile(member)
-                    assert handle is not None
-                    _write_atomically(target / Path(member.name).name, handle.read())
+                for member in sorted(members, key=lambda item: Path(item.name).name.endswith(".nbi")):
+                    extracted = archive.extractfile(member)
+                    assert extracted is not None
+                    with extracted:
+                        _write_atomically(target / Path(member.name).name, extracted.read())
                     written += 1
     return written
 
@@ -411,7 +418,17 @@ def _cached_overloads(cache_directory: Path, target=None) -> dict:
                     if pickle.load(handle) != numba.__version__:
                         continue
                     _, index = pickle.loads(handle.read())
-            except Exception:
+            except (
+                OSError,
+                EOFError,
+                pickle.UnpicklingError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                ImportError,
+                KeyError,
+                IndexError,
+            ):
                 continue  # Numba would not use an index it cannot read either
             signatures = {key[0] for key in index if target is None or key[1] == target}
             if signatures:
@@ -570,14 +587,20 @@ def plan_warm_up(
         return state
     # Snapshot this invocation's declarations before unpickling learned signatures: unpickling may import
     # modules defining custom types that this invocation's workers never import. Because commands share
-    # package_cache_key(), filter learned overloads to ``declared`` so foreign stages never enter warm-up.
-    declared = {(d.module, d.function): set(d.overloads) for d in declarations()}
+    # package_cache_key(), filter learned overloads to cacheable declarations so foreign stages and
+    # non-cacheable helpers (cache=False, or empty overloads=(), which never write standalone .nbi/.nbc
+    # files) never enter disk-cache miss detection or trigger unnecessary cache.tar rewrites.
+    all_declarations = declarations()
+    cacheable = {(d.module, d.function): set(d.overloads) for d in all_declarations if d.cache and d.overloads}
+    excluded = {(d.module, d.function) for d in all_declarations if not d.cache or not d.overloads}
     learned, state.seconds = ({}, {}) if storage is None else _read_manifest(storage / state.key)
-    # Never omit an imported declaration just because a caller supplied a partial request set.
-    state.required = {name: set(sigs) for name, sigs in declared.items()}
-    state.union = {name: set(sigs) for name, sigs in learned.items() if name in declared}
+    # Never omit an imported cacheable declaration with overloads just because a caller supplied a partial request set.
+    state.required = {name: set(sigs) for name, sigs in cacheable.items()}
+    state.union = {name: set(sigs) for name, sigs in learned.items() if name in cacheable and sigs}
     for source in (requests, state.required):
         for name, signatures in source.items():
+            if name in excluded or not signatures:
+                continue
             state.union.setdefault(name, set()).update(signatures)
     target = cpu_target.target_context.codegen().magic_tuple()
     present = _cached_overloads(directory, target)
@@ -707,14 +730,14 @@ def _publish(state: CacheState) -> None:
         snapshot = directory / _SNAPSHOT
         fd, tmp_name = tempfile.mkstemp(prefix=f".{_SNAPSHOT}.", suffix=".tmp", dir=directory)
         temporary = Path(tmp_name)
-        functions: dict[tuple[str, str], list[str]] = {}
+        functions: set[tuple[str, str]] = set()
         others: list[str] = []
         for name in sorted(files):
             parts = Path(name).parts
             if len(parts) == 2 and parts[1].endswith(".nbi"):
-                functions.setdefault((parts[0], parts[1][:-4]), []).append(name)
+                functions.add((parts[0], parts[1][:-4]))
             elif len(parts) == 2 and parts[1].endswith(".nbc"):
-                functions.setdefault((parts[0], parts[1][:-4].rpartition(".")[0]), []).append(name)
+                functions.add((parts[0], parts[1][:-4].rpartition(".")[0]))
             else:
                 others.append(name)
         try:
@@ -722,14 +745,29 @@ def _publish(state: CacheState) -> None:
             from ..core.kernels import _compile_lock
 
             with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w") as archive:
-                for (subdir, base), members in sorted(functions.items()):
-                    index = cache_directory / subdir / f"{base}.nbi"
+                for subdir, base in sorted(functions):
+                    subdir_path = cache_directory / subdir
+                    index = subdir_path / f"{base}.nbi"
                     with global_compiler_lock, _compile_lock(f"{index}.lock"):
                         if not index.exists():
                             continue
                         entries: list[tuple[str, bytes]] = []
                         try:
-                            for member in sorted(members):
+                            # List this function's .nbi and .nbc files inside its exclusive lock so a
+                            # concurrent compile cannot leave the archived index referencing an omitted .nbc.
+                            members = sorted(
+                                f"{subdir}/{entry.name}"
+                                for entry in os.scandir(subdir_path)
+                                if entry.is_file()
+                                and (
+                                    entry.name == f"{base}.nbi"
+                                    or (
+                                        entry.name.endswith(".nbc")
+                                        and entry.name[:-4].rpartition(".")[0] == base
+                                    )
+                                )
+                            )
+                            for member in members:
                                 entries.append((member, (cache_directory / member).read_bytes()))
                         except FileNotFoundError:
                             continue

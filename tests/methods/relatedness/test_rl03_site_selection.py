@@ -75,10 +75,7 @@ def _reference(p, observed, positions, genetic_map, reach, parameters: FamilyPar
     surv = list(np.flatnonzero(keep))
     if not surv:
         return []
-    spaced = surv[:1]
-    for s in surv[1:]:
-        if reach <= 0 or positions[s] - positions[spaced[-1]] >= reach:
-            spaced.append(s)
+    spaced = spaced_sites(np.asarray(surv, dtype=np.int64), positions, reach).tolist()
     cap = parameters.coldspot_plateau_cap
     if genetic_map.has_map and len(spaced) >= 2 and (cap <= 0 or len(spaced) > cap):
         k0, k1 = float(genetic_map.positions_bp[0]), float(genetic_map.positions_bp[-1])
@@ -135,20 +132,24 @@ def test_spacing_runs_first_and_keeps_exact_range_boundary():
     observed = np.ones((2, 5), dtype=bool)
     positions = np.array([0, 150, 200, 299, 450])
     parameters = FamilyParameters()
-    # reach 150: 0 kept, 150 (distance exactly 150) kept, 200 and 299 closer than 150 to 150, 450 kept
-    assert _selected(p, observed, positions, parameters, reach=150) == [0, 150, 450]
+    # reach 150: symmetric inward peeling keeps both ends 0 and 450, then picks the centered interior site 200
+    # (distance 200 >= 150 from 0 and 250 >= 150 from 450; 150 and 299 are 149 < 150 apart).
+    assert _selected(p, observed, positions, parameters, reach=150) == [0, 200, 450]
+    # exact range boundary [0, 150, 300] keeps all three sites
+    assert _selected(p[:3], observed[:, :3], np.array([0, 150, 300]), parameters, reach=150) == [0, 150, 300]
     # unresolved range arrives as 0: spacing is a no-op and all 5 sparse sites survive
     assert _selected(p, observed, positions, parameters, reach=0) == positions.tolist()
 
     # Spaced-sites-first rescue: 60 pairs (120 sites) with 100 bp within-pair spacing separated by 20 kb across ~1.2 Mb.
     # Physical independence runs FIRST, leaving 60 independent sites <= M_target (~120), keeping 100% of independent loci
-    # (never discarding 95% modulo 20 before spacing).
+    # (never discarding 95% modulo 20 before spacing), with mirror-symmetric picks across the 60 pairs.
     starts = np.arange(60, dtype=np.int64) * 20_000
     paired_positions = np.column_stack([starts, starts + 100]).ravel()
     keep = np.ones(len(paired_positions), dtype=bool)
     gm = ChromosomeGeneticMap("c", default_rate_cm_per_mb=5.0)
     picked = select_family_sites(keep, paired_positions, gm, read_sharing_range=500, parameters=parameters)
-    assert picked.tolist() == list(range(0, 120, 2))
+    assert len(picked) == 60
+    assert sorted(int(i // 2) for i in picked) == list(range(60))
     assert np.all(np.diff(paired_positions[picked]) >= 500)
 
 

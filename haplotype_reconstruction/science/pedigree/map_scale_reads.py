@@ -18,7 +18,7 @@ four (one common scale for every column of the frame: it cancels from every like
 (frame_matrices):
 
 - 5 s1 + s2, s1, s2 < 4: W(lab s1, lab s2) (track 1 on homologue 1, track 2 on homologue 2); the four full-sib
-  configurations are columns 2, 3, 7, 8 (map_scale_frames.FULL_SIB_COLUMNS);
+  configurations are columns 2, 3, 7, 8 (map_scale_operators.FULL_SIB_COLUMNS);
 - 'other' (symbol 4): the mean over the labels outside the four, (lab s1, y), (y, lab s2) or (y, y'); zero when
   every label is one of the four;
 - misfit (25): the mean over all unordered pairs U of W with both homologue orientations equally weighted,

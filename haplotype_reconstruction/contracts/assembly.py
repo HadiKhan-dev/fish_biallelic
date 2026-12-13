@@ -8,19 +8,20 @@ Method: docs/methods/founder_refinement.md#fixed-k-search.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import MISSING, dataclass, fields
-from typing import Any, Literal, Protocol, cast
+from dataclasses import MISSING, dataclass, fields, replace
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import numpy as np
 from numpy.typing import NDArray
-
-from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
-from haplotype_reconstruction.science.assembly.parameters import JoinParameters, LinkerParameters
 
 from ..core.ties import TieCensus, TieCounts
 from .genetic_map import ChromosomeGeneticMap
 from .panels import ComponentPanel, FounderComponent, PreparedPanel
 from .roles import freeze_record_arrays, record_field, schema_field
+
+if TYPE_CHECKING:
+    from ..science.assembly.count_rule.parameters import CountRuleParameters
+    from ..science.assembly.parameters import JoinParameters, LinkerParameters
 
 __all__ = ["AcceptanceCounters"]
 
@@ -249,8 +250,8 @@ class JoinInputs:
         "state", axes=("L", "3"), units="probability", dtype="float64", default=None, kw_only=True
     )
     """The sites' cohort genotype frequencies in gl's column order (ContigEvidence.cohort_frequencies)."""
-    plain: NDArray[np.float64] | None = record_field(
-        "evidence", axes=("N", "L_contig", "3"), dtype="float64", default=None, kw_only=True
+    plain: NDArray[np.float32] | NDArray[np.float64] | None = record_field(
+        "evidence", axes=("N", "L_contig", "3"), dtype="float32", default=None, kw_only=True
     )
     """The contig's centred view without the read-sharing correction (AssemblyEvidence.neutral, borrowed), when gl
     carries the correction: the linker reads it at ``samples`` and ``columns``. None: the linker reads gl."""
@@ -406,6 +407,30 @@ def release_family_kind(status: str) -> Literal["biological", "unverified", "dia
     return "biological"
 
 
+def strip_prepared_for_join(prepared: tuple[PreparedPanel, ...]) -> tuple[PreparedPanel, ...]:
+    """Return prepared panels with unused ``alt_probability`` and ``support`` (~88% of panel bytes)
+    replaced by zero-width float64 arrays for join IPC transport.
+
+    Join search, linker EM, count rule and founder gate never read ``alt_probability`` or ``support``,
+    while ``materialise`` slices row axes safely on zero-width (R, 0) arrays. Completion records and
+    final exchange panels retain the full arrays on the contig worker.
+    """
+    empty_by_rows: dict[int, NDArray[np.float64]] = {}
+    stripped = []
+    for panel in prepared:
+        if panel.alt_probability.shape[1] == 0 and panel.support.shape[1] == 0:
+            stripped.append(panel)
+            continue
+        rows = panel.rows
+        blank = empty_by_rows.get(rows)
+        if blank is None:
+            blank = np.empty((rows, 0), dtype=np.float64)
+            blank.flags.writeable = False
+            empty_by_rows[rows] = blank
+        stripped.append(replace(panel, alt_probability=blank, support=blank))
+    return tuple(stripped)
+
+
 @dataclass(frozen=True)
 class JoinTask:
     """One batch over relative prepared-panel ranges and a shared sample domain.
@@ -433,6 +458,13 @@ class JoinTask:
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
+
+    def stripped_for_transport(self) -> JoinTask:
+        """Return a JoinTask with unused prepared ``alt_probability``/``support`` stripped for IPC."""
+        stripped = strip_prepared_for_join(self.prepared)
+        if all(a is b for a, b in zip(stripped, self.prepared, strict=True)):
+            return self
+        return replace(self, prepared=stripped)
 
 
 class JoinSummaryView(Protocol):
@@ -602,6 +634,7 @@ __all__ += [
     "JoinInputs",
     "ReleaseFamily",
     "release_family_kind",
+    "strip_prepared_for_join",
     "JoinTask",
     "JoinRecord",
     "LevelRecord",
@@ -720,28 +753,28 @@ class FitAcceptanceTotals(RefinementCounterAccess):
 class FitWorkCounters(RefinementCounterAccess):
     """Complete native fixed-K diagnostic state; no open-ended keys."""
 
-    windows: int = record_field("state", dtype="int", units="1")
-    templates_solved: int = record_field("state", dtype="int", units="1")
-    templates_reused: int = record_field("state", dtype="int", units="1")
-    dp: int = record_field("state", dtype="int", units="1")
-    fixing_dps: int = record_field("state", dtype="int", units="1")
-    beam_truncations: int = record_field("state", dtype="int", units="1")
-    beam_fallbacks: int = record_field("state", dtype="int", units="1")
-    guard_shared_tests: int = record_field("state", dtype="int", units="1")
-    guard_traced_blocks: int = record_field("state", dtype="int", units="1")
-    content_rounds: int = record_field("state", dtype="int", units="1")
-    round_cap: int = record_field("state", dtype="int", units="1")
-    stale_evaluated: int = record_field("state", dtype="int", units="1")
-    exchange_cap: int = record_field("state", dtype="int", units="1")
-    escape_windows: int = record_field("state", dtype="int", units="1")
-    escape_beam_cut: int = record_field("state", dtype="int", units="1")
-    escape_beam_binding: int = record_field("state", dtype="int", units="1")
-    long_windows: int = record_field("state", dtype="int", units="1")
-    long_beam_cut: int = record_field("state", dtype="int", units="1")
-    long_beam_binding: int = record_field("state", dtype="int", units="1")
-    long_candidates: int = record_field("state", dtype="int", units="1")
-    lex_items: int = record_field("state", dtype="int", units="1")
-    lex_abort: int = record_field("state", dtype="int", units="1")
+    windows: int = record_field("state", dtype="int", units="1", default=0)
+    templates_solved: int = record_field("state", dtype="int", units="1", default=0)
+    templates_reused: int = record_field("state", dtype="int", units="1", default=0)
+    dp: int = record_field("state", dtype="int", units="1", default=0)
+    fixing_dps: int = record_field("state", dtype="int", units="1", default=0)
+    beam_truncations: int = record_field("state", dtype="int", units="1", default=0)
+    beam_fallbacks: int = record_field("state", dtype="int", units="1", default=0)
+    guard_shared_tests: int = record_field("state", dtype="int", units="1", default=0)
+    guard_traced_blocks: int = record_field("state", dtype="int", units="1", default=0)
+    content_rounds: int = record_field("state", dtype="int", units="1", default=0)
+    round_cap: int = record_field("state", dtype="int", units="1", default=0)
+    stale_evaluated: int = record_field("state", dtype="int", units="1", default=0)
+    exchange_cap: int = record_field("state", dtype="int", units="1", default=0)
+    escape_windows: int = record_field("state", dtype="int", units="1", default=0)
+    escape_beam_cut: int = record_field("state", dtype="int", units="1", default=0)
+    escape_beam_binding: int = record_field("state", dtype="int", units="1", default=0)
+    long_windows: int = record_field("state", dtype="int", units="1", default=0)
+    long_beam_cut: int = record_field("state", dtype="int", units="1", default=0)
+    long_beam_binding: int = record_field("state", dtype="int", units="1", default=0)
+    long_candidates: int = record_field("state", dtype="int", units="1", default=0)
+    lex_items: int = record_field("state", dtype="int", units="1", default=0)
+    lex_abort: int = record_field("state", dtype="int", units="1", default=0)
 
 
 @dataclass(frozen=True)
@@ -767,7 +800,9 @@ class FitSummary:
     tied_scores: tuple[float, ...] = record_field("state", dtype="float64", axes=("A",), units="nats", default=())
     tied_switches: tuple[int, ...] = record_field("state", dtype="int64", axes=("A",), units="switch", default=())
     minimum_switches: int | None = record_field("state", dtype="int", units="1", default=None)
-    work_counters: FitWorkCounters = record_field("state", dtype="FitWorkCounters", units="1", default_factory=dict)
+    work_counters: FitWorkCounters = record_field(
+        "state", dtype="FitWorkCounters", units="1", default_factory=FitWorkCounters
+    )
 
 
 @dataclass(frozen=True)

@@ -735,7 +735,8 @@ def test_eligibility_splits_groups_and_filters_before_shortlist(monkeypatch):
     offered, skipped_family, skipped_capacity = exchange._priced_site_candidates(
         haps, evidence, kept, hazards, family, capacity
     )
-    assert [candidate[2] for candidate in offered] == [9, 30, 41, 88]
+    # B-043: exact[30] == exact[34] == 7 ties on sites=100; mirror-symmetric tie-breaking selects center-closest 34.
+    assert [candidate[2] for candidate in offered] == [9, 34, 41, 88]
     assert (skipped_family, skipped_capacity) == (1, 1)
 
 

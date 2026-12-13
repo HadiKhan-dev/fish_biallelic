@@ -8,15 +8,19 @@ siblings leave, as discovery's blocks do.
 from __future__ import annotations
 
 import math
+from contextlib import ExitStack
+from dataclasses import replace
 from math import fsum
 from time import perf_counter
 
 import numpy as np
 
 from ...contracts.contigs import AnalysisContigs
+from ...contracts.likelihoods import slice_likelihoods
 from ...contracts.roles import require_schema
+from ...core.errors import InvariantError
 from ...science.discovery.blocks import partition_blocks
-from ...science.discovery.run import block_bin_reset, block_evidence, block_intervals
+from ...science.discovery.run import BlockEvidence, block_bin_reset, block_evidence, block_intervals
 from ...science.observation.estimate import rate_grid, refined_maximum, two_level_rate
 from ...science.observation.pilot import pilot_block_indices
 from ...science.observation.run import pilot_fit
@@ -26,6 +30,119 @@ from ..inputs.products import required_product, task_inputs
 from . import records
 
 STAGES = ("observation_counts", "observation_fits", "observation")
+# Fixed worker working-set allowances for the memory governor; execution scheduling only, never limits science.
+_PILOT_TASK_BASE_BYTES = 1280 << 20
+_PILOT_EXPAND_BYTES = 256 << 20
+
+
+def _pilot_task_bytes(block: BlockEvidence, parameters, *, founders: int = 32, threads: int = 1) -> int:
+    """Report a strict pilot fit's working-set estimate (discovery search + unit decode); never limits science."""
+    from ...science.discovery.fixed_k.workspace import search_bytes
+    from ...science.discovery.parameters import PROBABILITY_BAND
+
+    n, sites = block.likelihoods.shape[:2]
+    kept = int(np.count_nonzero(block.kept))
+    threshold = float(parameters.residual_births.min_soft_responsibility) - PROBABILITY_BAND
+    rows_per_sample = math.ceil(2.0 / threshold) if threshold > 0.0 else founders
+    records_n = n * rows_per_sample
+    a = parameters.residual_births.landmark_budget
+    b = parameters.search.seed_landmark_budget
+    residual = (
+        5 * records_n * a + 4 * a * a + 5 * n * min(n, a)
+        if a and records_n > a
+        else records_n * records_n + 2 * n * n
+    )
+    seeds = 5 * n * b + 5 * b * b if b and n > b else 3 * n * n
+    return (
+        _PILOT_TASK_BASE_BYTES
+        + 73 * n * kept
+        + (13 * founders + 9) * sites
+        + search_bytes(n, kept, founders, parameters.model.pattern_chunk_sites, threads=max(1, int(threads)))
+        + 8 * (residual + seeds)
+    )
+
+
+def _pilot_blocks_from_windows(
+    file,
+    ev_identity: str,
+    sample_ids: tuple[str, ...],
+    positions: np.ndarray,
+    discovery_sites: np.ndarray,
+    founder_excluded: np.ndarray,
+    search_alleles_reversed: bool,
+    block_spans: np.ndarray,
+    chosen: np.ndarray,
+) -> list[tuple[int, BlockEvidence]]:
+    """Materialise ONLY the chosen pilot block spans via bounded WindowArray gathers (no full-contig decode)."""
+    from ..evidence import records as evidence_records
+
+    if not len(chosen):
+        return []
+    has_excluded = bool(np.any(founder_excluded))
+
+    def extract(windows: dict) -> list[tuple[int, BlockEvidence]]:
+        lh_win = windows["likelihoods"]
+        obs_win = windows["observed"]
+        loo_win = windows.get("loo_frequencies")
+        out: list[tuple[int, BlockEvidence]] = []
+        for index in chosen:
+            idx = int(index)
+            start, stop = int(block_spans[idx, 0]), int(block_spans[idx, 1])
+            cols = np.arange(start, stop, dtype=np.int64)
+            if isinstance(lh_win, evidence_records.LikelihoodWindows):
+                block_lh = lh_win.resident_columns(cols)
+            else:
+                block_lh = lh_win.gather(slice(None), cols)
+                block_lh.flags.writeable = False
+            if isinstance(obs_win, evidence_records.PairWindows):
+                block_obs = obs_win.resident_columns(cols, block_lh)
+                if has_excluded:
+                    block_obs = replace(block_obs, excluded=founder_excluded)
+            else:
+                block_obs = obs_win.gather(slice(None), cols)
+                if has_excluded:
+                    block_obs = np.array(block_obs, copy=True)
+                    block_obs[founder_excluded] = False
+                block_obs.flags.writeable = False
+            if loo_win is not None:
+                block_cohort = loo_win.gather(slice(None), cols)
+                block_cohort.flags.writeable = False
+            else:
+                block_cohort = None
+            pos_slice = np.ascontiguousarray(positions[start:stop], dtype=np.int64)
+            pos_slice.flags.writeable = False
+            kept_slice = np.ascontiguousarray(discovery_sites[start:stop], dtype=np.bool_)
+            kept_slice.flags.writeable = False
+            out.append(
+                (
+                    idx,
+                    BlockEvidence(
+                        block=idx,
+                        site_start=start,
+                        positions=pos_slice,
+                        kept=kept_slice,
+                        likelihoods=slice_likelihoods(block_lh, 0, stop - start),
+                        observed=block_obs,
+                        sample_ids=sample_ids,
+                        search_alleles_reversed=search_alleles_reversed,
+                        cohort=block_cohort,
+                    ),
+                )
+            )
+        return out
+
+    with ExitStack() as stack:
+        try:
+            windows = stack.enter_context(
+                evidence_records.open_arrays(
+                    file, ("likelihoods", "observed", "loo_frequencies"), expected_identity=ev_identity
+                )
+            )
+        except (KeyError, TypeError):
+            windows = stack.enter_context(
+                evidence_records.open_arrays(file, ("likelihoods", "observed"), expected_identity=ev_identity)
+            )
+        return extract(windows)
 
 
 def _contig_block_spans(store, manifest, contig: str, discovery, genetic_map) -> np.ndarray:
@@ -33,6 +150,8 @@ def _contig_block_spans(store, manifest, contig: str, discovery, genetic_map) ->
     from ..evidence import records as evidence_records
 
     request = evidence_records.expected(store, manifest, product="evidence", contig=contig)
+    if request is None:
+        raise InvariantError(f"{contig}: expected evidence derivation is unavailable")
     saved = read_items(
         store.contig(contig),
         evidence_records.EVIDENCE,
@@ -40,7 +159,7 @@ def _contig_block_spans(store, manifest, contig: str, discovery, genetic_map) ->
         ("schema", "positions", "discovery_sites", "site_information"),
     )
     if saved is None:
-        return np.empty((0, 2), dtype=np.int64)
+        raise InvariantError(f"{contig}: expected evidence record is missing")
     require_schema(saved.payload, evidence_records.SCHEMA)
     return partition_blocks(
         saved.payload["positions"],
@@ -239,35 +358,56 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
     # (with no map file, the fallback rate), whose digests its identities bind (records._identities). Discovery itself
     # reads the working map after relatedness.
     genetic_map = maps.for_contig(contig)
-    founder = required_product(reader, evidence_records, "evidence", contig).founder_view()
+    ev_request = reader.request(evidence_records, "evidence", contig)
+    reader.require_receipt(ev_request, contig)
+    file = store.contig(contig)
+    meta = evidence_records.load_arrays(
+        file,
+        ("positions", "discovery_sites", "founder_excluded", "site_information"),
+        expected_identity=ev_request.identity,
+    )
+    search_alleles_reversed = evidence_records.load_search_alleles_reversed(
+        file, expected_identity=ev_request.identity
+    )
+    positions = np.asarray(meta["positions"], dtype=np.int64)
+    discovery_sites = np.asarray(meta["discovery_sites"], dtype=np.bool_)
+    founder_excluded = np.asarray(meta["founder_excluded"], dtype=np.bool_)
+    site_information = np.asarray(meta["site_information"], dtype=np.float64)
+    sample_ids = tuple(map(str, manifest["sample_ids"]))
     block_spans = partition_blocks(
-        founder.positions,
+        positions,
         genetic_map,
-        founder.site_information,
-        founder.discovery_sites,
+        site_information,
+        discovery_sites,
         discovery.blocks,
     )
     chosen = pilot_block_indices(contig, len(block_spans), count)
+    pilot_blocks = _pilot_blocks_from_windows(
+        file,
+        ev_request.identity,
+        sample_ids,
+        positions,
+        discovery_sites,
+        founder_excluded,
+        search_alleles_reversed,
+        block_spans,
+        chosen,
+    )
+    planned_threads = max(1, int(cores))
     tasks = tuple(
         Task(
             TaskKey("observation_fits", "fit", contig, f"{int(index):06d}"),
             pilot_task,
             (root, contig, block, block_bin_reset(block, discovery, genetic_map), block_intervals(block, genetic_map)),
             kwargs=dict(reverse=bool(ties.reverse), keep=tuple(ties.keep)),
-            resources=ResourceRequest(1, max(1, cores)),
+            resources=ResourceRequest(
+                1,
+                planned_threads,
+                _pilot_task_bytes(block, discovery, threads=planned_threads),
+            ),
             thread_argument="threads",
         )
-        for index, block in (
-            (
-                index,
-                block_evidence(
-                    founder,
-                    int(index),
-                    span=(int(block_spans[int(index), 0]), int(block_spans[int(index), 1])),
-                ),
-            )
-            for index in chosen
-        )
+        for index, block in pilot_blocks
     )
     gather = Task(
         TaskKey("observation_fits", "gather", contig),
@@ -286,12 +426,13 @@ def task(key, context):
         "observation": "observation",
     }[key.stage]
     contig = None if key.scope == "run" else key.scope
+    working = _PILOT_EXPAND_BYTES if product == "fits" else 0
     return Task(
         key,
         run,
         (context.root, product, contig, context.resolved, context.maps, context.ties),
         kwargs=dict(cores=context.cores),
         outputs=(RecordKey(key.scope, records.key(product)),),
-        resources=ResourceRequest(1, 1),
+        resources=ResourceRequest(1, 1, working),
         thread_argument="team",
     )

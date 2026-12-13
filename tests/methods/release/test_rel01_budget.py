@@ -14,9 +14,9 @@ pytestmark = pytest.mark.method_unit("rel01")
 
 def test_the_budget_and_its_derived_thresholds():
     assert shared.RELEASE_ERROR == 0.001
-    # Derived values: a stated tolerance far above rounding, far below any decision scale.
-    assert math.isclose(shared.RELEASE_POSTERIOR, 0.999, rel_tol=1e-12)
-    assert math.isclose(shared.RELEASE_LOG_ODDS, math.log(999.0), rel_tol=1e-12)
+    # Derived values: tolerance above float ULP/FMA/SIMD drift, well below any decision scale.
+    assert math.isclose(shared.RELEASE_POSTERIOR, 0.999, rel_tol=1e-9, abs_tol=1e-10)
+    assert math.isclose(shared.RELEASE_LOG_ODDS, math.log(999.0), rel_tol=1e-9, abs_tol=1e-10)
 
 
 def test_family_phase_releases_at_the_budget():

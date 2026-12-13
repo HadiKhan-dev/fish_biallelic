@@ -1,4 +1,4 @@
-"""u01: the assembly evidence view (centred float64 neutral view, float32 scoring copy, masks, depth keys, release).
+"""u01: the assembly evidence view (centred float32 neutral view, float32 scoring copy, masks, depth keys, release).
 
 Spec (docs/methods/assembly.md#u01 and the evidence module): an observed cell at a kept site has the centred value
 L~(g) = (1 - eps) F(L)(g) / B + eps with B = q0 l0 + (1 - q0 - q2) l1 + q2 l2 (q the cell's cohort law, F the allele
@@ -60,11 +60,11 @@ def test_centred_views_match_the_documented_formula(rng, misread, kept_all):
         positions, likelihoods, observed, kept, "id", cohort=None, loo=loo, outlier_rate=eps, allele_misread=misread
     )
     expected, used = _reference(likelihoods, observed, kept, loo, eps, misread)
-    # rtol 1e-12: one division and a few products per cell, far above last-bit drift, far below any evidence scale.
-    np.testing.assert_allclose(view.neutral, expected, rtol=1e-9, atol=0)
-    assert view.neutral.dtype == np.float64 and view.scoring.dtype == np.float32
-    # The scoring view is the float32 cast of the neutral view (exact by construction: one cast).
-    assert np.array_equal(view.scoring, view.neutral.astype(np.float32))
+    # float32 storage (B-041): rtol=1e-6, atol=1e-7 is above float32 rounding and far below any evidence scale.
+    np.testing.assert_allclose(view.neutral, expected, rtol=1e-6, atol=1e-7)
+    assert view.neutral.dtype == np.float32 and view.scoring.dtype == np.float32
+    # When uncorrected, neutral and scoring share the exact float32 centred view.
+    assert np.array_equal(view.scoring, view.neutral)
     # Cells without evidence are exactly 1 (written as the literal, not computed).
     assert np.all(view.neutral[~used] == 1.0) and np.all(view.scoring[~used] == 1.0)
     assert np.array_equal(view.observed, used)
@@ -102,9 +102,9 @@ def test_coded_and_dense_inputs_give_the_same_views(rng):
                                           outlier_rate=0.01, allele_misread=0.001)
     b = AssemblyEvidence.from_likelihoods(positions, dense, observed, kept, "id", counts=counts, cohort=None, loo=loo,
                                           outlier_rate=0.01, allele_misread=0.001)
-    # The coded gather copies the exact float64 triples, so the same kernel sees the same numbers: equal views.
-    np.testing.assert_allclose(a.neutral, b.neutral, rtol=1e-9, atol=0)
-    np.testing.assert_allclose(a.scoring, b.scoring, rtol=1e-7, atol=0)
+    # float32 neutral and scoring views (B-041): rtol=1e-6, atol=1e-7 covers float32 rounding well below any evidence scale.
+    np.testing.assert_allclose(a.neutral, b.neutral, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(a.scoring, b.scoring, rtol=1e-6, atol=1e-7)
     assert np.array_equal(a.observed, b.observed)
     assert a.depth_keys == b.depth_keys
 

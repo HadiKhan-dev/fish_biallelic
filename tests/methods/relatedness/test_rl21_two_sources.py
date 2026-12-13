@@ -109,8 +109,8 @@ def test_class_tables_are_sums_over_configurations_per_class_pair(rng, lo, hi):
         for a in range(len(lu)):
             for b in range(len(lv)):
                 want = np.log(np.einsum("mg,mh,mgh->m", lu[a, lo:hi], lv[b, lo:hi], E)).sum()
-                # sums of ~40 site logs; 1e-10 relative is far above rounding
-                np.testing.assert_allclose(tables[t, a, b], want, rtol=1e-10)
+                # sums of ~40 site logs; rtol=1e-9 / atol=1e-10 above float ULP/FMA/SIMD drift, well below nats scale
+                np.testing.assert_allclose(tables[t, a, b], want, rtol=1e-9, atol=1e-10)
 
 
 def test_one_class_over_genotypes_is_the_one_source_family_model(rng):

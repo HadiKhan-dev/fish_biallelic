@@ -9,24 +9,28 @@ import subprocess
 import sys
 from pathlib import Path
 
-import generate_conventions
-import generate_environment
-import generate_outputs
-import generate_records
-import generate_references
+DOCS = Path(__file__).resolve().parent
+ROOT = DOCS.parent
+for directory in (ROOT, DOCS):
+    if str(directory) not in sys.path:
+        sys.path.insert(0, str(directory))
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+import generate_conventions  # noqa: E402
+import generate_environment  # noqa: E402
+import generate_outputs  # noqa: E402
+import generate_records  # noqa: E402
+import generate_references  # noqa: E402
+
 from haplotype_reconstruction.core.files import atomic_path  # noqa: E402
 
 
 def kernel_table() -> str:
-    """The declared-kernel reference of the roots its page names, rendered in a fresh interpreter.
+    """The declared-kernel reference across every auto-discovered @kernel module, rendered in a fresh interpreter.
 
-    A fresh process imports only those roots, so the table never lists kernels that the other
-    generators happened to import.
+    A fresh process discovers and imports only the package's declared @kernel modules, so the table
+    never omits newly added kernels or lists unrelated imports from other generators.
     """
-    command = [sys.executable, str(ROOT / "tools/generate_kernel_table.py"), "--page-roots", "--stdout"]
+    command = [sys.executable, str(ROOT / "tools/generate_kernel_table.py"), "--discover", "--stdout"]
     environment = dict(os.environ, PYTHONPATH=str(ROOT))
     return subprocess.run(command, cwd=ROOT, env=environment, check=True, capture_output=True, text=True).stdout
 

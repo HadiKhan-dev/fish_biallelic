@@ -179,6 +179,34 @@ class _LocalJoin:
     work_counters: dict[str, int]
 
 
+def _founder_gate_evidence(
+    task: JoinTask, scoring: np.ndarray, inputs: JoinInputs
+) -> tuple[np.ndarray, np.ndarray]:
+    """Zero-copy C-contiguous float32 evidence and site columns for FounderGate when possible.
+
+    ``inputs.gl`` is already C-contiguous when gathered or spanning the full contig; when it is a
+    strided site sub-slice of a contiguous sample slice of C-contiguous float32 ``scoring``, borrow
+    the C-contiguous sample slice directly and index the batch's sites through ``columns`` instead
+    of copying 1-2+ GiB of genotype likelihoods.
+    """
+    if inputs.gl.flags.c_contiguous and inputs.gl.dtype == np.float32:
+        return inputs.gl, np.arange(inputs.gl.shape[1], dtype=np.int64)
+    samples = np.asarray(task.samples, dtype=np.int64)
+    if (
+        len(samples)
+        and scoring.flags.c_contiguous
+        and scoring.dtype == np.float32
+        and np.all(samples[1:] == samples[:-1] + 1)
+    ):
+        sites = (
+            inputs.columns
+            if inputs.columns is not None
+            else np.ascontiguousarray(np.concatenate([block.site_indices() for block in inputs.blocks]), dtype=np.int64)
+        )
+        return scoring[int(samples[0]) : int(samples[-1]) + 1], sites
+    return np.ascontiguousarray(inputs.gl, dtype=np.float32), np.arange(inputs.gl.shape[1], dtype=np.int64)
+
+
 def _search(
     task: JoinTask, scoring: np.ndarray, budget, *, report_switches, max_branches, progress=None, cohort=None,
     plain=None,
@@ -199,8 +227,20 @@ def _search(
     def ordered_map(function, items, task_bytes=0):
         return budget.thread_map(function, items) if budget is not None else tuple(map(function, items))
 
+    def run_linker_tasks(tasks, child_workspace):
+        if budget is None or len(tasks) <= 1:
+            return tuple(task_fn(child_workspace) for task_fn in tasks)
+        runner = getattr(budget, "run_tasks", None)
+        if runner is not None:
+            return tuple(runner(tasks, child_workspace))
+        inner = replace(child_workspace, run_tasks=None, lane_threads=None)
+        return tuple(budget.thread_map(lambda task_fn: task_fn(inner), tasks))
+
     workspace = linker_em.LinkerWorkspace(
-        map_tasks=ordered_map, lane_threads=None if budget is None else budget.threads, census=settings.census
+        map_tasks=ordered_map,
+        run_tasks=None if budget is None else run_linker_tasks,
+        lane_threads=None if budget is None else budget.threads,
+        census=settings.census,
     )
     inputs = join_inputs(task, scoring, cohort, plain)
     # The batch's content label (valley-census keys): its inputs, without settings or evidence identity.
@@ -233,6 +273,7 @@ def _search(
         # Pool extension and saturation re-runs of this batch's beam.
         return bounded_beam(quota, overrides)
 
+    gate_evidence, gate_columns = _founder_gate_evidence(task, scoring, inputs)
     outcome = join_search.search_panel(
         inputs,
         beam,
@@ -243,8 +284,8 @@ def _search(
         founder_gate=founder_gate(
             task.prepared,
             settings.genetic_map,
-            np.ascontiguousarray(inputs.gl, dtype=np.float32),
-            np.arange(inputs.gl.shape[1], dtype=np.int64),
+            gate_evidence,
+            gate_columns,
         ),
         claim_threads=None if budget is None else budget.threads,
         map_tasks=ordered_map,

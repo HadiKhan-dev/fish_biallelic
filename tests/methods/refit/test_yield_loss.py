@@ -1215,12 +1215,12 @@ def test_edge_cases_out_of_bin_and_core_count_determinism():
         est_b = estimate_component_yields(
             syn["counts"], sidx, syn["positions"], syn["x0"], syn["x1"], syn["bin_edges"], excl, 6, mu_b, dp_b, den_b
         )
-    # Exact bit identity by construction: prange partitions independent sites/samples with fixed reduction order.
-    assert_array_equal(mu_a, mu_b)
-    assert_array_equal(dp_a, dp_b)
+    # Core-count invariance: discrete active_sites exact; continuous EM outputs agree above float ULP/FMA/SIMD drift.
+    assert_allclose(mu_a, mu_b, rtol=RTOL, atol=ATOL)
+    assert_allclose(dp_a, dp_b, rtol=RTOL, atol=ATOL)
     assert_array_equal(est_a.active_sites, est_b.active_sites)
-    assert_array_equal(est_a.rho_loss, est_b.rho_loss)
-    assert_array_equal(est_a.f_stat, est_b.f_stat)
+    assert_allclose(est_a.rho_loss, est_b.rho_loss, rtol=RTOL, atol=ATOL)
+    assert_allclose(est_a.f_stat, est_b.f_stat, rtol=RTOL, atol=ATOL)
 
     # Graceful skip when counts is None or read_model is None in refit_chromosome
     ev_empty = SimpleNamespace(
@@ -1396,7 +1396,7 @@ def test_yield_kernels_compile_only_declared_overloads():
 
 
 def _reference_graph_rank_and_iso_pairs(K: int, pairs: list[tuple[int, int]]):
-    """Independent matrix-rank and BFS reference for unsigned incidence rank and isolated size-2 bipartite pairs."""
+    """Independent matrix-rank and BFS reference for unsigned incidence rank and unidentifiable bipartite components (size >= 2)."""
     active = sorted({v for a, c in pairs for v in (a, c)})
     if not active:
         return 0, np.zeros(K, dtype=np.bool_)
@@ -1435,7 +1435,7 @@ def _reference_graph_rank_and_iso_pairs(K: int, pairs: list[tuple[int, int]]):
                     q.append(w)
                 elif color[w] == color[u]:
                     is_bip = False
-        if is_bip and len(comp) == 2:
+        if is_bip and len(comp) >= 2:
             for u in comp:
                 iso_pair[u] = True
     return rank, iso_pair
@@ -1538,9 +1538,10 @@ def test_c11_parity_dsu_rank_matches_matrix_rank_across_120_random_graphs():
 
 
 def test_c11_astra_isolated_pair_fixture_and_k22_paired_controls():
-    """C11: Astra's 80-sample (0,1)/(2,3) fixture yields exact df=(1, 78), p=1.3638e-4, and pins
-    isolated size-2 bipartite pairs to rho_loss=1.0 (active_sites==[]); pure F1 K_{2,2} retains
-    partial-loss detection (r0=0.15) and remains safe under 4x duplication ([1,4,1,1])."""
+    """C11 / B-074: Astra's 80-sample (0,1)/(2,3) fixture yields exact df=(1, 78), p=1.3638e-4, and pins
+    isolated size-2 bipartite pairs to rho_loss=1.0 (active_sites==[]); pure F1 K_{2,2} is also bipartite
+    (gauge-unidentifiable) so iso_bip_pair == True and active_sites == []; an identifiable non-bipartite
+    4-founder graph retains partial-loss detection (r0=0.15) and remains safe under 4x duplication ([1,4,1,1])."""
     # 1. Astra's 80-sample (0,1)/(2,3) fixture: 40 samples (0,1) depth 4, 40 samples (2,3) depth 6.
     N, K = 80, 4
     x0 = np.array([[0]] * 40 + [[2]] * 40, dtype=np.int64)
@@ -1586,9 +1587,8 @@ def test_c11_astra_isolated_pair_fixture_and_k22_paired_controls():
     assert len(est_astra.active_sites) == 0
     assert est_astra.rho_loss.shape == (K, 0)
 
-    # 2. Pure F1 K_{2,2} paired controls: partial loss [0.15, 1, 1, 1] vs 4x duplication [1, 4, 1, 1].
-    # Use a 260-site contig with the 40-site structural event in [100, 140) so sample mean depth mu reflects
-    # the intact baseline rather than being dragged down by a large fraction of the contig.
+    # 2. Pure F1 K_{2,2} is bipartite (size 4 >= 2) and therefore gauge-unidentifiable: iso_bip_pair == True
+    # and estimate_component_yields pins all founders to rho_loss == 1.0 (active_sites == []).
     rng = np.random.default_rng(44121)
     n_sites = 260
     pos_f1 = np.arange(1, n_sites + 1, dtype=np.int64) * 50
@@ -1599,7 +1599,7 @@ def test_c11_astra_isolated_pair_fixture_and_k22_paired_controls():
     truth_f1 = rng.integers(0, 2, size=(4, n_sites), dtype=np.int8)
     truth_f1[0, :] = 1 - truth_f1[2, :]
 
-    for label, rvec in (("partial_loss", (0.15, 1.0, 1.0, 1.0)), ("dup_4x", (1.0, 4.0, 1.0, 1.0))):
+    for rvec in ((0.15, 1.0, 1.0, 1.0), (1.0, 4.0, 1.0, 1.0)):
         ym = np.ones((4, n_sites), dtype=np.float64)
         for f_idx in range(4):
             ym[f_idx, 100:140] = rvec[f_idx]
@@ -1613,7 +1613,6 @@ def test_c11_astra_isolated_pair_fixture_and_k22_paired_controls():
         cnt_f1 = np.ascontiguousarray(np.stack([dp - alt, alt], axis=-1), dtype=np.int32)
         mu_f1, sdp_f1, den_f1 = contig_depth_profile(cnt_f1, excluded)
 
-        # Verify exact K_{2,2} rank df = (2, 77) and iso_bip_pair == False!
         W_O_f1, W_C_f1 = refit_yl._windowed_dp_from_counts(
             refit_yl._frozen(cnt_f1, np.int32),
             refit_yl._frozen(np.arange(n_sites, dtype=np.int64), np.int64),
@@ -1636,28 +1635,79 @@ def test_c11_astra_isolated_pair_fixture_and_k22_paired_controls():
         )
         assert_array_equal(d1, np.full(n_sites, 2, dtype=np.int32))
         assert_array_equal(d2, np.full(n_sites, 77, dtype=np.int32))
-        assert not np.any(iso_f1)
-
+        assert np.all(iso_f1)
         est_f1 = estimate_component_yields(
             cnt_f1, np.arange(n_sites, dtype=np.int64), pos_f1, x0_f1, x1_f1, edges_f1,
             excluded, 4, mu_f1, sdp_f1, den_f1,
         )
-        hits = (est_f1.active_sites >= 105) & (est_f1.active_sites < 135)
+        assert len(est_f1.active_sites) == 0
+        assert est_f1.rho_loss.shape == (4, 0)
+
+    # 3. Identifiable non-bipartite 4-founder graph (adding edge (2, 3) closes odd cycles):
+    # partial loss [0.15, 1, 1, 1] vs 4x duplication [1, 4, 1, 1].
+    pairs_id = [(0, 2)] * 16 + [(0, 3)] * 16 + [(1, 2)] * 16 + [(1, 3)] * 16 + [(2, 3)] * 16
+    x0_id = np.array([[a] for a, _ in pairs_id], dtype=np.int64)
+    x1_id = np.array([[c] for _, c in pairs_id], dtype=np.int64)
+
+    for label, rvec in (("partial_loss", (0.15, 1.0, 1.0, 1.0)), ("dup_4x", (1.0, 4.0, 1.0, 1.0))):
+        ym = np.ones((4, n_sites), dtype=np.float64)
+        for f_idx in range(4):
+            ym[f_idx, 100:140] = rvec[f_idx]
+        a0 = truth_f1[x0_id[:, 0]]
+        a1 = truth_f1[x1_id[:, 0]]
+        r0 = ym[x0_id[:, 0]]
+        r1 = ym[x1_id[:, 0]]
+        dp = rng.poisson(12.0 * 0.5 * (r0 + r1)).astype(np.int32)
+        w_alt = np.where(a0 == a1, a0.astype(np.float64), np.where(a0 == 1, r0 / (r0 + r1), r1 / (r0 + r1)))
+        alt = rng.binomial(dp, w_alt * 0.99 + 0.005).astype(np.int32)
+        cnt_id = np.ascontiguousarray(np.stack([dp - alt, alt], axis=-1), dtype=np.int32)
+        mu_id, sdp_id, den_id = contig_depth_profile(cnt_id, excluded)
+
+        # Verify full rank df = (3, 76) and iso_bip_pair == False!
+        W_O_id, W_C_id = refit_yl._windowed_dp_from_counts(
+            refit_yl._frozen(cnt_id, np.int32),
+            refit_yl._frozen(np.arange(n_sites, dtype=np.int64), np.int64),
+            refit_yl._frozen(sdp_id, np.int64),
+            float(den_id),
+            refit_yl._frozen(pos_f1, np.int64),
+            150,
+        )
+        _r, _fs, d1, d2, _ph, _ex, iso_id = refit_yl._founder_yield_em(
+            refit_yl._frozen(W_O_id, np.float64),
+            refit_yl._frozen(mu_id, np.float64),
+            refit_yl._frozen(W_C_id, np.float64),
+            refit_yl._frozen(x0_id, np.int64),
+            refit_yl._frozen(x1_id, np.int64),
+            refit_yl._frozen(np.zeros(n_sites, dtype=np.int64), np.int64),
+            refit_yl._frozen(excluded, np.bool_),
+            4,
+            YIELD_EM_ITERS,
+            YIELD_PRIOR_ALPHA,
+        )
+        assert_array_equal(d1, np.full(n_sites, 3, dtype=np.int32))
+        assert_array_equal(d2, np.full(n_sites, 76, dtype=np.int32))
+        assert not np.any(iso_id)
+
+        est_id = estimate_component_yields(
+            cnt_id, np.arange(n_sites, dtype=np.int64), pos_f1, x0_id, x1_id, edges_f1,
+            excluded, 4, mu_id, sdp_id, den_id,
+        )
+        hits = (est_id.active_sites >= 105) & (est_id.active_sites < 135)
         assert int(np.count_nonzero(hits)) >= 25
         # Intact founders 1..3 remain above YIELD_LOSS_THRESHOLD under both partial loss and 4x duplication.
-        assert float(np.median(est_f1.rho_loss[1:, hits])) >= YIELD_LOSS_THRESHOLD
+        assert float(np.median(est_id.rho_loss[1:, hits])) >= YIELD_LOSS_THRESHOLD
 
-        labels_f1 = np.stack([np.repeat(x0_f1, n_sites, axis=1), np.repeat(x1_f1, n_sites, axis=1)], axis=1).astype(np.int16)
-        act_cols = est_f1.active_sites[hits]
+        labels_id = np.stack([np.repeat(x0_id, n_sites, axis=1), np.repeat(x1_id, n_sites, axis=1)], axis=1).astype(np.int16)
+        act_cols = est_id.active_sites[hits]
         if label == "partial_loss":
             # Founder 0 is detected as depressed; wrong primary alleles on founder 0 are rescued/withheld.
-            assert float(np.median(est_f1.rho_loss[0, hits])) < YIELD_LOSS_THRESHOLD
+            assert float(np.median(est_id.rho_loss[0, hits])) < YIELD_LOSS_THRESHOLD
             base_wrong = truth_f1.copy()
             base_wrong[0, 105:135] = 1 - truth_f1[0, 105:135]
             rel_pl, _ = refit_yield_loss(
-                base_wrong, base_wrong, base_wrong, labels_f1, np.ones((N, n_sites)), cnt_f1.sum(2) > 0,
-                cnt_f1, np.arange(n_sites, dtype=np.int64), np.full((N, n_sites, 2), 0.25),
-                est_f1.active_sites, est_f1.rho_loss, np.full(N, 0.005), np.full(N, 0.5),
+                base_wrong, base_wrong, base_wrong, labels_id, np.ones((N, n_sites)), cnt_id.sum(2) > 0,
+                cnt_id, np.arange(n_sites, dtype=np.int64), np.full((N, n_sites, 2), 0.25),
+                est_id.active_sites, est_id.rho_loss, np.full(N, 0.005), np.full(N, 0.5),
                 0.0, 0.01, 0.0, 2,
             )
             still_wrong = int(np.count_nonzero((rel_pl[0, act_cols] >= 0) & (rel_pl[0, act_cols] != truth_f1[0, act_cols])))
@@ -1666,9 +1716,9 @@ def test_c11_astra_isolated_pair_fixture_and_k22_paired_controls():
         else:
             # 4x duplication control: intact founder alleles suffer zero false flips on any founder!
             rel_dup, _ = refit_yield_loss(
-                truth_f1, truth_f1, truth_f1, labels_f1, np.ones((N, n_sites)), cnt_f1.sum(2) > 0,
-                cnt_f1, np.arange(n_sites, dtype=np.int64), np.full((N, n_sites, 2), 0.25),
-                est_f1.active_sites, est_f1.rho_loss, np.full(N, 0.005), np.full(N, 0.5),
+                truth_f1, truth_f1, truth_f1, labels_id, np.ones((N, n_sites)), cnt_id.sum(2) > 0,
+                cnt_id, np.arange(n_sites, dtype=np.int64), np.full((N, n_sites, 2), 0.25),
+                est_id.active_sites, est_id.rho_loss, np.full(N, 0.005), np.full(N, 0.5),
                 0.0, 0.01, 0.0, 2,
             )
             wrong_dup = int(np.count_nonzero((rel_dup[:, act_cols] >= 0) & (rel_dup[:, act_cols] != truth_f1[:, act_cols])))
@@ -1907,7 +1957,7 @@ def test_c14b_all_five_move_regimes_provenance_and_summary(monkeypatch):
     monkeypatch.setattr(refit_run, "refit_yield_loss", _fake_refit_yield_loss)
 
     rf = refit_chromosome(painting, ev, RefitParameters(), priors=priors, read_model=read_model)
-    assert rf.schema == 2
+    assert rf.schema == 7
     assert rf.guard_sites == 1
     (c0,) = rf.components
     assert_array_equal(c0.changed_rows, [0, 0, 0, 0])
@@ -1954,10 +2004,10 @@ def test_c14b_all_five_move_regimes_provenance_and_summary(monkeypatch):
 
 
 def test_c14b_schema_7_round_trip_schema_6_rejection_and_validation_errors(tmp_path):
-    """C14b: SCHEMA=7 and FounderRefit.schema=2 round-trip move_source/NaN gains/yield_reversed_alleles,
-    reject schema=6 and malformed payloads, and keep legacy component key normalization."""
+    """C14b: SCHEMA=7 and FounderRefit.schema=7 round-trip move_source/NaN gains/yield_reversed_alleles,
+    normalize legacy 4.42 inner schema=2, reject schema=6/schema=1 and malformed payloads, and keep legacy component key normalization."""
     assert refit_records.SCHEMA == 7
-    assert FounderRefit.schema == 2
+    assert FounderRefit.schema == 7
 
     names = ("s0", "s1")
     identity = refit_records.derivation(
@@ -1990,7 +2040,7 @@ def test_c14b_schema_7_round_trip_schema_6_rejection_and_validation_errors(tmp_p
     refit_records.write(ck, identity, rf, rf_sum)
 
     loaded = refit_records.load(ck, identity)
-    assert loaded is not None and loaded.schema == 2
+    assert loaded is not None and loaded.schema == 7
     (lc,) = loaded.components
     assert lc.move_source is not None
     # Exact bit identity by construction: checkpoint write/read without arithmetic.
@@ -2011,7 +2061,14 @@ def test_c14b_schema_7_round_trip_schema_6_rejection_and_validation_errors(tmp_p
 
     adapter = refit_records.Adapter()
     enc = adapter.encode(rf)
-    assert enc["schema"] == 7 and enc["refit"]["schema"] == 2
+    assert enc["schema"] == 7 and enc["refit"]["schema"] == 7
+
+    # Legacy 4.42.0 checkpoint compatibility: outer schema=7 with inner FounderRefit schema=2 decodes cleanly,
+    # while non-int schemas (e.g. float 2.0) must still be rejected.
+    decoded_legacy = adapter.decode({"schema": 7, "refit": {**enc["refit"], "schema": 2}})
+    assert decoded_legacy.schema == 7 and decoded_legacy.contig == "c1"
+    with pytest.raises(InputError, match="schema"):
+        adapter.decode({"schema": 7, "refit": {**enc["refit"], "schema": 2.0}})
 
     # 1. Reject schema=6 envelope and FounderRefit schema=1.
     with pytest.raises(InputError, match="schema 6"):

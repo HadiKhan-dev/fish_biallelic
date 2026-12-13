@@ -46,17 +46,6 @@ class CandidatePanel:
         freeze_record_arrays(self)
 
 
-def edge_index(edges: np.ndarray, n_samples: int, children: np.ndarray, parents: np.ndarray) -> np.ndarray:
-    """int64 positions of the (child, parent) pairs on the edge axis ``edges`` (GenomeScores.edges, sorted
-    child-major); -1 for a pair that is not an eligible edge."""
-    keys = edges[:, 0] * n_samples + edges[:, 1]
-    wanted = np.asarray(children, dtype=np.int64) * n_samples + np.asarray(parents, dtype=np.int64)
-    index = np.searchsorted(keys, wanted)
-    found = index < len(keys)
-    found[found] = keys[index[found]] == wanted[found]
-    return np.where(found, index, -1).astype(np.int64)
-
-
 @dataclass(frozen=True)
 class LabelAllowances:
     """The run's own allowances for a wrong painted label, estimated once at the decision's start from the pairs its
@@ -191,36 +180,6 @@ class GenomeScores:
     def edge_starts(self) -> np.ndarray:
         """int64 [N + 1]: child c's eligible edges are edges[starts[c]:starts[c + 1]] (parents ascending)."""
         return np.searchsorted(self.edges[:, 0], np.arange(len(self.sample_ids) + 1)).astype(np.int64)
-
-
-@dataclass(frozen=True)
-class ExclusionEvidence:
-    """Full-marker exclusion of one contig (record ``pedigree/exclusion``).
-
-    dyads:          int64 [D, 2] (child, candidate parent) in target order.
-    log_e:          float64 [D] complete score or a certified lower endpoint. Eligible dyads score the
-                    sitewise likelihood-range envelope. Withheld dyads score the fitted rates.
-    log_e_upper:    optional float64 [D] upper endpoint; None means exact evidence without a separate upper endpoint.
-    observed_sites: int64 [D] sites observed in both samples.
-    certifiable:    bool [D], true when neither sample belongs to a fitted sharing library, has an unresolved
-                    allowance, or has a likelihood range reaching the former calibration grid's top rate.
-    markers:        markers of the contig.
-    """
-
-    contig: str = record_field("state", axes=(), units="1", dtype="str")
-    dyads: np.ndarray = record_field("state", axes=("D", "2"), units="1", dtype="int64")
-    log_e: np.ndarray = record_field("state", axes=("D",), units="nats", dtype="float64")
-    observed_sites: np.ndarray = record_field("obs", axes=("D",), units="1", dtype="int64")
-    markers: int = record_field("obs", axes=(), units="1", dtype="int")
-    log_e_upper: np.ndarray | None = record_field("state", axes=("D",), units="nats", dtype="float64", default=None)
-    # The contig's fixed weight in the genome e-value (DESIGN_417 D9): its configured working-map Morgans over the
-    # run's; the genome e-value is sum_k w_k E_k and a certificate proves log E_k >= threshold - log w_k.
-    log_weight: float = record_field("state", axes=(), units="1", dtype="float", default=float("nan"), kw_only=True)
-    certifiable: np.ndarray | None = record_field("state", axes=("D",), dtype="bool", default=None, kw_only=True)
-    schema: int = schema_field(4)
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
 
 
 @dataclass(frozen=True)
@@ -460,18 +419,6 @@ class Selection:
 
 
 @dataclass(frozen=True)
-class GraphSelection:
-    """rows: child -> selected configuration row; direction_resolved: children whose local row was
-    displaced by a non-M0 alternative; role_probability: child -> orientation support of its row."""
-
-    rows: dict[int, int] = record_field("state", axes=("selected_child",), units="1", dtype="int64")
-    direction_resolved: frozenset[int] = record_field("state", axes=(), units="1", dtype="frozenset[int]")
-    role_probability: dict[int, float] = record_field(
-        "state", axes=("selected_child",), units="probability", dtype="float64"
-    )
-
-
-@dataclass(frozen=True)
 class EdgeCounts:
     """Integer counts per (child, parent) edge named by some configuration row, read as ``counts[child, parent]``
     (0 for an edge no row names). keys int64 [E] sorted child * N + parent; values int64 [E] (one value per edge)."""
@@ -620,30 +567,6 @@ class CandidateSets:
     )
     exact: np.ndarray = record_field("report", axes=("N",), units="1", dtype="bool")
     status: tuple[str, ...] = record_field("report", axes=(), units="1", dtype="tuple[str, ...]")
-
-
-@dataclass(frozen=True)
-class CountReleaseBasis:
-    """The fitted views and eligibility that the post-guard parent count may use (PD22)."""
-
-    calls: ConfigurationCalls = record_field("call", dtype="ConfigurationCalls")
-    partial: PartialEdges = record_field("call", dtype="PartialEdges")
-    complete: ConfigurationCalls = record_field("state", dtype="ConfigurationCalls")
-    graph_conflict: np.ndarray = record_field("state", axes=("N",), dtype="bool")
-    informative_units: np.ndarray = record_field("state", axes=("N",), units="map units", dtype="float64")
-    rows: np.ndarray = record_field("state", axes=("A", "3"), dtype="int64")
-    eligibility: ParentEligibility = record_field("state", dtype="ParentEligibility")
-
-
-@dataclass(frozen=True)
-class CountExclusion:
-    """Genome-wide exclusion bounds for the count's target dyads (PD22)."""
-
-    dyads: np.ndarray = record_field("state", axes=("D", "2"), dtype="int64")
-    log_e: np.ndarray = record_field("state", axes=("D",), units="nats", dtype="float64")
-    observed_sites: np.ndarray = record_field("obs", axes=("D",), units="count", dtype="int64")
-    log_e_upper: np.ndarray | None = record_field("state", axes=("D",), units="nats", dtype="float64", default=None)
-    certifiable: np.ndarray | None = record_field("state", axes=("D",), dtype="bool", default=None)
 
 
 @dataclass(frozen=True)
@@ -805,17 +728,6 @@ class GuardRecord:
 
 
 @dataclass(frozen=True)
-class GuardRelatedness:
-    """The only relatedness state read by the guard: sample axis, family, member support and the number of support
-    units the support is a share of (RelatednessFamilies.support_units)."""
-
-    sample_ids: tuple[str, ...] = record_field("obs", axes=(), units="1", dtype="tuple[str, ...]")
-    family: np.ndarray = record_field("evidence", axes=("N",), units="1", dtype="int64")
-    member_support: np.ndarray = record_field("evidence", axes=("N",), units="1", dtype="float64")
-    support_units: int = record_field("evidence", axes=(), units="count", dtype="int")
-
-
-@dataclass(frozen=True)
 class Pedigree:
     """Atomic schema-15 pedigree. Calls resolve entire configurations. Edges include confirmed individuals
     and the bounds on the observed count. Set assertions are accessible as ``second_parent_sets``."""
@@ -952,6 +864,9 @@ class SummaryMapping(Mapping[str, object]):
     # Dataclass subclasses supply the schema; the mixin is not itself a product record.
     __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
 
+    def __post_init__(self) -> None:
+        freeze_record_arrays(self)
+
     def __getitem__(self, key: str) -> object:
         if key not in {f.name for f in fields(self)} or getattr(self, key) is None:
             raise KeyError(key)
@@ -1042,25 +957,6 @@ class DecisionTrace(SummaryMapping):
     birth_order: np.ndarray = record_field("state", axes=("A",), units="nats", dtype="float64")
     orientation_log_odds: np.ndarray = record_field("state", axes=("N", "N"), units="nats", dtype="float64")
     birth_order_sweeps: int = record_field("state", dtype="int")
-
-
-@dataclass(frozen=True)
-class StructuralCompatibility:
-    """PD25's numeric structural views on eligible-edge, panel-row and alternative axes.
-
-    Ratios are NaN where their exposure denominator is zero. Compatible/testable
-    refer to every alternative, while evaluable refers to each child. This work
-    record makes the producer's report roles and units explicit before row views.
-    """
-
-    coverage: np.ndarray = record_field("report", axes=("E",), units="probability", dtype="float64")
-    explainability: np.ndarray = record_field("report", axes=("T",), units="probability", dtype="float64")
-    compatible: np.ndarray = record_field("report", axes=("A",), dtype="bool")
-    testable: np.ndarray = record_field("report", axes=("A",), dtype="bool")
-    evaluable: np.ndarray = record_field("report", axes=("N",), dtype="bool")
-
-    def __iter__(self) -> Iterator[np.ndarray]:
-        return iter((self.coverage, self.explainability, self.compatible, self.testable, self.evaluable))
 
 
 @dataclass(frozen=True)
@@ -1525,15 +1421,6 @@ class PedigreeRetained:
 
 
 @dataclass(frozen=True)
-class PedigreeReportInputs:
-    """Report results supplied after count release and before guard application."""
-
-    search: tuple[SearchDiagnosticView, ...] = record_field("report", dtype="tuple[SearchDiagnosticView, ...]")
-    chromosomes: tuple[ChromosomeSummaryView, ...] = record_field("report", dtype="tuple[ChromosomeSummaryView, ...]")
-    relatives: RelativeContrasts = record_field("report", dtype="RelativeContrasts")
-
-
-@dataclass(frozen=True)
 class RelationshipRequest:
     """All unordered dyads/trios any guard iteration can need, frozen once."""
 
@@ -1559,105 +1446,6 @@ class RelationshipRequest:
                 raise InputError("relationship request requires distinct sorted sample indices")
             if len(set(map(tuple, rows.tolist()))) != len(rows):
                 raise InputError("relationship request contains duplicate sequences")
-        freeze_record_arrays(self)
-
-
-@dataclass(frozen=True)
-class RelationshipChance:
-    """Cohort-derived chance laws and sampled triples for one independent component."""
-
-    component_index: int = record_field("obs", dtype="int64")
-    pair_chance: np.ndarray = record_field("evidence", axes=("B",), units="probability", dtype="float64")
-    pair_persistence: float = record_field("evidence", units="probability", dtype="float64")
-    trio_chance: np.ndarray = record_field("evidence", axes=("B",), units="probability", dtype="float64")
-    trio_persistence: float = record_field("evidence", units="probability", dtype="float64")
-    reference_triples: np.ndarray = record_field("state", axes=("K", "3"), dtype="int64")
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
-
-
-@dataclass(frozen=True)
-class RelationshipEvidence:
-    """Four process log likelihoods summed over this contig's independent components."""
-
-    contig: str = record_field("obs", dtype="str")
-    sample_ids: tuple[str, ...] = record_field("obs", dtype="tuple[str, ...]")
-    dyads: np.ndarray = record_field("state", axes=("D", "2"), dtype="int64")
-    trios: np.ndarray = record_field("state", axes=("T", "3"), dtype="int64")
-    pair_log_likelihoods: np.ndarray = record_field("evidence", axes=("D", "4"), units="nats", dtype="float64")
-    trio_log_likelihoods: np.ndarray = record_field("evidence", axes=("T", "4"), units="nats", dtype="float64")
-    components: tuple[RelationshipChance, ...] = record_field("evidence", dtype="tuple[RelationshipChance, ...]")
-
-    def __post_init__(self) -> None:
-        if self.pair_log_likelihoods.shape != (len(self.dyads), 4) or self.trio_log_likelihoods.shape != (
-            len(self.trios),
-            4,
-        ):
-            raise InputError("relationship likelihood axes differ from request")
-        if np.any(~np.isfinite(self.pair_log_likelihoods[:, 0])) or np.any(
-            ~np.isfinite(self.trio_log_likelihoods[:, 0])
-        ):
-            raise InputError("feasible relationship likelihoods must be finite")
-        if np.any(np.isnan(self.pair_log_likelihoods)) or np.any(np.isnan(self.trio_log_likelihoods)):
-            raise InputError("relationship likelihoods contain NaN")
-        freeze_record_arrays(self)
-
-
-@dataclass(frozen=True)
-class TransmissionRequest:
-    """PD29: retained released parent edges with enough witnesses, frozen after the guard's fixed point. Edge e tests
-    parent ``parents[e]`` of child ``children[e]`` with witnesses ``members[offsets[e]:offsets[e + 1]]`` (in test
-    order)."""
-
-    sample_ids: tuple[str, ...] = record_field("obs", dtype="tuple[str, ...]")
-    contigs: tuple[str, ...] = record_field("obs", dtype="tuple[str, ...]")
-    parents: np.ndarray = record_field("state", axes=("E",), dtype="int64")
-    children: np.ndarray = record_field("state", axes=("E",), dtype="int64")
-    offsets: np.ndarray = record_field("state", axes=("E+1",), dtype="int64")
-    members: np.ndarray = record_field("state", axes=("M",), dtype="int64")
-    # 4.35: the per-label floor delta of the vote's allowances, the run's own label mismatch (LabelAllowances);
-    # None: DirectionParameters.mismatch_probability (fixtures; a run that links no pair).
-    delta: float | None = record_field("state", units="probability", dtype="float | None", default=None, kw_only=True)
-
-    def __post_init__(self) -> None:
-        n, e = len(self.sample_ids), len(self.parents)
-        if self.children.shape != (e,) or self.offsets.shape != (e + 1,) or (e and self.offsets[0] != 0):
-            raise InputError("transmission request axes differ")
-        if self.offsets[-1] != len(self.members) or np.any(np.diff(self.offsets) < 0):
-            raise InputError("transmission request offsets must cover its members")
-        for rows in (self.parents, self.children, self.members):
-            if len(rows) and (np.any(rows < 0) or np.any(rows >= n)):
-                raise InputError("transmission request indices must lie on the sample axis")
-        freeze_record_arrays(self)
-
-    @property
-    def digest(self) -> str:
-        digest = hashlib.sha256(json.dumps([list(self.sample_ids), list(self.contigs)]).encode())
-        for rows in (self.parents, self.children, self.offsets, self.members):
-            digest.update(np.ascontiguousarray(rows, dtype=np.int64).tobytes())
-        if self.delta is not None:
-            digest.update(repr(float(self.delta)).encode())
-        return digest.hexdigest()
-
-
-@dataclass(frozen=True)
-class TransmissionEvidence:
-    """PD29 per-contig segment profile log likelihoods of each requested edge: rows
-    ``offsets[e]:offsets[e + 1]`` hold its 1-Morgan segments in component order, columns PAR, REL, UNR."""
-
-    contig: str = record_field("obs", dtype="str")
-    sample_ids: tuple[str, ...] = record_field("obs", dtype="tuple[str, ...]")
-    request_digest: str = record_field("state", dtype="str")
-    offsets: np.ndarray = record_field("state", axes=("E+1",), dtype="int64")
-    log_likelihoods: np.ndarray = record_field("evidence", axes=("U", "3"), units="nats", dtype="float64")
-    morgans: np.ndarray = record_field("evidence", axes=("U",), units="Morgan", dtype="float64")
-
-    def __post_init__(self) -> None:
-        if self.log_likelihoods.shape != (len(self.morgans), 3) or self.offsets[-1] != len(self.morgans):
-            raise InputError("transmission evidence axes differ")
-        if np.any(~np.isfinite(self.log_likelihoods)):
-            raise InputError("transmission segment log likelihoods must be finite")
         freeze_record_arrays(self)
 
 
@@ -1690,178 +1478,35 @@ class PedigreePrecheck:
     basis: str = record_field("diagnostic", dtype="str")
 
 
-@dataclass(frozen=True)
-class ReleasedDecision:
-    """Pure post-count/slot/guard state awaiting report inputs and publication."""
-
-    decision: Decision = record_field("state", dtype="Decision")
-    request: ExclusionRequest = record_field("state", dtype="ExclusionRequest")
-    count_release: CountRelease = record_field("state", dtype="CountRelease")
-    orientation_ranks: np.ndarray = record_field("state", axes=("N",), dtype="int64")
-    pre_guard_calls: PedigreeCalls = record_field("state", dtype="PedigreeCalls")
-    calls: PedigreeCalls = record_field("call", dtype="PedigreeCalls")
-    edges: ParentEdges = record_field("call", dtype="ParentEdges")
-    complete: PedigreeCalls = record_field("call", dtype="PedigreeCalls")
-    guard: GuardRecord = record_field("call", dtype="GuardRecord")
-    exclusion: ExclusionSummary = record_field("state", dtype="ExclusionSummary")
-
-
-# Pedigree report and publication boundary.
-
-
-@dataclass(frozen=True)
-class HammingTransition:
-    """Painting's copying transition at every bin boundary of a component (science.painting.transitions): each track
-    of an ordered diplotype resets with probability reset[b] and then copies a label drawn from ``destination``.
-
-    reset: float64 [B-1], the probability that a track resets across the boundary.
-    destination: float64 [S], the destination law pi (BACKGROUND last, at the unexplained copy's mass).
-    One track's transition is keep I + 1 move^T with keep = 1 - reset and move = reset x destination; the ordered
-    diplotype's is the product of two tracks'."""
-
-    reset: np.ndarray = record_field("state", axes=("B-1",), units="probability", dtype="float64")
-    destination: np.ndarray = record_field("state", axes=("S",), units="probability", dtype="float64")
-
-    def keep(self) -> np.ndarray:
-        """float64 [B-1]: 1 - reset, one track's weight of keeping its label without a reset."""
-        return np.ascontiguousarray(1.0 - np.asarray(self.reset, dtype=np.float64))
-
-    def move(self) -> np.ndarray:
-        """float64 [B-1, S]: reset x destination, one track's probability of resetting onto each label."""
-        reset = np.asarray(self.reset, dtype=np.float64)[:, None]
-        return np.ascontiguousarray(reset * np.asarray(self.destination, dtype=np.float64)[None, :])
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
-
-
-@dataclass(frozen=True)
-class SourceLaws:
-    """Every sample's source chain as a candidate parent, class-free (science.pedigree.read_sources): the chain over
-    ordered diplotypes and the painting's read classes at its path strength, and its transmission-oriented propagation
-    (one parental homologue transmitted per bin, the selector switching with the meiotic switch probability).
-
-    pair_mass:     float64 [N, B, S (S + 1) / 2] unordered pair masses p(a, b) + p(b, a) (p(a, a) on the diagonal) of
-                   the per-bin posterior, upper-triangle order; the oriented law is their homologue-symmetric split.
-    pi:            float64 [N, B, S] transmitted-state marginal.
-    diagonal_flow, outgoing_flow, incoming_flow: float64 [N, B-1, S] transmitted state kept, left and entered across
-                   each boundary (the oriented propagation's adjacent joint law).
-    background_alt: float64 [N, M] BACKGROUND's transmitted ALT probability at each marker conditioned on the
-                   sample's own reads (its frequency where that is 0 or 1).
-    available:     bool [N] samples with at least one informative painting site; the others keep the prior chain
-                   (stationary at the destination law)."""
-
-    pair_mass: np.ndarray = record_field("state", axes=("N", "B", "F"), units="probability", dtype="float64")
-    pi: np.ndarray = record_field("state", axes=("N", "B", "S"), units="probability", dtype="float64")
-    diagonal_flow: np.ndarray = record_field("state", axes=("N", "B-1", "S"), units="probability", dtype="float64")
-    outgoing_flow: np.ndarray = record_field("state", axes=("N", "B-1", "S"), units="probability", dtype="float64")
-    incoming_flow: np.ndarray = record_field("state", axes=("N", "B-1", "S"), units="probability", dtype="float64")
-    background_alt: np.ndarray = record_field("state", axes=("N", "M"), units="probability", dtype="float64")
-    available: np.ndarray = record_field("state", axes=("N",), units="1", dtype="bool")
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
-
-
-@dataclass(frozen=True)
-class ChildReads:
-    """Every sample's read state as a child at its observed selected markers (science.pedigree.child_reads): the
-    class chain the child's configuration chains carry (science.pedigree.read_forward).
-
-    offsets:  int64 [N + 1] each sample's slots, child-major and in marker order over its observed markers (the order
-              of forward.observed_sites); a sample without read state (deep at every site) has none.
-    initial:  float64 [N, C] the class law at the component's first selected marker.
-    operator: float32 [K, R, D] the class operator into each slot from the sample's previous observed marker (from the
-              first selected marker for its first slot), composed over the selected markers between. Own-only gaps
-              hold a square matrix. With donor classes, the first R - 1 rows are own sources and the final row is
-              shared by all foreign sources. The first D - 1 columns are destination classes and the last column
-              holds same-label foreign persistence in its final row.
-    ratio:    float32 [K, 4, C] the GL-anchored read ratio R_c(g1, g2) of each class and ordered allele configuration
-              00, 01, 10, 11 (homologue 1's allele first; painting.read_factor's factor at full strength):
-              [(1 - eps) L_g kappa_c(g) + eps B] / [(1 - eps) L_g + eps B], sum_c pi(c) R_c(g) = 1."""
-
-    offsets: np.ndarray = record_field("state", axes=("N+1",), units="1", dtype="int64")
-    initial: np.ndarray = record_field("state", axes=("N", "C"), units="probability", dtype="float64")
-    operator: np.ndarray = record_field("state", axes=("K", "R", "D"), units="probability", dtype="float32")
-    ratio: np.ndarray = record_field("state", axes=("K", "4", "C"), units="1", dtype="float32")
-
-    @property
-    def n_classes(self) -> int:
-        return int(self.initial.shape[1])
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
+# Lean pedigree preparation records (schema 10) and report/publication boundary.
 
 
 @dataclass(frozen=True)
 class PreparedComponent:
-    """One painting component prepared for transmission scoring.
+    """One painting component prepared for observed-parent pedigree inference (schema 10).
 
-    component_index:   index of the painting component on its contig.
     named_alleles:     int8 [S-1, M] founder trajectory classes at the selected markers, -1 = no call.
     bin_sizes:         int64 [B] selected markers per painting bin (>= 1), markers bin-major.
-    anchored_states:   bool [S] classes called somewhere in the component (BACKGROUND last, False).
-    transition:        the painting's source transition (HammingTransition).
-    sources:           every sample's source laws as a candidate parent (SourceLaws).
-    robustness_epsilon: painting emission robustness weight (uniform genotype mixture).
     selector_switch_probability: float64 [B-1] meiotic switch probability per boundary (pedigree map); its
                        per-bin Haldane coordinates are the component's material (DESIGN_417 D1).
-    genotype_likelihoods: float64 [N, M, 3] normalised raw GLs at the selected markers.
-    observed:          bool [N, M] read depth > 0 at the selected markers.
     state_classes:     int16 [N, B, 2] painting MAP state class per sample, bin and track; -1 = unknown
-                       (abstention, BACKGROUND or unanchored trajectory). Junction-count input.
+                       (abstention, BACKGROUND or unanchored trajectory).
     selector_fallback_bp: float64 [B-1] the part of each boundary's bin-centre interval (bp) that the working map
                        measures at its fallback rate (all of it on a map-free contig, the stretches beyond a map
-                       file's knots otherwise): the material under an estimated fallback rate (DESIGN_RELEASE).
-    label_error:       float32 [N, B, 3] the label posterior's (u, v_0, v_1) per sample and bin of the released labels
-                       (science.pedigree.prepare.posterior_labels, 4.36: from the painting's stored label pair masses,
-                       the remainder as error): u the probability that the released pair of local classes is wrong,
-                       v_t that track t's label is wrong; NaN where nothing is released; the painting's label-error
-                       statistic for products without pair masses; None for fixtures without either (every allowance
-                       then sits at its floor).
-    child_reads:       every sample's read state as a child (ChildReads); None when the painting carries no read state
-                       (one read class).
-    background_frequency: float64 [M] BACKGROUND's ALT law at the selected markers, the painting's
-                       (PaintingStates.background_frequency: the cohort ALT frequency, the unexplained copy's law); None
-                       for fixtures without it (the frequency of the markers' calls).
-    panel_error_share, panel_error_edges: the painting's estimated panel-error chain of this component (its stationary
-                       share; float64 [B-1, 2] per bin edge the entry and exit probabilities, painting.fidelity_table
-                       at the edge's length in bp): a stretch over which a sample's copy is not its row's. The
-                       projection mixes it into every transmitted law (science.pedigree.projection); None for
-                       fixtures without it."""
+                       file's knots otherwise).
+    """
 
-    component_index: int = record_field("state", axes=(), units="1", dtype="int64")
     named_alleles: np.ndarray = record_field("state", axes=("S-1", "M"), units="1", dtype="int8")
     bin_sizes: np.ndarray = record_field("state", axes=("B",), units="1", dtype="int64")
-    anchored_states: np.ndarray = record_field("state", axes=("S",), units="1", dtype="bool")
-    transition: HammingTransition = record_field("state", axes=(), units="1", dtype="HammingTransition")
-    sources: SourceLaws = record_field("state", axes=(), units="1", dtype="SourceLaws")
-    robustness_epsilon: float = record_field("state", axes=(), units="1", dtype="float64")
     selector_switch_probability: np.ndarray = record_field("state", axes=("B-1",), units="1", dtype="float64")
-    genotype_likelihoods: np.ndarray = record_field("state", axes=("N", "M", "3"), units="probability", dtype="float64")
-    observed: np.ndarray = record_field("state", axes=("N", "M"), units="1", dtype="bool")
     state_classes: np.ndarray = record_field("state", axes=("N", "B", "2"), units="1", dtype="int16")
     selector_fallback_bp: np.ndarray | None = record_field(
         "state", axes=("B-1",), units="bp", dtype="float64", default=None, kw_only=True
     )
-    label_error: np.ndarray | None = record_field(
-        "state", axes=("N", "B", "3"), units="probability", dtype="float32", default=None, kw_only=True
-    )
-    child_reads: ChildReads | None = record_field(
-        "state", axes=(), units="1", dtype="ChildReads | None", default=None, kw_only=True
-    )
-    background_frequency: np.ndarray | None = record_field(
-        "state", axes=("M",), units="probability", dtype="float64", default=None, kw_only=True
-    )
-    panel_error_share: float = record_field("state", axes=(), units="probability", dtype="float64", default=0.0,
-                                            kw_only=True)
-    panel_error_edges: np.ndarray | None = record_field(
-        "state", axes=("B-1", "2"), units="probability", dtype="float64", default=None, kw_only=True
-    )
 
     @property
     def n_states(self) -> int:
-        return int(self.anchored_states.shape[0])
+        return int(self.named_alleles.shape[0]) + 1
 
     @property
     def n_bins(self) -> int:
@@ -1877,14 +1522,14 @@ class PreparedComponent:
 
 @dataclass(frozen=True)
 class PreparedChromosome:
-    """Prepared components of one contig (record ``pedigree/prepared``).
+    """Prepared components of one contig (record ``pedigree/prepared``, schema 10).
 
     component_count: painting components on the contig; ``components`` keeps only components with
     observed non-uniform evidence at a selected marker, in painting order. ``omitted_reason`` is
     "no_observed_nonuniform_component_evidence" when none remains, else None. ``configured_morgans``: the
-    configured working map (the map, or the configured rate where it applies) over [1, the contig's last
-    evidence position], fixed before any genotype is read: the contig's weight in the genome exclusion e-value
-    (DESIGN_417 D9); NaN only for supplied fixtures that request no exclusion."""
+    configured working map (the map, or the configured rate where it applies) over [0, the contig's last
+    evidence position], fixed before any genotype is read.
+    """
 
     contig: str = record_field("state", axes=(), units="1", dtype="str")
     component_count: int = record_field("state", axes=(), units="1", dtype="int64")
@@ -1899,40 +1544,7 @@ class PreparedChromosome:
     def informative_markers(self) -> int:
         return sum(component.informative_markers for component in self.components)
 
-    schema: int = schema_field(8)
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
-
-
-@dataclass(frozen=True)
-class ChromosomeScores:
-    """Composite evidence of one informative contig as its pieces of the genome's material units (record
-    ``pedigree/floored_scores``, schema 6; DESIGN_417 I1).
-
-    A piece is the run of a painting component's bins between two whole-Morgan cuts of the genome axis
-    (MaterialParameters.unit_morgans); ``offset_morgans`` is the genome coordinate of the contig's first scored bin
-    (the working Morgans of every earlier informative contig, configured order) and ``end_morgans`` the coordinate
-    after its last component. Every piece field is a sum of per-bin increments of one never-restarted chain, so
-    the stacking sums pieces into units exactly; the units (and the tail rule) never enter this record.
-    floor: float64 [N] the screen's M1 floor of each child on this contig (CompactM1.floors); the stacking spreads
-    the genome deficit of the floors over all units by bins (DESIGN_417 D7).
-    component_count, scored_component_count: painting components / prepared components.
-    junction_dyads: int64 [D, 2] (child c, parent p) dyads the decision orients: both directions of every
-        eligible edge, in row-major order (the same for every contig of a run).
-    working_morgans: the contig's configured working-map distance (its scored components' Haldane length)."""
-
-    contig: str = record_field("state", axes=(), units="1", dtype="str")
-    offset_morgans: float = record_field("state", axes=(), units="Morgans", dtype="float64")
-    end_morgans: float = record_field("state", axes=(), units="Morgans", dtype="float64")
-    informative_markers: int = record_field("state", axes=(), units="1", dtype="int64")
-    component_count: int = record_field("state", axes=(), units="1", dtype="int64")
-    scored_component_count: int = record_field("state", axes=(), units="1", dtype="int64")
-    junction_dyads: np.ndarray = record_field("state", axes=("D", "2"), units="1", dtype="int64")
-    floor: np.ndarray = record_field("state", axes=("N",), units="nats", dtype="float64")
-    working_morgans: float = record_field("report", axes=(), units="Morgans", dtype="float64")
-    pieces: BlockScores = record_field("state", dtype="BlockScores")
-    schema: int = schema_field(6)
+    schema: int = schema_field(10)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -1947,177 +1559,6 @@ class MapBlock:
     stop_bin: int = record_field("obs", dtype="int")
     working_morgans: float = record_field("report", units="Morgans", dtype="float")
     nominal_index: int = record_field("obs", dtype="int")
-
-
-@dataclass(frozen=True)
-class BlockScores:
-    """P pieces of one contig on fixed eligible E, retained R, panel T and dyad D axes.
-
-    one_raw holds the retained pairs' M1 per piece; every other eligible edge takes the child's floor at
-    stacking. Exposure and bin-total fields (edge_matched, edge_exposed, pair_explained, pair_exposed,
-    callable_bins, total_bins) accumulate trapezoidal Morgan-weighted nominal painting bins (half-edge endpoints
-    conserving L / nominal_morgans, with genome-wide zero-span uniform fallback). No exposed-Morgan field exists;
-    the decision credits exactly one unit per unit.
-    """
-    descriptors: tuple[MapBlock, ...] = record_field("obs", dtype="tuple[MapBlock, ...]")
-    retained_pairs: np.ndarray = record_field("state", axes=("R", "2"), dtype="int64")
-    one_raw: np.ndarray = record_field("evidence", axes=("P", "R"), units="nats", dtype="float64")
-    zero: np.ndarray = record_field("evidence", axes=("P", "N"), units="nats", dtype="float64")
-    two: np.ndarray = record_field("evidence", axes=("P", "T"), units="nats", dtype="float64")
-    edge_matched: np.ndarray = record_field("evidence", axes=("P", "E"), units="painting bins", dtype="float64")
-    edge_exposed: np.ndarray = record_field("evidence", axes=("P", "E"), units="painting bins", dtype="float64")
-    pair_explained: np.ndarray = record_field("evidence", axes=("P", "T"), units="painting bins", dtype="float64")
-    pair_exposed: np.ndarray = record_field("evidence", axes=("P", "T"), units="painting bins", dtype="float64")
-    total_bins: np.ndarray = record_field("obs", axes=("P",), units="painting bins", dtype="float64")
-    informative_markers: np.ndarray = record_field("obs", axes=("P",), dtype="int64")
-    junctions: np.ndarray = record_field("evidence", axes=("P", "N"), units="painting bins", dtype="float64")
-    callable_bins: np.ndarray = record_field("evidence", axes=("P", "N"), units="painting bins", dtype="float64")
-    transmission_log_likelihood: np.ndarray = record_field("evidence", axes=("P", "D"), units="nats", dtype="float64")
-    # 4.35 (GenomeScores documents them): the transmission blocks on the mismatch grid and the pair counts of the
-    # run's label allowances; transmission_log_likelihood is the grid's slice at the declared value.
-    transmission_grid: np.ndarray | None = record_field(
-        "evidence", axes=("P", "D", "G"), units="nats", dtype="float64", default=None, kw_only=True)
-    pair_incompatible: np.ndarray | None = record_field(
-        "evidence", axes=("P", "D"), units="painting bins", dtype="float64", default=None, kw_only=True)
-    pair_chance_exposure: np.ndarray | None = record_field(
-        "evidence", axes=("P", "D"), units="painting bins", dtype="float64", default=None, kw_only=True)
-    pair_bins: np.ndarray | None = record_field(
-        "evidence", axes=("P", "D"), units="painting bins", dtype="float64", default=None, kw_only=True)
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
-
-
-@dataclass(frozen=True)
-class CompactM1:
-    """Fixed genome-profile retained scores and the counted default floor.
-
-    Rows are child-major; parents ascend within child. values/ chromosome_reference
-    only gather the already-floored evidence and never apply the genome profile twice.
-    """
-
-    indptr: np.ndarray = record_field("state", axes=("N+1",), dtype="int64")
-    parents: np.ndarray = record_field("state", axes=("R",), dtype="int64")
-    raw: np.ndarray = record_field("state", axes=("C", "R"), units="nats", dtype="float64")
-    best: np.ndarray = record_field("state", axes=("N",), units="nats", dtype="float64")
-    cutoff: np.ndarray = record_field("state", axes=("N",), units="nats", dtype="float64")
-    chromosome_best: np.ndarray = record_field("state", axes=("C", "N"), units="nats", dtype="float64")
-    floors: np.ndarray = record_field("state", axes=("C", "N"), units="nats", dtype="float64")
-    markers: np.ndarray = record_field("obs", axes=("C",), dtype="float64")
-    eligible_counts: np.ndarray = record_field("state", axes=("N",), dtype="int64")
-
-    @property
-    def n_samples(self) -> int:
-        return len(self.indptr) - 1
-
-    @property
-    def n_contigs(self) -> int:
-        return len(self.markers)
-
-    @property
-    def nbytes(self) -> int:
-        return sum(x.nbytes for x in vars(self).values())
-
-    def retained(self, child: int) -> np.ndarray:
-        return self.parents[self.indptr[child] : self.indptr[child + 1]]
-
-    def values(self, child: int, parents: np.ndarray) -> np.ndarray:
-        """C x requested identities. Caller supplies legitimate eligible parents."""
-        parents = np.asarray(parents, dtype=np.int64)
-        first, stop = self.indptr[child : child + 2]
-        retained = self.parents[first:stop]
-        output = np.broadcast_to(self.floors[:, child, None], (self.n_contigs, len(parents))).copy()
-        where = np.searchsorted(retained, parents)
-        possible = np.flatnonzero(where < len(retained))
-        hits = possible[retained[where[possible]] == parents[possible]]
-        output[:, hits] = self.raw[:, first + where[hits]]
-        return output
-
-    def chromosome_reference(self, chromosome: int, eligibility: ParentEligibility) -> np.ndarray:
-        """One dense chromosome's score and exposure arrays."""
-        output = np.full((self.n_samples, self.n_samples), -np.inf)
-        for child in np.flatnonzero(eligibility.children):
-            parents = np.flatnonzero(eligibility.parents[child])
-            output[child, parents] = self.floors[chromosome, child]
-            first, stop = self.indptr[child : child + 2]
-            output[child, self.parents[first:stop]] = self.raw[chromosome, first:stop]
-        return output
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
-
-
-@dataclass(frozen=True)
-class ScreenBatchCounts:
-    """PS12 query counts of a child batch; scientific work receipts, not timings."""
-
-    global_queries: int = record_field("state", dtype="int64")
-    local_max_queries: int = record_field("state", dtype="int64")
-    rounds: int = record_field("state", dtype="int64")
-    seed_queries: int = record_field("state", dtype="int64")
-    B_frontier_queries: int = record_field("state", dtype="int64")
-    floor_frontier_queries: int = record_field("state", dtype="int64")
-    nonfinite_upper_pairs: int = record_field("state", dtype="int64")
-    eligible_chromosome_pairs: int = record_field("state", dtype="int64")
-    queried_chromosome_pairs: int = record_field("state", dtype="int64")
-    retained_pairs: int = record_field("state", dtype="int64")
-
-
-@dataclass(frozen=True)
-class ScreenPhase:
-    """One contig's execution phase, separate from selection counts and identity."""
-
-    contig: str = record_field("diagnostic", dtype="str")
-    phase: str = record_field("diagnostic", dtype="str")
-    wall_seconds: float = record_field("diagnostic", units="s", dtype="float64")
-    cpu_seconds: float = record_field("diagnostic", units="s", dtype="float64")
-    state_bytes: int = record_field("diagnostic", units="bytes", dtype="int64")
-    retained: bool = record_field("diagnostic", dtype="bool")
-
-
-@dataclass(frozen=True)
-class ScreenWork:
-    """Ordered PS12 batch receipts and separate operational phase measurements."""
-
-    batches: tuple[ScreenBatchCounts, ...] = record_field("state", dtype="tuple[ScreenBatchCounts, ...]")
-    phases: tuple[ScreenPhase, ...] = record_field("diagnostic", dtype="tuple[ScreenPhase, ...]", default=())
-
-
-@dataclass(frozen=True)
-class ScreenRecord:
-    """Genome M1 profile with raw M0 and explicit scientific/operational work (PS12)."""
-
-    contigs: tuple[str, ...] = record_field("obs", dtype="tuple[str, ...]")
-    compact: CompactM1 = record_field("state", dtype="CompactM1")
-    zero: np.ndarray = record_field("state", axes=("C", "N"), units="nats", dtype="float64")
-    work: ScreenWork = record_field("state", dtype="ScreenWork")
-    schema: int = schema_field(1)
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
-
-
-@dataclass(frozen=True)
-class PairBounds:
-    """Upward-rounded pair bounds in canonical child/retained-pair order (PS14)."""
-
-    contig: str = record_field("obs", dtype="str")
-    bounds: np.ndarray = record_field("state", axes=("P",), units="nats", dtype="float32")
-    schema: int = schema_field(1)
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
-
-
-@dataclass(frozen=True)
-class RelativeRequest:
-    """Sorted child-parent pairs and their baseline pre-guard report-view memberships."""
-
-    pairs: np.ndarray = record_field("report", axes=("Q", "2"), dtype="int64")
-    views: tuple[tuple[str, ...], ...] = record_field("report", dtype="tuple[tuple[str, ...], ...]")
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
 
 
 @dataclass(frozen=True)

@@ -174,10 +174,26 @@ def posterior_carriers(painting, evidence, emission_cohort) -> list[tuple[np.nda
     docstring). ``evidence``: the contig's evidence (its founder view's likelihoods and the observation flags);
     ``emission_cohort``: the redraw law of the painting's emissions (the calibration's reference law)."""
     from ...contracts.likelihoods import gather_likelihoods
-    from .weights import carrier_labels, carrier_masses
+    from ...contracts.observations import gather_observed
+    from . import weights as _weights
+    from .parameters import WEIGHT_BLOCK_BYTES
+    from .weights import (
+        _carrier_bin_masses,
+        _divisors,
+        _frozen,
+        carrier_labels,
+        carrier_pairs,
+        held_out_masses,
+        painting_mixed,
+    )
 
     founder = evidence.founder_view()
-    observed = _dense_observed(evidence)
+    native_weights = (
+        getattr(_weights.carrier_masses, "__module__", None) == _weights.__name__
+        and getattr(_weights.carrier_masses, "__name__", None) == "carrier_masses"
+    )
+    use_fast_path = native_weights and hasattr(painting, "parameters")
+    gl_route = (painting.parameters.read_classes == 1) if use_fast_path else True
     out = []
     for component in painting.components:
         selected = np.asarray(component.states.site_indices, dtype=np.int64)
@@ -190,10 +206,66 @@ def posterior_carriers(painting, evidence, emission_cohort) -> list[tuple[np.nda
             out.append((columns, empty, empty.copy(), np.empty((n_samples, 0))))
             continue
         labels = np.asarray(carrier_labels(component, np.asarray(component.states.positions)), dtype=np.int64)
-        raw = gather_likelihoods(founder.likelihoods, sites)
-        weight = carrier_masses(painting, component, panel, raw, observed[:, sites], sites, emission_cohort)
-        weight = np.ascontiguousarray(weight[:, selected, 0])
-        del raw
+        if not use_fast_path:
+            raw = gather_likelihoods(founder.likelihoods, sites)
+            obs = gather_observed(evidence.observed, sites)
+            weight = _weights.carrier_masses(painting, component, panel, raw, obs, sites, emission_cohort)
+            weight = np.ascontiguousarray(weight[:, selected, 0])
+            del raw, obs
+            both = (labels[:, 0] >= 0) & (labels[:, 1] >= 0)
+            out.append((columns, np.where(both, labels[:, 0], -1), np.where(both, labels[:, 1], -1),
+                        np.where(both, weight, 0.0)))
+            continue
+        bins = component.bins
+        n_sel = len(selected)
+        if bins.n_bins == 0:
+            weight = np.ones((n_samples, n_sel), dtype=np.float64)
+        else:
+            if component.pair_masses is None or component.pair_states is None:
+                raise InvariantError("the refit's posterior carrier masses need the painting's pair masses")
+            carriers = carrier_pairs(component)
+            weight = np.ones((n_samples, n_sel), dtype=np.float64)
+            if not gl_route:
+                # Read-state route uses full-data bin pair masses directly and never materialises raw GLs.
+                positions = np.asarray(component.states.positions, dtype=np.int64)
+                site_bin = np.searchsorted(bins.edges, positions, side="right") - 1
+                inside = np.flatnonzero((site_bin >= 0) & (site_bin < bins.n_bins))
+                inside_bin = site_bin[inside]
+                per_sample = 24 * max(1, bins.n_bins)
+                block = max(1, int(WEIGHT_BLOCK_BYTES // per_sample))
+                for start in range(0, n_samples, block):
+                    stop = min(n_samples, start + block)
+                    full = _carrier_bin_masses(
+                        _frozen(component.pair_states[start:stop], np.uint8),
+                        _frozen(component.pair_masses[start:stop], np.float32),
+                        _frozen(carriers[start:stop], np.int64),
+                    )
+                    weight[start:stop, inside] = full[:, inside_bin, 0]
+                    del full
+            else:
+                # GL route gathers only the selected columns per sample block to bound peak RAM.
+                local_sel = np.arange(n_sel, dtype=np.int64)
+                starts = np.asarray(bins.starts, dtype=np.int64)
+                per_sample = 90 * max(1, n_sel) + 24 * max(1, bins.n_bins)
+                block = max(1, int(WEIGHT_BLOCK_BYTES // per_sample))
+                for start in range(0, n_samples, block):
+                    stop = min(n_samples, start + block)
+                    raw_sel = gather_likelihoods(founder.likelihoods, columns, slice(start, stop))
+                    obs_sel = gather_observed(evidence.observed, columns, slice(start, stop))
+                    laws = gather_laws(emission_cohort, columns, slice(start, stop))
+                    mixed, counts = painting_mixed(
+                        raw_sel, local_sel, laws, obs_sel,
+                        painting.robustness_epsilon, painting.allele_misread, starts,
+                    )
+                    del raw_sel, laws
+                    held = held_out_masses(
+                        component, component.pair_states[start:stop], component.pair_masses[start:stop],
+                        mixed, obs_sel, carriers[start:stop],
+                        emission_log_floor=painting.parameters.emission_log_floor,
+                        divisor=_divisors(counts, component.transitions.site_correlation, bins.window_index),
+                    )
+                    weight[start:stop, :] = held[:, :, 0]
+                    del mixed, counts, obs_sel, held
         both = (labels[:, 0] >= 0) & (labels[:, 1] >= 0)
         out.append((columns, np.where(both, labels[:, 0], -1), np.where(both, labels[:, 1], -1),
                     np.where(both, weight, 0.0)))
@@ -332,9 +404,63 @@ def _count_profiles(counts, laws, scored, weight, first, second, start, alternat
                     converted[c, i, g] = math.exp(lc[i, g] - top)
             for i in range(2 * g_bal):
                 shifted[c, i] = math.exp(lb[i] - top)
-        table = np.empty((cells, 3))
+        # Build the site's compact active unordered carrier-pair table and per-row CSR adjacency ONCE
+        # across all 34 models (B-203): inner Gauss-Seidel sweeps run in O(sweeps * E) instead of O(sweeps * K * N).
+        max_act = min(cells, n_rows * (n_rows + 1) // 2)
+        pair_map = np.full(n_rows * n_rows, -1, dtype=np.int64)
+        cell_pid = np.empty(cells, dtype=np.int64)
+        pair_a = np.empty(max_act, dtype=np.int64)
+        pair_b = np.empty(max_act, dtype=np.int64)
+        row_deg = np.zeros(n_rows, dtype=np.int64)
+        n_act = np.int64(0)
+        for c in range(cells):
+            n = index[c]
+            a = first[n, s]
+            b = second[n, s]
+            lo_r = a if a <= b else b
+            hi_r = b if a <= b else a
+            key = lo_r * n_rows + hi_r
+            pid = pair_map[key]
+            if pid < 0:
+                pid = n_act
+                pair_map[key] = pid
+                pair_a[pid] = lo_r
+                pair_b[pid] = hi_r
+                row_deg[lo_r] += 1
+                if hi_r != lo_r:
+                    row_deg[hi_r] += 1
+                n_act += 1
+            cell_pid[c] = pid
+        row_off = np.empty(n_rows + 1, dtype=np.int64)
+        cursor = np.empty(n_rows, dtype=np.int64)
+        row_off[0] = 0
+        for r in range(n_rows):
+            row_off[r + 1] = row_off[r] + row_deg[r]
+            cursor[r] = row_off[r]
+        total_adj = row_off[n_rows]
+        adj_pid = np.empty(total_adj, dtype=np.int64)
+        adj_other = np.empty(total_adj, dtype=np.int64)
+        for pid in range(n_act):
+            a = pair_a[pid]
+            b = pair_b[pid]
+            pos = cursor[a]
+            adj_pid[pos] = pid
+            adj_other[pos] = b
+            cursor[a] = pos + 1
+            if b != a:
+                pos = cursor[b]
+                adj_pid[pos] = pid
+                adj_other[pos] = a
+                cursor[b] = pos + 1
+
+        table = np.empty((cells, 3), dtype=np.float64)
+        pair_ll = np.empty((n_act, 3), dtype=np.float64)
         alleles = np.empty(n_rows, dtype=np.int64)
         for t in range(models):
+            for pid in range(n_act):
+                pair_ll[pid, 0] = 0.0
+                pair_ll[pid, 1] = 0.0
+                pair_ll[pid, 2] = 0.0
             for c in range(cells):
                 n = index[c]
                 q0 = laws[n, s, 0]
@@ -362,9 +488,17 @@ def _count_profiles(counts, laws, scored, weight, first, second, start, alternat
                 # a carrier of mass w: its law with w, a cohort draw of the same class law with 1 - w (w = 1: the law)
                 w = weight[n, s]
                 other = (1.0 - w) * drawn
-                table[c, 0] = scale[c] + math.log(max(w * (keep * y0 + redraw) + other, MISS_LOG_FLOOR))
-                table[c, 1] = scale[c] + math.log(max(w * (keep * y1 + redraw) + other, MISS_LOG_FLOOR))
-                table[c, 2] = scale[c] + math.log(max(w * (keep * y2 + redraw) + other, MISS_LOG_FLOOR))
+                sc = scale[c]
+                v0 = sc + math.log(max(w * (keep * y0 + redraw) + other, MISS_LOG_FLOOR))
+                v1 = sc + math.log(max(w * (keep * y1 + redraw) + other, MISS_LOG_FLOOR))
+                v2 = sc + math.log(max(w * (keep * y2 + redraw) + other, MISS_LOG_FLOOR))
+                table[c, 0] = v0
+                table[c, 1] = v1
+                table[c, 2] = v2
+                pid = cell_pid[c]
+                pair_ll[pid, 0] += v0
+                pair_ll[pid, 1] += v1
+                pair_ll[pid, 2] += v2
             best_total = -np.inf
             for attempt in range(2 if balanced[s] else 1):
                 for r in range(n_rows):
@@ -372,21 +506,25 @@ def _count_profiles(counts, laws, scored, weight, first, second, start, alternat
                 for _ in range(sweeps):
                     changed = False
                     for row in range(n_rows):
+                        lo = row_off[row]
+                        hi = row_off[row + 1]
+                        if lo == hi:
+                            continue
+                        ar = alleles[row]
+                        flip = 1 - 2 * ar                    # +1 REF -> ALT, -1 ALT -> REF
                         delta = 0.0
-                        involved = False
-                        for c in range(cells):
-                            n = index[c]
-                            a = first[n, s]
-                            b = second[n, s]
-                            if a != row and b != row:
-                                continue
-                            involved = True
-                            old = alleles[a] + alleles[b]
-                            flip = 1 - 2 * alleles[row]          # +1 REF -> ALT, -1 ALT -> REF
-                            new = old + flip * ((a == row) + (b == row))
-                            delta += table[c, new] - table[c, old]
-                        if involved and delta > 0.0:              # strictly better: the ascent cannot cycle
-                            alleles[row] = 1 - alleles[row]
+                        for idx in range(lo, hi):
+                            pid = adj_pid[idx]
+                            other_r = adj_other[idx]
+                            if other_r == row:
+                                old = 2 * ar
+                                new = 2 - old
+                            else:
+                                old = ar + alleles[other_r]
+                                new = old + flip
+                            delta += pair_ll[pid, new] - pair_ll[pid, old]
+                        if delta > 0.0:                      # strictly better: the ascent cannot cycle
+                            alleles[row] = 1 - ar
                             changed = True
                     if not changed:
                         break
@@ -414,18 +552,50 @@ def _count_profiles(counts, laws, scored, weight, first, second, start, alternat
                 ref_deficit[s, t - 1 - 2 * g_loss - 2 * g_conv - g_mis - g_bal] = total
 
 
-def _dense_counts(evidence) -> np.ndarray:
-    counts = evidence.counts
-    if counts is None:
-        raise ValueError("the site allele-loss profile requires the evidence's read counts")
-    counts = counts if isinstance(counts, np.ndarray) else counts.materialise()
-    return np.ascontiguousarray(counts, dtype=np.int32)
+def _max_count_depth(counts, cap: int) -> int:
+    """Upper bound on per-cell read depth capped at ``cap``, without materialising a full [N, L, 2] or [N, L] array."""
+    from ...contracts.observations import PairArray
 
-
-def _dense_observed(evidence) -> np.ndarray:
-    observed = evidence.observed
-    observed = observed if isinstance(observed, np.ndarray) else observed.materialise()
-    return np.asarray(observed, dtype=np.bool_)
+    if isinstance(counts, PairArray):
+        max_d = 0
+        pairs = counts.source.pairs
+        if isinstance(pairs, np.ndarray) and pairs.size:
+            max_d = int((pairs[:, 0].astype(np.int64) + pairs[:, 1].astype(np.int64)).max(initial=0))
+            if max_d >= cap:
+                return cap
+            dense = counts.dense
+            if isinstance(dense, np.ndarray) and dense.size:
+                n_sites = dense.shape[1]
+                for left in range(0, n_sites, 65536):
+                    block = dense[:, left : min(n_sites, left + 65536)]
+                    val = int((block[..., 0].astype(np.int64) + block[..., 1].astype(np.int64)).max(initial=0))
+                    if val > max_d:
+                        max_d = val
+                        if max_d >= cap:
+                            return cap
+            return min(cap, max_d)
+        n_sites = counts.shape[1]
+        step = max(1, min(65536, (1 << 22) // max(1, counts.shape[0])))
+        for left in range(0, n_sites, step):
+            block = counts.gather(slice(None), np.arange(left, min(n_sites, left + step), dtype=np.int64))
+            val = int((block[..., 0].astype(np.int64) + block[..., 1].astype(np.int64)).max(initial=0))
+            if val > max_d:
+                max_d = val
+                if max_d >= cap:
+                    return cap
+        return min(cap, max_d)
+    arr = np.asarray(counts)
+    n_sites = arr.shape[1]
+    max_d = 0
+    step = max(1, min(65536, (1 << 22) // max(1, arr.shape[0])))
+    for left in range(0, n_sites, step):
+        block = arr[:, left : min(n_sites, left + step)]
+        val = int((block[..., 0].astype(np.int64) + block[..., 1].astype(np.int64)).max(initial=0))
+        if val > max_d:
+            max_d = val
+            if max_d >= cap:
+                return cap
+    return min(cap, max_d)
 
 
 class CountLaw:
@@ -433,8 +603,10 @@ class CountLaw:
     for site_profiles."""
 
     def __init__(self, painting, evidence, error, heterozygote, inverse, epsilon, misread):
-        self.counts = _dense_counts(evidence)
-        self.observed = _dense_observed(evidence.founder_view())
+        if evidence.counts is None:
+            raise ValueError("the site allele-loss profile requires the evidence's read counts")
+        self.counts = evidence.counts
+        self.observed = evidence.founder_view().observed
         self.cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
         self.grids = [np.ascontiguousarray(g, dtype=np.float64)
                       for g in (MISS_RATE_GRID, MISS_CONVERSION_GRID, MISS_MISFIT_GRID, MISS_BALANCE_GRID)]
@@ -451,16 +623,22 @@ class CountLaw:
                           + [(h * (1.0 - c))[None, :] for c in conversion_grid]
                           + [np.full((1, len(h)), b) for b in balance_grid]
                           + [np.full((1, len(h)), 1.0 - b) for b in balance_grid])
-        depth = int(min(MISS_COUNT_TABLE_DEPTH, int(self.counts.sum(axis=2).max(initial=0))))
+        depth = _max_count_depth(self.counts, MISS_COUNT_TABLE_DEPTH)
         self.tables = np.empty((means.shape[0], means.shape[1], 3, depth + 1))
         _het_tables(np.ascontiguousarray(means), self.inverse, self.tables)
 
     def readable(self, tile):
         """(bool[N, T] the tile's observed cells with reads, int32[N, T, 2] its counts, float64[N, T, 2] its latent
         cohort laws) at the evidence columns ``tile``."""
-        tile_counts = np.ascontiguousarray(self.counts[:, tile])
+        from ...contracts.observations import gather_observed
+
+        if isinstance(self.counts, np.ndarray):
+            tile_counts = np.ascontiguousarray(self.counts[:, tile], dtype=np.int32)
+        else:
+            tile_counts = np.ascontiguousarray(self.counts.gather(slice(None), tile), dtype=np.int32)
+        obs = gather_observed(self.observed, tile)
         laws = np.ascontiguousarray(gather_laws(self.cohort, tile), dtype=np.float64)
-        return self.observed[:, tile] & (tile_counts.sum(axis=2) > 0), tile_counts, laws
+        return obs & ((tile_counts[..., 0] + tile_counts[..., 1]) > 0), tile_counts, laws
 
 
 def _start_alleles(released: np.ndarray, laws: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -705,8 +883,8 @@ def _shares(table: np.ndarray, groups: np.ndarray | None = None) -> tuple[np.nda
             x = accepted
             log_l, gradient, curvature = sums(x)
             steps += 1
-        # the barrier's duality gap G mu down to the shifted objective's and Hessian's floating-point resolution
-        scale_bound = max(1.0, abs(log_l), float(np.max(np.diag(curvature))))
+        # the barrier's duality gap G mu down to the shifted objective's floating-point resolution
+        scale_bound = max(1.0, abs(log_l))
         if steps >= MISS_SHARE_ITERATIONS or n * mu <= eps * scale_bound:
             break
         mu /= 10.0

@@ -108,10 +108,33 @@ _CACHE: dict[tuple, dict] = {}
 
 
 def identities(store, manifest) -> dict:
-    """_identities, cached per process (the analysed contigs' evidence bindings of a run root are immutable)."""
+    """_identities, cached per process (keyed by store root, namespace location, contig payload bindings and manifest)."""
+    import os
     from ...core.digest import json_digest, jsonable
+    from ...store.identity import pin_generation
+    from ...store.protocol import bound_payload_identity
 
-    cache_key = (store.root, json_digest(jsonable(dict(manifest))))
+    contigs = tuple(AnalysisContigs.from_manifest(manifest).included)
+    payloads = tuple(bound_payload_identity(store.contig(c)) for c in contigs)
+    location = getattr(store, "location", None)
+    location_key = (
+        None
+        if location is None
+        else (
+            os.path.realpath(str(location.root)),
+            location.namespace,
+            tuple(location.keys),
+            tuple(location.prefixes),
+            json_digest(jsonable(dict(location.manifest_fields))),
+        )
+    )
+    cache_key = (
+        os.path.realpath(str(store.root)),
+        location_key,
+        payloads,
+        json_digest(jsonable(dict(manifest))),
+        pin_generation(),
+    )
     found = _CACHE.get(cache_key)
     if found is None:
         found = _CACHE[cache_key] = _identities(store, manifest)

@@ -522,6 +522,12 @@ class SimulationConfig:
             raise SettingsError("seed must be an integer or None (random)")
         if not math.isfinite(self.generating_rate_cm_per_mb) or self.generating_rate_cm_per_mb < 0:
             raise SettingsError("generating_rate_cm_per_mb must be finite and nonnegative")
+        if (
+            isinstance(self.mutation_rate_per_bp, bool)
+            or not math.isfinite(self.mutation_rate_per_bp)
+            or not 0.0 <= self.mutation_rate_per_bp <= 1.0
+        ):
+            raise SettingsError("mutation_rate_per_bp must be finite and in [0, 1]")
         if self.genome_contigs and self.genome_contigs != self.contigs:
             raise SettingsError("simulation.genome.contigs and input.contigs must have the same order")
         if (

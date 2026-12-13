@@ -25,6 +25,7 @@ Method: docs/methods/pedigree.md#map-scale.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
@@ -48,8 +49,6 @@ __all__ = ["ComponentInput", "Families", "Frames", "component_input", "families_
 
 # painting.TrackStatus values (contracts.painting).
 _NAMED, _POOLED, _LOCAL = 2, 3, 6
-# The four full-sib configurations of the 25 track-symbol pairs (5 s1 + s2: s1 = h0, s2 = 2 + h1), then misfit.
-FULL_SIB_COLUMNS = (2, 3, 7, 8, 25)
 
 
 @dataclass(frozen=True)
@@ -150,18 +149,23 @@ def component_input(contig: int, centers, local_keys, eligible, classes, status,
     table = np.array(local_keys, dtype=np.int32, order="C")
     B = status.shape[2]
     b_idx = np.broadcast_to(np.arange(B)[None, None, :], status.shape)
-    looked = table[b_idx, np.clip(classes, 0, table.shape[1] - 1)]
+    valid_class = (classes >= 0) & (classes < table.shape[1])
+    if table.shape[1] > 0:
+        looked = table[b_idx, np.clip(classes, 0, table.shape[1] - 1)]
+    else:
+        looked = np.full(status.shape, -1, np.int32)
     stage1 = (status == _NAMED) | (status == _POOLED)
+    stage1_valid = stage1 & valid_class & (classes < n_classes)
     # firm classes and their keys (sib frames)
-    firm = stage1 & (classes >= 0) & (classes < n_classes) & eligible[:, None, None] & (looked < n_classes)
+    firm = stage1_valid & eligible[:, None, None] & (looked >= 0) & (looked < n_classes)
     cls = np.where(firm, classes, -1).astype(np.int32)
     key = np.where(firm, looked, -1).astype(np.int32)
     # bin-local keys of every track (pair observations): firm, or the local-allele equivalence key
     keys = np.full(status.shape, -1, np.int32)
-    keys[stage1] = looked[stage1]
-    loc = status == _LOCAL
+    keys[stage1_valid] = looked[stage1_valid]
+    loc = (status == _LOCAL) & (classes >= 0)
     keys[loc] = classes[loc]
-    keys[keys >= n_classes] = -1
+    keys[(keys < 0) | (keys >= n_classes)] = -1
     keys[~eligible] = -1
     cand1, cand2 = switch_candidates(status, classes, table, int(n_classes), eligible)
     if packed is not None:
@@ -240,6 +244,8 @@ def argmax_refined(table: np.ndarray, grid: np.ndarray) -> tuple[float, int, boo
     the parabola through its log-r neighbours at the best nuisance (none at an edge or for a non-concave triple)."""
     t2 = table.reshape(table.shape[0], -1)
     safe = np.where(np.isnan(t2), -np.inf, t2) if np.isnan(t2).any() else t2
+    if not np.any(np.isfinite(safe)):
+        return math.nan, 0, True
     ri, ni = np.unravel_index(int(np.argmax(safe)), t2.shape)
     if ri == 0 or ri == len(grid) - 1:
         return float(grid[ri]), int(ni), True

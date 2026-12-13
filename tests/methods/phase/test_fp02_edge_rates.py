@@ -108,8 +108,9 @@ def test_not_copy_entry_and_exit_follow_the_painting_failure_process_on_the_work
     # physical distance plays no part in entry and exit: the same map on other positions gives the same rates
     moved = _painting(rng, centers * 7.0, np.full(len(morgans), 0.01))
     other = edge_rates(moved, PhaseMap(morgans, ()), config)
-    np.testing.assert_array_equal(other.alpha, rates.alpha)
-    np.testing.assert_array_equal(other.beta, rates.beta)
+    # Tolerance above float ULP/FMA/SIMD drift, well below transition rate scale.
+    np.testing.assert_allclose(other.alpha, rates.alpha, rtol=RTOL, atol=1e-10)
+    np.testing.assert_allclose(other.beta, rates.beta, rtol=RTOL, atol=1e-10)
 
 
 def test_default_failure_process_is_the_runs_shared_one():

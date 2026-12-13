@@ -130,10 +130,12 @@ haplotypes reconstruct CONFIG --contig chr3 --cores 76 --memory-limit 240G
 Additional invocations may join later. Each recreates the graph from checked
 publications and computes unclaimed units: discovery and selection blocks,
 selection context refits, founder-completion ranges and their final gather,
-assembly batches, refinement components, painting and the founder-refit histogram. A small
-founder completion is one whole-product unit. Painting and refit histograms are whole-contig
-units. Each process finishes when the reconstruction cut is complete: the final
-assembly before calibration, or painting and the refit histogram afterwards
+assembly batches, refinement components, painting, the site allele-loss profile
+and per-contig contamination statistics. A small founder completion is one
+whole-product unit. Painting, the site allele-loss profile and contamination
+statistics are whole-contig units. Each process finishes when the
+reconstruction cut is complete: the final assembly before calibration, or
+painting, the site allele-loss profile and contamination statistics afterwards
 (see [workflow mode](workflow.md)).
 Genome-wide stages keep their ordinary workflow; this command launches no nodes.
 
@@ -151,8 +153,8 @@ every 30 seconds. It resumes published records as on an ordinary restart. There
 is no idle timeout; long units can finish. Cold kernel warm-up can take minutes
 and occurs independently for every invocation.
 
-Use a shared filesystem with coherent cross-node POSIX flock (RDS Lustre is
-mounted with flock). A holder's death releases its claim; workers also watch their
+Use a shared filesystem with coherent cross-node POSIX flock (for example, a
+cluster parallel filesystem mounted with flock enabled). A holder's death releases its claim; workers also watch their
 coordinator's death and exit, so survivors can recompute unpublished work. Never
 remove claim files to steal live work. Node-loss recovery depends on filesystem
 lock reclamation. A live process blocked in filesystem I/O can still hold a lock;

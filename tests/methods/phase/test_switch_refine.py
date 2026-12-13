@@ -48,12 +48,20 @@ from haplotype_reconstruction.science.phase.switch_refine import (
     CalibrationReference,
     ParentHomologues,
     SwitchRefineContext,
+    _EMPTY_F2,
+    _EMPTY_F2_W,
+    _EMPTY_F3_W,
+    _EMPTY_F4_W,
+    _EMPTY_I1_W,
+    _EMPTY_I32_2_RO,
+    _EMPTY_I32_RO,
     _boundary_step_log_dense,
-    _run_zone_fb_em,
+    _extract_zone_child_factors,
     _site_zone_fb_dense,
+    _site_zone_fb_gauge_onthefly,
     _site_zone_fb_onthefly,
-    _zone_sector_boundaries,
-    align_parent_homologues,
+    _unlinked_parent_bin_marginals,
+    _zone_gauge_boundaries,
     component_site_morgans,
     contract_bin_b1,
     contract_site_zone_bin_const,
@@ -450,7 +458,8 @@ def test_k30_sparse_b1_contraction_scaling_and_memory():
     # Row sums preserve unit probability mass across all 1000 bins (tolerance well above float64 reduction drift).
     assert_allclose(out.sum(axis=(1, 2)), np.ones(B), rtol=1e-9, atol=1e-10)
     # Verify compact ParentHomologues size is O(B * S), NOT O(B * S^2)
-    h0, h1 = align_parent_homologues(out, np.zeros(B, dtype=np.int64), np.ones(B, dtype=np.int64))
+    h0 = np.ascontiguousarray(out.sum(axis=2), dtype=np.float64)
+    h1 = np.ascontiguousarray(out.sum(axis=1), dtype=np.float64)
     assert h0.nbytes + h1.nbytes == 2 * B * S * 8
 
 
@@ -654,18 +663,28 @@ def test_g2_exact_gauge_coupling_matches_forward_backward_for_g0_and_f1():
         bin_centers=site_pos.astype(np.float64),
     )
     ldest_g0 = np.ascontiguousarray(model_g0.ldest, dtype=np.float64)
-    sectors_g0 = _zone_sector_boundaries(
+    init_g0, end_g0 = _zone_gauge_boundaries(
         1, 1, 1, 2, B, 3, alpha_g0, beta_g0, tables_g0.emissions, tables_g0.gauge_transition,
         tables_g0.labels0, tables_g0.labels1, 0, 0, S, refine_g0,
         float(model_g0.config.failure_rate), float(model_g0.config.failure_length), ldest_g0,
     )
-    # Right boundary message for g_L = 0 MUST be asymmetric (favouring (0, 1) over (1, 0), zero gauge-teleport!).
-    assert sectors_g0[0][1][0, 1] > sectors_g0[0][1][1, 0] + 1.0
-    post_z0 = _run_zone_fb_em(
-        np.zeros((1, S, S), dtype=np.float64), sectors_g0,
-        np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64),
-        0, 0, float(model_g0.config.failure_rate), float(model_g0.config.failure_length), ldest_g0,
+    # Right boundary message for g = 0 MUST be asymmetric (favouring (0, 1) over (1, 0), zero gauge-teleport!).
+    assert end_g0[0, 1, 0] > end_g0[1, 0, 0] + 1.0
+    child_g0, sb_g0, tg_g0 = _extract_zone_child_factors(
+        model_g0, 0, tables_g0, 1, 1, 1, 2, np.arange(B, dtype=np.int64), refine_g0.bin_first, refine_g0.bin_last, None
     )
+    post_g0_loso, _ = _site_zone_fb_gauge_onthefly(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        np.zeros((S, 1), dtype=np.int8), np.zeros((S, 1), dtype=np.float64),
+        np.full((2, 1), -1, dtype=np.int64), np.zeros((2, 1), dtype=np.float64),
+        np.ones((1, 3), dtype=np.float32), np.full((1, 3), 1.0 / 3.0, dtype=np.float64),
+        np.ones(1, dtype=np.float64), 0.0, 0.0,
+        init_g0, end_g0, np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64),
+        float(model_g0.config.failure_rate), float(model_g0.config.failure_length), ldest_g0,
+        child_g0, sb_g0, tg_g0,
+        _EMPTY_I32_RO, _EMPTY_F2, _EMPTY_I32_2_RO, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0,
+    )
+    post_z0 = post_g0_loso.sum(axis=3)
     # Exact match to release_kernels.forward_backward on bin 1 (tolerance well above float64 log-sum-exp drift).
     assert_allclose(post_z0[0], fb_post_g0[1], rtol=1e-9, atol=1e-10)
     assert post_z0[0, 0, 1] > 0.9
@@ -717,15 +736,29 @@ def test_g2_exact_gauge_coupling_matches_forward_backward_for_g0_and_f1():
         bin_distance_morgans=np.array([d_mf1, d_mf1], dtype=np.float64),
     )
     ldest_f1 = np.ascontiguousarray(model_f1.ldest, dtype=np.float64)
-    sectors_f1 = _zone_sector_boundaries(
+    init_f1, end_f1 = _zone_gauge_boundaries(
         1, 1, 1, 2, B, 3, alpha_f1, beta_f1, tables_f1.emissions, tables_f1.gauge_transition,
         None, None, 1, 0, S_f1, refine_f1, cfg_f1.failure_rate, cfg_f1.failure_length, ldest_f1,
     )
-    post_zf1 = _run_zone_fb_em(
-        np.zeros((1, S_f1 + 2, S_f1), dtype=np.float64), sectors_f1,
-        np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64),
-        1, 0, cfg_f1.failure_rate, cfg_f1.failure_length, ldest_f1,
+    child_f1, sb_f1, tg_f1 = _extract_zone_child_factors(
+        model_f1, 1, tables_f1, 1, 1, 1, 2, np.arange(B, dtype=np.int64), refine_f1.bin_first, refine_f1.bin_last, None
     )
+    p0_h0_f1 = np.zeros((1, S_f1), dtype=np.float64)
+    p0_h1_f1 = np.zeros((1, S_f1), dtype=np.float64)
+    p0_h0_f1[0, 0] = 1.0
+    p0_h1_f1[0, 1] = 1.0
+    post_f1_loso, _ = _site_zone_fb_gauge_onthefly(
+        1, 0, p0_h0_f1, p0_h1_f1, _EMPTY_F2_W, _EMPTY_F2_W,
+        np.zeros((S_f1, 1), dtype=np.int8), np.zeros((S_f1, 1), dtype=np.float64),
+        np.full((2, 1), -1, dtype=np.int64), np.zeros((2, 1), dtype=np.float64),
+        np.ones((1, 3), dtype=np.float32), np.full((1, 3), 1.0 / 3.0, dtype=np.float64),
+        np.ones(1, dtype=np.float64), 0.0, 0.0,
+        init_f1, end_f1, np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64),
+        cfg_f1.failure_rate, cfg_f1.failure_length, ldest_f1,
+        child_f1, sb_f1, tg_f1,
+        _EMPTY_I32_RO, _EMPTY_F2, _EMPTY_I32_2_RO, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0,
+    )
+    post_zf1 = post_f1_loso.sum(axis=3)
     # Exact cap-free match to release_kernels.forward_backward across ALL (S_f1 + 2) x S_f1 states!
     assert_allclose(post_zf1[0], fb_post_f1[1], rtol=1e-9, atol=1e-10)
 
@@ -762,8 +795,13 @@ def test_orient_zone_bin_local_multibin_honest_5050_and_unbridged_tie():
     assert_allclose(z_ord[4, 0, 1], 0.5, rtol=1e-9, atol=1e-10)
     assert_allclose(z_ord[4, 1, 0], 0.5, rtol=1e-9, atol=1e-10)
 
-    # With a break at bin 1, bin 1 CANNOT borrow {0, 1} from bin 0 across the break -> stays honest 50/50!
-    z_ord_br = orient_zone_slice_from_posts(z_gp, posts, sb, (1,))
+    # With a break at bin 1, bin 1 CANNOT cross break 1 to bin 0 ((0, 1)), so B-229 symmetric outward search within
+    # segment [1, 5) reaches d=2 (bin 3, (1, 0)) and resolves cleanly without crossing break 1!
+    z_ord_br1 = orient_zone_slice_from_posts(z_gp, posts, sb, (1,))
+    assert_allclose(z_ord_br1[1, 1, 0], 1.0, rtol=1e-9, atol=1e-10)
+    assert_allclose(z_ord_br1[1, 0, 1], 0.0, rtol=1e-9, atol=1e-10)
+    # With breaks at (1, 3), segment [1, 3) has no {0, 1} pair anywhere -> bin 1 stays honest 50/50!
+    z_ord_br = orient_zone_slice_from_posts(z_gp, posts, sb, (1, 3))
     assert_allclose(z_ord_br[1, 0, 1], 0.5, rtol=1e-9, atol=1e-10)
     assert_allclose(z_ord_br[1, 1, 0], 0.5, rtol=1e-9, atol=1e-10)
 
@@ -985,7 +1023,8 @@ def test_minor_cycle_noncontiguous_protected_mirror_loader_window_and_wave2_resu
         assert_array_equal(st_g.result.agreed[n].calls, st_c.result.agreed[n].calls)
         assert_array_equal(st_g.result.agreed[n].undetermined, st_c.result.agreed[n].undetermined)
 
-    # 5. Boundary _interval_recomb honours protected intervals when s_lo == 0 (empty bin 0)
+    # 5. Boundary protected intervals (B-088): meiosis on linked copy slot resets to 0.5 even when s_lo == 0,
+    # whereas free-slot copying process at copy_rate does NOT reset on protected intervals!
     B_p, S_p = 3, 2
     alpha_p = np.zeros((B_p, S_p, S_p, 1), dtype=np.float64)
     alpha_p[0, 0, 1, 0] = 0.0
@@ -1007,21 +1046,34 @@ def test_minor_cycle_noncontiguous_protected_mirror_loader_window_and_wave2_resu
         carry_bp=0.0,
         parent_states=(None, None),
         bin_centers=centers_p,
+        copy_switch_rate=1.0,
     )
     ld_p = np.full(S_p, -np.log(float(S_p)), dtype=np.float64)
-    secs_p = _zone_sector_boundaries(
-        1, 1, 0, 1, B_p, 2, alpha_p, beta_p, em_p, tg_p, None, None, 0, 0, S_p, ref_p, 0.2, 0.0025, ld_p
+    # Free slots with explicit copy_rate=1.0: protected does NOT force rho=0.5 (edge stays ~9.99)
+    init_free_p, _ = _zone_gauge_boundaries(
+        1, 1, 0, 1, B_p, 2, alpha_p, beta_p, em_p, tg_p, None, None, 0, 0, S_p, ref_p, 0.2, 0.0025, ld_p,
+        copy_rate=1.0,
     )
-    # Protected edge 0->1 has r_l = 0.5 -> under C3b ldest reset with pi = (0.5, 0.5), P(stay)=0.75, P(move)=0.25!
-    e10 = np.exp(-10.0)
-    exp_diff = np.log((0.75**2 + (2.0 * 0.75 * 0.25 + 0.25**2) * e10) / (0.25**2 + (2.0 * 0.75 * 0.25 + 0.75**2) * e10))
-    assert_allclose(secs_p[0][0][0, 1] - secs_p[0][0][1, 0], exp_diff, rtol=1e-9, atol=1e-10)
-    # Contrast against unprotected edge (d = 0.001 M -> r ~ 0.001, diff ~ 9.99)
-    secs_unp = _zone_sector_boundaries(
-        1, 1, 0, 1, B_p, 2, alpha_p, beta_p, em_p, tg_p, None, None, 0, 0, S_p, replace(ref_p, protected=()),
-        0.2, 0.0025, ld_p,
+    assert init_free_p[0, 1, 0] - init_free_p[1, 0, 0] > 9.0
+    # Linked slot 0 (kind0=1, kind1=0): copy states (0 vs 1) DO reset r_l=0.5 on protected while free slot 1 keeps rho_l!
+    n0_p = S_p + 2
+    alpha_lp = np.full((B_p, n0_p, S_p, 1), -10.0, dtype=np.float64)
+    alpha_lp[0, 0, 0, 0] = 0.0
+    beta_lp = np.zeros((B_p, n0_p, S_p, 1), dtype=np.float64)
+    em_lp = np.zeros((B_p, n0_p, S_p, 1), dtype=np.float64)
+    init_lp, _ = _zone_gauge_boundaries(
+        1, 1, 0, 1, B_p, 2, alpha_lp, beta_lp, em_lp, tg_p, None, None, 1, 0, S_p, ref_p, 0.2, 0.0025, ld_p,
+        copy_rate=1.0,
     )
-    assert secs_unp[0][0][0, 1] - secs_unp[0][0][1, 0] > 9.0
+    init_lp_unp, _ = _zone_gauge_boundaries(
+        1, 1, 0, 1, B_p, 2, alpha_lp, beta_lp, em_lp, tg_p, None, None, 1, 0, S_p, replace(ref_p, protected=()),
+        0.2, 0.0025, ld_p, copy_rate=1.0,
+    )
+    # Protected resets copy track 0 vs 1 to ~equal (diff ~0), whereas unprotected retains strong ~6.9 separation;
+    # meanwhile free slot 1 (0 vs 1) retains >6 separation even when protected!
+    assert abs(init_lp[0, 0, 0] - init_lp[1, 0, 0]) < 1e-6
+    assert init_lp_unp[0, 0, 0] - init_lp_unp[1, 0, 0] > 6.0
+    assert init_lp[0, 0, 0] - init_lp[0, 1, 0] > 6.0
 
     # 6. Switch zone straddling a RELEASE_WINDOW boundary (monkeypatch RELEASE_WINDOW=16) matches windowed=False!
     ped_w = ((-1, -1), (-1, -1), (0, 1), (-1, -1))
@@ -1398,14 +1450,16 @@ def test_linked_noncopy_transition_law_stochasticity_consistency_and_mirror_symm
     ldest_w = np.require(model_w.ldest, dtype=np.float64, requirements=("C", "W"))
     r_site_w = np.full(B_wide - 3, r_step, dtype=np.float64)
     d_site_w = np.full(B_wide - 3, d_step, dtype=np.float64)
-    sectors_all = _zone_sector_boundaries(
+    init_all, end_all = _zone_gauge_boundaries(
         1, B_wide - 2, 1, B_wide - 1, B_wide, B_wide, alpha_w, beta_w,
         tables_w.emissions, tables_w.gauge_transition, None, None, 1, 1, S_w, refine_w,
         fail_rate, fail_len, ldest_w,
     )
-    post_all = _run_zone_fb_em(
-        np.zeros((B_wide - 2, n_st_w, n_st_w), dtype=np.float64), sectors_all,
-        r_site_w, d_site_w, 1, 1, fail_rate, fail_len, ldest_w,
+    post_all, _ = _site_zone_fb_dense(
+        np.zeros((B_wide - 2, n_st_w, n_st_w), dtype=np.float64),
+        np.ascontiguousarray(init_all[:, :, 0]),
+        np.ascontiguousarray(end_all[:, :, 0]),
+        r_site_w, d_site_w, 1, 1, fail_rate, fail_len, ldest_w, r_site_w,
     )
     # Exact semigroup parity with bin-level LabelModel across all 100 bins and 64 states (no 36.6% leak!).
     assert_allclose(post_all, post_bin_w[1 : B_wide - 1], rtol=1e-9, atol=1e-10)
@@ -1464,16 +1518,18 @@ def test_switch_refine_kernel_overloads_cover_all_compiled_signatures():
     ws = PhaseWorkspace(read_carry_bp=np.full(4, 120.0), calibration_reference=cal_ref)
     _ = phase_component(inputs, PhaseParameters(), ws)
 
-    # Directly exercise both linear and log-fallback paths of dense & on-the-fly kernels + boundary steps!
+    # Directly exercise both linear and log-fallback paths of dense & gauge on-the-fly kernels + boundary steps!
     S = 3
     ld_d = np.full(S, -np.log(float(S)), dtype=np.float64)
     raw_u = np.zeros((S, S), dtype=np.float64)
     raw_l = np.zeros((S + 2, S + 2), dtype=np.float64)
     _boundary_step_log_dense(raw_u, 0, 0, 0.01, 0.01, 0.2, 0.0025, ld_d, False)
     _boundary_step_log_dense(raw_u, 0, 0, 0.01, 0.01, 0.2, 0.0025, ld_d, True)
+    _boundary_step_log_dense(raw_u, 0, 0, 0.01, 0.01, 0.2, 0.0025, ld_d, False, 0.02)
     _boundary_step_log_dense(raw_l, 1, 1, 0.01, 0.01, 0.2, 0.0025, ld_d, False)
-    _boundary_step_log_dense(raw_l, 1, 1, 0.01, 0.01, 0.2, 0.0025, ld_d, True)
-    # Linear path + log-fallback path (r_site == 0.0) for _site_zone_fb_dense
+    _boundary_step_log_dense(raw_l, 1, 1, 0.01, 0.01, 0.2, 0.0025, ld_d, True, 0.02)
+    _unlinked_parent_bin_marginals(np.zeros((2, S, S, 2), dtype=np.float64), np.zeros((2, S, S, 2), dtype=np.float64))
+    # Linear path + log-fallback path (r_site == 0.0) for _site_zone_fb_dense (with omitted & explicit rho_site)
     _site_zone_fb_dense(
         np.zeros((2, S, S), dtype=np.float64), raw_u, raw_u,
         np.array([0.01], dtype=np.float64), np.array([0.01], dtype=np.float64), 0, 0, 0.2, 0.0025, ld_d,
@@ -1481,9 +1537,10 @@ def test_switch_refine_kernel_overloads_cover_all_compiled_signatures():
     _site_zone_fb_dense(
         np.zeros((2, S + 2, S + 2), dtype=np.float64), raw_l, raw_l,
         np.array([0.0], dtype=np.float64), np.array([0.0], dtype=np.float64), 1, 1, 0.2, 0.0025, ld_d,
+        np.array([0.01], dtype=np.float64),
     )
-    # Linear path + log-fallback path (r_site == 0.0) for _site_zone_fb_onthefly
-    al_d = np.zeros((S, 2), dtype=np.int8)
+    # Linear path + log-fallback path (r_site == 0.0) for _site_zone_fb_onthefly and _site_zone_fb_gauge_onthefly
+    al_d = np.array([[0, 0], [1, 1], [0, 1]], dtype=np.int8)
     fl_d = np.zeros((S, 2), dtype=np.float64)
     os_d = np.full((2, 2), -1, dtype=np.int64)
     of_d = np.zeros((2, 2), dtype=np.float64)
@@ -1495,6 +1552,27 @@ def test_switch_refine_kernel_overloads_cover_all_compiled_signatures():
         _site_zone_fb_onthefly(
             0, 0, empty_i, empty_i, al_d, fl_d, os_d, of_d, gl_d, coh_d, tmp_d, 0.001, 0.0,
             raw_u, raw_u, np.array([r_val], dtype=np.float64), np.array([r_val], dtype=np.float64), 0.2, 0.0025, ld_d,
+        )
+    # G==2 + child_em_site + tg_site + active FR10 yield on both linear and log-fallback paths
+    init_2 = np.zeros((S, S, 2), dtype=np.float64)
+    end_2 = np.zeros((S, S, 2), dtype=np.float64)
+    ce_2 = np.zeros((2, S, S, 2), dtype=np.float64)
+    sb_2 = np.array([0, 1], dtype=np.int64)
+    tg_2 = np.array([[[0.0, -2.0], [-2.0, 0.0]]], dtype=np.float64)
+    ys_ro = np.array([0, -1], dtype=np.int32)
+    ys_ro.setflags(write=False)
+    yr_ro = np.array([[1.0], [0.2], [1.0]], dtype=np.float64)
+    yr_ro.setflags(write=False)
+    yc_ro = np.array([[8, 2]], dtype=np.int32)
+    yc_ro.setflags(write=False)
+    for r_val in (0.01, 0.0):
+        _site_zone_fb_gauge_onthefly(
+            0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+            al_d, fl_d, os_d, of_d, gl_d, coh_d, tmp_d, 0.001, 0.01,
+            init_2, end_2, np.array([r_val], dtype=np.float64), np.array([0.02], dtype=np.float64),
+            np.array([0.01], dtype=np.float64), 0.2, 0.0025, ld_d,
+            ce_2, sb_2, tg_2,
+            ys_ro, yr_ro, yc_ro, 0.01, float(np.log(0.01)), float(np.log(0.99)), 0.5, 0.5, 0.0,
         )
     # All 4 readonly combos of contract_site_zone_meiosis
     z_d = np.zeros((2, S, S), dtype=np.float64)

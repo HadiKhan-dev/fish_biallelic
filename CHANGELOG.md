@@ -1,5 +1,25 @@
 # Changelog
 
+## 4.43.0 (13 December 2026)
+
+4.43 is a full-codebase bug-squashing, numerical-stability, performance, and pedigree recalibration release across `4.42.0`, resolving **300 audited issues** (`11 P0`, `115 P1`, `145 P2`, `29 P3`) in 5 waves with 2-tier independent adversarial review on every wave:
+
+- **Engine, checkpoint & operational safety (Wave 1 + scheduler admission fix).**
+  - Fixed atomic checkpoint/index writes, IPC/memory-governor accounting, forkserver cleanup, `lanes == 1` expansion scheduling (aligning `_GraphRun.refresh_lanes` with `dispatch_pass`'s `active_affinities` / `lane_cap` admission rule so both single-contig expansions and cross-contig `owner=None` `pedigree` expansions run without deadlocking or hoarding lanes), and NaN/Inf/empty-block numerical guards across evidence, discovery, assembly, painting, refit, phase, and export.
+  - Added 11 mock-free end-to-end CLI tests (`tests/pipeline/test_cli_e2e.py`) covering `recombination`, `export`, `evaluate`, staged commands, and `run` resume/flag validation.
+- **Legacy retirement, lean prepare & cache hygiene (Wave 2).**
+  - Retired superseded legacy modules, tests, and dead pathways while preserving all supported CLI/API contracts, streamlined `stages/pedigree/prepare.py`, tightened Numba overload & host kernel-cache reuse (0 missing / 0 `cache.tar` rewrites on warm pass), and regenerated all 54 documentation pages (`0 errors, 0 warnings`).
+- **Hot-path performance, memory & I/O (Wave 3).**
+  - Vectorized / Numba-fused hot loops and reduced temporary allocations/re-reads across evidence, discovery, selection, linker/join/exchange, refinement, painting, refit, pedigree, phase, evaluation, and simulation, yielding ~1.3× CPU reductions on full-scale runs (`h_sparse_lowdepth`: `6,829 s → 5,312 s`, `314.7 s` wall; `h_var_map`: `29,780 s → 22,775 s`, `971.8 s` wall).
+- **Pedigree `budget/` scientific fixes & unified 1.0-scale recalibration (Wave 4).**
+  - Fixed permutation-invariance, boundary-resolution, coverage-matched LOCO, `KIND_PARTIAL` cycle-guard, homozygote-contamination, private-allele, and large-`N` (`N = 200–300`, `K = 30`) scaling defects across `science/pedigree/budget/` and `stages/pedigree/{prepare,model_data}.py`, and enabled strict v2 `.npz` feature-schema verification (`strict_schema=True`) on all 6 packaged gradient-boosted tree models.
+  - Retrained all 6 `.npz` classifiers (`0.000e+00` parity) and all 8 risk-calibration curves (`npair` `0.862 → 0.732`, `combined` `2.384 → 1.242`, `set` `0.0715 → 0.0179`, with stricter stress envelopes on `nnone`/`partial`/`other`/`sibship`).
+  - Validated on 25 saved real-pipeline replays (`2,229` samples: **1,387 → 1,455 full exact recoveries (+68)**, **0 FP**, **0 wrong**, **0 DAG/invariant errors**), 615 single-parent-omission controls (`2,708` children: `904` M1 + `477` partial, **0 false claims**), 10 targeted stress tests (`10/10 PASS`, incl. `h = 22, K = 30, N = 300` in `1.02 s`), and 2,000 unseen-seed held-out panels (`113,560` subjects, `31,696` claims: **1 wrong, `FPR = 0.0032%`**).
+- **Cross-stage scientific, symmetry & solver fixes (Wave 5).**
+  - Replaced exponential tied-row alignment with exact `O(K^3)` connected-component consensus (`align_tied_rows` in discovery & selection), clamped per-edge `known → unknown` Viterbi transitions across all 3 Viterbi implementations (`assign.py`, `calibration.py`, `pilot.py`), enforced mirror-symmetric windowing/partitioning in discovery/refinement/assembly (`long_repair` clamped to `[c0, c1)`), fixed per-site Binomial mutation draws in `simulation/pedigree.py`, and added exact analytic gradients + tight L-BFGS-B tolerances (`ftol=1e-15, gtol=1e-12`) to `science/painting/fidelity.py:fidelity_update` (eliminating flat-valley M-step early stopping and restoring strict REF/ALT swap equivariance).
+  - Full unified test suite: **4,425 / 4,425 passed** (with tightened `tests/pipeline/test_truth.py` ceilings and `structure` state/configuration floors; `lowdepth` `120/120`, `longread` `120/120`, `core` `120/120`, `structure` `47/54`, all 0 FP).
+  - Full-scale simulated check on 32 cores: `h_sparse_lowdepth` recovered **6/6 exact founder `K` chromosomes** (up from 5/6 in `4.41`/`4.42`), cut genotype errors `128 → 101` (`0.0241% → 0.0184%`), switches `6 → 4`, and raised pedigree recall to `116/120` (`76` exact configs, `0` FP) in `314.7 s`; `h_var_map` cut genotype errors `522 → 272` (`0.0111% → 0.0061%`), phase sets `1,238 → 300`, and raised pedigree recall to `112/120` (`71` exact configs, `0` FP, vs `108/120` / `67` in `4.42`) in `971.8 s`.
+
 ## 4.42.0 (13 December 2026)
 
 ### Pedigree decisions at the shared error target

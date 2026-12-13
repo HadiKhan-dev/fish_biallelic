@@ -13,7 +13,7 @@ from ..kernels.budget import OVERLOADS
 def estimate(scores, knots):
     out = np.ones(len(scores))
     for i, z in enumerate(scores):
-        if z > 0.0:
+        if math.isfinite(z) and z > 0.0:
             t = math.log2(z)
             l = np.searchsorted(knots[:, 0], t)
             if l <= 0:
@@ -34,7 +34,7 @@ def loops(edges):
     seen = np.zeros(n, np.int32)
     blocked = np.zeros(n, np.bool_)
     for r in range(n):
-        if edges[r, 0] < 0:
+        if edges[r, 0] < 0 and edges[r, 1] < 0:
             continue
         todo[0] = r
         seen[r] = r + 1

@@ -63,7 +63,7 @@ from .panel import FixedKSolution, deduplicate, known_content_key, solution_tie_
 from ..shared.misfit import cohort_law, site_frequency, start_copy_mass
 from .parameters import DiscoveryParameters, SearchParameters
 from .residual_births import ResidualInputs
-from .shadows import merge_dropout_shadows
+from .shadows import merge_dropout_shadows, shadow_drop_candidates
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -90,7 +90,7 @@ def contextual_omissions(items, k, phase):
     """Copy geometry omission scopes; never mutate cached generator receipts."""
     return [
         dict(item, scope=f"{item['scope']}; generating K={k} phase={phase}")
-        if "landmark" in item["cause"] or "clique" in item["cause"]
+        if "landmark" in item["cause"] or "residual_group" in item["cause"]
         else item
         for item in items
     ]
@@ -101,13 +101,14 @@ class SearchSummary:
     """Scientific search counts, status and selected-set decisions, plus diagnostics.
 
     k_values: int16[R] represented K values, ascending; k_log_scores: float64[R] the panel
-        log score (leave-one-out predictive + telescoping K prior + unordered set code) of each
-        K's completely scored leading NLL class. Selection uses score classes and smaller K.
+        log score (forward marginal log likelihood under the copying model + telescoping K prior
+        + unordered set code) of each K's completely scored leading NLL class. Selection uses score
+        classes and smaller K.
     natural_k_ceiling: identifiability ceiling min(2 N_active, 2^L).
     expansions, data_starts, exact_scores, exact_score_cache_hits: work counts.
     residual_calls, residual_rows: soft-residual birth calls and the novel rows they emitted.
-    limits: omitted tied-class/component causes and mean-field nonconvergence, in first-occurrence
-        order. Ranked truncations are excluded.
+    limits: omitted tied-class/component causes, in first-occurrence order. Ranked truncations are
+        excluded.
     heuristic_gauge_cuts: some expanded panel had K > 1, so its gauge rewires came from the
         heuristic cut search (reported here, not as a limit).
     stop_reason: "generated_neighbourhood_local_optimum", "incumbent_neighbourhood_search_limited"
@@ -117,7 +118,6 @@ class SearchSummary:
         Deliberate ranked screen exclusions are outside that neighbourhood.
     Optional recorded diagnostics (defaults permit records that omit them):
     tie_quantum: the block's ``nll`` tie quantum (selection and archive orders).
-    escalated, conventions: recorded metadata; neither field selects a search mode.
     ambiguous: the winning score class after the wide-class rule and smaller-K prior has alternatives.
     tied_alternatives: the number of other members of that complete fitted set.
     score_margin: the selected score minus the best other represented K's score (inf if none).
@@ -134,7 +134,6 @@ class SearchSummary:
         pre-merge winning panel set (leaving ``certified=False``).
     shadow_merge_delta_nats: signed marginal log-score change (post-merge minus pre-merge, in nats) when
         ``shadow_merged`` is True; 0.0 otherwise.
-    wall_seconds, cpu_seconds, phase_seconds: optional block timings (BlockDiagnostics).
     """
 
     k_values: np.ndarray = record_field("state", axes=("R",), dtype="int16")
@@ -151,8 +150,6 @@ class SearchSummary:
     stop_reason: str = record_field("state", dtype="str")
     certified: bool = record_field("state", dtype="bool")
     tie_quantum: float = record_field("state", dtype="float64", units="nats", default=0.0)
-    escalated: bool = record_field("diagnostic", dtype="bool", default=False)
-    conventions: int = record_field("diagnostic", dtype="int", default=1)
     ambiguous: bool = record_field("call", dtype="bool", default=False)
     tied_alternatives: int = record_field("call", dtype="int", default=0)
     score_margin: float = record_field("state", dtype="float64", units="nats", default=math.inf)
@@ -164,9 +161,6 @@ class SearchSummary:
     archive_max_k: int | None = record_field("state", dtype="int | None", default=None)
     shadow_merged: bool = record_field("state", dtype="bool", default=False)
     shadow_merge_delta_nats: float = record_field("state", dtype="float64", units="nats", default=0.0)
-    wall_seconds: float | None = record_field("diagnostic", dtype="float64 | None", default=None)
-    cpu_seconds: float | None = record_field("diagnostic", dtype="float64 | None", default=None)
-    phase_seconds: dict = record_field("diagnostic", dtype="mapping[str,mapping[str,float64]]", default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -261,6 +255,7 @@ class _Archive:
 
     def add(self, solutions) -> None:
         touched: dict[int, None] = {}
+        by_science_cache: dict[int, dict[bytes, FixedKSolution]] = {}
         for solution in sorted(solutions, key=lambda panel: (panel.key, panel.nll)):
             previous = self.fitted.get(solution.key)
             if previous is not None and not solution.nll < previous - self.quantum:
@@ -268,20 +263,29 @@ class _Archive:
             self.fitted[solution.key] = solution.nll
             self.max_k = max(self.max_k, solution.k)
             panels = self.beams.setdefault(solution.k, [])
+            by_science = by_science_cache.get(solution.k)
+            if by_science is None:
+                by_science = by_science_cache[solution.k] = {self.known_key(entry): entry for entry in panels}
             if previous is not None:
                 panels[:] = [entry for entry in panels if entry.key != solution.key]
+                old_science = self.science.get(solution.key)
+                if old_science is not None and by_science.get(old_science) is not None:
+                    if by_science[old_science].key == solution.key:
+                        del by_science[old_science]
             # Panels that differ only at alleles no assigned carrier observes are the same science: one archive
             # entry, the lower NLL beyond the quantum, else the canonical (smaller) key -- a label.
             science = self.known_key(solution)
-            twin = next((entry for entry in panels if self.known_key(entry) == science), None)
+            twin = by_science.get(science)
             if twin is not None:
+                preferred = (solution.key > twin.key) if self.reverse else (solution.key < twin.key)
                 if solution.nll < twin.nll - self.quantum or (
-                    not twin.nll < solution.nll - self.quantum and solution.key < twin.key
+                    not twin.nll < solution.nll - self.quantum and preferred
                 ):
                     panels[:] = [entry for entry in panels if entry is not twin]
                 else:
                     continue
             panels.append(solution)
+            by_science[science] = solution
             touched[solution.k] = None
         for k in touched:
             ordered, classes = self._ordered(self.beams[k])
@@ -320,13 +324,17 @@ class _Archive:
         panels = list(self.beams.get(k, ()))
         if len(panels) <= 1:
             return panels
-        classes = tie_classes(
+        classes = self.beam_classes.get(k)
+        if classes is not None and len(classes) == len(panels):
+            first_cls = classes[0]
+            return [panel for panel, cls in zip(panels, classes, strict=True) if cls == first_cls]
+        tie = tie_classes(
             [panel.nll for panel in panels],
             fixed_policy("discovery.archive", self.quantum, reverse=self.reverse).quantum(),
             content=[self.content(panel) for panel in panels],
             reverse=self.reverse,
         )
-        return [panels[int(index)] for index in classes.order if classes.classes[int(index)] == 0]
+        return [panels[int(index)] for index in tie.order if tie.classes[int(index)] == 0]
 
 
 # SearchState attributes a progress snapshot does not hold (SearchState.snapshot): the block's inputs, settings and
@@ -345,8 +353,10 @@ _UNSAVED = frozenset(
         "observed",
         "active",
         "ceiling",
+        "cohort",
         "quanta",
         "content",
+        "unknown_copy_mass",
         "workspace",
         "growth",
         "residual_inputs",
@@ -625,6 +635,21 @@ class SearchState:
         panels = self.beam(k)
         if not panels:
             return ()
+        beam_classes = self.archive.beam_classes.get(k)
+        if beam_classes is not None and len(beam_classes) >= len(panels):
+            # ``panels`` is already in decision order with non-decreasing class ids from ``_Archive._ordered``.
+            index = 0
+            total = len(panels)
+            while index < total:
+                cls = beam_classes[index]
+                end = index + 1
+                while end < total and beam_classes[end] == cls:
+                    end += 1
+                group = tuple(panels[i] for i in range(index, end) if panels[i].key not in expanded)
+                if group:
+                    return group
+                index = end
+            return ()
         classes = tie_classes(
             [panel.nll for panel in panels],
             fixed_policy("discovery.archive", self.quanta.nll, reverse=self.reverse).quantum(),
@@ -687,7 +712,7 @@ class SearchState:
                 parents[0],
                 deduplicate(births, reverse=self.reverse),
                 config,
-                self.replacement_limit,
+                self.search.replacement_children_limit(parent_k),
                 omissions=omissions,
             )
             generated.extend(children)
@@ -763,9 +788,11 @@ class SearchState:
     def restore(self, saved: dict) -> None:
         """Continue a snapshot on this search, freshly constructed from the same inputs (its start is not run)."""
         for name, value in saved["state"].items():
-            setattr(self, name, value)
+            if name not in _UNSAVED:
+                setattr(self, name, value)
         for name, value in saved["archive"].items():
-            setattr(self.archive, name, value)
+            if name not in _ARCHIVE_UNSAVED:
+                setattr(self.archive, name, value)
         self.archive.counter = self.counter
         schedule, families = saved["fit_counts"]
         self.workspace.fit_schedule_counts.clear()
@@ -890,6 +917,7 @@ def _search(
         winners = forward.winning_scores(values, classes)
         forward.counter.add("discovery.selection", classes)
         pre_merge_log_score = max(score.log_score for score in winners)
+        pre_merge_k = max(score.k for score in winners)
         merged_winners, added_exact, added_hits, shadow_merged = merge_dropout_shadows(
             winners,
             likelihood=forward.likelihood,
@@ -903,6 +931,7 @@ def _search(
             content=forward.content,
             reverse=forward.reverse,
             counter=forward.counter,
+            archive_scores=forward.class_scores,
         )
         forward.exact_scores += added_exact
         forward.cache_hits += added_hits
@@ -910,16 +939,43 @@ def _search(
             winners = merged_winners
             best = winners[0]
             merged_k = best.k
-            existing = forward.class_scores.get(merged_k, ())
-            existing_keys = {score.solution.key for score in existing}
-            forward.class_scores[merged_k] = existing + tuple(
-                score for score in winners if score.solution.key not in existing_keys
+            ll_screen = np.where(
+                forward.observed[:, :, None], np.log(np.maximum(forward.likelihood, 1e-300)), 0.0
             )
+            for k_val in list(forward.class_scores):
+                if k_val == merged_k:
+                    continue
+                if k_val > pre_merge_k:
+                    forward.class_scores.pop(k_val, None)
+                    forward.scores.pop(k_val, None)
+                    forward.representatives.pop(k_val, None)
+                    continue
+                clean_group = tuple(
+                    sc
+                    for sc in forward.class_scores[k_val]
+                    if not shadow_drop_candidates(
+                        sc.solution.haplotypes,
+                        sc.solution.assignments,
+                        forward.active,
+                        ll_screen,
+                        forward.observed,
+                        bin_assignments=sc.solution.bin_assignments,
+                    )
+                )
+                if clean_group:
+                    forward.class_scores[k_val] = clean_group
+                    rep, _ = select_scores(clean_group, forward.quanta.nll, forward.content, reverse=forward.reverse)
+                    forward.scores[k_val] = rep
+                    forward.representatives[k_val] = rep.solution
+                else:
+                    forward.class_scores.pop(k_val, None)
+                    forward.scores.pop(k_val, None)
+                    forward.representatives.pop(k_val, None)
+            forward.class_scores[merged_k] = tuple(winners)
+            forward.scores[merged_k] = best
+            forward.representatives[merged_k] = best.solution
             best_merged_score = max(score.log_score for score in winners)
             shadow_merge_delta_nats = float(best_merged_score - pre_merge_log_score)
-            if merged_k not in forward.scores or best_merged_score > forward.scores[merged_k].log_score:
-                forward.scores[merged_k] = max(winners, key=lambda score: score.log_score)
-                forward.representatives[merged_k] = best.solution
             others = [
                 score.log_score
                 for k_val, group in forward.class_scores.items()

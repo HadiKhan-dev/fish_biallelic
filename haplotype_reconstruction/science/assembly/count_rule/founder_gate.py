@@ -103,8 +103,10 @@ MAX_ROWS = 255
 # Checkpointing & sample-batch constants (numerical/memory layout only; never change mathematical outputs).
 CHECKPOINT_STEP = 256
 SAMPLE_BATCH = 16
-_BATCH_BUF_BUDGET = 64 << 20
+# Combined budget for batch_path and batch_path_rev (4 bytes/site total when both are live simultaneously).
+_BATCH_BUF_BUDGET = 160 << 20
 _ACCUM_BUDGET_BYTES = 256 << 20
+_NO_SITE = np.uint16(65535)
 
 # Single-copy haplotype-sequence copying mosaic penalties (nats; calibrated via SEQUENCE_MISMATCH_RATE = 0.12
 # in science/assembly/parameters.py): strictly 0/1 REF/ALT symmetric and S-invariant.
@@ -134,6 +136,7 @@ def _robust(value):
 
 @kernel(
     overloads=(),
+    cache=True,
     inline="always",
     nogil=True,
 )
@@ -148,18 +151,118 @@ def _site_emissions(p0, p1, p2, part, out):
         out[6] = _robust(0.5 * (p0 + p2))
 
 
-@kernel(overloads=_MOSAIC_OVERLOADS, cache=True, parallel=True, nogil=True)
-def mosaic_evidence_components(evidence, columns, kept, partial, hazards, coded, tested, alternative, exclude, floor, workers):
-    """(G_free, sw1) each float64 (T,): for each tested row r = tested[t] of panel ``coded`` (int16 (K1, L))
-    against ``alternative`` (int16 (K_a, L); exclude: leave row r out of alternative):
-    - G_free[t] = sum_{f: N_f > 0} [E_r[f] - E_null[z_f, f]] (residual non-dropout sequence evidence),
-    - sw1[t] = sum_{switches j of z} c(rho_j, K_a) (the 1-D mosaic's own genetic-map switch cost).
+@kernel(
+    overloads=(),
+    cache=True,
+    inline="always",
+    nogil=True,
+)
+def _e_null_entry(E_allele, E_unk, u_map, ti, x, f, xa):
+    if xa >= 0:
+        return E_allele[ti, xa, f]
+    u_idx = u_map[f]
+    if u_idx >= 0:
+        return E_unk[ti, x, u_idx]
+    return E_allele[ti, 2, f]
 
-    Samples are processed in deterministic batches of up to ``batch_cap`` (sized from ``workers``, floored at
-    SAMPLE_BATCH and capped by _BATCH_BUF_BUDGET): within each batch, samples decode pi+_s in parallel using
-    checkpointed Viterbi (stride CHECKPOINT_STEP: O((L / CHECKPOINT_STEP + CHECKPOINT_STEP) Q) per worker), then
-    accumulate E_r, E_null and N_f in strict ascending sample order (parallel over tested rows when T > 1, or over
-    alternative rows when T == 1) so the output is bitwise invariant to thread count."""
+
+@kernel(
+    overloads=(),
+    cache=True,
+    inline="always",
+    nogil=True,
+)
+def _accum_carrier(
+    q_idx, w_int, w_flt, first, second, head, nxt, coded, alternative, exclude, alternatives, u_map, em, f, N_f, E_r, E_allele, E_unk
+):
+    a = first[q_idx]
+    b = second[q_idx]
+    ha = head[a]
+    hb = head[b] if b != a else -1
+    if ha < 0 and hb < 0:
+        return
+    dbl = a == b
+    u_idx = u_map[f]
+    if ha >= 0:
+        ra = coded[a, f]
+        pa = coded[b, f]
+        er = em[pair_code7(ra, pa)]
+        ea0 = em[0] if dbl else em[pair_code7(0, pa)]
+        if (not dbl) and ra >= 0 and pa >= 0 and ra != 0 and ra == pa:
+            en0 = er if er > ea0 else ea0
+        else:
+            en0 = ea0
+        ea1 = em[2] if dbl else em[pair_code7(1, pa)]
+        if (not dbl) and ra >= 0 and pa >= 0 and ra != 1 and ra == pa:
+            en1 = er if er > ea1 else ea1
+        else:
+            en1 = ea1
+        en_u = 0.0
+        if u_idx == -1:
+            en_u = em[6] if dbl else em[3 + pa]
+        ti = ha
+        while ti >= 0:
+            N_f[ti, f] += w_int
+            E_r[ti, f] += w_flt * er
+            E_allele[ti, 0, f] += w_flt * en0
+            E_allele[ti, 1, f] += w_flt * en1
+            if u_idx == -1:
+                E_allele[ti, 2, f] += w_flt * en_u
+            elif u_idx >= 0:
+                for x in range(alternatives):
+                    if exclude and x == a:
+                        continue
+                    xa = alternative[x, f]
+                    if xa < 0:
+                        E_unk[ti, x, u_idx] += w_flt * (em[6] if dbl else em[pair_code7(xa, pa)])
+            ti = nxt[ti]
+    if hb >= 0:
+        rb = coded[b, f]
+        pb = coded[a, f]
+        er = em[pair_code7(rb, pb)]
+        ea0 = em[pair_code7(0, pb)]
+        if rb >= 0 and pb >= 0 and rb != 0 and rb == pb:
+            en0 = er if er > ea0 else ea0
+        else:
+            en0 = ea0
+        ea1 = em[pair_code7(1, pb)]
+        if rb >= 0 and pb >= 0 and rb != 1 and rb == pb:
+            en1 = er if er > ea1 else ea1
+        else:
+            en1 = ea1
+        en_u = 0.0
+        if u_idx == -1:
+            en_u = em[3 + pb]
+        ti = hb
+        while ti >= 0:
+            N_f[ti, f] += w_int
+            E_r[ti, f] += w_flt * er
+            E_allele[ti, 0, f] += w_flt * en0
+            E_allele[ti, 1, f] += w_flt * en1
+            if u_idx == -1:
+                E_allele[ti, 2, f] += w_flt * en_u
+            elif u_idx >= 0:
+                for x in range(alternatives):
+                    if exclude and x == b:
+                        continue
+                    xa = alternative[x, f]
+                    if xa < 0:
+                        E_unk[ti, x, u_idx] += w_flt * em[pair_code7(xa, pb)]
+            ti = nxt[ti]
+
+
+@kernel(overloads=_MOSAIC_OVERLOADS, cache=True, parallel=True, nogil=True)
+def _mosaic_evidence_components_kernel(
+    evidence, columns, kept, partial, hazards, coded, tested, alternative, exclude, floor, workers
+):
+    """Compiled core of :func:`mosaic_evidence_components` on canonically ordered rows.
+
+    Tracks ``had_tie`` within ``_SEQ_TIE_TOL * (1 + |best|)`` during each sample's forward ``pi+_s`` pass:
+    untied samples accumulate with half-unit weight ``w = 2``, while tied samples also run reversed checkpointed
+    Viterbi and accumulate BOTH forward and reversed paths with weight ``w = 1`` (scaling ``out_g`` by ``0.5``).
+    In ``z_data`` and ``z_seq``, whenever any tie occurs, averages forward and reversed 1-D Viterbi outputs
+    ``0.5 * (fwd + bwd)`` so every statistic is chromosome-mirror symmetric and row-order invariant.
+    """
     samples = evidence.shape[0]
     rows, length = coded.shape
     states = rows * (rows + 1) // 2
@@ -183,15 +286,47 @@ def mosaic_evidence_components(evidence, columns, kept, partial, hazards, coded,
                 out_g[t] = np.inf
         return out_g, out_sw
 
-    # Strip tested rows if E_null (strip, alternatives, length) would exceed _ACCUM_BUDGET_BYTES.
-    row_bytes = max(1, alternatives * length * 8)
+    # Classify kept sites with uncalled alternative cells so called sites accumulate only 2 allele channels
+    # (xa in {0, 1}) instead of K_a per-row floats; sites where both coded and alternative have uncalled cells
+    # allocate a sparse per-row slot in E_unk.
+    alt_unk = np.zeros(length, np.bool_)
+    for x in range(alternatives):
+        for f in range(length):
+            if alternative[x, f] < 0:
+                alt_unk[f] = True
+    coded_unk = np.zeros(length, np.bool_)
+    for x in range(rows):
+        for f in range(length):
+            if coded[x, f] < 0:
+                coded_unk[f] = True
+    u_map = np.full(length, -2, np.int32)
+    n_unk = 0
+    has_simple_unk = False
+    for f in range(length):
+        if kept[f] and alt_unk[f]:
+            if coded_unk[f]:
+                u_map[f] = n_unk
+                n_unk += 1
+            else:
+                u_map[f] = -1
+                has_simple_unk = True
+
+    n_channels = 3 if has_simple_unk else 2
+    # Strip tested rows so E_r + E_allele + N_f + sparse E_unk fit _ACCUM_BUDGET_BYTES.
+    row_bytes = max(1, length * (n_channels * 8 + 12) + n_unk * alternatives * 8)
     strip_size = max(1, min(tests, _ACCUM_BUDGET_BYTES // row_bytes))
-    n_chk = (length + CHECKPOINT_STEP - 1) // CHECKPOINT_STEP
+
+    chk_step = CHECKPOINT_STEP
+    root = int(math.sqrt(float(length)))
+    if root > chk_step:
+        chk_step = root
+    n_chk = (length + chk_step - 1) // chk_step
     if n_chk < 1:
         n_chk = 1
 
-    # Size sample batches to keep all workers busy while keeping batch buffers within _BATCH_BUF_BUDGET.
-    max_batch = max(SAMPLE_BATCH, _BATCH_BUF_BUDGET // max(1, length * 6))
+    # Size sample batches to keep workers busy within _BATCH_BUF_BUDGET across both 2-byte buffers
+    # (batch_path and batch_path_rev, 4 bytes/site when both are live simultaneously; sentinel _NO_SITE).
+    max_batch = max(SAMPLE_BATCH, _BATCH_BUF_BUDGET // max(1, length * 4))
     batch_cap = workers if workers > SAMPLE_BATCH else SAMPLE_BATCH
     if batch_cap > max_batch:
         batch_cap = max_batch
@@ -200,55 +335,76 @@ def mosaic_evidence_components(evidence, columns, kept, partial, hazards, coded,
     if batch_cap < 1:
         batch_cap = 1
 
-    batch_n = np.empty(batch_cap, np.int64)
-    batch_sites = np.empty((batch_cap, length), np.int32)
     batch_path = np.empty((batch_cap, length), np.uint16)
+
+    eff_workers = workers if workers > 1 else 1
+    n_chunks = eff_workers
+    max_chunks = (length + 255) // 256
+    if max_chunks < 1:
+        max_chunks = 1
+    if n_chunks > max_chunks:
+        n_chunks = max_chunks
 
     for t0 in range(0, tests, strip_size):
         t1 = min(tests, t0 + strip_size)
         ts = t1 - t0
         E_r = np.zeros((ts, length), np.float64)
-        E_null = np.zeros((ts, alternatives, length), np.float64)
-        N_f = np.zeros((ts, length), np.int64)
+        E_allele = np.zeros((ts, n_channels, length), np.float64)
+        E_unk = np.zeros((ts, alternatives, max(1, n_unk)), np.float64)
+        N_f = np.zeros((ts, length), np.int32)
+
+        # O(1) lookup from panel row -> strip indices (supports arbitrary/duplicate tested arrays).
+        head = np.full(rows, -1, np.int64)
+        nxt = np.full(ts, -1, np.int64)
+        for ti in range(ts):
+            r_idx = tested[t0 + ti]
+            nxt[ti] = head[r_idx]
+            head[r_idx] = ti
 
         for s0 in range(0, samples, batch_cap):
             s1 = min(samples, s0 + batch_cap)
             bs = s1 - s0
-            # Decode pi+_s in parallel across the batch using checkpointed Viterbi.
+            batch_had_tie = np.zeros(bs, np.bool_)
+            # Decode forward pi+_s in parallel across the batch using adaptive checkpointed Viterbi.
             for bi in numba.prange(bs):
                 s = s0 + bi
+                for f in range(length):
+                    batch_path[bi, f] = _NO_SITE
                 em = np.empty(7, np.float64)
                 score = np.empty(states, np.float64)
                 following = np.empty(states, np.float64)
                 row_best = np.empty(rows, np.float64)
-                step_cost = np.empty(length, np.float64)
+                row_second = np.empty(rows, np.float64)
+                chk_site = np.empty(n_chk, np.int32)
                 chk_score = np.empty((n_chk, states), np.float64)
 
-                # Forward pass: record informative sites, switch costs, and checkpoints every CHECKPOINT_STEP sites.
                 n = 0
                 mass = 0.0
                 seen = False
+                last_f = -1
+                had_tie = False
                 for f in range(length):
                     if seen:
                         mass += hazards[f]
                     if not kept[f]:
                         continue
                     column = columns[f]
-                    p0 = np.float64(evidence[s, column, 0])
-                    p1 = np.float64(evidence[s, column, 1])
-                    p2 = np.float64(evidence[s, column, 2])
                     raw0 = evidence[s, column, 0]
                     raw1 = evidence[s, column, 1]
-                    if not (p0 + p1 + p2 > 0.0) or (raw0 == raw1 and raw1 == evidence[s, column, 2]):
+                    raw2 = evidence[s, column, 2]
+                    p0 = np.float64(raw0)
+                    p1 = np.float64(raw1)
+                    p2 = np.float64(raw2)
+                    if not (p0 + p1 + p2 > 0.0) or (raw0 == raw1 and raw1 == raw2):
                         continue
                     _site_emissions(p0, p1, p2, partial[f], em)
-                    batch_sites[bi, n] = f
+                    last_f = f
                     if not seen:
                         for q_idx in range(states):
                             score[q_idx] = em[pair_code7(coded[first[q_idx], f], coded[second[q_idx], f])]
+                        chk_site[0] = f
                         for q_idx in range(states):
                             chk_score[0, q_idx] = score[q_idx]
-                        step_cost[0] = 0.0
                         seen = True
                         mass = 0.0
                         n += 1
@@ -260,226 +416,525 @@ def mosaic_evidence_components(evidence, columns, kept, partial, hazards, coded,
                         cost = 0.0
                     else:
                         cost = math.log1p(-rho * (1.0 - 1.0 / rows)) - math.log(rho) + math.log(rows)
-                    step_cost[n] = cost
                     mass = 0.0
                     for x in range(rows):
                         row_best[x] = -np.inf
+                        row_second[x] = -np.inf
                     overall = -np.inf
+                    overall_second = -np.inf
                     for q_idx in range(states):
                         a = first[q_idx]
                         b = second[q_idx]
                         u = score[q_idx]
                         if u > row_best[a]:
+                            row_second[a] = row_best[a]
                             row_best[a] = u
-                        if u > row_best[b]:
-                            row_best[b] = u
+                        elif u > row_second[a]:
+                            row_second[a] = u
+                        if b != a:
+                            if u > row_best[b]:
+                                row_second[b] = row_best[b]
+                                row_best[b] = u
+                            elif u > row_second[b]:
+                                row_second[b] = u
                         if u > overall:
+                            overall_second = overall
                             overall = u
+                        elif u > overall_second:
+                            overall_second = u
                     for q_idx in range(states):
                         a = first[q_idx]
                         b = second[q_idx]
-                        best = score[q_idx]
-                        val = row_best[a] - cost
-                        if val > best:
-                            best = val
-                        val = row_best[b] - cost
-                        if val > best:
-                            best = val
-                        val = overall - 2.0 * cost
-                        if val > best:
-                            best = val
+                        v0 = score[q_idx]
+                        v1 = row_best[a] - cost
+                        v2 = row_best[b] - cost
+                        v3 = overall - 2.0 * cost
+                        best = v0
+                        if v1 > best:
+                            best = v1
+                        if v2 > best:
+                            best = v2
+                        if v3 > best:
+                            best = v3
+                        tol = _SEQ_TIE_TOL * (1.0 + abs(best)) if np.isfinite(best) else 0.0
+                        if not had_tie:
+                            n_best = 0
+                            if v0 >= best - tol:
+                                n_best += 1
+                            if v1 >= best - tol:
+                                n_best += 1
+                                if row_second[a] - cost >= best - tol:
+                                    had_tie = True
+                            if b != a and v2 >= best - tol:
+                                n_best += 1
+                                if row_second[b] - cost >= best - tol:
+                                    had_tie = True
+                            if v3 >= best - tol:
+                                n_best += 1
+                                if overall_second - 2.0 * cost >= best - tol:
+                                    had_tie = True
+                            if n_best >= 2:
+                                had_tie = True
                         following[q_idx] = best + em[pair_code7(coded[a, f], coded[b, f])]
                     for q_idx in range(states):
                         score[q_idx] = following[q_idx]
-                    if n % CHECKPOINT_STEP == 0:
-                        c_idx = n // CHECKPOINT_STEP
+                    if n % chk_step == 0:
+                        c_idx = n // chk_step
+                        chk_site[c_idx] = f
                         for q_idx in range(states):
                             chk_score[c_idx, q_idx] = score[q_idx]
                     n += 1
 
-                batch_n[bi] = n
                 if n == 0:
                     continue
 
-                # Terminal argmax (strict >)
+                end_best = -np.inf
+                end_second = -np.inf
+                for cand in range(states):
+                    u = score[cand]
+                    if u > end_best:
+                        end_second = end_best
+                        end_best = u
+                    elif u > end_second:
+                        end_second = u
+                tol_end = _SEQ_TIE_TOL * (1.0 + abs(end_best)) if np.isfinite(end_best) else 0.0
+                if end_second >= end_best - tol_end:
+                    had_tie = True
                 best_q = 0
                 for cand in range(states):
-                    if score[cand] > score[best_q]:
+                    if score[cand] >= end_best - tol_end:
                         best_q = cand
-                batch_path[bi, n - 1] = best_q
+                        break
+                batch_path[bi, last_f] = best_q
+                if n == 1:
+                    continue
+                batch_had_tie[bi] = had_tie
 
                 # Chunked backward traceback from checkpointed forward scores
-                choice = np.empty((CHECKPOINT_STEP + 1, states), np.uint8)
-                partner = np.empty((CHECKPOINT_STEP + 1, rows), np.uint8)
-                best_pair = np.empty(CHECKPOINT_STEP + 1, np.uint16)
-                last_c = (n - 1) // CHECKPOINT_STEP
+                choice = np.empty((chk_step + 1, states), np.uint8)
+                partner = np.empty((chk_step + 1, rows), np.uint8)
+                best_pair = np.empty(chk_step + 1, np.uint16)
+                chunk_sites = np.empty(chk_step + 1, np.int32)
+                last_c = (n - 1) // chk_step
                 cur_q = best_q
                 for c_idx in range(last_c, -1, -1):
-                    lo = c_idx * CHECKPOINT_STEP
-                    hi = (c_idx + 1) * CHECKPOINT_STEP
+                    lo = c_idx * chk_step
+                    hi = (c_idx + 1) * chk_step
                     if hi > n - 1:
                         hi = n - 1
+                    f_lo = int(chk_site[c_idx])
                     if hi == lo:
-                        batch_path[bi, lo] = cur_q
+                        batch_path[bi, f_lo] = cur_q
                         continue
+                    f_hi = int(chk_site[c_idx + 1]) if c_idx < last_c else last_f
                     for q_idx in range(states):
                         score[q_idx] = chk_score[c_idx, q_idx]
-                    for j in range(lo + 1, hi + 1):
-                        off = j - lo
-                        f = batch_sites[bi, j]
+                    chunk_sites[0] = f_lo
+                    mass = 0.0
+                    off = 0
+                    for f in range(f_lo + 1, f_hi + 1):
+                        mass += hazards[f]
+                        if not kept[f]:
+                            continue
                         column = columns[f]
-                        p0 = np.float64(evidence[s, column, 0])
-                        p1 = np.float64(evidence[s, column, 1])
-                        p2 = np.float64(evidence[s, column, 2])
+                        raw0 = evidence[s, column, 0]
+                        raw1 = evidence[s, column, 1]
+                        raw2 = evidence[s, column, 2]
+                        p0 = np.float64(raw0)
+                        p1 = np.float64(raw1)
+                        p2 = np.float64(raw2)
+                        if not (p0 + p1 + p2 > 0.0) or (raw0 == raw1 and raw1 == raw2):
+                            continue
+                        off += 1
+                        chunk_sites[off] = f
                         _site_emissions(p0, p1, p2, partial[f], em)
-                        cost = step_cost[j]
+                        rho = -math.expm1(-mass)
+                        if rho < floor:
+                            rho = floor
+                        if rho >= 1.0:
+                            cost = 0.0
+                        else:
+                            cost = math.log1p(-rho * (1.0 - 1.0 / rows)) - math.log(rho) + math.log(rows)
+                        mass = 0.0
                         for x in range(rows):
                             row_best[x] = -np.inf
                         overall = -np.inf
-                        overall_pair = 0
                         for q_idx in range(states):
                             a = first[q_idx]
                             b = second[q_idx]
                             u = score[q_idx]
                             if u > row_best[a]:
                                 row_best[a] = u
-                                partner[off, a] = b
                             if u > row_best[b]:
                                 row_best[b] = u
-                                partner[off, b] = a
                             if u > overall:
                                 overall = u
+                        tol_ov = _SEQ_TIE_TOL * (1.0 + abs(overall)) if np.isfinite(overall) else 0.0
+                        overall_pair = -1
+                        for x in range(rows):
+                            partner[off, x] = 255
+                        for q_idx in range(states):
+                            a = first[q_idx]
+                            b = second[q_idx]
+                            u = score[q_idx]
+                            tol_a = _SEQ_TIE_TOL * (1.0 + abs(row_best[a])) if np.isfinite(row_best[a]) else 0.0
+                            if partner[off, a] == 255 and u >= row_best[a] - tol_a:
+                                partner[off, a] = b
+                            tol_b = _SEQ_TIE_TOL * (1.0 + abs(row_best[b])) if np.isfinite(row_best[b]) else 0.0
+                            if partner[off, b] == 255 and u >= row_best[b] - tol_b:
+                                partner[off, b] = a
+                            if overall_pair < 0 and u >= overall - tol_ov:
                                 overall_pair = q_idx
                         best_pair[off] = overall_pair
                         for q_idx in range(states):
                             a = first[q_idx]
                             b = second[q_idx]
-                            best = score[q_idx]
-                            mv = 0
-                            val = row_best[a] - cost
-                            if val > best:
-                                best = val
+                            v0 = score[q_idx]
+                            v1 = row_best[a] - cost
+                            v2 = row_best[b] - cost
+                            v3 = overall - 2.0 * cost
+                            best = v0
+                            if v1 > best:
+                                best = v1
+                            if v2 > best:
+                                best = v2
+                            if v3 > best:
+                                best = v3
+                            tol_b = _SEQ_TIE_TOL * (1.0 + abs(best)) if np.isfinite(best) else 0.0
+                            if v0 >= best - tol_b:
+                                mv = 0
+                            elif v1 >= best - tol_b and (b == a or v1 >= v2 - tol_b):
                                 mv = 1
-                            val = row_best[b] - cost
-                            if val > best:
-                                best = val
+                            elif v2 >= best - tol_b:
                                 mv = 2
-                            val = overall - 2.0 * cost
-                            if val > best:
-                                best = val
+                            else:
                                 mv = 3
                             choice[off, q_idx] = mv
                             following[q_idx] = best + em[pair_code7(coded[a, f], coded[b, f])]
                         for q_idx in range(states):
                             score[q_idx] = following[q_idx]
-                    for j in range(hi, lo, -1):
-                        off = j - lo
-                        mv = choice[off, cur_q]
+                    for step in range(hi - lo, 0, -1):
+                        mv = choice[step, cur_q]
                         if mv == 1 or mv == 2:
                             held = first[cur_q] if mv == 1 else second[cur_q]
-                            other = np.int64(partner[off, held])
+                            other = np.int64(partner[step, held])
                             low = held if held <= other else other
                             high = other if held <= other else held
                             cur_q = low * rows - low * (low - 1) // 2 + (high - low)
                         elif mv == 3:
-                            cur_q = np.int64(best_pair[off])
-                        batch_path[bi, j - 1] = cur_q
+                            cur_q = np.int64(best_pair[step])
+                        batch_path[bi, chunk_sites[step - 1]] = cur_q
 
-            # Accumulate E_r, E_null, N_f in strict ascending sample order (bitwise thread-invariant).
-            if ts > 1:
-                for ti in numba.prange(ts):
-                    r = tested[t0 + ti]
+            # Only for samples where a tie occurred: decode reversed checkpointed Viterbi.
+            tie_slot = np.full(bs, -1, np.int64)
+            n_tied = 0
+            for bi in range(bs):
+                if batch_had_tie[bi]:
+                    tie_slot[bi] = n_tied
+                    n_tied += 1
+            if n_tied > 0:
+                tied_bi = np.empty(n_tied, np.int64)
+                for bi in range(bs):
+                    if tie_slot[bi] >= 0:
+                        tied_bi[tie_slot[bi]] = bi
+                batch_path_rev = np.empty((n_tied, length), np.uint16)
+                for ti_s in numba.prange(n_tied):
+                    bi = tied_bi[ti_s]
+                    s = s0 + bi
+                    for f in range(length):
+                        batch_path_rev[ti_s, f] = _NO_SITE
                     em = np.empty(7, np.float64)
-                    for bi in range(bs):
-                        s = s0 + bi
-                        n = batch_n[bi]
-                        for j in range(n):
-                            q_idx = batch_path[bi, j]
+                    score = np.empty(states, np.float64)
+                    following = np.empty(states, np.float64)
+                    row_best = np.empty(rows, np.float64)
+                    chk_site = np.empty(n_chk, np.int32)
+                    chk_score = np.empty((n_chk, states), np.float64)
+
+                    n = 0
+                    mass = 0.0
+                    seen = False
+                    last_f = -1
+                    for f in range(length - 1, -1, -1):
+                        if not kept[f]:
+                            if seen:
+                                mass += hazards[f]
+                            continue
+                        column = columns[f]
+                        raw0 = evidence[s, column, 0]
+                        raw1 = evidence[s, column, 1]
+                        raw2 = evidence[s, column, 2]
+                        p0 = np.float64(raw0)
+                        p1 = np.float64(raw1)
+                        p2 = np.float64(raw2)
+                        if not (p0 + p1 + p2 > 0.0) or (raw0 == raw1 and raw1 == raw2):
+                            if seen:
+                                mass += hazards[f]
+                            continue
+                        _site_emissions(p0, p1, p2, partial[f], em)
+                        last_f = f
+                        if not seen:
+                            for q_idx in range(states):
+                                score[q_idx] = em[pair_code7(coded[first[q_idx], f], coded[second[q_idx], f])]
+                            chk_site[0] = f
+                            for q_idx in range(states):
+                                chk_score[0, q_idx] = score[q_idx]
+                            seen = True
+                            mass = hazards[f]
+                            n += 1
+                            continue
+                        rho = -math.expm1(-mass)
+                        if rho < floor:
+                            rho = floor
+                        if rho >= 1.0:
+                            cost = 0.0
+                        else:
+                            cost = math.log1p(-rho * (1.0 - 1.0 / rows)) - math.log(rho) + math.log(rows)
+                        mass = hazards[f]
+                        for x in range(rows):
+                            row_best[x] = -np.inf
+                        overall = -np.inf
+                        for q_idx in range(states):
                             a = first[q_idx]
                             b = second[q_idx]
-                            if a != r and b != r:
+                            u = score[q_idx]
+                            if u > row_best[a]:
+                                row_best[a] = u
+                            if u > row_best[b]:
+                                row_best[b] = u
+                            if u > overall:
+                                overall = u
+                        for q_idx in range(states):
+                            a = first[q_idx]
+                            b = second[q_idx]
+                            best = score[q_idx]
+                            val = row_best[a] - cost
+                            if val > best:
+                                best = val
+                            val = row_best[b] - cost
+                            if val > best:
+                                best = val
+                            val = overall - 2.0 * cost
+                            if val > best:
+                                best = val
+                            following[q_idx] = best + em[pair_code7(coded[a, f], coded[b, f])]
+                        for q_idx in range(states):
+                            score[q_idx] = following[q_idx]
+                        if n % chk_step == 0:
+                            c_idx = n // chk_step
+                            chk_site[c_idx] = f
+                            for q_idx in range(states):
+                                chk_score[c_idx, q_idx] = score[q_idx]
+                        n += 1
+
+                    end_best = -np.inf
+                    for cand in range(states):
+                        if score[cand] > end_best:
+                            end_best = score[cand]
+                    tol_end = _SEQ_TIE_TOL * (1.0 + abs(end_best)) if np.isfinite(end_best) else 0.0
+                    best_q = 0
+                    for cand in range(states):
+                        if score[cand] >= end_best - tol_end:
+                            best_q = cand
+                            break
+                    batch_path_rev[ti_s, last_f] = best_q
+                    if n <= 1:
+                        continue
+                    choice = np.empty((chk_step + 1, states), np.uint8)
+                    partner = np.empty((chk_step + 1, rows), np.uint8)
+                    best_pair = np.empty(chk_step + 1, np.uint16)
+                    chunk_sites = np.empty(chk_step + 1, np.int32)
+                    last_c = (n - 1) // chk_step
+                    cur_q = best_q
+                    for c_idx in range(last_c, -1, -1):
+                        lo = c_idx * chk_step
+                        hi = (c_idx + 1) * chk_step
+                        if hi > n - 1:
+                            hi = n - 1
+                        f_lo = int(chk_site[c_idx])
+                        if hi == lo:
+                            batch_path_rev[ti_s, f_lo] = cur_q
+                            continue
+                        f_hi = int(chk_site[c_idx + 1]) if c_idx < last_c else last_f
+                        for q_idx in range(states):
+                            score[q_idx] = chk_score[c_idx, q_idx]
+                        chunk_sites[0] = f_lo
+                        mass = hazards[f_lo]
+                        off = 0
+                        for f in range(f_lo - 1, f_hi - 1, -1):
+                            if not kept[f]:
+                                mass += hazards[f]
                                 continue
-                            f = batch_sites[bi, j]
                             column = columns[f]
-                            p0 = np.float64(evidence[s, column, 0])
-                            p1 = np.float64(evidence[s, column, 1])
-                            p2 = np.float64(evidence[s, column, 2])
+                            raw0 = evidence[s, column, 0]
+                            raw1 = evidence[s, column, 1]
+                            raw2 = evidence[s, column, 2]
+                            p0 = np.float64(raw0)
+                            p1 = np.float64(raw1)
+                            p2 = np.float64(raw2)
+                            if not (p0 + p1 + p2 > 0.0) or (raw0 == raw1 and raw1 == raw2):
+                                mass += hazards[f]
+                                continue
+                            off += 1
+                            chunk_sites[off] = f
                             _site_emissions(p0, p1, p2, partial[f], em)
-                            dbl = a == r and b == r
-                            p = b if a == r else a
-                            ra = coded[r, f]
-                            pa = coded[p, f]
-                            er = em[pair_code7(ra, pa)]
-                            N_f[ti, f] += 1
-                            E_r[ti, f] += er
-                            for x in range(alternatives):
-                                if exclude and x == r:
-                                    continue
-                                xa = alternative[x, f]
-                                ea = em[pair_code7(xa, xa)] if dbl else em[pair_code7(xa, pa)]
-                                if (not dbl) and ra >= 0 and xa >= 0 and pa >= 0 and ra != xa and ra == pa:
-                                    en = er if er > ea else ea
+                            rho = -math.expm1(-mass)
+                            if rho < floor:
+                                rho = floor
+                            if rho >= 1.0:
+                                cost = 0.0
+                            else:
+                                cost = math.log1p(-rho * (1.0 - 1.0 / rows)) - math.log(rho) + math.log(rows)
+                            mass = hazards[f]
+                            for x in range(rows):
+                                row_best[x] = -np.inf
+                            overall = -np.inf
+                            for q_idx in range(states):
+                                a = first[q_idx]
+                                b = second[q_idx]
+                                u = score[q_idx]
+                                if u > row_best[a]:
+                                    row_best[a] = u
+                                if u > row_best[b]:
+                                    row_best[b] = u
+                                if u > overall:
+                                    overall = u
+                            tol_ov = _SEQ_TIE_TOL * (1.0 + abs(overall)) if np.isfinite(overall) else 0.0
+                            overall_pair = -1
+                            for x in range(rows):
+                                partner[off, x] = 255
+                            for q_idx in range(states):
+                                a = first[q_idx]
+                                b = second[q_idx]
+                                u = score[q_idx]
+                                tol_a = _SEQ_TIE_TOL * (1.0 + abs(row_best[a])) if np.isfinite(row_best[a]) else 0.0
+                                if partner[off, a] == 255 and u >= row_best[a] - tol_a:
+                                    partner[off, a] = b
+                                tol_b = _SEQ_TIE_TOL * (1.0 + abs(row_best[b])) if np.isfinite(row_best[b]) else 0.0
+                                if partner[off, b] == 255 and u >= row_best[b] - tol_b:
+                                    partner[off, b] = a
+                                if overall_pair < 0 and u >= overall - tol_ov:
+                                    overall_pair = q_idx
+                            best_pair[off] = overall_pair
+                            for q_idx in range(states):
+                                a = first[q_idx]
+                                b = second[q_idx]
+                                v0 = score[q_idx]
+                                v1 = row_best[a] - cost
+                                v2 = row_best[b] - cost
+                                v3 = overall - 2.0 * cost
+                                best = v0
+                                if v1 > best:
+                                    best = v1
+                                if v2 > best:
+                                    best = v2
+                                if v3 > best:
+                                    best = v3
+                                tol_b = _SEQ_TIE_TOL * (1.0 + abs(best)) if np.isfinite(best) else 0.0
+                                if v0 >= best - tol_b:
+                                    mv = 0
+                                elif v1 >= best - tol_b and (b == a or v1 >= v2 - tol_b):
+                                    mv = 1
+                                elif v2 >= best - tol_b:
+                                    mv = 2
                                 else:
-                                    en = ea
-                                E_null[ti, x, f] += en
+                                    mv = 3
+                                choice[off, q_idx] = mv
+                                following[q_idx] = best + em[pair_code7(coded[a, f], coded[b, f])]
+                            for q_idx in range(states):
+                                score[q_idx] = following[q_idx]
+                        for step in range(hi - lo, 0, -1):
+                            mv = choice[step, cur_q]
+                            if mv == 1 or mv == 2:
+                                held = first[cur_q] if mv == 1 else second[cur_q]
+                                other = np.int64(partner[step, held])
+                                low = held if held <= other else other
+                                high = other if held <= other else held
+                                cur_q = low * rows - low * (low - 1) // 2 + (high - low)
+                            elif mv == 3:
+                                cur_q = np.int64(best_pair[step])
+                            batch_path_rev[ti_s, chunk_sites[step - 1]] = cur_q
             else:
-                # Single tested row: accumulate E_r/N_f once, then parallelize over alternative rows x.
-                r = tested[t0]
-                em0 = np.empty(7, np.float64)
+                batch_path_rev = np.empty((1, 1), np.uint16)
+
+            # Accumulate E_r, E_allele, sparse E_unk, N_f with half-unit weights (w = 2 untied, w = 1 fwd + 1 rev tied)
+            # in strict ascending sample order across disjoint site chunks.
+            for chunk in numba.prange(n_chunks):
+                c_lo = (length * chunk) // n_chunks
+                c_hi = (length * (chunk + 1)) // n_chunks
+                em = np.empty(7, np.float64)
                 for bi in range(bs):
                     s = s0 + bi
-                    n = batch_n[bi]
-                    for j in range(n):
-                        q_idx = batch_path[bi, j]
-                        a = first[q_idx]
-                        b = second[q_idx]
-                        if a != r and b != r:
+                    slot = tie_slot[bi]
+                    for f in range(c_lo, c_hi):
+                        q_fwd = batch_path[bi, f]
+                        if q_fwd == _NO_SITE:
                             continue
-                        f = batch_sites[bi, j]
-                        column = columns[f]
-                        p0 = np.float64(evidence[s, column, 0])
-                        p1 = np.float64(evidence[s, column, 1])
-                        p2 = np.float64(evidence[s, column, 2])
-                        _site_emissions(p0, p1, p2, partial[f], em0)
-                        p = b if a == r else a
-                        N_f[0, f] += 1
-                        E_r[0, f] += em0[pair_code7(coded[r, f], coded[p, f])]
-                for x in numba.prange(alternatives):
-                    if exclude and x == r:
-                        continue
-                    em = np.empty(7, np.float64)
-                    for bi in range(bs):
-                        s = s0 + bi
-                        n = batch_n[bi]
-                        for j in range(n):
-                            q_idx = batch_path[bi, j]
-                            a = first[q_idx]
-                            b = second[q_idx]
-                            if a != r and b != r:
-                                continue
-                            f = batch_sites[bi, j]
-                            column = columns[f]
-                            p0 = np.float64(evidence[s, column, 0])
-                            p1 = np.float64(evidence[s, column, 1])
-                            p2 = np.float64(evidence[s, column, 2])
-                            _site_emissions(p0, p1, p2, partial[f], em)
-                            dbl = a == r and b == r
-                            p = b if a == r else a
-                            ra = coded[r, f]
-                            pa = coded[p, f]
-                            xa = alternative[x, f]
-                            er = em[pair_code7(ra, pa)]
-                            ea = em[pair_code7(xa, xa)] if dbl else em[pair_code7(xa, pa)]
-                            if (not dbl) and ra >= 0 and xa >= 0 and pa >= 0 and ra != xa and ra == pa:
-                                en = er if er > ea else ea
+                        if slot >= 0:
+                            q_rev = batch_path_rev[slot, f]
+                            if q_rev == q_fwd:
+                                a = first[q_fwd]
+                                b = second[q_fwd]
+                                if head[a] < 0 and (b == a or head[b] < 0):
+                                    continue
+                                column = columns[f]
+                                _site_emissions(
+                                    np.float64(evidence[s, column, 0]),
+                                    np.float64(evidence[s, column, 1]),
+                                    np.float64(evidence[s, column, 2]),
+                                    partial[f],
+                                    em,
+                                )
+                                _accum_carrier(
+                                    q_fwd, 2, 2.0, first, second, head, nxt, coded, alternative, exclude,
+                                    alternatives, u_map, em, f, N_f, E_r, E_allele, E_unk,
+                                )
                             else:
-                                en = ea
-                            E_null[0, x, f] += en
+                                a1, b1 = first[q_fwd], second[q_fwd]
+                                a2, b2 = first[q_rev], second[q_rev]
+                                need1 = head[a1] >= 0 or (b1 != a1 and head[b1] >= 0)
+                                need2 = head[a2] >= 0 or (b2 != a2 and head[b2] >= 0)
+                                if not (need1 or need2):
+                                    continue
+                                column = columns[f]
+                                _site_emissions(
+                                    np.float64(evidence[s, column, 0]),
+                                    np.float64(evidence[s, column, 1]),
+                                    np.float64(evidence[s, column, 2]),
+                                    partial[f],
+                                    em,
+                                )
+                                if need1:
+                                    _accum_carrier(
+                                        q_fwd, 1, 1.0, first, second, head, nxt, coded, alternative, exclude,
+                                        alternatives, u_map, em, f, N_f, E_r, E_allele, E_unk,
+                                    )
+                                if need2:
+                                    _accum_carrier(
+                                        q_rev, 1, 1.0, first, second, head, nxt, coded, alternative, exclude,
+                                        alternatives, u_map, em, f, N_f, E_r, E_allele, E_unk,
+                                    )
+                        else:
+                            a = first[q_fwd]
+                            b = second[q_fwd]
+                            if head[a] < 0 and (b == a or head[b] < 0):
+                                continue
+                            column = columns[f]
+                            _site_emissions(
+                                np.float64(evidence[s, column, 0]),
+                                np.float64(evidence[s, column, 1]),
+                                np.float64(evidence[s, column, 2]),
+                                partial[f],
+                                em,
+                            )
+                            _accum_carrier(
+                                q_fwd, 2, 2.0, first, second, head, nxt, coded, alternative, exclude,
+                                alternatives, u_map, em, f, N_f, E_r, E_allele, E_unk,
+                            )
 
         # Fit ONE shared copying-model mosaic z per tested row and sum residual non-dropout evidence.
         for ti in numba.prange(ts):
             r = tested[t0 + ti]
-            cov = np.empty(length, np.int64)
+            cov = np.empty(length, np.int32)
             n_cov = 0
             n_seq = 0
             has_called_seq = False
@@ -498,18 +953,19 @@ def mosaic_evidence_components(evidence, columns, kept, partial, hazards, coded,
                 out_sw[t0 + ti] = 0.0
                 continue
             alloc_n = n_seq if has_called_seq else n_cov
-            back = np.empty((alloc_n, alternatives), np.int16)
+            back = np.empty((alloc_n, alternatives), np.uint8)
             dp = np.full(alternatives, -np.inf, np.float64)
             step_c = np.zeros(n_cov, np.float64)
-            prev_f = cov[0]
+            prev_f = int(cov[0])
             inv0 = 1.0 / float(N_f[ti, prev_f])
             for x in range(alternatives):
                 if exclude and x == r:
                     continue
-                dp[x] = E_null[ti, x, prev_f] * inv0
+                dp[x] = _e_null_entry(E_allele, E_unk, u_map, ti, x, prev_f, alternative[x, prev_f]) * inv0
                 back[0, x] = x
+            data_tie = False
             for idx in range(1, n_cov):
-                f = cov[idx]
+                f = int(cov[idx])
                 mass = 0.0
                 for g in range(prev_f + 1, f + 1):
                     mass += hazards[g]
@@ -523,51 +979,151 @@ def mosaic_evidence_components(evidence, columns, kept, partial, hazards, coded,
                     c = math.log1p(-rho * (1.0 - 1.0 / ka)) - math.log(rho) + math.log(ka)
                 step_c[idx] = c
                 best_prev = -np.inf
+                second_prev = -np.inf
+                for x in range(alternatives):
+                    if exclude and x == r:
+                        continue
+                    v = dp[x]
+                    if v > best_prev:
+                        second_prev = best_prev
+                        best_prev = v
+                    elif v > second_prev:
+                        second_prev = v
+                tol_p = _SEQ_TIE_TOL * (1.0 + abs(best_prev)) if np.isfinite(best_prev) else 0.0
+                if second_prev >= best_prev - tol_p:
+                    data_tie = True
                 best_x = 0
                 for x in range(alternatives):
                     if exclude and x == r:
                         continue
-                    if dp[x] > best_prev:
-                        best_prev = dp[x]
+                    if dp[x] >= best_prev - tol_p:
                         best_x = x
+                        break
                 inv_n = 1.0 / float(N_f[ti, f])
                 sw_val = best_prev - c
                 for x in range(alternatives):
                     if exclude and x == r:
                         continue
-                    if sw_val > dp[x]:
-                        dp[x] = sw_val + E_null[ti, x, f] * inv_n
+                    e_val = _e_null_entry(E_allele, E_unk, u_map, ti, x, f, alternative[x, f])
+                    stay_v = dp[x]
+                    scale_x = abs(sw_val) if abs(sw_val) >= abs(stay_v) else abs(stay_v)
+                    tol_x = _SEQ_TIE_TOL * (1.0 + scale_x) if np.isfinite(scale_x) else 0.0
+                    if abs(sw_val - stay_v) <= tol_x:
+                        data_tie = True
+                    top_v = sw_val if sw_val > stay_v else stay_v
+                    if sw_val > stay_v + tol_x:
+                        dp[x] = top_v + e_val * inv_n
                         back[idx, x] = best_x
                     else:
-                        dp[x] += E_null[ti, x, f] * inv_n
+                        dp[x] = top_v + e_val * inv_n
                         back[idx, x] = x
             best_end = -np.inf
+            second_end = -np.inf
+            for x in range(alternatives):
+                if exclude and x == r:
+                    continue
+                v = dp[x]
+                if v > best_end:
+                    second_end = best_end
+                    best_end = v
+                elif v > second_end:
+                    second_end = v
+            tol_end = _SEQ_TIE_TOL * (1.0 + abs(best_end)) if np.isfinite(best_end) else 0.0
+            if second_end >= best_end - tol_end:
+                data_tie = True
             cur = 0
             for x in range(alternatives):
                 if exclude and x == r:
                     continue
-                if dp[x] > best_end:
-                    best_end = dp[x]
+                if dp[x] >= best_end - tol_end:
                     cur = x
-            # Traceback z_data from n_cov - 1 down to 0, summing E_r[f] - E_null[z_f, f] and z's own switch costs
-            # in ascending site order via buffer.
-            z_buf = np.empty(alloc_n, np.int16)
+                    break
+            z_buf = np.empty(alloc_n, np.uint8)
             for idx in range(n_cov - 1, -1, -1):
                 z_buf[idx] = cur
                 cur = int(back[idx, cur])
             total_g = 0.0
             total_sw = 0.0
             for idx in range(n_cov):
-                f = cov[idx]
-                total_g += E_r[ti, f] - E_null[ti, int(z_buf[idx]), f]
+                f = int(cov[idx])
+                zx = int(z_buf[idx])
+                total_g += E_r[ti, f] - _e_null_entry(E_allele, E_unk, u_map, ti, zx, f, alternative[zx, f])
                 if idx > 0 and z_buf[idx] != z_buf[idx - 1]:
                     total_sw += step_c[idx]
 
-            # Also fit a single-copy haplotype-sequence copying mosaic z_seq (S-invariant, 0/1 symmetric) over all
-            # covered or kept-called sites using the lexicographic additive pair (dp_seq, dp_data): discrete ties in
-            # sequence score break strictly by higher cohort data score E_null, preserving exact chromosome-mirror
-            # symmetry and alternative row-order invariance. Covered-to-covered step_c[:n_cov] stays intact so
-            # total_sw_seq is measured on covered transitions only.
+            # Average forward and reversed z_data Viterbi whenever any tie occurs.
+            if data_tie and n_cov >= 2:
+                for x in range(alternatives):
+                    dp[x] = -np.inf
+                last_f = int(cov[n_cov - 1])
+                inv_last = 1.0 / float(N_f[ti, last_f])
+                for x in range(alternatives):
+                    if exclude and x == r:
+                        continue
+                    dp[x] = _e_null_entry(E_allele, E_unk, u_map, ti, x, last_f, alternative[x, last_f]) * inv_last
+                    back[n_cov - 1, x] = x
+                for idx in range(n_cov - 2, -1, -1):
+                    f = int(cov[idx])
+                    c = step_c[idx + 1]
+                    best_prev = -np.inf
+                    for x in range(alternatives):
+                        if exclude and x == r:
+                            continue
+                        if dp[x] > best_prev:
+                            best_prev = dp[x]
+                    tol_p = _SEQ_TIE_TOL * (1.0 + abs(best_prev)) if np.isfinite(best_prev) else 0.0
+                    best_x = 0
+                    for x in range(alternatives):
+                        if exclude and x == r:
+                            continue
+                        if dp[x] >= best_prev - tol_p:
+                            best_x = x
+                            break
+                    inv_n = 1.0 / float(N_f[ti, f])
+                    sw_val = best_prev - c
+                    for x in range(alternatives):
+                        if exclude and x == r:
+                            continue
+                        e_val = _e_null_entry(E_allele, E_unk, u_map, ti, x, f, alternative[x, f])
+                        stay_v = dp[x]
+                        scale_x = abs(sw_val) if abs(sw_val) >= abs(stay_v) else abs(stay_v)
+                        tol_x = _SEQ_TIE_TOL * (1.0 + scale_x) if np.isfinite(scale_x) else 0.0
+                        top_v = sw_val if sw_val > stay_v else stay_v
+                        if sw_val > stay_v + tol_x:
+                            dp[x] = top_v + e_val * inv_n
+                            back[idx, x] = best_x
+                        else:
+                            dp[x] = top_v + e_val * inv_n
+                            back[idx, x] = x
+                best_end = -np.inf
+                for x in range(alternatives):
+                    if exclude and x == r:
+                        continue
+                    if dp[x] > best_end:
+                        best_end = dp[x]
+                tol_end = _SEQ_TIE_TOL * (1.0 + abs(best_end)) if np.isfinite(best_end) else 0.0
+                cur = 0
+                for x in range(alternatives):
+                    if exclude and x == r:
+                        continue
+                    if dp[x] >= best_end - tol_end:
+                        cur = x
+                        break
+                for idx in range(n_cov):
+                    z_buf[idx] = cur
+                    cur = int(back[idx, cur])
+                total_g_rev = 0.0
+                total_sw_rev = 0.0
+                for idx in range(n_cov):
+                    f = int(cov[idx])
+                    zx = int(z_buf[idx])
+                    total_g_rev += E_r[ti, f] - _e_null_entry(E_allele, E_unk, u_map, ti, zx, f, alternative[zx, f])
+                    if idx > 0 and z_buf[idx] != z_buf[idx - 1]:
+                        total_sw_rev += step_c[idx]
+                total_g = 0.5 * (total_g + total_g_rev)
+                total_sw = 0.5 * (total_sw + total_sw_rev)
+
+            # Single-copy haplotype-sequence copying mosaic z_seq over all covered or kept-called sites.
             if has_called_seq:
                 seq_pos = 0
                 for f in range(length):
@@ -575,29 +1131,33 @@ def mosaic_evidence_components(evidence, columns, kept, partial, hazards, coded,
                         cov[seq_pos] = f
                         seq_pos += 1
                 dp_data = np.full(alternatives, -np.inf, np.float64)
+                seq_step_c = np.zeros(n_seq, np.float64)
                 for x in range(alternatives):
                     dp[x] = -np.inf
-                prev_f = cov[0]
+                prev_f = int(cov[0])
                 has_cov0 = N_f[ti, prev_f] > 0
                 ra0 = coded[r, prev_f] if kept[prev_f] else -1
                 for x in range(alternatives):
                     if exclude and x == r:
                         continue
+                    xa0 = alternative[x, prev_f]
                     if ra0 < 0:
                         em = 0.0
                     else:
-                        xa = alternative[x, prev_f]
-                        if xa == ra0:
+                        if xa0 == ra0:
                             em = 0.0
-                        elif xa >= 0:
+                        elif xa0 >= 0:
                             em = -_SEQ_MISMATCH_PENALTY
                         else:
                             em = -_SEQ_UNKNOWN_PENALTY
                     dp[x] = em
-                    dp_data[x] = E_null[ti, x, prev_f] if has_cov0 else 0.0
+                    dp_data[x] = (
+                        _e_null_entry(E_allele, E_unk, u_map, ti, x, prev_f, xa0) if has_cov0 else 0.0
+                    )
                     back[0, x] = x
+                seq_tie = False
                 for idx in range(1, n_seq):
-                    f = cov[idx]
+                    f = int(cov[idx])
                     mass = 0.0
                     for g in range(prev_f + 1, f + 1):
                         mass += hazards[g]
@@ -609,47 +1169,63 @@ def mosaic_evidence_components(evidence, columns, kept, partial, hazards, coded,
                         c = 0.0
                     else:
                         c = math.log1p(-rho * (1.0 - 1.0 / ka)) - math.log(rho) + math.log(ka)
-                    # Two-pass row-order-invariant lexicographic maximum of (dp[x], dp_data[x]).
+                    seq_step_c[idx] = c
                     max_seq = -np.inf
                     for x in range(alternatives):
                         if exclude and x == r:
                             continue
                         if dp[x] > max_seq:
                             max_seq = dp[x]
-                    tol_prev = _SEQ_TIE_TOL * (1.0 + abs(max_seq))
-                    best_prev_seq = -np.inf
+                    tol_prev = _SEQ_TIE_TOL * (1.0 + abs(max_seq)) if np.isfinite(max_seq) else 0.0
+                    n_in_band = 0
                     best_prev_data = -np.inf
+                    for x in range(alternatives):
+                        if exclude and x == r:
+                            continue
+                        if dp[x] >= max_seq - tol_prev:
+                            n_in_band += 1
+                            if dp_data[x] > best_prev_data:
+                                best_prev_data = dp_data[x]
+                    if n_in_band >= 2:
+                        seq_tie = True
+                    tol_pd = _SEQ_TIE_TOL * (1.0 + abs(best_prev_data)) if np.isfinite(best_prev_data) else 0.0
+                    best_prev_seq = -np.inf
                     best_x = 0
                     for x in range(alternatives):
                         if exclude and x == r:
                             continue
-                        if dp[x] >= max_seq - tol_prev and dp_data[x] > best_prev_data:
+                        if dp[x] >= max_seq - tol_prev and dp_data[x] >= best_prev_data - tol_pd:
                             best_prev_seq = dp[x]
                             best_prev_data = dp_data[x]
                             best_x = x
+                            break
                     sw_seq = best_prev_seq - c
                     has_cov = N_f[ti, f] > 0
                     ra = coded[r, f] if kept[f] else -1
                     for x in range(alternatives):
                         if exclude and x == r:
                             continue
+                        xa = alternative[x, f]
                         if ra < 0:
                             em = 0.0
                         else:
-                            xa = alternative[x, f]
                             if xa == ra:
                                 em = 0.0
                             elif xa >= 0:
                                 em = -_SEQ_MISMATCH_PENALTY
                             else:
                                 em = -_SEQ_UNKNOWN_PENALTY
-                        ed = E_null[ti, x, f] if has_cov else 0.0
+                        ed = _e_null_entry(E_allele, E_unk, u_map, ti, x, f, xa) if has_cov else 0.0
                         stay_seq = dp[x]
                         stay_data = dp_data[x]
                         scale_x = abs(sw_seq) if abs(sw_seq) >= abs(stay_seq) else abs(stay_seq)
-                        tol_x = _SEQ_TIE_TOL * (1.0 + scale_x)
+                        tol_x = _SEQ_TIE_TOL * (1.0 + scale_x) if np.isfinite(scale_x) else 0.0
+                        if abs(sw_seq - stay_seq) <= tol_x:
+                            seq_tie = True
+                        scale_d = abs(best_prev_data) if abs(best_prev_data) >= abs(stay_data) else abs(stay_data)
+                        tol_d = _SEQ_TIE_TOL * (1.0 + scale_d) if np.isfinite(scale_d) else 0.0
                         if sw_seq > stay_seq + tol_x or (
-                            abs(sw_seq - stay_seq) <= tol_x and best_prev_data > stay_data
+                            abs(sw_seq - stay_seq) <= tol_x and best_prev_data > stay_data + tol_d
                         ):
                             dp[x] = sw_seq + em
                             dp_data[x] = best_prev_data + ed
@@ -664,15 +1240,26 @@ def mosaic_evidence_components(evidence, columns, kept, partial, hazards, coded,
                         continue
                     if dp[x] > max_end_seq:
                         max_end_seq = dp[x]
-                tol_end = _SEQ_TIE_TOL * (1.0 + abs(max_end_seq))
+                tol_end = _SEQ_TIE_TOL * (1.0 + abs(max_end_seq)) if np.isfinite(max_end_seq) else 0.0
+                n_end_band = 0
                 best_end_data = -np.inf
+                for x in range(alternatives):
+                    if exclude and x == r:
+                        continue
+                    if dp[x] >= max_end_seq - tol_end:
+                        n_end_band += 1
+                        if dp_data[x] > best_end_data:
+                            best_end_data = dp_data[x]
+                if n_end_band >= 2:
+                    seq_tie = True
+                tol_ed = _SEQ_TIE_TOL * (1.0 + abs(best_end_data)) if np.isfinite(best_end_data) else 0.0
                 cur = 0
                 for x in range(alternatives):
                     if exclude and x == r:
                         continue
-                    if dp[x] >= max_end_seq - tol_end and dp_data[x] > best_end_data:
-                        best_end_data = dp_data[x]
+                    if dp[x] >= max_end_seq - tol_end and dp_data[x] >= best_end_data - tol_ed:
                         cur = x
+                        break
                 for idx in range(n_seq - 1, -1, -1):
                     z_buf[idx] = cur
                     cur = int(back[idx, cur])
@@ -681,22 +1268,230 @@ def mosaic_evidence_components(evidence, columns, kept, partial, hazards, coded,
                 c_idx = 0
                 prev_z = -1
                 for idx in range(n_seq):
-                    f = cov[idx]
+                    f = int(cov[idx])
                     if N_f[ti, f] > 0:
                         cur_z = int(z_buf[idx])
-                        total_g_seq += E_r[ti, f] - E_null[ti, cur_z, f]
+                        total_g_seq += E_r[ti, f] - _e_null_entry(
+                            E_allele, E_unk, u_map, ti, cur_z, f, alternative[cur_z, f]
+                        )
                         if c_idx > 0 and cur_z != prev_z:
                             total_sw_seq += step_c[c_idx]
                         prev_z = cur_z
                         c_idx += 1
-                if total_g_seq < total_g or (total_g_seq == total_g and total_sw_seq < total_sw):
+
+                # Average forward and reversed z_seq Viterbi whenever any tie occurs.
+                if seq_tie and n_seq >= 2:
+                    for x in range(alternatives):
+                        dp[x] = -np.inf
+                        dp_data[x] = -np.inf
+                    last_f = int(cov[n_seq - 1])
+                    has_cov_last = N_f[ti, last_f] > 0
+                    ra_last = coded[r, last_f] if kept[last_f] else -1
+                    for x in range(alternatives):
+                        if exclude and x == r:
+                            continue
+                        xa_last = alternative[x, last_f]
+                        if ra_last < 0:
+                            em = 0.0
+                        else:
+                            if xa_last == ra_last:
+                                em = 0.0
+                            elif xa_last >= 0:
+                                em = -_SEQ_MISMATCH_PENALTY
+                            else:
+                                em = -_SEQ_UNKNOWN_PENALTY
+                        dp[x] = em
+                        dp_data[x] = (
+                            _e_null_entry(E_allele, E_unk, u_map, ti, x, last_f, xa_last) if has_cov_last else 0.0
+                        )
+                        back[n_seq - 1, x] = x
+                    for idx in range(n_seq - 2, -1, -1):
+                        f = int(cov[idx])
+                        c = seq_step_c[idx + 1]
+                        max_seq = -np.inf
+                        for x in range(alternatives):
+                            if exclude and x == r:
+                                continue
+                            if dp[x] > max_seq:
+                                max_seq = dp[x]
+                        tol_prev = _SEQ_TIE_TOL * (1.0 + abs(max_seq)) if np.isfinite(max_seq) else 0.0
+                        best_prev_data = -np.inf
+                        for x in range(alternatives):
+                            if exclude and x == r:
+                                continue
+                            if dp[x] >= max_seq - tol_prev and dp_data[x] > best_prev_data:
+                                best_prev_data = dp_data[x]
+                        tol_pd = _SEQ_TIE_TOL * (1.0 + abs(best_prev_data)) if np.isfinite(best_prev_data) else 0.0
+                        best_prev_seq = -np.inf
+                        best_x = 0
+                        for x in range(alternatives):
+                            if exclude and x == r:
+                                continue
+                            if dp[x] >= max_seq - tol_prev and dp_data[x] >= best_prev_data - tol_pd:
+                                best_prev_seq = dp[x]
+                                best_prev_data = dp_data[x]
+                                best_x = x
+                                break
+                        sw_seq = best_prev_seq - c
+                        has_cov = N_f[ti, f] > 0
+                        ra = coded[r, f] if kept[f] else -1
+                        for x in range(alternatives):
+                            if exclude and x == r:
+                                continue
+                            xa = alternative[x, f]
+                            if ra < 0:
+                                em = 0.0
+                            else:
+                                if xa == ra:
+                                    em = 0.0
+                                elif xa >= 0:
+                                    em = -_SEQ_MISMATCH_PENALTY
+                                else:
+                                    em = -_SEQ_UNKNOWN_PENALTY
+                            ed = _e_null_entry(E_allele, E_unk, u_map, ti, x, f, xa) if has_cov else 0.0
+                            stay_seq = dp[x]
+                            stay_data = dp_data[x]
+                            scale_x = abs(sw_seq) if abs(sw_seq) >= abs(stay_seq) else abs(stay_seq)
+                            tol_x = _SEQ_TIE_TOL * (1.0 + scale_x) if np.isfinite(scale_x) else 0.0
+                            scale_d = abs(best_prev_data) if abs(best_prev_data) >= abs(stay_data) else abs(stay_data)
+                            tol_d = _SEQ_TIE_TOL * (1.0 + scale_d) if np.isfinite(scale_d) else 0.0
+                            if sw_seq > stay_seq + tol_x or (
+                                abs(sw_seq - stay_seq) <= tol_x and best_prev_data > stay_data + tol_d
+                            ):
+                                dp[x] = sw_seq + em
+                                dp_data[x] = best_prev_data + ed
+                                back[idx, x] = best_x
+                            else:
+                                dp[x] = stay_seq + em
+                                dp_data[x] = stay_data + ed
+                                back[idx, x] = x
+                    max_end_seq = -np.inf
+                    for x in range(alternatives):
+                        if exclude and x == r:
+                            continue
+                        if dp[x] > max_end_seq:
+                            max_end_seq = dp[x]
+                    tol_end = _SEQ_TIE_TOL * (1.0 + abs(max_end_seq)) if np.isfinite(max_end_seq) else 0.0
+                    best_end_data = -np.inf
+                    for x in range(alternatives):
+                        if exclude and x == r:
+                            continue
+                        if dp[x] >= max_end_seq - tol_end and dp_data[x] > best_end_data:
+                            best_end_data = dp_data[x]
+                    tol_ed = _SEQ_TIE_TOL * (1.0 + abs(best_end_data)) if np.isfinite(best_end_data) else 0.0
+                    cur = 0
+                    for x in range(alternatives):
+                        if exclude and x == r:
+                            continue
+                        if dp[x] >= max_end_seq - tol_end and dp_data[x] >= best_end_data - tol_ed:
+                            cur = x
+                            break
+                    for idx in range(n_seq):
+                        z_buf[idx] = cur
+                        cur = int(back[idx, cur])
+                    total_g_seq_rev = 0.0
+                    total_sw_seq_rev = 0.0
+                    c_idx = 0
+                    prev_z = -1
+                    for idx in range(n_seq):
+                        f = int(cov[idx])
+                        if N_f[ti, f] > 0:
+                            cur_z = int(z_buf[idx])
+                            total_g_seq_rev += E_r[ti, f] - _e_null_entry(
+                                E_allele, E_unk, u_map, ti, cur_z, f, alternative[cur_z, f]
+                            )
+                            if c_idx > 0 and cur_z != prev_z:
+                                total_sw_seq_rev += step_c[c_idx]
+                            prev_z = cur_z
+                            c_idx += 1
+                    total_g_seq = 0.5 * (total_g_seq + total_g_seq_rev)
+                    total_sw_seq = 0.5 * (total_sw_seq + total_sw_seq_rev)
+
+                scale_cmp = abs(total_g) if abs(total_g) >= abs(total_g_seq) else abs(total_g_seq)
+                tol_cmp = _SEQ_TIE_TOL * (1.0 + scale_cmp) if np.isfinite(scale_cmp) else 0.0
+                if total_g_seq < total_g - tol_cmp or (
+                    abs(total_g_seq - total_g) <= tol_cmp and total_sw_seq < total_sw
+                ):
                     total_g = total_g_seq
                     total_sw = total_sw_seq
 
-            out_g[t0 + ti] = total_g
+            out_g[t0 + ti] = 0.5 * total_g
             out_sw[t0 + ti] = total_sw
 
     return out_g, out_sw
+
+
+def _canonical_coded_order(mat: np.ndarray) -> np.ndarray:
+    """int64[R] permutation ordering rows by mirror-invariant ``(min(fwd, rev), max(fwd, rev))`` bytes.
+
+    Exact mirror-image pairs (``h1 == h0[::-1]``) intentionally share the same key because reversing the chromosome
+    is indistinguishable from swapping the two rows.
+    """
+    arr = np.asarray(mat, dtype="<i2")
+    n_rows = arr.shape[0]
+    if n_rows <= 1:
+        return np.arange(n_rows, dtype=np.int64)
+    keys = []
+    for r in range(n_rows):
+        fwd = arr[r].tobytes()
+        rev = arr[r, ::-1].tobytes()
+        keys.append((fwd, rev) if fwd <= rev else (rev, fwd))
+    return np.asarray(sorted(range(n_rows), key=keys.__getitem__), dtype=np.int64)
+
+
+def _writable_contiguous(arr, dtype) -> np.ndarray:
+    """C-contiguous writable array of ``dtype`` (zero-copy when already contiguous and writable)."""
+    out = np.ascontiguousarray(arr, dtype=dtype)
+    return out if out.flags.writeable else out.copy()
+
+
+def mosaic_evidence_components(
+    evidence, columns, kept, partial, hazards, coded, tested, alternative, exclude, floor, workers
+):
+    """(G_free, sw1) each float64 (T,): canonically permutes ``coded`` / ``alternative`` rows by mirror-invariant
+    ``(min(fwd, rev), max(fwd, rev))`` bytes, invokes :func:`_mosaic_evidence_components_kernel`, and returns
+    ``(G_free, sw1)`` aligned to the caller's ``tested`` row indices."""
+    coded_arr = _writable_contiguous(coded, np.int16)
+    alt_arr = _writable_contiguous(alternative, np.int16)
+    tested_arr = _writable_contiguous(tested, np.int64)
+    cols_arr = _writable_contiguous(columns, np.int64)
+    kept_arr = _writable_contiguous(kept, np.bool_)
+    partial_arr = _writable_contiguous(partial, np.bool_)
+    haz_arr = _writable_contiguous(hazards, np.float64)
+    excl = bool(exclude)
+    rows = coded_arr.shape[0]
+    if rows > 1:
+        coded_order = _canonical_coded_order(coded_arr)
+        inv_coded = np.empty(rows, dtype=np.int64)
+        inv_coded[coded_order] = np.arange(rows, dtype=np.int64)
+        coded_canon = np.ascontiguousarray(coded_arr[coded_order], dtype=np.int16)
+        tested_canon = np.ascontiguousarray(inv_coded[tested_arr], dtype=np.int64) if tested_arr.size else tested_arr
+        if excl:
+            alt_canon = np.ascontiguousarray(alt_arr[coded_order], dtype=np.int16)
+        else:
+            alt_order = _canonical_coded_order(alt_arr)
+            alt_canon = np.ascontiguousarray(alt_arr[alt_order], dtype=np.int16)
+    else:
+        coded_canon = coded_arr
+        tested_canon = tested_arr
+        if excl:
+            alt_canon = alt_arr
+        else:
+            alt_order = _canonical_coded_order(alt_arr)
+            alt_canon = np.ascontiguousarray(alt_arr[alt_order], dtype=np.int16)
+    return _mosaic_evidence_components_kernel(
+        evidence,
+        cols_arr,
+        kept_arr,
+        partial_arr,
+        haz_arr,
+        coded_canon,
+        tested_canon,
+        alt_canon,
+        excl,
+        float(floor),
+        int(workers),
+    )
 
 
 def mosaic_evidence(evidence, columns, kept, partial, hazards, coded, tested, alternative, exclude, floor, workers):
@@ -708,31 +1503,33 @@ def mosaic_evidence(evidence, columns, kept, partial, hazards, coded, tested, al
 
 def working_bytes(sites: int, founders: int, threads: int) -> int:
     """Monotonic upper bound (bytes) on one mosaic_evidence call over a span of ``sites`` sites for a panel of at most
-    ``founders`` rows on ``threads`` worker threads: covers checkpointed tracebacks, the capped accumulation strip and
+    ``founders`` rows on ``threads`` worker threads: covers adaptive checkpointed tracebacks, both 2-byte sample-batch
+    buffers (``batch_path`` and ``batch_path_rev`` live simultaneously), the capped accumulation strip and uint8-backed
     mosaic DP for every k' <= founders (no strip-size sawtooth), plus retained span inputs."""
     n_sites = max(1, int(sites))
     k = max(1, int(founders))
     w = max(1, int(threads))
     states = k * (k + 1) // 2
-    max_batch = max(SAMPLE_BATCH, _BATCH_BUF_BUDGET // (n_sites * 6))
+    chk_step = max(CHECKPOINT_STEP, math.isqrt(n_sites))
+    n_chk = max(1, (n_sites + chk_step - 1) // chk_step)
+    max_batch = max(SAMPLE_BATCH, _BATCH_BUF_BUDGET // (n_sites * 4))
     batch_cap = min(max(w, SAMPLE_BATCH), max_batch)
     active = min(w, batch_cap)
-    n_chk = max(1, (n_sites + CHECKPOINT_STEP - 1) // CHECKPOINT_STEP)
     per_worker = (
         8 * n_chk * states
-        + 8 * n_sites
-        + (CHECKPOINT_STEP + 1) * (states + k + 2)
+        + 4 * n_chk
+        + (chk_step + 1) * (states + k + 6)
     )
-    batch_buf = batch_cap * n_sites * 6
-    row_bytes = max(1, k * n_sites * 8)
-    # Monotonic upper bounds over all 1 <= k' <= k (strip(k') <= k' and strip(k') * k' <= _ACCUM_BUDGET_BYTES / (8 L)).
-    e_null = min(k * row_bytes, max(row_bytes, _ACCUM_BUDGET_BYTES))
-    strip_ub = max(1, min(k, math.isqrt(_ACCUM_BUDGET_BYTES // max(1, n_sites * 8))))
-    e_r_nf = strip_ub * n_sites * 16
+    batch_buf = 2 * batch_cap * n_sites * 2
+    row_bytes_max = max(1, n_sites * (36 + 8 * k))
+    # Monotonic upper bounds over all 1 <= k' <= k (strip(k') <= k' and bounded by _ACCUM_BUDGET_BYTES).
+    accum_ub = min(k * row_bytes_max, max(row_bytes_max, _ACCUM_BUDGET_BYTES))
+    strip_ub = max(1, min(k, _ACCUM_BUDGET_BYTES // max(1, n_sites * 28)))
     coded = 4 * k * n_sites
-    span_buf = (18 + 2 * k) * n_sites
-    z_dp = min(w, strip_ub) * 18 * n_sites + (e_null // 4)
-    return int(max(active * per_worker, z_dp) + batch_buf + e_null + e_r_nf + coded + span_buf)
+    # +6 * n_sites for alt_unk (bool), coded_unk (bool), and u_map (int32).
+    span_buf = (24 + 2 * k) * n_sites
+    z_dp = min(w, strip_ub) * (13 + k) * n_sites
+    return int(max(active * per_worker, z_dp) + batch_buf + accum_ub + coded + span_buf)
 
 
 class FounderGate:
@@ -755,6 +1552,7 @@ class FounderGate:
         *,
         reset_rate: float = DEFAULT_RESET_RATE,
         map_probability_floor: float = MAP_PROBABILITY_FLOOR,
+        leaves: Sequence[np.ndarray] | None = None,
     ):
         self.panels = tuple(panels)
         self.genetic_map = genetic_map
@@ -762,6 +1560,11 @@ class FounderGate:
         self.columns = None if columns is None else np.ascontiguousarray(columns, dtype=np.int64).copy()
         self.reset_rate = float(reset_rate)
         self.map_probability_floor = float(map_probability_floor)
+        self.leaves = None if leaves is None else tuple(np.ascontiguousarray(leaf, dtype=np.int16) for leaf in leaves)
+        if self.leaves is not None and len(self.leaves) != len(self.panels):
+            raise ValueError(
+                f"leaves length ({len(self.leaves)}) must match panels length ({len(self.panels)})"
+            )
         self._lock = threading.RLock()
         self._spans: dict[int, tuple] = {}
         self._panel_evidence: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
@@ -800,9 +1603,17 @@ class FounderGate:
     def strip_size(self, rows, alternative=None) -> int:
         """Maximum tested rows evaluated in one shared pi+ strip without exceeding _ACCUM_BUDGET_BYTES."""
         arr = np.asarray(rows)
-        length = int(self.span(int(arr.shape[1]))[4][-1])
-        alt_rows = int(arr.shape[0]) if (alternative is None or len(alternative) == 0) else int(np.asarray(alternative).shape[0])
-        return max(1, _ACCUM_BUDGET_BYTES // max(1, alt_rows * length * 8))
+        _, _, partial, _, offsets, _ = self.span(int(arr.shape[1]))
+        length = int(offsets[-1])
+        alt_rows = (
+            int(arr.shape[0])
+            if (alternative is None or len(alternative) == 0)
+            else int(np.asarray(alternative).shape[0])
+        )
+        n_partial = int(np.count_nonzero(partial))
+        n_channels = 3 if n_partial > 0 else 2
+        row_bytes = max(1, length * (n_channels * 8 + 12) + n_partial * alt_rows * 8)
+        return max(1, _ACCUM_BUDGET_BYTES // row_bytes)
 
     def prefetch(self, rows, founders: Sequence[int], alternative) -> None:
         """Populate cached carrier evidence (G_free and sw1) for every row in ``founders`` of ``rows`` against
@@ -948,7 +1759,7 @@ class FounderGate:
                     np.ascontiguousarray(partial),
                     np.ascontiguousarray(hazards, dtype=np.float64),
                     offsets,
-                    [coded_leaf(p) for p in panels],
+                    [coded_leaf(p) for p in panels] if self.leaves is None else list(self.leaves[:blocks]),
                 )
                 self._spans[blocks] = found
             return found
@@ -971,6 +1782,7 @@ def founder_gate(
     *,
     reset_rate: float = DEFAULT_RESET_RATE,
     map_probability_floor: float = MAP_PROBABILITY_FLOOR,
+    leaves: Sequence[np.ndarray] | None = None,
 ) -> FounderGate | None:
     """The founder gate of a span (a join batch or a refinement component) for its count decisions (FounderGate's
     arguments); None for a span without a map or evidence (unit fixtures of other machinery), which leaves the
@@ -984,6 +1796,7 @@ def founder_gate(
         columns,
         reset_rate=reset_rate,
         map_probability_floor=map_probability_floor,
+        leaves=leaves,
     )
 
 

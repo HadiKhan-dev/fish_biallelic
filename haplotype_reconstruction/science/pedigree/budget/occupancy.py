@@ -9,6 +9,8 @@ from ..kernels.budget import OVERLOADS
 @kernel(overloads=OVERLOADS["occupancy.occupancy"], cache=True, nogil=True)
 def occupancy(raw, ends):
     n, b, _ = raw.shape
+    if b == 0 or n == 0:
+        return np.zeros(n), np.zeros(n)
     modes = np.empty((n, 2), np.int64)
     width = max(int(raw.max()) + 1, 1)
     counts = np.zeros(width * width, np.int64)
@@ -56,9 +58,13 @@ def occupancy(raw, ends):
                     together[i, j] += end - first
         first = end
     flat = used / b * np.exp(-25 * dev / np.maximum(used, 1.0))
-    risk = 0.0
+    reuse = np.zeros(n)
     for i in range(n):
         for j in range(i + 1):
             w = flat[i] if i == j else flat[i] * flat[j]
-            risk = max(risk, w * (together[i, j] / max(available[i, j], 1.0)) ** 4)
-    return flat, risk
+            val = w * (together[i, j] / max(available[i, j], 1.0)) ** 4
+            if val > reuse[i]:
+                reuse[i] = val
+            if j < i and val > reuse[j]:
+                reuse[j] = val
+    return flat, reuse

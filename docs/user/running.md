@@ -65,10 +65,14 @@ haplotypes status run --json
 ```
 
 
-A release reads and resumes only checkpoints and exports written by the same
-release. Run directories and exports of any other release must be re-run in a
-new output root. A refusal names the recorded writer release; artifacts without
-that provenance are reported as having no recorded writer release.
+Readers and resumers accept compatible checkpoints, `run-record-v5` invocation
+records and exports written by releases from the `4.15` layout floor through
+the installed release on major line `4` (scientific product reuse still checks
+each stage's code and derivation identity; see
+[Resume and source identity](#resume-and-source-identity)). Run directories and
+exports outside that compatible range must be re-run in a new output root. A
+refusal names the recorded writer release; artifacts without that provenance
+are reported without a recorded writer release.
 
 `run` initialises a new run automatically and resumes compatible publications on
 later invocations. An explicit `init` is needed before separate workflow step
@@ -149,7 +153,7 @@ invalidate the binding; use a fresh run/checkpoint root for a different analysis
 Commands require a checkpoint root with the current layout. Resume is at published-product
 boundaries. Family phase can resume from its last published boundary.
 
-Pedigree validates published upstream identities before scheduling preparation, screening or fitting.
+Pedigree validates published upstream identities before scheduling preparation, map-scale diagnostics or the budgeted decision.
 To publish refit, repaint, pedigree preparation and map-scale inputs on separate nodes, see
 [Several nodes, one checkpoint root](workflow.md#several-nodes-one-checkpoint-root).
 
@@ -209,7 +213,7 @@ appends; a missing, truncated or stale snapshot falls back to scanning headers.
 It writes nothing, so archived and read-only checkpoint roots remain usable.
 The status latency target is ten seconds for an N = 320 run with saved indexes.
 A long unpublished tail, missing indexes or slow storage can require a full
-header scan. Status reads only this release's invocation records and checkpoint layouts.
+header scan. Status reads compatible `run-record-v5` invocation records and checkpoint layouts from `4.15` through the installed release on major line `4`.
 
 The run log prints progress every ten minutes and at each chromosome/stage
 completion. It reports completed/known executor calls, running tasks, claimed CPU

@@ -60,6 +60,7 @@ from haplotype_reconstruction.science.assembly.refinement.reductions import pane
 from haplotype_reconstruction.science.assembly.refinement.run import MacroContext, RefinementSettings
 from haplotype_reconstruction.science.assembly.refinement.window import (
     RESIDENT_BYTES,
+    _fill_partial,
     map_normalisers,
     resident_bytes,
     window_sites,
@@ -81,7 +82,7 @@ def _windows(evidence, kept, partial, hazards):
     return Windows(evidence, kept, partial, hazards, resident=resident, capacity=window_sites(samples))
 
 
-def _workspace(panels, latent, evidence, settings: RefinementSettings) -> ComponentWorkspace:
+def _workspace(panels, latent, evidence, settings: RefinementSettings, *, windows_factory=_windows) -> ComponentWorkspace:
     config = settings.config
     return ComponentWorkspace(
         tuple(panels),
@@ -92,7 +93,7 @@ def _workspace(panels, latent, evidence, settings: RefinementSettings) -> Compon
         genotype_error=config.genotype_error,
         reset_rate=config.reset_rate,
         map_probability_floor=config.map_probability_floor,
-        windows_factory=_windows,
+        windows_factory=windows_factory,
         latent=None if all(item is None for item in latent) else tuple(latent),
         search_alleles_reversed=settings.search_alleles_reversed,
         corrected=settings.corrected,
@@ -151,12 +152,78 @@ def empty_exchange(components: Sequence[FounderComponent] | int = 0) -> dict[str
     return record
 
 
+def _update_windows(
+    base_windows: Windows,
+    evidence: np.ndarray,
+    kept: np.ndarray,
+    old_partial: np.ndarray,
+    new_partial: np.ndarray,
+    hazards: np.ndarray,
+) -> Windows:
+    """Update a component's Windows for ``new_partial``, reusing resident logs and switch costs when possible."""
+    if np.array_equal(new_partial, old_partial):
+        return base_windows
+    samples, sites = base_windows.samples, base_windows.sites
+    new_count = int(np.count_nonzero(new_partial))
+    if (
+        base_windows.resident
+        and base_windows._logs is not None
+        and resident_bytes(samples, sites, new_count) <= RESIDENT_BYTES
+    ):
+        updated = _windows(evidence, kept, new_partial, hazards)
+        old_logs, old_plogs, old_pmap = base_windows._logs
+        new_plogs = np.zeros((samples, max(1, new_count), 4), dtype=np.float64)
+        new_pmap = np.full(sites, -1, np.int64)
+        if new_count:
+            new_pmap[updated.partial] = np.arange(new_count, dtype=np.int64)
+            reused = old_partial & updated.partial
+            if np.any(reused):
+                new_plogs[:, new_pmap[reused], :] = old_plogs[:, old_pmap[reused], :]
+            added = updated.partial & ~old_partial
+            if np.any(added):
+                delta_pmap = np.full(sites, -1, np.int64)
+                delta_pmap[added] = new_pmap[added]
+                idx = np.flatnonzero(added)
+                _fill_partial(
+                    updated.evidence,
+                    updated.kept,
+                    updated.partial,
+                    new_plogs,
+                    delta_pmap,
+                    0,
+                    0,
+                    samples,
+                    int(idx[0]),
+                    int(idx[-1]) + 1,
+                )
+        updated._logs = (old_logs, new_plogs, new_pmap)
+        for key, view in base_windows._costs.items():
+            updated._costs[key] = (
+                updated.evidence,
+                updated.kept,
+                updated.partial,
+                updated.hazards,
+                old_logs,
+                new_plogs,
+                new_pmap,
+                view[7],
+                view[8],
+                view[9],
+            )
+        return updated
+    return _windows(evidence, kept, new_partial, hazards)
+
+
 class _ExchangeScorer:
     """Exact per-sample scorer for both exchange passes without surrogate emissions or a window solver."""
 
-    def __init__(self, panels, latent, offsets, samples, windows, normalisers):
-        self._leaves = List(
-            [coded_leaf(panel, None if latent is None else latent[block]) for block, panel in enumerate(panels)]
+    def __init__(self, panels, latent, offsets, samples, windows, normalisers, *, leaves=None):
+        self._leaves = (
+            List(leaves)
+            if leaves is not None
+            else List(
+                [coded_leaf(panel, None if latent is None else latent[block]) for block, panel in enumerate(panels)]
+            )
         )
         self._offsets = offsets
         self._samples = int(samples)
@@ -181,6 +248,87 @@ class _ExchangeScorer:
         scores = scores + self._normalisers(k, budget)
         self._scores[key] = scores
         return scores
+
+
+class _ExchangeBuilder:
+    """Incremental scorer builder that updates cached block leaves, base_partial and base_windows on commits."""
+
+    def __init__(self, panels, latent, evidence, kept, offsets, hazards, normalisers, team):
+        self._evidence = evidence
+        self._kept = kept
+        self._offsets = offsets
+        self._hazards = hazards
+        self._samples = int(evidence.shape[0])
+        self._normalisers = normalisers
+        self._team = team
+        self._base_panels = list(panels)
+        self._base_latent = list(latent)
+        self._base_block_partial = [
+            self._block_partial(block, panel) for block, panel in enumerate(self._base_panels)
+        ]
+        self._base_leaves = [
+            coded_leaf(panel, self._base_latent[block]) for block, panel in enumerate(self._base_panels)
+        ]
+        self._base_partial = (
+            np.concatenate(self._base_block_partial) if self._base_block_partial else np.empty(0, np.bool_)
+        )
+        self._base_windows = _windows(evidence, kept, self._base_partial, hazards)
+
+    def _block_partial(self, block: int, panel: PreparedPanel) -> np.ndarray:
+        lo, hi = int(self._offsets[block]), int(self._offsets[block + 1])
+        return self._kept[lo:hi] & np.any(panel.inference < 0, axis=0)
+
+    def _diff(self, trial_panels, trial_latent):
+        changed = [
+            block
+            for block, (panel, lat) in enumerate(zip(trial_panels, trial_latent, strict=True))
+            if panel is not self._base_panels[block] or lat is not self._base_latent[block]
+        ]
+        if not changed:
+            return changed, self._base_leaves, self._base_partial, {}
+        leaves = list(self._base_leaves)
+        partial_updates: dict[int, np.ndarray] = {}
+        trial_partial = None
+        for block in changed:
+            panel = trial_panels[block]
+            leaves[block] = coded_leaf(panel, trial_latent[block])
+            block_part = self._block_partial(block, panel)
+            if not np.array_equal(block_part, self._base_block_partial[block]):
+                if trial_partial is None:
+                    trial_partial = self._base_partial.copy()
+                lo, hi = int(self._offsets[block]), int(self._offsets[block + 1])
+                trial_partial[lo:hi] = block_part
+                partial_updates[block] = block_part
+        return changed, leaves, (self._base_partial if trial_partial is None else trial_partial), partial_updates
+
+    def windows_for(self, partial: np.ndarray) -> Windows:
+        if np.array_equal(partial, self._base_partial):
+            return self._base_windows
+        with self._team.scope(sample_threads(self._samples, self._team)):
+            return _update_windows(
+                self._base_windows, self._evidence, self._kept, self._base_partial, partial, self._hazards
+            )
+
+    def commit(self, panels, latent) -> None:
+        changed, leaves, new_partial, partial_updates = self._diff(panels, latent)
+        if not changed:
+            return
+        if partial_updates:
+            self._base_windows = self.windows_for(new_partial)
+            self._base_partial = new_partial
+            for block, block_part in partial_updates.items():
+                self._base_block_partial[block] = block_part
+        for block in changed:
+            self._base_panels[block] = panels[block]
+            self._base_latent[block] = latent[block]
+        self._base_leaves = leaves
+
+    def __call__(self, trial_panels, trial_latent) -> _ExchangeScorer:
+        _, leaves, trial_partial, partial_updates = self._diff(trial_panels, trial_latent)
+        windows = self.windows_for(trial_partial) if partial_updates else self._base_windows
+        return _ExchangeScorer(
+            trial_panels, trial_latent, self._offsets, self._samples, windows, self._normalisers, leaves=leaves
+        )
 
 
 def exchange_component(
@@ -226,10 +374,8 @@ def exchange_component(
     kept = np.concatenate(
         [np.asarray(panel.kept, np.bool_) & np.any(panel.inference >= 0, axis=0) for panel in panels]
     )
-    base_partial = kept & np.concatenate([np.any(panel.inference < 0, axis=0) for panel in panels])
     positions = np.concatenate([np.asarray(panel.positions, np.int64) for panel in panels])
     hazards = map_hazards(positions, settings.genetic_map, config.reset_rate, config.map_probability_floor)
-    base_windows = _windows(evidence, kept, base_partial, hazards)
     normalisers_cache: dict[int, np.ndarray] = {}
 
     def normalisers(k: int, budget: Any) -> np.ndarray:
@@ -240,28 +386,24 @@ def exchange_component(
             normalisers_cache[k] = found
         return found
 
+    build = _ExchangeBuilder(panels, latent, evidence, kept, offsets, hazards, normalisers, team)
+
     with team.scope():
-
-        def build(trial_panels, trial_latent):
-            trial_partial = kept & np.concatenate([np.any(panel.inference < 0, axis=0) for panel in trial_panels])
-            windows = (
-                base_windows
-                if np.array_equal(trial_partial, base_partial)
-                else _windows(evidence, kept, trial_partial, hazards)
-            )
-            return _ExchangeScorer(trial_panels, trial_latent, offsets, samples, windows, normalisers)
-
         while True:
             start = rows.copy()
             snapshot = (panels, latent, len(entries), active_families, report["commitments"])
             rows, panels, latent, added, outcome = exchange_pass(
                 rows, panels, latent, evidence, kept, hazards, build, team
             )
+            if added:
+                build.commit(panels, latent)
             entries.extend(added)
             rows, panels, latent, added, site_outcome = site_exchange_pass(
                 rows, panels, latent, evidence, kept, hazards, _site_eligible(active_families, component, offsets),
                 build, team, reset_rate=config.reset_rate,
             )
+            if added:
+                build.commit(panels, latent)
             for round_ in site_outcome["rounds"]:
                 for trial in round_["pricing_disagreements"]:
                     record_diagnostic(
@@ -286,7 +428,13 @@ def exchange_component(
                     raise InvariantError("an exchange commitment lowered the exact objective")
                 expected = site_outcome["F_committed"]
             engine = SweepEngine(
-                _workspace(panels, latent, evidence, settings),
+                _workspace(
+                    panels,
+                    latent,
+                    evidence,
+                    settings,
+                    windows_factory=lambda _ev, _kp, part, _haz: build.windows_for(part),
+                ),
                 context,
                 settings.config,
                 None,

@@ -145,6 +145,10 @@ class Adapter:
         if set(payload) != {"schema", "refit"}:
             raise InvariantError("unexpected founder-refit envelope fields")
         refit_payload = payload["refit"]
+        if isinstance(refit_payload, Mapping) and type(refit_payload.get("schema")) is int and refit_payload["schema"] == 2:
+            # Backward-compatibility normalization for 4.42.0 checkpoints written with outer
+            # SCHEMA=7 and legacy inner FounderRefit.schema=2.
+            refit_payload = {**refit_payload, "schema": FounderRefit.schema}
         if isinstance(refit_payload, Mapping) and isinstance(refit_payload.get("components"), (list, tuple)):
             components_payload = []
             normalized = False

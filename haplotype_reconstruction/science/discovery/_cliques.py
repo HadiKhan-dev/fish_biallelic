@@ -363,13 +363,14 @@ def screened_components(
         return [], False, int(work), 0
     records = len(content_keys) if records is None else int(records)
     words = (records + 63) // 64
-    table_size = 1 << (2 * total - 1).bit_length()
     # Concatenated rows, one temporary lifted component, exact hash slots/sizes,
     # selection arrays and histogram; output Python tuples reserved separately.
     rows = np.zeros((total, words), dtype=np.uint64)
     start, capped = 0, False
     selections = []
     for vertices, local in prepared:
+        if not len(local):
+            continue
         if memberships is None:
             member_bits = np.zeros((len(vertices), words), dtype=np.uint64)
             for index, vertex in enumerate(vertices):
@@ -378,7 +379,8 @@ def screened_components(
             member_bits = np.ascontiguousarray(memberships[list(vertices)])
         component_rows = rows[start : start + len(local)]
         component_rows[:] = _lift_cover(local, member_bits)
-        unique, sizes, histogram = _unique_lifted(component_rows, records, table_size)
+        comp_table_size = 1 << (2 * len(local) - 1).bit_length()
+        unique, sizes, histogram = _unique_lifted(component_rows, records, comp_table_size)
         counts = {size: int(count) for size, count in enumerate(histogram) if size >= 2 and count}
         accepted, component_capped = _admitted_sizes(counts, int(cap), omissions)
         capped |= component_capped
@@ -392,5 +394,6 @@ def screened_components(
     # Count the exact global union for diagnostics, including groups screened
     # out above; overlapping nearest-anchor memberships can duplicate groups
     # across disconnected anchor components. This count does not govern admission.
+    table_size = 1 << (2 * total - 1).bit_length()
     unique, _, _ = _unique_lifted(rows, records, table_size)
     return result, capped, int(work), int(unique)

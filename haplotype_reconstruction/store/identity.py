@@ -26,12 +26,16 @@ from ..core.digest import array_digest, canonical_json, json_digest, jsonable
 
 __all__ = [
     "PACKAGE_ROOT",
+    "PACKAGED_ASSET_DIRECTORY",
+    "PACKAGED_ASSET_NAMES",
+    "PACKAGED_ASSETS",
     "CodeIdentity",
     "canonical_json",
     "jsonable",
     "json_digest",
     "array_digest",
     "add_sources",
+    "add_packaged_assets",
     "fix_installed_sources",
     "dependency_closure",
     "code_dependency_identity",
@@ -42,9 +46,28 @@ __all__ = [
     "pin_generation",
     "pin_stage_sources",
     "pinned_stages",
+    "pinned_assets",
 ]
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+PACKAGED_ASSET_DIRECTORY = Path("science") / "pedigree" / "budget"
+PACKAGED_ASSET_NAMES: tuple[str, ...] = (
+    "combined.csv",
+    "directional.npz",
+    "edge.npz",
+    "h_models.npz",
+    "j_pair.npz",
+    "nnone.csv",
+    "npair.csv",
+    "nsingle.csv",
+    "other.csv",
+    "partial.csv",
+    "set.csv",
+    "sib.npz",
+    "sibship.csv",
+    "transmit.npz",
+)
+PACKAGED_ASSETS: tuple[Path, ...] = tuple(PACKAGED_ASSET_DIRECTORY / name for name in PACKAGED_ASSET_NAMES)
 
 
 @dataclass(frozen=True)
@@ -55,16 +78,31 @@ class CodeIdentity:
     modules: tuple[str, ...]
 
 
-def add_sources(digest, directory: Path, root: Path = PACKAGE_ROOT) -> None:
+def add_sources(digest, directory: Path, root: Path | None = None) -> None:
     """Feed sorted source paths and bytes to a hasher as relative path, NUL separator and source bytes."""
+    base = PACKAGE_ROOT if root is None else Path(root)
     for current, subdirectories, files in os.walk(directory):
         subdirectories[:] = sorted(name for name in subdirectories if name != "__pycache__")
         for name in sorted(files):
             if name.endswith(".py"):
                 path = os.path.join(current, name)
-                digest.update(str(os.path.relpath(path, root)).encode("utf-8", "surrogateescape") + b"\0")
+                digest.update(str(os.path.relpath(path, base)).encode("utf-8", "surrogateescape") + b"\0")
                 with open(path, "rb") as handle:
                     digest.update(handle.read())
+
+
+def _packaged_asset_paths(root: Path) -> list[Path]:
+    return [path for rel in PACKAGED_ASSETS if (path := root / rel).is_file()]
+
+
+def add_packaged_assets(digest, root: Path | None = None) -> None:
+    """Feed the packaged pedigree model assets under ``root`` (when present) in sorted order."""
+    base = PACKAGE_ROOT if root is None else Path(root)
+    for rel in PACKAGED_ASSETS:
+        path = base / rel
+        if path.is_file():
+            digest.update(rel.as_posix().encode("utf-8", "surrogateescape") + b"\0")
+            digest.update(path.read_bytes())
 
 
 def _read_sources(root: Path) -> dict[Path, bytes]:
@@ -105,10 +143,14 @@ _PINNED_CALL: contextvars.ContextVar[dict[Path, bytes] | None] = contextvars.Con
 )
 
 
-def package_sources(package_root: Path = PACKAGE_ROOT) -> dict[str, bytes]:
-    """Every source file of the package by its path relative to the package (what pin_stage_sources takes)."""
-    root = Path(package_root)
-    return {path.relative_to(root).as_posix(): data for path, data in sorted(_read_sources(root).items())}
+def package_sources(package_root: Path | None = None) -> dict[str, bytes]:
+    """Every source file and packaged model asset of the package by its path relative to the package
+    (what pin_stage_sources takes)."""
+    root = PACKAGE_ROOT if package_root is None else Path(package_root)
+    files = _read_sources(root)
+    for path in _packaged_asset_paths(root):
+        files[path] = path.read_bytes()
+    return {path.relative_to(root).as_posix(): data for path, data in sorted(files.items())}
 
 
 def root_stage(modules: Iterable[str]) -> str | None:
@@ -153,6 +195,16 @@ def pin_generation() -> int:
 def pinned_stages() -> tuple[str, ...]:
     """The stages whose code identities this process takes from pinned snapshots."""
     return tuple(sorted(_PINNED))
+
+
+def pinned_assets(stage: str) -> dict[str, bytes] | None:
+    """Return pinned packaged model asset bytes by filename for ``stage`` if archived in its snapshot."""
+    pinned = _PINNED.get(stage)
+    if pinned is None:
+        return None
+    prefix = PACKAGE_ROOT / PACKAGED_ASSET_DIRECTORY
+    found = {name: pinned[prefix / name] for name in PACKAGED_ASSET_NAMES if (prefix / name) in pinned}
+    return found if found else None
 
 
 def _snapshot(root: Path) -> dict[Path, bytes] | None:
@@ -294,7 +346,7 @@ def _dependency_closure(modules: tuple[str, ...], root: Path) -> tuple[str, ...]
         if path.name == "__init__.py":
             sources = _snapshot(root)
             members = (
-                sorted(p for p in sources if p.is_relative_to(path.parent))
+                sorted(p for p in sources if p.suffix == ".py" and p.is_relative_to(path.parent))
                 if sources is not None
                 else path.parent.rglob("*.py")
             )
@@ -445,7 +497,8 @@ def code_identity(*modules: str, package_root: Path = PACKAGE_ROOT) -> str:
 
 
 def source_digest() -> str:
-    """Hash the whole package for run provenance using the sorted source walker."""
+    """Hash the whole package (Python sources and packaged model assets) for run provenance."""
     digest = hashlib.sha256()
-    add_sources(digest, PACKAGE_ROOT)
+    add_sources(digest, PACKAGE_ROOT, PACKAGE_ROOT)
+    add_packaged_assets(digest, PACKAGE_ROOT)
     return digest.hexdigest()

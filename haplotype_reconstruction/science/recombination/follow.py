@@ -168,8 +168,12 @@ def map_chromosome(
         )
     parents, children, slots = (np.asarray(x, dtype=np.int64) for x in (edges.parents, edges.children, edges.slots))
     left, right, centres, segment, segment_reset = chain_bins(phase, segments)
-    bins = map_bins(positions, segments, config.bin_bp)
-    genetic, knots, knot_genetic = genetic_coordinates(positions, chromosome_map)
+    if len(positions):
+        bins = map_bins(positions, segments, config.bin_bp)
+        genetic, knots, knot_genetic = genetic_coordinates(positions, chromosome_map)
+    else:
+        bins = np.zeros(1, dtype=np.float64)
+        genetic, knots, knot_genetic = None, None, None
     centre_genetic = None if knots is None else np.interp(centres, knots, knot_genetic)
     rate = chromosome_map.fallback_rate_per_bp
     events, reported, spans = [], [], []
@@ -246,7 +250,7 @@ def map_chromosome(
         int(marker_counts[:, 2].sum()),
         float(curve.exposure_meiosis_bp.sum()),
         float(curve.covered_bp.sum()),
-        float(curve.cumulative_observed_cM[-1]),
+        float(curve.cumulative_observed_cM[-1]) if len(curve.cumulative_observed_cM) else 0.0,
         int(np.sum(curve.exposure_meiosis_bp == 0)),
         0 if breakpoints is None else len(breakpoints[0]) + len(breakpoints[1]),
         masked,

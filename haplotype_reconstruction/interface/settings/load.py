@@ -80,10 +80,15 @@ def _given_keys(mapping: dict, prefix=()) -> set:
 
 def _parse_value(text: str):
     """A `--set` value: TOML syntax if it parses (numbers, booleans, arrays, tables, quoted strings), else text."""
+    import datetime
+
     try:
-        return tomllib.loads(f"value = {text}")["value"]
+        parsed = tomllib.loads(f"value = {text}")["value"]
     except tomllib.TOMLDecodeError:
         return text
+    if isinstance(parsed, (datetime.date, datetime.time)):
+        return text
+    return parsed
 
 
 def parse_override(text: str) -> tuple[list[str], object]:
@@ -310,7 +315,8 @@ def load_settings(
         name, value = parse_override(text)
         _assign(sets, name, value)
     layers = (user, options or {}, sets)
-    chosen = preset or next((layer["preset"] for layer in reversed(layers) if layer.get("preset")), "")
+    preset_layers = (user, options or {}, {} if preset is None else {"preset": preset}, sets)
+    chosen = next((layer["preset"] for layer in reversed(preset_layers) if layer.get("preset") is not None), "")
     merged = preset_mapping(chosen) if chosen else {}
     given = set()
     for layer in layers:
@@ -350,7 +356,7 @@ def validate(
             "serial contigs are painted before the next is discovered; they cannot stop after discovery"
         )
     if not inputs.contigs:
-        raise SettingsError("[input] contigs is required (no preset lists them)")
+        raise SettingsError("[input] contigs is required (unless the preset lists them)")
     if len(set(inputs.contigs)) != len(inputs.contigs):
         raise SettingsError("[input] contigs must be unique")
     if isinstance(inputs.source_populations, bool) or inputs.source_populations not in (1, 2):

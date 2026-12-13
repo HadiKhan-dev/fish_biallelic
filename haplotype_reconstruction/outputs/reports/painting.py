@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 
-from ...contracts.painting import Painting
+from ...contracts.painting import segment_rows
 from ...core.errors import InvariantError
 from .tables import contig_part, write_contig_tables
 
@@ -574,56 +574,6 @@ def label_continuity_rows(painting) -> list[tuple]:
     return rows
 
 
-def segment_rows(painting: Painting, input_ids=None) -> list[dict]:
-    """The released painting as segments: one row per sample, component, track and run of bins with
-    one release (status, label and candidate rows), in sample, component, track and position order.
-
-    Columns: SampleID, Component, Track (0/1, the painting's gauge: which homologue is track 0 carries no meaning),
-    Start, End (bp, [Start, End)), Status (TrackStatus name), Label (the founder row of a SINGLETON_NAMED segment,
-    else empty), Rows (candidate founder rows, ';'-joined; component-local). A SWITCH_INTERVAL segment is the bp
-    interval where the track switches between its candidate rows; the segments before and after it name the two
-    sides. Ineligible samples have no rows. ``input_ids`` (the run's input sample order) orders the samples; default
-    the records' order."""
-    from ...contracts.painting import TrackStatus
-
-    names = {int(status.value): status.name for status in TrackStatus}
-    order = list(range(len(painting.sample_ids)))
-    if input_ids is not None:
-        position = {str(name): index for index, name in enumerate(input_ids)}
-        order.sort(key=lambda sample: position.get(str(painting.sample_ids[sample]), len(position)))
-    rows = []
-    for sample in order:
-        sample_id = painting.sample_ids[sample]
-        for index, component in enumerate(painting.components):
-            if not component.eligible[sample] or component.bins.n_bins == 0:
-                continue
-            edges = component.bins.edges
-            n_bins = component.bins.n_bins
-            for track in (0, 1):
-                status = component.status[sample, track]
-                labels = component.labels[sample, track]
-                ids = component.member_ids[sample, track]
-                changed = np.ones(n_bins, dtype=np.bool_)
-                changed[1:] = (status[1:] != status[:-1]) | (labels[1:] != labels[:-1]) | (ids[1:] != ids[:-1])
-                starts = np.flatnonzero(changed)
-                stops = np.r_[starts[1:], n_bins]
-                for start, stop in zip(starts.tolist(), stops.tolist(), strict=False):
-                    label = int(labels[start])
-                    rows.append(
-                        dict(
-                            SampleID=str(sample_id),
-                            Component=index,
-                            Track=track,
-                            Start=int(edges[start]),
-                            End=int(edges[stop]),
-                            Status=names[int(status[start])],
-                            Label="" if label < 0 else str(label),
-                            Rows=";".join(map(str, component.member_sets[ids[start]])),
-                        )
-                    )
-    return rows
-
-
 # Published table schemas, including contigs that contribute no rows.
 # Header spelling is normalized by the shared CSV writer.
 FOUNDER_SUPPORT_COLUMNS = (
@@ -758,15 +708,6 @@ SAMPLE_SWITCH_COLUMNS = (
     SwitchesOverCohortMedian: painted switches divided by the cohort median; NaN if median is not positive (1).
     ContaminationTier: the library's contamination tier: clean, corrected or interpret_with_care (quality/
         contamination.csv; 4.22); present when the run's contamination decision is published (text).
-"""
-
-
-"""Columns in published order.
-
-    contig: contig name or RUN for the pooled objective (text).
-    robustness_epsilon: candidate genotype-outlier mass (probability).
-    log_likelihood: weight-one final recorded component likelihood sum (nats).
-    selected: selected run-level candidate (bool).
 """
 
 CALIBRATION_DIVISOR_COLUMNS = (

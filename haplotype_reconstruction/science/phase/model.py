@@ -236,7 +236,10 @@ class LabelModel:
         sub = rows[changed]
         after = self._terms(X1[changed], V1[changed], sub)
         before = self._terms(X0[changed], V0[changed], sub)
-        return ordered_sum(after - before), changed
+        diff = np.subtract(after, before, out=np.zeros_like(after), where=after != before)
+        if np.any(np.isposinf(diff)) and np.any(np.isneginf(diff)):
+            return float("nan"), changed
+        return ordered_sum(diff), changed
 
     def _restore(self, rows, X0, V0, changed):
         sub = rows[changed]
@@ -510,7 +513,7 @@ class LabelModel:
         """(p, j) of the final state whose other pairing is within ``pairing_odds`` of J: not decided by the data."""
         result = []
         for p, j, gain in self.pairings:
-            ambiguous = gain > -self.pairing_odds
+            ambiguous = not (gain <= -self.pairing_odds)
             if ambiguous:
                 result.append((p, j))
         return result

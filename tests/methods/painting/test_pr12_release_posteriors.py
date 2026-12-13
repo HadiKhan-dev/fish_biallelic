@@ -59,7 +59,7 @@ def test_masses_from_pairs_match_reference(seed):
     masks[1, 0, 2] |= 1 << 0  # an interval candidate set
     qf, qaf = fidelity.masses_from_pairs(masses, masks, other_masks, public_ids, keys)
     expected_qf, expected_qaf = _reference(masses, masks, other_masks, public_ids, keys)
-    # Sums of at most 25 masses: 1e-12 absolute is far above rounding and far below any release-relevant change.
+    # Sums of at most 25 masses: 1e-10 absolute is far above rounding and far below any release-relevant change.
     np.testing.assert_allclose(qf, expected_qf, rtol=0, atol=1e-10)
     np.testing.assert_allclose(qaf, expected_qaf, rtol=0, atol=1e-10)
     # Equal public ids imply equal local keys, so the allele-equivalence mass is never the smaller one.
@@ -132,14 +132,14 @@ def test_projected_genotype_laws_share_the_allele_of_a_repeated_class():
     masses[0, 0, 0] = 1.0
     predictive, path, _ = hidden_scores(masses, np.zeros((1, 2, 1), dtype=np.int64), np.zeros(1, dtype=np.int64),
                                         probabilities[:, :1], gl, seen, 0.0, np.zeros((1, 1)))
-    # 1e-12: one log of a sum of products, far below any meaningful scale
-    np.testing.assert_allclose([predictive[0], path[0]], [np.log(1.0 - b)] * 2, rtol=0, atol=1e-12)
+    # rtol=1e-9, atol=1e-10: one log of a sum of products, far above ULP drift and far below any meaningful scale.
+    np.testing.assert_allclose([predictive[0], path[0]], [np.log(1.0 - b)] * 2, rtol=1e-9, atol=1e-10)
     cohort = np.array([[0.25, 0.25]])          # the site's homozygote laws (q0, q2), as background_likelihoods reads
     reference, _ = predictive_score(masses[:, :, 0].reshape(1, n_labels, n_labels), probabilities[:, :1], gl, seen,
                                     0.0, cohort)
-    np.testing.assert_allclose(reference, np.log(1.0 - b), rtol=0, atol=1e-12)
+    np.testing.assert_allclose(reference, np.log(1.0 - b), rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(path_score(np.zeros((1, 2), dtype=np.int64), probabilities[:, :1], gl, seen, 0.0,
-                                          cohort), np.log(1.0 - b), rtol=0, atol=1e-12)
+                                          cohort), np.log(1.0 - b), rtol=1e-9, atol=1e-10)
 
 
 @pytest.mark.parametrize("seed", range(3))

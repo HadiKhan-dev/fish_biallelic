@@ -24,7 +24,7 @@ First partition selected sites into `W` mirror-symmetric reference windows (`bui
 2. **Physical and site caps:** split dense windows exceeding `reference_window_max_bp` (`200_000` bp = `200` kb) symmetrically by physical span (when site count reaches at least `max(2, 2 * reference_window_min_sites)` or exceeds `reference_window_max_sites`), then apply a palindromic site-cap split at `reference_window_max_sites` (`1024` sites).
 3. **Mirror-symmetric coalescing:** merge windows below `reference_window_min_sites` (`25` sites) or `reference_window_min_bp` (`25_000` bp = `25` kb) in symmetric local-best rounds while keeping combined genetic span at most `reference_window_merge_max_morgans` (`0.02` M = `2.0` cM), site count at most `reference_window_max_sites`, and (for bp-only merges) physical span at most `reference_window_max_bp`.
 
-When `reference_grid` is `True` (used for `painting/reference`, `painting/refit_reference` and calibration), each reference window is emitted directly as one bin (`B = W`, `window_index = 0..W-1`). Otherwise (`reference_grid = False`), each reference window is subdivided symmetrically into fine bins satisfying $\Delta M \le$ `max_bin_morgans` (`0.00025` M = `0.025` cM, holding within-bin diploid switch probability $2 r \ell = 0.001 =$ `RELEASE_ERROR` at `COPYING_RATE = 2/M`) and site count $\le$ `max_bin_sites` (`64` sites, palindromic split), omitting empty intervals. Inside each parent reference window holding multiple fine bins, a mirror-symmetric sparse fine-bin coalescing pass (`_symmetric_coalesce_spans`) merges adjacent fine bins whenever either holds fewer than `min(min_bin_sites, max_bin_sites)` sites (`min_bin_sites = 5`) while keeping combined site count at most `max_bin_sites` and combined genetic span at most `fine_bin_merge_max_morgans` (`0.005` M = `0.50` cM, with no physical bp bounds); this prevents 1-SNP bin proliferation on sparse arrays while remaining an exact no-op on dense WGS and never crossing reference-window boundaries. Every fine bin lies strictly inside one reference window and stores its parent index in `PaintingBins.window_index: int64[B]` (non-decreasing contiguous `0..W-1`), so consecutive fine-bin groups nest exactly inside the reference decode. Compute centres (exact integer site-position sums divided by bin site count) and half-open bp edges from the declared coordinates. Binning is deterministic, chromosome-mirror symmetric, and independent of task windows or sample batches.
+When `reference_grid` is `True` (used for `painting/refit_reference` and calibration), each reference window is emitted directly as one bin (`B = W`, `window_index = 0..W-1`). Otherwise (`reference_grid = False`), each reference window is subdivided symmetrically into fine bins satisfying $\Delta M \le$ `max_bin_morgans` (`0.00025` M = `0.025` cM, holding within-bin diploid switch probability $2 r \ell = 0.001 =$ `RELEASE_ERROR` at `COPYING_RATE = 2/M`) and site count $\le$ `max_bin_sites` (`64` sites, palindromic split), omitting empty intervals. Inside each parent reference window holding multiple fine bins, a mirror-symmetric sparse fine-bin coalescing pass (`_symmetric_coalesce_spans`) merges adjacent fine bins whenever either holds fewer than `min(min_bin_sites, max_bin_sites)` sites (`min_bin_sites = 5`) while keeping combined site count at most `max_bin_sites` and combined genetic span at most `fine_bin_merge_max_morgans` (`0.005` M = `0.50` cM, with no physical bp bounds); this prevents 1-SNP bin proliferation on sparse arrays while remaining an exact no-op on dense WGS and never crossing reference-window boundaries. Every fine bin lies strictly inside one reference window and stores its parent index in `PaintingBins.window_index: int64[B]` (non-decreasing contiguous `0..W-1`), so consecutive fine-bin groups nest exactly inside the reference decode. Compute centres (exact integer site-position sums divided by bin site count) and half-open bp edges from the declared coordinates. Binning is deterministic, chromosome-mirror symmetric, and independent of task windows or sample batches.
 
 Implementation: [science/painting/states.py](../../haplotype_reconstruction/science/painting/states.py), [contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py).
 
@@ -157,15 +157,6 @@ Compute the faithful Viterbi-pair posterior qF and its local allele-equivalence 
 
 The same pass summarises the release chain's pair posterior for the product (4.34): per sample and bin the `PAIR_MASS_TOP` largest posterior masses of unordered state pairs with both tracks copying faithfully (an ordered pair and its swap summed, the masses qF reads), in decreasing pre-storage (float64) mass, equal masses then by pair ID (`ComponentPainting.pair_states`, `pair_masses`; the stored masses are float32, so unequal ranked masses can appear equal in the payload); `1 - sum` is the rest of the posterior (other pairs and every panel-error state). Ineligible samples carry sentinel paths (-1) and computed pair masses that neither the family-phase ties (fp11) nor the refit's carrier weights (refit fr08) read. Four pairs held at least 0.99 of the mass in at least 99.7 % of eligible bins on the 4.33 replays (96.1 % on ti10); a dense posterior would be about 18 GB on a TroMau-sized run at K = 30, four pairs about 150 MB. The founder refit reads them ([fr08](refit.md#fr08)).
 
-In the fine painting (the painting stage's own, not the reference painting or the repaint) the same pass also gives
-every sample's leave-one-site-out carriers at its selected sites (4.34, `science/painting/held_out.py`): the singleton
-named pair whose faithful posterior mass at the site's bin, without the site's evidence, reaches $\tau$, from the
-class-resolved forward and backward messages of this pass with the copying model, design effects and tempering
-corrections held at their full-data values. The product stores only the cells where that carrier differs from the
-release (`ComponentPainting.held_out_cells`, `held_out_rows`; `held_out_routes` counts the cells by route). No stage
-reads them since 4.36: the site allele-loss estimator reads the refit's posterior carriers ([fr09](refit.md#fr09)).
-The release itself does not change.
-
 Implementation: [science/painting/fidelity.py](../../haplotype_reconstruction/science/painting/fidelity.py).
 
 Parameters: supplied typed inputs and the stage’s [parameter record](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md). This unit has no additional independent setting.
@@ -190,7 +181,7 @@ Cost and scope: O(N B); O(N B + B C). These terms describe the unit’s work/sto
 
 **Accretion:** retained with its declared behaviour; see the [accretion register](../developer/accretions.md).
 
-Choose resident packed emissions or whole-bin windows using the supplied storage capability and dimension-based workspace plan. When the evidence offers resident copies, each component's evidence at its panel sites (codes and likelihood dictionaries) is read once into memory under the emission budget, whenever the estimate and the decode keep the packed emissions they would keep without it, so that every emission build of the component is an in-memory parallel gather. The copying-model estimate (pr08) reads the same tempered emissions in each of its updates, since they do not depend on (rho, a, b). When their packed form fits the remaining cache budget, they are built once and unpacked for each update. The values are the same: the ordered-pair emissions are written symmetrically. The estimate releases them before label continuity. Label continuity's part emissions are kept for the whole relabelling search under the same budget, because a candidate relabelling only remaps states; each candidate check then re-decodes without rebuilding emissions. When every sample batch's part emissions do not fit, the batches that fit are kept, and the component's selected evidence (each sample's genotype-likelihood codes at the selected sites and its likelihood dictionary, far smaller than the emissions) is read once into memory under the same budget (the leading batches that fit, when the whole copy does not), so that rebuilding a batch is a parallel in-memory gather and emission kernel; one rebuild serves several candidates, the next ones in ranked order being decoded from it after a candidate fails (1, 2, 4, ... per iteration, reserving allowance for decoded results still waiting), and they count as checks only when the search reaches them. The search, its checks and its outcome are the same. Progress records make an interrupted painting resumable: each component's copying model, its label-continuity outcome and every decoded sample batch are published as soon as they are final, under the painting's derivation, and a resumed painting reads them instead of recomputing (a restored decode leaves the packed-emission cache out, which later stages rebuild). Decode each sample with identical kernels and site order. Cache presence and batch size affect work only; packed arrays are reconstructible from the recorded model/evidence. Release-only decoding arrays end at the component release boundary; the next component retains only the published product and its original cache entry.
+Choose resident packed emissions or whole-bin windows using the supplied storage capability and dimension-based workspace plan. When the evidence offers resident copies, each component's evidence at its panel sites (codes and likelihood dictionaries) is read once into memory under the emission budget, whenever the estimate and the decode keep the packed emissions they would keep without it, so that every emission build of the component is an in-memory parallel gather. The copying-model estimate (pr08) reads the same tempered emissions in each of its updates, since they do not depend on (rho, a, b). When their packed form fits the remaining cache budget, they are built once and unpacked for each update. The values are the same: the ordered-pair emissions are written symmetrically. The estimate releases them before label continuity. Label continuity's part emissions are kept for the whole relabelling search under the same budget, because a candidate relabelling only remaps states; each candidate check then re-decodes without rebuilding emissions. When every sample batch's part emissions do not fit, the batches that fit are kept, and the component's selected evidence (each sample's genotype-likelihood codes at the selected sites and its likelihood dictionary, far smaller than the emissions) is read once into memory under the same budget (the leading batches that fit, when the whole copy does not), so that rebuilding a batch is a parallel in-memory gather and emission kernel; one rebuild serves several candidates, the next ones in ranked order being decoded from it after a candidate fails (1, 2, 4, ... per iteration, reserving allowance for decoded results still waiting), and they count as checks only when the search reaches them. The search, its checks and its outcome are the same. Progress records make an interrupted painting resumable: each component's copying model, its label-continuity outcome, any post-relabelling copying model (`c{i}/relabelled_model`) and every decoded sample batch are published as soon as they are final, under the painting's derivation, and a resumed painting reads them instead of recomputing (a restored decode leaves the packed-emission cache out, which later stages rebuild). Decode each sample with identical kernels and site order. Cache presence and batch size affect work only; packed arrays are reconstructible from the recorded model/evidence. Release-only decoding arrays end at the component release boundary; the next component retains only the published product and its original cache entry.
 
 Implementation: [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py), [stages/painting/compute.py](../../haplotype_reconstruction/stages/painting/compute.py), [science/painting/run.py](../../haplotype_reconstruction/science/painting/run.py).
 
@@ -253,7 +244,7 @@ Cost and scope: O(N B S'^2). These terms describe the unit’s work/storage dime
 <a id="pr19"></a>
 ## pr19 Painting stage order, product, records and views
 
-The stage orchestrates model fitting, label continuity, decoding and release, in that order. It owns checkpoint progress and cache budgets; science computes models and batch results. Publish typed painting and model diagnostics with declared source identities. When `reference_grid` is `False` (fine painting), publish a second painting on the reference-window grid (`reference_grid = True`, `B = W`) under `painting/reference`, bound to the fine painting’s derivation. Apply exactly the fine painting’s label-continuity row maps, then fit the reference resolution’s own copying chain at the same estimated genotype-outlier mass and decode it. Pedigree preparation, map-scale estimation and projections read this reference painting; its per-bin rules retain their reference units. When `reference_grid` is `True`, both readers use the single product with no extra decode or publication. Founder refit, family phase, recombination, exports and evaluation use the fine painting; refit does not feed back into pedigree scoring. Besides the released tracks, every component keeps its decoded pair path (`ComponentPainting.paths`: each track's Viterbi state in the run's convention and canonical track order, -1 for ineligible samples; family phase reads it inside guarded abstention gaps, [fp11](phase.md#fp11)) and the release chain's top faithful pair masses ([pr12](#pr12)); full posteriors are not stored. It also keeps the published calls beside the evidence release ([pr13](#pr13)). Product schema 6 (`PAINTING_SCHEMA = 6`, carrying `PaintingBins.window_index`).
+The stage orchestrates model fitting, label continuity, decoding and release, in that order. It owns checkpoint progress and cache budgets; science computes models and batch results. Publish typed painting and model diagnostics with declared source identities under `painting`. Founder refit, family phase, recombination, exports and evaluation read this fine painting. After the founder refit, the `repaint` stage decodes the refitted panels on the reference-window grid (`reference_grid = True`, `B = W`) under `painting/refit_reference`, bound to the fine painting’s derivation, the refit’s derivation and the run’s contamination decision; pedigree preparation, map-scale estimation and projections read this reference-grid repaint, whose per-bin rules retain their reference units. Besides the released tracks, every component keeps its decoded pair path (`ComponentPainting.paths`: each track's Viterbi state in the run's convention and canonical track order, -1 for ineligible samples; family phase reads it inside guarded abstention gaps, [fp11](phase.md#fp11)) and the release chain's top faithful pair masses ([pr12](#pr12)); full posteriors are not stored. It also keeps the published calls beside the evidence release ([pr13](#pr13)). Product schema 6 (`PAINTING_SCHEMA = 6`, carrying `PaintingBins.window_index`).
 
 Implementation: [contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py), [science/painting/diagnostics.py](../../haplotype_reconstruction/science/painting/diagnostics.py), [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py), [science/painting/run.py](../../haplotype_reconstruction/science/painting/run.py), [stages/painting/records.py](../../haplotype_reconstruction/stages/painting/records.py).
 
@@ -384,9 +375,9 @@ cache only when the two strengths are equal and otherwise rebuilds the emissions
 `Painting.emission_divisor` records the confidence divisor and `Painting.path_divisor` the
 path divisor. With equal divisors there is one fit and one set of emissions.
 
-The two reference decodes the pedigree reads (the reference painting and the refit repaint)
-also carry the label-error statistic h = (u, v_0, v_1) of the released labels
-(`ComponentPainting.label_error`; the pedigree's A9, A10 and PD29 allowances). h is read from
+The reference-grid repaint the pedigree reads (`painting/refit_reference`)
+also carries the label-error statistic h = (u, v_0, v_1) of the released labels
+(`ComponentPainting.label_error`; recorded for label-error diagnostics). h is read from
 the untempered chain, divisor 1 (`science.painting.parameters.LABEL_ERROR_CORRELATION` = 0):
 the copying model fitted at r = 0 by the same estimator and the label-pair posterior masses of
 that chain over the decoded labels. When the confidence strength is 0, h comes from the release
@@ -543,21 +534,23 @@ default 0.001. It is not estimated. Zero, or any value below 0.0001, removes the
 shares up to 0.0025
 (see the limitations below).
 
-**Model.** A foreign read is unlabelled. At most one occupies a site. Its allele at a site is ALT with the cohort
-ALT frequency (the BACKGROUND allele), drawn independently at every site. It persists from site to site with the
-library's read survival. The Poisson mean foreign depth is $m=2\,\mathrm{share}\,\mathrm{covering}$, where covering
-is per homologue. At a selected-site gap with fitted survival $\phi$, the probability that no foreign read arrives
-is $q=\exp[-m(1-\phi)]$. With $T$ the own classes' operator over the gap and $\pi$ the own class law at the site, the
-chain over the own classes and the foreign class $f$ is
+**Model.** A foreign read is unlabelled, and the foreign class $f$ represents Poisson occupancy (at least one foreign
+read at the site). Its allele at a site is ALT with the cohort ALT frequency (the BACKGROUND allele), drawn
+independently at every site. Each foreign read persists from site to site with the library's read survival $\phi$, and
+new foreign reads arrive as $\mathrm{Poisson}(m(1-\phi))$, where the Poisson mean foreign depth is
+$m=2\,\mathrm{share}\,\mathrm{covering}$ (covering per homologue). Writing $p_0=\exp(-m)$, $p_1=1-p_0$,
+$q=\exp[-m(1-\phi)]$ (the probability that no foreign read arrives), $p_{01}=1-q$, and the reversible exit probability
+$r=p_0\,p_{01}/p_1$ (with limit $1-\phi$ at $m=0$), with $T$ the own classes' operator over the gap and $\pi$ the own
+class law at the site, the chain over the own classes and $f$ is
 
 | From | To own class $j$ | To $f$ |
 |---|---|---|
-| own class $i$ | $q\,T_{ij}$ | $1-q$ |
-| $f$ | $(1-\phi)\,q\,\pi_j$ | $\phi+(1-\phi)(1-q)$ |
+| own class $i$ | $q\,T_{ij}$ | $p_{01}$ |
+| $f$ | $r\,\pi_j$ | $1-r$ |
 
-The class law gives $f$ the probability $1-\exp(-m)$ and the own classes the rest. The single occupant approximates
-the Poisson foreign depth: at 5× total depth and a 1 % share its stationary occupancy at a short gap is 0.0476
-against 0.0488 under the Poisson law.
+The class law gives $f$ the probability $p_1=1-\exp(-m)$ and the own classes $p_0\,\pi$. This is the exact reversible
+Markov transition for Poisson occupancy: $(p_0\,\pi,\,p_1)$ is stationary and satisfies detailed balance with the chain
+at every survival $\phi$ and foreign depth $m$.
 
 The genotype likelihood anchors the class's site factor. The factor is the count ratio of replacing one of the
 sample's own bases by an independent donor base, averaged over which read is replaced and over the library's loss
@@ -593,7 +586,7 @@ use the scalar likelihood.
 
 The repaint after the founder refit reads the calibration's held-out cohort redraw law, as it does at zero share. From 4.34 the repaint, and nothing before it, reads the likelihoods through the
 [allele-loss channel](observation.md#ob02) at the run's site rates ([refit fr09](refit.md#fr09)): its scalar emissions,
-read-state site factors and release posteriors; the fine and reference paintings and the calibration keep $m=0$ (the
+read-state site factors and release posteriors; the fine painting and the calibration keep $m=0$ (the
 rate is not identifiable before founders exist).
 4.26 re-fitted that law on the refitted panels when a positive share met changed founder alleles, to keep it
 consistent with its donor label law; with that law gone the re-fit is gone too.
@@ -659,14 +652,14 @@ leave-one-block-out passed with 14 of 15 replicates. The prototype that correcte
 withheld the edge at confidence divisor 1, establishing the correction as the trigger.
 
 Single-value grids skip their corresponding calibration fits. Setting `divisor_grid=(10.9,)` with `reference_grid=True` gives `r = (10.9 - 1) / (NOMINAL_WINDOW_SITES - 1) = 0.1` for both strengths.
-Every fine and reference painting depends on the final run calibration identity and
-uses the same estimates; the reference painting has its own copying-chain fit after
-the fine painting's label-continuity outcome. After the founder refit, the reference
-decode is repeated on the refit's founders with the same parameters, calibration,
-evidence and map, and with the fine painting's label-continuity outcome passed without
-row maps (the refit's panels already carry them): painting/refit_reference. Pedigree
-consumes that second reference painting; founder refit, phase, recombination, export
-and evaluation consume fine paintings.
+Every fine painting and repaint depends on the final run calibration identity and
+uses the same estimates. After the founder refit, the `repaint` stage decodes the
+refit's founders on the reference-window grid (`reference_grid = True`) with the same
+parameters, calibration, evidence and map, fitting its own reference-resolution copying
+chain and passing the fine painting's label-continuity outcome without row maps (the
+refit's panels already carry them): `painting/refit_reference`. Pedigree consumes that
+reference-grid repaint; founder refit, phase, recombination, export and evaluation
+consume the fine painting.
 
 ## Contamination
 
@@ -705,7 +698,7 @@ foreign reads in every library, and three more at the release budget (0.999).
 from the sites whose law sits on one dosage (each weighted by W), the other sites one by one (q bin, reads, law), and
 every ordered pair's expected sums over (painted genotype, donor painted genotype) cells (each site weighted by the
 product of the two laws); the run sums them over the analysed contigs. Construct each contig's read sums, genotype
-laws and fitted heterozygote means in its canonical search coding before pooling. Alpha and e are profiled on fixed
+laws and fitted heterozygote means in input coding before pooling. Alpha and e are profiled on fixed
 grids with a golden-section refinement of alpha; the population law maximises the marginal likelihood by EM over the
 split sites' genotypes (E-step: each site's reads split by its genotype posterior at the current fit; M-step: the
 cells profile on the cells plus those expected reads), from the one-dosage cells' own fit, stopping at the first step
@@ -714,33 +707,36 @@ reads, depth) cell, so each evaluation computes them once per distinct cell. The
 the same way.
 
 **Flag.** A library is corrected when alpha exceeds the cohort's median alpha (its clean level) by at least
-`CONTAMINATION_ALPHA_FLOOR` (0.008) and the robust z of alpha over the cohort >= `CONTAMINATION_Z_FLOOR` (4). Both are
+`CONTAMINATION_ALPHA_FLOOR` (0.008), its likelihood-ratio statistic reaches `CONTAMINATION_Z_FLOOR ** 2` (16), and the
+robust z of alpha over the cohort >= `CONTAMINATION_Z_FLOOR` (4). Both are
 needed: clean libraries carry a misfit floor (alpha 0.004-0.009 on known truth, highest in a systematic subgroup, the
 F1s of TroMau-like crosses), so a robust z alone flags clean libraries and a fixed floor alone ignores a noisier
 cohort. The floor is on the excess over the median because the clean level moves with the data: under the realistic
 simulator's artefacts a clean half-sib cohort sat at alpha 0.010-0.017, where a fixed 0.01 floor let its founders
-(0.020) be flagged. The excess of 0.008 is the earlier fixed floor of 0.01 at the clean level of the runs it was
-validated on (median alpha 0.0014-0.0018); on their saved reports and TroMau's it changes no other decision. On five known-truth runs the rule flagged none of about
+(0.020) be flagged. The excess of 0.008 matches a fixed floor of 0.01 at the clean level of the validated cohorts
+(median alpha 0.0014-0.0018); on their saved reports and TroMau's it changes no other decision. On five known-truth runs the rule flagged none of about
 560 clean libraries and 14 of 15 contaminated ones (the miss: a realized share near 1 %, which changed no call).
 
-When the median fitted share is exactly zero, the MAD is also zero and the smallest-positive-deviation scale can
-hide even a large lone signal. In that case a library also qualifies when its fitted share is at least
-`1.4826 * CONTAMINATION_ALPHA_FLOOR * CONTAMINATION_Z_FLOOR` (about 4.74 %) and its likelihood
-support reaches `CONTAMINATION_Z_FLOOR ** 2` (16). Support is twice the log-likelihood gain over a zero-alpha
-reference with a constant ALT fraction fitted separately to each painted genotype. This absorbs constant read bias
-within a genotype and requires evidence linked to the other libraries' ALT frequency q. The threshold is a working
-cutoff. The reported z remains the cohort statistic above.
+When the cohort MAD is zero (for example when the median fitted share is zero), the robust z is reported as zero. In
+that case a library qualifies when its excess over the cohort median reaches
+`1.4826 * CONTAMINATION_ALPHA_FLOOR * CONTAMINATION_Z_FLOOR` (about 4.74 %), its likelihood-ratio statistic reaches
+`CONTAMINATION_Z_FLOOR ** 2` (16), and its support over a zero-alpha reference with a constant ALT fraction fitted
+separately to each painted genotype also reaches `CONTAMINATION_Z_FLOOR ** 2` (16). That reference absorbs constant
+read bias within a genotype and requires evidence linked to the other libraries' ALT frequency q. The threshold is a
+working cutoff.
 
 **Donor.** For a corrected library the best sequenced donor is the largest donor-law likelihood-ratio statistic on
 the pair's shared painted sites (log likelihoods over different site sets are not comparable). It is named only when
-its same-homozygote residual, (minor-read fraction where library and donor are the same homozygote minus the clean
-libraries' fraction) / alpha_D, is at most `CONTAMINATION_DONOR_RESIDUAL` (0.04): a true donor adds no foreign reads
-there (0.001-0.016 on known truth), a relative standing in for an unsequenced source does (0.079-0.213). A stand-in's
-donor law lost pedigree edges, so without a named donor the population law corrects (partially).
+its donor-law excess over the cohort median alpha reaches `CONTAMINATION_ALPHA_FLOOR`, its donor-law likelihood-ratio
+statistic reaches `CONTAMINATION_Z_FLOOR ** 2`, and its same-homozygote residual, (minor-read fraction where library
+and donor are the same homozygote minus the clean libraries' fraction) / alpha_D, is at most
+`CONTAMINATION_DONOR_RESIDUAL` (0.04): a true donor adds no foreign reads there (0.001-0.016 on known truth), a relative
+standing in for an unsequenced source does (0.079-0.213). A stand-in's donor law lost pedigree edges, so without a
+named donor the population law corrects (partially).
 
 **Correction.** The corrected library's likelihood rows are rebuilt from its counts under the model above (binomial own
 reads: the read model's heterozygote overdispersion is not carried for corrected libraries); unflagged libraries keep
-their rows exactly. Compute corrections in canonical search coding and return the likelihoods in input coding.
+their rows exactly. Compute and return the corrected likelihoods in input coding.
 
 An assigned donor supplies its ALT-read probability averaged over its painted genotype law. For the unnamed mass
 1 - W (BACKGROUND, an uncalled class, the remainder, or a site outside the painting), average the donor's
@@ -749,8 +745,10 @@ $(1-\epsilon)(K_d L_D)(g) + \epsilon(q \cdot L_D)$, using the checked painting's
 stored cohort genotype frequencies $q$ in the same coding. At $d=0$ the cohort redraw still contributes to this
 fallback. The recipient's corrected GLs remain raw for downstream observation scoring.
 
-When any library of the run is flagged, consumers read a dense projection of every contig's
-likelihoods (the flags are run-wide); otherwise their evidence path is unchanged.
+When any library of the run is flagged, consumers read a copy-on-write `CorrectedLikelihoods`
+view over each contig's likelihoods that replaces only flagged sample rows and leaves unflagged
+libraries backed by the original evidence (the flags are run-wide); otherwise their evidence
+path is unchanged.
 
 **Tiers** (`quality/contamination.csv`): clean; corrected; interpret_with_care when the correction's alpha exceeds
 `CONTAMINATION_CARE_ALPHA` (0.05).

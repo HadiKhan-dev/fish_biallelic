@@ -81,27 +81,64 @@ structural changes therefore require fresh compatible checkpoints.
 
 ```mermaid
 flowchart TD
-  I[Initialised source] --> E[Evidence per contig]
-  E --> D[Discovery]
-  E --> R[Relatedness across contigs]
-  D --> S[Selection and context rounds]
-  S --> A[Final assembly and refinement]
-  A --> P[Painting]
-  P --> F[Founder allele refit]
-  P --> G[Pedigree across contigs]
+  I["Initialised source"] --> E["Evidence per contig"]
+  E --> O["Observation pilot across analysed contigs"]
+  E --> R["Relatedness across configured contigs"]
+  O --> R
+  E --> D["Discovery per contig"]
+  O --> D
+  R -. "rate_estimate = adopt" .-> D
+  D --> S["Selection and context rounds"]
+  S --> A["Final assembly and refinement"]
+  A --> C["Painting calibration across analysed contigs"]
+  O --> C
+  A --> P["Painting per contig"]
+  C --> P
+  P --> MP["Site allele-loss fit, contamination and refit priors"]
+  MP --> F["Founder allele refit per contig"]
+  P --> F
+  F --> RP["Repaint on refit founders per contig"]
+  P --> RP
+  C --> RP
+  MP --> RP
+  RP --> G["Pedigree (budget) across analysed contigs"]
   R --> G
-  G --> H[Family phase per contig]
+  G --> H["Family phase per contig"]
   P --> H
   F --> H
-  H --> M[Conditional recombination]
-  A --> X[Founder release and outputs]
+  H --> M["Conditional recombination per contig"]
+  G --> M
+  A --> RL["Founder release per contig"]
+  P --> RL
+  F --> RL
+  E --> SI["Released sites per contig"]
+  RL --> X["Export and reports"]
+  SI --> X
   H --> X
+  M --> X
 ```
 
 Evidence and maps are additional inputs where the stage contract names them.
-Relatedness can run as soon as all evidence exists; reconstruction does not wait
-for it. Pedigree consumes frozen painting, not refit feedback. Phase and maps never
-feed upstream. [Workflow cuts](../user/workflow.md) expose the same dependencies.
+The run-wide observation pilot (`observation_counts`, `observation_fits`,
+`observation`) pools every analysed contig's evidence before relatedness and
+discovery; with `[genetic_map] rate_estimate = "adopt"`, discovery and initial
+selection also consume relatedness for the working fallback rate. Painting
+calibration (`calibration_read_setup`, `calibration_divisor`,
+`calibration_reference`, `calibration_outlier`, `calibration`) pools every
+analysed contig's final assembly and the observation pilot before any contig is
+painted. After painting, the run pools site allele-loss profiles
+(`miss_profile` to `miss_fit`), per-library contamination statistics
+(`contamination_cells` to `contamination`) and refit gain histograms
+(`refit_histogram` to `refit_priors`), then executes per-contig founder allele
+refit (`refit`) and repaints on the refit founders (`repaint`). The budgeted
+pedigree decision (`pedigree`) consumes relatedness, `repaint` and evidence
+across analysed contigs without a separate screening pass, keeping
+`painting -> refit -> repaint -> pedigree` acyclic. Family phase (`phase`)
+consumes the inferred pedigree together with `painting`, `refit` and evidence,
+feeding conditional recombination (`recombination`) and export alongside
+founder release (`release`) and released sites (`sites`); phase, recombination
+and exports never feed upstream. [Workflow cuts](../user/workflow.md) expose
+the same dependencies.
 
 ## Tasks and resources
 

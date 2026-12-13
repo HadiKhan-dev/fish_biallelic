@@ -252,53 +252,13 @@ Each carried core or accretion unit has one section. The [accretion register](..
 
 ## [Pedigree scoring and release](pedigree.md)
 
-- [PS01](pedigree.md#ps01) — Core
-- [PS02](pedigree.md#ps02) — Core
-- [PS03](pedigree.md#ps03) — Core
-- [PS04](pedigree.md#ps04) — Core
-- [PS05](pedigree.md#ps05) — Core
-- [PS06](pedigree.md#ps06) — Core
-- [PS07](pedigree.md#ps07) — Core
-- [PS08](pedigree.md#ps08) — Core
-- [PS09](pedigree.md#ps09) — Core
-- [PS10](pedigree.md#ps10) — Core
-- [PS11](pedigree.md#ps11) — Core
-- [PS12](pedigree.md#ps12) — Core
-- [PS13](pedigree.md#ps13) — Accretion
-- [PS14](pedigree.md#ps14) — Core
-- [PS15](pedigree.md#ps15) — Core
-- [PS16](pedigree.md#ps16) — Core
-- [PS17](pedigree.md#ps17) — Core
-- [PS18](pedigree.md#ps18) — Core
-- [PS19](pedigree.md#ps19) — Core
-- [PS20](pedigree.md#ps20) — Core
-- [PS21](pedigree.md#ps21) — Core
-- [PS22](pedigree.md#ps22) — Core
-- [PD01](pedigree.md#pd01) — Core
-- [PD02](pedigree.md#pd02) — Core
-- [PD04](pedigree.md#pd04) — Core
-- [PD05](pedigree.md#pd05) — Core
-- [PD06](pedigree.md#pd06) — Core
-- [PD07](pedigree.md#pd07) — Accretion
-- [PD08](pedigree.md#pd08) — Core
-- [PD11](pedigree.md#pd11) — Core
-- [PD12](pedigree.md#pd12) — Core
-- [PD13](pedigree.md#pd13) — Core
-- [PD15](pedigree.md#pd15) — Core
-- [PD16](pedigree.md#pd16) — Core
 - [PD17](pedigree.md#pd17) — Core
 - [PD18](pedigree.md#pd18) — Core
 - [PD19](pedigree.md#pd19) — Core
 - [PD20](pedigree.md#pd20) — Core
-- [PD21](pedigree.md#pd21) — Core
-- [PD22](pedigree.md#pd22) — Core
-- [PD23](pedigree.md#pd23) — Core
 - [PD24](pedigree.md#pd24) — Core
 - [PD25](pedigree.md#pd25) — Core
-- [PD26](pedigree.md#pd26) — Accretion
 - [PD27](pedigree.md#pd27) — Core
-- [PD28](pedigree.md#pd28) — Core
-- [PD29](pedigree.md#pd29) — Core
 
 ## [Founder allele refit](refit.md)
 

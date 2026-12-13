@@ -126,25 +126,16 @@ import numpy as np
 from numba import prange, types
 
 from ...core.kernels import kernel
+from .parameters import (
+    FINE_EDGES_BP,
+    READ_SHARING_CONDITION_LIMIT as _CONDITION_LIMIT,
+    READ_SHARING_RANK_TOLERANCE as _RANK_TOLERANCE,
+    READ_SHARING_RISK_VARIANCE_TERMS as _RISK_VARIANCE_TERMS,
+    READ_SHARING_TILE_SITES as _TILE_SITES,
+    UPPER_Z,
+)
 
 __all__ = ["ReadSharing", "read_sharing", "lag_edges", "FINE_EDGES_BP"]
-
-FINE_EDGES_BP = (0, 25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500, 600, 700, 850, 1000)
-"""Bin edges (bp) to 1 kb, as released: the resolution of the curve where paired-end sharing varies."""
-UPPER_Z = 1.6448536269514722
-"""One-sided 95 % normal quantile of the published upper limit of the omitted weight."""
-_TILE_SITES = 1 << 12
-"""Sites per tile of the centring map's site sums: the unit of parallel work and of the fixed summation order."""
-_RANK_TOLERANCE = 1e-12
-"""Numerical rank tolerance of a bin's two-term fit: the determinant of its normal equations over the product of their
-diagonal is 1 - r^2, r the weighted correlation of the two regressors; float64 rounding of that difference is about
-1e-16 per term, and a depth spread of one part in 1e5 already gives 1e-10. Below it the split is undetermined."""
-_CONDITION_LIMIT = 1e8
-"""Numerical rank tolerance of the centring map: beyond this condition number (realistic contigs: 2 to 25) the sites do
-not determine the curve (two sites, or every pair inside the measured lags) and the result is unresolved."""
-_RISK_VARIANCE_TERMS = 2.0
-"""The factor of Var T in the range rule (module docstring): once in the unbiased estimate of (E T)^2 and once as the
-variance that counting the octave adds. Derived, not fitted; the lab's sensitivity check replaces it by 1 and 4."""
 
 
 def lag_edges(span_bp: int) -> np.ndarray:
@@ -460,10 +451,10 @@ class SharingJackknife:
     active: np.ndarray  # bool[N], samples with reads, in canonical order
 
 
-def _sharing_jackknife(curves, pairs, active):
+def _sharing_jackknife(curves, occupied, active):
     estimate = curves.estimate[1:]
     error = curves.standard_error[1:]
-    bins = (pairs > 0) & np.isfinite(estimate) & np.isfinite(error) & (error > 0)
+    bins = occupied & np.isfinite(estimate) & np.isfinite(error) & (error > 0)
     if not np.any(bins):
         return None
     deleted = curves.replicates[:, 1:][:, bins]
@@ -595,7 +586,7 @@ def _from_sums(sums, share, w1, w2, pairs, centring, edges, n_sites) -> ReadShar
         return _undetermined(edges, n_samples, n_sites, pairs)
     inverse = np.linalg.inv(centring)
     curves = _curves(sums, share, w1, w2, centring, inverse)
-    occupied = pairs > 0
+    occupied = w1[1:] > 0
     nu = 2.0 * pairs.astype(np.float64) / n_sites
     if curves.samples >= 3:
         beyond, status, last, _ = _range(curves.estimate[1:], curves.replicates[:, 1:], nu, edges, occupied)
@@ -618,7 +609,7 @@ def _from_sums(sums, share, w1, w2, pairs, centring, edges, n_sites) -> ReadShar
     return ReadSharing(
         edges=edges,
         excess=estimate,
-        jackknife=_sharing_jackknife(curves, pairs, share > 0),
+        jackknife=_sharing_jackknife(curves, occupied, share > 0),
         standard_error=curves.standard_error[1:],
         retained=inside,
         phi_bins=phi_bins,

@@ -30,6 +30,7 @@ Method: docs/methods/relatedness.md#rl20.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numba
@@ -37,7 +38,7 @@ import numpy as np
 
 from ...contracts.relatedness import RecombinationRateEstimate
 from ...core.concurrency import ThreadSource, thread_count
-from ...core.kernels import kernel
+from ...core.kernels import bounded_team, kernel
 from .class_kernels import class_family_table
 from .parameters import RateParameters
 
@@ -205,6 +206,8 @@ def _chain_loglik(em, x, u, n, c, rho, ell, xor, eps, out):
                 tot += a[s, 0] + a[s, 1]
         else:
             d = x[site] - x[site - 1]
+            if d < 0.0:
+                d = 0.0
             if xor:
                 h = 0.5 * (1.0 - np.exp(-8.0 * c * d))
                 for nu in range(2):
@@ -232,6 +235,10 @@ def _chain_loglik(em, x, u, n, c, rho, ell, xor, eps, out):
                 a[s, 0] = n0 * e[s]
                 a[s, 1] = n1 * bar
                 tot += a[s, 0] + a[s, 1]
+        if tot <= 0.0:
+            for j in range(site, n):
+                out[u[j]] = -np.inf
+            return -np.inf
         step = np.log(tot)
         ll += step
         out[u[site]] += step
@@ -277,6 +284,49 @@ def pair_tables(xor, base, base_kids, C, g, obs, pos, unit, pairs, rates, rhos, 
                     _chain_loglik(em, x, u, n, rates[r], rhos[q], ells[q], xor, epss[z], ll[t, z, q, r])
 
 
+@kernel(
+    overloads=tuple(
+        (numba.types.Array(numba.float64, 3, "C", readonly=ro), _i1C, _f2C)
+        for ro in (False, True)
+    ),
+    parallel=True,
+    cache=True,
+    nogil=True,
+)
+def _sum_member_rows(ancestry_child, rows, out):
+    """Sum selected sample rows of ancestry_child [N, M, G^2] into out [M, G^2] without copying [n_rows, M, G^2]."""
+    M, G2 = out.shape
+    n_rows = len(rows)
+    for m in numba.prange(M):
+        for k in range(G2):
+            acc = 0.0
+            for r in range(n_rows):
+                acc += ancestry_child[rows[r], m, k]
+            out[m, k] = acc
+
+
+@kernel(
+    overloads=((_f2C, numba.int64, numba.int64, _f3C, _f3C, numba.int64, numba.int64, _f2C),),
+    parallel=True,
+    cache=True,
+    nogil=True,
+)
+def _class_family_table_parallel(member_sum, a, b, laws, posterior, M, n_chunks, out):
+    """Parallelise class_family_table over disjoint site chunks and reduce in fixed chunk order."""
+    nu, nv = out.shape
+    chunks = np.empty((n_chunks, nu, nv), dtype=np.float64)
+    for c in numba.prange(n_chunks):
+        lo = (c * M) // n_chunks
+        hi = ((c + 1) * M) // n_chunks
+        class_family_table(member_sum, member_sum, 0.0, a, b, laws, posterior, lo, hi, chunks[c])
+    for i in range(nu):
+        for j in range(nv):
+            total = 0.0
+            for c in range(n_chunks):
+                total += chunks[c, i, j]
+            out[i, j] = total
+
+
 def rate_grid(parameters: RateParameters = _DEFAULT_RATE) -> np.ndarray:
     """The log-spaced rate grid (cM/Mb)."""
     return np.geomspace(parameters.rate_low, parameters.rate_high, parameters.rate_points)
@@ -290,6 +340,8 @@ def _grid_argmax(rates: np.ndarray, ll: np.ndarray) -> float:
         return float(rates[k])
     xs = np.log(rates[k - 1 : k + 2])
     ys = ll[k - 1 : k + 2]
+    if not np.all(np.isfinite(ys)):
+        return float(rates[k])
     denom = (xs[0] - xs[1]) * (xs[0] - xs[2]) * (xs[1] - xs[2])
     a = (xs[2] * (ys[1] - ys[0]) + xs[1] * (ys[0] - ys[2]) + xs[0] * (ys[2] - ys[1])) / denom
     b = (xs[2] ** 2 * (ys[0] - ys[1]) + xs[1] ** 2 * (ys[2] - ys[0]) + xs[0] ** 2 * (ys[1] - ys[2])) / denom
@@ -376,7 +428,28 @@ def _family_tables(terms, family: np.ndarray, parents: np.ndarray, parameters, t
             continue
         plans.append((f, np.asarray(m, dtype=np.int64), (u, v), model, pairs))
     classed = getattr(terms, "class_prior", None) is not None
-    weights = {f: _class_weights(terms, rows, slots) for f, rows, slots, _, _ in plans} if classed else {}
+    if classed and plans:
+        thread_count(threads)
+        # Precompute exp(ancestry_prior) and reuse scratch buffers once outside the family loop.
+        ancestry_laws = np.ascontiguousarray(np.exp(np.asarray(terms.ancestry_prior, dtype=np.float64)))
+        ancestry_child = np.ascontiguousarray(terms.ancestry_child, dtype=np.float64)
+        member_buf = np.empty(ancestry_child.shape[1:], dtype=np.float64)
+        posterior_buf = np.zeros((2, ancestry_laws.shape[1], ancestry_laws.shape[2]), dtype=np.float64)
+        weights = {
+            f: _class_weights(
+                terms,
+                rows,
+                slots,
+                laws=ancestry_laws,
+                ancestry_child=ancestry_child,
+                member_buf=member_buf,
+                posterior_buf=posterior_buf,
+            )
+            for f, rows, slots, _, _ in plans
+        }
+        del ancestry_laws, member_buf, posterior_buf
+    else:
+        weights = {}
     shape = (contigs, len(epss), len(rhos), len(rates))
     unit_of = np.zeros(int(bounds[-1]), np.int64)
     for k, (first, stop) in enumerate(terms.ranges):
@@ -438,28 +511,52 @@ def _family_tables(terms, family: np.ndarray, parents: np.ndarray, parameters, t
     return [result[f] for f in sorted(result)]
 
 
-def _class_weights(terms, rows, slots) -> tuple[np.ndarray, np.ndarray]:
+def _class_weights(
+    terms,
+    rows,
+    slots,
+    *,
+    laws: np.ndarray | None = None,
+    ancestry_child: np.ndarray | None = None,
+    member_buf: np.ndarray | None = None,
+    posterior_buf: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """rl21: a family's class posteriors from all its members over every family site, on the family fit's own terms
     (child terms over parental configurations): (the weights of its slots' laws [n_u, n_v], n = 1 for a sequenced
     slot; the weights [K, K] with both slots latent). Classes are constant over the genome, so the posterior is that
     of the whole genome; it does not use which sites a pair shares."""
     u, v = slots
-    member_sum = np.ascontiguousarray(np.asarray(terms.ancestry_child[rows], dtype=np.float64).sum(0))
-    laws = np.ascontiguousarray(np.exp(np.asarray(terms.ancestry_prior, dtype=np.float64)))
+    child_arr = np.ascontiguousarray(terms.ancestry_child, dtype=np.float64) if ancestry_child is None else ancestry_child
+    rows_arr = np.require(rows, dtype=np.int64, requirements=("C", "W"))
+    member_sum = np.empty(child_arr.shape[1:], dtype=np.float64) if member_buf is None else member_buf
+    if member_sum.shape[0]:
+        _sum_member_rows(child_arr, rows_arr, member_sum)
+    if laws is None:
+        laws = np.ascontiguousarray(np.exp(np.asarray(terms.ancestry_prior, dtype=np.float64)))
     classes, M, G = laws.shape
-    posterior = np.zeros((2, M, G))
-    for k, slot in enumerate((u, v)):
-        if slot >= 0:
-            posterior[k] = terms.ancestry_posterior[slot]
+    if u >= 0 or v >= 0:
+        posterior = np.zeros((2, M, G), dtype=np.float64) if posterior_buf is None else posterior_buf
+        if u >= 0:
+            posterior[0] = terms.ancestry_posterior[u]
+        if v >= 0:
+            posterior[1] = terms.ancestry_posterior[v]
+    else:
+        posterior = np.empty((0, 0, 0), dtype=np.float64)
 
     held = None
     if terms.ancestry_composition is not None:
         held, class_type, sample_type = terms.ancestry_composition
-        held = held[0][rows].sum(axis=0)  # the members' ancestry along the map, by the parents' transmitted shares
+        held = held[0][rows_arr].sum(axis=0)  # the members' ancestry along the map, by the parents' transmitted shares
+
+    n_chunks = max(1, min(M // 512 if M >= 512 else 1, 4 * int(numba.get_num_threads())))
 
     def weights(a: int, b: int, su: int, sv: int) -> np.ndarray:
-        table = np.empty((classes if a < 0 else 1, classes if b < 0 else 1))
-        class_family_table(member_sum, member_sum, 0.0, a, b, laws, posterior, 0, M, table)
+        table = np.empty((classes if a < 0 else 1, classes if b < 0 else 1), dtype=np.float64)
+        if n_chunks > 1 and M > 0:
+            with bounded_team(n_chunks):
+                _class_family_table_parallel(member_sum, a, b, laws, posterior, M, n_chunks, table)
+        else:
+            class_family_table(member_sum, member_sum, 0.0, a, b, laws, posterior, 0, M, table)
         if held is not None:
             tu = class_type if a < 0 else sample_type[[su]]
             tv = class_type if b < 0 else sample_type[[sv]]
@@ -487,9 +584,10 @@ def _exclude_inconsistent(families: list[_Family], threshold: float):
         keys = sorted(keep)
         X = np.stack([keep[k].table.sum(0) for k in keys])
         total = X.sum(0)
+        all_finite = bool(np.isfinite(total).all())
         worst, worst_lr = None, threshold
         for i, k in enumerate(keys):
-            loo = total - X[i]
+            loo = (total - X[i]) if all_finite else np.delete(X, i, axis=0).sum(axis=0)
             index = np.unravel_index(int(np.argmax(loo)), loo.shape)
             lr = float(X[i].max() - X[i][index])
             if lr > worst_lr:
@@ -501,18 +599,59 @@ def _exclude_inconsistent(families: list[_Family], threshold: float):
     return [keep[k] for k in sorted(keep)], dropped
 
 
+def _canonical_family_order(X: np.ndarray) -> np.ndarray:
+    """Deterministic, sample-order- and sample-name-invariant ordering of family rows ``X`` [F, U, E, A, R].
+
+    Quantises finite entries against a single shared power-of-two scale (8 decimal digits, well above floating-point
+    summation noise) so permuting input samples or family IDs gives the same bootstrap family order.
+    """
+    F = X.shape[0]
+    if F <= 1:
+        return np.arange(F, dtype=np.int64)
+    finite = np.isfinite(X)
+    vals = np.where(finite, X, 0.0)
+    max_abs = float(np.max(np.abs(vals))) if vals.size else 0.0
+    scale = 2.0 ** math.floor(math.log2(max_abs)) if max_abs > 0.0 else 1.0
+    q = np.rint((vals / scale) * 1e8).astype(np.int64)
+    q_flat = q.reshape(F, -1)
+    q_unit = q.reshape(F, X.shape[1], -1).sum(axis=2)
+    q_rate = q.sum(axis=(1, 2, 3))
+    finite_counts = finite.reshape(F, -1).sum(axis=1)
+    nz_counts = np.count_nonzero(vals.reshape(F, -1), axis=1)
+    summary = [
+        (
+            int(finite_counts[f]),
+            int(nz_counts[f]),
+            int(q_flat[f].sum()),
+            tuple(int(v) for v in q_unit[f]),
+            tuple(int(v) for v in q_rate[f]),
+        )
+        for f in range(F)
+    ]
+    if len(set(summary)) == F:
+        return np.asarray(sorted(range(F), key=summary.__getitem__), dtype=np.int64)
+    full = [
+        (summary[f], tuple(q_flat[f].tolist()), tuple(finite[f].ravel().tolist()))
+        for f in range(F)
+    ]
+    return np.asarray(sorted(range(F), key=full.__getitem__), dtype=np.int64)
+
+
 def _bootstrap(X: np.ndarray, rates: np.ndarray, parameters: RateParameters):
     """Two-level percentile bootstrap of the estimate from family tables X [F, U, E, A, R] split by equal-material
     unit (nuisances refitted): with at least minimum_interval_units units, families with replacement and then each
     drawn family's units with replacement ("family_unit"); with less material but that many families, families only
-    ("family"). No count of chromosomes enters (owner, 13 Nov 2026: material, not chromosomes)."""
+    ("family"). No count of chromosomes enters (owner, 13 Nov 2026: material, not chromosomes). Family rows are
+    canonicalised before resampling so bootstrap intervals are invariant to sample order and family numbering."""
     F = X.shape[0]
     units = X.shape[1]
     rng = np.random.default_rng(parameters.bootstrap_seed)
+    order = _canonical_family_order(X)
+    ordered = X[order]
     if units >= parameters.minimum_interval_units:
-        kind, by_family = "family_unit", X
+        kind, by_family = "family_unit", ordered
     elif F >= parameters.minimum_interval_units:
-        kind, by_family = "family", X.sum(1, keepdims=True)
+        kind, by_family = "family", ordered.sum(1, keepdims=True)
     else:
         return (float("nan"), float("nan")), "none"
     Cn = by_family.shape[1]

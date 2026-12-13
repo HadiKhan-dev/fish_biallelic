@@ -297,10 +297,9 @@ class _Collector:
         edges, bins, reach = read_sharing.consumer_curve()
         self.edges = np.ascontiguousarray(edges, dtype=np.int64)
         self.phi = np.ascontiguousarray(bins, dtype=np.float64)
-        self.reach = int(reach)
         # Each cell's neighbour weight sums phi over the bins below the fitted range (the whole curve when the range is
         # unresolved) and, separately, over the conservative tail bins of the first omitted octave.
-        molecular_reach = self.reach if read_sharing.applied_tail is None else int(read_sharing.range_bp)
+        molecular_reach = int(reach) if read_sharing.applied_tail is None else int(read_sharing.range_bp)
         lower = self.edges[:-1]
         bin_weight = np.where(lower < molecular_reach, self.phi, 0.0)
         if read_sharing.applied_tail is not None:
@@ -311,6 +310,9 @@ class _Collector:
         self.bin_lower = np.ascontiguousarray(lower[used], dtype=np.int64)
         self.bin_upper = np.ascontiguousarray(self.edges[used + 1], dtype=np.int64)
         self.bin_weight = np.ascontiguousarray(bin_weight[used], dtype=np.float64)
+        # Bound the buffering/sorting lag window to the actual nonzero phi_bins span: no bin reads
+        # neighbours at distance >= max(bin_upper), and empty nonzero bins always yield weight 1.
+        self.reach = int(self.bin_upper.max()) if len(self.bin_upper) else 0
         self.bounds = region_bounds
         self.regions = len(region_bounds) + 1
         self.context = (np.zeros(0, np.int64), np.zeros(0, np.int64))  # (sample, position) of cells weighed last

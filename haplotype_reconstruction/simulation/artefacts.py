@@ -267,12 +267,15 @@ def apply_artefacts(
     *,
     heterozygote_alt_probability: float,
     library_factor: NDArray[np.float64] | None = None,
+    ploidy: NDArray[np.int8] | None = None,
 ) -> ArtefactResult:
     """Apply the four frozen equations on a full contig and any sample subset.
 
     library_factor (float64[N] aligned with sample_ids, or None): each library's error factor
     (simulation/reads.py library_error_factors); a library converts REF reads at an error-prone site with the site's
     rate r x its factor f, min(r f, max(r, LIBRARY_ERROR_RATE_LIMIT)): only the increase is clipped.
+    ploidy (int8[N, L] in {0, 1, 2}, or None -> diploid 2 everywhere): deletion-aware copy count of each cell so
+    hemizygous (0/-, 1/-) and absent (-/-) cells never receive diploid heterozygote balance or spurious miss flags.
 
     Inputs are never written; outputs are frozen. pi is explicitly supplied by
     the generating read model. Off state returns the original count values and
@@ -285,7 +288,14 @@ def apply_artefacts(
         raise InputError("artefact counts must be int32[N, L, 2] aligned with dosage")
     if positions.dtype != np.int64 or positions.shape != (sites,) or np.any(positions[1:] <= positions[:-1]):
         raise InputError("artefact positions must be strictly increasing int64[L]")
-    if np.any((dosage < 0) | (dosage > 2)) or np.any(counts < 0):
+    if ploidy is not None:
+        if ploidy.dtype != np.int8 or ploidy.shape != (samples, sites):
+            raise InputError("artefact ploidy must be int8[N, L] aligned with dosage")
+        if np.any((ploidy < 0) | (ploidy > 2)):
+            raise InputError("artefact ploidy must be in {0, 1, 2}")
+        if np.any((dosage < 0) | (dosage > ploidy)) or np.any(counts < 0):
+            raise InputError("artefact dosage must be in [0, ploidy] and counts must be nonnegative")
+    elif np.any((dosage < 0) | (dosage > 2)) or np.any(counts < 0):
         raise InputError("artefact dosage must be in {0, 1, 2} and counts must be nonnegative")
     if len(sample_ids) != samples or any(not isinstance(s, str) or not s for s in sample_ids):
         raise InputError("artefact sample identifiers must be nonempty and aligned with dosage")
@@ -303,8 +313,11 @@ def apply_artefacts(
         depth = counts[s].sum(axis=1, dtype=np.int64)
         if np.any(depth > np.iinfo(np.int32).max):
             raise InputError("artefact total cell depth must fit int32 reported counts")
+        is_het = (dosage[s] == 1) if ploidy is None else ((ploidy[s] == 2) & (dosage[s] == 1))
+        is_hom_alt = (dosage[s] == 2) if ploidy is None else ((ploidy[s] > 0) & (dosage[s] == ploidy[s]))
+        is_variant = (dosage[s] >= 1) if ploidy is None else ((ploidy[s] > 0) & (dosage[s] >= 1))
         if model.balance_dispersion:
-            cells = (dosage[s] == 1) & (depth > 0)
+            cells = is_het & (depth > 0)
             concentration = (1 - model.balance_dispersion) / model.balance_dispersion
             probability = rng.beta(
                 heterozygote_alt_probability * concentration,
@@ -332,10 +345,10 @@ def apply_artefacts(
             sample_factor = float(rng.lognormal(-sigma2 / 2, math.sqrt(sigma2)))
         stretch = draw_stretches(sites, model, rng)
         probability = miss_probabilities(shared.hard, stretch, shared.region_factor, model, sample_factor)
-        # A caller misses a homozygous-ALT genotype far less often than a heterozygote (all its reads agree): the
-        # same uniforms decide, with the probability scaled by hom_alt_miss_factor at dosage-2 cells.
-        probability = np.where(dosage[s] == 2, probability * model.hom_alt_miss_factor, probability)
-        missed[s] = (dosage[s] >= 1) & (rng.random(sites) < probability)
+        # A caller misses a homozygous-ALT (or hemizygous-ALT 1/-) genotype far less often than a heterozygote
+        # (all its reads agree): the same uniforms decide, with the probability scaled by hom_alt_miss_factor.
+        probability = np.where(is_hom_alt, probability * model.hom_alt_miss_factor, probability)
+        missed[s] = is_variant & (rng.random(sites) < probability)
         # Only missed variant cells are reported in blocks; a reference-homozygous cell is never rewritten.
         result[s] = reference_blocks(result[s], missed[s], model.block_band)
     return ArtefactResult(result, missed, shared.systematic_site)

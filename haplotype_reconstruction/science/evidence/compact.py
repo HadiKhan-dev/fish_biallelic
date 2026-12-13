@@ -10,7 +10,18 @@ import numpy as np
 
 from ...contracts.likelihoods import CodedLikelihoods
 from ...core.immutable import declare_immutable
-from .likelihoods import _ROW_SUM_TOLERANCE, _invalid_likelihood_cells, likelihoods_by_sample, likelihoods_into
+from .likelihoods import (
+    _ROW_SUM_TOLERANCE,
+    COMPACT_GRID_MAX,
+    _collect_tail_keys,
+    _encode_sample_codes,
+    _invalid_likelihood_cells,
+    _merge_grid_and_tail,
+    _sample_dense_likelihoods_checked,
+    _sample_pair_likelihoods_checked,
+    _scan_sample_pairs,
+    likelihoods_by_sample,
+)
 
 # Storage policy only. GL + two int32 depths + bool mask cost 33 bytes/cell.
 ROW_METADATA_BYTES = 17
@@ -18,6 +29,20 @@ ROW_METADATA_BYTES = 17
 # thread. Large windows amortize Python overhead under the GIL: on chr1 at 0.5x with 112 threads, 8,192 sites
 # took 3.7 s versus 1.0 s at 131,072.
 CHECK_SITES = 131_072
+_TAIL_BUF_CAP = 1024
+_PLAN_RETENTION_SAMPLES = 512
+_PLAN_RETENTION_TAIL = 4096
+_EMPTY_U64 = np.empty(0, dtype=np.uint64)
+_EMPTY_U64.setflags(write=False)
+
+
+def _ro_view(array, dtype):
+    """Zero-copy C-contiguous read-only view so Numba kernels compile one overload."""
+    out = np.ascontiguousarray(array, dtype=dtype)
+    if out.flags.writeable:
+        out = out.view()
+        out.setflags(write=False)
+    return out
 
 
 def index_width(distinct):
@@ -155,26 +180,136 @@ def encode_likelihoods(counts, fill, *, statistics=None, dense_result=None, map_
     return CodedLikelihoods(sites, **arrays)
 
 
+def _scan_one_sample(row_ro):
+    """Discover distinct (ref, alt) pairs in one O(L) pass via an L1-sized 2D grid, deduplicating only tail counts."""
+    grid_seen = np.full((COMPACT_GRID_MAX + 1, COMPACT_GRID_MAX + 1), -1, dtype=np.int32)
+    tail_buf = np.empty(_TAIL_BUF_CAP, dtype=np.uint64)
+    n_grid, n_tail, deepest = _scan_sample_pairs(row_ro, grid_seen, tail_buf)
+    if n_tail == 0:
+        tail_unique = _EMPTY_U64
+    elif n_tail <= _TAIL_BUF_CAP:
+        tail_unique = _ro_view(np.unique(tail_buf[:n_tail]), np.uint64)
+    else:
+        tail_all = np.empty(n_tail, dtype=np.uint64)
+        _collect_tail_keys(row_ro, COMPACT_GRID_MAX, tail_all)
+        tail_unique = _ro_view(np.unique(tail_all), np.uint64)
+    return int(n_grid) + len(tail_unique), int(deepest), grid_seen, tail_unique
+
+
 def build_likelihoods(counts, error, heterozygote, het_inverse, lookup_depth, *, statistics=None, map_work=map):
-    """Use the lookup/direct arithmetic on explicit dense projections.
+    """Build exact normalised genotype likelihoods in automatic compact or dense storage.
 
-    The table's first-occurrence sites include every depth pair, hence the same
-    maximum depth and prefix/lookup bounds as the original sample. Safety windows
-    reproduce original site values independently before a row is admitted.
+    Because the emission model is a pure deterministic function of each sample's (REF, ALT)
+    count pair, distinct pairs are discovered via a 2D lookup grid for common depths (<= 64)
+    with tail-only deduplication, GL triples are evaluated and validated once per unique pair
+    using the exact same prefix/cell_probabilities arithmetic as ``likelihoods_into``, and
+    codes are written directly via O(1) grid lookup (binary search only for tail counts).
     """
+    counts = np.ascontiguousarray(counts, dtype=np.int32)
+    error_arr = np.require(error, dtype=np.float64, requirements=("C", "W"))
+    het_arr = np.require(heterozygote, dtype=np.float64, requirements=("C", "W"))
+    het_inv = float(het_inverse)
+    cap_depth = int(lookup_depth)
+    n, sites = counts.shape[:2]
+    widths = np.zeros(n, np.uint8)
+    sizes = np.zeros(n, np.int64)
+    deepests = np.zeros(n, np.int64)
+    retain_plans = n <= _PLAN_RETENTION_SAMPLES
+    plans: list[tuple[np.ndarray, np.ndarray] | None] = [None] * n
 
-    def fill(samples, out, columns):
-        selected = np.ascontiguousarray(counts[samples][:, columns])
-        likelihoods_into(selected, error[samples], heterozygote[samples], het_inverse, lookup_depth, out)
-        if _invalid_likelihood_cells(out, selected, _ROW_SUM_TOLERANCE):
-            raise ValueError("invalid genotype likelihoods")
+    def scan(sample):
+        row_ro = _ro_view(counts[sample], np.int32)
+        distinct, deepest, grid_seen, tail_unique = _scan_one_sample(row_ro)
+        width = storage_width(distinct, sites)
+        plan = (grid_seen, tail_unique) if (width and retain_plans and len(tail_unique) <= _PLAN_RETENTION_TAIL) else None
+        return distinct, width, deepest, plan
 
-    def dense_result():
+    for sample, (distinct, width, deepest, plan) in enumerate(map_work(scan, range(n))):
+        sizes[sample] = distinct
+        widths[sample] = width
+        deepests[sample] = deepest
+        plans[sample] = plan
+
+    # A mixed container's maps also describe dense rows. Do not keep a container
+    # whose overhead would outweigh its total saving, even if one row could code.
+    encoded = int(np.sum(np.where(widths, 32 * sizes + widths.astype(np.int64) * sites, 33 * sites)))
+    if widths.any() and encoded + 17 * n + 8 >= 33 * n * sites:
+        widths.fill(0)
+    if statistics is not None:
+        statistics.update(distinct_pairs=sizes.tolist(), index_bytes=widths.tolist(), nonconstant_fallback=[])
+    if not widths.any():
+        plans.clear()
         # Reuse the dense Numba output allocation at high depth; this path creates no second GL array.
-        out = likelihoods_by_sample(counts, error, heterozygote, het_inverse, lookup_depth)
+        out = likelihoods_by_sample(counts, error_arr, het_arr, het_inv, cap_depth)
         if _invalid_likelihood_cells(out, counts, _ROW_SUM_TOLERANCE):
             raise ValueError("invalid genotype likelihoods")
         out.flags.writeable = False
         return out
 
-    return encode_likelihoods(counts, fill, statistics=statistics, dense_result=dense_result, map_work=map_work)
+    rows = np.empty(n, np.int64)
+    offsets = np.zeros(n + 1, np.int64)
+    offsets[1:] = np.cumsum(np.where(widths, sizes, 0))
+    arrays = {
+        name: np.empty((int(np.count_nonzero(widths == width)), sites), dtype)
+        for width, name, dtype in ((1, "codes8", np.uint8), (2, "codes16", np.uint16), (4, "codes32", np.uint32))
+    }
+    arrays.update(
+        widths=widths,
+        rows=rows,
+        offsets=offsets,
+        pairs=np.empty((int(offsets[-1]), 2), np.int32),
+        values=np.empty((int(offsets[-1]), 3), np.float64),
+        dense=np.empty((int(np.count_nonzero(widths == 0)), sites, 3), np.float64),
+    )
+    next_row = {width: 0 for width in (0, 1, 2, 4)}
+    for sample in range(n):
+        width = int(widths[sample])
+        rows[sample] = next_row[width]
+        next_row[width] += 1
+
+    def write(sample):
+        """Fill one sample's rows of the final arrays (disjoint from every other sample's)."""
+        width, row = int(widths[sample]), int(rows[sample])
+        row_ro = _ro_view(counts[sample], np.int32)
+        plan = plans[sample]
+        plans[sample] = None
+        if width:
+            if plan is None:
+                _, _, grid_seen, tail_unique = _scan_one_sample(row_ro)
+            else:
+                grid_seen, tail_unique = plan
+            begin, end = int(offsets[sample]), int(offsets[sample + 1])
+            pairs_view = arrays["pairs"][begin:end]
+            values_view = arrays["values"][begin:end]
+            tail_codes = np.empty(len(tail_unique), dtype=np.int32)
+            _merge_grid_and_tail(grid_seen, tail_unique, pairs_view, tail_codes)
+            bad = _sample_pair_likelihoods_checked(
+                pairs_view,
+                float(error_arr[sample]),
+                float(het_arr[sample]),
+                het_inv,
+                int(deepests[sample]),
+                values_view,
+                _ROW_SUM_TOLERANCE,
+            )
+            if bad:
+                raise ValueError("invalid genotype likelihoods")
+            target = arrays[{1: "codes8", 2: "codes16", 4: "codes32"}[width]][row]
+            _encode_sample_codes(row_ro, grid_seen, tail_unique, tail_codes, target)
+        else:
+            bad = _sample_dense_likelihoods_checked(
+                row_ro,
+                float(error_arr[sample]),
+                float(het_arr[sample]),
+                het_inv,
+                cap_depth,
+                arrays["dense"][row],
+                _ROW_SUM_TOLERANCE,
+            )
+            if bad:
+                raise ValueError("invalid genotype likelihoods")
+
+    list(map_work(write, range(n)))
+    for array in arrays.values():
+        declare_immutable(array)
+    return CodedLikelihoods(sites, **arrays)

@@ -82,7 +82,7 @@ Empty strings represent an unset optional value. A default is not necessarily a 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |
 |---|---|---|---|---|---|
 | `enabled` | bool | `true` | — | no | Write the final products at the end of a complete run (OUTPUT/export): per contig a founder VCF (haploid GT, one column c<component>_H<row> per founder row) and the phased sample VCF (GT:PS), bgzipped with tabix indexes. Provenance: Write the final products at the end of a complete run (OUTPUT/export): per contig a founder VCF (haploid GT, one column c<component>_H<row> per founder row) and the phased sample VCF (GT:PS), bgzipped with tabix indexes. |
-| `full_length` | bool | `true` | — | yes | Write every input biallelic SNP that reached the site filter (FILTER PASS for kept sites, the rule codes r1-r5 for removed ones); false writes only the kept sites. Provenance: Write every input biallelic SNP that reached the site filter (FILTER PASS for kept sites, the rule codes r1-r5 for removed ones); false writes only the kept sites. |
+| `full_length` | bool | `true` | — | no | Write every input biallelic SNP that reached the site filter (FILTER PASS for kept sites, the rule codes r1-r5 for removed ones); false writes only the kept sites. Provenance: Write every input biallelic SNP that reached the site filter (FILTER PASS for kept sites, the rule codes r1-r5 for removed ones); false writes only the kept sites. |
 ## simulation
 
 | Key | Kind | Default | Choices | Affects results | Meaning and provenance |

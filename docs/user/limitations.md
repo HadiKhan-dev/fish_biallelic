@@ -40,14 +40,30 @@ or individual probability. Choosing an alternative independently for each
 child could create an inconsistent pedigree. Family phase releases conditional
 calls and can leave phase ambiguous even after a converged fit.
 
+Two hard structural boundaries apply in addition to the search budgets:
+
+- **Painting interval mask limit (`science.painting.parameters.MAXIMUM_MASK_STATES = 63`).**
+  Painting encodes per-bin label sets as `int64` bitmasks and enforces `S <= 63`
+  states per component (`C` trajectory classes plus `BACKGROUND`) at the decode
+  boundary (`science/painting/run.py`), raising `InvariantError` if exceeded
+  rather than truncating masks. This comfortably covers the `K = 30` founder
+  envelope (`S <= K + 1 = 31`).
+- **Small-cohort pedigree abstention (`N < 4`).**
+  Pedigree rejects `N < 3` analysed samples (`InputError`). At `N = 3` (fewer
+  than four analysed samples, or when zero informative contigs or bins exist),
+  the budgeted pedigree predictor abstains on every sample: all rows remain
+  `unresolved` with candidate risks of `1`, `reach.assessable` is `false`, no
+  edges or second-parent sets are issued, and `pedigree/search_diagnostics.csv`
+  records zero scored parents and pairs.
+
 The [methods pages](../methods/index.md) name each carried rule and approximation.
-The following cost exceptions are explicit in 4.0:
+The following cost exceptions are explicit in the current release:
 
 | Exception | Retained behaviour | Meaning at K = 30 |
 |---|---|---|
 | 0 | Rare context-coded local-selection screening, O(K⁵) per round | K⁵ is 24,300,000; this is an algebraic factor, not a measured operation count or runtime |
 | 0c | Discovery fitting O(N L K⁴), bounded replacement/archive/iteration searches; local-selection backstop O(N L K³ (K + L)) and context snaps O((K + L)²) passes | K⁴ is 810,000 and K³ is 27,000; full cost also depends on sample/site counts and the recorded search path |
-| 0e | Four worst-case costs above cubic in K: assembly joins' structural screening, refinement window fixing, painting label-continuity checks, founder-refit ties | Carried exactly and listed for review in 4.1; none binds on the validation inputs; see the [cost page](../developer/costs.md#exemptions-and-exceptions) |
+| 0e | Four worst-case costs above cubic in K: assembly joins' structural screening, refinement window fixing, painting label-continuity checks, founder-refit ties | Carried exactly as retained review candidates; none binds on the validation inputs; see the [cost page](../developer/costs.md#exemptions-and-exceptions) |
 
 <!-- cost verdicts: summarized from the current cost table -->
 
@@ -59,12 +75,12 @@ The [cost table](../developer/costs.md) separates the active stages from the add
 | [discovery.search](../methods/discovery.md) | exemption 0c | 810000 N L; exact switch 12; 48/96 replacements; 6 panels/K; 50 iterations |
 | [selection.fit](../methods/selection.md) | exemption 0c | K²=900; snaps(140+2L)²; L400 release 393625600 bytes |
 | [selection.search](../methods/selection.md) | exemptions 0 and 0c | K⁵=24300000/round; 27000 N L(30+L); N2500 B100 S31=1922000000 bytes |
-| [assembly.joins](../methods/assembly.md) | above cubic: exception 0e ([AJ17](../methods/assembly.md#aj17)) | K30 N2500 m2000 emissions≈18.6GB; direct-route finite-grid quartic trend carried; 4.1 candidate |
+| [assembly.joins](../methods/assembly.md) | above cubic: exception 0e ([AJ17](../methods/assembly.md#aj17)) | K30 N2500 m2000 emissions≈18.6GB; direct-route finite-grid quartic trend carried; retained review candidate |
 | [assembly.shadow_refits](../methods/assembly.md) | natural domain; repeated rounds can be quartic | 30 seed fits/round; shadow budgets unchanged |
-| [refinement.search](../methods/refinement.md) | above cubic: exception 0e ([RS05](../methods/refinement.md#rs05), [RS07](../methods/refinement.md#rs07)) | K30 N2500 polish≈3.7GB; canonical-fixing worst case carried; 4.1 candidate |
+| [refinement.search](../methods/refinement.md) | above cubic: exception 0e ([RS05](../methods/refinement.md#rs05), [RS07](../methods/refinement.md#rs07)) | K30 N2500 polish≈3.7GB; canonical-fixing worst case carried; retained review candidate |
 | [refinement.count](../methods/refinement.md) | natural domain; quartic worst-case pass | up to 30 eligible fits/round; ≤2048 shadow scores/member |
-| [painting.coalescence](../methods/painting.md) | above cubic: exception 0e ([PR17](../methods/painting.md#pr17)) | N2500 K30 links 2000≈1e11 gain operations; quartic candidate checks carried; 4.1 candidate |
-| [founder_refit](../methods/refit.md) | above cubic: exception 0e ([FR04](../methods/refit.md#fr04)) | K⁴=810000; K⁵=24300000/site/phase; observed≤3 rounds,≤2 tie members; 4.1 candidate |
+| [painting.coalescence](../methods/painting.md) | above cubic: exception 0e ([PR17](../methods/painting.md#pr17)) | N2500 K30 links 2000≈1e11 gain operations; quartic candidate checks carried; retained review candidate |
+| [founder_refit](../methods/refit.md) | above cubic: exception 0e ([FR04](../methods/refit.md#fr04)) | K⁴=810000; K⁵=24300000/site/phase; observed≤3 rounds,≤2 tie members; retained review candidate |
 
 Kernel slopes cover the probed kernels only; count rounds do not establish a cubic bound for a complete pass.
 

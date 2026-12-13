@@ -136,6 +136,8 @@ def write_sample_phase(
                 phase_sets[(np.asarray(frame_undetermined)[:, selected] & DISPLAYED_UNDETERMINED) != 0] = -1
             if sample_rows is not None:
                 phase_sets = phase_sets[sample_rows]
+            # Wholly missing genotype calls (-1, -1; code == 0) carry no phase set: write ./.:. rather than .|.:PS.
+            phase_sets[codes == 0] = -1
             # the records' text as bytes (formatting.sample_lines: each cell the genotype table's text of
             # its phase set, the unphased table for -1; "./.:." throughout a removed record), not Python cell strings.
             prefixes = [

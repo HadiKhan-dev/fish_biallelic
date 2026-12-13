@@ -6,6 +6,7 @@ BCF, index, sample and site bindings. Inference never consumes these files.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import hashlib
 import json
 from pathlib import Path
@@ -282,7 +283,7 @@ class TruthSidecar:
             raise InputError(f"{contig}: truth sample or site axis differs from manifest")
         return truth
 
-    def validate_run(self, reader) -> None:
+    def validate_run(self, reader, contigs: Sequence[str] | None = None) -> None:
         """Bind checked run inputs to the package before any score is computed."""
         if reader.manifest.get("source", {}).get("kind") != "vcf":
             raise InputError("truth sidecars require a VCF-route run")
@@ -290,7 +291,13 @@ class TruthSidecar:
             raise InputError("run input sample order differs from observation truth binding")
         if set(reader.contigs) - set(self.contigs):
             raise InputError("run contigs are absent from observation truth")
-        for contig in reader.contigs:
+        selected = tuple(reader.contigs)
+        if contigs is not None:
+            requested = tuple(contigs)
+            if len(set(requested)) != len(requested) or set(requested) - set(selected):
+                raise InputError("evaluation contigs must be unique names in this simulation")
+            selected = tuple(c for c in selected if c in requested)
+        for contig in selected:
             axes = reader.observation_axes(contig)
             entry = self._entries[contig]
             expected = entry["payloads"].get(json_digest(axes.sample_ids))

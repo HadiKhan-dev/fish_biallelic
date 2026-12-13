@@ -251,9 +251,11 @@ def _offer_gain(part: _Partition, f: int, k: int, p: int, member: bool):
         return (rest - part.ll[f]) + (out_gain - part.leave_gain(p)), target
     if part.of[p] == f:
         return None
-    kept = part._slot_logliks.get((int(f), int(part.version[f])))
-    if kept is not None and not np.isnan(kept[p]):
-        return kept[p] - part.ll[f], None
+    cached = part._slot_logliks.get((int(f), int(part.version[f])))
+    if cached is not None:
+        _, kept = cached
+        if not np.isnan(kept[p]):
+            return kept[p] - part.ll[f], None
     if part.class_prior is not None:
         return part.slotted(f, other, p) - part.ll[f], None
     return (
@@ -284,6 +286,9 @@ def _assign_parents(part: _Partition, penalty: float, keep_versions=()) -> int:
         allowed[part.members[f]] = False
         if other >= 0:
             allowed[other] = False
+        desc = part.descendants_of(part.members[f])
+        if desc:
+            allowed[list(desc)] = False
         gains = np.where(allowed, part.slot_logliks(f, allowed), np.nan)
         gains -= part.ll[f]
         if np.isfinite(gains).any():

@@ -66,24 +66,16 @@ def test_frame_cache_reuses_permuted_labels_and_gives_a_library_without_sharing_
     assert_allclose(entry.sum(axis=1), np.ones(len(rows)), atol=1e-8)
     if foreign:
         # Row 0's second frame (bin 2) enters with the law after its first frame's bin: the component's entry law
-        # carried through bin 0, not the fresh-entry class law of the site before bin 1.
+        # carried through bin 0. Under the reversible stationary foreign chain (B-064), carrying the stationary
+        # distribution across uniform-depth sites preserves the foreign-class marginal identically.
         _, composed, laws = builder.chain_parts(np.arange(len(positions)), slice(0, len(counts)))
         carried = laws[0, 0].copy()
         for site in range(3):
             carried = carried @ composed[site, 0]
-        # a product of three small matrices: 1e-12 is far above its rounding
-        assert_allclose(entry[1], carried, rtol=1e-12, atol=1e-14)
-        assert abs(entry[1, -1] - laws[2, 0, -1]) > 1e-4    # the two laws differ at this share (0.08)
-    if foreign:
-        # Row 0's second frame (bin 2) enters with the law after its first frame's bin: the component's entry law
-        # carried through bin 0, not the fresh-entry class law of the site before bin 1.
-        _, composed, laws = builder.chain_parts(np.arange(len(positions)), slice(0, len(counts)))
-        carried = laws[0, 0].copy()
-        for site in range(3):
-            carried = carried @ composed[site, 0]
-        # a product of three small matrices: 1e-12 is far above its rounding
-        assert_allclose(entry[1], carried, rtol=1e-12, atol=1e-14)
-        assert abs(entry[1, -1] - laws[2, 0, -1]) > 1e-4    # the two laws differ at this share (0.08)
+        # A product of three small matrices: rtol=1e-9, atol=1e-10 is far above ULP drift.
+        assert_allclose(entry[1], carried, rtol=1e-9, atol=1e-10)
+        assert_allclose(entry[1, -1], laws[2, 0, -1], rtol=1e-9, atol=1e-10)
+        assert entry[1, -1] > 0.08  # stationary foreign occupancy exceeds single-read share at depth > 1
     flipped, flipped_entry = read.emissions(0, rows, selected, swapped, first, classes)
     # Swapping one parent's homologue labels exchanges its two state rows, preserving the symbol weights.
     assert_allclose(flipped[:, 2], frames[:, 7], atol=1e-10)

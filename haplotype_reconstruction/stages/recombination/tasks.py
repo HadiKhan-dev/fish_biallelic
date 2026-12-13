@@ -79,6 +79,7 @@ def publish_contig(
         raise InvariantError("recombination task inputs differ from its supplied derivation")
     saved = records.load(file, expected)
     if saved is not None:
+        mark_complete(file, records.KEY, {records.KEY: expected.identity})
         return saved
     product = execute_recombination(phase, edges, parameters, genetic_map, reverse=reverse)
     records.write(file, expected, product)

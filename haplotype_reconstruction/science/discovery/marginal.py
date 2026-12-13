@@ -32,6 +32,7 @@ import numba
 import numpy as np
 
 from haplotype_reconstruction.contracts.roles import record_field
+from haplotype_reconstruction.core import concurrency
 from haplotype_reconstruction.core.concurrency import ThreadSource, thread_count
 from haplotype_reconstruction.core.kernels import kernel
 
@@ -82,7 +83,7 @@ class ScoreWorkspace:
             COPYING_RATE,
             float(unknown_mass),
             cohort=cohort,
-            threads=1,
+            threads=threads,
         )
         self.site_frequency = (
             self.prepared.site_frequency if site_frequency is None else np.asarray(site_frequency, dtype=np.float64)
@@ -234,5 +235,22 @@ def score_solutions(
             log_score=likelihood + log_k_prior + log_set_code,
         )
 
-    mapper = workspace.map_work if len(solutions) > 1 and thread_count(workspace.threads) > 1 else map
-    return tuple(mapper(score_one, range(len(solutions))))
+    n_threads = thread_count(workspace.threads)
+    map_is_parallel = (
+        len(solutions) > 1
+        and n_threads > 1
+        and workspace.map_work is not map
+        and not (workspace.map_work is concurrency.threaded_each and concurrency.ordered_map is None)
+    )
+    if map_is_parallel:
+        # Each parallel map_work item runs on 1 thread; pre-materialise the 1-thread lane layout on
+        # the calling thread before fan-out so concurrent score_one calls read immutable arrays.
+        previous_threads = workspace.prepared._threads
+        workspace.prepared._threads = 1
+        workspace.prepared.lane_emissions()
+        try:
+            return tuple(workspace.map_work(score_one, range(len(solutions))))
+        finally:
+            workspace.prepared._threads = previous_threads
+    workspace.prepared._threads = workspace.threads
+    return tuple(map(score_one, range(len(solutions))))

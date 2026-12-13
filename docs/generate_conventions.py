@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from haplotype_reconstruction.core.files import atomic_path  # noqa: E402
+
 PACKAGE = ROOT / "haplotype_reconstruction"
 TARGET = ROOT / "docs/reference/conventions.md"
 
@@ -77,8 +78,7 @@ def render() -> str:
             "The stream name preserves generator construction and draw order, not just a seed. "
             "`simulation.structure` uses Python's MT generator through `structure_stream`; the other "
             "registered streams use NumPy's default PCG64 generator. See "
-            "[simulation](../methods/simulation.md) and [pedigree "
-            "resampling](../methods/pedigree.md#pd16)."
+            "[simulation](../methods/simulation.md)."
         ),
         "",
         "| Stream |",

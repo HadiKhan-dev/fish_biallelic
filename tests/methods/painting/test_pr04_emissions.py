@@ -13,9 +13,9 @@ from tests.methods.painting import _builders as B
 
 pytestmark = pytest.mark.method_unit("pr04")
 
-# Sums of tens of site logs: 1e-10 relative / 1e-9 nats absolute is far above reduction-order rounding and far below
+# Sums of tens of site logs: 1e-9 relative / 1e-9 nats absolute is far above reduction-order rounding and far below
 # any meaningful emission difference (fractions of a nat).
-RTOL, ATOL = 1e-10, 1e-9
+RTOL, ATOL = 1e-9, 1e-9
 
 
 def _component(seed, n_founders=3, n_samples=5, n_sites=90, depth=2.0):

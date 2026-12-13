@@ -36,11 +36,13 @@ Method: docs/methods/relatedness.md#rl21.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import math
 
 import numba
 import numpy as np
 
-from ...core.kernels import kernel
+from ...core.kernels import bounded_team, kernel
+from ..shared.symmetry import symmetric_stride
 from .parameters import FamilyParameters
 
 __all__ = [
@@ -168,27 +170,137 @@ def _expectations(g, weight, z, a, b):
 
 def _frequencies(alt, ref, clip):
     """Source frequencies [2, S] from attributed copies; a source no observed homologue draws from at a site keeps
-    the pooled frequency."""
+    the pooled frequency (0.5 if no sample is observed at the site)."""
     mass = alt + ref
-    pooled = alt.sum(axis=0) / np.maximum(mass.sum(axis=0), _TINY)
+    total = mass.sum(axis=0)
+    pooled = np.where(total > 1e-9, alt.sum(axis=0) / np.maximum(total, _TINY), 0.5)
     return np.clip(np.where(mass > 1e-9, alt / np.maximum(mass, _TINY), pooled[None]), clip, 1 - clip)
+
+
+def _canonical_sign(u: np.ndarray, h: np.ndarray, active: np.ndarray) -> np.ndarray:
+    """Symmetry-invariant sign canonicalization via ``(sum(u**3), sum(u*h), u.max()+u.min())``."""
+    ua = u[active] if np.any(active) else u
+    ha = h[active] if np.any(active) else h
+    if ua.size == 0:
+        return u
+    for stat in (float(np.sum(ua**3)), float(np.sum(ua * ha)), float(ua.max() + ua.min())):
+        if abs(stat) > 1e-12:
+            return -u if stat < 0.0 else u
+    return u
+
+
+def _unit_coord(u: np.ndarray, active: np.ndarray) -> np.ndarray:
+    if not np.any(active):
+        return np.full(len(u), 0.5, dtype=np.float64)
+    lo, hi = float(u[active].min()), float(u[active].max())
+    if hi - lo <= 1e-12:
+        return np.full(len(u), 0.5, dtype=np.float64)
+    return np.clip((u - lo) / (hi - lo), 0.0, 1.0)
+
+
+def _zscore(u: np.ndarray, active: np.ndarray) -> np.ndarray:
+    if not np.any(active):
+        return np.zeros(len(u), dtype=np.float64)
+    u0 = u - float(u[active].mean())
+    sd = float(np.sqrt(np.mean(u0[active] * u0[active])))
+    if sd <= 1e-12:
+        return np.zeros(len(u), dtype=np.float64)
+    return u0 / sd
+
+
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -30.0, 30.0)))
+
+
+def _hwe_shares(q: np.ndarray) -> np.ndarray:
+    qc = np.clip(q, 0.05, 0.95)
+    return np.stack(((1.0 - qc) ** 2, 2.0 * qc * (1.0 - qc), qc * qc), axis=1)
+
+
+def _het_shares(q: np.ndarray, h_norm: np.ndarray) -> np.ndarray:
+    qc = np.clip(q, 0.05, 0.95)
+    w1 = np.clip(0.10 + 0.80 * h_norm, 0.05, 0.90)
+    rem = 1.0 - w1
+    return np.stack((rem * (1.0 - qc), w1, rem * qc), axis=1)
+
+
+def _spectral_starts(g: np.ndarray, observed: np.ndarray, weight: np.ndarray, calls: np.ndarray,
+                     unobserved: np.ndarray, starts: int) -> tuple[list[np.ndarray], np.ndarray]:
+    """Deterministic sample-order-, 0/1-swap-, and mirror-invariant initial state shares from the centered
+    expected-dosage GRM ``K = (c @ c.T) / max(1, M)``, together with per-sample expected ALT dosage ``d``."""
+    n_samples, n_sites = g.shape[0], g.shape[1]
+    n_starts = max(1, int(starts))
+    g_sum = np.maximum(g.sum(axis=2, keepdims=True), _TINY)
+    post = g / g_sum
+    d = post[..., 1] + 2.0 * post[..., 2]
+    het = np.where(unobserved, 0.0, (weight * post[..., 1]).sum(axis=1) / calls)
+    site_obs = weight.sum(axis=0)
+    site_mean = np.where(site_obs > 0.0, (weight * d).sum(axis=0) / np.maximum(site_obs, 1.0), 1.0)
+    c = np.where(observed, d - site_mean[None, :], 0.0)
+    active = ~unobserved
+    if n_samples == 0:
+        return [np.empty((0, 3), dtype=np.float64) for _ in range(n_starts)], d
+    gram = (c @ c.T) / float(max(1, n_sites))
+    gram = 0.5 * (gram + gram.T)
+    eigvals, eigvecs = np.linalg.eigh(gram)
+    u1 = _canonical_sign(eigvecs[:, -1], het, active)
+    has_u2 = n_samples >= 2 and float(eigvals[-2]) > 1e-12
+    u2 = _canonical_sign(eigvecs[:, -2], het, active) if has_u2 else u1
+    q1, z1 = _unit_coord(u1, active), _zscore(u1, active)
+    q2, z2 = _unit_coord(u2, active), _zscore(u2, active)
+    h_norm = _unit_coord(het, active)
+    inits: list[np.ndarray] = []
+    for idx in range(n_starts):
+        if idx == 0:
+            z = _hwe_shares(q1)
+        elif idx == 1:
+            z = _het_shares(_sigmoid(2.0 * z1), h_norm)
+        elif idx == 2:
+            z = _hwe_shares(q2) if has_u2 else _hwe_shares(_sigmoid(3.5 * z1))
+        elif idx == 3:
+            z = _het_shares(_sigmoid(1.5 * (z1 + z2)), h_norm) if has_u2 else _het_shares(q1, h_norm)
+        elif idx == 4:
+            z = _het_shares(_sigmoid(1.5 * (z1 - z2)), h_norm) if has_u2 else _hwe_shares(_sigmoid(1.0 * z1))
+        else:
+            step = idx - 4
+            denom = n_starts - 4
+            theta = math.pi * float(step) / float(denom)
+            blend = math.cos(theta) * z1 + math.sin(theta) * z2 if has_u2 else (0.5 + 0.5 * step) * z1
+            q_b = _sigmoid(2.0 * blend)
+            z = _hwe_shares(q_b) if (min(step, denom - step) % 2 == 1) else _het_shares(q_b, h_norm)
+        if np.any(unobserved):
+            z[unobserved] = 1.0 / 3.0
+        inits.append(z)
+    return inits, d
 
 
 def _fit(g, observed, *, starts, iterations, tolerance, seed, clip):
     """(z [N, 3], frequencies [2, S], log likelihood, iterations, every start's log likelihood): the EM over the
-    samples' state shares and the sites' source frequencies, best of ``starts`` seeded starts, each until its log
-    likelihood gains less than ``tolerance`` (relative) or for ``iterations``."""
+    samples' state shares and the sites' source frequencies, best of ``starts`` deterministic spectral starts, each
+    until its log likelihood gains less than ``tolerance`` (relative) or for ``iterations``. ``seed`` is retained for
+    API compatibility; initialization is sample-order-, 0/1-swap-, and mirror-invariant."""
+    del seed
     weight = observed.astype(np.float64)
     raw_calls = weight.sum(axis=1)
     calls = np.maximum(raw_calls, 1.0)
     unobserved = raw_calls <= 0.0
-    rng = np.random.default_rng(seed)
+    inits, d = _spectral_starts(g, observed, weight, calls, unobserved, starts)
+    p_dose = 0.5 * d
+    one_minus_p = 1.0 - p_dose
     best, logliks = None, []
-    for _ in range(int(starts)):
-        z = rng.dirichlet(np.ones(3), size=g.shape[0])
-        if np.any(unobserved):
-            z[unobserved] = 1.0 / 3.0
-        f = rng.uniform(0.05, 0.95, size=(2, g.shape[1]))
+    for z_init in inits:
+        z = z_init.copy()
+        w_a = z[:, 0] + 0.5 * z[:, 1]
+        w_b = z[:, 2] + 0.5 * z[:, 1]
+        alt0 = np.stack(
+            ((weight * w_a[:, None] * p_dose).sum(axis=0), (weight * w_b[:, None] * p_dose).sum(axis=0)),
+            axis=0,
+        )
+        ref0 = np.stack(
+            ((weight * w_a[:, None] * one_minus_p).sum(axis=0), (weight * w_b[:, None] * one_minus_p).sum(axis=0)),
+            axis=0,
+        )
+        f = _frequencies(alt0, ref0, clip)
         previous, used = -np.inf, 0
         for used in range(1, int(iterations) + 1):
             loglik, mass, alt, ref = _expectations(g, weight, z, f[0], f[1])
@@ -201,7 +313,7 @@ def _fit(g, observed, *, starts, iterations, tolerance, seed, clip):
             previous = loglik
         loglik = _expectations(g, weight, z, f[0], f[1])[0]
         logliks.append(loglik)
-        if best is None or loglik > best[2]:
+        if best is None or loglik > best[2] + 1e-12 * max(1.0, abs(best[2])):
             best = (z, f, loglik, used)
     return (*best, tuple(logliks))
 
@@ -243,6 +355,7 @@ def local_states(emission, shares, coordinates, rate, others, smoothed):
     probability exp(-rate x distance), else redraw from the shares). others[n, i]: the state probabilities at site
     i given the sample's reads at every other site of the contig; smoothed[n, i]: given all of them."""
     N, M = emission.shape[0], emission.shape[1]
+    write_smoothed = smoothed.shape[0] == N and smoothed.shape[1] == M
     for n in numba.prange(N):
         z = shares[n]
         predicted = np.empty((M, 3))
@@ -289,13 +402,17 @@ def local_states(emission, shares, coordinates, rate, others, smoothed):
             for s in range(3):
                 others[n, i, s] = predicted[i, s] * backward[i, s]
                 total += others[n, i, s]
-            both = 0.0
-            for s in range(3):
-                others[n, i, s] = others[n, i, s] / total if total > 0.0 else z[s]
-                smoothed[n, i, s] = others[n, i, s] * emission[n, i, s]
-                both += smoothed[n, i, s]
-            for s in range(3):
-                smoothed[n, i, s] = smoothed[n, i, s] / both if both > 0.0 else others[n, i, s]
+            if write_smoothed:
+                both = 0.0
+                for s in range(3):
+                    others[n, i, s] = others[n, i, s] / total if total > 0.0 else z[s]
+                    smoothed[n, i, s] = others[n, i, s] * emission[n, i, s]
+                    both += smoothed[n, i, s]
+                for s in range(3):
+                    smoothed[n, i, s] = smoothed[n, i, s] / both if both > 0.0 else others[n, i, s]
+            else:
+                for s in range(3):
+                    others[n, i, s] = others[n, i, s] / total if total > 0.0 else z[s]
 
 
 _i2 = numba.types.Array(numba.int64, 2, "C", readonly=False)
@@ -404,11 +521,100 @@ def composition(emission, sample_shares, gaps, ranges, shares, classes, rate):
     return out - own[:, :, None, None], class_type, sample_type, types
 
 
-def _two_allele(g: np.ndarray, t1: float, t2: float) -> np.ndarray:
-    """The reads' probability [N, M] when the two received alleles are ALT with probabilities t1, t2."""
-    return (
-        (1 - t1) * (1 - t2) * g[..., 0] + (t1 * (1 - t2) + t2 * (1 - t1)) * g[..., 1] + t1 * t2 * g[..., 2]
-    )
+def _two_allele_weights(t1: float, t2: float) -> tuple[float, float, float]:
+    return (1.0 - t1) * (1.0 - t2), t1 * (1.0 - t2) + t2 * (1.0 - t1), t1 * t2
+
+
+def _build_child_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Precompute exact linear coefficients of g=(g0, g1, g2) and error indicator for the 55 symmetric pairs."""
+    g_len = len(CONFIGURATIONS)
+    n_pairs = (g_len * (g_len + 1)) // 2
+    coeff = np.zeros((n_pairs, 3, 3), dtype=np.float64)
+    err_flag = np.zeros((n_pairs, 3), dtype=np.float64)
+    pair_u = np.empty(n_pairs, dtype=np.int64)
+    pair_v = np.empty(n_pairs, dtype=np.int64)
+    idx = 0
+    for hu, (_, _, ua, ub) in enumerate(CONFIGURATIONS):
+        for hv in range(hu, g_len):
+            _, _, va, vb = CONFIGURATIONS[hv]
+            pair_u[idx] = hu
+            pair_v[idx] = hv
+            if ua is not None and va is not None:
+                coeff[idx, 0] = _two_allele_weights(ua, va)
+            else:
+                err_flag[idx, 0] = 1.0
+            if ub is not None and vb is not None:
+                coeff[idx, 2] = _two_allele_weights(ub, vb)
+            else:
+                err_flag[idx, 2] = 1.0
+            w1 = float(_GIVES_A[hu] * (1.0 - _GIVES_A[hv]))
+            w2 = float((1.0 - _GIVES_A[hu]) * _GIVES_A[hv])
+            w_tot = w1 + w2
+            if w_tot > 0.0:
+                if w1 > 0.0:
+                    assert ua is not None and vb is not None
+                    c1 = _two_allele_weights(ua, vb)
+                    coeff[idx, 1, 0] += (w1 / w_tot) * c1[0]
+                    coeff[idx, 1, 1] += (w1 / w_tot) * c1[1]
+                    coeff[idx, 1, 2] += (w1 / w_tot) * c1[2]
+                if w2 > 0.0:
+                    assert ub is not None and va is not None
+                    c2 = _two_allele_weights(ub, va)
+                    coeff[idx, 1, 0] += (w2 / w_tot) * c2[0]
+                    coeff[idx, 1, 1] += (w2 / w_tot) * c2[1]
+                    coeff[idx, 1, 2] += (w2 / w_tot) * c2[2]
+            else:
+                err_flag[idx, 1] = 1.0
+            idx += 1
+    for arr in (coeff, err_flag, pair_u, pair_v):
+        arr.setflags(write=False)
+    return coeff, err_flag, pair_u, pair_v
+
+
+_CHILD_COEFF, _CHILD_ERR, _CHILD_U, _CHILD_V = _build_child_tables()
+_f2_ro = numba.types.Array(numba.float64, 2, "C", readonly=True)
+_f3_ro = numba.types.Array(numba.float64, 3, "C", readonly=True)
+_i1_ro = numba.types.Array(numba.int64, 1, "C", readonly=True)
+
+
+@kernel(
+    overloads=((_f3_ro, _f3_ro, _f3_ro, _f2_ro, _i1_ro, _i1_ro, numba.float64, numba.float64, _f3),),
+    parallel=True,
+    cache=True,
+    nogil=True,
+)
+def _child_terms_kernel(g, states, coeff, err_flag, pair_u, pair_v, error, floor, out):
+    """Single-pass sample-parallel child_terms exploiting (hu, hv) symmetry with zero intermediate arrays."""
+    N, M = g.shape[0], g.shape[1]
+    G = 10
+    n_pairs = len(pair_u)
+    for n in numba.prange(N):
+        for m in range(M):
+            g0 = g[n, m, 0]
+            g1 = g[n, m, 1]
+            g2 = g[n, m, 2]
+            s0 = states[n, m, 0]
+            s1 = states[n, m, 1]
+            s2 = states[n, m, 2]
+            for idx in range(n_pairs):
+                t0 = coeff[idx, 0, 0] * g0 + coeff[idx, 0, 1] * g1 + coeff[idx, 0, 2] * g2 + err_flag[idx, 0] * error
+                t1 = coeff[idx, 1, 0] * g0 + coeff[idx, 1, 1] * g1 + coeff[idx, 1, 2] * g2 + err_flag[idx, 1] * error
+                t2 = coeff[idx, 2, 0] * g0 + coeff[idx, 2, 1] * g1 + coeff[idx, 2, 2] * g2 + err_flag[idx, 2] * error
+                term = s0 * t0 + s1 * t1 + s2 * t2
+                val = math.log(term if term > floor else floor)
+                u = pair_u[idx]
+                v = pair_v[idx]
+                out[n, m, G * u + v] = val
+                if u != v:
+                    out[n, m, G * v + u] = val
+
+
+def _ro_f3(array: np.ndarray) -> np.ndarray:
+    out = np.ascontiguousarray(array, dtype=np.float64)
+    if out.flags.writeable:
+        out = out.view()
+        out.setflags(write=False)
+    return out
 
 
 def child_terms(g: np.ndarray, states: np.ndarray, error: float, floor: float) -> np.ndarray:
@@ -419,39 +625,52 @@ def child_terms(g: np.ndarray, states: np.ndarray, error: float, floor: float) -
     homologue from one and a B homologue from the other (both ways weighted by the parents' chances of giving
     them); a state the configurations cannot produce contributes ``error``."""
     G = len(CONFIGURATIONS)
-    out = np.empty(g.shape[:2] + (G * G,))
-    for hu, (_, _, ua, ub) in enumerate(CONFIGURATIONS):
-        for hv, (_, _, va, vb) in enumerate(CONFIGURATIONS):
-            term = np.zeros(g.shape[:2])
-            # child A/A
-            term += states[..., 0] * (_two_allele(g, ua, va) if ua is not None and va is not None else error)
-            # child B/B
-            term += states[..., 2] * (_two_allele(g, ub, vb) if ub is not None and vb is not None else error)
-            # child A/B: A from u and B from v, or B from u and A from v
-            w1 = _GIVES_A[hu] * (1 - _GIVES_A[hv])
-            w2 = (1 - _GIVES_A[hu]) * _GIVES_A[hv]
-            if w1 + w2 > 0:
-                mixed = 0.0
-                if w1 > 0:
-                    mixed = mixed + w1 * _two_allele(g, ua, vb)
-                if w2 > 0:
-                    mixed = mixed + w2 * _two_allele(g, ub, va)
-                term += states[..., 1] * mixed / (w1 + w2)
-            else:
-                term += states[..., 1] * error
-            out[..., G * hu + hv] = np.log(np.maximum(term, floor))
+    g_ro = _ro_f3(g)
+    states_ro = _ro_f3(states)
+    out = np.empty(g_ro.shape[:2] + (G * G,), dtype=np.float64)
+    if g_ro.shape[0] and g_ro.shape[1]:
+        with bounded_team(g_ro.shape[0]):
+            _child_terms_kernel(
+                g_ro, states_ro, _CHILD_COEFF, _CHILD_ERR, _CHILD_U, _CHILD_V, float(error), float(floor), out
+            )
     return out
 
 
 def _subsample(terms, limit):
-    """Per contig, the indices of every step-th family site in genome order (at most about ``limit`` in all)."""
+    """Per contig, chromosome-mirror-symmetric family-site subsample (at most ``limit`` in all, independent of contig
+    order)."""
     total = sum(len(t.coordinates) for t in terms)
-    step = max(1, -(-total // max(1, int(limit))))
-    picks, offset = [], 0
+    limit = max(1, int(limit))
+    if total <= limit:
+        return [np.arange(len(t.coordinates), dtype=np.int64) for t in terms]
+    picks = []
     for t in terms:
         m = len(t.coordinates)
-        picks.append(np.arange((-offset) % step, m, step))
-        offset += m
+        if m == 0:
+            picks.append(np.empty(0, dtype=np.int64))
+            continue
+        target = min(m, (m * limit) // total)
+        if (m % 2 == 0) and (target % 2 == 1) and target < m:
+            target -= 1
+        picks.append(symmetric_stride(np.arange(m, dtype=np.int64), target))
+    if not any(len(p) for p in picks) and total > 0:
+        nonempty = np.asarray([idx for idx, t in enumerate(terms) if len(t.coordinates) > 0], dtype=np.int64)
+        if limit < 2:
+            chosen = symmetric_stride(nonempty, 1)
+            for idx in chosen.tolist():
+                m = len(terms[idx].coordinates)
+                picks[idx] = symmetric_stride(np.arange(m, dtype=np.int64), 1)
+        else:
+            needs = [min(len(terms[idx].coordinates), 2 if len(terms[idx].coordinates) % 2 == 0 else 1) for idx in nonempty.tolist()]
+            if sum(needs) <= limit:
+                chosen = nonempty
+            else:
+                max_need = max(needs)
+                chosen = symmetric_stride(nonempty, max(1, min(len(nonempty), limit // max_need)))
+            for idx in chosen.tolist():
+                m = len(terms[idx].coordinates)
+                target = min(m, 2 if (m % 2 == 0) else 1)
+                picks[idx] = symmetric_stride(np.arange(m, dtype=np.int64), target)
     return picks
 
 
@@ -474,11 +693,24 @@ def fit_sources(terms, parameters: FamilyParameters) -> SourceModel:
     del g, observed
     frequencies, offset = [], 0
     for t, pick in zip(terms, picks, strict=True):
-        # every site starts from its nearest fit site's frequencies
+        # every site starts from its symmetric nearest fit site (averaging on exact midpoint ties)
         m = len(t.coordinates)
         if len(pick):
-            nearest = np.clip(np.searchsorted(pick, np.arange(m), side="right") - 1, 0, len(pick) - 1)
-            start = np.ascontiguousarray(fitted[:, offset + nearest])
+            idx = np.arange(m, dtype=np.int64)
+            right_pos = np.searchsorted(pick, idx, side="left")
+            left_idx = np.maximum(right_pos - 1, 0)
+            right_idx = np.minimum(right_pos, len(pick) - 1)
+            d_left = np.abs(idx - pick[left_idx])
+            d_right = np.abs(pick[right_idx] - idx)
+            f_left = fitted[:, offset + left_idx]
+            f_right = fitted[:, offset + right_idx]
+            start = np.ascontiguousarray(
+                np.where(
+                    (d_left < d_right)[None, :],
+                    f_left,
+                    np.where((d_right < d_left)[None, :], f_right, 0.5 * (f_left + f_right)),
+                )
+            )
         else:
             start = np.full((2, m), 0.5)
         offset += len(pick)
@@ -516,10 +748,10 @@ def apply_sources(terms, model: SourceModel, parameters: FamilyParameters):
             continue
         states = state_laws(f)  # [3, M, 3]
         emission = np.ascontiguousarray(np.einsum("nmg,smg->nms", g, states))
-        others, smoothed = np.empty((n, m, 3)), np.empty((n, m, 3))
+        others = np.empty((n, m, 3), dtype=np.float64)
         local_states(
             emission, np.ascontiguousarray(model.sample_shares), np.ascontiguousarray(t.coordinates, dtype=np.float64),
-            float(parameters.source_switch_rate), others, smoothed,
+            float(parameters.source_switch_rate), others, np.empty((0, 0, 3), dtype=np.float64),
         )
         configurations = configuration_laws(f)  # [3, M, G]
         # a sample's configuration posterior: its state from its other sites, the alleles given the state, its reads

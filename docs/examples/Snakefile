@@ -2,14 +2,31 @@
 from pathlib import Path
 import tomllib
 
+from haplotype_reconstruction.contracts.contigs import AnalysisContigs
+from haplotype_reconstruction.interface.settings.load import preset_mapping
+
 CONFIG = "cross.toml"
 with open(CONFIG, "rb") as handle:
     SETTINGS = tomllib.load(handle)
-CONTIGS = SETTINGS["input"]["contigs"]
-RUN = Path(SETTINGS.get("run", {}).get("output", "run"))
+
+PRESET = preset_mapping(SETTINGS["preset"]) if SETTINGS.get("preset") else {}
+ALL_CONTIGS = tuple(
+    SETTINGS.get("input", {}).get("contigs")
+    or PRESET.get("input", {}).get("contigs")
+    or ()
+)
+if not ALL_CONTIGS:
+    raise ValueError(f"{CONFIG}: configure [input] contigs or a preset that supplies contigs")
+
+EXCLUDED = tuple(SETTINGS.get("run", {}).get("exclude_contigs") or ())
+ANALYSIS = AnalysisContigs(ALL_CONTIGS, EXCLUDED)
+CONTIGS = list(ANALYSIS.included)
+RUN = Path(SETTINGS.get("run", {}).get("output") or PRESET.get("run", {}).get("output") or "run")
 CHECKPOINTS = str(SETTINGS.get("run", {}).get("checkpoints") or RUN / "checkpoints")
-M = str(Path(CHECKPOINTS) / "markers")
-REPORT = str(RUN / "report.done")
+MARKERS = Path(CHECKPOINTS) / "markers"
+INIT_MARKER = str(MARKERS / "init.done")
+M = str(MARKERS / ANALYSIS.namespace if ANALYSIS.namespace else MARKERS)
+REPORT = str((RUN / "analyses" / ANALYSIS.namespace if ANALYSIS.namespace else RUN) / "report.done")
 
 rule all:
     input:
@@ -17,18 +34,18 @@ rule all:
         REPORT
 
 rule init:
-    output: f"{M}/init.done"
+    output: INIT_MARKER
     threads: 1
     shell: "haplotypes init {CONFIG:q} --checkpoints {CHECKPOINTS:q} --cores {threads}"
 
 rule evidence:
-    input: f"{M}/init.done"
+    input: INIT_MARKER
     output: f"{M}/evidence.{{c}}.done"
     threads: 8
     shell: "haplotypes evidence {CONFIG:q} --contig {wildcards.c:q} --checkpoints {CHECKPOINTS:q} --cores {threads}"
 
 rule relatedness:
-    input: expand(f"{M}/evidence.{{c}}.done", c=CONTIGS)
+    input: expand(f"{M}/evidence.{{c}}.done", c=ALL_CONTIGS)
     output: f"{M}/relatedness.done"
     threads: 8
     shell: "haplotypes relatedness {CONFIG:q} --checkpoints {CHECKPOINTS:q} --cores {threads}"
@@ -48,7 +65,7 @@ rule calibrate:
     threads: 8
     shell: "haplotypes calibrate {CONFIG:q} --checkpoints {CHECKPOINTS:q} --cores {threads}"
 
-# After calibration, the same command paints the contig and publishes its refit histogram.
+# After calibration, the same command paints the contig and publishes its site allele-loss profile and contamination statistics.
 rule reconstruct:
     input: f"{M}/calibrate.done"
     output: f"{M}/reconstruct.{{c}}.done"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import partial
@@ -109,22 +110,32 @@ def scan_libraries(contigs, sample_ids, published, parameters, seed, load_sharin
         if row["contig"] in contigs:
             by_contig[row["contig"]].append(row)
 
+    split_contigs = [c for c in contigs if len(by_contig[c]) > 1]
+    cached_depth: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    cache_lock = threading.Lock()
+
     def recover(contig):
         rows = sorted(by_contig[contig], key=lambda row: row["library"])
         depth, positions = load_depth(contig)
+        with cache_lock:
+            cached_depth[contig] = (depth, positions)
         sizes = [row["samples"] for row in rows]
         groups = read_library_records.published_groups(depth, positions, sizes, parameters)
         return [(members, (contig, row["library"])) for members, row in zip(groups, rows, strict=True)]
 
     origins = defaultdict(list)
-    for leaves in map_work(recover, [c for c in contigs if len(by_contig[c]) > 1]):
+    for leaves in map_work(recover, split_contigs):
         for members, origin in leaves:
             origins[members].append(origin)
+    if not origins:
+        cached_depth.clear()
 
     def project_contig(contig):
         parts = [project(load_sharing(contig), parameters)]
         if origins:
-            depth, positions = load_depth(contig)
+            with cache_lock:
+                entry = cached_depth.pop(contig, None)
+            depth, positions = load_depth(contig) if entry is None else entry
             curves = read_library_records.split_curves(depth, positions, origins)
             parts.extend(project(curve, parameters) for curve in curves)
         return parts
@@ -168,9 +179,26 @@ def diagnostic(store, manifest, calibration, *, map_work=threaded_each):
         return curve
 
     def depth(contig):
-        arrays = records.load_arrays(store.contig(contig), ("counts", "positions"),
-                                    expected_identity=identities[contig])
-        return np.sum(arrays["counts"], axis=2), arrays["positions"]
+        file = store.contig(contig)
+        identity_c = identities[contig]
+        positions = records.load_arrays(file, ("positions",), expected_identity=identity_c)["positions"]
+        # Stream REF/ALT counts in bounded site chunks into total depth without materializing dense int32[N, L, 2].
+        with records.open_arrays(file, ("counts",), expected_identity=identity_c) as arrays:
+            counts_win = arrays["counts"]
+            n_samples, n_sites = counts_win.shape[:2]
+            out = np.empty((n_samples, n_sites), dtype=np.int32)
+            chunk = max(1, 1048576 // (counts_win.dtype.itemsize * 2))
+            for sample in range(n_samples):
+                for left in range(0, n_sites, chunk):
+                    right = min(n_sites, left + chunk)
+                    block = counts_win.gather(
+                        slice(sample, sample + 1), np.arange(left, right, dtype=np.int64)
+                    )[0]
+                    total = block[:, 0].astype(np.int64) + block[:, 1]
+                    if out.dtype == np.int32 and total.size and int(total.max()) > 0x7FFFFFFF:
+                        out = out.astype(np.int64)
+                    out[sample, left:right] = total
+        return out, positions
 
     return scan_libraries(contigs, manifest["sample_ids"], calibration["read_libraries"], parameters, seed,
                           sharing, depth, map_work)

@@ -25,6 +25,8 @@ from numba import types
 
 from haplotype_reconstruction.core.kernels import kernel
 
+from ...shared.symmetry import ceil_snap as _ceil_snap
+from ...shared.symmetry import symmetric_stride as _shared_symmetric_stride
 from ..parameters import LINKER_TARGET_SPACING_MORGANS, LinkerParameters
 
 if TYPE_CHECKING:
@@ -35,16 +37,6 @@ DEFAULT_ENDPOINT_ANCHORS = _DEFAULT_LINKER.endpoint_anchors
 DEFAULT_COLDSPOT_CAP = _DEFAULT_LINKER.coldspot_cap
 DEFAULT_TARGET_SPACING_MORGANS = LINKER_TARGET_SPACING_MORGANS
 _SNAP_TOL = 1e-11
-
-
-def _ceil_snap(value: float) -> int:
-    """``math.ceil(value)`` snapped to an exact integer when ``value`` sits within ``_SNAP_TOL`` relative rounding."""
-    if value <= 0.0:
-        return 0
-    nearest = round(value)
-    if nearest > 0 and abs(value - nearest) <= _SNAP_TOL * max(1.0, abs(value)):
-        return int(nearest)
-    return math.ceil(value)
 
 
 def _symmetric_target(n: int, target: int, *, allow_zero: bool) -> int:
@@ -80,25 +72,9 @@ def symmetric_stride(indices: np.ndarray, target: int, *, right_bias: bool = Fal
     toward the right (``n // 2``) when ``right_bias=True``, so mirrored halves map onto each other
     identically.
     """
-    n = len(indices)
-    if target <= 0 or n == 0:
-        return indices[:0]
-    if target >= n:
-        return indices
-    if target == 1:
-        idx = n // 2 if right_bias else (n - 1) // 2
-        return indices[idx : idx + 1]
-    out = np.empty(target, dtype=np.int64)
-    half = target // 2
-    denom = target - 1
-    span = n - 1
-    k = np.arange(half, dtype=np.int64)
-    idx = (k * span + denom // 2) // denom
-    out[:half] = idx
-    out[target - half :] = (span - idx)[::-1]
-    if target % 2 == 1:
-        out[half] = n // 2 if right_bias else (n - 1) // 2
-    return indices[out]
+    if right_bias:
+        return _shared_symmetric_stride(indices[::-1], target)[::-1]
+    return _shared_symmetric_stride(indices, target)
 
 
 @kernel(

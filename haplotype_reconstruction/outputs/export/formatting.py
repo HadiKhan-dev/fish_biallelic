@@ -3,8 +3,8 @@
 Writing GT:PS cells directly into byte buffers avoids allocating a Python string per sample-site cell.
 Each record contains its prefix (CHROM .. FORMAT, supplied by the caller), then one tab-separated cell
 per sample. Allele codes are (".", "0", "1"): phased cells are "a|b:PS" with the set's first position
-("." beyond int32, as htslib writes it). Unphased cells are "lo/hi:." in ascending text order, missing first.
-A filtered record is "./.:." in every sample. ``block_cuts`` follows htslib's record-writer flush rule
+("." beyond int32, as htslib writes it). Unphased cells and wholly missing genotypes ("./.:.") are written
+"lo/hi:." in ascending text order, missing first. A filtered record is "./.:." in every sample. ``block_cuts`` follows htslib's record-writer flush rule
 (vcf_write's bgzf_flush_try), preserving record boundaries in the compressed stream.
 """
 
@@ -53,7 +53,7 @@ def sample_lines(prefix, prefix_ends, kept, codes, phase_sets, out, line_ends):
                 first = code // 3
                 second = code - 3 * first
                 phase_set = phase_sets[n, column]
-            if phase_set < 0:
+            if phase_set < 0 or (first == 0 and second == 0):
                 low = min(first, second)
                 high = max(first, second)
                 out[position] = _DOT if low == 0 else (_ZERO if low == 1 else _ONE)

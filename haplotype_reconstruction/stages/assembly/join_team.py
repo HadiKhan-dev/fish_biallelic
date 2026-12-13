@@ -4,7 +4,7 @@ The engine owns every child share. A sample kernel uses its useful sample width;
 that width does not limit the number of independent refits the task can execute.
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import TypeVar, cast
 
 from haplotype_reconstruction.engine.cpu import claim_threads, current_budget, thread_team
@@ -47,3 +47,20 @@ class JoinTeam:
         ):
             results[index] = result
         return cast(list[_R], results)
+
+    def run_tasks(self, tasks: Sequence[Callable[[_T], _R]], workspace: _T) -> tuple[_R, ...]:
+        """Run linker tasks concurrently on child thread teams and return results in submission order."""
+        items = tuple(tasks)
+        if len(items) <= 1:
+            return tuple(task(workspace) for task in items)
+        results: list[_R | None] = [None] * len(items)
+
+        def run(task: Callable[[_T], _R]) -> _R:
+            with thread_team(cap=self.sample_width):
+                return task(workspace)
+
+        for index, result in current_budget().concurrent(
+            [lambda child, task=task: run(task) for task in items], label="assembly linker"
+        ):
+            results[index] = result
+        return tuple(cast(list[_R], results))

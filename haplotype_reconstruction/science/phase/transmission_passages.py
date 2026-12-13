@@ -7,7 +7,9 @@ from numba import types
 
 from ...core.kernels import kernel
 from ..shared.cohort import dosage_window
-from ..shared.observation import misread_unordered
+from ..shared.observation import misread_ordered, misread_unordered
+from ..shared.parameters import YIELD_DIFF_TOLERANCE, YIELD_LOG_FLOOR
+from ..shared.yield_loss import _DENOM_FLOOR, _INV_TOL, _PROB_FLOOR, betabinom_log_pq, library_allele_balance
 from .parameters import RELEASE_WINDOW
 from .window import site_windows
 
@@ -98,6 +100,171 @@ def _bin_evidence(labels, bins, alleles, gl, cohort, eps, flips, own_state, own_
 
 
 @kernel(
+    overloads=tuple(
+        (
+            types.int64[:, :, ::1],
+            types.int64[::1],
+            types.Array(types.int8, 2, allele_layout),
+            types.float32[:, ::1],
+            types.float64[:, ::1],
+            types.float64,
+            types.float64[:, ::1],
+            types.int64[:, ::1],
+            types.float64[:, ::1],
+            types.float64,
+            types.Array(types.int32, 1, "C", readonly=y_ro, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=y_ro, aligned=True),
+            types.Array(types.int32, 2, "C", readonly=y_ro, aligned=True),
+            types.float64,
+            types.float64,
+            types.float64,
+            types.float64,
+            types.float64,
+            types.float64,
+        )
+        for allele_layout in ("C", "F")
+        for y_ro in (True, False)
+    ),
+    cache=True,
+    nogil=True,
+)
+def _bin_evidence_yield(
+    labels,
+    bins,
+    alleles,
+    gl,
+    cohort,
+    eps,
+    flips,
+    own_state,
+    own_flip,
+    allele_misread,
+    site_slot,
+    state_rho,
+    counts_active,
+    err_n,
+    log_e_n,
+    log_1me_n,
+    b_alt_n,
+    b_ref_n,
+    inverse,
+):
+    """Sum own-site log likelihoods for the four source pairs, applying FR10 ordered yield on active sites."""
+    em = np.zeros((len(labels), 4), np.float64)
+    p = np.empty((2, 2))
+    use_bb = inverse > _INV_TOL
+    conc = 1.0 / inverse if use_bb else 0.0
+    lgamma_conc = math.lgamma(conc) if use_bb else 0.0
+    for i, b in enumerate(bins):
+        valid = True
+        for k in range(2):
+            for h in range(2):
+                z = labels[b, k, h]
+                a = alleles[z, i]
+                if a < 0:
+                    valid = False
+                f = flips[z, i]
+                for t in range(2):
+                    if own_state[t, i] == z:
+                        f = own_flip[t, i]
+                p[k, h] = 1 - f if a == 1 else f
+        if not valid:
+            continue
+        g0, g1, g2 = float(gl[i, 0]), float(gl[i, 1]), float(gl[i, 2])
+        q0, q1, q2 = cohort[i, 0], cohort[i, 1], cohort[i, 2]
+        background = (q0 * g0 + q2 * g2) + q1 * g1
+        t0, t1, t2 = misread_unordered(g0, g1, g2, allele_misread)
+        slot = site_slot[i]
+        use_y = False
+        ref = np.int64(0)
+        alt = np.int64(0)
+        if slot >= 0:
+            ref = np.int64(counts_active[slot, 0])
+            alt = np.int64(counts_active[slot, 1])
+            dp = ref + alt
+            if dp > 0:
+                for h in range(4):
+                    rx = state_rho[labels[b, 0, h // 2], slot]
+                    ry = state_rho[labels[b, 1, h % 2], slot]
+                    if abs(rx - ry) > YIELD_DIFF_TOLERANCE:
+                        use_y = True
+                        break
+        if use_y:
+            l00 = alt * log_e_n + ref * log_1me_n
+            l11 = ref * log_e_n + alt * log_1me_n
+            bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if use_bb else 0.0
+            one_me = 1.0 - err_n
+            p_eq = b_alt_n * one_me + b_ref_n * err_n
+            q_eq = b_ref_n * one_me + b_alt_n * err_n
+            l_eq = betabinom_log_pq(alt, ref, p_eq, q_eq, inverse, conc, bb_depth)
+            l_top = l00 if l00 >= l11 else l11
+            if l_eq > l_top:
+                l_top = l_eq
+            l01_h = np.empty(4, dtype=np.float64)
+            l10_h = np.empty(4, dtype=np.float64)
+            for h in range(4):
+                rx = state_rho[labels[b, 0, h // 2], slot]
+                ry = state_rho[labels[b, 1, h % 2], slot]
+                if abs(rx - ry) > YIELD_DIFF_TOLERANCE:
+                    ax10 = rx * b_alt_n
+                    ry10 = ry * b_ref_n
+                    den10 = ax10 + ry10
+                    if den10 > _DENOM_FLOOR:
+                        w10 = ax10 / den10
+                        v10 = ry10 / den10
+                    else:
+                        w10 = b_alt_n
+                        v10 = b_ref_n
+                    l10_v = betabinom_log_pq(
+                        alt, ref, w10 * one_me + v10 * err_n, v10 * one_me + w10 * err_n, inverse, conc, bb_depth
+                    )
+                    ay01 = ry * b_alt_n
+                    rx01 = rx * b_ref_n
+                    den01 = ay01 + rx01
+                    if den01 > _DENOM_FLOOR:
+                        w01 = ay01 / den01
+                        v01 = rx01 / den01
+                    else:
+                        w01 = b_alt_n
+                        v01 = b_ref_n
+                    l01_v = betabinom_log_pq(
+                        alt, ref, w01 * one_me + v01 * err_n, v01 * one_me + w01 * err_n, inverse, conc, bb_depth
+                    )
+                else:
+                    l01_v = l_eq
+                    l10_v = l_eq
+                l01_h[h] = l01_v
+                l10_h[h] = l10_v
+                if l01_v > l_top:
+                    l_top = l01_v
+                if l10_v > l_top:
+                    l_top = l10_v
+            g00_c = math.exp(l00 - l_top)
+            g11_c = math.exp(l11 - l_top)
+            g_eq_c = math.exp(l_eq - l_top)
+            bg_c = (q0 * g00_c + q2 * g11_c) + q1 * g_eq_c
+            for h in range(4):
+                h0, h1 = h // 2, h % 2
+                u, v = p[0, h0], p[1, h1]
+                g01_c = math.exp(l01_h[h] - l_top)
+                g10_c = math.exp(l10_h[h] - l_top)
+                c00, c01, c10, c11 = misread_ordered(g00_c, g01_c, g10_c, g11_c, allele_misread)
+                mass = ((1.0 - u) * (1.0 - v) * c00 + u * v * c11) + (
+                    (1.0 - u) * v * c01 + u * (1.0 - v) * c10
+                )
+                val = (1.0 - eps) * mass + eps * bg_c
+                em[b, h] += math.log(val if val > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR)
+        else:
+            for h in range(4):
+                h0, h1 = h // 2, h % 2
+                u, v = p[0, h0], p[1, h1]
+                # Symmetric arithmetic for exact exchangeability of the two copies.
+                mass = ((1.0 - u) * (1.0 - v) * t0 + u * v * t2) + ((1.0 - u) * v + u * (1.0 - v)) * t1
+                em[b, h] += math.log((1.0 - eps) * mass + eps * background)
+    return em
+
+
+@kernel(
     overloads=(
         (
             types.float64[:, ::1],
@@ -165,7 +332,7 @@ def _continuation_odds(em, switch, labels, focal, pairs):
 
 
 def transmission_breaks(model, child, ctx, flips):
-    """Right anchors below the set-continuation odds, in ascending bin order."""
+    """Symmetric interior boundaries (left + 1, right) of passages below the set-continuation odds, ascending."""
     parents = model.par[child]
     if parents[0] < 0 or parents[1] < 0:
         return ()
@@ -182,6 +349,18 @@ def transmission_breaks(model, child, ctx, flips):
         labels[:, slot, :] = np.where(copied[slot, :, None], model.X[parent].T, fitted[slot, :, None])
         switch[slot] = np.where(copied[slot, 1:] & copied[slot, :-1], rate, 0.5)
 
+    yctx = ctx.yield_ctx
+    y_active = yctx is not None and not bool(yctx.corrected[child])
+    if y_active:
+        y_slot = yctx.table.site_slot
+        y_rho = yctx.table.state_rho
+        y_counts = yctx.counts_active[child]
+        err_c = min(max(float(yctx.error[child]), _PROB_FLOOR), 1.0 - _PROB_FLOOR)
+        log_e_n = math.log(err_c)
+        log_1me_n = math.log1p(-err_c)
+        b_alt_n, b_ref_n = library_allele_balance(err_c, float(yctx.het[child]))
+        y_inv = float(yctx.inverse)
+
     # Native release maps independent child/solve pairs in parallel. Within each
     # pair the recursions depend on adjacent bins, and passages have disjoint interiors.
     emissions = np.zeros((model.B, 4), np.float64)
@@ -191,12 +370,41 @@ def transmission_breaks(model, child, ctx, flips):
             continue
         bins = ctx.site_bin[left:right]
         first, last = int(bins[0]), int(bins[-1]) + 1
-        emissions[first:last] = _bin_evidence(
-            labels[first:last], bins - first, np.ascontiguousarray(ctx.site_alleles[:, left:right]),
-            ctx.site_gl[left:right], dosage_window(ctx.site_cohort, left, right), ctx.robust_epsilon,
-            *(np.ascontiguousarray(a[:, left:right]) for a in flips), ctx.allele_misread,
-        )
+        win_alleles = np.ascontiguousarray(ctx.site_alleles[:, left:right])
+        win_flips = tuple(np.ascontiguousarray(a[:, left:right]) for a in flips)
+        win_cohort = dosage_window(ctx.site_cohort, left, right)
+        if y_active and bool(np.any(y_slot[left:right] >= 0)):
+            emissions[first:last] = _bin_evidence_yield(
+                labels[first:last],
+                bins - first,
+                win_alleles,
+                ctx.site_gl[left:right],
+                win_cohort,
+                ctx.robust_epsilon,
+                *win_flips,
+                ctx.allele_misread,
+                y_slot[left:right],
+                y_rho,
+                y_counts,
+                err_c,
+                log_e_n,
+                log_1me_n,
+                float(b_alt_n),
+                float(b_ref_n),
+                y_inv,
+            )
+        else:
+            emissions[first:last] = _bin_evidence(
+                labels[first:last],
+                bins - first,
+                win_alleles,
+                ctx.site_gl[left:right],
+                win_cohort,
+                ctx.robust_epsilon,
+                *win_flips,
+                ctx.allele_misread,
+            )
     odds = _continuation_odds(emissions, switch, labels, fitted, passages)
     posterior = ctx.config.set_posterior
     threshold = math.log(posterior / (1 - posterior))
-    return tuple(passages[odds < threshold, 1].tolist())
+    return tuple(sorted({int(b) for left, right in passages[odds < threshold] for b in (left + 1, right)}))

@@ -174,6 +174,23 @@ class CodedLikelihoods:
     def materialise(self, out: np.ndarray | None = None) -> np.ndarray:
         return gather_coded(self, slice(None), slice(None), out=out)
 
+    def slice_sites(self, start: int, stop: int) -> CodedLikelihoods:
+        """Return a self-contained CodedLikelihoods restricted to site interval [start, stop)."""
+        lo = max(0, int(start))
+        hi = min(self.sites, max(lo, int(stop)))
+        return CodedLikelihoods(
+            sites=hi - lo,
+            widths=self.widths,
+            rows=self.rows,
+            offsets=self.offsets,
+            pairs=self.pairs,
+            values=self.values,
+            codes8=np.ascontiguousarray(self.codes8[:, lo:hi]),
+            codes16=np.ascontiguousarray(self.codes16[:, lo:hi]),
+            codes32=np.ascontiguousarray(self.codes32[:, lo:hi]),
+            dense=np.ascontiguousarray(self.dense[:, lo:hi]),
+        )
+
 
 def _columns(columns: Any, length: int) -> np.ndarray:
     if isinstance(columns, slice):
@@ -248,9 +265,18 @@ class LikelihoodView:
         raise NotImplementedError
 
 
+def _restore_likelihood_slice(compact: CodedLikelihoods) -> LikelihoodSlice:
+    return LikelihoodSlice(compact, 0, compact.sites)
+
+
 @dataclass(frozen=True)
 class LikelihoodSlice:
-    """A cheap site interval, kept lazy when discovery declares all contig tasks."""
+    """A cheap site interval, kept lazy when discovery declares all contig tasks.
+
+    When pickled across worker boundaries (/dev/shm transport), slices a resident
+    CodedLikelihoods down to [start, stop) so only the interval's codes/dense columns
+    are serialised rather than the full contig.
+    """
 
     source: CodedLikelihoods
     start: int
@@ -261,12 +287,21 @@ class LikelihoodSlice:
         return self.source.shape[0], self.stop - self.start, 3
 
     @property
+    def dtype(self) -> np.dtype:
+        return self.source.dtype
+
+    @property
     def nbytes(self) -> int:
         return 0  # borrowed source; no interval payload has been materialised
 
     def gather(self, samples: slice, columns: Any) -> np.ndarray:
         columns = _columns(columns, self.stop - self.start)
         return self.source.gather(samples, self.start + columns)
+
+    def __reduce__(self):
+        if isinstance(self.source, CodedLikelihoods) and (self.start > 0 or self.stop < self.source.sites):
+            return (_restore_likelihood_slice, (self.source.slice_sites(self.start, self.stop),))
+        return (LikelihoodSlice, (self.source, self.start, self.stop))
 
 
 def slice_likelihoods(source: Any, start: int, stop: int) -> np.ndarray | LikelihoodSlice:

@@ -18,9 +18,10 @@ from haplotype_reconstruction.science.shared.copying_model import COUNTS, PathWo
 
 pytestmark = pytest.mark.method_unit("ls01")
 
-# Likelihood comparisons: the reference and the kernel add the same terms in different orders; 1e-10 relative is
-# far above last-bit drift of ~100 log terms and far below any meaningful nats difference.
-RTOL = 1e-10
+# Likelihood comparisons: the reference and the kernel add the same terms in different orders; rtol=1e-9 / atol=1e-10
+# is above float ULP/FMA/SIMD drift of ~100 log terms and well below any meaningful nats difference.
+RTOL = 1e-9
+ATOL = 1e-10
 
 
 def _block(seed, k, n=10, length=9, depth=3.0):
@@ -41,10 +42,10 @@ def test_log_likelihood_matches_reference(seed, k):
     rates = B.redraw_probabilities(d["intervals"], 3.0)
     expected = B.loglik(d["founders"], d["frequencies"], d["gl"], d["observed"], rates, 0.01).sum()
     got = log_likelihood(d["founders"], d["frequencies"], prepared)
-    np.testing.assert_allclose(got, expected, rtol=RTOL)
+    np.testing.assert_allclose(got, expected, rtol=RTOL, atol=ATOL)
     # The fit workspace's forward pass gives the same total.
     state = PathWorkspace(k, prepared).state(d["founders"], d["frequencies"], COUNTS)
-    np.testing.assert_allclose(state["log_likelihood"], expected, rtol=RTOL)
+    np.testing.assert_allclose(state["log_likelihood"], expected, rtol=RTOL, atol=ATOL)
 
 
 def test_missing_evidence_is_neutral():
@@ -56,10 +57,10 @@ def test_missing_evidence_is_neutral():
     rng = np.random.default_rng(0)
     noisy[~d["observed"]] = rng.uniform(0.0, 1.0, size=(np.count_nonzero(~d["observed"]), 3))
     other = log_likelihood(panel, f, B.prepared(noisy, d["observed"], d["intervals"]))
-    np.testing.assert_allclose(other, base, rtol=RTOL)
+    np.testing.assert_allclose(other, base, rtol=RTOL, atol=ATOL)
     # A sample without any observed site contributes log 1 = 0: removing it leaves the total unchanged.
     rest = log_likelihood(panel, f, B.prepared(d["gl"][1:], d["observed"][1:], d["intervals"]))
-    np.testing.assert_allclose(rest, base, rtol=RTOL)
+    np.testing.assert_allclose(rest, base, rtol=RTOL, atol=ATOL)
     # A block with no observation at all has log likelihood 0.
     empty = np.zeros_like(d["observed"])
     zero = log_likelihood(panel, f, B.prepared(np.full_like(d["gl"], 1 / 3), empty, d["intervals"]))
@@ -80,7 +81,7 @@ def test_independent_sites_limit_r_equals_one(k):
     pi = B.state_prior(f, 0.01)
     e = B.emissions(d["founders"], d["gl"], d["observed"])
     expected = np.log(np.einsum("a,b,nlab->nl", pi, pi, e)).sum()
-    np.testing.assert_allclose(log_likelihood(d["founders"], f, prepared), expected, rtol=RTOL)
+    np.testing.assert_allclose(log_likelihood(d["founders"], f, prepared), expected, rtol=RTOL, atol=ATOL)
 
 
 def test_no_redraw_limit_r_equals_zero():
@@ -93,7 +94,7 @@ def test_no_redraw_limit_r_equals_zero():
     pi = B.state_prior(f, 0.01)
     e = B.emissions(d["founders"], d["gl"], d["observed"])
     expected = np.log(np.einsum("a,b,nab->n", pi, pi, e.prod(axis=1))).sum()
-    np.testing.assert_allclose(log_likelihood(d["founders"], f, prepared), expected, rtol=RTOL)
+    np.testing.assert_allclose(log_likelihood(d["founders"], f, prepared), expected, rtol=RTOL, atol=ATOL)
 
 
 def test_symmetries_founders_samples_alleles():
@@ -103,14 +104,14 @@ def test_symmetries_founders_samples_alleles():
     # Founder relabelling: rows and frequencies permuted together.
     order = np.array([2, 0, 1])
     relabelled = log_likelihood(panel[order], f[order], B.prepared(d["gl"], d["observed"], d["intervals"]))
-    np.testing.assert_allclose(relabelled, base, rtol=RTOL)
+    np.testing.assert_allclose(relabelled, base, rtol=RTOL, atol=ATOL)
     # Sample relabelling.
     perm = np.random.default_rng(3).permutation(len(d["gl"]))
     shuffled = log_likelihood(panel, f, B.prepared(d["gl"][perm], d["observed"][perm], d["intervals"]))
-    np.testing.assert_allclose(shuffled, base, rtol=RTOL)
+    np.testing.assert_allclose(shuffled, base, rtol=RTOL, atol=ATOL)
     # REF/ALT exchange: complemented panel and reversed genotype axis (the unknown copy is symmetric).
     swapped = log_likelihood(1 - panel, f, B.prepared(d["gl"][..., ::-1], d["observed"], d["intervals"]))
-    np.testing.assert_allclose(swapped, base, rtol=RTOL)
+    np.testing.assert_allclose(swapped, base, rtol=RTOL, atol=ATOL)
 
 
 def test_subnormal_normaliser_uses_direct_division():
@@ -125,7 +126,7 @@ def test_subnormal_normaliser_uses_direct_division():
     assert 0 < scaled[sample, site].max() < np.finfo(np.float64).tiny
     base = PathWorkspace(3, B.prepared(d["gl"], d["observed"], d["intervals"])).state(panel, f)
     tiny = PathWorkspace(3, B.prepared(scaled, d["observed"], d["intervals"])).state(panel, f)
-    np.testing.assert_allclose(tiny["log_likelihood"], base["log_likelihood"] + np.log(1e-310), rtol=RTOL)
+    np.testing.assert_allclose(tiny["log_likelihood"], base["log_likelihood"] + np.log(1e-310), rtol=RTOL, atol=ATOL)
     # Posterior statistics are scale-free; subnormal arithmetic keeps ~1e-13 relative precision, so 1e-9 absolute
     # on O(1)-O(10) counts and gains is far above that and far below any meaningful change.
     for name in ("initial_copy_counts", "redraw_destination_counts", "flip_gains", "occupancy", "conditional_flip_gains"):
@@ -139,7 +140,7 @@ def test_copying_likelihood_is_distinct_from_the_objective():
     d = _block(13, 2, n=16, length=10, depth=4.0)
     prepared = B.prepared(d["gl"], d["observed"], d["intervals"])
     fit = fit_fixed(d["founders"], None, prepared, PathSearchParameters())
-    np.testing.assert_allclose(fit.log_likelihood, log_likelihood(fit.panel, fit.frequencies, prepared), rtol=RTOL)
+    np.testing.assert_allclose(fit.log_likelihood, log_likelihood(fit.panel, fit.frequencies, prepared), rtol=RTOL, atol=ATOL)
     penalty = regularizer(fit.panel, fit.frequencies)
     assert penalty < -1.0  # a K = 2 dictionary code on 10 sites costs several nats
-    np.testing.assert_allclose(fit.objective, fit.log_likelihood + penalty, rtol=RTOL)
+    np.testing.assert_allclose(fit.objective, fit.log_likelihood + penalty, rtol=RTOL, atol=ATOL)

@@ -106,6 +106,7 @@ from .proposals import (
     prepare_candidate_scores,
     replacement_candidates,
     static_replacement_gains,
+    truncate_tier1_order,
 )
 from .state import DEFAULT_TIE_SETTINGS, Panel, PanelKey, Path, search_tie_policy
 
@@ -381,7 +382,6 @@ class PanelSearch:
         "count",
         "count_steps",
         "_sweeps_run",
-        "_certify_runs",
         "_terminal_choices",
         "_plateau_candidates",
         "_plateau_certified",
@@ -429,7 +429,6 @@ class PanelSearch:
         self.tie_counter = counter if counter is not None else ties.SharedCounter()
         self.tie_lock = threading.Lock()  # concurrent seed refits record decisions too
         self._sweeps_run = 0
-        self._certify_runs = 0
         self.count_steps = 0
         self.beam_runner = beam_runner
         self._local = threading.local()
@@ -1024,18 +1023,23 @@ class PanelSearch:
             canonical = tie_rules.sort_panel(trial)
             if len(removed) != 1 or len(added) != 1:
                 return self._exact(canonical)
-            row = panel.index(removed[0])
+            # Track the move's explicit replaced slot so duplicate-seed refit Pass 0 (where
+            # panel[seed] == panel[K]) reuses precomputed sample_bounds for slot-K moves instead
+            # of falling back to panel.index(removed[0]) == seed != K.
+            move_row = replaced_row(moves, move)
+            row = move_row if move_row is not None and panel[move_row] == removed[0] else panel.index(removed[0])
             shared = None
             if refit_scores is not None:
                 shared = (tuple(sorted(path for i, path in enumerate(panel) if i != row)), added[0])
-                found = refit_scores.get(shared)
+                with self.tie_lock:
+                    found = refit_scores.get(shared)
                 if found is not None:
                     return found
             if "removal" not in cache:
                 cache["removal"] = forwards.removal_scores()
             self.claim()
             # The bound's original slot is useful only for the same unique replacement.
-            bound = sample_bounds.get(move) if replaced_row(moves, move) == row else None
+            bound = sample_bounds.get(move) if move_row == row else None
             values, scored_samples = forwards.replacement_scores(
                 row, self.rows(added)[0], self.rows(canonical), cache["removal"], bound
             )
@@ -1044,7 +1048,12 @@ class PanelSearch:
             trial_ll = float(values.sum())
             result = -2.0 * trial_ll, (trial_ll, values)
             if shared is not None:
-                refit_scores[shared] = result
+                with self.tie_lock:
+                    existing = refit_scores.get(shared)
+                    if existing is None:
+                        refit_scores[shared] = result
+                    else:
+                        result = existing
             return result
 
         q_ll = self._quantum(panel_ll)
@@ -1270,7 +1279,15 @@ class PanelSearch:
                 descending=True,
                 cut=quota,
             )
-            novel = ties.truncate(novel_items, result, quota)
+            order_idx = np.asarray(result.order, dtype=np.int64)
+            kept_idx = truncate_tier1_order(
+                np.asarray(values, dtype=np.float64),
+                order_idx,
+                np.asarray(result.classes, dtype=np.int64)[order_idx],
+                quota,
+                quantum,
+            )
+            novel = [novel_items[int(i)] for i in kept_idx]
             self._census(
                 "assembly.join_novelty", f"{sweep_key}", sorted(-float(novelty[c]) for c in novel_items)[: 4 * quota]
             )
@@ -1335,6 +1352,14 @@ class PanelSearch:
             ranked = []
             if isinstance(items, ScoredEdits):
                 ranked = items.ranked(quota, self.tie_counter, reverse=self.tie_settings.reverse)
+                if len(items) > quota and self.label is not None and ties.census_enabled(sink=self.tie_settings.census):
+                    neg = -items.scores
+                    if len(neg) > wide_quota:
+                        top = np.partition(neg, wide_quota - 1)[:wide_quota]
+                        top.sort()
+                    else:
+                        top = np.sort(neg)
+                    self._census("assembly.join_proposals", f"{sweep_key}/{kind}", top.tolist())
             elif items:
                 scale = max(abs(float(item[0])) for item in items)
                 values = [float(item[0]) for item in items]
@@ -1356,7 +1381,15 @@ class PanelSearch:
                     descending=True,
                     cut=quota,
                 )
-                ranked = ties.truncate(items, result, quota)
+                order_idx = np.asarray(result.order, dtype=np.int64)
+                kept_idx = truncate_tier1_order(
+                    np.asarray(values, dtype=np.float64),
+                    order_idx,
+                    np.asarray(result.classes, dtype=np.int64)[order_idx],
+                    quota,
+                    quantum,
+                )
+                ranked = [items[int(i)] for i in kept_idx]
                 if len(items) > quota:
                     self._census(
                         "assembly.join_proposals",
@@ -1691,7 +1724,7 @@ class PanelSearch:
             pool_backstop=loop.pool_backstop,
             events=tuple(_plain(event) for event in self.events),
             tie_events=self.tie_counter.record(),
-            work_counters={"beam_materialization_bounds": 0},
+            work_counters={},
         )
         return JoinOutcome(
             paths=np.asarray(self.selected, dtype=np.int32).reshape(-1, self.blocks),

@@ -296,13 +296,17 @@ def _reference_decode_units(
                 emission[st, b_idx] = tot
 
         # Brute-force O(B S^2) H4 multiset-edit-distance Viterbi oracle (staying wins ties, earliest source wins switches).
+        # Per-edge known->unknown transition costs are clamped non-negative (B-280), matching pilot.py and assign.py.
         score = emission[:, 0] - unknown_entry * n_unknown
         back = np.zeros((n_bins, n_states), dtype=np.int64)
         for b_idx in range(1, n_bins):
             pen = float(penalties[b_idx - 1])
             new_score = np.empty(n_states, dtype=np.float64)
             for st in range(n_states):
-                values = score - dist[:, st] * pen - unknown_entry * np.maximum(n_unknown[st] - n_unknown, 0)
+                add_unk = np.maximum(n_unknown[st] - n_unknown, 0)
+                trans_cost = dist[:, st] * pen + unknown_entry * add_unk
+                trans_cost = np.where(add_unk > 0, np.maximum(trans_cost, 0.0), trans_cost)
+                values = score - trans_cost
                 values[st] = -np.inf
                 source = int(np.argmax(values))
                 enter = values[source]
@@ -408,6 +412,97 @@ def test_ob01_decode_units_k_scaling(rng, k_founders):
     assert cells.shape == (n_samples,)
     assert np.all(np.isfinite(ll))
     assert np.all((cells >= 0) & (cells <= n_sites))
+
+
+def test_ob01_b280_clamped_known_to_unknown_prevents_oscillation_arbitrage():
+    """B-280: when unknown_entry < 0 and c1 is tiny/zero, clamping known->unknown transition costs
+    to >= 0 prevents known <-> unknown oscillation arbitrage and matches the clamped brute-force DP."""
+    grid = rate_grid(1e-6, 0.2, 5)
+
+    # 1. Counterexample: K=1, 6 hom-REF sites, c1=0.0, unknown_entry=-1.5.
+    #    With bin 0 preferring (0, 0) by > -2*u = 3.0 nats and bins 1..5 at q0=0.5 (advantage ~0.68 nats < 3.0),
+    #    unclamped DP oscillates (0,0)->(U,U)->(0,0)->(U,U)->(0,0)->(U,U) (known=3), whereas clamped stays (0,0) (known=6).
+    gl1 = np.broadcast_to([0.99, 0.005, 0.005], (1, 6, 3)).copy()
+    obs1 = np.ones((1, 6), dtype=bool)
+    lat1 = np.zeros((1, 6), dtype=np.int8)
+    coh1 = np.broadcast_to([0.5, 0.25], (1, 6, 2)).copy()
+    coh1[0, 0] = [0.02, 0.96]
+    bg1 = background_likelihoods(gl1, coh1)
+    kwargs1 = dict(
+        snps_per_bin=1,
+        cohort=coh1,
+        switch_penalty=0.0,
+        unknown_entry=-1.5,
+        decode_rate=1e-6,
+        allele_misread=0.0,
+        grid=grid,
+    )
+    ll1, cells1 = decode_units(gl1, bg1, obs1, lat1, **kwargs1)
+    ref_ll1, ref_cells1 = _reference_decode_units(gl1, bg1, obs1, lat1, **kwargs1)
+    assert np.array_equal(cells1, np.array([6], dtype=np.int64))
+    assert np.array_equal(cells1, ref_cells1)
+    np.testing.assert_allclose(ll1, ref_ll1, rtol=1e-9, atol=1e-10)
+
+    # Uniform q0=0.5 across all 6 bins: bin 0 takes genuine initial prior (-2*u = +3.0), bins 1..5 stay known (5, not 3).
+    coh1u = np.broadcast_to([0.5, 0.25], (1, 6, 2)).copy()
+    bg1u = background_likelihoods(gl1, coh1u)
+    kwargs1u = dict(kwargs1, cohort=coh1u)
+    ll1u, cells1u = decode_units(gl1, bg1u, obs1, lat1, **kwargs1u)
+    ref_ll1u, ref_cells1u = _reference_decode_units(gl1, bg1u, obs1, lat1, **kwargs1u)
+    assert np.array_equal(cells1u, np.array([5], dtype=np.int64))
+    assert np.array_equal(cells1u, ref_cells1u)
+    np.testing.assert_allclose(ll1u, ref_ll1u, rtol=1e-9, atol=1e-10)
+
+    # 2. Realistic K = 2N desert: N=2, K=4, c1=0.0002, unknown_entry=log(0.75) < 0 -> zero oscillation!
+    n_s, n_l, k_f = 2, 12, 4
+    gl2 = np.broadcast_to([0.99, 0.005, 0.005], (n_s, n_l, 3)).copy()
+    obs2 = np.ones((n_s, n_l), dtype=bool)
+    lat2 = np.zeros((k_f, n_l), dtype=np.int8)
+    lat2[1] = 1
+    lat2[2, ::2] = 1
+    lat2[3, 1::2] = 1
+    coh2 = np.broadcast_to([0.65, 0.15], (n_s, n_l, 2)).copy()
+    coh2[:, 0] = [0.20, 0.60]  # bin 0 prefers (0, 0) over (U, U) at -2*log(0.75) ~= 0.575
+    bg2 = background_likelihoods(gl2, coh2)
+    kwargs2 = dict(
+        snps_per_bin=1,
+        cohort=coh2,
+        switch_penalty=0.0002,
+        unknown_entry=math.log(0.75),
+        decode_rate=1e-6,
+        allele_misread=0.0,
+        grid=grid,
+    )
+    ll2, cells2 = decode_units(gl2, bg2, obs2, lat2, **kwargs2)
+    ref_ll2, ref_cells2 = _reference_decode_units(gl2, bg2, obs2, lat2, **kwargs2)
+    assert np.array_equal(cells2, np.array([n_l, n_l], dtype=np.int64))
+    assert np.array_equal(cells2, ref_cells2)
+    np.testing.assert_allclose(ll2, ref_ll2, rtol=1e-9, atol=1e-10)
+
+    # 3. Exhaustive randomized check across negative/zero/positive unknown_entry and tiny/zero switch_penalty.
+    rng = np.random.default_rng(28001)
+    for k_rand in (1, 2, 4):
+        for u_ent in (-2.0, -0.4, 0.0, 1.2):
+            for c1_val in (0.0, 0.15, 1.0):
+                lh_r = rng.dirichlet([1.0, 1.0, 1.0], size=(3, 8))
+                obs_r = np.ones((3, 8), dtype=bool)
+                lat_r = rng.choice(np.array([-1, 0, 1], dtype=np.int8), size=(k_rand, 8))
+                q_r = rng.dirichlet([1.5, 1.5, 1.5], size=(3, 8))
+                coh_r = np.ascontiguousarray(np.stack((q_r[..., 0], q_r[..., 2]), axis=-1))
+                bg_r = background_likelihoods(lh_r, coh_r)
+                kw = dict(
+                    snps_per_bin=1,
+                    cohort=coh_r,
+                    switch_penalty=c1_val,
+                    unknown_entry=u_ent,
+                    decode_rate=1e-6,
+                    allele_misread=0.0,
+                    grid=grid,
+                )
+                got_ll, got_c = decode_units(lh_r, bg_r, obs_r, lat_r, **kw)
+                exp_ll, exp_c = _reference_decode_units(lh_r, bg_r, obs_r, lat_r, **kw)
+                assert np.array_equal(got_c, exp_c)
+                np.testing.assert_allclose(got_ll, exp_ll, rtol=1e-9, atol=1e-10)
 
 
 # ---------------------------------------------------------------------------------------------

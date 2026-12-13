@@ -76,7 +76,7 @@ RefitFinished = tuple[int, list[ContextProposal], int, int, int, int, RefitRepor
             types.Array(types.float64, 2, "C", readonly=False),
             types.Array(types.float64, 3, "C", readonly=False),
             types.Array(types.boolean, 2, "C", readonly=False),
-            types.Array(types.float64, 3, "A", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
             types.Array(types.float64, 3, "C", readonly=False),
             types.int64,
             types.int64,
@@ -181,12 +181,15 @@ def _combine_duplicates(posterior, support, inverse, count):
     return np.where(total > 0, weighted / np.where(total > 0, total, 1.0), mean), total
 
 
-def refit_task_bytes(samples: int, sites: int, blocks: int, founders: int, threads: int = 1) -> int:
-    """Planned peak additional bytes of one component refit: its sites' GL and mask slices,
-    the (N, B, S, S) emission and cavity arrays, each active thread's reused (B, S, S) forward
-    buffer, the refitted arrays and the site-posterior work (S = founders + 1). Worker startup and
-    retained private memory are held separately for the pool lifetime."""
-    return cavity_workspace_bytes(samples, sites, blocks, founders, threads)
+def refit_task_bytes(
+    samples: int, sites: int, blocks: int, founders: int, threads: int = 1, *, cavity_bins: int | None = None
+) -> int:
+    """Planned peak additional bytes of one component refit: its sites' GL, cohort-law and mask slices,
+    the (N, B_sub, S, S) emission and cavity arrays, each active thread's reused (B_sub, S, S) forward
+    buffer, the refitted arrays and the site-posterior work (S = founders + 1). Pass ``B_sub`` (e.g.
+    ``task.cavity_bins``) via ``cavity_bins`` or directly as ``blocks``."""
+    bins = int(blocks) if cavity_bins is None else int(cavity_bins)
+    return cavity_workspace_bytes(samples, sites, bins, founders, threads)
 
 
 def refit_component(
@@ -369,6 +372,11 @@ def refit_component(
     nondrop_passed = np.zeros((k_rows, n_blk), dtype=np.bool_)
     recovered = np.zeros((k_rows, n_blk), dtype=np.bool_)
     gap_called_alleles = 0
+    # Transpose cavity once from (N, B_sub, S, S) to C-contiguous (B_sub, N, S, S) so every
+    # bin slice cavity_bn[sb] is already C-contiguous (N, S, S) for _refit_sites and single-bin
+    # single_carrier_block_calls without strided 4-D site reads or per-block copies.
+    cavity_bn = np.swapaxes(cavity, 0, 1).copy(order="C")
+    del cavity
     for b in range(n_blk):
         lo, hi = int(starts[b]), int(stops[b])
         s0, s1 = int(blk_sub_starts[b]), int(blk_sub_stops[b])
@@ -381,7 +389,7 @@ def refit_component(
                 shells,
                 gl,
                 observed,
-                cavity[:, s0],
+                cavity_bn[s0],
                 law,
                 lo,
                 hi,
@@ -405,7 +413,7 @@ def refit_component(
                     shells_sb,
                     gl,
                     observed,
-                    cavity[:, sb],
+                    cavity_bn[sb],
                     law,
                     sb_lo,
                     sb_hi,
@@ -421,11 +429,11 @@ def refit_component(
 
         if np.any(unmasked[:, b]) or np.any(intact_1c[:, b]):
             if s1 - s0 == 1:
-                cav_arg = np.ascontiguousarray(cavity[:, s0], dtype=np.float64)
+                cav_arg = cavity_bn[s0]
                 rel_starts: np.ndarray | None = None
                 rel_stops: np.ndarray | None = None
             else:
-                cav_arg = np.ascontiguousarray(cavity[:, s0:s1], dtype=np.float64)
+                cav_arg = np.ascontiguousarray(np.swapaxes(cavity_bn[s0:s1], 0, 1), dtype=np.float64)
                 rel_starts = sub_starts[s0:s1] - lo
                 rel_stops = sub_stops[s0:s1] - lo
             unm_blk = unmasked[:, b]
@@ -456,9 +464,12 @@ def refit_component(
                     if float(car_mass_sub[r, sb]) <= single_max:
                         had_single = True
                         sb_lo, sb_hi = int(sub_starts[sb]), int(sub_stops[sb])
+                        multi_called = (result[r, sb_lo:sb_hi] >= 0) & (
+                            supporters[r, sb_lo:sb_hi] >= max(2.0, float(config.min_support))
+                        )
                         sb_calls = blk_calls[r, sb_lo - lo : sb_hi - lo]
-                        result[r, sb_lo:sb_hi] = sb_calls
-                        cell_called += int(np.count_nonzero(sb_calls >= 0))
+                        result[r, sb_lo:sb_hi] = np.where(multi_called, result[r, sb_lo:sb_hi], sb_calls)
+                        cell_called += int(np.count_nonzero((~multi_called) & (sb_calls >= 0)))
                 if had_single and blk_passed[r]:
                     nondrop_passed[r, b] = True
                     gap_called_alleles += cell_called

@@ -18,10 +18,21 @@ import numpy as np
 from haplotype_reconstruction.core.errors import InvariantError
 
 from .parameters import WINDOW_STORE_ENTRY_OVERHEAD, WINDOW_STORE_TRACK_BYTES, WINDOW_STORE_TRACKED_FITS
-from .polish_cache import digest
+from .polish_cache import _snap_flank, digest, label_frame
 from .workspace import Orientation
 
-__all__ = ["Orientation", "ProposalCache", "WindowStore", "merge_focals", "state_permutation", "template_receipt"]
+__all__ = [
+    "Orientation",
+    "ProposalCache",
+    "WindowStore",
+    "frame_stage1",
+    "frame_window_result",
+    "merge_focals",
+    "state_permutation",
+    "template_receipt",
+    "unframe_stage1",
+    "unframe_window_result",
+]
 
 
 class WindowStore:
@@ -75,11 +86,150 @@ class WindowStore:
         self.lock = threading.Lock()
         self.used = 0
         self.statistics = dict(calls=0, hits=0, waits=0, evictions=0, pinned=0, peak_entry_bytes=0)
+        self._block_active = None
+        self._template_active = {}
+        self.stage1_limit = max(4 << 20, self.limit // 4) if self.limit > 0 else 0
+        self.stage1_entries = OrderedDict()
+        self.stage1_pending = {}
+        self.stage1_used = 0
+        self.stage1_statistics = dict(calls=0, hits=0, waits=0, evictions=0)
 
     @staticmethod
     def key(index, a, c, X, fwd, bwd, convention):
         """Digest of (template index, convention, window rows, both flanks)."""
         return digest(int(index), bool(convention), X[:, a:c], fwd[a], bwd[c])
+
+    def _active_samples(self, index, a, c):
+        """Cached (active_idx, inactive_idx) of samples with nonzero solver emissions in [a, c)."""
+        cached = self._template_active.get(index)
+        if cached is not None:
+            return cached
+        with self.lock:
+            cached = self._template_active.get(index)
+            if cached is not None:
+                return cached
+            if self._block_active is None:
+                arrays = self.solver.arrays
+                samples = int(arrays[0].shape[0]) if arrays else 0
+                ba = np.zeros((len(arrays), samples), np.bool_)
+                for b, arr in enumerate(arrays):
+                    ba[b] = np.any(arr != 0.0, axis=(1, 2))
+                self._block_active = ba
+            mask = self._block_active[a:c].any(axis=0)
+            active = np.flatnonzero(mask).astype(np.int64)
+            inactive = np.flatnonzero(~mask).astype(np.int64)
+            cached = (active, inactive)
+            self._template_active[index] = cached
+            return cached
+
+    def _effective_problem(self, index, a, c, X, fwd, bwd, *, need_inactive_offset=False):
+        """Effective closed, active-sample, founder-framed signature of template `index`."""
+        rows = X[:, a:c]
+        left = fwd[a]
+        right = bwd[c]
+        if self.solver is None or left.shape[0] != int(self.solver.arrays[0].shape[0]):
+            order = np.arange(len(X), dtype=np.int64)
+            return None, order, order, 0.0
+        penalty = float(self.solver.penalty)
+        active, inactive = self._active_samples(index, a, c)
+        if len(active):
+            l_sub = left[active]
+            r_sub = right[active]
+            m_l = np.max(l_sub, axis=1, keepdims=True)
+            l_cl = np.maximum(l_sub - m_l, -penalty) + 0.0
+            m_r = np.max(r_sub, axis=1, keepdims=True)
+            r_cl = np.maximum(r_sub - m_r, -penalty) + 0.0
+            m_l_sig = _snap_flank(m_l) if np.any(m_l != 0.0) else None
+        else:
+            l_cl = np.empty((0, left.shape[1]), np.float64)
+            r_cl = np.empty((0, right.shape[1]), np.float64)
+            m_l_sig = None
+        inactive_offset = 0.0
+        if need_inactive_offset and len(inactive):
+            li = left[inactive]
+            ri = right[inactive]
+            m_li = np.max(li, axis=1)
+            li_cl = np.maximum(li - m_li[:, None], -penalty)
+            ri_cl = np.maximum(ri - np.max(ri, axis=1, keepdims=True), -penalty)
+            inactive_offset = float(np.sum(m_li + np.max(li_cl + ri_cl, axis=1)))
+        l_sig = _snap_flank(l_cl)
+        r_sig = _snap_flank(r_cl)
+        order, position, states = label_frame(rows, l_sig, r_sig)
+        parts = (rows[order], l_sig[:, states], r_sig[:, states], m_l_sig)
+        return parts, order, position, inactive_offset
+
+    def framed_key(self, index, a, c, X, fwd, bwd, convention):
+        """(key, order, position) using closed effective flanks, active samples, and founder framing."""
+        parts, order, position, _ = self._effective_problem(index, a, c, X, fwd, bwd)
+        if parts is None:
+            return self.key(index, a, c, X, fwd, bwd, convention), order, position
+        key = digest("win", int(index), bool(convention), *parts)
+        return key, order, position
+
+    def framed_keys_both(self, index, a, c, X, fwd, bwd):
+        """(key_false, key_true) computing effective flanks and founder frame once."""
+        parts, _, _, _ = self._effective_problem(index, a, c, X, fwd, bwd)
+        if parts is None:
+            return (
+                self.key(index, a, c, X, fwd, bwd, False),
+                self.key(index, a, c, X, fwd, bwd, True),
+            )
+        return (
+            digest("win", int(index), False, *parts),
+            digest("win", int(index), True, *parts),
+        )
+
+    def stage1_key(self, index, a, c, X, fwd, bwd):
+        """(key, order, position, inactive_offset) for convention-free stage-1 sharing."""
+        parts, order, position, inactive_offset = self._effective_problem(
+            index, a, c, X, fwd, bwd, need_inactive_offset=True
+        )
+        if parts is None:
+            return digest("s1", int(index), X[:, a:c], fwd[a], bwd[c]), order, position, 0.0
+        key = digest("s1", int(index), *parts)
+        return key, order, position, inactive_offset
+
+    def claim_stage1(self, key):
+        """Stored stage-1 payload (privately owned), or None (caller solves and calls release_stage1)."""
+        waited = False
+        while True:
+            with self.lock:
+                if not waited:
+                    self.stage1_statistics["calls"] += 1
+                entry = self.stage1_entries.get(key)
+                if entry is not None:
+                    self.stage1_entries.move_to_end(key)
+                    self.stage1_statistics["hits"] += 1
+                    payload = entry[0]
+                    break
+                event = self.stage1_pending.get(key)
+                if event is None:
+                    self.stage1_pending[key] = threading.Event()
+                    return None
+                if not waited:
+                    self.stage1_statistics["waits"] += 1
+                waited = True
+            event.wait()
+        return pickle.loads(payload)
+
+    def store_stage1(self, key, result):
+        payload = pickle.dumps(result, protocol=5)
+        size = len(payload) + WINDOW_STORE_ENTRY_OVERHEAD
+        with self.lock:
+            if size > self.stage1_limit or key in self.stage1_entries:
+                return
+            self.stage1_entries[key] = payload, size
+            self.stage1_used += size
+            while self.stage1_used > self.stage1_limit and self.stage1_entries:
+                _, old = self.stage1_entries.popitem(last=False)
+                self.stage1_used -= old[1]
+                self.stage1_statistics["evictions"] += 1
+
+    def release_stage1(self, key):
+        with self.lock:
+            event = self.stage1_pending.pop(key, None)
+        if event is not None:
+            event.set()
 
     @staticmethod
     def transient_bytes(a, c, X, fwd, bwd):
@@ -182,7 +332,8 @@ class WindowStore:
             self.entries.clear()
             self.pinned.clear()
             self.tracked.clear()
-            self.used = self.pinned_bytes = 0
+            self.stage1_entries.clear()
+            self.used = self.pinned_bytes = self.stage1_used = 0
 
 
 # A focal problem's own diagnostic entries (WindowSolver._template); the others on a template's first focal are its
@@ -379,3 +530,67 @@ def merge_focals(held, fresh):
         focal = {name: value for name, value in diagnostic.items() if name in _FOCAL_DIAGNOSTICS}
         merged[k] = (kind, a0, c0, k, proposal, dict(focal, **receipt) if k == 0 else focal)
     return merged
+
+
+def frame_window_result(result, order):
+    """Reorder a WindowSolver template result into canonical founder frame `order` for WindowStore."""
+    if not result:
+        return ([], ())
+    receipt = {name: value for name, value in result[0][5].items() if name not in _FOCAL_DIAGNOSTICS}
+    framed = []
+    for f_idx, orig_k in enumerate(order):
+        kind, a0, c0, _, proposal, diagnostic = result[int(orig_k)]
+        focal = {name: value for name, value in diagnostic.items() if name in _FOCAL_DIAGNOSTICS}
+        framed.append((kind, a0, c0, f_idx, proposal, dict(focal, **receipt) if f_idx == 0 else focal))
+    return framed, tuple(int(x) for x in order)
+
+
+def unframe_window_result(payload, order, position):
+    """Restore a framed WindowStore payload into the caller's founder indices.
+
+    Returns (result, flagged_focals): flagged_focals lists any focal whose seeded search
+    encountered a founder-order-sensitive tie (`seeded_tie`) when `order` differs from the
+    original solver's founder order, so the caller can solve only those focals afresh.
+    """
+    framed, stored_order = payload
+    if not framed:
+        return [], ()
+    receipt = {name: value for name, value in framed[0][5].items() if name not in _FOCAL_DIAGNOSTICS}
+    restored = []
+    for k in range(len(position)):
+        f_idx = int(position[k])
+        kind, a0, c0, _, proposal, diagnostic = framed[f_idx]
+        focal = {name: value for name, value in diagnostic.items() if name in _FOCAL_DIAGNOSTICS}
+        restored.append((kind, a0, c0, k, proposal, dict(focal, **receipt) if k == 0 else focal))
+    if tuple(int(x) for x in order) == stored_order:
+        return restored, ()
+    flagged = tuple(k for k, item in enumerate(restored) if item[5].get("seeded_tie", False))
+    return restored, flagged
+
+
+def frame_stage1(stage1, order, inactive_offset=0.0):
+    """Reorder a WindowSolver.stage1 dict into canonical founder frame `order`, stripping inactive offset."""
+    if stage1.get("limited", False):
+        return dict(work=stage1["work"].copy(), limited=True)
+    return dict(
+        code=np.ascontiguousarray(stage1["code"][order]),
+        value=np.ascontiguousarray(stage1["value"][order] - float(inactive_offset)),
+        paths=np.ascontiguousarray(stage1["paths"][order]),
+        frontier=np.ascontiguousarray(stage1["frontier"][order]),
+        work=stage1["work"].copy(),
+        limited=False,
+    )
+
+
+def unframe_stage1(framed, position, inactive_offset=0.0):
+    """Restore a framed stage-1 dict into the caller's founder order with the caller's inactive offset."""
+    if framed.get("limited", False):
+        return dict(work=framed["work"].copy(), limited=True)
+    return dict(
+        code=np.ascontiguousarray(framed["code"][position]),
+        value=np.ascontiguousarray(framed["value"][position] + float(inactive_offset)),
+        paths=np.ascontiguousarray(framed["paths"][position]),
+        frontier=np.ascontiguousarray(framed["frontier"][position]),
+        work=framed["work"].copy(),
+        limited=False,
+    )

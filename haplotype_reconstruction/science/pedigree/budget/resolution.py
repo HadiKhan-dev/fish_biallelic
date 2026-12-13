@@ -11,6 +11,8 @@ def boundaries(z, raw, sizes):
     n, b, _ = raw.shape
     positions = np.zeros(b, np.bool_)
     lens = np.zeros(len(sizes), np.int64)
+    if n == 0 or b == 0:
+        return positions, lens
     width = max(1, int(raw.max()) + 1)
     old = np.full(width, -1, np.int64)
     new = np.empty_like(old)
@@ -48,7 +50,9 @@ def boundaries(z, raw, sizes):
 
 
 def reduced(z, raw, sizes):
-    if z.shape[1] == 0:
-        return z, raw, np.asarray(sizes)
-    keep, lens = boundaries(z, raw, np.asarray(sizes, dtype=np.int64))
+    sizes = np.asarray(sizes, dtype=np.int64)
+    sizes = np.ascontiguousarray(sizes[sizes > 0], dtype=np.int64)
+    if z.shape[0] == 0 or z.shape[1] == 0 or len(sizes) == 0:
+        return np.ascontiguousarray(z[:, :0]), np.ascontiguousarray(raw[:, :0]), np.empty(0, dtype=np.int64)
+    keep, lens = boundaries(z, raw, sizes)
     return np.ascontiguousarray(z[:, keep]), np.ascontiguousarray(raw[:, keep]), lens

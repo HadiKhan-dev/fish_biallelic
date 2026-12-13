@@ -119,16 +119,23 @@ def pair_observations(keys, cand1, cand2, members, carriers, centers):
     trk4 = np.empty(4, np.int64)
     for b in range(B):
         counts[:] = 0
+        distinct_all = 0
         for m in range(n):
             for t in range(2):
                 k = keys[members[m], t, b]
                 if k >= 0:
+                    if counts[k] == 0:
+                        distinct_all += 1
                     counts[k] += 1
         for m in range(len(carriers)):
             for t in range(2):
                 k = keys[carriers[m], t, b]
                 if k >= 0:
+                    if counts[k] == 0:
+                        distinct_all += 1
                     counts[k] += 1
+        if distinct_all < 4 or distinct_all > 8:
+            continue
         p = 0
         for a in range(n):
             for c in range(a + 1, n):
@@ -140,14 +147,13 @@ def pair_observations(keys, cand1, cand2, members, carriers, centers):
                 trk4[1] = 1
                 trk4[2] = 0
                 trk4[3] = 1
+                distinct = distinct_all
                 for q in range(4):
                     k = keys[smp4[q], trk4[q], b]
                     if k >= 0:
                         counts[k] -= 1
-                distinct = 0
-                for k in range(K):
-                    if counts[k] > 0:
-                        distinct += 1
+                        if counts[k] == 0:
+                            distinct -= 1
                 if distinct == 4:
                     ok = True
                     for q in range(4):

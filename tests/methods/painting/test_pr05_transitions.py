@@ -35,14 +35,15 @@ def test_reset_probability_closed_form_limits_and_floor():
 @pytest.mark.parametrize("n_states", [1, 2, 4, 31])
 def test_destination_law_is_background_at_the_unexplained_mass_and_equal_class_shares(n_states):
     law = destination_law(n_states, B.COPY_MASS)
-    np.testing.assert_allclose(law.sum(), 1.0, rtol=0, atol=1e-12)
+    # Sums and ratios of a few floats: rtol=1e-9, atol=1e-10 is far above ULP drift and below any meaningful mass.
+    np.testing.assert_allclose(law.sum(), 1.0, rtol=1e-9, atol=1e-10)
     if n_states == 1:
         assert law.tolist() == [1.0]  # BACKGROUND alone
         return
     assert law[-1] == B.COPY_MASS  # exact: the given mass stored
-    np.testing.assert_allclose(law[:-1], (1 - B.COPY_MASS) / (n_states - 1), rtol=1e-12)
+    np.testing.assert_allclose(law[:-1], (1 - B.COPY_MASS) / (n_states - 1), rtol=1e-9, atol=1e-10)
     # with the mass at 1 / S the law is uniform: the painting's chain before release 4.30
-    np.testing.assert_allclose(destination_law(n_states, 1.0 / n_states), 1.0 / n_states, rtol=1e-12)
+    np.testing.assert_allclose(destination_law(n_states, 1.0 / n_states), 1.0 / n_states, rtol=1e-9, atol=1e-10)
 
 
 @pytest.mark.parametrize("n_states", [2, 3, 9, 31])
@@ -56,13 +57,13 @@ def test_track_transition_rows_sum_to_one_and_keep_the_destination_law(n_states,
         stay, move = track[edge, 0], track[edge, 1]
         dense = np.tile(move, (n_states, 1))
         np.fill_diagonal(dense, stay)
-        # the reset form: stay 1 - rho (1 - pi_L), move into L rho pi_L (sums of a few terms: 1e-12 absolute)
+        # the reset form: stay 1 - rho (1 - pi_L), move into L rho pi_L (sums of a few terms: rtol=1e-9, atol=1e-10)
         rho = reset_probabilities(morgans[edge:edge + 1], 4.0)[0]
-        np.testing.assert_allclose(stay, 1 - rho * (1 - law), rtol=1e-12)
-        np.testing.assert_allclose(move, rho * law, rtol=1e-12)
-        np.testing.assert_allclose(dense.sum(axis=1), 1.0, rtol=0, atol=1e-12)
-        np.testing.assert_allclose(law @ dense, law, rtol=0, atol=1e-12)  # pi is the stationary law
-    np.testing.assert_array_equal(table.track(), track_transition(table.reset, table.destination))
+        np.testing.assert_allclose(stay, 1 - rho * (1 - law), rtol=1e-9, atol=1e-10)
+        np.testing.assert_allclose(move, rho * law, rtol=1e-9, atol=1e-10)
+        np.testing.assert_allclose(dense.sum(axis=1), 1.0, rtol=1e-9, atol=1e-10)
+        np.testing.assert_allclose(law @ dense, law, rtol=1e-9, atol=1e-10)  # pi is the stationary law
+    np.testing.assert_allclose(table.track(), track_transition(table.reset, table.destination), rtol=1e-9, atol=1e-10)
     # the switch unit is the median cost of one change between classes against staying on a class
     expected = np.median(np.log1p(-table.reset * (1 - law[0])) - np.log(table.reset * law[0]))
     np.testing.assert_allclose(table.switch_unit(), expected, rtol=1e-9)

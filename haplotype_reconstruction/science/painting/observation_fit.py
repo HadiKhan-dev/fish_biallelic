@@ -13,21 +13,15 @@ from ...contracts.likelihoods import gather_likelihoods
 from ...contracts.observations import gather_observed
 from ...core.kernels import bounded_team, kernel
 from ..shared.cohort import painting_leave_one_out
-
-RATE_LIMIT = 0.5
-"""Scale of the prototype's rate logits; the former robustness grid does not constrain the fit."""
-RATE_FLOOR = 1e-12
-"""Numerical lower limit of the joint fit; keeps positive density at boundary cells."""
-MISREAD_STARTS = (0.001, 0.01)
-"""Initial per-allele error probabilities for the two independent fits in the recovery study."""
-SANDWICH_WINDOWS_BP = (50_000, 500_000)
-"""Physical block widths (bp: 50 kb, 500 kb; Wave 0C H12) for the two block-sandwich SE scales."""
-RATE_SCORE_TOLERANCE = 1e-7
-"""Maximum projected rate score per observed cell for a converged fit."""
-MATERIAL_RATE_DIFFERENCE = 1e-4
-"""Absolute difference of 0.01 percentage points between the two fitted starts."""
-PROFILE_NLL_RISE = 1.352771727
-"""One-sided 95% likelihood-ratio cutoff, half the 90th percentile of chi-square with one degree of freedom."""
+from .parameters import (
+    MATERIAL_RATE_DIFFERENCE,
+    MISREAD_STARTS,
+    PROFILE_NLL_RISE,
+    RATE_FLOOR,
+    RATE_LIMIT,
+    RATE_SCORE_TOLERANCE,
+    SANDWICH_WINDOWS_BP,
+)
 
 _F = types.float64
 _I = types.int64

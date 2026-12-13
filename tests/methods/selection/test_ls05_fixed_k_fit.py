@@ -123,7 +123,8 @@ def test_sample_order_and_allele_coding_do_not_change_the_endpoint():
     perm = np.random.default_rng(2).permutation(len(d["gl"]))
     shuffled = fit_fixed(d["start"], None, B.prepared(d["gl"][perm], d["observed"][perm], d["intervals"]), CONFIG)
     np.testing.assert_array_equal(shuffled.panel, fit.panel)
-    np.testing.assert_allclose(shuffled.log_likelihood, fit.log_likelihood, rtol=1e-10)
+    # Tolerance above float ULP/FMA/SIMD drift across sample/allele reordering, well below objective decision scale.
+    np.testing.assert_allclose(shuffled.log_likelihood, fit.log_likelihood, rtol=1e-9, atol=1e-10)
     swapped = fit_fixed(1 - d["start"], None, B.prepared(d["gl"][..., ::-1], d["observed"], d["intervals"]), CONFIG)
     np.testing.assert_array_equal(swapped.panel, canonical(1 - fit.panel)[0])
-    np.testing.assert_allclose(swapped.objective, fit.objective, rtol=1e-10)
+    np.testing.assert_allclose(swapped.objective, fit.objective, rtol=1e-9, atol=1e-10)

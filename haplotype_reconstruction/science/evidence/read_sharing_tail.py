@@ -9,12 +9,12 @@ from numba import get_num_threads, prange, types
 from scipy.special import ndtri
 
 from ...core.kernels import bounded_team, kernel, sample_team
+from .parameters import (
+    READ_SHARING_TAIL_ALPHA as _ALPHA,
+    READ_SHARING_TAIL_ANCHOR_TARGET as _ANCHOR_TARGET,
+    READ_SHARING_TAIL_BLOCK_BP as _BLOCK_BP,
+)
 from .read_sharing import ReadSharing, _band
-
-_ANCHOR_TARGET = 4096
-_BLOCK_BP = 1_000_000
-_ALPHA = 0.05
-"""Nominal one-sided level, split over every occupied bin in the first omitted octave."""
 
 
 def _partner_intervals(positions, anchors, edges, selected):

@@ -293,25 +293,71 @@ def _polish_joint(vector, hist, depth, alt, mean, variance, lower, upper):
         difference = (rows(local, log_kappa + h) - rows(local, log_kappa - h)) / (2.0 * h)
         coupling = (coupling + difference[:, :4]) / 2.0
         corner = float(difference[:, 4].sum())
-        blocks = (blocks + blocks.transpose(0, 2, 1)) / 2.0
+        raw_blocks = (blocks + blocks.transpose(0, 2, 1)) / 2.0
         # Held coordinates: identity rows/columns, zero gradient and coupling (their step is exactly 0).
+        held = held.copy()
         held_local = held[:-1].reshape(n, 4)
-        local_gradient = np.where(held_local, 0.0, gradient[:-1].reshape(n, 4))
-        coupling = np.where(held_local, 0.0, coupling)
-        blocks = np.where(held_local[:, :, None] | held_local[:, None, :], 0.0, blocks)
-        blocks[:, np.arange(4), np.arange(4)] += held_local
+
+        def _mask_blocks(mask):
+            g = np.where(mask, 0.0, gradient[:-1].reshape(n, 4))
+            c = np.where(mask, 0.0, coupling)
+            b = np.where(mask[:, :, None] | mask[:, None, :], 0.0, raw_blocks)
+            b[:, np.arange(4), np.arange(4)] += mask
+            return b, g, c
+
+        blocks, local_gradient, masked_coupling = _mask_blocks(held_local)
+        held_nonstationary = False
+        grad_local = gradient[:-1].reshape(n, 4)
         try:
             np.linalg.cholesky(blocks)
-            solved_gradient = np.linalg.solve(blocks, local_gradient[..., None])[..., 0]
-            solved_coupling = np.linalg.solve(blocks, coupling[..., None])[..., 0]
         except np.linalg.LinAlgError:
-            return x, iteration - 1, False
+            # A sample with zero training reads or flat mixing has no curvature on those coordinates:
+            # hold low-curvature coordinates (or a degenerate sample block) and polish the remaining samples.
+            for s in range(n):
+                if held_local[s].all():
+                    continue
+                try:
+                    np.linalg.cholesky(blocks[s])
+                    continue
+                except np.linalg.LinAlgError:
+                    pass
+                free_j = ~held_local[s]
+                diagonal = np.diag(raw_blocks[s])
+                finite_free = free_j & np.isfinite(diagonal)
+                max_diag = max(float(diagonal[finite_free].max(initial=0.0)), 0.0)
+                kept = finite_free & (diagonal > _POLISH_CURVATURE_FLOOR * max_diag)
+                newly_held = free_j & ~kept
+                if newly_held.any() and np.any(np.abs(grad_local[s, newly_held]) > _POLISH_TOLERANCE):
+                    held_nonstationary = True
+                held_local[s] = ~kept
+                if kept.any():
+                    try:
+                        np.linalg.cholesky(raw_blocks[s][np.ix_(kept, kept)])
+                    except np.linalg.LinAlgError:
+                        if np.any(np.abs(grad_local[s, kept]) > _POLISH_TOLERANCE):
+                            held_nonstationary = True
+                        held_local[s] = True
+            held[:-1] = held_local.ravel()
+            if held.all():
+                return x, iteration - 1, False
+            blocks, local_gradient, masked_coupling = _mask_blocks(held_local)
+            try:
+                np.linalg.cholesky(blocks)
+            except np.linalg.LinAlgError:
+                return x, iteration - 1, False
+        solved_gradient = np.linalg.solve(blocks, local_gradient[..., None])[..., 0]
+        solved_coupling = np.linalg.solve(blocks, masked_coupling[..., None])[..., 0]
         kappa_step = 0.0
         if not held[-1]:
-            schur = corner - float(np.sum(coupling * solved_coupling))
-            if not schur > 0.0:
-                return x, iteration - 1, False
-            kappa_step = -(float(gradient[-1]) - float(np.sum(coupling * solved_gradient))) / schur
+            schur = corner - float(np.sum(masked_coupling * solved_coupling))
+            if not (np.isfinite(schur) and schur > 0.0):
+                if held[:-1].all():
+                    return x, iteration - 1, False
+                if abs(float(gradient[-1])) > _POLISH_TOLERANCE:
+                    held_nonstationary = True
+                held[-1] = True
+            else:
+                kappa_step = -(float(gradient[-1]) - float(np.sum(masked_coupling * solved_gradient))) / schur
         step = np.r_[(-solved_gradient - solved_coupling * kappa_step).ravel(), kappa_step]
         free = np.flatnonzero(~held)
         result = _polish_step(evaluate, x, f, gradient, step[free], free, lower, upper)
@@ -319,7 +365,7 @@ def _polish_joint(vector, hist, depth, alt, mean, variance, lower, upper):
             return x, iteration - 1, False
         x, f, gradient, moved = result
         if moved <= _POLISH_TOLERANCE or (moved <= _POLISH_STAGNATION and moved > previous / POLISH_STAGNATION_RATIO):
-            return x, iteration, True
+            return x, iteration, not held_nonstationary
         previous = moved
     return x, _POLISH_ITERATIONS, False
 

@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from ..configure import ResolvedConfiguration
 
 import math
+import os
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, replace
@@ -50,8 +51,14 @@ _DEFAULT_TIES = TieSettings()
 _DEFAULT_DIAGNOSTICS = DiagnosticOptions()
 
 
-def block_task_bytes(evidence: BlockEvidence, parameters: DiscoveryParameters, *, founders: int = 32) -> int:
-    """Report the working-set estimate as a function of K; never limit science."""
+def block_task_bytes(
+    evidence: BlockEvidence,
+    parameters: DiscoveryParameters,
+    *,
+    founders: int = 32,
+    threads: int = 1,
+) -> int:
+    """Report the working-set estimate as a function of K and planned threads; never limit science."""
     n, sites = evidence.likelihoods.shape[:2]
     kept = int(np.count_nonzero(evidence.kept))
     threshold = float(parameters.residual_births.min_soft_responsibility) - PROBABILITY_BAND
@@ -65,7 +72,7 @@ def block_task_bytes(evidence: BlockEvidence, parameters: DiscoveryParameters, *
         _TASK_BASE_BYTES
         + 73 * n * kept
         + (13 * founders + 9) * sites
-        + search_bytes(n, kept, founders, parameters.model.pattern_chunk_sites)
+        + search_bytes(n, kept, founders, parameters.model.pattern_chunk_sites, threads=max(1, int(threads)))
         + 8 * (residual + seeds)
     )
 
@@ -211,6 +218,7 @@ def discovery_tasks(
         )
     ]
     block_tasks = []
+    planned_threads = (os.cpu_count() or 1) if max_cores >= ALL_CORES else max_cores
     for block in blocks:
         key = TaskKey("discovery", "block", contig, str(block.block))
         derivation = identities[block_key(block.block)]
@@ -228,7 +236,7 @@ def discovery_tasks(
                 inputs=(RecordKey(contig, "evidence"), RecordKey(contig, PLAN)),
                 outputs=(RecordKey(contig, block_key(block.block)), RecordKey(contig, diagnostic_key(block.block))),
                 resources=ResourceRequest(
-                    1, max_cores, block_task_bytes(block, parameters, founders=estimated_founders)
+                    1, max_cores, block_task_bytes(block, parameters, founders=estimated_founders, threads=planned_threads)
                 ),
                 affinity=None,
                 thread_argument="threads",
@@ -257,7 +265,7 @@ def run(
     """Expand a contig into discovery's plan, independent block tasks and checked gather."""
     from ...engine.graph import Expansion
     from ...science.discovery.blocks import partition_blocks
-    from ...science.discovery.run import block_bin_reset, block_evidence, block_intervals
+    from ...science.discovery.run import bin_reset, block_evidence
     from ..discovery.tasks import discovery_tasks
     from ..evidence import records
     from ..relatedness.working_map import working_maps
@@ -299,6 +307,13 @@ def run(
         block_evidence(founder, index, span=(int(start), int(stop)))
         for index, (start, stop) in enumerate(block_spans)
     )
+    # Compute cumulative Morgans once across all discovery sites instead of twice per block.
+    contig_morgans = np.asarray(genetic_map.cumulative_morgans(founder.positions), dtype=np.float64)
+    discovery_mask = np.asarray(founder.discovery_sites, dtype=np.bool_)
+    block_morgans = tuple(
+        contig_morgans[int(start) : int(stop)][discovery_mask[int(start) : int(stop)]]
+        for start, stop in block_spans
+    )
     from ..observation import records as observation_records
 
     observed = observation_records.load(store, reader.manifest)
@@ -307,8 +322,8 @@ def run(
         blocks,
         resolved.parameters.discovery,
         outlier_rate=float(observed["outlier_rate_blocks"]), allele_misread=float(observed["allele_misread"]),
-        bin_resets=tuple(block_bin_reset(block, resolved.parameters.discovery, genetic_map) for block in blocks),
-        intervals=tuple(block_intervals(block, genetic_map) for block in blocks),
+        bin_resets=tuple(bin_reset(m, resolved.parameters.discovery) for m in block_morgans),
+        intervals=tuple(np.ascontiguousarray(np.diff(m), dtype=np.float64) for m in block_morgans),
         file=store.contig(contig),
         identities=discovery_records.expected(
             store, reader.manifest, product="discovery", contig=contig, blocks=len(block_spans)

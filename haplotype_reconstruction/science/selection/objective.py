@@ -589,29 +589,25 @@ _B2 = types.Array(types.boolean, 2, "C", readonly=False)
 _I1 = types.Array(types.int64, 1, "C", readonly=False)
 
 
-@kernel(overloads=((_B2, _I1, _I1, types.int64, types.int64, _B1),), cache=True, nogil=True)
-def _minimum_edges_saturate(edges, match_row, match_f, i, j, extra):
-    """Whether the bipartite graph of every row to its minimum-cost founders (``edges`` [K, F], the incumbent's rows)
-    without rows i and j and with one extra row (``extra`` [F], its minimum-cost founders) has a matching covering all
-    those rows. Starts from the incumbent's maximum matching (``match_row``/``match_f``, not modified) and augments
-    from each uncovered row (Kuhn), O(K F) per augmentation."""
+@kernel(
+    overloads=((_B2, _I1, _I1, types.int64, types.int64, _B1, _I1, _B1, _B1, _I1, _I1),),
+    cache=True,
+    nogil=True,
+)
+def _minimum_edges_saturate_buf(edges, match_row, match_f, i, j, extra, rows, covered, seen, stack, via):
+    """Buffer-reusing saturation check for ``_merge_certificates`` (zero per-merge heap allocations)."""
     k, f_count = edges.shape
-    rows = np.full(f_count, -1, dtype=np.int64)  # founder -> row (k = the extra row)
     for f in range(f_count):
         r = match_f[f]
-        if r >= 0 and r != i and r != j:
-            rows[f] = r
-    covered = np.zeros(k + 1, dtype=np.bool_)
+        rows[f] = r if (r >= 0 and r != i and r != j) else -1
     for r in range(k):
-        if r != i and r != j and match_row[r] >= 0:
-            covered[r] = True
-    stack = np.empty(k + 1, dtype=np.int64)
-    via = np.empty(k + 1, dtype=np.int64)
+        covered[r] = r != i and r != j and match_row[r] >= 0
+    covered[k] = False
     for start in range(k + 1):
         if start < k and (start == i or start == j or covered[start]):
             continue
-        # Depth-first augmenting search over alternating paths (row -> minimum founder -> its row ...).
-        seen = np.zeros(f_count, dtype=np.bool_)
+        for f in range(f_count):
+            seen[f] = False
         depth = 0
         stack[0] = start
         via[0] = 0
@@ -641,12 +637,26 @@ def _minimum_edges_saturate(edges, match_row, match_f, i, j, extra):
                 depth -= 1
         if found < 0:
             return False
-        # Flip the path: stack[t] takes founder via[t] - 1 (whose owner was stack[t + 1]); the last row takes `found`.
         rows[found] = stack[depth]
         for t in range(depth - 1, -1, -1):
             rows[via[t] - 1] = stack[t]
         covered[start] = True
     return True
+
+
+@kernel(overloads=((_B2, _I1, _I1, types.int64, types.int64, _B1),), cache=True, nogil=True)
+def _minimum_edges_saturate(edges, match_row, match_f, i, j, extra):
+    """Whether the bipartite graph of every row to its minimum-cost founders (``edges`` [K, F], the incumbent's rows)
+    without rows i and j and with one extra row (``extra`` [F], its minimum-cost founders) has a matching covering all
+    those rows. Starts from the incumbent's maximum matching (``match_row``/``match_f``, not modified) and augments
+    from each uncovered row (Kuhn), O(K F) per augmentation."""
+    k, f_count = edges.shape
+    rows = np.empty(f_count, dtype=np.int64)
+    covered = np.empty(k + 1, dtype=np.bool_)
+    seen = np.empty(f_count, dtype=np.bool_)
+    stack = np.empty(k + 1, dtype=np.int64)
+    via = np.empty(k + 1, dtype=np.int64)
+    return _minimum_edges_saturate_buf(edges, match_row, match_f, i, j, extra, rows, covered, seen, stack, via)
 
 
 _F1 = types.Array(types.float64, 1, "C", readonly=False)
@@ -706,12 +716,26 @@ def _merge_certificates(edges, match_row, match_f, minimum, row_cost, first, sec
     lower = np.zeros(count)
     rows = k - 1
     values = np.empty(k - 1)
+    sums = np.empty(top + 1)
     extra = np.empty(f_count, dtype=np.bool_)
+    # Preallocate Kuhn buffers once for the whole batch.
+    kuhn_rows = np.empty(f_count, dtype=np.int64)
+    kuhn_covered = np.empty(k + 1, dtype=np.bool_)
+    kuhn_seen = np.empty(f_count, dtype=np.bool_)
+    kuhn_stack = np.empty(k + 1, dtype=np.int64)
+    kuhn_via = np.empty(k + 1, dtype=np.int64)
+    total_matched = 0
+    for r in range(k):
+        if match_row[r] >= 0:
+            total_matched += 1
+    can_ever_saturate = rows <= f_count and total_matched >= rows - 1
     for m in range(count):
         i, j = first[m], second[m]
         smallest = np.inf
         for f in range(f_count):
-            smallest = min(smallest, row_cost[m, f])
+            v = row_cost[m, f]
+            if v < smallest:
+                smallest = v
         for f in range(f_count):
             extra[f] = row_cost[m, f] == smallest
         n = 0
@@ -723,24 +747,57 @@ def _merge_certificates(edges, match_row, match_f, minimum, row_cost, first, sec
         values.sort()
         best = np.inf
         running = 0.0
-        sums = np.empty(top + 1)
         sums[0] = 0.0
         for size in range(1, top + 1):
             running += values[size - 1]
             sums[size] = running
         for size in range(top + 1):
-            best = min(best, sums[size] + dictionary[rows - size])
+            cand = sums[size] + dictionary[rows - size]
+            if cand < best:
+                best = cand
         lower[m] = best
-        if rows <= f_count and _minimum_edges_saturate(edges, match_row, match_f, i, j, extra):
-            certified[m] = True
-            whole = best + code_sums[m]
-            band = whole + DESCRIPTION_TIE * max(1.0, abs(whole))
-            chosen = 0
-            for size in range(top + 1):
-                if sums[size] + dictionary[rows - size] + code_sums[m] <= band:
-                    chosen = size
-            free[m] = rows - chosen
-            code[m] = sums[chosen]
+        if can_ever_saturate:
+            # Fast-path O(1)/O(F) check when all k - 2 surviving rows are already matched:
+            # if any free founder (including match_row[i] or match_row[j]) satisfies extra[f],
+            # saturation holds immediately without running Kuhn DFS.
+            fi = match_row[i]
+            fj = match_row[j]
+            rem_matched = total_matched - (1 if fi >= 0 else 0) - (1 if fj >= 0 else 0)
+            is_sat = False
+            if rem_matched == k - 2:
+                if (fi >= 0 and extra[fi]) or (fj >= 0 and extra[fj]):
+                    is_sat = True
+                else:
+                    for f in range(f_count):
+                        if extra[f]:
+                            owner = match_f[f]
+                            if owner < 0 or owner == i or owner == j:
+                                is_sat = True
+                                break
+            if not is_sat:
+                is_sat = _minimum_edges_saturate_buf(
+                    edges,
+                    match_row,
+                    match_f,
+                    i,
+                    j,
+                    extra,
+                    kuhn_rows,
+                    kuhn_covered,
+                    kuhn_seen,
+                    kuhn_stack,
+                    kuhn_via,
+                )
+            if is_sat:
+                certified[m] = True
+                whole = best + code_sums[m]
+                band = whole + DESCRIPTION_TIE * max(1.0, abs(whole))
+                chosen = 0
+                for size in range(top + 1):
+                    if sums[size] + dictionary[rows - size] + code_sums[m] <= band:
+                        chosen = size
+                free[m] = rows - chosen
+                code[m] = sums[chosen]
     return certified, free, code, lower
 
 
@@ -850,15 +907,51 @@ class ContextScreen:
         kept_codes = self.row_code_sum - float(self.row_codes[i]) - float(self.row_codes[j])
         return min(float(sums[m]) + float(dictionary[rows - m]) for m in range(top + 1)) + kept_codes
 
+    def _packed_context(self) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
+        """Cached bit-packed (founder_alt, called_mask) uint8[F, ceil(L/8)] for zero-bloat Hamming distances."""
+        if not hasattr(self, "_packed_ctx"):
+            context = self.context
+            self._packed_ctx = (
+                np.packbits((context.founders == 1) & context.called, axis=1),
+                np.packbits(context.called, axis=1),
+            )
+        return self._packed_ctx
+
+    def _masked_distances(self, rows_new: NDArray[np.int64]) -> NDArray[np.int64]:
+        """Exact [M, F] Hamming distances against called context sites without 3D boolean temporaries."""
+        m_count, length = rows_new.shape
+        context = self.context
+        f_count = len(context)
+        if m_count == 0 or f_count == 0 or length == 0:
+            return np.zeros((m_count, f_count), dtype=np.int64)
+        out = np.empty((m_count, f_count), dtype=np.int64)
+        if int(rows_new.min()) >= 0 and int(rows_new.max()) <= 1:
+            f_alt, c_pack = self._packed_context()
+            r_pack = np.packbits(rows_new == 1, axis=1)
+            n_bytes = max(1, r_pack.shape[1])
+            chunk = max(1, min(m_count, (256 * 1024) // max(1, f_count * n_bytes)))
+            for start in range(0, m_count, chunk):
+                stop = min(m_count, start + chunk)
+                diff_bits = (r_pack[start:stop, None, :] ^ f_alt[None, :, :]) & c_pack[None, :, :]
+                out[start:stop] = np.bitwise_count(diff_bits).sum(axis=2, dtype=np.int64)
+            return out
+        chunk = max(1, min(m_count, (256 * 1024) // max(1, f_count * length)))
+        for start in range(0, m_count, chunk):
+            stop = min(m_count, start + chunk)
+            out[start:stop] = (
+                (context.founders[None, :, :] != rows_new[start:stop, None, :]) & context.called[None, :, :]
+            ).sum(axis=2)
+        return out
+
     def merge_batch(self, rows_new: NDArray[np.int64], first: NDArray[np.int64], second: NDArray[np.int64]):
         """Compiled batch over merges (rows first[m], second[m] replaced by rows_new[m]): founder codes of the new rows
-        (one vectorised distance pass), the certificate results and lower bounds, and a function solving the exact
+        (bit-packed chunked distance pass), the certificate results and lower bounds, and a function solving the exact
         codes of chosen merges. Returns (row_cost [M, F], certified, free, code, lower, solve): ``free`` the merged
         panel's free rows and ``code`` its description in nats where certified, ``lower`` a lower bound of that
         description; solve(which) returns (free rows, descriptions)."""
         context = self.context
         new = np.asarray(rows_new, dtype=np.int64)
-        distance = ((context.founders[None, :, :] != new[:, None, :]) & context.called[None, :, :]).sum(axis=2)
+        distance = self._masked_distances(new)
         if not hasattr(self, "_code_table"):
             self.row_costs(self.panel[0])
         new_codes = row_code(new, context.site_frequency)

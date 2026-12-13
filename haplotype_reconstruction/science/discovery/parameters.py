@@ -620,6 +620,10 @@ class SearchParameters:
         """Distinct complete children after which one data-birth call from a K-row panel stops."""
         return (int(k) + 1) * max(1, int(self.data_birth_children_factor))
 
+    def replacement_children_limit(self, k: int) -> int:
+        """Replacement-start budget of one expansion from a K-row panel (scales with K for K <= 30)."""
+        return max(int(self.max_replacement_children), 4 * (int(k) + 1))
+
     def expansion_backstop(self, k: int) -> int:
         return self.expansion_backstop_base + self.expansion_backstop_per_founder * k
 
@@ -680,11 +684,8 @@ class DiscoveryParameters:
 
 # Numerical probability bounds and rounding allowances.
 RESIDUAL_GEOMETRY_SLACK = 1e-12  # Fractional slack for residual geometry boundary comparisons.
-SIGMOID_SATURATION = 37.0  # Logit where exp(-x) is below 2**-53.
 LOG_ODDS_MAX = math.log((1.0 - np.finfo(np.float64).eps) / np.finfo(np.float64).eps)  # Maximum residual log odds (nats), finite at one minus float64 epsilon.
-LOG_ODDS_MIN = math.log(np.finfo(np.float64).tiny) - math.log1p(
-    -np.finfo(np.float64).tiny
-)  # Minimum residual log odds (nats), finite at float64 tiny.
+LOG_ODDS_MIN = -LOG_ODDS_MAX  # Minimum residual log odds (nats), symmetric with LOG_ODDS_MAX under 0/1 allele swap.
 PROBABILITY_BAND = tie_quantum(0.0, "probability")  # Probability comparison band from the common GL-noise policy.
 H_SUM_ERROR_FACTOR = 16.0  # Error-enclosure multiplier (dimensionless).
 H_SUM_ERROR_CUTOFF = 0.0625  # Maximum count times float64 epsilon for the error enclosure.
@@ -713,7 +714,6 @@ __all__ = [
     "ReleaseRuleParameters",
     "SearchParameters",
     "RESIDUAL_GEOMETRY_SLACK",
-    "SIGMOID_SATURATION",
     "LOG_ODDS_MAX",
     "LOG_ODDS_MIN",
     "PROBABILITY_BAND",

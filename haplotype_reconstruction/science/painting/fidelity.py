@@ -87,14 +87,10 @@ def track_states(capable: np.ndarray) -> TrackStates:
     return TrackStates(labels, fids, emission, error_of)
 
 
-# Supported layouts for typed stage routes.
+# Supported layouts for typed stage routes. TrackStates arrays are read-only; per-edge track
+# transitions and fidelity tables are normalised to writable C-contiguous float64 at call sites.
 _OVERLOADS = {
     "_structured_emissions": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
         (
             types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
@@ -104,21 +100,11 @@ _OVERLOADS = {
     "_reversed_structured_emissions": (
         (
             types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.int64,
         ),
     ),
     "_track_labels": (
-        (
-            types.Array(types.int32, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.boolean,
-        ),
         (
             types.Array(types.int32, 3, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
@@ -137,30 +123,13 @@ _OVERLOADS = {
     "_first_within": (
         (
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.float64,
             types.int64,
             types.boolean,
         ),
     ),
     "_max_stage": (
-        (
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.float64,
-            types.boolean,
-            types.boolean,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-        ),
         (
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
@@ -182,19 +151,6 @@ _OVERLOADS = {
     "_viterbi_kernel": (
         (
             types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.float64,
-            types.float64,
-            types.boolean,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
@@ -205,103 +161,9 @@ _OVERLOADS = {
             types.float64,
             types.float64,
             types.boolean,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=True, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.float64,
-            types.float64,
-            types.boolean,
-        ),
-    ),
-    "_sum_stage": (
-        (
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-        ),
-        (
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-        ),
-    ),
-    "_transposed_parts": (
-        (
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-        ),
-        (
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
         ),
     ),
     "_sum_stage_probabilities": (
-        (
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-        ),
         (
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
@@ -319,25 +181,6 @@ _OVERLOADS = {
     "_transposed_parts_probabilities": (
         (
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-        ),
-        (
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
@@ -356,25 +199,24 @@ _OVERLOADS = {
             types.Array(types.float64, 1, "C", readonly=False, aligned=True),
         ),
     ),
+    "_transposed_sum_probabilities": (
+        (
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
+            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
+            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
+            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+        ),
+    ),
     "_chain_kernel": (
         (
             types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.float64,
-            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
-            types.boolean,
-            types.boolean,
-            types.boolean,
-            types.boolean,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
             types.Array(types.int64, 1, "C", readonly=True, aligned=True),
@@ -385,21 +227,6 @@ _OVERLOADS = {
             types.float64,
             types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
             types.boolean,
-            types.boolean,
-            types.boolean,
-            types.boolean,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=True, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.float64,
-            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
             types.boolean,
             types.boolean,
             types.boolean,
@@ -759,7 +586,8 @@ def viterbi_track_states(
     arguments = (tracks.labels, tracks.fidelity, tracks.error_of, capable,
                  initial_log(tracks, capable, share, destination))
     return _viterbi_kernel(
-        np.ascontiguousarray(emissions), *arguments, np.ascontiguousarray(transition),
+        np.ascontiguousarray(emissions), *arguments,
+        np.require(transition, dtype=np.float64, requirements=("C", "W")),
         np.require(fidelity_edges, dtype=np.float64, requirements=("C", "W")), float(share), float(tie), False
     )
 
@@ -856,47 +684,40 @@ def _transposed_parts_probabilities(
             total[y] = moved[y] + stay[label] * values[label]
 
 
-@kernel(
-    overloads=((types.float64[:, ::1], types.float64[::1]),),
-    cache=True, inline="always", nogil=True,
-)
-def _legacy_fidelity_probabilities(fidelity, stationary):
-    probabilities, law = np.empty((2, 2)), np.empty(2)
-    for fid in range(2):
-        law[fid] = math.exp(stationary[fid])
-        for target in range(2):
-            probabilities[fid, target] = math.exp(fidelity[fid, target])
-    return probabilities, law
-
-
-# The archived scalar-chain oracle uses the original log-probability contractions. Its wrappers share
-# the contraction arithmetic with the current chain, which supplies probabilities and scratch directly.
-@kernel(overloads=_OVERLOADS["_sum_stage"], cache=True, inline="always", nogil=True)
-def _sum_stage(values, labels, fids, error_of, capable, n_labels, log_stay, log_move, fidelity, stationary, out):
-    probabilities, law = _legacy_fidelity_probabilities(fidelity, stationary)
-    _sum_stage_probabilities(
-        values, labels, fids, error_of, capable, np.exp(log_stay), np.exp(log_move),
-        probabilities, law, np.empty(n_labels), out,
-    )
-
-
-@kernel(overloads=_OVERLOADS["_transposed_parts"], cache=True, inline="always", nogil=True)
-def _transposed_parts(
-    values, labels, fids, error_of, capable, n_labels, log_stay, log_move, fidelity, stationary,
-    total, moved, started, ended, kept, moved_error, moved_faithful,
+@kernel(overloads=_OVERLOADS["_transposed_sum_probabilities"], cache=True, inline="always", nogil=True)
+def _transposed_sum_probabilities(
+    values, labels, fids, error_of, capable, stay, move, fidelity, stationary, per_label, total
 ):
-    probabilities, law = _legacy_fidelity_probabilities(fidelity, stationary)
-    _transposed_parts_probabilities(
-        values, labels, fids, error_of, capable, np.exp(log_stay), np.exp(log_move),
-        probabilities, law, np.empty((3, n_labels)),
-        total, moved, started, ended, kept, moved_error, moved_faithful,
-    )
+    """sum_z T(y -> z) values[z] of one track in O(S') without computing the six EM sufficient-statistic arrays."""
+    n = len(values)
+    weighted = 0.0
+    per_label[:] = 0.0
+    for z in range(n):
+        label = labels[z]
+        if capable[label]:
+            value = move[label] * stationary[fids[z]] * values[z]
+        else:
+            value = move[label] * values[z] if fids[z] == 0 else 0.0
+        weighted += value
+        per_label[label] += value
+    for y in range(n):
+        label = labels[y]
+        moved = weighted - per_label[label]
+        if capable[label]:
+            fid = fids[y]
+            faithful = values[label]
+            error = values[error_of[label]]
+            keep = stay[label] * fidelity[fid, fid] * (faithful if fid == 0 else error)
+            flip = stay[label] * fidelity[fid, 1 - fid] * (error if fid == 0 else faithful)
+            total[y] = moved + keep + flip
+        else:
+            total[y] = moved + stay[label] * values[label]
 
 
 @kernel(overloads=_OVERLOADS["_chain_kernel"], cache=True, parallel=True, nogil=True)
 def _chain_kernel(
     emissions, labels, fids, error_of, capable, initial, transition, fidelity_edges, share, eligible, want_masses,
-    emission_masses, label_masses, bin_likelihood,
+    emission_masses, label_masses, bin_likelihood, need_stats,
 ):
     """Exact scaled forward-backward of the chain, per eligible sample: expected label changes per edge (both
     tracks); expected error-run starts and ends and kept faithful and kept error transitions of anchored labels that
@@ -1001,41 +822,41 @@ def _chain_kernel(
             if bin_likelihood:
                 bin_log_likelihood[sample, bin_index] = term
             forward[bin_index] /= scale
+        if not (need_stats or want_masses or emission_masses):
+            continue
         backward = np.ones(n_pairs)
         weight = np.empty(n_pairs)
         new_backward = np.empty(n_pairs)
         for bin_index in range(n_bins - 1, -1, -1):
-            if bin_index == 0:
-                total = 0.0
-                for p in range(n_pairs):
-                    weight[p] = forward[0, p] * backward[p]
-                    total += weight[p]
-                for p in range(n_pairs):
-                    mass = weight[p] / total
-                    for track_state in (p // n, p % n):
-                        if capable[labels[track_state]]:
-                            if fids[track_state] == 1:
-                                first_error[sample] += mass
-                            else:
-                                first_faithful[sample] += mass
-            if want_masses or emission_masses:
+            if (bin_index == 0 and need_stats) or want_masses or emission_masses:
                 total = 0.0
                 for p in range(n_pairs):
                     weight[p] = forward[bin_index, p] * backward[p]
                     total += weight[p]
-                for p in range(n_pairs):
-                    mass = weight[p] / total
-                    first, second = p // n, p % n
-                    pair = labels[first] * n_labels + labels[second]
-                    if want_masses and fids[first] == 0 and fids[second] == 0:
-                        faithful_mass[sample, pair, bin_index] += mass
-                    if label_masses:
-                        faithful_mass[sample, n_labels * n_labels + pair, bin_index] += mass
-                    if emission_masses:
-                        i = n_labels - 1 if fids[first] else labels[first]
-                        j = n_labels - 1 if fids[second] else labels[second]
-                        offset = n_labels * n_labels * (int(want_masses) + int(label_masses))
-                        faithful_mass[sample, offset + i * n_labels + j, bin_index] += mass
+                if total > 0.0:
+                    if bin_index == 0 and need_stats:
+                        for p in range(n_pairs):
+                            mass = weight[p] / total
+                            for track_state in (p // n, p % n):
+                                if capable[labels[track_state]]:
+                                    if fids[track_state] == 1:
+                                        first_error[sample] += mass
+                                    else:
+                                        first_faithful[sample] += mass
+                    if want_masses or emission_masses:
+                        for p in range(n_pairs):
+                            mass = weight[p] / total
+                            first, second = p // n, p % n
+                            pair = labels[first] * n_labels + labels[second]
+                            if want_masses and fids[first] == 0 and fids[second] == 0:
+                                faithful_mass[sample, pair, bin_index] += mass
+                            if label_masses:
+                                faithful_mass[sample, n_labels * n_labels + pair, bin_index] += mass
+                            if emission_masses:
+                                i = n_labels - 1 if fids[first] else labels[first]
+                                j = n_labels - 1 if fids[second] else labels[second]
+                                offset = n_labels * n_labels * (int(want_masses) + int(label_masses))
+                                faithful_mass[sample, offset + i * n_labels + j, bin_index] += mass
             if bin_index == 0:
                 continue
             edge = bin_index - 1
@@ -1048,145 +869,128 @@ def _chain_kernel(
             for z1 in range(n):
                 for z2 in range(n):
                     column[z2] = weight[z1 * n + z2]
-                _transposed_parts_probabilities(
-                    column,
-                    labels,
-                    fids,
-                    error_of,
-                    capable,
-                    stay,
-                    move,
-                    fidelity,
-                    stationary,
-                    scratch,
-                    out,
-                    moved,
-                    started,
-                    ended,
-                    kept,
-                    moved_error,
-                    moved_faithful,
+                _transposed_sum_probabilities(
+                    column, labels, fids, error_of, capable, stay, move, fidelity, stationary, per_label, out
                 )
                 for y2 in range(n):
                     stage[z1, y2] = out[y2]
-            changes = 0.0
-            stays_background = 0.0
-            run_starts = 0.0
-            run_ends = 0.0
-            keep_faithful = 0.0
-            keep_error = 0.0
-            enter_error = 0.0
-            enter_faithful = 0.0
-            for y2 in range(n):
-                for z1 in range(n):
-                    column[z1] = stage[z1, y2]
-                _transposed_parts_probabilities(
-                    column,
-                    labels,
-                    fids,
-                    error_of,
-                    capable,
-                    stay,
-                    move,
-                    fidelity,
-                    stationary,
-                    scratch,
-                    out,
-                    moved,
-                    started,
-                    ended,
-                    kept,
-                    moved_error,
-                    moved_faithful,
-                )
-                for y1 in range(n):
-                    alpha = forward[edge, y1 * n + y2]
-                    new_backward[y1 * n + y2] = out[y1]
-                    changes += alpha * moved[y1]
-                    if labels[y1] == background:  # BACKGROUND is never anchored: its total is moved + stayed
-                        stays_background += alpha * (out[y1] - moved[y1])
-                    enter_error += alpha * moved_error[y1]
-                    enter_faithful += alpha * moved_faithful[y1]
-                    run_starts += alpha * started[y1]
-                    run_ends += alpha * ended[y1]
-                    if fids[y1] == 0:
-                        keep_faithful += alpha * kept[y1]
-                    else:
-                        keep_error += alpha * kept[y1]
-            # Track 2's parts: contract track 1 first, stage[y1, z2] = sum_z1 T(y1 -> z1) w(z1, z2).
-            for z2 in range(n):
-                for z1 in range(n):
-                    column[z1] = weight[z1 * n + z2]
-                _transposed_parts_probabilities(
-                    column,
-                    labels,
-                    fids,
-                    error_of,
-                    capable,
-                    stay,
-                    move,
-                    fidelity,
-                    stationary,
-                    scratch,
-                    out,
-                    moved,
-                    started,
-                    ended,
-                    kept,
-                    moved_error,
-                    moved_faithful,
-                )
-                for y1 in range(n):
-                    stage[y1, z2] = out[y1]
-            for y1 in range(n):
-                for z2 in range(n):
-                    column[z2] = stage[y1, z2]
-                _transposed_parts_probabilities(
-                    column,
-                    labels,
-                    fids,
-                    error_of,
-                    capable,
-                    stay,
-                    move,
-                    fidelity,
-                    stationary,
-                    scratch,
-                    out,
-                    moved,
-                    started,
-                    ended,
-                    kept,
-                    moved_error,
-                    moved_faithful,
-                )
+            if need_stats:
+                changes = 0.0
+                stays_background = 0.0
+                run_starts = 0.0
+                run_ends = 0.0
+                keep_faithful = 0.0
+                keep_error = 0.0
+                enter_error = 0.0
+                enter_faithful = 0.0
                 for y2 in range(n):
-                    alpha = forward[edge, y1 * n + y2]
-                    changes += alpha * moved[y2]
-                    if labels[y2] == background:
-                        stays_background += alpha * (out[y2] - moved[y2])
-                    enter_error += alpha * moved_error[y2]
-                    enter_faithful += alpha * moved_faithful[y2]
-                    run_starts += alpha * started[y2]
-                    run_ends += alpha * ended[y2]
-                    if fids[y2] == 0:
-                        keep_faithful += alpha * kept[y2]
-                    else:
-                        keep_error += alpha * kept[y2]
-            norm = 0.0
-            for p in range(n_pairs):
-                norm += forward[edge, p] * new_backward[p]
-            label_changes[sample, edge] = changes / norm
-            background_stays[sample, edge] = stays_background / norm
-            starts[sample, edge] = run_starts / norm
-            ends[sample, edge] = run_ends / norm
-            kept_faithful[sample, edge] = keep_faithful / norm
-            kept_error[sample, edge] = keep_error / norm
-            into_error[sample] += enter_error / norm
-            into_faithful[sample] += enter_faithful / norm
+                    for z1 in range(n):
+                        column[z1] = stage[z1, y2]
+                    _transposed_parts_probabilities(
+                        column,
+                        labels,
+                        fids,
+                        error_of,
+                        capable,
+                        stay,
+                        move,
+                        fidelity,
+                        stationary,
+                        scratch,
+                        out,
+                        moved,
+                        started,
+                        ended,
+                        kept,
+                        moved_error,
+                        moved_faithful,
+                    )
+                    for y1 in range(n):
+                        alpha = forward[edge, y1 * n + y2]
+                        new_backward[y1 * n + y2] = out[y1]
+                        changes += alpha * moved[y1]
+                        if labels[y1] == background:  # BACKGROUND is never anchored: its total is moved + stayed
+                            stays_background += alpha * (out[y1] - moved[y1])
+                        enter_error += alpha * moved_error[y1]
+                        enter_faithful += alpha * moved_faithful[y1]
+                        run_starts += alpha * started[y1]
+                        run_ends += alpha * ended[y1]
+                        if fids[y1] == 0:
+                            keep_faithful += alpha * kept[y1]
+                        else:
+                            keep_error += alpha * kept[y1]
+                # Track 2's parts: contract track 1 first, stage[y1, z2] = sum_z1 T(y1 -> z1) w(z1, z2).
+                for z2 in range(n):
+                    for z1 in range(n):
+                        column[z1] = weight[z1 * n + z2]
+                    _transposed_sum_probabilities(
+                        column, labels, fids, error_of, capable, stay, move, fidelity, stationary, per_label, out
+                    )
+                    for y1 in range(n):
+                        stage[y1, z2] = out[y1]
+                for y1 in range(n):
+                    for z2 in range(n):
+                        column[z2] = stage[y1, z2]
+                    _transposed_parts_probabilities(
+                        column,
+                        labels,
+                        fids,
+                        error_of,
+                        capable,
+                        stay,
+                        move,
+                        fidelity,
+                        stationary,
+                        scratch,
+                        out,
+                        moved,
+                        started,
+                        ended,
+                        kept,
+                        moved_error,
+                        moved_faithful,
+                    )
+                    for y2 in range(n):
+                        alpha = forward[edge, y1 * n + y2]
+                        changes += alpha * moved[y2]
+                        if labels[y2] == background:
+                            stays_background += alpha * (out[y2] - moved[y2])
+                        enter_error += alpha * moved_error[y2]
+                        enter_faithful += alpha * moved_faithful[y2]
+                        run_starts += alpha * started[y2]
+                        run_ends += alpha * ended[y2]
+                        if fids[y2] == 0:
+                            keep_faithful += alpha * kept[y2]
+                        else:
+                            keep_error += alpha * kept[y2]
+                norm = 0.0
+                for p in range(n_pairs):
+                    norm += forward[edge, p] * new_backward[p]
+                if norm > 0.0:
+                    label_changes[sample, edge] = changes / norm
+                    background_stays[sample, edge] = stays_background / norm
+                    starts[sample, edge] = run_starts / norm
+                    ends[sample, edge] = run_ends / norm
+                    kept_faithful[sample, edge] = keep_faithful / norm
+                    kept_error[sample, edge] = keep_error / norm
+                    into_error[sample] += enter_error / norm
+                    into_faithful[sample] += enter_faithful / norm
+            else:
+                for y2 in range(n):
+                    for z1 in range(n):
+                        column[z1] = stage[z1, y2]
+                    _transposed_sum_probabilities(
+                        column, labels, fids, error_of, capable, stay, move, fidelity, stationary, per_label, out
+                    )
+                    for y1 in range(n):
+                        new_backward[y1 * n + y2] = out[y1]
             scale = np.sum(new_backward)
-            for p in range(n_pairs):
-                backward[p] = new_backward[p] / scale
+            if scale > 0.0:
+                for p in range(n_pairs):
+                    backward[p] = new_backward[p] / scale
+            else:
+                for p in range(n_pairs):
+                    backward[p] = 0.0
     return (
         label_changes,
         starts,
@@ -1219,6 +1023,7 @@ def chain_statistics(
     label_masses: bool = False,
     bin_likelihood: bool = False,
     stays: bool = False,
+    need_stats: bool = True,
 ):
     """(label changes float64[N, B - 1], error-run starts [N, B - 1], ends [N, B - 1], kept faithful [N, B - 1], kept
     error [N, B - 1], moves into an anchored error state [N] and faithful state [N], first-bin anchored tracks in error [N] and faithful [N],
@@ -1230,7 +1035,8 @@ def chain_statistics(
     calibration's material units, ADVICE2 11.2). ``transition`` float64[B - 1, 2, S]: per edge the stay and
     move-into probabilities of every label (painting.transitions.track_transition); ``fidelity_edges`` float64[B - 1,
     2, 2] the panel-error chain's transition per edge (fidelity_table) and ``share`` its stationary error share. With stays=True the last output
-    is the expected tracks staying on BACKGROUND per edge [N, B - 1] (the reset rate's M-step)."""
+    is the expected tracks staying on BACKGROUND per edge [N, B - 1] (the reset rate's M-step). With need_stats=False
+    only log-likelihoods and requested posteriors are computed (skips Track 2 backward contractions)."""
     capable = np.ascontiguousarray(capable, dtype=np.int64)
     result = _chain_kernel(
         np.ascontiguousarray(emissions),
@@ -1239,7 +1045,7 @@ def chain_statistics(
         tracks.error_of,
         capable,
         initial_log(tracks, capable, share, destination),
-        np.ascontiguousarray(transition, dtype=np.float64),
+        np.require(transition, dtype=np.float64, requirements=("C", "W")),
         np.require(fidelity_edges, dtype=np.float64, requirements=("C", "W")),
         float(share),
         np.ascontiguousarray(eligible, dtype=np.bool_),
@@ -1247,6 +1053,7 @@ def chain_statistics(
         bool(emission_masses),
         bool(label_masses),
         bool(bin_likelihood),
+        bool(need_stats),
     )
     out = result[:12] if bin_likelihood else result[:11]
     return out + (result[12],) if stays else out
@@ -1546,14 +1353,54 @@ def fidelity_objective(share: float, rate: float, counts, edge_bp: np.ndarray) -
     )
 
 
+def _fidelity_neg_value_and_grad(
+    x: np.ndarray,
+    counts: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float],
+    edge_bp: np.ndarray,
+) -> tuple[float, np.ndarray]:
+    """Negative ``fidelity_objective`` and its exact analytic gradient in ``(log share, log rate)``."""
+    s, kf, e, ke, ie, if_ = counts
+    share = math.exp(float(x[0]))
+    rate = math.exp(float(x[1]))
+    rd = rate * edge_bp
+    raw_z = -np.expm1(-rd)
+    unfloored = raw_z > MINIMUM_SWITCH_PROBABILITY
+    z = np.where(unfloored, raw_z, MINIMUM_SWITCH_PROBABILITY)
+    a = share * z
+    one_m_s = 1.0 - share
+    b = one_m_s * z
+    val = float(
+        np.sum(s * np.log(a) + kf * np.log1p(-a) + e * np.log(b) + ke * np.log1p(-b))
+        + ie * math.log(share)
+        + if_ * math.log1p(-share)
+    )
+    s_over_1ms = share / one_m_s
+    g_log_share = float(
+        np.sum(s - kf * (a / (1.0 - a)) - e * s_over_1ms + ke * (a / (1.0 - b)))
+        + ie
+        - if_ * s_over_1ms
+    )
+    dz_dlogr = np.where(unfloored, rd * np.exp(-rd), 0.0)
+    g_log_rate = float(
+        np.sum(((s + e) / z - kf * (share / (1.0 - a)) - ke * (one_m_s / (1.0 - b))) * dz_dlogr)
+    )
+    return -val, np.array([-g_log_share, -g_log_rate], dtype=np.float64)
+
+
 def fidelity_update(counts, edge_bp: np.ndarray, previous: tuple[float, float]) -> tuple[float, float]:
     """(share, rate) in SHARE_BOUNDS x ERROR_RATE_BOUNDS maximising fidelity_objective: bounded quasi-Newton (L-BFGS-B)
-    in (log share, log rate) from the previous values, from FIDELITY_RATE_STARTS log-spaced rates across the bounds at
-    the previous share, and from the moment start (the error bins' share; the rate of the run ends per error bp); the
-    previous values are kept unless the best start improves on them."""
+    with exact analytic gradient in (log share, log rate) from the previous values, from FIDELITY_RATE_STARTS
+    log-spaced rates across the bounds at the previous share, and from the moment start (the error bins' share; the
+    rate of the run ends per error bp); the previous values are kept unless the best start improves on them."""
     from scipy.optimize import minimize
 
-    s, kf, e, ke, ie, if_ = counts
+    s = np.asarray(counts[0], dtype=np.float64)
+    kf = np.asarray(counts[1], dtype=np.float64)
+    e = np.asarray(counts[2], dtype=np.float64)
+    ke = np.asarray(counts[3], dtype=np.float64)
+    ie = float(counts[4])
+    if_ = float(counts[5])
+    counts_f64 = (s, kf, e, ke, ie, if_)
     edge_bp = np.asarray(edge_bp, dtype=np.float64)
     bounds = [
         (math.log(SHARE_BOUNDS[0]), math.log(SHARE_BOUNDS[1])),
@@ -1575,16 +1422,19 @@ def fidelity_update(counts, edge_bp: np.ndarray, previous: tuple[float, float]) 
         share0 = error_bins / (error_bins + faithful_bins)
         rate0 = float(np.sum(e)) / error_bp / max(1.0 - share0, 1e-12)
         starts.append((clip(math.log(share0), bounds[0]), clip(math.log(rate0), bounds[1])))
-    best = (fidelity_objective(*previous, counts, edge_bp), (previous[0], previous[1]))
+    best = (fidelity_objective(*previous, counts_f64, edge_bp), (previous[0], previous[1]))
     for x0 in starts:
         result = minimize(
-            lambda x: -fidelity_objective(math.exp(x[0]), math.exp(x[1]), counts, edge_bp),
-            np.asarray(x0),
+            _fidelity_neg_value_and_grad,
+            np.asarray(x0, dtype=np.float64),
+            args=(counts_f64, edge_bp),
             method="L-BFGS-B",
+            jac=True,
             bounds=bounds,
+            options={"ftol": 1e-15, "gtol": 1e-12},
         )
         candidate = (float(math.exp(result.x[0])), float(math.exp(result.x[1])))
-        value = fidelity_objective(*candidate, counts, edge_bp)
+        value = fidelity_objective(*candidate, counts_f64, edge_bp)
         if value > best[0]:
             best = (value, candidate)
     return best[1]
@@ -1796,8 +1646,8 @@ def label_paths(
             tracks.error_of,
             capable,
             initial_log(tracks, capable, model.share, model.destination),
-            np.ascontiguousarray(model.transition[::-1]),
-            np.ascontiguousarray(model.fidelity[::-1]),
+            np.require(model.transition[::-1], dtype=np.float64, requirements=("C", "W")),
+            np.require(model.fidelity[::-1], dtype=np.float64, requirements=("C", "W")),
             float(model.share),
             float(tie),
             True,
@@ -1852,17 +1702,12 @@ def decode_candidates(
 
 def release_posteriors(
     raw, model: ChainModel, capable, paths, other_paths, public_ids, local_keys, *, errors: bool = False, genotypes=None,
-    pairs: int = 0, held_out=None,
+    pairs: int = 0,
 ):
     """qF and qAF float64[N,B], the smaller faithful Viterbi-pair mass over both conventions; with ``errors`` also the
     label-error statistic (u [N, B], v [N, 2, B]) of the released convention's labels ``paths`` (label_errors), from
     the same forward-backward pass; with ``pairs`` > 0 also the ``pairs`` largest faithful unordered pair masses
-    (top_pair_masses: states, masses), before the genotype laws. ``held_out``: None, or (named, tau, emission log
-    floor, complete, (alt rows, mixed genotype likelihoods, tempering weights, candidate cells, bin starts, stops)):
-    the leave-one-site-out carriers of every sample and selected site from the emission-label masses
-    (painting.held_out.held_out_gl_carriers) returned last."""
-    if held_out is not None and genotypes is None:
-        raise ValueError("held-out carriers on the genotype-likelihood route read the emission-label masses")
+    (top_pair_masses: states, masses), before the genotype laws."""
     tracks = track_states(capable)
     emissions = structured_emissions(raw, tracks)
     *_, masses = chain_statistics(
@@ -1876,6 +1721,7 @@ def release_posteriors(
         model.destination,
         want_masses=True,
         label_masses=bool(errors), emission_masses=genotypes is not None,
+        need_stats=False,
     )
     del emissions
     width = len(capable) * len(capable)
@@ -1903,10 +1749,4 @@ def release_posteriors(
         # The redraw law's dosages from the emission-label pair masses.
         emitted = masses[:, (1 + int(errors)) * width:]
         out += (dosage_laws(emitted, *genotypes),)
-        if held_out is not None:
-            from .held_out import held_out_gl_carriers
-
-            named, tau, log_floor, _, (alt, mixed, weight, candidate, starts, stops) = held_out
-            out += (held_out_gl_carriers(emitted, alt, mixed, weight, candidate, np.ones(raw.shape[0], dtype=np.bool_),
-                                         starts, stops, named, tau, log_floor),)
     return out

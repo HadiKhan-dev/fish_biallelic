@@ -77,9 +77,14 @@ _OVERLOADS["posterior_intervals"] += tuple(
 
 
 def map_bins(positions, components, bin_bp):
-    """Map bin edges (bp, float64): every bin_bp from the first site, split at component (segment) edges."""
+    """Map bin edges (bp, float64): equal-width bins spanning [lo, hi] (reversal-symmetric), split at component edges."""
+    if len(positions) == 0:
+        return np.zeros(1, dtype=np.float64)
     lo, hi = float(positions[0]), float(positions[-1])
-    bins = np.r_[np.arange(lo, hi, float(bin_bp)), hi]
+    if hi <= lo:
+        return np.array([lo], dtype=np.float64)
+    n_bins = max(1, int(math.ceil((hi - lo) / float(bin_bp))))
+    bins = np.linspace(lo, hi, n_bins + 1, dtype=np.float64)
     changes = np.flatnonzero(components[1:] != components[:-1])
     return np.unique(np.r_[bins, positions[changes], positions[changes + 1]])
 
@@ -89,7 +94,7 @@ def genetic_coordinates(positions, chromosome_map):
 
     The knots keep every map knot between the first and last site (hotspots between SNPs included).
     """
-    if not chromosome_map.has_map:
+    if not chromosome_map.has_map or len(positions) == 0:
         return None, None, None
     genetic = chromosome_map.cumulative_morgans(positions)
     knots = np.unique(np.r_[positions[0], chromosome_map.positions_bp, positions[-1]])

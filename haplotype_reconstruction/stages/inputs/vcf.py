@@ -27,6 +27,8 @@ from . import vcf_alleles
 _BASES = frozenset("ACGTacgt")
 _WINDOWS_PER_WORKER = 4
 _MINIMUM_WINDOW_BP = 100_000
+_INITIAL_CHUNK_SITES = 256
+_MAX_CHUNK_SITES = 4096
 
 
 @dataclass(frozen=True)
@@ -79,7 +81,7 @@ def _decode_window(
     path: str | Path, contig: str, start: int, stop: int | None, samples: Sequence[str] | None, with_payload: bool
 ):
     """One pass over the records starting in [start, stop): admit biallelic SNPs, decode and check their AD, then
-    drop every member of each duplicate-position run. Returns (positions, counts int32[N, L, 2], metadata or None,
+    drop every member of each duplicate-position run. Returns (positions, site-major int32 chunks, metadata or None,
     not_snp, multiallelic, duplicated). Malformed AD raises even at duplicate positions, before filtering."""
     reader = VCF(str(path), lazy=True) if samples is None else VCF(str(path), samples=list(samples), lazy=True)
     try:
@@ -89,12 +91,17 @@ def _decode_window(
         else:
             region = f"{contig}:{start}-{stop - 1}"
         admitted = array("q")
-        rows: list[np.ndarray | None] = []
+        chunks: list[np.ndarray] = []
+        chunk_cap = _INITIAL_CHUNK_SITES
+        buf: np.ndarray | None = None
+        filled = 0
+        usable_raw = bytearray()
         refs: list[str] = []
         alts: list[str] = []
-        fallback: list[np.ndarray | None] = []
+        fallback: dict[int, np.ndarray] = {}
         not_snp = multiallelic = 0
         previous = 0
+        raw_index = 0
         for record in reader(region):
             position = record.POS
             if position < start or (stop is not None and position >= stop):
@@ -117,19 +124,34 @@ def _decode_window(
                     f"{path}: {contig}:{position}: AD must hold REF and ALT depths "
                     f"for every sample (found shape {ad.shape})"
                 )
+            if buf is None or filled == chunk_cap:
+                if buf is not None:
+                    chunks.append(buf)
+                    chunk_cap = min(_MAX_CHUNK_SITES, chunk_cap * 2)
+                buf = np.empty((chunk_cap, n_samples, 2), dtype=np.int32)
+                filled = 0
             admitted.append(position)
-            # Copies: cyvcf2 may reuse a record's FORMAT buffers once the iterator advances.
-            rows.append(None if ad is None else np.maximum(ad, 0).astype(np.int32, copy=False))
+            # Sequential site-major write into chunk buffer; copies out of cyvcf2's reused FORMAT buffer.
+            if ad is None:
+                buf[filled].fill(0)
+                usable_raw.append(0)
+            else:
+                if ad.dtype == np.int32:
+                    np.maximum(ad, 0, out=buf[filled])
+                else:
+                    buf[filled] = np.maximum(ad, 0).astype(np.int32, copy=False)
+                usable_raw.append(1)
+            filled += 1
             if with_payload:
                 refs.append(record.REF)
                 alts.append(record.ALT[0])
-                fallback.append(
-                    vcf_alleles.fallback_gt_types(record.genotypes)
-                    if ad is None and "GT" in record.FORMAT
-                    else None
-                )
+                if ad is None and "GT" in record.FORMAT:
+                    fallback[raw_index] = vcf_alleles.fallback_gt_types(record.genotypes)
+            raw_index += 1
     finally:
         reader.close()
+    if buf is not None and filled:
+        chunks.append(buf[:filled].copy() if filled * 2 < chunk_cap else buf[:filled])
     positions = np.asarray(admitted, np.int64)
     # Equal positions always belong to the same physical window. Drop every member of each
     # duplicate run, including the first copy, so no duplicate position enters the source axis.
@@ -138,23 +160,36 @@ def _decode_window(
     keep[1:] &= ~repeated
     keep[:-1] &= ~repeated
     duplicated = int(len(positions) - np.count_nonzero(keep))
-    kept = np.flatnonzero(keep)
-    counts = np.zeros((n_samples, len(kept), 2), np.int32)
-    for column, index in enumerate(kept):
-        ad = rows[index]
-        if ad is not None:
-            counts[:, column, :] = ad
+    if duplicated:
+        kept_chunks: list[np.ndarray] = []
+        base = 0
+        for chunk in chunks:
+            m = len(chunk)
+            local = keep[base : base + m]
+            base += m
+            if local.all():
+                kept_chunks.append(chunk)
+            elif local.any():
+                n_kept = int(np.count_nonzero(local))
+                chunk[:n_kept] = chunk[local]
+                kept_chunks.append(chunk[:n_kept])
+        chunks = kept_chunks
     metadata = None
     if with_payload:
+        kept = np.flatnonzero(keep)
         ref = np.asarray([refs[i] for i in kept], dtype="<U1")
         alt = np.asarray([alts[i] for i in kept], dtype="<U1")
-        usable = np.asarray([rows[i] is not None for i in kept], dtype=bool)
-        gt_types = np.full((n_samples, len(kept)), 2, dtype=np.int8)
-        for column, index in enumerate(kept):
-            if rows[index] is None and fallback[index] is not None:
-                gt_types[:, column] = fallback[index]
-        metadata = (ref, alt, usable, gt_types)
-    return positions[keep], counts, metadata, not_snp, multiallelic, duplicated
+        usable = np.frombuffer(usable_raw, dtype=np.bool_)[keep].copy()
+        gt_entries: list[tuple[int, np.ndarray]] = []
+        if fallback:
+            for column, index in enumerate(kept):
+                idx = int(index)
+                if not usable_raw[idx]:
+                    fb = fallback.get(idx)
+                    if fb is not None:
+                        gt_entries.append((column, fb))
+        metadata = (ref, alt, usable, gt_entries)
+    return positions[keep], chunks, metadata, not_snp, multiallelic, duplicated
 
 
 def _windows(length: int | None, workers: int) -> list[tuple[int, int | None]]:
@@ -172,9 +207,16 @@ def _windows(length: int | None, workers: int) -> list[tuple[int, int | None]]:
 
 
 def _read(
-    path: str | Path, contig: str, workers: int, samples: Sequence[str] | None, *, with_payload: bool
+    path: str | Path,
+    contig: str,
+    workers: int,
+    samples: Sequence[str] | None,
+    *,
+    with_payload: bool,
+    sample_order: np.ndarray | None = None,
+    canonical_ids: tuple[str, ...] | None = None,
 ) -> ContigReads | tuple[ContigReads, ContigPayload]:
-    """Decode admitted SNPs in header sample order, without changing the source."""
+    """Decode admitted SNPs directly into one final sample-major buffer, optionally in canonical sample order."""
     header = inspect(path)
     if contig not in header.contigs:
         raise InputError(f"{path}: contig {contig!r} is not in the header")
@@ -192,34 +234,54 @@ def _read(
     ]
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(lambda task: _decode_window(*task), tasks))
-    positions = np.concatenate([result[0] for result in results])
-    counts = np.concatenate([result[1] for result in results], axis=1) if len(results) > 1 else results[0][1]
-    if with_payload:
-        ref = np.concatenate([result[2][0] for result in results])
-        alt = np.concatenate([result[2][1] for result in results])
-        usable = np.concatenate([result[2][2] for result in results])
-        gt_types = (
-            np.concatenate([result[2][3] for result in results], axis=1) if len(results) > 1 else results[0][2][3]
-        )
+    positions = np.concatenate([result[0] for result in results]) if len(results) > 1 else results[0][0]
+    total_sites = len(positions)
+    out_sample_ids = sample_ids if canonical_ids is None else canonical_ids
+    n_samples = len(out_sample_ids)
+    counts = np.empty((n_samples, total_sites, 2), dtype=np.int32)
+    col_offset = 0
+    for result in results:
+        win_chunks = result[1]
+        for ci in range(len(win_chunks)):
+            blk = win_chunks[ci]
+            win_chunks[ci] = None  # release each site-major chunk immediately after transposing
+            m = len(blk)
+            if m:
+                if sample_order is None:
+                    counts[:, col_offset : col_offset + m, :] = np.transpose(blk, (1, 0, 2))
+                else:
+                    counts[:, col_offset : col_offset + m, :] = np.transpose(blk[:, sample_order, :], (1, 0, 2))
+                col_offset += m
     dropped = {
         DROPPED_NOT_SNP: sum(r[3] for r in results),
         DROPPED_MULTIALLELIC: sum(r[4] for r in results),
         DROPPED_DUPLICATE_POSITION: sum(r[5] for r in results),
     }
-    reads = ContigReads(contig, sample_ids, positions, counts, dropped)
+    reads = ContigReads(contig, out_sample_ids, positions, counts, dropped)
     if not with_payload:
         return reads
+    ref = np.concatenate([result[2][0] for result in results]) if len(results) > 1 else results[0][2][0]
+    alt = np.concatenate([result[2][1] for result in results]) if len(results) > 1 else results[0][2][1]
+    usable = np.concatenate([result[2][2] for result in results]) if len(results) > 1 else results[0][2][2]
     usable.flags.writeable = False
-    gt_types.flags.writeable = False
+    gt_types: np.ndarray | None = None
+    if not usable.all():
+        gt_types = np.full((n_samples, total_sites), 2, dtype=np.int8)
+        col_offset = 0
+        for result in results:
+            for local_col, fb in result[2][3]:
+                gt_types[:, col_offset + local_col] = fb if sample_order is None else fb[sample_order]
+            col_offset += len(result[0])
+        gt_types.flags.writeable = False
     payload = ContigPayload(
         contig,
-        sample_ids,
+        out_sample_ids,
         reads.positions,
         tuple(ref.tolist()),
         tuple(alt.tolist()),
         reads.counts,
         usable,
-        gt_types if not usable.all() else None,
+        gt_types,
         header.lengths.get(contig),
         dropped,
     )
@@ -297,13 +359,49 @@ class VcfSource:
         """Source descriptor independent of path, timestamp and header sample permutation."""
         return json_digest(dict(kind=self.kind, contigs=self._contigs, sample_ids=sorted(self.header.sample_ids)))
 
-    def reads(self, contig: str, team: int | None = None) -> ContigReads:
+    def reads(
+        self,
+        contig: str,
+        team: int | None = None,
+        *,
+        sample_order: np.ndarray | None = None,
+        sample_ids: tuple[str, ...] | None = None,
+    ) -> ContigReads:
         """Read this contig's observations without retaining identity scratch."""
-        return read_contig(self.path, contig, self.workers if team is None else team)
+        return cast(
+            ContigReads,
+            _read(
+                self.path,
+                contig,
+                self.workers if team is None else team,
+                None,
+                with_payload=False,
+                sample_order=sample_order,
+                canonical_ids=sample_ids,
+            ),
+        )
 
-    def read_with_payload(self, contig: str, team: int | None = None) -> tuple[ContigReads, ContigPayload]:
+    def read_with_payload(
+        self,
+        contig: str,
+        team: int | None = None,
+        *,
+        sample_order: np.ndarray | None = None,
+        sample_ids: tuple[str, ...] | None = None,
+    ) -> tuple[ContigReads, ContigPayload]:
         """Read both products together; no checkpoint binding or cache side effect."""
-        return read_with_payload(self.path, contig, self.workers if team is None else team)
+        return cast(
+            tuple[ContigReads, ContigPayload],
+            _read(
+                self.path,
+                contig,
+                self.workers if team is None else team,
+                None,
+                with_payload=True,
+                sample_order=sample_order,
+                canonical_ids=sample_ids,
+            ),
+        )
 
     def payload_identity(self, contig: str) -> str:
         """Digest freshly decoded consumed fields in this source's sample order."""

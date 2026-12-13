@@ -18,7 +18,7 @@ from haplotype_reconstruction.science.evidence.read_model.emission import (
 
 pytestmark = pytest.mark.method_unit("ec16")
 
-# Sums of at most a few hundred logs of order 1: 1e-11 relative is far above rounding and far below any likelihood
+# Sums of at most a few hundred logs of order 1: 1e-9 relative is far above rounding and far below any likelihood
 # difference that changes a fit.
 RTOL = 1e-9
 
@@ -70,7 +70,10 @@ def test_complementing_reads_swaps_the_homozygotes_and_reflects_the_heterozygote
         for alt in range(depth + 1):
             p = np.array(cell_probabilities(hom, het, alt, depth - alt, depth))
             r = np.array(cell_probabilities(hom, het_reflected, depth - alt, alt, depth))
-            assert_allclose(p, r[::-1], rtol=1e-9, atol=1e-300)
+            # Check both linear and log-space symmetry well above float ULP drift and well below meaningful GL scales
+            # (log-space verifies strictly positive tail probabilities down to ~1e-43 without sub-1e-10 atol pins).
+            assert_allclose(p, r[::-1], rtol=1e-9, atol=1e-10)
+            assert_allclose(np.log(p), np.log(r[::-1]), rtol=1e-9, atol=1e-10)
 
 
 def _reference_objective(local, het_inverse, counts, depth, alt, mean, variance):
@@ -113,7 +116,8 @@ def test_sample_objective_value_and_gradient(rng, het_inverse, with_prior):
     variance = np.array([0.5, 0.2]) if with_prior else np.zeros(2)
     value, gradient = sample_objective(local, het_inverse, counts, depth, alt, mean, variance)
     expected = _reference_objective(local, het_inverse, counts, depth, alt, mean, variance)
-    assert_allclose(value, expected, rtol=1e-10)
+    # Tolerance above float ULP/FMA/SIMD drift, well below objective scale.
+    assert_allclose(value, expected, rtol=RTOL, atol=1e-10)
     # gradient against central differences (step 1e-6 in each coordinate; log kappa = -log(c))
     step = 1e-6
     for j in range(4):

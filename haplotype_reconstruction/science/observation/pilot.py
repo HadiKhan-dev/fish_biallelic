@@ -30,9 +30,10 @@ import numpy as np
 from numba import prange, types
 
 from ...core.kernels import kernel
-from ..discovery.api import bin_layout, edge_penalties, hmm_bin_layout
+from ..discovery.api import edge_penalties, hmm_bin_layout
 from ..shared.emissions import pair_code, predictive_likelihood
 from ..shared.parameters import PATH_DIVISOR
+from ..shared.symmetry import symmetric_site_cap_split
 
 __all__ = ["pilot_block_indices", "decode_units"]
 
@@ -143,7 +144,9 @@ def _decode(
                 emission[st, b_idx] = total
         # Exact O(B K^2) H4 1+2-homologue Viterbi recurrence (exact for any sign of unknown_entry).
         # Transition cost from s' to s across edge b_idx - 1 (c1 = switch_penalties[b_idx - 1], c2 = 2 * c1):
-        #   d_edit(s', s) * c1 + unknown_entry * max(0, u(s) - u(s')).
+        #   d_edit(s', s) * c1 + unknown_entry * max(0, u(s) - u(s')),
+        # clamped non-negative when u(s) > u(s') (B-280: prevents known <-> unknown oscillation arbitrage
+        # when unknown_entry < 0 and c1 is small, matching fixed_k/assign.py and shared/calibration.py).
         # Tie-breaking: staying wins ties (score[st] >= enter); among switches, earliest source index wins.
         score = np.empty(n_states, dtype=np.float64)
         new_score = np.empty(n_states, dtype=np.float64)
@@ -229,15 +232,24 @@ def _decode(
                     back[b_idx, st] = enter_src
                     new_score[st] = enter + emission[st, b_idx]
             # Update (r, U) (u = 1)
+            c1_ku = c1 + unknown_entry
+            if c1_ku < 0.0:
+                c1_ku = 0.0
+            c2_ku = c2 + unknown_entry
+            if c2_ku < 0.0:
+                c2_ku = 0.0
+            c2_2u = c2 + 2.0 * unknown_entry
+            if c2_2u < 0.0:
+                c2_2u = 0.0
             b12 = best1
             b12_src = best1_src
             if b12_src < 0 or best2 > b12:
                 b12 = best2
                 b12_src = best2_src
-            v_d2_u1 = best0 - c2 - unknown_entry
+            v_d2_u1 = best0 - c2_ku
             for r in range(k_founders):
                 st = n_pairs + r
-                enter = best_wk[r] - c1 - unknown_entry
+                enter = best_wk[r] - c1_ku
                 enter_src = best_wk_src[r]
                 v_b12 = b12 - c1
                 if v_b12 > enter or (v_b12 == enter and b12_src < enter_src):
@@ -253,9 +265,9 @@ def _decode(
                     back[b_idx, st] = enter_src
                     new_score[st] = enter + emission[st, b_idx]
             # Update (U, U) (u = 2)
-            enter = best1 - c1 - unknown_entry
+            enter = best1 - c1_ku
             enter_src = best1_src
-            v2 = best0 - c2 - 2.0 * unknown_entry
+            v2 = best0 - c2_2u
             if best0_src >= 0 and (enter_src < 0 or v2 > enter or (v2 == enter and best0_src < enter_src)):
                 enter = v2
                 enter_src = best0_src
@@ -350,8 +362,12 @@ def decode_units(
     else:
         if snps_per_bin is None or switch_penalty is None:
             raise ValueError("snps_per_bin and switch_penalty are required when intervals is omitted")
-        width, n_bins = bin_layout(n_sites, int(snps_per_bin))
-        edges = np.minimum(np.arange(n_bins + 1, dtype=np.int64) * width, n_sites)
+        bins = symmetric_site_cap_split(0, n_sites, int(snps_per_bin))
+        n_bins = len(bins)
+        edges = np.empty(n_bins + 1, dtype=np.int64)
+        edges[0] = 0
+        for idx, (_lo, hi) in enumerate(bins):
+            edges[idx + 1] = hi
         penalties = np.full(max(0, n_bins - 1), float(switch_penalty), dtype=np.float64)
     rows = np.full((latent.shape[0] + 1, n_sites), -1, dtype=np.int8)
     rows[:-1] = latent

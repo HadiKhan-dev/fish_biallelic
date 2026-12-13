@@ -16,6 +16,7 @@ from .read_factor import (
     donor_ratio,
     own_count_ratios,
     pair_representatives,
+    unordered_pair_representatives,
 )
 
 _F1 = types.float64[::1]
@@ -99,20 +100,9 @@ def _site_factors(class_lik, law, seen, alt, gl, cohort, epsilon, codes, first, 
             _untempered_ratios(kappa, g0, g1, g2, background, epsilon, w00, w01, w10, w11, out[s, t, row], allele_misread)
 
 
-@kernel(overloads=((_F4, _F2, _I1, _I1, _F4),), cache=True, parallel=True, nogil=True)
-def _temper(raw, weight, starts, stops, out):
-    samples, _, rows, width = raw.shape
-    bins = len(starts)
-    for item in prange(samples * bins):
-        s, b = item // bins, item % bins
-        for t in range(starts[b], stops[b]):
-            w = weight[s, b if weight.shape[1] == bins else t]
-            if w == 1.0:
-                out[s, t] = raw[s, t]
-            else:
-                for r in range(rows):
-                    for c in range(width):
-                        out[s, t, r, c] = raw[s, t, r, c] ** w
+# Maximum bin length cached in a thread-local per-bin tempered factor buffer inside _compile_bins
+# (1024 * 17 * 6 * 8 ~= 835 KB/thread, eliminating the ~7.8 GB full-contig tempered tape copy).
+_BIN_TEMPER_MAX_SITES = 1024
 
 
 # Callers may pass a strided input row and scratch matrix (views into larger work arrays).
@@ -205,9 +195,10 @@ def apply_bin(matrix, s, p, b, swap, perm, v, out, work, backward):
             out[i] = target[perm[i]]
 
 
-@kernel(overloads=((TAPE, _I2, _F4, _F3),), cache=True, parallel=True, nogil=True)
-def _untempered_rows(tape, representative, rows, logs):
+@kernel(overloads=((TAPE, _I2, _B2, _I1, _F4, _F3),), cache=True, parallel=True, nogil=True)
+def _untempered_rows(tape, representative, swapped, swap_perm, rows, logs):
     """Apply each untempered adjoint to one in parallel over sample and bin chunks for the D5P carry."""
+    bypass = tape[8]
     samples, pairs, bins, width = rows.shape
     chunks = (bins + MATRIX_CHUNK_BINS - 1) // MATRIX_CHUNK_BINS
     exponents = np.ones(bins)
@@ -217,11 +208,20 @@ def _untempered_rows(tape, representative, rows, logs):
         work = np.empty((3, width))
         for b in range(chunk * MATRIX_CHUNK_BINS, min(bins, (chunk + 1) * MATRIX_CHUNK_BINS)):
             for p in range(pairs):
+                if bypass[s]:
+                    rows[s, p, b] = 0.0
+                    rows[s, p, b, 0] = 1.0
+                    logs[s, p, b] = 0.0
+                    continue
                 r = representative[p, b] if representative.size else p
                 if r == p:
                     logs[s, p, b] = _walk(tape, s, p, b, boundary, rows[s, p, b], work, np.bool_(True), exponents)
                 else:
-                    rows[s, p, b] = rows[s, r, b]
+                    if swapped[p, b]:
+                        for c in range(width):
+                            rows[s, p, b, c] = rows[s, r, b, swap_perm[c]]
+                    else:
+                        rows[s, p, b] = rows[s, r, b]
                     logs[s, p, b] = logs[s, r, b]
 
 
@@ -249,31 +249,75 @@ def carry_correction(matrix, weight, initial, rows, logs, scale):
                     law[c] = moved[c] / tempered
 
 
-@kernel(overloads=((TAPE, _F2, _I2, _M5, _F3),),
+@kernel(overloads=((TAPE, _F2, _I2, _B2, _I1, _M5, _F3),),
         cache=True, parallel=True, nogil=True)
-def _compile_bins(tape, exponent, representative, matrices, scales):
-    """Multiply the basis rows together, sharing each site's factors and transition coefficients."""
+def _compile_bins(tape, exponent, representative, swapped, swap_perm, matrices, scales):
+    """Multiply the basis rows together, tempering on the fly per bin and sharing canonical {g1, g2} pairs."""
     starts, stops, first, second, codes, alt, transition, _, bypass, factors = tape
     samples, pairs, bins, width, _ = matrices.shape
     chunks = (bins + MATRIX_CHUNK_BINS - 1) // MATRIX_CHUNK_BINS
+    per_bin_exp = exponent.shape[1] == bins
     for task in prange(samples * chunks):
         s, chunk = task // chunks, task % chunks
+        b_start = chunk * MATRIX_CHUNK_BINS
+        b_stop = min(bins, (chunk + 1) * MATRIX_CHUNK_BINS)
+        max_len = 0
+        if codes.size and not bypass[s]:
+            for b in range(b_start, b_stop):
+                blen = stops[b] - starts[b]
+                if blen <= _BIN_TEMPER_MAX_SITES and blen > max_len:
+                    max_len = blen
+        bin_factors = np.empty((max_len, ALLELE_FACTOR_ROWS, width)) if max_len > 0 else np.empty((0, 0, 0))
         current = np.empty((width, width))
         moved = np.empty_like(current)
         weighted = np.empty(width)
         row_max = np.empty(width)
         row_gauge = np.empty(width)
-        for b in range(chunk * MATRIX_CHUNK_BINS, min(bins, (chunk + 1) * MATRIX_CHUNK_BINS)):
+        for b in range(b_start, b_stop):
+            b0 = starts[b]
+            b1 = stops[b]
+            blen = b1 - b0
+            use_cache = False
+            if max_len > 0 and 0 < blen <= _BIN_TEMPER_MAX_SITES and not bypass[s]:
+                need_pow = False
+                if per_bin_exp:
+                    w_bin = exponent[s, b]
+                    need_pow = w_bin != 1.0
+                else:
+                    w_bin = 1.0
+                    for t in range(b0, b1):
+                        if exponent[s, t] != 1.0:
+                            need_pow = True
+                            break
+                if need_pow:
+                    for offset in range(blen):
+                        t = b0 + offset
+                        w = w_bin if per_bin_exp else exponent[s, t]
+                        if w == 1.0:
+                            for row in range(ALLELE_FACTOR_ROWS):
+                                for c in range(width):
+                                    bin_factors[offset, row, c] = factors[s, t, row, c]
+                        else:
+                            for row in range(ALLELE_FACTOR_ROWS):
+                                for c in range(width):
+                                    bin_factors[offset, row, c] = factors[s, t, row, c] ** w
+                    use_cache = True
             for p in range(pairs):
-                r = representative[p, b] if representative.size else p
-                if r != p:
-                    matrices[s, p, b] = matrices[s, r, b]
-                    scales[s, p, b] = scales[s, r, b]
-                    continue
                 if bypass[s]:
                     matrices[s, p, b] = 0.0
                     matrices[s, p, b, 0, 0] = 1.0
                     scales[s, p, b] = 0.0
+                    continue
+                r = representative[p, b] if representative.size else p
+                if r != p:
+                    if swapped[p, b]:
+                        for i in range(width):
+                            pi = swap_perm[i]
+                            for j in range(width):
+                                matrices[s, p, b, i, j] = matrices[s, r, b, pi, swap_perm[j]]
+                    else:
+                        matrices[s, p, b] = matrices[s, r, b]
+                    scales[s, p, b] = scales[s, r, b]
                     continue
                 x, y = first[p], second[p]
                 repeated = x == y and x < len(alt) - 1
@@ -281,27 +325,32 @@ def _compile_bins(tape, exponent, representative, matrices, scales):
                 for c in range(width):
                     current[c, c] = 1.0
                 row_gauge[:] = 0.0
-                for t in range(starts[b], stops[b]):
-                    power = exponent[s, b if exponent.shape[1] == bins else t]
+                for t in range(b0, b1):
                     table = p
                     if codes.size:
                         code = codes[t, x]
                         table = ALLELE_FACTOR_ROWS - 1 if repeated and code == 2 else 4 * code + codes[t, y]
-                    factor = factors[s, t, table]
-                    for j in range(width):
-                        weighted[j] = factor[j] if power == 1.0 else factor[j] ** power
+                    if use_cache:
+                        offset = t - b0
+                        for j in range(width):
+                            weighted[j] = bin_factors[offset, table, j]
+                    else:
+                        power = exponent[s, b if per_bin_exp else t]
+                        factor = factors[s, t, table]
+                        for j in range(width):
+                            weighted[j] = factor[j] if power == 1.0 else factor[j] ** power
                     row_max[:] = 0.0
                     for j in range(width):
                         moved[j] = 0.0
                         for i in range(width):
                             coefficient = transition[t, s, i, j]
-                            for r in range(width):
-                                moved[j, r] += current[i, r] * coefficient
-                        for r in range(width):
-                            value = moved[j, r]
+                            for r_idx in range(width):
+                                moved[j, r_idx] += current[i, r_idx] * coefficient
+                        for r_idx in range(width):
+                            value = moved[j, r_idx]
                             value *= weighted[j]
-                            moved[j, r] = value
-                            row_max[r] = max(row_max[r], value)
+                            moved[j, r_idx] = value
+                            row_max[r_idx] = max(row_max[r_idx], value)
                     current, moved = moved, current
                     # Each basis row is a separate input. Its gauge can be carried without
                     # allowing another input row's mass to underflow it.
@@ -309,7 +358,7 @@ def _compile_bins(tape, exponent, representative, matrices, scales):
                         top = row_max[i]
                         if top == 0.0:
                             row_gauge[i] = -np.inf
-                        elif top < 1e-100 or top > 1e100 or t + 1 == stops[b]:
+                        elif top < 1e-100 or top > 1e100 or t + 1 == b1:
                             row_gauge[i] += math.log(top)
                             for j in range(width):
                                 current[j, i] /= top
@@ -328,30 +377,35 @@ def _foreign_chain(transition, law, survival, depth, chain, chain_law):
     sites, samples, own, _ = transition.shape
     for t in prange(sites):
         for s in range(samples):
+            m = depth[s]
             phi = survival[s, t]
-            q = math.exp(-depth[s] * (1.0 - phi))
-            absence = math.exp(-depth[s])
+            p0 = math.exp(-m)
+            p1 = -math.expm1(-m)
+            q = math.exp(-m * (1.0 - phi))
+            p01 = -math.expm1(-m * (1.0 - phi))
+            leave = p0 * (p01 / p1) if m > 0.0 else 1.0 - phi
             for i in range(own):
                 for j in range(own):
                     chain[t, s, i, j] = q * transition[t, s, i, j]
-                chain[t, s, i, own] = 1.0 - q
+                chain[t, s, i, own] = p01
             for j in range(own):
-                chain[t, s, own, j] = (1.0 - phi) * q * law[t, s, j]
-                chain_law[t, s, j] = absence * law[t, s, j]
-            chain[t, s, own, own] = phi + (1.0 - phi) * (1.0 - q)
-            chain_law[t, s, own] = 1.0 - absence
+                chain[t, s, own, j] = leave * law[t, s, j]
+                chain_law[t, s, j] = p0 * law[t, s, j]
+            chain[t, s, own, own] = 1.0 - leave
+            chain_law[t, s, own] = p1
 
 
 def foreign_chain(transition, law, survival, depth):
     """The read chain with the foreign class as its last class: (float64[L, n, C + 1, C + 1] class operators from the
     previous selected site, float64[L, n, C + 1] class laws).
 
-    A foreign read is unlabelled and at most one occupies a site. With m the Poisson mean foreign depth, phi the
-    library's read survival over the gap and q = exp(-m (1 - phi)) the probability that no foreign read arrives:
-    an own class stays own with q (moving by its own operator T) and meets an arrival with 1 - q; the foreign read
-    persists with phi, and when it leaves the state restarts from the own class law with q or meets the next
-    arrival with 1 - q. The class law carries the foreign class at 1 - exp(-m). A sample without foreign depth
-    (m = 0) never enters the class."""
+    A foreign read is unlabelled and the foreign class represents Poisson occupancy (at least one foreign read at the
+    site). With m the Poisson mean foreign depth, phi the library's read survival over the gap, p0 = exp(-m),
+    p1 = 1 - exp(-m), q = exp(-m (1 - phi)) the probability that no foreign read arrives and p01 = 1 - q: an own
+    class stays own with q (moving by its own operator T) and enters the foreign class with p01; the foreign class
+    exits to the own class law with leave = p0 * p01 / p1 (limit 1 - phi as m -> 0) and remains foreign with
+    1 - leave. This is the exact reversible Poisson-occupancy transition for the stationary class law
+    (p0 * law, p1). A sample without foreign depth (m = 0) never enters the class."""
     transition = np.ascontiguousarray(transition, dtype=np.float64)
     width = transition.shape[2] + 1
     chain = np.empty((*transition.shape[:2], width, width))
@@ -458,45 +512,64 @@ def _make_tape(parts, observed, alt, gl, cohort, epsilon, starts, stops, counts,
     return tape, initial
 
 
-def _tempered_tape(tape, weight):
-    if np.any(weight != 1.0):
-        factors = np.empty_like(tape[-1])
-        _temper(tape[-1], weight, tape[0], tape[1], factors)
-        return (*tape[:-1], factors), np.ones_like(weight)
-    return tape, weight
-
-
-def _representatives(tape):
+def _representatives(tape, *, unordered: bool = False, shared=None):
+    key = ("rep_unordered" if unordered else "rep_ordered")
+    if shared is not None and key in shared:
+        return shared[key]
     starts, stops, first, second, _, alt = tape[:6]
-    return pair_representatives(alt, starts, stops, first, second)
+    if unordered:
+        result = unordered_pair_representatives(alt, starts, stops, first, second)
+    else:
+        rep = pair_representatives(alt, starts, stops, first, second)
+        result = rep, np.zeros(rep.shape, dtype=np.bool_)
+    if shared is not None:
+        shared[key] = result
+    return result
 
 
-def _correction_rows(tape, initial, representative, shared):
+def _correction_rows(tape, initial, representative, swapped, swap_perm, shared):
     """Untempered D5P rows depend only on the common tape."""
     if shared is not None and "rows" in shared:
         return shared["rows"]
     shape = (len(initial), len(tape[2]), len(tape[0]))
     rows = np.empty((*shape, initial.shape[1]))
     logs = np.empty(shape)
-    _untempered_rows(tape, representative, rows, logs)
+    _untempered_rows(tape, representative, swapped, swap_perm, rows, logs)
     if shared is not None:
         shared["rows"] = rows, logs
     return rows, logs
 
 
-def bin_matrices(tape, initial, weight, bins=None, *, shared=None):
+def bin_matrices(tape, initial, weight, bins=None, *, shared=None, swap_perm=None):
     """(float32[n, U, B, C, C] read matrices, float64[n, U, B] log scales with the tempering correction) of the
-    site tape at the tempering weights ``weight``, compiled once for repeated chain fits and decodes."""
-    weight = np.ascontiguousarray(weight)
-    tempered, exponent = _tempered_tape(tape, weight)
-    representative = _representatives(tape)
-    shape = (len(initial), len(tape[2]), len(tape[0]))
+    site tape at the tempering weights ``weight``, compiled once for repeated chain fits and decodes.
+
+    When ``swap_perm`` (int64[C], the homologue-swap permutation of a homologue-symmetric read chain) is supplied,
+    canonicalizes unordered allele-group pairs {g1, g2} to cut C^3 chain work up to 2x and permutes mirrored pairs
+    by ``swap_perm``. Tempering runs on the fly per bin inside ``_compile_bins`` without copying the full site tape.
+    """
+    weight = np.require(weight, dtype=np.float64, requirements=("C", "W"))
+    initial = np.require(initial, dtype=np.float64, requirements=("C", "W"))
     width = initial.shape[1]
+    unordered = swap_perm is not None
+    if swap_perm is None:
+        perm = np.arange(width, dtype=np.int64)
+    else:
+        raw_perm = np.asarray(swap_perm)
+        if raw_perm.dtype == np.bool_ or not (raw_perm.size == 0 or np.issubdtype(raw_perm.dtype, np.integer)):
+            raise ValueError(f"swap_perm must have an integer dtype, got {raw_perm.dtype}")
+        if raw_perm.shape != (width,) or not bool(np.all((raw_perm >= 0) & (raw_perm < width))):
+            raise ValueError(f"swap_perm must have shape ({width},) with indices in [0, {width}), got shape {raw_perm.shape}")
+        perm = np.require(raw_perm, dtype=np.int64, requirements=("C", "W"))
+        if not np.array_equal(perm[perm], np.arange(width, dtype=np.int64)):
+            raise ValueError("swap_perm must be an involution (swap_perm[swap_perm] == arange(width))")
+    representative, swapped = _representatives(tape, unordered=unordered, shared=shared)
+    shape = (len(initial), len(tape[2]), len(tape[0]))
     matrices = np.empty((*shape, width, width), dtype=np.float32)
     scale = np.empty(shape)
-    _compile_bins(tempered, exponent, representative, matrices, scale)
+    _compile_bins(tape, weight, representative, swapped, perm, matrices, scale)
     if np.any(weight != 1.0):
-        rows, logs = _correction_rows(tape, initial, representative, shared)
+        rows, logs = _correction_rows(tape, initial, representative, swapped, perm, shared)
         carry_correction(matrices, weight, initial, rows, logs, scale)
     if bins is not None:
         matrices = np.ascontiguousarray(matrices[:, :, bins])

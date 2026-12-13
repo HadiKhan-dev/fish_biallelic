@@ -34,9 +34,9 @@ Estimation uses additive sufficient statistics, so pooling contigs is a sum and 
 population cells (g, q bin) with q binned at a resolution far below any alpha of interest, plus the soft sites;
 donor cells (g, g_D).
 alpha is profiled on a fixed grid, then refined by golden-section search inside the best grid interval. Flagging
-compares the alpha excess to the cohort's empirical spread. When the cohort median hits the zero boundary, a large
-excess can also qualify if the profile fit strongly favours contamination over alpha = 0. That reference fits a
-constant ALT fraction per painted genotype to absorb constant read bias.
+compares the alpha excess to the cohort's empirical spread. When the cohort spread is degenerate (MAD == 0, zero or
+tied positive median), a large excess can also qualify if the profile fit strongly favours contamination over alpha = 0.
+That reference fits a constant ALT fraction per painted genotype to absorb constant read bias.
 
 Method: docs/methods/painting.md#contamination
 """
@@ -53,20 +53,32 @@ from ...core.errors import InvariantError
 from ...core.kernels import kernel
 from ..shared.alleles import complement_calls
 from ..shared.observation import mix_likelihoods
+from .parameters import (
+    CONTAMINATION_ALPHA_GRID as ALPHA_GRID,
+)
+from .parameters import (
+    CONTAMINATION_ERROR_GRID as ERROR_GRID,
+)
+from .parameters import (
+    CONTAMINATION_GOLDEN_STEPS,
+)
+from .parameters import (
+    CONTAMINATION_NORMAL_MAD_SCALE as _NORMAL_MAD_SCALE,
+)
+from .parameters import (
+    CONTAMINATION_PROBABILITY_FLOOR as _PROBABILITY_FLOOR,
+)
+from .parameters import (
+    CONTAMINATION_Q_BINS as Q_BINS,
+)
 
-# Profile grid of alpha (read fraction): 0, then geometric from 1e-3 to 1/2. 1/2 is a mix-up, the identifiable limit
-# (beyond it own and foreign genotypes swap roles).
-ALPHA_GRID = np.concatenate(([0.0], np.geomspace(1e-3, 0.5, 48)))
-GOLDEN_STEPS = 40
-# Own read-error grid profiled jointly with alpha: the evidence read model's per-library error absorbs contamination
-# (a 30 %-contaminated library fitted e = 9.4e-3 against 1.5e-5 to 7.7e-5 for clean ones, QC A3), so e is re-estimated
-# here. Contamination is separable from error because its minor reads scale with the foreign frequency q and error's
-# do not. 1e-5 to 2e-2, 14 points (half-decade steps).
-ERROR_GRID = np.geomspace(1e-5, 2e-2, 14)
-# Bins of the foreign ALT probability q for the population cells: width 1/256 moves p by at most alpha / 512.
-Q_BINS = 256
-_PROBABILITY_FLOOR = 1e-12
-_NORMAL_MAD_SCALE = 1.4826
+# Symmetric bin centres b / (Q_BINS - 1) in [0, 1], with 0.5 at exact centre bin 128 under 0/1 REF/ALT swap.
+Q_CENTRES = np.arange(Q_BINS, dtype=np.float64) / (Q_BINS - 1)
+
+
+def q_bin(q) -> np.ndarray:
+    """Map foreign ALT probabilities q in [0, 1] to symmetric bin indices in [0, Q_BINS - 1]."""
+    return np.clip(np.rint(np.asarray(q, dtype=np.float64) * (Q_BINS - 1)).astype(np.int64), 0, Q_BINS - 1)
 
 
 @dataclass(frozen=True)
@@ -217,12 +229,12 @@ def population_cells(alt_i, depth_i, law_i, q) -> tuple[np.ndarray, np.ndarray, 
     law = law_i[single].astype(np.float64)
     w = law[:, 0] + law[:, 1] + law[:, 2]
     g = (law[:, 1] > 0) + 2 * (law[:, 2] > 0).astype(np.int64)  # the one dosage with mass
-    cell = g * Q_BINS + np.minimum((q[single] * Q_BINS).astype(np.int64), Q_BINS - 1)
+    cell = g * Q_BINS + q_bin(q[single])
     k = alt_i[single].astype(np.float64)
     d = depth_i[single].astype(np.float64)
     alt_cells = np.bincount(cell, weights=w * k, minlength=3 * Q_BINS).reshape(3, Q_BINS)
     ref_cells = np.bincount(cell, weights=w * (d - k), minlength=3 * Q_BINS).reshape(3, Q_BINS)
-    soft = SoftSites(np.minimum((q[split] * Q_BINS).astype(np.int64), Q_BINS - 1), alt_i[split].astype(np.float64),
+    soft = SoftSites(q_bin(q[split]), alt_i[split].astype(np.float64),
                      depth_i[split].astype(np.float64), law_i[split].astype(np.float64))
     return alt_cells, ref_cells, soft
 
@@ -255,7 +267,7 @@ def _profile(alt_cells, ref_cells, heterozygote: float, foreign: np.ndarray) -> 
     ratio = (np.sqrt(5.0) - 1.0) / 2.0
     a, b = hi - ratio * (hi - lo), lo + ratio * (hi - lo)
     fa, fb = values(a[:, None])[:, 0], values(b[:, None])[:, 0]
-    for _ in range(GOLDEN_STEPS):
+    for _ in range(CONTAMINATION_GOLDEN_STEPS):
         left = fa >= fb  # keep [lo, b] (else [a, hi])
         lo, hi = np.where(left, lo, a), np.where(left, b, hi)
         x = np.where(left, hi - ratio * (hi - lo), lo + ratio * (hi - lo))
@@ -284,7 +296,7 @@ def fit_population(alt_cells, ref_cells, heterozygote: float, soft: SoftSites | 
 
     zero_alpha_support is computed for alpha >= support_from and is 0 below: population_flags reads it only for alpha
     >= support_floor(...), so a caller passing that bound skips the reference where no decision reads it."""
-    centres = (np.arange(Q_BINS) + 0.5) / Q_BINS
+    centres = Q_CENTRES
     soft = SoftSites.empty() if soft is None else soft
 
     def probabilities(alpha: float, error: float) -> np.ndarray:
@@ -385,38 +397,46 @@ def donor_statistics(alt_cells, ref_cells, heterozygote: float, donor_errors) ->
 
 
 def robust_z(statistics: np.ndarray) -> np.ndarray:
-    """(x - median) / (1.4826 MAD) over the cohort; MAD floored at the smallest positive deviation so a near-constant
-    cohort does not divide by zero."""
+    """(x - median) / (1.4826 MAD) over the cohort; returns zeros when MAD == 0 so a degenerate cohort spread never
+    fabricates z scores from a minimal positive deviation."""
     x = np.asarray(statistics, dtype=np.float64)
+    if x.size == 0:
+        return np.zeros_like(x)
     centre = np.median(x)
     deviation = np.abs(x - centre)
     mad = np.median(deviation)
-    if not mad > 0:
-        positive = deviation[deviation > 0]
-        mad = float(positive.min()) if positive.size else 1.0
+    if not mad > 0.0:
+        return np.zeros_like(x)
     return (x - centre) / (_NORMAL_MAD_SCALE * mad)
 
 
 def support_floor(alpha_floor: float, z_floor: float) -> float:
-    """The smallest alpha whose zero_alpha_support population_flags reads: its zero-median fallback requires a large
-    excess, alpha >= one minimum meaningful excess (the fallback MAD) times the z floor."""
+    """The smallest alpha excess whose zero_alpha_support population_flags reads: its zero-MAD fallback requires a
+    large excess, alpha - median >= one minimum meaningful excess (the fallback MAD) times the z floor."""
     return _NORMAL_MAD_SCALE * alpha_floor * z_floor
 
 
 def population_flags(population, *, alpha_floor: float, z_floor: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the fitted shares, cohort robust z scores and flags used for correction."""
-    alpha = np.array([fit.alpha for fit in population])
-    centre = np.median(alpha)
+    if not population:
+        empty = np.zeros(0, dtype=np.float64)
+        return empty, empty.copy(), np.zeros(0, dtype=bool)
+    alpha = np.array([fit.alpha for fit in population], dtype=np.float64)
+    stat = np.array([fit.statistic for fit in population], dtype=np.float64)
+    centre = float(np.median(alpha))
+    mad = float(np.median(np.abs(alpha - centre)))
     z = robust_z(alpha)
     above_floor = alpha - centre >= alpha_floor
-    flagged = above_floor & (z >= z_floor)
-    if centre == 0.0:
-        # Nonnegative shares with median zero have MAD zero. Use one minimum
-        # meaningful excess as the fallback MAD and require support over the
-        # zero-alpha reference with a fitted read fraction per genotype.
-        large_excess = alpha >= support_floor(alpha_floor, z_floor)
-        supported = np.array([fit.zero_alpha_support >= z_floor**2 for fit in population])
-        flagged |= above_floor & large_excess & supported
+    has_stat = stat >= z_floor**2
+    if not mad > 0.0:
+        # Degenerate cohort spread (MAD == 0, e.g. median zero or tied cohort): use one minimum
+        # meaningful excess as the fallback MAD and require support over the zero-alpha reference
+        # with a fitted read fraction per genotype.
+        large_excess = alpha - centre >= support_floor(alpha_floor, z_floor)
+        supported = np.array([fit.zero_alpha_support >= z_floor**2 for fit in population], dtype=bool)
+        flagged = above_floor & has_stat & large_excess & supported
+    else:
+        flagged = above_floor & has_stat & (z >= z_floor)
     return alpha, z, flagged
 
 
@@ -439,7 +459,8 @@ def donor_frequency(law_d, donor_error: float, donor_likelihoods, leave_one_out,
         prior = np.stack(((1.0 - qq) ** 2, 2.0 * qq * (1.0 - qq), qq**2), axis=1)
         mixed = mix_likelihoods(donor_likelihoods[None, unnamed], background[None, unnamed], epsilon, allele_misread)[0]
         posterior = mixed * prior
-        posterior /= np.maximum(posterior.sum(axis=1, keepdims=True), np.finfo(np.float64).tiny)
+        total = posterior.sum(axis=1, keepdims=True)
+        posterior = np.divide(posterior, total, out=prior.copy(), where=total > 0.0)
         out[unnamed] += (1.0 - weight[unnamed]) * (posterior @ phi)
     return out
 
@@ -629,15 +650,18 @@ class LibraryContamination:
 def decide(population, donors, *, alpha_floor: float, z_floor: float, donor_residual: float,
            baseline: float) -> LibraryContamination:
     """Use the population gate, then name each flagged library's best donor (the largest donor-law
-    likelihood-ratio statistic on their shared sites) when the same-homozygote residual
-    (same_homozygote_fraction - baseline) / alpha_D is at most ``donor_residual``: a true donor adds no foreign minor
-    reads where both are the same homozygote, so the residual stays near 0, while a stand-in leaves foreign reads there
-    that grow with alpha. ``baseline``: the unflagged libraries' same-homozygote minor fraction (their own error).
+    likelihood-ratio statistic on their shared sites) when the donor fit itself clears the alpha excess and
+    likelihood-ratio floors (fit.alpha - median(alpha) >= alpha_floor and fit.statistic >= z_floor**2) and the
+    same-homozygote residual (same_homozygote_fraction - baseline) / alpha_D is at most ``donor_residual``: a true
+    donor adds no foreign minor reads where both are the same homozygote, so the residual stays near 0, while a
+    stand-in leaves foreign reads there that grow with alpha. ``baseline``: the unflagged libraries' same-homozygote
+    minor fraction (their own error).
 
     population: AlphaFit per library; donors: per library None (not scanned) or (donor index, AlphaFit,
     same-homozygote fraction)."""
     n = len(population)
     alpha, z, flagged = population_flags(population, alpha_floor=alpha_floor, z_floor=z_floor)
+    centre = float(np.median(alpha)) if alpha.size else 0.0
     donor = np.full(n, -1, dtype=np.int64)
     donor_alpha = np.zeros(n)
     donor_error = np.zeros(n)
@@ -650,7 +674,11 @@ def decide(population, donors, *, alpha_floor: float, z_floor: float, donor_resi
         donor_statistic[i] = fit.statistic
         if fit.alpha > 0 and np.isfinite(same):
             residual[i] = (same - baseline) / fit.alpha
-            if residual[i] <= donor_residual:
+            if (
+                fit.alpha - centre >= alpha_floor
+                and fit.statistic >= z_floor**2
+                and residual[i] <= donor_residual
+            ):
                 donor[i], donor_alpha[i], donor_error[i] = j, fit.alpha, fit.error
     return LibraryContamination(
         alpha=alpha, error=np.array([f.error for f in population]),
@@ -663,6 +691,8 @@ __all__ = [
     "AlphaFit",
     "ERROR_GRID",
     "LibraryContamination",
+    "Q_BINS",
+    "Q_CENTRES",
     "SoftSites",
     "cohort_sums",
     "corrected_likelihoods",
@@ -679,6 +709,7 @@ __all__ = [
     "painted_genotype_laws",
     "population_cells",
     "population_flags",
+    "q_bin",
     "robust_z",
     "same_homozygote_fraction",
     "support_floor",

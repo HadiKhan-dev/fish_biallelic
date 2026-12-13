@@ -44,9 +44,10 @@ def _numba():
 
 
 def _set_team(n: int) -> int:
-    """Set the calling thread's Numba team to ``n``."""
+    """Set the calling thread's Numba team to ``n`` (clamped to Numba's pool ceiling)."""
     numba = _numba()
-    n = max(1, int(n))
+    limit = max(1, int(numba.config.NUMBA_NUM_THREADS))
+    n = max(1, min(int(n), limit))
     if numba.get_num_threads() != n:
         numba.set_num_threads(n)
     return n
@@ -694,20 +695,74 @@ class LaneLease:
         self.state = state
         self.index = index
 
+    def _floor_reserved_shares(self, active: list[int], floors: list[int]) -> list[int]:
+        """Compute lane shares reserving committed floors explicitly, then splitting the remainder."""
+        state = self.state
+        n = len(active)
+        if not any(floors):
+            return state.shares(active)
+        fixed = [False] * n
+        shares = [0] * n
+        while True:
+            rest = [k for k in range(n) if not fixed[k]]
+            if not rest:
+                break
+            left = state.budget - sum(shares[k] for k in range(n) if fixed[k])
+            if left <= 0:
+                candidate = [0] * len(rest)
+            elif left < len(rest):
+                candidate = [1 if rank < left else 0 for rank in range(len(rest))]
+            elif not state.proportional:
+                candidate = [fair_share(left, len(rest), rank) for rank in range(len(rest))]
+            else:
+                candidate = floor_shares(left, [state.weights[active[k]] for k in rest], state.remaining.value)
+            pin = [k for k, share in zip(rest, candidate, strict=True) if floors[k] > share]
+            if not pin:
+                for k, share in zip(rest, candidate, strict=True):
+                    shares[k] = share
+                break
+            for k in pin:
+                shares[k] = floors[k]
+                fixed[k] = True
+        return shares
+
     def _balance(self, starting: bool = False):
-        """(this worker's share, CPUs other workers lack, free CPUs), under the state lock. Shares are equal
-        among the running workers (with the straggler floor when the executor has task weights); a worker that
-        lends wants one CPU. ``starting``: this worker's task is taking its first share, so its want (what its
-        running tasks held when the coordinator last looked: one CPU between a task's dispatch and its first share)
-        does not limit it."""
+        """(this worker's share, CPUs other workers lack, free CPUs), under the state lock. Shares reserve
+        committed lane floors explicitly and split the remaining CPUs equally among active lanes (with the
+        straggler floor when the executor has task weights); an idle lending lane wants one CPU. ``starting``:
+        this worker's task is taking its first share, so its want (what its running tasks held when the
+        coordinator last looked: one CPU between a task's dispatch and its first share) does not limit it."""
         state, index = (self.state, self.index)
         active = [i for i, value in enumerate(state.claims) if value > 0 or state.lent[i] == -1 or i == index]
-        wants = [0 if starting and i == index else int(state.wants[i]) for i in active]
-        shares = _water_fill(state.shares(active), wants)
+        floors = [
+            0 if (i != index and state.lent[i] == 1 and int(state.floors[i]) == 0) else max(0, int(state.floors[i]))
+            for i in active
+        ]
+        if sum(floors) > state.budget:
+            remaining = state.budget
+            capped = []
+            for value in floors:
+                take = min(value, remaining)
+                capped.append(take)
+                remaining -= take
+            floors = capped
+        shares = self._floor_reserved_shares(active, floors)
+        wants = []
+        for i, floor in zip(active, floors, strict=True):
+            if starting and i == index:
+                want = 0
+            elif i != index and state.lent[i] == 1 and floor == 0:
+                want = 1
+            else:
+                want = int(state.wants[i])
+                if want > 0 and floor > want:
+                    want = floor
+            wants.append(want)
+        shares = _water_fill(shares, wants)
         others_short = sum(
             (
-                max(0, (1 if state.lent[i] == 1 else share) - state.claims[i])
-                for i, share in zip(active, shares, strict=False)
+                max(0, (1 if (state.lent[i] == 1 and floor == 0) else share) - state.claims[i])
+                for i, share, floor in zip(active, shares, floors, strict=True)
                 if i != index
             )
         )
@@ -735,7 +790,10 @@ class LaneLease:
         else:
             target = max(share, before) if floor is None else share
         target = max(target, committed)
-        state.claims[index] = max(1, min(target, before + free))
+        minimum_claim = 1 if before > 0 else 0
+        state.claims[index] = max(minimum_claim, min(target, before + free))
+        if before == 0 and state.claims[index] == 0:
+            state.lent[index] = -1
         return (before, int(state.claims[index]))
 
 

@@ -61,7 +61,7 @@ EMISSION_CACHE_MAX_BYTES = 8 << 30
 WINDOW_BYTES = 64 << 20
 # Read-state cache budget (bytes; dimension-only, PaintingParameters.read_classes > 1): the label-independent parts of
 # the read state (painting/read_inputs.py) kept across a component's emission builds (copying-model fits, label
-# continuity, decode, reference painting). Values never depend on it: a build reuses the arrays it would compute.
+# continuity, decode). Values never depend on it: a build reuses the arrays it would compute.
 # 16 GiB holds every sample's parts of the largest contig of the 8-contig paired-end designs (80 samples x 329,000
 # selected sites x 400 bytes, 10.5 GB); larger cohorts keep the batches that fit and recompute the rest.
 READ_STATE_CACHE_BYTES = 16 << 30
@@ -126,6 +126,38 @@ CONTAMINATION_ALPHA_FLOOR = 0.008
 CONTAMINATION_Z_FLOOR = 4.0
 CONTAMINATION_DONOR_RESIDUAL = 0.04
 CONTAMINATION_CARE_ALPHA = 0.05
+# Profile grid of contamination read fraction alpha: 0, then 48 geometric points in [1e-3, 0.5] (dimensionless fraction).
+CONTAMINATION_ALPHA_GRID = np.concatenate(([0.0], np.geomspace(1e-3, 0.5, 48)))
+# Golden-section refinement steps inside one CONTAMINATION_ALPHA_GRID bracket (steps; distinct from GOLDEN_STEPS = 60,
+# which refines the 241-point copying-rate grid; 40 steps shrinks an alpha bracket by phi^-40 ~= 4.3e-9).
+CONTAMINATION_GOLDEN_STEPS = 40
+# Own read-error profile grid jointly profiled with alpha: 14 geometric points in [1e-5, 2e-2] (probability).
+CONTAMINATION_ERROR_GRID = np.geomspace(1e-5, 2e-2, 14)
+# Symmetric foreign ALT probability bins for population cells: 257 points b / 256 in [0, 1] with 0.5 at bin 128 (bins).
+CONTAMINATION_Q_BINS = 257
+# Numerical probability floor for contamination binomial log likelihoods (probability).
+CONTAMINATION_PROBABILITY_FLOOR = 1e-12
+# Normal-consistency scale factor converting cohort MAD to standard deviation units (dimensionless).
+CONTAMINATION_NORMAL_MAD_SCALE = 1.4826
+for _grid in (CONTAMINATION_ALPHA_GRID, CONTAMINATION_ERROR_GRID):
+    _grid.setflags(write=False)
+del _grid
+
+# Joint observation-rate calibration controls (science/painting/observation_fit.py).
+# Upper bound of the joint genotype-redraw and per-allele misread rate domain (probability).
+RATE_LIMIT = 0.5
+# Numerical lower bound of the joint observation-rate fit keeping positive density at boundary cells (probability).
+RATE_FLOOR = 1e-12
+# Initial per-allele misread probabilities for the two independent optimisation starts (probability).
+MISREAD_STARTS = (0.001, 0.01)
+# Physical block widths for the two block-sandwich standard-error scales: 50 kb and 500 kb (bp).
+SANDWICH_WINDOWS_BP = (50_000, 500_000)
+# Maximum projected rate score per observed cell for a converged joint fit (nats per cell per probability unit).
+RATE_SCORE_TOLERANCE = 1e-7
+# Material rate separation between the two fitted starts flagging an unresolved ridge (probability; 0.01 percentage points).
+MATERIAL_RATE_DIFFERENCE = 1e-4
+# One-sided 95% likelihood-ratio NLL rise cutoff: half the 90th percentile of chi-square with one degree of freedom (nats).
+PROFILE_NLL_RISE = 1.352771727
 
 
 @dataclass(frozen=True)
@@ -581,9 +613,8 @@ class PaintingParameters:
         at the fitted allele-misread rate.
     max_bin_morgans: maximum genetic width (Morgans) of a fine painting bin inside its parent reference window
         (0.025 cM: diploid within-bin switch probability 2 r l = 0.001 = RELEASE_ERROR).
-    max_bin_sites: execution site cap per fine painting bin (64 sites: bounds held_out_read_kernel quadratic work
-        O(sum m_b^2), OpenMP stragglers, and K = 30 coldspot scratch RAM ~11.4 MB/thread while resolving 20 kb
-        panel-error tracts inside Delta M = 0 coldspots).
+    max_bin_sites: execution site cap per fine painting bin (64 sites: bounds per-bin work, OpenMP stragglers,
+        and K = 30 coldspot scratch RAM while resolving 20 kb panel-error tracts inside Delta M = 0 coldspots).
     min_bin_sites: minimum sites per fine painting bin when coalescing sparse bins symmetrically inside a parent
         reference window (5 sites; guarded by fine_bin_merge_max_morgans and exact no-op on dense WGS).
     fine_bin_merge_max_morgans: genetic-span ceiling (Morgans) guarding mirror-symmetric coalescing of sparse
@@ -601,7 +632,7 @@ class PaintingParameters:
     reference_window_merge_max_morgans: hard genetic ceiling (Morgans) on coalescing under-populated or narrow
         reference windows (2.0 cM).
     reference_grid: when True, bins are the reference windows directly (B = W, window_index = 0..W-1) without fine
-        subdivision (used for painting/reference, painting/refit_reference and calibration).
+        subdivision (used for painting/refit_reference and calibration).
     calibration_fold_max_bp, calibration_fold_min_bp, calibration_fold_min_sites, calibration_fold_max_morgans:
         bounds of the contiguous read-independent Job B fold blocks for the joint observation fit.
     emission_log_floor: lower bound of each site's log emission (nats).
@@ -812,9 +843,9 @@ class PaintingParameters:
         default=64,
         metadata={
             "provenance": (
-                "Execution site cap per fine painting bin (Wave 0C H11): bounds held_out_read_kernel O(sum m_b^2) "
-                "work and OpenMP stragglers (1.87x-3.3x faster on dense/coldspot contigs) and caps K = 30 coldspot "
-                "scratch RAM at ~11.4 MB/thread while resolving 20 kb panel-error tracts inside Delta M = 0 coldspots."
+                "Execution site cap per fine painting bin (Wave 0C H11): bounds per-bin work and OpenMP stragglers "
+                "on dense/coldspot contigs and caps K = 30 coldspot scratch RAM while resolving 20 kb panel-error "
+                "tracts inside Delta M = 0 coldspots."
             ),
             "role": "state",
             "axes": (),
@@ -939,7 +970,7 @@ class PaintingParameters:
         metadata={
             "provenance": (
                 "When True, build painting bins directly on the reference-window grid (B = W, window_index = 0..W-1) "
-                "with no fine subdivision (used for painting/reference, painting/refit_reference and calibration)."
+                "with no fine subdivision (used for painting/refit_reference and calibration)."
             ),
             "role": "state",
             "axes": (),
@@ -1190,4 +1221,17 @@ __all__ = [
     "READ_STATE_CACHE_BYTES",
     "READ_STATE_BATCH_BYTES",
     "READ_TABLE_CACHE_BYTES",
+    "CONTAMINATION_ALPHA_GRID",
+    "CONTAMINATION_GOLDEN_STEPS",
+    "CONTAMINATION_ERROR_GRID",
+    "CONTAMINATION_Q_BINS",
+    "CONTAMINATION_PROBABILITY_FLOOR",
+    "CONTAMINATION_NORMAL_MAD_SCALE",
+    "RATE_LIMIT",
+    "RATE_FLOOR",
+    "MISREAD_STARTS",
+    "SANDWICH_WINDOWS_BP",
+    "RATE_SCORE_TOLERANCE",
+    "MATERIAL_RATE_DIFFERENCE",
+    "PROFILE_NLL_RISE",
 ]

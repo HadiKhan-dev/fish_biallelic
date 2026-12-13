@@ -63,6 +63,7 @@ def class_family_table(base, change, sign, u, v, laws, slot_laws, lo, hi, table)
     E = np.zeros((nu, nv), dtype=np.int64)
     X = np.zeros((nu, nv))
     e = np.empty(G * G)
+    raw = np.empty(G * G)
     pu = np.empty((nu, G))
     pv = np.empty(G)
     R = np.empty((nv, G))
@@ -70,12 +71,13 @@ def class_family_table(base, change, sign, u, v, laws, slot_laws, lo, hi, table)
     for i in range(lo, hi):
         top = LOG_ZERO
         for k in range(G * G):
-            e[k] = base[i, k] + sign * change[i, k]
-            if e[k] > top:
-                top = e[k]
+            val = base[i, k] if sign == 0.0 else base[i, k] + sign * change[i, k]
+            raw[k] = val
+            if val > top:
+                top = val
         tops += top
         for k in range(G * G):
-            e[k] = np.exp(e[k] - top)
+            e[k] = np.exp(raw[k] - top) if np.isfinite(raw[k]) else 0.0
         if u < 0:
             for a in range(nu):
                 for g in range(G):
@@ -101,7 +103,61 @@ def class_family_table(base, change, sign, u, v, laws, slot_laws, lo, hi, table)
                 for g in range(G):
                     d += pu[a, g] * R[b, g]
                 if d < _FLOOR:
-                    X[a, b] += np.log(max(d, _TINY))
+                    # Exact log-domain fallback when the shifted linear sum underflows (e.g. large sibships).
+                    best = LOG_ZERO
+                    has_term = False
+                    for g in range(G):
+                        if u < 0:
+                            if laws[a, i, g] <= 0.0:
+                                continue
+                            lpg = np.log(laws[a, i, g])
+                        else:
+                            lpg = slot_laws[u, i, g]
+                            if lpg <= LOG_ZERO:
+                                continue
+                        for h in range(G):
+                            if v < 0:
+                                if laws[b, i, h] <= 0.0:
+                                    continue
+                                lqh = np.log(laws[b, i, h])
+                            else:
+                                lqh = slot_laws[v, i, h]
+                                if lqh <= LOG_ZERO:
+                                    continue
+                            rv = raw[G * g + h]
+                            if not np.isfinite(rv):
+                                continue
+                            term = lpg + lqh + (rv - top)
+                            if (not has_term) or term > best:
+                                best = term
+                                has_term = True
+                    if not has_term:
+                        X[a, b] += np.log(_TINY)
+                    else:
+                        sacc = 0.0
+                        for g in range(G):
+                            if u < 0:
+                                if laws[a, i, g] <= 0.0:
+                                    continue
+                                lpg = np.log(laws[a, i, g])
+                            else:
+                                lpg = slot_laws[u, i, g]
+                                if lpg <= LOG_ZERO:
+                                    continue
+                            for h in range(G):
+                                if v < 0:
+                                    if laws[b, i, h] <= 0.0:
+                                        continue
+                                    lqh = np.log(laws[b, i, h])
+                                else:
+                                    lqh = slot_laws[v, i, h]
+                                    if lqh <= LOG_ZERO:
+                                        continue
+                                rv = raw[G * g + h]
+                                if not np.isfinite(rv):
+                                    continue
+                                sacc += np.exp(lpg + lqh + (rv - top) - best)
+                        X[a, b] += best + np.log(sacc)
                 else:
                     P[a, b] *= d
                     if P[a, b] < _SCALE_DOWN:
@@ -173,6 +229,8 @@ def class_half_sib_tasks(S, first, second, laws, lo, hi, out):
         eg = np.empty(G * G)
         Rf = np.empty((n, G))
         Rg = np.empty((n, G))
+        lterms = np.empty(G)
+        lvalid = np.empty(G, dtype=np.bool_)
         tops = 0.0
         for i in range(lo, hi):
             tf = LOG_ZERO
@@ -202,7 +260,79 @@ def class_half_sib_tasks(S, first, second, laws, lo, hi, out):
                         for g in range(G):
                             d += laws[a, i, g] * Rf[b, g] * Rg[c, g]
                         if d < _FLOOR:
-                            X[a, b, c] += np.log(max(d, _TINY))
+                            # Exact log-domain fallback when the shifted linear product underflows.
+                            best = LOG_ZERO
+                            has_any = False
+                            for g in range(G):
+                                lvalid[g] = False
+                                if laws[a, i, g] <= 0.0:
+                                    continue
+                                if Rf[b, g] >= _FLOOR:
+                                    lrf = np.log(Rf[b, g])
+                                else:
+                                    mf = LOG_ZERO
+                                    has_f = False
+                                    for h in range(G):
+                                        if laws[b, i, h] <= 0.0:
+                                            continue
+                                        sfv = Sf[i, G * g + h]
+                                        if not np.isfinite(sfv):
+                                            continue
+                                        vf = np.log(laws[b, i, h]) + (sfv - tf)
+                                        if (not has_f) or vf > mf:
+                                            mf = vf
+                                            has_f = True
+                                    if not has_f:
+                                        continue
+                                    sf = 0.0
+                                    for h in range(G):
+                                        if laws[b, i, h] <= 0.0:
+                                            continue
+                                        sfv = Sf[i, G * g + h]
+                                        if not np.isfinite(sfv):
+                                            continue
+                                        sf += np.exp(np.log(laws[b, i, h]) + (sfv - tf) - mf)
+                                    lrf = mf + np.log(sf)
+                                if Rg[c, g] >= _FLOOR:
+                                    lrg = np.log(Rg[c, g])
+                                else:
+                                    mg = LOG_ZERO
+                                    has_g = False
+                                    for w in range(G):
+                                        if laws[c, i, w] <= 0.0:
+                                            continue
+                                        sgv = Sg[i, G * g + w]
+                                        if not np.isfinite(sgv):
+                                            continue
+                                        vg = np.log(laws[c, i, w]) + (sgv - tg)
+                                        if (not has_g) or vg > mg:
+                                            mg = vg
+                                            has_g = True
+                                    if not has_g:
+                                        continue
+                                    sg = 0.0
+                                    for w in range(G):
+                                        if laws[c, i, w] <= 0.0:
+                                            continue
+                                        sgv = Sg[i, G * g + w]
+                                        if not np.isfinite(sgv):
+                                            continue
+                                        sg += np.exp(np.log(laws[c, i, w]) + (sgv - tg) - mg)
+                                    lrg = mg + np.log(sg)
+                                val = np.log(laws[a, i, g]) + lrf + lrg
+                                lterms[g] = val
+                                lvalid[g] = True
+                                if (not has_any) or val > best:
+                                    best = val
+                                    has_any = True
+                            if not has_any:
+                                X[a, b, c] += np.log(_TINY)
+                            else:
+                                sacc = 0.0
+                                for g in range(G):
+                                    if lvalid[g]:
+                                        sacc += np.exp(lterms[g] - best)
+                                X[a, b, c] += best + np.log(sacc)
                         else:
                             P[a, b, c] *= d
                             if P[a, b, c] < _SCALE_DOWN:

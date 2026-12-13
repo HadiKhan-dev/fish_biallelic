@@ -11,6 +11,7 @@ import json
 import math
 import os
 import tempfile
+import threading
 import traceback
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -727,35 +728,77 @@ def _complete_workflow(
             temporary.write_text("complete\n")
 
 
-def _task_seconds(reader: Results, stage: str) -> dict[str, float]:
-    """Read the latest contig timings from invocations for the reader's analysis selection."""
-    from ..engine.records import record_tasks
+_RECORD_FILE_CACHE: dict[
+    tuple[str, tuple[int, int], tuple[int, int] | None],
+    tuple[frozenset[str], dict[str, dict[str, float]]],
+] = {}
+_RECORD_FILE_CACHE_LOCK = threading.Lock()
 
-    seconds: dict[str, float] = {}
-    excluded = set(reader.analysis.excluded)
-    for path in sorted((reader.root / "run_records").glob("*.json")):
-        record = json.loads(path.read_text())
-        run_config = record.get("config", {}).get("run", {})
-        if set(run_config.get("exclude_contigs", ())) != excluded:
+
+def _record_complete_seconds(path: Path) -> tuple[frozenset[str], dict[str, dict[str, float]]]:
+    """Parse completed per-contig task wall_seconds from one invocation record, cached by file stats."""
+    from ..engine.records import record_tasks, task_log_path
+
+    st = path.stat()
+    json_sig = (st.st_size, st.st_mtime_ns)
+    tasks_path = task_log_path(path)
+    try:
+        tst = tasks_path.stat()
+        tasks_sig: tuple[int, int] | None = (tst.st_size, tst.st_mtime_ns)
+    except OSError:
+        tasks_sig = None
+    cache_key = (str(path), json_sig, tasks_sig)
+    with _RECORD_FILE_CACHE_LOCK:
+        cached = _RECORD_FILE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    record = json.loads(path.read_text())
+    excluded = frozenset(record.get("config", {}).get("run", {}).get("exclude_contigs", ()))
+    by_stage: dict[str, dict[str, float]] = {}
+    for task in record_tasks(path, record):
+        if task.get("state") in {"failed", "deferred", "expanded"}:
             continue
-        for task in record_tasks(path, record):
-            key = task["key"]
-            if key.get("stage") == stage and key.get("unit") == "contig":
-                value = task.get("wall_seconds")
-                if isinstance(value, (float, int)) and not isinstance(value, bool):
-                    seconds[key["scope"]] = float(value)
+        key = task["key"]
+        if key.get("unit") == "contig":
+            value = task.get("wall_seconds")
+            if isinstance(value, (float, int)) and not isinstance(value, bool):
+                by_stage.setdefault(key["stage"], {})[key["scope"]] = float(value)
+    result = (excluded, by_stage)
+    with _RECORD_FILE_CACHE_LOCK:
+        if len(_RECORD_FILE_CACHE) >= 256:
+            _RECORD_FILE_CACHE.clear()
+        _RECORD_FILE_CACHE[cache_key] = result
+    return result
+
+
+def _task_seconds(reader: Results, stage: str) -> dict[str, float]:
+    """Read the latest completed contig timings from invocations for the reader's analysis selection."""
+    seconds: dict[str, float] = {}
+    excluded = frozenset(reader.analysis.excluded)
+    for path in sorted((reader.root / "run_records").glob("*.json")):
+        rec_excluded, by_stage = _record_complete_seconds(path)
+        if rec_excluded != excluded:
+            continue
+        stage_seconds = by_stage.get(stage)
+        if stage_seconds:
+            seconds.update(stage_seconds)
     return seconds
 
 
 def _recombination_contig(
-    output: Path, reader: Results, contig: str
+    output: Path,
+    reader: Results,
+    contig: str,
+    *,
+    elapsed_seconds: float | None = None,
+    lookup_elapsed: bool = True,
 ) -> tuple[tuple[str, dict[str, Path]], RecombinationMap]:
     """Attach observed task timings from invocation records to recombination's report rows."""
     from ..outputs.reports.recombination import contig_recombination
 
-    return contig_recombination(
-        output, reader, contig, elapsed_seconds=_task_seconds(reader, "recombination").get(contig)
-    )
+    if lookup_elapsed:
+        elapsed_seconds = _task_seconds(reader, "recombination").get(contig)
+    return contig_recombination(output, reader, contig, elapsed_seconds=elapsed_seconds)
 
 
 def _phase_report(output: Path, reader: Results) -> Path:
@@ -830,6 +873,7 @@ def _output_actions(
     dependencies["science"] = dependencies["complete"]
     if prepared.settings.export.enabled and not report_only:
         dependencies["complete"] += (manifest_key,)
+    recombination_seconds = _task_seconds(reader, "recombination") if report_only else None
     for task in run_tasks(
         reader,
         output,
@@ -838,7 +882,12 @@ def _output_actions(
         pair_sharing=prepared.genetic_maps if prepared.settings.painting.pair_sharing else None,
     ):
         if task.key.round == "recombination" and task.key.unit == "contig":
-            task = replace(task, function=_recombination_contig, kwargs={})
+            kwargs = (
+                {"elapsed_seconds": recombination_seconds.get(task.key.scope), "lookup_elapsed": False}
+                if recombination_seconds is not None
+                else {}
+            )
+            task = replace(task, function=_recombination_contig, kwargs=kwargs)
         elif task.key.round == "phase":
             task = replace(task, function=_phase_report, kwargs={})
         if task.key.round == "pedigree":
@@ -1206,9 +1255,14 @@ def execute(
         if cut.clean_stop:
             recorder.clean_stop()
     selected = tuple(c for c in settings.input.contigs if any(key.scope == c for key in cut.nodes))
+    stopped_after = (
+        ("painting" if settings.execution.max_contigs else settings.run.stop_after or None)
+        if cut.clean_stop
+        else None
+    )
     return RunResult(
         "stopped" if cut.clean_stop else "complete",
-        "painting" if settings.execution.max_contigs else settings.run.stop_after or None,
+        stopped_after,
         selected,
     )
 
@@ -1278,6 +1332,7 @@ def _command_record(prepared: PreparedRun, command: str):
     from ..engine.runtime import kernel_run
     from .settings.schema import to_dict
 
+    prepared.paths.logs.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%f")
     log = prepared.paths.logs / f"{command}_{stamp}_{os.getpid()}.log"
     with (
@@ -1332,11 +1387,9 @@ def _evaluation_tasks(tasks: Any, reader: Any, *, cores: int, recorder: Any) -> 
 
 def observations_command(args: argparse.Namespace) -> int:
     """Load resolved settings and dispatch the observation-package producer."""
-    from ..engine.runtime import affinity_cpus, configure_worker
     from .observations import write_observations
     from .settings.load import load_settings
 
-    configure_worker(affinity_cpus() if args.cores is None else args.cores)
     options = {} if args.cores is None else {"execution": {"cores": args.cores}}
     settings = load_settings(args.config, preset=args.preset, options=options, overrides=args.overrides)
     target = write_observations(settings, args.output)
@@ -1373,6 +1426,10 @@ def evaluate_command(args: argparse.Namespace) -> int:
     if getattr(args, "output", None) is not None:
         raise SettingsError("evaluate --output requires --truth")
     settings = _load_recorded_settings(args.run_directory, args.cores)
+    from ..store.identity import fix_installed_sources
+
+    # Fix installed source snapshots before deriving stage identities in _recorded_run and plan_evaluation.
+    fix_installed_sources()
     prepared, _ = _recorded_run(settings, args.run_directory)
     from ..evaluation.evaluate import collect, plan_evaluation, write_evaluation
     from ..results.reader import Results
@@ -1395,7 +1452,13 @@ def evaluate_command(args: argparse.Namespace) -> int:
 
 def export_command(args: argparse.Namespace) -> int:
     """Format selected published releases into a new destination, publishing its manifest last."""
+    from concurrent.futures import ThreadPoolExecutor
+
     settings = _load_recorded_settings(args.run_directory, args.cores)
+    from ..store.identity import fix_installed_sources
+
+    # Fix installed source snapshots before deriving stage identities concurrently across contigs.
+    fix_installed_sources()
     from ..stages.export.tasks import map_writers
 
     prepared, _ = _recorded_run(settings, args.run_directory)
@@ -1421,17 +1484,27 @@ def export_command(args: argparse.Namespace) -> int:
     config = ExportConfig(
         full_length=args.full_length, file_format=args.format, products=tuple(dict.fromkeys(args.products))
     )
+
+    def _parallel_map(fn, items):
+        items = list(items)
+        if len(items) <= 1 or prepared.cores <= 1:
+            return [fn(item) for item in items]
+        with ThreadPoolExecutor(max_workers=min(prepared.cores, len(items))) as pool:
+            return list(pool.map(fn, items))
+
+    # Derive per-contig export identities concurrently across workers (each contig reads its own container).
+    identities = _parallel_map(lambda c: export_records.expected(reader, c, config), contigs)
     tasks = [
         make_task(
             reader,
             destination,
             contig,
             config,
-            export_records.expected(reader, contig, config),
+            identity,
             max_cores=prepared.cores,
             map_work=map_writers,
         )
-        for contig in contigs
+        for contig, identity in zip(contigs, identities, strict=True)
     ]
     _start_runtime(prepared, preload=("haplotype_reconstruction.outputs.export.task",))
     with _command_record(prepared, "export") as recorder:
@@ -1444,7 +1517,7 @@ def export_command(args: argparse.Namespace) -> int:
             preload=("haplotype_reconstruction.outputs.export.task",),
         )
         entries = [dict(completed[task.key].entry) for task in tasks]
-        write_founder_identity(destination, reader, contigs, config.products)
+        write_founder_identity(destination, reader, contigs, config.products, map_work=_parallel_map)
         write_manifest(
             destination,
             prepared.paths.checkpoints,

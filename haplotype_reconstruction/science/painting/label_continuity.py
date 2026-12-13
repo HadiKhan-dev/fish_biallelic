@@ -130,8 +130,9 @@ _OVERLOADS = {
             types.int64,
         ),
     ),
-    "_link_scores": (
+    "_add_link_transposition_gains": (
         (
+            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
             types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.int64, 2, "C", readonly=False, aligned=True),
@@ -141,6 +142,9 @@ _OVERLOADS = {
             types.Array(types.int64, 1, "C", readonly=False, aligned=True),
             types.Array(types.float64, 3, "C", readonly=False, aligned=True),
             types.Array(types.float64, 3, "C", readonly=False, aligned=True),
+            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
+            types.Array(types.int64, 2, "C", readonly=False, aligned=True),
+            types.int64,
         ),
     ),
     "_add_transposition_gains": (
@@ -260,8 +264,9 @@ def _stacked_relabelled_emissions(part_emissions, samples, part_bin, part_segmen
     return result
 
 
-@kernel(overloads=_OVERLOADS["_link_scores"], cache=True, parallel=True, nogil=True)
-def _link_scores(
+@kernel(overloads=_OVERLOADS["_add_link_transposition_gains"], cache=True, parallel=True, nogil=True)
+def _add_link_transposition_gains(
+    total,
     part_emissions,
     part_segment,
     state_maps,
@@ -271,25 +276,83 @@ def _link_scores(
     link_stop_part,
     forward,
     backward,
+    eligible,
+    pairs,
+    n_states,
 ):
-    """Per link: left = forward + bin parts left of the link; right = parts at or after it + backward."""
+    """Fused link-score assembly and transposition-gain accumulation in ~32 KB thread-local buffers.
+
+    Computes the exact same per-(link, sample) left/right scores and sample-ordered transposition gains as
+    materialising [n_links, n_samples, n_diplotypes] left/right arrays followed by _add_transposition_gains,
+    without allocating the [n_links, n_samples, n_diplotypes] temporaries (which reach 5-10 GB at K = 30).
+    """
     n_samples, n_diplotypes, _ = part_emissions.shape
     n_links = len(link_slot)
-    left = np.empty((n_links, n_samples, n_diplotypes))
-    right = np.empty((n_links, n_samples, n_diplotypes))
-    for task in prange(n_links * n_samples):
-        link = task // n_samples
-        sample = task % n_samples
+    n_pairs = pairs.shape[0]
+    for link in prange(n_links):
         slot = link_slot[link]
-        for state in range(n_diplotypes):
-            left[link, sample, state] = forward[sample, slot, state]
-            right[link, sample, state] = backward[sample, slot, state]
-        for part in range(link_first_part[link], link_stop_part[link]):
-            segment = part_segment[part]
-            target = left if segment < link_segment[link] else right
+        l_seg = link_segment[link]
+        p_first = link_first_part[link]
+        p_stop = link_stop_part[link]
+        left = np.empty(n_diplotypes)
+        right = np.empty(n_diplotypes)
+        terms = np.empty(n_diplotypes)
+        relabel = np.arange(n_states)
+        for sample in range(n_samples):
+            if not eligible[sample]:
+                continue
             for state in range(n_diplotypes):
-                target[link, sample, state] += part_emissions[sample, state_maps[segment, state], part]
-    return left, right
+                left[state] = forward[sample, slot, state]
+                right[state] = backward[sample, slot, state]
+            for part in range(p_first, p_stop):
+                segment = part_segment[part]
+                if segment < l_seg:
+                    for state in range(n_diplotypes):
+                        left[state] += part_emissions[sample, state_maps[segment, state], part]
+                else:
+                    for state in range(n_diplotypes):
+                        right[state] += part_emissions[sample, state_maps[segment, state], part]
+            identity = -np.inf
+            for state in range(n_diplotypes):
+                value = left[state] + right[state]
+                terms[state] = value
+                if value > identity:
+                    identity = value
+            order = np.argsort(terms)
+            for pair in range(n_pairs):
+                first_row = pairs[pair, 0]
+                second_row = pairs[pair, 1]
+                swapped = -np.inf
+                for position in range(n_diplotypes - 1, -1, -1):
+                    state = order[position]
+                    row = state // n_states
+                    column = state % n_states
+                    if row != first_row and row != second_row and column != first_row and column != second_row:
+                        swapped = terms[state]
+                        break
+                relabel[first_row] = second_row
+                relabel[second_row] = first_row
+                for row in (first_row, second_row):
+                    for column in range(n_states):
+                        value = (
+                            left[row * n_states + column]
+                            + right[relabel[row] * n_states + relabel[column]]
+                        )
+                        if value > swapped:
+                            swapped = value
+                for column in (first_row, second_row):
+                    for row in range(n_states):
+                        if row == first_row or row == second_row:
+                            continue
+                        value = (
+                            left[row * n_states + column]
+                            + right[row * n_states + relabel[column]]
+                        )
+                        if value > swapped:
+                            swapped = value
+                relabel[first_row] = first_row
+                relabel[second_row] = second_row
+                total[link, pair] += swapped - identity
 
 
 @kernel(overloads=_OVERLOADS["_add_transposition_gains"], cache=True, parallel=True, nogil=True)
@@ -351,6 +414,20 @@ def _add_transposition_gains(total, left, right, eligible, pairs, n_states):
                 relabel[first_row] = first_row
                 relabel[second_row] = second_row
                 total[link, pair] += swapped - identity
+
+
+def _is_read_builder(builder) -> bool:
+    """Whether ``builder`` wraps a read-state emission builder (ReadEmissionBuilder) that skips read matrices when
+    called with ``parts=``."""
+    from functools import partial
+
+    while True:
+        if isinstance(builder, partial):
+            builder = builder.func
+        elif hasattr(builder, "__wrapped__"):
+            builder = builder.__wrapped__
+        else:
+            return hasattr(builder, "sample_bytes")
 
 
 def _state_maps(perms: np.ndarray, n_states: int) -> np.ndarray:
@@ -809,9 +886,9 @@ def _relabel_linked(
                 reverse += found == 2
         return forward, reverse
 
-    def link_scores(start, stop, maps, parts=None):
-        """(left, right) link scores of the batch's samples under ``maps`` (``parts``: their part emissions when the
-        caller holds them)."""
+    def accumulate_link_gains(total, start, stop, maps, parts=None):
+        """Accumulate exact transposition gains of the batch's eligible samples into ``total`` using fused
+        thread-local link buffers (no [n_links, count, S^2] materialisation)."""
         parts = samples.part_emissions(start, stop) if parts is None else parts
         emissions = _relabelled_emissions(
             parts, np.arange(stop - start, dtype=np.int64), part_bin, part_segment, maps, n_bins
@@ -826,9 +903,22 @@ def _relabel_linked(
             log_destination,
         )
         del emissions
-        return _link_scores(
-            parts, part_segment, maps, link_slot, link_segment, link_first_part, link_stop_part, forward, backward
+        _add_link_transposition_gains(
+            total,
+            parts,
+            part_segment,
+            maps,
+            link_slot,
+            link_segment,
+            link_first_part,
+            link_stop_part,
+            forward,
+            backward,
+            eligible[start:stop],
+            pairs,
+            n_states,
         )
+        del forward, backward
 
     row_of_class = np.asarray([members[0] for members in classes], dtype=np.int64)
     # Error capabilities: a class has a panel-error state when it is called at a selected site. A suffix
@@ -900,9 +990,7 @@ def _relabel_linked(
         # Summed gains: each batch adds its samples in sample order (the same sums as one pass).
         total = np.zeros((len(links), len(pairs)))
         for start, stop, parts in samples.units(decode_width):
-            left, right = link_scores(start, stop, maps, parts)
-            _add_transposition_gains(total, left, right, eligible[start:stop], pairs, n_states)
-            del left, right
+            accumulate_link_gains(total, start, stop, maps, parts)
         # Rank score gains in tie classes, keeping the leftmost equivalent link and then pair order within a
         # class; rounding does not decide equivalent placements. Accept on exact per-sample painted switches.
         flats = np.flatnonzero(total.ravel() >= minimum_gain * unit)
@@ -1133,16 +1221,25 @@ def _relabel_linked(
     if not np.array_equal(new_states.anchored, states.anchored):
         return panel, _outcome("error_capabilities_changed", after=switches_before, **counts)
     switches_after = 0
+    new_alt = new_states.alt_probability()
+    # ReadEmissionBuilder skips read-matrix compilation when called with parts=; fidelity.painted_switches uses only
+    # the scalar emissions, so pass whole-bin parts for read-state builders to avoid building and discarding matrices.
+    verify_parts = (
+        {"parts": (bins.starts, bins.stops, np.arange(n_bins, dtype=np.int64))}
+        if _is_read_builder(emission_builder)
+        else {}
+    )
     for start, stop in spans:
         new_emissions, _, _ = emission_builder(
             *samples.source(start, stop),
             slice(start, stop),
-            new_states.alt_probability(),
+            new_alt,
             new_states.background_frequency,
             bins.starts,
             bins.stops,
             config,
             window_index=bins.window_index,
+            **verify_parts,
             **samples.columns(start, stop),
         )
         switches_after += int(

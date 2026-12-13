@@ -8,7 +8,6 @@ The site axis and every reduction follow the supplied contig order.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 from typing import Protocol
 
 import numpy as np
@@ -20,8 +19,9 @@ from ...contracts.relatedness import RelatednessFamilies, SourceStructure
 from ...core.concurrency import ThreadSource
 from ...core.errors import InputError
 from ..shared.material import partition_coordinates
-from .ancestry import apply_sources, composition, fit_sources, source_warnings
 from ..shared.observation import background_likelihoods, mix_likelihoods
+from ..shared.symmetry import ceil_snap as _ceil_snap, symmetric_stride
+from .ancestry import apply_sources, composition, fit_sources, source_warnings
 from .parameters import FamilyParameters
 from .search import FamilyFit, fit
 from .terms import family_terms, scaled_likelihoods
@@ -134,55 +134,62 @@ class FamilyTerms:
 
 
 def spaced_sites(sites: np.ndarray, positions: np.ndarray, reach_bp: int) -> np.ndarray:
-    """``sites`` (ascending indices) without every site closer than ``reach_bp`` to the previous kept one."""
-    if reach_bp <= 0 or len(sites) < 2:
+    """``sites`` (ascending indices) thinned to pairwise distance >= ``reach_bp`` by chromosome-mirror-symmetric
+    two-sided inward peeling inside each ``>= reach_bp``-separated cluster."""
+    n = len(sites)
+    if reach_bp <= 0 or n < 2:
         return sites
-    keep = np.ones(len(sites), dtype=bool)
-    last = positions[sites[0]]
-    for i in range(1, len(sites)):
-        if positions[sites[i]] - last < reach_bp:
-            keep[i] = False
-        else:
-            last = positions[sites[i]]
-    return sites[keep]
-
-
-def _ceil_snap(value: float) -> int:
-    """``math.ceil(value)`` snapped to an exact integer when ``value`` sits within ``1e-12`` relative rounding of it."""
-    if value <= 0.0:
-        return 0
-    nearest = round(value)
-    if nearest > 0 and abs(value - nearest) <= 1e-12 * max(1.0, abs(value)):
-        return int(nearest)
-    return math.ceil(value)
-
-
-def symmetric_stride(indices: np.ndarray, target: int) -> np.ndarray:
-    """Select ``target`` elements from ``indices`` (ascending) by uniform chromosome-mirror-symmetric spacing.
-
-    For ``target >= 2`` and ``len(indices) >= target``, keeps both endpoints and places paired picks at ``idx`` and
-    ``(len(indices) - 1) - idx``, so every even ``target`` (and every ``target`` when ``len(indices)`` is odd) is
-    exact under chromosome reversal. ``target == 1`` picks ``(len(indices) - 1) // 2`` to match all other odd targets.
-    """
-    n = len(indices)
-    if target <= 0 or n == 0:
-        return indices[:0]
-    if target >= n:
-        return indices
-    if target == 1:
-        mid = (n - 1) // 2
-        return indices[mid : mid + 1]
-    out = np.empty(target, dtype=np.int64)
-    half = target // 2
-    denom = target - 1
-    span = n - 1
-    k = np.arange(half, dtype=np.int64)
-    idx = (k * span + denom // 2) // denom
-    out[:half] = idx
-    out[target - half :] = (span - idx)[::-1]
-    if target % 2 == 1:
-        out[half] = span // 2
-    return indices[out]
+    pos = np.asarray(positions[sites], dtype=np.int64)
+    breaks = np.flatnonzero(np.diff(pos) >= reach_bp) + 1
+    starts = np.concatenate((np.array([0], dtype=np.int64), breaks))
+    stops = np.concatenate((breaks, np.array([n], dtype=np.int64)))
+    kept: list[int] = []
+    for c_s_raw, c_e_raw in zip(starts.tolist(), stops.tolist(), strict=True):
+        c_s, c_e = int(c_s_raw), int(c_e_raw)
+        if c_e - c_s == 1:
+            kept.append(c_s)
+            continue
+        left_picks: list[int] = []
+        right_picks: list[int] = []
+        l, r = c_s, c_e - 1
+        while l <= r:
+            if l == r:
+                left_picks.append(l)
+                break
+            if int(pos[r] - pos[l]) >= reach_bp:
+                left_picks.append(l)
+                right_picks.append(r)
+                next_l = l + 1
+                while next_l <= r and int(pos[next_l] - pos[l]) < reach_bp:
+                    next_l += 1
+                next_r = r - 1
+                while next_r >= l and int(pos[r] - pos[next_r]) < reach_bp:
+                    next_r -= 1
+                l, r = next_l, next_r
+            else:
+                span_rem = pos[r] - pos[l]
+                dists = np.abs(2 * (pos[l : r + 1] - pos[l]) - span_rem)
+                tied = np.flatnonzero(dists == dists.min())
+                if len(tied) == 1:
+                    left_picks.append(l + int(tied[0]))
+                elif not left_picks:
+                    left_gap = int(pos[c_s] - pos[c_s - 1]) if c_s > 0 else (1 << 62)
+                    right_gap = int(pos[c_e] - pos[c_e - 1]) if c_e < n else (1 << 62)
+                    right_key = (right_gap, int(pos[-1] - pos[c_e - 1]), n - c_e)
+                    left_key = (left_gap, int(pos[c_s] - pos[0]), c_s)
+                    pick_right = right_key > left_key
+                    if right_key == left_key:
+                        for i in range((n + 1) // 2):
+                            d_r = int(pos[-1] - pos[n - 1 - i])
+                            d_l = int(pos[i] - pos[0])
+                            if d_r != d_l:
+                                pick_right = d_r > d_l
+                                break
+                    left_picks.append(l + int(tied[-1] if pick_right else tied[0]))
+                break
+        kept.extend(left_picks)
+        kept.extend(reversed(right_picks))
+    return sites[np.asarray(kept, dtype=np.int64)]
 
 
 def cap_coldspot_plateaus(sites: np.ndarray, coordinates: np.ndarray, cap: int) -> np.ndarray:
@@ -337,11 +344,11 @@ def support_axis(
     terms: tuple[ContigTerms, ...], unit_morgans: float, tail_morgans: float
 ) -> tuple[tuple[tuple[int, int], ...], tuple[float, ...]]:
     """Support units of the pooled family-site axis (DESIGN_417 D5, RELCAL 1.1): each contig's first family site at
-    the running offset (no gap between contigs, configured order), cut into consecutive ``unit_morgans`` pieces
-    (a final piece shorter than ``tail_morgans`` joins the one before it; a site exactly at a cut belongs to the
-    unit on its right); empty units omitted. Returns each unit's site range on the concatenated axis and its
-    working Morgans (the coordinate of its last site minus that of the previous unit's last site; a gap without
-    sites is carried by the next unit); a degenerate axis of 0 Morgans is one unit of weight 1."""
+    the running offset (no gap between contigs, configured order), partitioned symmetrically across ``unit_count``
+    equal-length buckets via ``partition_coordinates`` (``split_symmetric_distances``; a final piece shorter than
+    ``tail_morgans`` joins the one before it); empty buckets omitted. Returns each unit's site range on the
+    concatenated axis and its telescoping midpoint-cut working Morgans (bounded by midpoints between adjacent
+    occupied units and the axis endpoints); a degenerate axis of 0 Morgans is one unit of weight 1."""
     parts, offset = [], 0.0
     for value in terms:
         if not len(value.coordinates):

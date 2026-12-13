@@ -115,21 +115,21 @@ class CanonicalOrderSource:
 
     def reads(self, contig: str, team: int = 1) -> ContigReads:
         """Return canonical int32[N,L,2] counts; input arrays remain unchanged."""
-        reads = self.inner.reads(contig, team) if isinstance(self.inner, VcfSource) else self.inner.reads(contig)
-        return self._reads(reads)
+        if isinstance(self.inner, VcfSource):
+            _, order = self._resolve()
+            if np.array_equal(order, np.arange(len(order))):
+                return self.inner.reads(contig, team)
+            return self.inner.reads(contig, team, sample_order=order, sample_ids=self.sample_ids())
+        return self._reads(self.inner.reads(contig))
 
     def read_with_payload(self, contig: str, team: int = 1) -> tuple[ContigReads, ContigPayload]:
-        """Permute the VCF reads and payload together, sharing the final counts buffer."""
+        """Permute the VCF reads and payload together, writing directly in canonical order without a second buffer."""
         if not isinstance(self.inner, VcfSource):
             raise SettingsError("only VCF sources have decoded input payloads")
-        reads, payload = self.inner.read_with_payload(contig, team)
-        canonical = self._reads(reads)
         _, order = self._resolve()
-        gt = payload.gt_types
-        if canonical is not reads and gt is not None:
-            gt = gt[order]
-            gt.flags.writeable = False
-        return canonical, replace(payload, sample_ids=canonical.sample_ids, counts=canonical.counts, gt_types=gt)
+        if np.array_equal(order, np.arange(len(order))):
+            return self.inner.read_with_payload(contig, team)
+        return self.inner.read_with_payload(contig, team, sample_order=order, sample_ids=self.sample_ids())
 
     def payload_identity(self, contig: str) -> str:
         """Canonical consumed VCF fields, or the simulation's resolved design and seed."""
@@ -150,6 +150,47 @@ class CanonicalOrderSource:
         if self.payload_identity(contig) != expected_identity:
             raise InvariantError(f"{contig}: simulation payload identity differs from evidence")
         return self
+
+    def verify_cached_payload(
+        self,
+        file: Any,
+        contig: str,
+        expected_identity: str,
+        expected_samples: Sequence[str] | None = None,
+    ) -> bool:
+        """Verify an unchanged source on resume without re-reading or SHA-256 hashing the VCF.
+
+        For VCF sources, returns True only when the checkpoint's ``input/payload-cache`` matches
+        the current payload schema, ``expected_identity``, canonical sample order (when supplied),
+        and live file stat metadata (resolved path, size, mtime_ns, inode, ctime_ns). Any miss or
+        metadata change returns False so the caller performs full ``verified_view`` verification.
+        For simulation sources, checks ``payload_identity(contig) == expected_identity`` directly.
+        """
+        if self.kind == "vcf":
+            if expected_samples is not None and tuple(expected_samples) != self.sample_ids():
+                return False
+            from ...store.protocol import _PAYLOAD_SCHEMA
+
+            if not file.has("input/payload-cache"):
+                return False
+            cached = file.get("input/payload-cache")
+            if cached.get("payload_schema") != _PAYLOAD_SCHEMA or cached.get("identity") != expected_identity:
+                return False
+            try:
+                status = self.path.stat()
+            except OSError:
+                return False
+            live = dict(
+                path=str(self.path.resolve()),
+                size=status.st_size,
+                mtime_ns=status.st_mtime_ns,
+                ino=status.st_ino,
+                ctime_ns=status.st_ctime_ns,
+            )
+            return cached.get("source") == live
+        if self.payload_identity(contig) != expected_identity:
+            raise InvariantError(f"{contig}: simulation payload identity differs from evidence")
+        return True
 
     def site_alleles(self, contig: str, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray, int | None]:
         """Source allele labels and header length at the requested input positions."""

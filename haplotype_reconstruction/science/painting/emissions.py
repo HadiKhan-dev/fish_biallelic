@@ -159,6 +159,29 @@ _OVERLOADS["_pair_bin_score"] = tuple(
     (*_window_inputs(readonly), *(types.int64,) * 7, types.float64, types.float64)
     for readonly in (False, True)
 )
+_OVERLOADS["_eval_site_laws"] = (
+    (
+        types.float64,
+        types.float64,
+        types.float64,
+        types.float64,
+        types.float64,
+        types.boolean,
+        types.float64,
+        types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+    ),
+)
+_OVERLOADS["_build_bin_reps"] = (
+    (
+        types.Array(types.uint8, 2, "C", readonly=False, aligned=True),
+        types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
+        types.int64,
+        types.int64,
+        types.int64,
+        types.Array(types.int64, 1, "C", readonly=False, aligned=True),
+        types.Array(types.int64, 1, "C", readonly=False, aligned=True),
+    ),
+)
 # tempered_into passes every input as a read-only view and the batch's outputs writable: one argument type.
 _OVERLOADS["_tempered_into"] = (
     (
@@ -442,53 +465,239 @@ def _pair_bin_score(
     return logs + math.log(product) - count * uniform_log
 
 
+@kernel(overloads=_OVERLOADS["_eval_site_laws"], cache=True, inline="always", nogil=True)
+def _eval_site_laws(l0, l1, l2, bg, fq, has_fill, floor_probability, law_log):
+    """Evaluate the 6 (or 11 with a single fractional fill allele) distinct clamped log site laws."""
+    if math.isnan(l0) or math.isnan(l1) or math.isnan(l2):
+        # Match _pair_bin_score's IEEE-754 dot product (l0*p0 + l1*p1 + l2*p2): any NaN GL propagates to all laws.
+        limit = 11 if has_fill else 6
+        for idx in range(limit):
+            law_log[idx] = math.nan
+        return
+    p = l0
+    if p < floor_probability:
+        p = floor_probability
+    law_log[0] = math.log(p)
+    p = l2
+    if p < floor_probability:
+        p = floor_probability
+    law_log[1] = math.log(p)
+    p = l1
+    if p < floor_probability:
+        p = floor_probability
+    law_log[2] = math.log(p)
+    om_bg = 1.0 - bg
+    p = l0 * om_bg + l1 * (1.0 - om_bg)
+    if p < floor_probability:
+        p = floor_probability
+    law_log[3] = math.log(p)
+    p = l1 * om_bg + l2 * bg
+    if p < floor_probability:
+        p = floor_probability
+    law_log[4] = math.log(p)
+    p0 = om_bg * om_bg
+    p2 = bg * bg
+    p1 = 1.0 - p0 - p2
+    p = l0 * p0 + l1 * p1 + l2 * p2
+    if p < floor_probability:
+        p = floor_probability
+    law_log[5] = math.log(p)
+    if has_fill:
+        om_fq = 1.0 - fq
+        p = l0 * om_fq + l2 * fq
+        if p < floor_probability:
+            p = floor_probability
+        law_log[6] = math.log(p)
+        fp0 = om_fq * om_fq
+        fp2 = fq * fq
+        fp1 = 1.0 - fp0 - fp2
+        p = l0 * fp0 + l1 * fp1 + l2 * fp2
+        if p < floor_probability:
+            p = floor_probability
+        law_log[7] = math.log(p)
+        p = l0 * om_fq + l1 * (1.0 - om_fq)
+        if p < floor_probability:
+            p = floor_probability
+        law_log[8] = math.log(p)
+        p = l1 * om_fq + l2 * fq
+        if p < floor_probability:
+            p = floor_probability
+        law_log[9] = math.log(p)
+        bp0 = om_fq * om_bg
+        bp2 = fq * bg
+        bp1 = 1.0 - bp0 - bp2
+        p = l0 * bp0 + l1 * bp1 + l2 * bp2
+        if p < floor_probability:
+            p = floor_probability
+        law_log[10] = math.log(p)
+
+
+@kernel(overloads=_OVERLOADS["_build_bin_reps"], cache=True, inline="always", nogil=True)
+def _build_bin_reps(codes, site_compact, s_start, s_stop, n_classes, class_rep, rep_class):
+    """Verify bin compactness and collapse classes with identical allele codes over [s_start, s_stop).
+
+    Returns n_rep_total (BACKGROUND last), or 0 when any site in the bin has >1 distinct fractional allele or NaN.
+    """
+    for s in range(s_start, s_stop):
+        if not site_compact[s]:
+            return np.int64(0)
+    n_rep = np.int64(0)
+    for c in range(n_classes):
+        found = np.int64(-1)
+        for r in range(n_rep):
+            rc = rep_class[r]
+            same = True
+            for s in range(s_start, s_stop):
+                if codes[s, c] != codes[s, rc]:
+                    same = False
+                    break
+            if same:
+                found = r
+                break
+        if found >= 0:
+            class_rep[c] = found
+        else:
+            class_rep[c] = n_rep
+            rep_class[n_rep] = c
+            n_rep += 1
+    class_rep[n_classes] = n_rep
+    rep_class[n_rep] = n_classes
+    return n_rep + 1
+
+
 @kernel(overloads=_OVERLOADS["_emission_kernel"], cache=True, parallel=True, nogil=True)
 def _emission_kernel(likelihoods, observed, alt_probability, background_frequency, bin_starts, bin_stops, log_floor):
-    """float64[N, S*S, B] binned log emissions, one task per sample x unordered pair.
+    """float64[N, S*S, B] binned log emissions, evaluating <= 11 unique site laws per observed site on compact bins.
 
-    The ordered states (a, b) and (b, a) have equal emissions (the genotype law
-    is symmetric in the two homologues), so each unordered pair is evaluated
-    once and stored at both.
+    The ordered states (a, b) and (b, a) have equal emissions (the genotype law is symmetric in the two homologues),
+    so each unique representative unordered pair is accumulated once and scattered to all matching ordered pairs.
     """
     n_samples = likelihoods.shape[0]
+    n_sites = likelihoods.shape[1]
     n_classes = alt_probability.shape[0]
     n_states = n_classes + 1
-    n_pairs = n_states * (n_states + 1) // 2
     n_bins = len(bin_starts)
     result = np.empty((n_samples, n_states * n_states, n_bins), dtype=np.float64)
+    if n_samples == 0 or n_bins == 0:
+        return result
     uniform_log = max(math.log(1.0 / 3.0), log_floor)
-    # One log per bin: multiply clamped site probabilities and take the product log once, rescaling before
-    # underflow. This evaluates the sum of floored log emissions with product accumulation.
     floor_probability = math.exp(log_floor)
-    for task in prange(n_samples * n_pairs):
-        sample = task // n_pairs
-        # Unordered pairs first <= second in row-major upper-triangle order.
-        pair = task % n_pairs
-        first = 0
-        while pair >= n_states - first:
-            pair -= n_states - first
-            first += 1
-        second = first + pair
-        state = first * n_states + second
-        mirror = second * n_states + first
-        for bin_index in range(n_bins):
-            score = _pair_bin_score(
-                likelihoods,
-                observed,
-                alt_probability,
-                background_frequency,
-                sample,
-                first,
-                second,
-                n_classes,
-                bin_starts[bin_index],
-                bin_stops[bin_index],
-                0,
+
+    codes = np.empty((n_sites, n_states), dtype=np.uint8)
+    fill_q = np.zeros(n_sites, dtype=np.float64)
+    site_has_fill = np.zeros(n_sites, dtype=np.bool_)
+    site_compact = np.ones(n_sites, dtype=np.bool_)
+    for s in prange(n_sites):
+        has_fill = False
+        fq = 0.0
+        ok = True
+        for c in range(n_classes):
+            q = alt_probability[c, s]
+            if q == 0.0:
+                codes[s, c] = 0
+            elif q == 1.0:
+                codes[s, c] = 1
+            elif math.isnan(q):
+                ok = False
+                break
+            else:
+                if not has_fill:
+                    has_fill = True
+                    fq = q
+                    codes[s, c] = 2
+                elif q == fq:
+                    codes[s, c] = 2
+                else:
+                    ok = False
+                    break
+        codes[s, n_classes] = 3
+        fill_q[s] = fq
+        site_has_fill[s] = has_fill
+        site_compact[s] = ok
+
+    class_rep = np.empty((n_bins, n_states), dtype=np.int64)
+    rep_class = np.empty((n_bins, n_states), dtype=np.int64)
+    bin_n_rep = np.empty(n_bins, dtype=np.int64)
+    for b in prange(n_bins):
+        bin_n_rep[b] = _build_bin_reps(
+            codes, site_compact, bin_starts[b], bin_stops[b], n_classes, class_rep[b], rep_class[b]
+        )
+
+    same_law = np.empty(4, dtype=np.int64)
+    same_law[0], same_law[1], same_law[2], same_law[3] = 0, 1, 6, 5
+    diff_law = np.empty(16, dtype=np.int64)
+    diff_law[0], diff_law[1], diff_law[2], diff_law[3] = 0, 2, 8, 3
+    diff_law[4], diff_law[5], diff_law[6], diff_law[7] = 2, 1, 9, 4
+    diff_law[8], diff_law[9], diff_law[10], diff_law[11] = 8, 9, 7, 10
+    diff_law[12], diff_law[13], diff_law[14], diff_law[15] = 3, 4, 10, 5
+
+    for task in prange(n_samples * n_bins):
+        sample = task // n_bins
+        bin_index = task % n_bins
+        s_start = bin_starts[bin_index]
+        s_stop = bin_stops[bin_index]
+        r_cnt = bin_n_rep[bin_index]
+        if r_cnt == 0:
+            for first in range(n_states):
+                for second in range(first, n_states):
+                    score = _pair_bin_score(
+                        likelihoods,
+                        observed,
+                        alt_probability,
+                        background_frequency,
+                        sample,
+                        first,
+                        second,
+                        n_classes,
+                        s_start,
+                        s_stop,
+                        0,
+                        floor_probability,
+                        uniform_log,
+                    )
+                    result[sample, first * n_states + second, bin_index] = score
+                    result[sample, second * n_states + first, bin_index] = score
+            continue
+        acc_same = np.zeros(r_cnt, dtype=np.float64)
+        acc_diff = np.zeros((r_cnt, r_cnt), dtype=np.float64)
+        law_log = np.empty(11, dtype=np.float64)
+        rc = np.empty(r_cnt, dtype=np.int64)
+        obs_count = np.int64(0)
+        for site in range(s_start, s_stop):
+            if not observed[sample, site]:
+                continue
+            obs_count += 1
+            _eval_site_laws(
+                likelihoods[sample, site, 0],
+                likelihoods[sample, site, 1],
+                likelihoods[sample, site, 2],
+                background_frequency[site],
+                fill_q[site],
+                site_has_fill[site],
                 floor_probability,
-                uniform_log,
+                law_log,
             )
-            result[sample, state, bin_index] = score
-            result[sample, mirror, bin_index] = score
+            for r in range(r_cnt):
+                c = np.int64(codes[site, rep_class[bin_index, r]])
+                rc[r] = c
+                acc_same[r] += law_log[same_law[c]]
+            for r1 in range(r_cnt):
+                row_base = rc[r1] * 4
+                for r2 in range(r1, r_cnt):
+                    acc_diff[r1, r2] += law_log[diff_law[row_base + rc[r2]]]
+        offset = obs_count * uniform_log
+        for r in range(r_cnt):
+            acc_same[r] -= offset
+            for r2 in range(r, r_cnt):
+                acc_diff[r, r2] -= offset
+        for first in range(n_states):
+            r1 = class_rep[bin_index, first]
+            result[sample, first * n_states + first, bin_index] = acc_same[r1]
+            for second in range(first + 1, n_states):
+                r2 = class_rep[bin_index, second]
+                val = acc_diff[r1, r2] if r1 <= r2 else acc_diff[r2, r1]
+                result[sample, first * n_states + second, bin_index] = val
+                result[sample, second * n_states + first, bin_index] = val
     return result
 
 
@@ -526,8 +735,8 @@ def _tempered_into(
     n_samples, n_sites, _ = values.shape
     n_classes = alt_probability.shape[0]
     n_states = n_classes + 1
-    n_pairs = n_states * (n_states + 1) // 2
     n_whole = last_bin - first_bin
+    n_parts = last_part - first_part
     design = np.empty((n_samples, n_whole))
     for sample in prange(n_samples):
         target = sample_offset + sample
@@ -553,37 +762,134 @@ def _tempered_into(
             for whole in range(first, last):
                 design[sample, whole] = d_val
             first = last
+    if n_samples == 0 or n_parts == 0:
+        return
     uniform_log = max(math.log(1.0 / 3.0), log_floor)
     floor_probability = math.exp(log_floor)
-    for task in prange(n_samples * n_pairs):
-        sample = task // n_pairs
-        pair = task % n_pairs
-        first = 0
-        while pair >= n_states - first:
-            pair -= n_states - first
-            first += 1
-        second = first + pair
-        state = first * n_states + second
-        mirror = second * n_states + first
-        for part in range(first_part, last_part):
-            score = _pair_bin_score(
-                values,
-                seen,
-                alt_probability,
-                background_frequency,
-                sample,
-                first,
-                second,
-                n_classes,
-                part_starts[part] - left,
-                part_stops[part] - left,
-                left,
+
+    codes = np.empty((n_sites, n_states), dtype=np.uint8)
+    fill_q = np.zeros(n_sites, dtype=np.float64)
+    site_has_fill = np.zeros(n_sites, dtype=np.bool_)
+    site_compact = np.ones(n_sites, dtype=np.bool_)
+    for s in prange(n_sites):
+        col = left + s
+        has_fill = False
+        fq = 0.0
+        ok = True
+        for c in range(n_classes):
+            q = alt_probability[c, col]
+            if q == 0.0:
+                codes[s, c] = 0
+            elif q == 1.0:
+                codes[s, c] = 1
+            elif math.isnan(q):
+                ok = False
+                break
+            else:
+                if not has_fill:
+                    has_fill = True
+                    fq = q
+                    codes[s, c] = 2
+                elif q == fq:
+                    codes[s, c] = 2
+                else:
+                    ok = False
+                    break
+        codes[s, n_classes] = 3
+        fill_q[s] = fq
+        site_has_fill[s] = has_fill
+        site_compact[s] = ok
+
+    class_rep = np.empty((n_parts, n_states), dtype=np.int64)
+    rep_class = np.empty((n_parts, n_states), dtype=np.int64)
+    part_n_rep = np.empty(n_parts, dtype=np.int64)
+    for p in prange(n_parts):
+        part = first_part + p
+        part_n_rep[p] = _build_bin_reps(
+            codes, site_compact, part_starts[part] - left, part_stops[part] - left, n_classes,
+            class_rep[p], rep_class[p],
+        )
+
+    same_law = np.empty(4, dtype=np.int64)
+    same_law[0], same_law[1], same_law[2], same_law[3] = 0, 1, 6, 5
+    diff_law = np.empty(16, dtype=np.int64)
+    diff_law[0], diff_law[1], diff_law[2], diff_law[3] = 0, 2, 8, 3
+    diff_law[4], diff_law[5], diff_law[6], diff_law[7] = 2, 1, 9, 4
+    diff_law[8], diff_law[9], diff_law[10], diff_law[11] = 8, 9, 7, 10
+    diff_law[12], diff_law[13], diff_law[14], diff_law[15] = 3, 4, 10, 5
+
+    for task in prange(n_samples * n_parts):
+        sample = task // n_parts
+        p = task % n_parts
+        part = first_part + p
+        s_start = part_starts[part] - left
+        s_stop = part_stops[part] - left
+        d_val = design[sample, part_bins[part] - first_bin]
+        target = sample_offset + sample
+        r_cnt = part_n_rep[p]
+        if r_cnt == 0:
+            for first in range(n_states):
+                for second in range(first, n_states):
+                    score = _pair_bin_score(
+                        values,
+                        seen,
+                        alt_probability,
+                        background_frequency,
+                        sample,
+                        first,
+                        second,
+                        n_classes,
+                        s_start,
+                        s_stop,
+                        left,
+                        floor_probability,
+                        uniform_log,
+                    )
+                    value = score / d_val
+                    raw[target, first * n_states + second, part] = value
+                    raw[target, second * n_states + first, part] = value
+            continue
+        acc_same = np.zeros(r_cnt, dtype=np.float64)
+        acc_diff = np.zeros((r_cnt, r_cnt), dtype=np.float64)
+        law_log = np.empty(11, dtype=np.float64)
+        rc = np.empty(r_cnt, dtype=np.int64)
+        obs_count = np.int64(0)
+        for site in range(s_start, s_stop):
+            if not seen[sample, site]:
+                continue
+            obs_count += 1
+            _eval_site_laws(
+                values[sample, site, 0],
+                values[sample, site, 1],
+                values[sample, site, 2],
+                background_frequency[left + site],
+                fill_q[site],
+                site_has_fill[site],
                 floor_probability,
-                uniform_log,
+                law_log,
             )
-            value = score / design[sample, part_bins[part] - first_bin]
-            raw[sample_offset + sample, state, part] = value
-            raw[sample_offset + sample, mirror, part] = value
+            for r in range(r_cnt):
+                c = np.int64(codes[site, rep_class[p, r]])
+                rc[r] = c
+                acc_same[r] += law_log[same_law[c]]
+            for r1 in range(r_cnt):
+                row_base = rc[r1] * 4
+                for r2 in range(r1, r_cnt):
+                    acc_diff[r1, r2] += law_log[diff_law[row_base + rc[r2]]]
+        offset = obs_count * uniform_log
+        inv_d = 1.0 / d_val
+        for r in range(r_cnt):
+            acc_same[r] = (acc_same[r] - offset) * inv_d
+            for r2 in range(r, r_cnt):
+                acc_diff[r, r2] = (acc_diff[r, r2] - offset) * inv_d
+        for first in range(n_states):
+            r1 = class_rep[p, first]
+            raw[target, first * n_states + first, part] = acc_same[r1]
+            for second in range(first + 1, n_states):
+                r2 = class_rep[p, second]
+                value = acc_diff[r1, r2] if r1 <= r2 else acc_diff[r2, r1]
+                raw[target, first * n_states + second, part] = value
+                raw[target, second * n_states + first, part] = value
 
 
 def tempered_into(

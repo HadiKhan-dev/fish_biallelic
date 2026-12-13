@@ -60,6 +60,7 @@ test exactly. A sample for which the candidate has no mass at all contributes IM
 
 from __future__ import annotations
 
+import hashlib
 import math
 
 import numpy as np
@@ -67,16 +68,29 @@ from numba import prange, types
 
 from haplotype_reconstruction.core.kernels import kernel
 
-from .refinement.window import capacity, cover, locate, site_cost, site_logs, sites_of
+from .refinement.overloads import overloads_for
+from .refinement.window import (
+    capacity,
+    cover,
+    gap_cost,
+    informative_at,
+    locate,
+    site_cost,
+    site_logs,
+    sites_of,
+)
 
 __all__ = [
-    "ordered_code", "site_profile", "tail_gains", "passing_candidates", "choose_exchange", "candidate_price",
-    "exchange_tails",
+    "ordered_code", "site_profile", "evidence_profile", "tail_gains", "tail_gains_for_samples",
+    "passing_candidates", "choose_exchange", "candidate_price", "exchange_tails",
 ]
 
 _B1 = types.boolean[::1]
 _B2 = types.boolean[:, ::1]
+_EVIDENCE_RO = types.Array(types.float32, 3, "C", readonly=True)
+_EVIDENCE_RW = types.Array(types.float32, 3, "C", readonly=False)
 _F = types.float64
+_F1 = types.float64[::1]
 _F2 = types.float64[:, ::1]
 _F3 = types.float64[:, :, ::1]
 _I1 = types.int64[::1]
@@ -109,7 +123,7 @@ def site_profile(window, samples):
     return active, costs
 
 
-@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "_site_profile"), cache=True, parallel=True, nogil=True)
 def _site_profile(window, active, costs):
     samples, sites = active.shape
     span = capacity(window)
@@ -124,6 +138,50 @@ def _site_profile(window, active, costs):
                     continue
                 active[sample, site] = True
                 costs[sample, site] = site_cost(window, sample, forward, column, row)
+
+
+@kernel(
+    overloads=(
+        (_EVIDENCE_RO, _B1, _F1, types.int64),
+        (_EVIDENCE_RW, _B1, _F1, types.int64),
+    ),
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def evidence_profile(ev, kept, hazards, founders):
+    """(active bool[S, L], costs float32[S, L]) directly from component evidence without building Windows.
+
+    Exact equivalent of site_profile(window, samples) for forward orientation: active[s, f] marks every kept
+    informative site of sample s and costs[s, f] holds the forward switch cost entering f from s's previous
+    informative site (+inf at skipped sites and each sample's first informative site).
+    """
+    samples, sites = ev.shape[0], ev.shape[1]
+    active = np.zeros((samples, sites), np.bool_)
+    costs = np.full((samples, sites), np.inf, np.float32)
+    K = float(founders)
+    unit = np.empty(sites, np.float32)
+    for t in range(sites):
+        unit[t] = gap_cost(0.0 + hazards[t], K)
+    for s in prange(samples):
+        seen = False
+        mass = 0.0
+        last = -1
+        for f in range(sites):
+            if seen:
+                mass += hazards[f]
+            if not informative_at(ev, kept, s, f):
+                continue
+            active[s, f] = True
+            if seen:
+                if last == f - 1:
+                    costs[s, f] = unit[f]
+                else:
+                    costs[s, f] = gap_cost(mass, K)
+            seen = True
+            mass = 0.0
+            last = f
+    return active, costs
 
 
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
@@ -145,6 +203,191 @@ def _founder_step(source, target, work, t, founders, classes):
                 target[x, y, c] = (1.0 - t) * work[x, y, c] + t * pooled
 
 
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _sample_tail_gains(
+    sample, out_row, alleles, offsets, active, costs, terms, edges, initial, site_laws, bypass, weight, memoryless, gains
+):
+    """Compute one sample's tail-exchange log-likelihood ratios into ``gains[out_row]``."""
+    founders, sites = alleles.shape
+    blocks = len(offsets) - 1
+    all_classes = terms.shape[3]
+    classes = 1 if bypass[sample] else all_classes
+    state = np.zeros((founders, founders, classes))
+    work = np.zeros((founders, founders, classes))
+    other = np.zeros((founders, founders, classes))
+    factor = np.zeros((10, classes))
+    edge = np.zeros((classes, classes))
+    alpha = np.zeros((blocks, founders, founders, classes))
+    joint = np.zeros((founders, founders))
+    before = np.zeros((founders, founders + 1))     # before[x, j]: joint[x, :j] summed
+    after = np.zeros((founders, founders + 1))      # after[x, j]: joint[x, j:] summed
+    middle = np.zeros(founders)
+    have = np.zeros(blocks, dtype=np.bool_)
+    begun = False
+    first_active = -1
+    cut = 1
+    alive = True
+    for site in range(sites):
+        while cut < blocks and offsets[cut] <= site:
+            if begun:
+                alpha[cut] = state
+                have[cut] = True
+            cut += 1
+        if not active[sample, site]:
+            continue
+        if begun:
+            cost = np.float64(costs[sample, site])   # F's stored cost; the weight in full precision
+            if cost < np.inf:
+                _founder_step(state, other, work, math.exp(-cost), founders, classes)
+                state[:] = other
+            if classes > 1 and memoryless:
+                for x in range(founders):
+                    for y in range(founders):
+                        pooled = 0.0
+                        for old in range(classes):
+                            pooled += state[x, y, old]
+                        for new in range(classes):
+                            state[x, y, new] = pooled * site_laws[sample, site, new]
+            elif classes > 1:
+                for old in range(classes):
+                    for new in range(classes):
+                        edge[old, new] = math.exp(edges[sample, site, old, new])
+                for x in range(founders):
+                    for y in range(founders):
+                        for new in range(classes):
+                            value = 0.0
+                            for old in range(classes):
+                                value += state[x, y, old] * edge[old, new]
+                            other[x, y, new] = value
+                state[:] = other
+        else:
+            for x in range(founders):
+                for y in range(founders):
+                    for c in range(classes):
+                        state[x, y, c] = math.exp(initial[sample, c]) if classes > 1 else 1.0
+            begun = True
+            first_active = site
+        for code in range(10):
+            for c in range(classes):
+                factor[code, c] = math.exp(weight * terms[sample, site, code, c])
+        top = 0.0
+        for x in range(founders):
+            ax = alleles[x, site]
+            for y in range(founders):
+                code = ordered_code(ax, alleles[y, site])
+                for c in range(classes):
+                    value = state[x, y, c] * factor[code, c]
+                    state[x, y, c] = value
+                    top = max(top, value)
+        if not top > 0.0:
+            alive = False
+            break
+        state /= top
+    if first_active < 0 or not alive:
+        return
+    # backward: `state` is the likelihood of every later site given the state after the current site
+    state[:] = 1.0
+    pending = other
+    pending_site = -1
+    cut = blocks - 1
+    for site in range(sites - 1, first_active - 1, -1):
+        if not active[sample, site]:
+            continue
+        # the cuts between this active site and the next later one take the pending boundary message
+        while cut >= 1 and offsets[cut] > site:
+            if pending_site >= 0 and offsets[cut] <= pending_site and have[cut]:
+                # joint[x, y]: the current panel's mass through founder pair (x, y) at the boundary
+                total = 0.0
+                for x in range(founders):
+                    for y in range(founders):
+                        value = 0.0
+                        for c in range(classes):
+                            value += alpha[cut, x, y, c] * pending[x, y, c]
+                        joint[x, y] = value
+                        total += value
+                if total > 0.0:
+                    for x in range(founders):
+                        running = 0.0
+                        for y in range(founders):
+                            before[x, y] = running
+                            running += joint[x, y]
+                        before[x, founders] = running
+                        running = 0.0
+                        after[x, founders] = 0.0
+                        for y in range(founders - 1, -1, -1):
+                            running += joint[x, y]
+                            after[x, y] = running
+                    pair = 0
+                    for a in range(founders):
+                        for x in range(founders):
+                            middle[x] = 0.0             # joint[x, a + 1 : b] summed, as b advances
+                        for b in range(a + 1, founders):
+                            # the candidate's mass, every term non-negative: pairs that use neither row keep
+                            # their mass (each row's columns below a, between a and b, above b: sums built by
+                            # additions only); pairs that use a or b continue on the other row's backward message
+                            mass = 0.0
+                            for x in range(founders):
+                                if x != a and x != b:
+                                    mass += before[x, a] + middle[x] + after[x, b + 1]
+                                middle[x] += joint[x, b]
+                            for c in range(classes):
+                                for y in range(founders):
+                                    py = b if y == a else (a if y == b else y)
+                                    mass += alpha[cut, a, y, c] * pending[b, py, c]
+                                    mass += alpha[cut, b, y, c] * pending[a, py, c]
+                                for x in range(founders):
+                                    if x == a or x == b:
+                                        continue
+                                    mass += alpha[cut, x, a, c] * pending[x, b, c]
+                                    mass += alpha[cut, x, b, c] * pending[x, a, c]
+                            gains[out_row, cut, pair] = math.log(mass / total) if mass > 0.0 else IMPOSSIBLE
+                            pair += 1
+            cut -= 1
+        if site == first_active:
+            break
+        for code in range(10):
+            for c in range(classes):
+                factor[code, c] = math.exp(weight * terms[sample, site, code, c])
+        for x in range(founders):
+            ax = alleles[x, site]
+            for y in range(founders):
+                code = ordered_code(ax, alleles[y, site])
+                for c in range(classes):
+                    work[x, y, c] = state[x, y, c] * factor[code, c]
+        if classes > 1 and memoryless:
+            for x in range(founders):
+                for y in range(founders):
+                    pooled = 0.0
+                    for new in range(classes):
+                        pooled += site_laws[sample, site, new] * work[x, y, new]
+                    for old in range(classes):
+                        state[x, y, old] = pooled
+        elif classes > 1:
+            for old in range(classes):
+                for new in range(classes):
+                    edge[old, new] = math.exp(edges[sample, site, old, new])
+            for x in range(founders):
+                for y in range(founders):
+                    for old in range(classes):
+                        value = 0.0
+                        for new in range(classes):
+                            value += edge[old, new] * work[x, y, new]
+                        state[x, y, old] = value
+        else:
+            state[:] = work
+        cost = np.float64(costs[sample, site])
+        if cost < np.inf:
+            _founder_step(state, pending, work, math.exp(-cost), founders, classes)
+        else:
+            pending[:] = state
+        top = pending.max()
+        if not top > 0.0:
+            break
+        pending /= top
+        pending_site = site
+        state[:] = pending
+
+
 @kernel(
     overloads=((_H2, _I1, _B2, _S2, _F4, _F4, _F2, _F3, _B1, _F, types.boolean),),
     cache=True, parallel=True, nogil=True,
@@ -160,187 +403,39 @@ def tail_gains(alleles, offsets, active, costs, terms, edges, initial, site_laws
     bool[n]: science.painting.read_pairs.ordered_pair_terms; weight: the path strength; memoryless: draw the read
     class afresh from the site's class law at every site instead of moving it by the class operator (the same
     score without read memory; a bypassed sample has one class and is the same either way)."""
-    founders, sites = alleles.shape
+    founders = alleles.shape[0]
     blocks = len(offsets) - 1
     pairs = founders * (founders - 1) // 2
-    all_classes = terms.shape[3]
     gains = np.zeros((len(active), blocks, pairs))
     for sample in prange(len(active)):
-        classes = 1 if bypass[sample] else all_classes
-        state = np.zeros((founders, founders, classes))
-        work = np.zeros((founders, founders, classes))
-        other = np.zeros((founders, founders, classes))
-        factor = np.zeros((10, classes))
-        edge = np.zeros((classes, classes))
-        alpha = np.zeros((blocks, founders, founders, classes))
-        joint = np.zeros((founders, founders))
-        before = np.zeros((founders, founders + 1))     # before[x, j]: joint[x, :j] summed
-        after = np.zeros((founders, founders + 1))      # after[x, j]: joint[x, j:] summed
-        middle = np.zeros(founders)
-        have = np.zeros(blocks, dtype=np.bool_)
-        begun = False
-        first_active = -1
-        cut = 1
-        alive = True
-        for site in range(sites):
-            while cut < blocks and offsets[cut] <= site:
-                if begun:
-                    alpha[cut] = state
-                    have[cut] = True
-                cut += 1
-            if not active[sample, site]:
-                continue
-            if begun:
-                cost = np.float64(costs[sample, site])   # F's stored cost; the weight in full precision
-                if cost < np.inf:
-                    _founder_step(state, other, work, math.exp(-cost), founders, classes)
-                    state[:] = other
-                if classes > 1 and memoryless:
-                    for x in range(founders):
-                        for y in range(founders):
-                            pooled = 0.0
-                            for old in range(classes):
-                                pooled += state[x, y, old]
-                            for new in range(classes):
-                                state[x, y, new] = pooled * site_laws[sample, site, new]
-                elif classes > 1:
-                    for old in range(classes):
-                        for new in range(classes):
-                            edge[old, new] = math.exp(edges[sample, site, old, new])
-                    for x in range(founders):
-                        for y in range(founders):
-                            for new in range(classes):
-                                value = 0.0
-                                for old in range(classes):
-                                    value += state[x, y, old] * edge[old, new]
-                                other[x, y, new] = value
-                    state[:] = other
-            else:
-                for x in range(founders):
-                    for y in range(founders):
-                        for c in range(classes):
-                            state[x, y, c] = math.exp(initial[sample, c]) if classes > 1 else 1.0
-                begun = True
-                first_active = site
-            for code in range(10):
-                for c in range(classes):
-                    factor[code, c] = math.exp(weight * terms[sample, site, code, c])
-            top = 0.0
-            for x in range(founders):
-                ax = alleles[x, site]
-                for y in range(founders):
-                    code = ordered_code(ax, alleles[y, site])
-                    for c in range(classes):
-                        value = state[x, y, c] * factor[code, c]
-                        state[x, y, c] = value
-                        top = max(top, value)
-            if not top > 0.0:
-                alive = False
-                break
-            state /= top
-        if first_active < 0 or not alive:
-            continue
-        # backward: `state` is the likelihood of every later site given the state after the current site
-        state[:] = 1.0
-        pending = other
-        pending_site = -1
-        cut = blocks - 1
-        for site in range(sites - 1, first_active - 1, -1):
-            if not active[sample, site]:
-                continue
-            # the cuts between this active site and the next later one take the pending boundary message
-            while cut >= 1 and offsets[cut] > site:
-                if pending_site >= 0 and offsets[cut] <= pending_site and have[cut]:
-                    # joint[x, y]: the current panel's mass through founder pair (x, y) at the boundary
-                    total = 0.0
-                    for x in range(founders):
-                        for y in range(founders):
-                            value = 0.0
-                            for c in range(classes):
-                                value += alpha[cut, x, y, c] * pending[x, y, c]
-                            joint[x, y] = value
-                            total += value
-                    if total > 0.0:
-                        for x in range(founders):
-                            running = 0.0
-                            for y in range(founders):
-                                before[x, y] = running
-                                running += joint[x, y]
-                            before[x, founders] = running
-                            running = 0.0
-                            after[x, founders] = 0.0
-                            for y in range(founders - 1, -1, -1):
-                                running += joint[x, y]
-                                after[x, y] = running
-                        pair = 0
-                        for a in range(founders):
-                            for x in range(founders):
-                                middle[x] = 0.0             # joint[x, a + 1 : b] summed, as b advances
-                            for b in range(a + 1, founders):
-                                # the candidate's mass, every term non-negative: pairs that use neither row keep
-                                # their mass (each row's columns below a, between a and b, above b: sums built by
-                                # additions only); pairs that use a or b continue on the other row's backward message
-                                mass = 0.0
-                                for x in range(founders):
-                                    if x != a and x != b:
-                                        mass += before[x, a] + middle[x] + after[x, b + 1]
-                                    middle[x] += joint[x, b]
-                                for c in range(classes):
-                                    for y in range(founders):
-                                        py = b if y == a else (a if y == b else y)
-                                        mass += alpha[cut, a, y, c] * pending[b, py, c]
-                                        mass += alpha[cut, b, y, c] * pending[a, py, c]
-                                    for x in range(founders):
-                                        if x == a or x == b:
-                                            continue
-                                        mass += alpha[cut, x, a, c] * pending[x, b, c]
-                                        mass += alpha[cut, x, b, c] * pending[x, a, c]
-                                gains[sample, cut, pair] = math.log(mass / total) if mass > 0.0 else IMPOSSIBLE
-                                pair += 1
-                cut -= 1
-            if site == first_active:
-                break
-            for code in range(10):
-                for c in range(classes):
-                    factor[code, c] = math.exp(weight * terms[sample, site, code, c])
-            for x in range(founders):
-                ax = alleles[x, site]
-                for y in range(founders):
-                    code = ordered_code(ax, alleles[y, site])
-                    for c in range(classes):
-                        work[x, y, c] = state[x, y, c] * factor[code, c]
-            if classes > 1 and memoryless:
-                for x in range(founders):
-                    for y in range(founders):
-                        pooled = 0.0
-                        for new in range(classes):
-                            pooled += site_laws[sample, site, new] * work[x, y, new]
-                        for old in range(classes):
-                            state[x, y, old] = pooled
-            elif classes > 1:
-                for old in range(classes):
-                    for new in range(classes):
-                        edge[old, new] = math.exp(edges[sample, site, old, new])
-                for x in range(founders):
-                    for y in range(founders):
-                        for old in range(classes):
-                            value = 0.0
-                            for new in range(classes):
-                                value += edge[old, new] * work[x, y, new]
-                            state[x, y, old] = value
-            else:
-                state[:] = work
-            cost = np.float64(costs[sample, site])
-            if cost < np.inf:
-                _founder_step(state, pending, work, math.exp(-cost), founders, classes)
-            else:
-                pending[:] = state
-            top = pending.max()
-            if not top > 0.0:
-                break
-            pending /= top
-            pending_site = site
-            state[:] = pending
+        _sample_tail_gains(
+            sample, sample, alleles, offsets, active, costs, terms, edges, initial, site_laws, bypass,
+            weight, memoryless, gains,
+        )
+    return gains
+
+
+@kernel(
+    overloads=((_H2, _I1, _B2, _S2, _F4, _F4, _F2, _F3, _B1, _F, types.boolean, _I1),),
+    cache=True, parallel=True, nogil=True,
+)
+def tail_gains_for_samples(
+    alleles, offsets, active, costs, terms, edges, initial, site_laws, bypass, weight, memoryless, sample_indices
+):
+    """float64[len(sample_indices), B, P]: tail_gains evaluated only for the selected batch sample indices,
+    reading directly from the batch arrays without copying terms or edges (skipping bypassed samples on
+    memoryless=True passes)."""
+    founders = alleles.shape[0]
+    blocks = len(offsets) - 1
+    pairs = founders * (founders - 1) // 2
+    n_selected = len(sample_indices)
+    gains = np.zeros((n_selected, blocks, pairs))
+    for pos in prange(n_selected):
+        sample = sample_indices[pos]
+        _sample_tail_gains(
+            sample, pos, alleles, offsets, active, costs, terms, edges, initial, site_laws, bypass,
+            weight, memoryless, gains,
+        )
     return gains
 
 
@@ -363,15 +458,82 @@ def passing_candidates(total, strongest, quantum, memory=None, memory_strongest=
     return passing
 
 
-def choose_exchange(total, strongest, quantum, memory=None, memory_strongest=None, price=0.0):
+def _symmetric_panel_digest(rows: np.ndarray) -> bytes:
+    """Mirror- and row-order-invariant SHA-256 digest of a K x B panel row matrix."""
+    arr = np.ascontiguousarray(rows, dtype="<i8")
+    per_row = []
+    for r in range(arr.shape[0]):
+        fwd = arr[r].tobytes()
+        rev = arr[r, ::-1].tobytes()
+        per_row.append(hashlib.sha256((fwd + rev) if fwd <= rev else (rev + fwd)).digest())
+    per_row.sort()
+    return hashlib.sha256(b"".join(per_row)).digest()
+
+
+def _pair_from_index(founders: int, pair: int) -> tuple[int, int]:
+    """(a, b) with 0 <= a < b < founders for lexicographic pair index ``pair``."""
+    idx = int(pair)
+    for a in range(founders):
+        span = founders - 1 - a
+        if idx < span:
+            return a, a + 1 + idx
+        idx -= span
+    raise IndexError(pair)
+
+
+def choose_exchange(
+    total,
+    strongest,
+    quantum,
+    memory=None,
+    memory_strongest=None,
+    price=0.0,
+    *,
+    rows=None,
+    pairs=None,
+    tie_quantum=None,
+):
     """The candidate to commit, or None: (cut, pair index, cohort gain, gain without its strongest sample): the
-    largest score gain among passing_candidates, ties to the lowest (cut, pair)."""
+    largest score gain among passing_candidates. When ``rows`` or ``tie_quantum`` is given, candidates within
+    ``tie_quantum`` (default ``quantum``) of the best passing score gain break ties by symmetric canonical digest
+    of ``exchange_tails(rows, cut, a, b)`` and center distance ``abs(2 * cut - blocks)``."""
     total = np.asarray(total, np.float64)
     passing = passing_candidates(total, strongest, quantum, memory, memory_strongest, price)
     if not passing.any():
         return None
     best = np.where(passing, total, -np.inf)
-    cut, pair = np.unravel_index(int(np.argmax(best)), best.shape)  # argmax: the first of equal maxima
+    if rows is None and tie_quantum is None:
+        cut, pair = np.unravel_index(int(np.argmax(best)), best.shape)  # argmax: the first of equal maxima
+        return int(cut), int(pair), float(total[cut, pair]), float(total[cut, pair] - np.asarray(strongest)[cut, pair])
+    top = float(np.max(best))
+    tq = float(quantum) if tie_quantum is None else float(tie_quantum)
+    tied_cuts, tied_pairs = np.nonzero(passing & (total >= top - tq))
+    blocks = total.shape[0]
+    if len(tied_cuts) == 1:
+        cut, pair = int(tied_cuts[0]), int(tied_pairs[0])
+    elif rows is not None:
+        rows_arr = np.asarray(rows)
+        founders = rows_arr.shape[0]
+        best_key = None
+        cut, pair = int(tied_cuts[0]), int(tied_pairs[0])
+        for c_val, p_val in zip(tied_cuts.tolist(), tied_pairs.tolist(), strict=True):
+            if pairs is not None:
+                a, b = int(pairs[p_val][0]), int(pairs[p_val][1])
+            else:
+                a, b = _pair_from_index(founders, p_val)
+            digest = _symmetric_panel_digest(exchange_tails(rows_arr, c_val, a, b))
+            key = (digest, abs(2 * c_val - blocks), c_val, p_val)
+            if best_key is None or key < best_key:
+                best_key = key
+                cut, pair = c_val, p_val
+    else:
+        best_key = None
+        cut, pair = int(tied_cuts[0]), int(tied_pairs[0])
+        for c_val, p_val in zip(tied_cuts.tolist(), tied_pairs.tolist(), strict=True):
+            key = (abs(2 * c_val - blocks), c_val, p_val)
+            if best_key is None or key < best_key:
+                best_key = key
+                cut, pair = c_val, p_val
     return int(cut), int(pair), float(total[cut, pair]), float(total[cut, pair] - np.asarray(strongest)[cut, pair])
 
 

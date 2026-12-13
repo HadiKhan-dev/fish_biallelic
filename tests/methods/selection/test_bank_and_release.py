@@ -251,12 +251,13 @@ def test_tied_panel_consensus_intersects_rows_and_combines_released_uncertainty(
     result, withheld = rounds._consensus_panel(_task(first.fit.panel), first, own, [first, peer], None,
                                               PathReleaseParameters())
     assert withheld == 1
-    assert_array_equal(result.calls, [[-1, -1], [0, -1]])
-    assert_array_equal(result.support, [[0, 0], [2, 0]])
+    # Row 0 agrees at both latent sites (site 1 call-disagreed); row 1 preserves agreed site 0 and withholds site 1.
+    assert_array_equal(result.calls, [[0, -1], [1, -1]])
+    assert_array_equal(result.support, [[2, 0], [3, 0]])
     assert_array_equal(result.unknown_slots, [1, 0])
-    # Each shared row's ALT probability is the least confident of the compatible fits' (here both on the REF side).
+    # Each latent-agreed site takes the least confident ALT probability; latent-disagreed sites reset to 0.5.
     # Stored values copied from the inputs: the tolerance only allows for the float conversion of the literals.
-    assert_allclose(result.alt_probability, [[0.5, 0.5], [0.2, 0.3]], rtol=0, atol=1e-10)
+    assert_allclose(result.alt_probability, [[0.2, 0.3], [0.95, 0.5]], rtol=0, atol=1e-10)
     assert result.unknown_mass == 0.25  # one unknown copy among four
 
 
@@ -264,8 +265,8 @@ def test_tied_panel_consensus_intersects_rows_and_combines_released_uncertainty(
 def test_tied_panel_consensus_stores_a_posterior_that_reads_as_a_call_only_where_every_alternative_does(monkeypatch):
     from haplotype_reconstruction.science.assembly.prepared import read_alleles
 
-    # the shared row [1, 1, 0]: site 0 is held at 0.99 by one alternative and 0.75 by the other, site 1 at 0.99 and
-    # 0.90, site 2 on different sides of 1/2 (0.10 and 0.60)
+    # Row 0 ([1, 1, 0] in both): site 0 is held at 0.99 by one alternative and 0.75 by the other, site 1 at 0.99 and
+    # 0.90, site 2 on different sides of 1/2 (0.10 and 0.60). Row 1 ([0, 0, 1] vs [0, 1, 1]) agrees at sites 0 and 2.
     first = _outcome([[1, 1, 0], [0, 0, 1]], probability=[[0.99, 0.99, 0.10], [0.05, 0.05, 0.95]])
     peer = _outcome([[1, 1, 0], [0, 1, 1]], probability=[[0.75, 0.90, 0.60], [0.05, 0.95, 0.95]])
 
@@ -280,13 +281,13 @@ def test_tied_panel_consensus_stores_a_posterior_that_reads_as_a_call_only_where
     result, withheld = rounds._consensus_panel(_task(first.fit.panel), first, own, [first, peer], None,
                                               PathReleaseParameters())
     assert withheld == 1
-    (shared,) = np.flatnonzero((result.calls >= 0).any(axis=1))
-    assert_array_equal(result.calls[shared], [-1, 1, -1])
-    # values copied from the alternatives (0.75, 0.90) or the exact constant 1/2: equal by construction
-    assert_array_equal(result.alt_probability[shared], [0.75, 0.90, 0.5])
+    # Lexsort orders [-1, 1, -1] (row 0) before [0, -1, 1] (row 1).
+    assert_array_equal(result.calls, [[-1, 1, -1], [0, -1, 1]])
+    # Values copied from the alternatives or the exact constant 1/2: equal by construction.
+    assert_array_equal(result.alt_probability, [[0.75, 0.90, 0.5], [0.05, 0.5, 0.95]])
     reading = read_alleles(result.alt_probability, result.kept, level)
-    assert_array_equal(reading[shared], [-1, 1, -1])  # the alternatives' mean (0.87, 0.945, 0.35) would read site 0 as ALT
-    assert_array_equal(reading[1 - shared], [-1, -1, -1])
+    assert_array_equal(reading[0], [-1, 1, -1])  # the alternatives' mean (0.87, 0.945, 0.35) would read site 0 as ALT
+    assert_array_equal(reading[1], [0, -1, 1])  # agreed sites 0 and 2 preserved, disagreed site 1 withheld
     # REF and ALT exchanged: the mirrored posteriors give the mirrored stored value
     assert_array_equal(rounds._least_confident([[0.01, 0.01, 0.90], [0.25, 0.10, 0.40]]), [0.25, 0.10, 0.5])
     assert_array_equal(rounds._least_confident([[0.5, 0.85], [0.5, 0.85]]), [0.5, 0.85])

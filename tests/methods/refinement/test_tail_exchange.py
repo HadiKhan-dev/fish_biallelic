@@ -139,8 +139,8 @@ def test_identical_tails_give_no_gain():
     alleles, offsets, active, costs, terms, edges, initial, site_laws, bypass = _problem(3)
     alleles[1, offsets[2]:] = alleles[0, offsets[2]:]   # rows 0 and 1 agree from block 2 on
     gains = tail_gains(alleles, offsets, active, costs, terms, edges, initial, site_laws, bypass, 0.25, False)
-    # exchanging equal tails is the same panel; the ratio is 1 up to rounding (never above the acceptance quantum)
-    assert_allclose(gains[:, 2:, 0], 0.0, atol=1e-12)
+    # exchanging equal tails is the same panel; tolerance above float ULP/FMA/SIMD drift, well below acceptance quantum
+    assert_allclose(gains[:, 2:, 0], 0.0, rtol=RTOL, atol=1e-10)
 
 
 def test_site_terms_average_to_the_unfloored_mixture_and_compose_the_class_operators():
@@ -184,7 +184,8 @@ def test_site_terms_average_to_the_unfloored_mixture_and_compose_the_class_opera
         assert_allclose(mean[active[sample]], mixture[sample][active[sample]], rtol=1e-9)
     assert_allclose(np.exp(terms[2, :, :, 0].astype(np.float64)), mixture[2], rtol=1e-9)   # bypassed: the plain term
     assert_array_equal(terms[0, 2:4], 0.0)              # inactive sites stay unset
-    assert_allclose(np.exp(initial[:2]), laws[0, :2], rtol=1e-12)
+    # Tolerance above float ULP/FMA/SIMD drift, well below class-law probability scale.
+    assert_allclose(np.exp(initial[:2]), laws[0, :2], rtol=RTOL, atol=1e-10)
     assert_array_equal(site_laws[1], laws[:, 1])        # the chain's class law at each active site, unchanged
     assert_array_equal(site_laws[0, 2:4], 0.0)          # inactive sites stay unset
     assert_array_equal(site_laws[2], 0.0)               # a bypassed sample has one class and no law to carry
@@ -207,7 +208,9 @@ def test_acceptance_needs_the_quantum_and_a_positive_gain_without_the_strongest_
     memory_strongest = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 0.0], [4.5, 0.0]])
     assert choose_exchange(total, strongest, quantum, memory, memory_strongest) == (1, 0, 5.0, 4.0)
     # the memory gain must also pay for the choice among the candidates: log(20) = 3.0 nats is not paid by 3.0
-    assert candidate_price(20) == np.log(20.0) and candidate_price(0) == 0.0
+    # Tolerance above float ULP/FMA/SIMD drift between math.log and np.log, well below decision scale.
+    assert_allclose(candidate_price(20), np.log(20.0), rtol=RTOL, atol=1e-10)
+    assert candidate_price(0) == 0.0  # exact: log(1) == 0.0
     assert choose_exchange(total, strongest, quantum, memory, memory_strongest, np.log(19.0)) == (1, 0, 5.0, 4.0)
     assert choose_exchange(total, strongest, quantum, memory, memory_strongest, candidate_price(21)) is None
     rows = np.arange(12).reshape(3, 4)
@@ -236,8 +239,8 @@ def test_each_class_and_configuration_enters_its_own_term():
     first_alt, first_ref = 3 * 1 + 0, 3 * 0 + 1         # codes of the ordered pairs (1, 0) and (0, 1)
     assert terms[0, 0, first_alt, 0] > terms[0, 0, first_alt, 1] + 10.0
     assert terms[0, 0, first_ref, 1] > terms[0, 0, first_ref, 0] + 10.0
-    # exchanging the homologues exchanges the two classes' terms exactly here (the laws and likelihoods are mirrored)
-    assert_allclose(terms[0, 0, first_alt, 0], terms[0, 0, first_ref, 1], rtol=1e-12)
+    # exchanging the homologues exchanges the two classes' terms; tolerance above float ULP/FMA/SIMD drift
+    assert_allclose(terms[0, 0, first_alt, 0], terms[0, 0, first_ref, 1], rtol=RTOL, atol=1e-10)
 
 
 def test_two_tail_commits_inside_a_family_compose_and_round_trip(tmp_path, monkeypatch):

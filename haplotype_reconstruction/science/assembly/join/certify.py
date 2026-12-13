@@ -52,9 +52,29 @@ from .pair_segments import regions as segment_regions
 _BIRTH_CHUNK = 4096
 # Bytes of per-sample replacement bounds held at once by pool_bounds.
 _REPLACE_CHUNK_BYTES = 1 << 26
+# Explicit cap on concurrent per-thread prefix/suffix DP scratch across threads in replace_bounds.
+_REPLACE_SCRATCH_BYTES = 1 << 26
 # Tile width (bins) for block-level emission scratch (E_blk, E_sym, loc_em) in structural_bounds:
 # caps per-thread emission buffers to ~0.7 MiB at K = 30 regardless of widest block bin count.
 _EMISSION_TILE = 64
+
+
+def _replace_sample_chunk(
+    samples: int,
+    n_store: int,
+    blocks: int,
+    max_nreg: int,
+    k: int,
+    widest: int,
+    budget_bytes: int = _REPLACE_SCRATCH_BYTES,
+) -> int:
+    """Maximum concurrent samples in replace_bounds so total thread-local prefix/suffix scratch
+    stays within ``budget_bytes`` (64 MiB default), even at K = 30 on wide nodes."""
+    if samples <= 0:
+        return 1
+    regs = max(1, int(max_nreg))
+    per_sample = 8 * (int(n_store) + int(blocks) + 2) * regs * (int(k) + 2) + 8 * max(1, int(widest)) * (int(k) + 1)
+    return max(1, min(int(samples), int(budget_bytes) // max(1, per_sample)))
 
 
 @kernel(overloads=overloads_for(__name__, "forward_covers"), cache=True, parallel=True, nogil=True)
@@ -1454,100 +1474,263 @@ def replace_bounds(
     count = len(prefix_of)
     widest = widest_block(block_bins)
     out = np.empty((samples, count, width))
+    if samples == 0 or count == 0:
+        return out
     has_region = k > 1
-    for sample in prange(samples):
-        regions = np.empty(k, np.int64)
-        columns = np.empty(k, np.int64)
-        nreg = 0
-        column = 0
-        for founder in range(k):
-            if index[sample, founder] >= 0:
-                if wanted[founder]:
-                    regions[nreg] = founder
-                    columns[nreg] = column
-                    nreg += 1
-                else:
-                    for i in range(count):
-                        out[sample, i, column] = -np.inf
-                column += 1
-        if nreg == 0:
-            continue
-        size = k + 2  # the retained-state bound, then k + 1 new states
-        gathered = np.empty((widest, k + 1))
-        buffer = np.empty(size)
-        work = np.empty(k + 1)
-        stack = np.empty((split + 1, nreg, size))
-        forward_states = np.empty((prefixes.shape[0], nreg, size))
-        for p in range(prefixes.shape[0]):
-            shared = 0 if p == 0 else prefix_common[p]
-            for block in range(shared, split):
-                haps, bins = block_haps[block], block_bins[block]
-                _gather_flat(
-                    flat,
-                    block_start[block] + sample * (haps * (haps + 1) // 2) * bins,
-                    haps,
-                    bins,
-                    prefixes[p, block],
-                    rows,
-                    block,
-                    gathered,
-                )
-                for rg in range(nreg):
-                    region = excluded[index[sample, regions[rg]]]
-                    a_value = -np.inf
-                    if block > 0:
-                        a_value = stack[block, rg, 0]
-                        for z in range(k + 1):
-                            buffer[z] = stack[block, rg, 1 + z]
-                    a_value = _region_block(
-                        gathered, bins, regions[rg], has_region, region, offsets[block], penalties, a_value, buffer
-                    )
-                    stack[block + 1, rg, 0] = a_value
-                    for z in range(k + 1):
-                        stack[block + 1, rg, 1 + z] = buffer[z]
-            for rg in range(nreg):
-                for z in range(size):
-                    forward_states[p, rg, z] = stack[split, rg, z]
-        after = np.empty((blocks - split + 1, nreg, size))
-        for rg in range(nreg):
-            after[blocks - split, rg, 0] = 0.0 if has_region else -np.inf
-            for z in range(k + 1):
-                after[blocks - split, rg, 1 + z] = 0.0
-        backward = np.empty((suffixes.shape[0], nreg, size))
-        for q in range(suffixes.shape[0]):
-            shared = 0 if q == 0 else suffix_common[q]
-            for block in range(blocks - 1 - shared, split - 1, -1):
-                haps, bins = block_haps[block], block_bins[block]
-                _gather_flat(
-                    flat,
-                    block_start[block] + sample * (haps * (haps + 1) // 2) * bins,
-                    haps,
-                    bins,
-                    suffixes[q, block - split],
-                    rows,
-                    block,
-                    gathered,
-                )
-                for rg in range(nreg):
-                    region = excluded[index[sample, regions[rg]]]
-                    for z in range(size):
-                        buffer[z] = after[block - split + 1, rg, z]
-                    _region_retreat(
-                        gathered, bins, regions[rg], has_region, region, offsets[block], penalties, buffer, work
-                    )
-                    for z in range(size):
-                        after[block - split, rg, z] = buffer[z]
-            for rg in range(nreg):
-                for z in range(size):
-                    backward[q, rg, z] = after[0, rg, z]
+    size = k + 2  # the retained-state bound, then k + 1 new states
+    n_p = prefixes.shape[0]
+    n_q = suffixes.shape[0]
+    store_backward = n_q <= n_p
+    n_store = n_q if store_backward else n_p
+    wanted_count = 0
+    for founder in range(k):
+        if wanted[founder]:
+            wanted_count += 1
+    max_nreg = width if width < wanted_count else wanted_count
+    if max_nreg < 1:
+        max_nreg = 1
+    per_sample_bytes = 8 * (n_store + blocks + 2) * max_nreg * size + 8 * widest * (k + 1)
+    if per_sample_bytes < 1:
+        per_sample_bytes = 1
+    # Chunk samples so concurrent per-thread prefix/suffix buffers stay <= _REPLACE_SCRATCH_BYTES.
+    sample_chunk = _REPLACE_SCRATCH_BYTES // per_sample_bytes
+    if sample_chunk < 1:
+        sample_chunk = 1
+    if sample_chunk > samples:
+        sample_chunk = samples
+
+    if store_backward:
+        # Store only backward[n_q, nreg, size] and stream each prefix directly from stack[split].
+        p_cnt = np.zeros(n_p, np.int64)
+        for i in range(count):
+            p_cnt[prefix_of[i]] += 1
+        p_off = np.empty(n_p + 1, np.int64)
+        p_off[0] = 0
+        for p in range(n_p):
+            p_off[p + 1] = p_off[p] + p_cnt[p]
+        p_items = np.empty(count, np.int64)
+        p_cur = p_off[:-1].copy()
         for i in range(count):
             p = prefix_of[i]
+            pos = p_cur[p]
+            p_cur[p] = pos + 1
+            p_items[pos] = i
+        for s0 in range(0, samples, sample_chunk):
+            s1 = s0 + sample_chunk
+            if s1 > samples:
+                s1 = samples
+            for local_s in prange(s1 - s0):
+                sample = s0 + local_s
+                regions = np.empty(k, np.int64)
+                columns = np.empty(k, np.int64)
+                nreg = 0
+                column = 0
+                for founder in range(k):
+                    if index[sample, founder] >= 0:
+                        if wanted[founder]:
+                            regions[nreg] = founder
+                            columns[nreg] = column
+                            nreg += 1
+                        else:
+                            for i in range(count):
+                                out[sample, i, column] = -np.inf
+                        column += 1
+                if nreg == 0:
+                    continue
+                gathered = np.empty((widest, k + 1))
+                buffer = np.empty(size)
+                work = np.empty(k + 1)
+                after = np.empty((blocks - split + 1, nreg, size))
+                for rg in range(nreg):
+                    after[blocks - split, rg, 0] = 0.0 if has_region else -np.inf
+                    for z in range(k + 1):
+                        after[blocks - split, rg, 1 + z] = 0.0
+                backward = np.empty((n_q, nreg, size))
+                for q in range(n_q):
+                    shared = 0 if q == 0 else suffix_common[q]
+                    for block in range(blocks - 1 - shared, split - 1, -1):
+                        haps, bins = block_haps[block], block_bins[block]
+                        _gather_flat(
+                            flat,
+                            block_start[block] + sample * (haps * (haps + 1) // 2) * bins,
+                            haps,
+                            bins,
+                            suffixes[q, block - split],
+                            rows,
+                            block,
+                            gathered,
+                        )
+                        for rg in range(nreg):
+                            region = excluded[index[sample, regions[rg]]]
+                            for z in range(size):
+                                buffer[z] = after[block - split + 1, rg, z]
+                            _region_retreat(
+                                gathered, bins, regions[rg], has_region, region, offsets[block], penalties, buffer, work
+                            )
+                            for z in range(size):
+                                after[block - split, rg, z] = buffer[z]
+                    for rg in range(nreg):
+                        for z in range(size):
+                            backward[q, rg, z] = after[0, rg, z]
+                stack = np.empty((split + 1, nreg, size))
+                for p in range(n_p):
+                    shared = 0 if p == 0 else prefix_common[p]
+                    for block in range(shared, split):
+                        haps, bins = block_haps[block], block_bins[block]
+                        _gather_flat(
+                            flat,
+                            block_start[block] + sample * (haps * (haps + 1) // 2) * bins,
+                            haps,
+                            bins,
+                            prefixes[p, block],
+                            rows,
+                            block,
+                            gathered,
+                        )
+                        for rg in range(nreg):
+                            region = excluded[index[sample, regions[rg]]]
+                            a_value = -np.inf
+                            if block > 0:
+                                a_value = stack[block, rg, 0]
+                                for z in range(k + 1):
+                                    buffer[z] = stack[block, rg, 1 + z]
+                            a_value = _region_block(
+                                gathered,
+                                bins,
+                                regions[rg],
+                                has_region,
+                                region,
+                                offsets[block],
+                                penalties,
+                                a_value,
+                                buffer,
+                            )
+                            stack[block + 1, rg, 0] = a_value
+                            for z in range(k + 1):
+                                stack[block + 1, rg, 1 + z] = buffer[z]
+                    for pos in range(p_off[p], p_off[p + 1]):
+                        i = p_items[pos]
+                        q = suffix_of[i]
+                        for rg in range(nreg):
+                            for z in range(size):
+                                buffer[z] = stack[split, rg, z] + backward[q, rg, z]
+                            out[sample, i, columns[rg]] = max_range(buffer, 0, size, -np.inf)
+    else:
+        # Store only forward_states[n_p, nreg, size] and stream each suffix directly from after[0].
+        q_cnt = np.zeros(n_q, np.int64)
+        for i in range(count):
+            q_cnt[suffix_of[i]] += 1
+        q_off = np.empty(n_q + 1, np.int64)
+        q_off[0] = 0
+        for q in range(n_q):
+            q_off[q + 1] = q_off[q] + q_cnt[q]
+        q_items = np.empty(count, np.int64)
+        q_cur = q_off[:-1].copy()
+        for i in range(count):
             q = suffix_of[i]
-            for rg in range(nreg):
-                for z in range(size):
-                    work_value = forward_states[p, rg, z] + backward[q, rg, z]
-                    buffer[z] = work_value
-                out[sample, i, columns[rg]] = max_range(buffer, 0, size, -np.inf)
+            pos = q_cur[q]
+            q_cur[q] = pos + 1
+            q_items[pos] = i
+        for s0 in range(0, samples, sample_chunk):
+            s1 = s0 + sample_chunk
+            if s1 > samples:
+                s1 = samples
+            for local_s in prange(s1 - s0):
+                sample = s0 + local_s
+                regions = np.empty(k, np.int64)
+                columns = np.empty(k, np.int64)
+                nreg = 0
+                column = 0
+                for founder in range(k):
+                    if index[sample, founder] >= 0:
+                        if wanted[founder]:
+                            regions[nreg] = founder
+                            columns[nreg] = column
+                            nreg += 1
+                        else:
+                            for i in range(count):
+                                out[sample, i, column] = -np.inf
+                        column += 1
+                if nreg == 0:
+                    continue
+                gathered = np.empty((widest, k + 1))
+                buffer = np.empty(size)
+                work = np.empty(k + 1)
+                stack = np.empty((split + 1, nreg, size))
+                forward_states = np.empty((n_p, nreg, size))
+                for p in range(n_p):
+                    shared = 0 if p == 0 else prefix_common[p]
+                    for block in range(shared, split):
+                        haps, bins = block_haps[block], block_bins[block]
+                        _gather_flat(
+                            flat,
+                            block_start[block] + sample * (haps * (haps + 1) // 2) * bins,
+                            haps,
+                            bins,
+                            prefixes[p, block],
+                            rows,
+                            block,
+                            gathered,
+                        )
+                        for rg in range(nreg):
+                            region = excluded[index[sample, regions[rg]]]
+                            a_value = -np.inf
+                            if block > 0:
+                                a_value = stack[block, rg, 0]
+                                for z in range(k + 1):
+                                    buffer[z] = stack[block, rg, 1 + z]
+                            a_value = _region_block(
+                                gathered,
+                                bins,
+                                regions[rg],
+                                has_region,
+                                region,
+                                offsets[block],
+                                penalties,
+                                a_value,
+                                buffer,
+                            )
+                            stack[block + 1, rg, 0] = a_value
+                            for z in range(k + 1):
+                                stack[block + 1, rg, 1 + z] = buffer[z]
+                    for rg in range(nreg):
+                        for z in range(size):
+                            forward_states[p, rg, z] = stack[split, rg, z]
+                after = np.empty((blocks - split + 1, nreg, size))
+                for rg in range(nreg):
+                    after[blocks - split, rg, 0] = 0.0 if has_region else -np.inf
+                    for z in range(k + 1):
+                        after[blocks - split, rg, 1 + z] = 0.0
+                for q in range(n_q):
+                    shared = 0 if q == 0 else suffix_common[q]
+                    for block in range(blocks - 1 - shared, split - 1, -1):
+                        haps, bins = block_haps[block], block_bins[block]
+                        _gather_flat(
+                            flat,
+                            block_start[block] + sample * (haps * (haps + 1) // 2) * bins,
+                            haps,
+                            bins,
+                            suffixes[q, block - split],
+                            rows,
+                            block,
+                            gathered,
+                        )
+                        for rg in range(nreg):
+                            region = excluded[index[sample, regions[rg]]]
+                            for z in range(size):
+                                buffer[z] = after[block - split + 1, rg, z]
+                            _region_retreat(
+                                gathered, bins, regions[rg], has_region, region, offsets[block], penalties, buffer, work
+                            )
+                            for z in range(size):
+                                after[block - split, rg, z] = buffer[z]
+                    for pos in range(q_off[q], q_off[q + 1]):
+                        i = q_items[pos]
+                        p = prefix_of[i]
+                        for rg in range(nreg):
+                            for z in range(size):
+                                buffer[z] = forward_states[p, rg, z] + after[0, rg, z]
+                            out[sample, i, columns[rg]] = max_range(buffer, 0, size, -np.inf)
     return out
 
 
@@ -1723,7 +1906,12 @@ class PanelForwards:
         width = max(1, int(singles.sum(axis=1).max()))
         slot = np.where(singles, np.cumsum(singles, axis=1) - 1, -1)
         rows_of = np.arange(samples)
-        step = max(256, _REPLACE_CHUNK_BYTES // (8 * samples * width))
+        wanted_count = max(1, int(np.count_nonzero(wanted)))
+        max_nreg = max(1, min(width, wanted_count))
+        widest = max(1, int(self.layout.bins.max())) if len(self.layout.bins) else 1
+        step_out = _REPLACE_CHUNK_BYTES // (8 * samples * width)
+        step_scratch = _REPLACE_SCRATCH_BYTES // (8 * max_nreg * (k + 2))
+        step = max(256, min(step_out, step_scratch))
         for start in range(0, len(paths), step):
             group = paths[start : start + step]
             split = _best_split(group)
@@ -1732,23 +1920,27 @@ class PanelForwards:
             tails, suffix_of = _unique_rows(group[:, split:][:, ::-1])
             suffix_common = leading_shared(tails)
             suffixes = np.ascontiguousarray(tails[:, ::-1])
-            out = replace_bounds(
-                *self.layout.arrays(),
-                self.rows,
-                self.penalty,
-                self.index,
-                self.excluded,
-                offsets,
-                split,
-                np.ascontiguousarray(prefixes),
-                prefix_common,
-                prefix_of,
-                suffixes,
-                suffix_common,
-                suffix_of,
-                width,
-                wanted,
+            sample_chunk = _replace_sample_chunk(
+                samples, min(prefixes.shape[0], suffixes.shape[0]), blocks, max_nreg, k, widest
             )
+            with bounded_team(sample_chunk):
+                out = replace_bounds(
+                    *self.layout.arrays(),
+                    self.rows,
+                    self.penalty,
+                    self.index,
+                    self.excluded,
+                    offsets,
+                    split,
+                    np.ascontiguousarray(prefixes),
+                    prefix_common,
+                    prefix_of,
+                    suffixes,
+                    suffix_common,
+                    suffix_of,
+                    width,
+                    wanted,
+                )
             part = np.ascontiguousarray(births[:, start : start + len(group)])
             sums = pool_sums(out, part, self.index)
             result[start : start + len(group)] = sums

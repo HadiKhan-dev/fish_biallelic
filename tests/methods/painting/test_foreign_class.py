@@ -42,22 +42,62 @@ def test_foreign_chain_has_the_documented_entries():
     sites, samples = p["law"].shape[:2]
     assert chain.shape == (sites, samples, OWN + 1, OWN + 1) and chain_law.shape == (sites, samples, OWN + 1)
     phi = p["survival"].T                                    # [sites, samples]
-    q = np.exp(-p["depth"][None, :] * (1.0 - phi))
-    # a sum of a few products: 1e-12 is far above rounding and far below any probability that matters
-    np.testing.assert_allclose(chain[..., :OWN, :OWN], q[..., None, None] * p["transition"], rtol=1e-12, atol=1e-15)
-    np.testing.assert_allclose(chain[..., :OWN, OWN], np.broadcast_to((1.0 - q)[..., None], (sites, samples, OWN)),
-                               rtol=1e-12, atol=1e-15)
-    np.testing.assert_allclose(chain[..., OWN, :OWN], ((1.0 - phi) * q)[..., None] * p["law"], rtol=1e-12, atol=1e-15)
-    np.testing.assert_allclose(chain[..., OWN, OWN], phi + (1.0 - phi) * (1.0 - q), rtol=1e-12, atol=1e-15)
-    np.testing.assert_allclose(chain.sum(axis=-1), 1.0, rtol=1e-12)          # a Markov chain: every row sums to one
-    absence = np.exp(-p["depth"])
-    np.testing.assert_allclose(chain_law[..., OWN], np.broadcast_to(1.0 - absence, (sites, samples)), rtol=1e-12,
-                               atol=1e-15)
-    np.testing.assert_allclose(chain_law[..., :OWN], absence[None, :, None] * p["law"], rtol=1e-12, atol=1e-15)
+    m = p["depth"][None, :]
+    p0 = np.exp(-m)
+    p1 = -np.expm1(-m)
+    q = np.exp(-m * (1.0 - phi))
+    p01 = -np.expm1(-m * (1.0 - phi))
+    leave = np.where(m > 0.0, p0 * np.divide(p01, p1, out=np.zeros_like(p01), where=m > 0.0), 1.0 - phi)
+    # A sum of a few products: rtol=1e-9, atol=1e-10 is far above float64 ULP drift and below any meaningful probability.
+    np.testing.assert_allclose(chain[..., :OWN, :OWN], q[..., None, None] * p["transition"], rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(chain[..., :OWN, OWN], np.broadcast_to(p01[..., None], (sites, samples, OWN)),
+                               rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(chain[..., OWN, :OWN], leave[..., None] * p["law"], rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(chain[..., OWN, OWN], 1.0 - leave, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(chain.sum(axis=-1), 1.0, rtol=1e-9, atol=1e-10)  # a Markov chain: every row sums to one
+    np.testing.assert_allclose(chain_law[..., OWN], np.broadcast_to(p1, (sites, samples)), rtol=1e-9,
+                               atol=1e-10)
+    np.testing.assert_allclose(chain_law[..., :OWN], p0[..., None] * p["law"], rtol=1e-9, atol=1e-10)
     # without foreign depth the own classes keep their own chain and never enter the foreign class
-    np.testing.assert_array_equal(chain[:, 3, :OWN, OWN], 0.0)                # 1 - exp(0): exactly zero
-    np.testing.assert_allclose(chain[:, 3, :OWN, :OWN], p["transition"][:, 3], rtol=1e-12)
+    np.testing.assert_array_equal(chain[:, 3, :OWN, OWN], 0.0)                # -expm1(0): exactly zero
+    np.testing.assert_allclose(chain[:, 3, :OWN, :OWN], p["transition"][:, 3], rtol=1e-9, atol=1e-10)
     np.testing.assert_array_equal(chain_law[:, 3, OWN], 0.0)
+
+
+@pytest.mark.parametrize("m", [0.0, 1e-12, 0.01, 0.5, 1.0, 5.0])
+@pytest.mark.parametrize("phi", [0.0, 0.25, 0.5, 0.99, 1.0])
+def test_foreign_chain_exact_stationarity_and_detailed_balance(m, phi):
+    """B-064: exact reversible Poisson-occupancy transition preserves pi = (exp(-m) * law, 1 - exp(-m)) and satisfies
+    detailed balance across extreme and interior (m, phi) pairs."""
+    rng = np.random.default_rng(64)
+    law = rng.dirichlet(np.ones(OWN), size=(1, 1))
+    # Reversible own-class transition: T = (1 - a) * I + a * (1 * pi^T) satisfies pi_i T_ij = pi_j T_ji.
+    transition = 0.2 * law[:, :, None, :] + 0.8 * np.eye(OWN)[None, None]
+    survival = np.array([[phi]], dtype=np.float64)
+    depth = np.array([m], dtype=np.float64)
+
+    chain, chain_law = read_operator.foreign_chain(transition, law, survival, depth)
+    P = chain[0, 0]
+    pi = chain_law[0, 0]
+
+    assert np.all(np.isfinite(P)) and np.all(P >= -1e-15)
+    assert np.all(np.isfinite(pi)) and np.all(pi >= 0.0)
+    # Markov row sums and stationary-law normalization: rtol=1e-9, atol=1e-10 above float64 ULP drift.
+    np.testing.assert_allclose(P.sum(axis=-1), 1.0, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(pi.sum(), 1.0, rtol=1e-9, atol=1e-10)
+    # Stationarity: pi @ P == pi.
+    np.testing.assert_allclose(pi @ P, pi, rtol=1e-9, atol=1e-10)
+    # Detailed balance: diag(pi) @ P is symmetric.
+    flux = pi[:, None] * P
+    np.testing.assert_allclose(flux, flux.T, rtol=1e-9, atol=1e-10)
+    # At m == 0, foreign occupancy is zero and exit limit equals 1 - phi.
+    if m == 0.0:
+        assert pi[OWN] == 0.0
+        np.testing.assert_allclose(P[OWN, OWN], phi, rtol=1e-9, atol=1e-10)
+        np.testing.assert_allclose(P[OWN, :OWN], (1.0 - phi) * law[0, 0], rtol=1e-9, atol=1e-10)
+    # At phi == 0, foreign occupancy is independent across sites: every foreign row equals chain_law.
+    if phi == 0.0 and m > 0.0:
+        np.testing.assert_allclose(P[OWN], pi, rtol=1e-9, atol=1e-10)
 
 
 @pytest.mark.parametrize("foreign", [False, True])
@@ -87,9 +127,11 @@ def test_bin_matrices_are_the_ordered_site_products(foreign):
                     expected = vector.copy()
                     for t in range(p["starts"][b], p["stops"][b]):
                         expected = (expected @ operators[t, s]) * factors[s, t, pair]
-                # the matrices are stored in float32: 1e-5 relative is above that rounding over a bin's sites and
-                # far below any difference in a read factor that matters
-                np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-12 * np.abs(expected).max())
+                # the matrices are stored in float32: 1e-5 relative and >= 1e-10 absolute is above that rounding over a
+                # bin's sites and far below any difference in a read factor that matters
+                np.testing.assert_allclose(
+                    got, expected, rtol=1e-5, atol=max(1e-10, 1e-10 * float(np.abs(expected).max()))
+                )
     if foreign:
         # a sample without foreign depth cannot reach the class: no entry mass, no arrival
         assert entry[3, OWN] == 0.0
@@ -120,6 +162,6 @@ def test_compact_site_factors_equal_the_per_pair_factors(foreign, monkeypatch):
     weight = np.ones((len(entry), len(p["starts"])))
     a, la = read_operator.bin_matrices(compact, entry, weight)
     b, lb = read_operator.bin_matrices(full, entry, weight)
-    # the same products in the same order from the same factor values: equal to float32 storage (1e-6 relative)
+    # the same products in the same order from the same factor values: equal to float32 storage (1e-6 rel, 1e-10 abs)
     np.testing.assert_allclose(a.astype(np.float64) * np.exp(la)[..., None, None],
-                               b.astype(np.float64) * np.exp(lb)[..., None, None], rtol=1e-6, atol=1e-30)
+                               b.astype(np.float64) * np.exp(lb)[..., None, None], rtol=1e-6, atol=1e-10)

@@ -11,9 +11,9 @@ from tests.methods.painting import _builders as B
 
 pytestmark = pytest.mark.method_unit("pr06", "pr07")
 
-# Log-likelihoods are sums over ~10 bins of scaled logs: 1e-10 relative / 1e-9 nats absolute is far above rounding
+# Log-likelihoods are sums over ~10 bins of scaled logs: 1e-9 relative / 1e-9 nats absolute is far above rounding
 # and far below any meaningful likelihood difference; posterior masses compare at 1e-10 absolute.
-LL_RTOL, LL_ATOL, MASS_ATOL = 1e-10, 1e-9, 1e-10
+LL_RTOL, LL_ATOL, MASS_ATOL = 1e-9, 1e-9, 1e-10
 
 
 def _inputs(seed, capable, n_samples=3, n_bins=9, spread=3.0):

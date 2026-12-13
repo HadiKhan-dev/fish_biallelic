@@ -14,7 +14,12 @@ __all__ = [
     "COPYING_RATE", "PATH_DIVISOR", "RESET_PROBABILITY_FLOOR", "TRACT_SHARE", "TRACT_LENGTH_BP",
     "FAILURE_RATE", "FAILURE_LENGTH", "RELEASE_ERROR", "RELEASE_POSTERIOR", "RELEASE_LOG_ODDS",
     "HOMOZYGOTE_MISS_FACTOR", "CALIBRATION_EVIDENCE_EDGES", "CALIBRATION_TERM_EDGES", "CALIBRATION_LOGIT_MAX",
+    "CALIBRATION_LIKELIHOOD_FLOOR", "CALIBRATION_FAILURE_START", "CALIBRATION_FAILURE_ITERATIONS",
+    "CALIBRATION_FAILURE_TOLERANCE", "CALIBRATION_FAILURE_BOUNDS", "CALIBRATION_PAVA_BISECTION_STEPS",
+    "CALIBRATION_MAX_BIN_MORGANS",
     "YIELD_DIFF_TOLERANCE", "YIELD_LOG_FLOOR",
+    "CHAIN_LOW", "CHAIN_HIGH", "LOG_RATIO_NEAR", "LANE_WIDTH", "LANE_ALIGN", "LANE_MIN_WIDTH",
+    "RELEASE_SAMPLE_BATCH", "COMBINE_TILE",
 ]
 
 # Resets per Morgan per homologue in the copying process (science/shared/copying.py): at a reset a homologue copies
@@ -93,6 +98,20 @@ CALIBRATION_EVIDENCE_EDGES = np.concatenate([np.arange(0.0, 10.0, 0.25), np.aran
 CALIBRATION_TERM_EDGES = np.concatenate([[-np.inf], np.arange(-15.0, 15.0001, 0.1), [np.inf]])
 # Upper bound (nats) of the continuous isotonic logit h maximisation [0, CALIBRATION_LOGIT_MAX] (~1e-13 error floor).
 CALIBRATION_LOGIT_MAX = 30.0
+# Numerical likelihood floor (probability) before taking logarithms in panel calibration.
+CALIBRATION_LIKELIHOOD_FLOOR = 1e-300
+# Initial failed-site share s for the two-class EM fit (fraction; the fixed point does not depend on it).
+CALIBRATION_FAILURE_START = 1e-3
+# Maximum EM iterations for the failed-site share fit (iterations).
+CALIBRATION_FAILURE_ITERATIONS = 500
+# Absolute EM convergence tolerance on the failed-site share s (fraction).
+CALIBRATION_FAILURE_TOLERANCE = 1e-14
+# Lower and upper bounds on the failed-site minority share s (fraction; lower bound keeps log s finite).
+CALIBRATION_FAILURE_BOUNDS = (1e-12, 0.5)
+# Bisection iterations solving the continuous PAVA profile MLE (steps; CALIBRATION_LOGIT_MAX / 2^52 ~ 6.7e-15 nats).
+CALIBRATION_PAVA_BISECTION_STEPS = 52
+# Default switch-aware HMM bin span resolution for wide-block calibration (Morgans; 0.025 cM).
+CALIBRATION_MAX_BIN_MORGANS = 0.00025
 for _grid in (CALIBRATION_EVIDENCE_EDGES, CALIBRATION_TERM_EDGES):
     _grid.setflags(write=False)
 del _grid
@@ -105,3 +124,19 @@ YIELD_DIFF_TOLERANCE = 1e-6
 # Lower probability floor (dimensionless probability) applied before taking logarithms of mixed ordered read-yield
 # observation probabilities (never binding at a positive outlier rate; matches science.refit.parameters.MISS_LOG_FLOOR).
 YIELD_LOG_FLOOR = 1e-300
+
+# --- Shared diploid copying-model kernel constants (science/shared/copying_model.py) ----------------------------
+# Running products of one-bit likelihood ratios move into the log total outside [CHAIN_LOW, CHAIN_HIGH]
+# (dimensionless bounds preventing overflow and underflow); LOG_RATIO_NEAR is the dimensionless close-ratio boundary
+# selecting log1p for numerical stability.
+CHAIN_LOW = 2.0**-300
+CHAIN_HIGH = 2.0**300
+LOG_RATIO_NEAR = 0.5
+# Resource-only sample lane and reduction layout (values never depend on these): 64 sample lanes per likelihood block,
+# multiples of 8 lanes for vector alignment, 16-lane narrowest worker block, 128 samples per release batch, and
+# 4096-element parallel reduction tiles.
+LANE_WIDTH = 64
+LANE_ALIGN = 8
+LANE_MIN_WIDTH = 16
+RELEASE_SAMPLE_BATCH = 128
+COMBINE_TILE = 4096

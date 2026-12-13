@@ -31,7 +31,6 @@ def edge_rates(painted: PhasePainting, genetic_map: PhaseMap, config: PhaseParam
     destination law (painting.transitions), the Haldane meiosis switch between bin centres (1/2 across protected
     intervals), and the not-a-copy entry and exit."""
     centres = np.asarray(painted.bins.centers, dtype=np.float64)
-    dbp = np.diff(centres)
     reset = np.clip(np.asarray(painted.transitions.reset, dtype=np.float64), LABEL_SWITCH_MINIMUM, 1.0)
     destination = np.ascontiguousarray(painted.transitions.destination, dtype=np.float64)
     morgans = np.asarray(genetic_map.distance_morgans, dtype=np.float64)

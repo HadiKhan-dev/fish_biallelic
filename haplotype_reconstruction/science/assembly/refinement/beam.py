@@ -23,7 +23,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from numba import prange
+from numba import prange, types
 from numba.typed import List
 
 from haplotype_reconstruction.core.kernels import kernel
@@ -39,7 +39,7 @@ from .proposals import refinement_windows, window_templates
 from .window import switch_cost
 
 
-@kernel(overloads=(), inline="always", nogil=True)
+@kernel(cache=True, overloads=(), inline="always", nogil=True)
 def bin_cost(rho, s, j, states):
     """Q-state switch cost of sample s entering bin j (+inf without a preceding informative bin)."""
     return switch_cost(rho[s, j], states)
@@ -124,27 +124,506 @@ def potts_bin_messages(haps, logs, offsets, rho):
     return f, g
 
 
+_I16_3 = types.Array(types.int16, 3, "C", readonly=False)
+_I64_1 = types.Array(types.int64, 1, "C", readonly=False)
+_I64_2 = types.Array(types.int64, 2, "C", readonly=False)
+_F64_2 = types.Array(types.float64, 2, "C", readonly=False)
+_F64_3 = types.Array(types.float64, 3, "C", readonly=False)
+_LST_F64_2 = types.ListType(_F64_2)
+_LST_F64_3 = types.ListType(_F64_3)
+_LST_I64_2 = types.ListType(_I64_2)
+_BEAM_TABLE = types.Tuple((_F64_3, _F64_3, _I16_3, _I16_3, _F64_3, _F64_3))
+_LST_BEAM_TABLE = types.ListType(_BEAM_TABLE)
+
+
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _sum_max_row(a, b):
+    """max_z (a[z] + b[z]) without allocating a (Q,) temporary."""
+    n = len(a)
+    best = a[0] + b[0]
+    for z in range(1, n):
+        v = a[z] + b[z]
+        if v > best:
+            best = v
+    return best
+
+
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _focal_partition(first, second, focal):
+    """Split pair states into focal-active (with partner founder) and background indices in O(Q)."""
+    q = len(first)
+    n_act = 0
+    for z in range(q):
+        if first[z] == focal or second[z] == focal:
+            n_act += 1
+    active = np.empty(n_act, np.int64)
+    active_other = np.empty(n_act, np.int64)
+    bg = np.empty(q - n_act, np.int64)
+    ai = 0
+    bi = 0
+    for z in range(q):
+        aa = first[z]
+        bb = second[z]
+        if aa == focal:
+            active[ai] = z
+            active_other[ai] = bb
+            ai += 1
+        elif bb == focal:
+            active[ai] = z
+            active_other[ai] = aa
+            ai += 1
+        else:
+            bg[bi] = z
+            bi += 1
+    return active, active_other, bg
+
+
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _fill_unit_prefix_seg(logs, cols, first, second, bg, prefix, seg):
+    """Fill background prefix sums and segment maxima into preallocated buffers (unit-stride over bg)."""
+    n, b, _ = logs.shape
+    nb = len(bg)
+    for s in range(n):
+        for zi in range(nb):
+            prefix[s, 0, zi] = 0.0
+        for j in range(b):
+            if logs[s, j, 0] != 0.0:
+                for zi in range(nb):
+                    state = bg[zi]
+                    e = logs[s, j, 3 + pair(cols[first[state], j], cols[second[state], j])]
+                    prefix[s, j + 1, zi] = prefix[s, j, zi] + e
+            else:
+                for zi in range(nb):
+                    prefix[s, j + 1, zi] = prefix[s, j, zi]
+        for t in range(b):
+            for j in range(t, b):
+                best = -np.inf
+                for zi in range(nb):
+                    v = prefix[s, j + 1, zi] - prefix[s, t, zi]
+                    if v > best:
+                        best = v
+                seg[s, t, j] = best
+
+
+@kernel(
+    overloads=((_F64_3, _I64_2, _I64_1, _I64_1),),
+    cache=True,
+    nogil=True,
+)
+def _beam_state_tables(logs, cols, first, second):
+    """Focal-independent unit tables shared across all focals of a window:
+    all_prefix[s, j, z] = sum_{m < j} e_m(z) and per-(s, t, j) top-state segment maxima
+    (best, bx, by, mx, my) so any focal's background seg[s, t, j] extracts in O(1)."""
+    n, b, _ = logs.shape
+    q = len(first)
+    all_prefix = np.zeros((n, b + 1, q))
+    seg_best = np.full((n, b, b), -np.inf)
+    seg_bx = np.full((n, b, b), -1, np.int16)
+    seg_by = np.full((n, b, b), -1, np.int16)
+    seg_mx = np.full((n, b, b), -np.inf)
+    seg_my = np.full((n, b, b), -np.inf)
+    for s in range(n):
+        for j in range(b):
+            if logs[s, j, 0] != 0.0:
+                for z in range(q):
+                    e = logs[s, j, 3 + pair(cols[first[z], j], cols[second[z], j])]
+                    all_prefix[s, j + 1, z] = all_prefix[s, j, z] + e
+            else:
+                for z in range(q):
+                    all_prefix[s, j + 1, z] = all_prefix[s, j, z]
+        for t in range(b):
+            for j in range(t, b):
+                best_v = -np.inf
+                bx_v = -1
+                by_v = -1
+                for z in range(q):
+                    v = all_prefix[s, j + 1, z] - all_prefix[s, t, z]
+                    if v > best_v:
+                        best_v = v
+                        bx_v = first[z]
+                        by_v = second[z]
+                seg_best[s, t, j] = best_v
+                seg_bx[s, t, j] = np.int16(bx_v)
+                seg_by[s, t, j] = np.int16(by_v)
+                mx_v = -np.inf
+                my_v = -np.inf
+                if bx_v >= 0:
+                    for z in range(q):
+                        v = all_prefix[s, j + 1, z] - all_prefix[s, t, z]
+                        fa = first[z]
+                        fb = second[z]
+                        if fa != bx_v and fb != bx_v and v > mx_v:
+                            mx_v = v
+                        if fa != by_v and fb != by_v and v > my_v:
+                            my_v = v
+                seg_mx[s, t, j] = mx_v
+                seg_my[s, t, j] = my_v
+    return all_prefix, seg_best, seg_bx, seg_by, seg_mx, seg_my
+
+
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _extract_focal_seg(seg_best, seg_bx, seg_by, seg_mx, seg_my, focal, seg_out):
+    """Extract focal-specific background segment maxima into reusable seg_out in O(N b^2)."""
+    n, b, _ = seg_best.shape
+    f16 = np.int16(focal)
+    for s in range(n):
+        for t in range(b):
+            for j in range(t, b):
+                if seg_bx[s, t, j] == f16:
+                    seg_out[s, t, j] = seg_mx[s, t, j]
+                elif seg_by[s, t, j] == f16:
+                    seg_out[s, t, j] = seg_my[s, t, j]
+                else:
+                    seg_out[s, t, j] = seg_best[s, t, j]
+
+
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _extend_inplace(buf, logs, rho, states, cols, candidate, first, second, focal):
+    """In-place full-state recursion of one unit on buf (N, Q), zero heap allocations."""
+    n, b, _ = logs.shape
+    q = len(first)
+    for s in range(n):
+        for j in range(b):
+            if logs[s, j, 0] == 0.0:
+                continue
+            floor = row_max(buf[s]) - bin_cost(rho, s, j, states)
+            cj = candidate[j]
+            for z in range(q):
+                aa = first[z]
+                bb = second[z]
+                ra = cj if aa == focal else cols[aa, j]
+                rb = cj if bb == focal else cols[bb, j]
+                v = buf[s, z]
+                if floor > v:
+                    v = floor
+                buf[s, z] = v + logs[s, j, 3 + pair(ra, rb)]
+
+
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _extend_normalize_into(src, dst, logs, rho, states, cols, candidate, first, second, focal):
+    """Fused copy + extend + normalize per sample into dst (N, Q), zero heap allocations."""
+    n, b, _ = logs.shape
+    q = len(first)
+    total = 0.0
+    for s in range(n):
+        for z in range(q):
+            dst[s, z] = src[s, z]
+        for j in range(b):
+            if logs[s, j, 0] == 0.0:
+                continue
+            floor = row_max(dst[s]) - bin_cost(rho, s, j, states)
+            cj = candidate[j]
+            for z in range(q):
+                aa = first[z]
+                bb = second[z]
+                ra = cj if aa == focal else cols[aa, j]
+                rb = cj if bb == focal else cols[bb, j]
+                v = dst[s, z]
+                if floor > v:
+                    v = floor
+                dst[s, z] = v + logs[s, j, 3 + pair(ra, rb)]
+        top = row_max(dst[s])
+        for z in range(q):
+            dst[s, z] -= top
+        total += top
+    return total
+
+
+@kernel(
+    overloads=(
+        (
+            _F64_3,
+            _F64_2,
+            types.int64,
+            _I64_2,
+            _I64_2,
+            types.int64,
+            _I64_1,
+            _I64_1,
+            _I64_1,
+            _F64_3,
+            _F64_3,
+            _F64_2,
+            _F64_2,
+            _F64_2,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _box_unit_core(
+    logs,
+    rho,
+    states,
+    cols,
+    candidates,
+    focal,
+    active,
+    active_other,
+    bg,
+    prefix,
+    seg,
+    tail,
+    out,
+    endseg,
+):
+    """Allocation-free inner loop for window box bound per unit into out (optionally saving endseg)."""
+    n, b, _ = logs.shape
+    k = len(active)
+    nb = len(bg)
+    rmax = len(candidates)
+    save_endseg = endseg.shape[0] > 0
+    indexed_prefix = prefix.shape[2] != nb
+    ue = np.empty(b)
+    best_floor = np.empty(b)
+    tail_active = np.empty(k)
+    out_active = np.empty(k)
+    vals = np.empty(k)
+    floors = np.empty(b)
+    tail_plus_b = np.empty(nb)
+    bg_out = np.empty(nb)
+    for s in range(n):
+        if indexed_prefix:
+            for zi in range(nb):
+                z = bg[zi]
+                tail_plus_b[zi] = tail[s, z] + prefix[s, b, z]
+            for j in range(b):
+                best_ue = -np.inf
+                for zi in range(nb):
+                    v = tail_plus_b[zi] - prefix[s, j, bg[zi]]
+                    if v > best_ue:
+                        best_ue = v
+                ue[j] = best_ue
+                if save_endseg:
+                    endseg[s, j] = best_ue
+                best_floor[j] = -np.inf
+        else:
+            for zi in range(nb):
+                tail_plus_b[zi] = tail[s, bg[zi]] + prefix[s, b, zi]
+            for j in range(b):
+                best_ue = -np.inf
+                for zi in range(nb):
+                    v = tail_plus_b[zi] - prefix[s, j, zi]
+                    if v > best_ue:
+                        best_ue = v
+                ue[j] = best_ue
+                if save_endseg:
+                    endseg[s, j] = best_ue
+                best_floor[j] = -np.inf
+        for zi in range(k):
+            tail_active[zi] = tail[s, active[zi]]
+            out_active[zi] = -np.inf
+        for r in range(rmax):
+            for zi in range(k):
+                vals[zi] = tail_active[zi]
+            for j in range(b):
+                floors[j] = -np.inf
+            for j in range(b - 1, -1, -1):
+                if logs[s, j, 0] == 0.0:
+                    continue
+                top = ue[j]
+                for t in range(j + 1, b):
+                    v = floors[t] + seg[s, j, t - 1]
+                    if v > top:
+                        top = v
+                cr = candidates[r, j]
+                for zi in range(k):
+                    other = active_other[zi]
+                    rb = cr if other == focal else cols[other, j]
+                    v = vals[zi] + logs[s, j, 3 + pair(cr, rb)]
+                    vals[zi] = v
+                    if v > top:
+                        top = v
+                fl = top - bin_cost(rho, s, j, states)
+                floors[j] = fl
+                for zi in range(k):
+                    if fl > vals[zi]:
+                        vals[zi] = fl
+            for zi in range(k):
+                if vals[zi] > out_active[zi]:
+                    out_active[zi] = vals[zi]
+            for j in range(b):
+                if floors[j] > best_floor[j]:
+                    best_floor[j] = floors[j]
+        for zi in range(k):
+            out[s, active[zi]] = out_active[zi]
+        for zi in range(nb):
+            bg_out[zi] = tail_plus_b[zi]
+        if indexed_prefix:
+            for j in range(b):
+                bf = best_floor[j]
+                for zi in range(nb):
+                    v = bf + prefix[s, j, bg[zi]]
+                    if v > bg_out[zi]:
+                        bg_out[zi] = v
+        else:
+            for j in range(b):
+                bf = best_floor[j]
+                for zi in range(nb):
+                    v = bf + prefix[s, j, zi]
+                    if v > bg_out[zi]:
+                        bg_out[zi] = v
+        for zi in range(nb):
+            out[s, bg[zi]] = bg_out[zi]
+
+
+@kernel(
+    overloads=(
+        (
+            _F64_3,
+            types.int64,
+            _F64_3,
+            _F64_2,
+            types.int64,
+            _I64_2,
+            _I64_2,
+            types.int64,
+            _I64_1,
+            _I64_1,
+            _I64_1,
+            _F64_3,
+            _F64_3,
+            _F64_2,
+            _F64_2,
+            _F64_2,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _rank_children_core(
+    messages,
+    n_parents,
+    logs,
+    rho,
+    states,
+    cols,
+    candidates,
+    focal,
+    active,
+    active_other,
+    bg,
+    prefix,
+    seg,
+    endseg,
+    tail,
+    totals,
+):
+    """Allocation-free inner loop for child upper bounds into totals[:n_parents, :rmax]."""
+    n, b, _ = logs.shape
+    rmax = len(candidates)
+    k = len(active)
+    nb = len(bg)
+    indexed_prefix = prefix.shape[2] != nb
+    bgbase = np.empty(b)
+    parent_active = np.empty(k)
+    tail_active = np.empty(k)
+    focalvals = np.empty(k)
+    floors = np.empty(b)
+    for p in range(n_parents):
+        for r in range(rmax):
+            totals[p, r] = 0.0
+    for p in range(n_parents):
+        for s in range(n):
+            endbase = -np.inf
+            bgstart = -np.inf
+            if indexed_prefix:
+                for zi in range(nb):
+                    z = bg[zi]
+                    mz = messages[p, s, z]
+                    if mz > bgstart:
+                        bgstart = mz
+                    eb = mz + prefix[s, b, z] + tail[s, z]
+                    if eb > endbase:
+                        endbase = eb
+                for j in range(b):
+                    bb_j = -np.inf
+                    for zi in range(nb):
+                        z = bg[zi]
+                        v = messages[p, s, z] + prefix[s, j + 1, z]
+                        if v > bb_j:
+                            bb_j = v
+                    bgbase[j] = bb_j
+            else:
+                for zi in range(nb):
+                    z = bg[zi]
+                    mz = messages[p, s, z]
+                    if mz > bgstart:
+                        bgstart = mz
+                    eb = mz + prefix[s, b, zi] + tail[s, z]
+                    if eb > endbase:
+                        endbase = eb
+                for j in range(b):
+                    bb_j = -np.inf
+                    for zi in range(nb):
+                        v = messages[p, s, bg[zi]] + prefix[s, j + 1, zi]
+                        if v > bb_j:
+                            bb_j = v
+                    bgbase[j] = bb_j
+            for zi in range(k):
+                z = active[zi]
+                parent_active[zi] = messages[p, s, z]
+                tail_active[zi] = tail[s, z]
+            for r in range(rmax):
+                for zi in range(k):
+                    focalvals[zi] = parent_active[zi]
+                bgmax = bgstart
+                for j in range(b):
+                    if logs[s, j, 0] != 0.0:
+                        fmax = -np.inf
+                        for zi in range(k):
+                            if focalvals[zi] > fmax:
+                                fmax = focalvals[zi]
+                        fl = (bgmax if bgmax > fmax else fmax) - bin_cost(rho, s, j, states)
+                        floors[j] = fl
+                        cr = candidates[r, j]
+                        for zi in range(k):
+                            other = active_other[zi]
+                            rb = cr if other == focal else cols[other, j]
+                            v = focalvals[zi]
+                            if fl > v:
+                                v = fl
+                            focalvals[zi] = v + logs[s, j, 3 + pair(cr, rb)]
+                    else:
+                        floors[j] = -np.inf
+                    bgmax = bgbase[j]
+                    for t in range(j + 1):
+                        v = floors[t] + seg[s, t, j]
+                        if v > bgmax:
+                            bgmax = v
+                value = endbase
+                for t in range(b):
+                    v = floors[t] + endseg[s, t]
+                    if v > value:
+                        value = v
+                for zi in range(k):
+                    v = focalvals[zi] + tail_active[zi]
+                    if v > value:
+                        value = v
+                totals[p, r] += value
+
+
 @kernel(overloads=overloads_for(__name__, "unit_tables"), cache=True, nogil=True)
 def unit_tables(logs, cols, first, second, focal, tail):
     """Background segment maxima, shared by every child and parent at this unit."""
     n, b, _ = logs.shape
-    active = np.where((first == focal) | (second == focal))[0]
-    bg = np.where((first != focal) & (second != focal))[0]
-    prefix = np.zeros((n, b + 1, len(bg)))
+    active, _, bg = _focal_partition(first, second, focal)
+    nb = len(bg)
+    prefix = np.empty((n, b + 1, nb))
     seg = np.full((n, b, b), -np.inf)
     endseg = np.full((n, b), -np.inf)
+    _fill_unit_prefix_seg(logs, cols, first, second, bg, prefix, seg)
+    tail_plus_b = np.empty(nb)
     for s in range(n):
-        for z in range(len(bg)):
-            state = bg[z]
-            aa = first[state]
-            bb = second[state]
-            for j in range(b):
-                e = logs[s, j, 3 + pair(cols[aa, j], cols[bb, j])] if logs[s, j, 0] != 0 else 0.0
-                prefix[s, j + 1, z] = prefix[s, j, z] + e
-            for t in range(b):
-                endseg[s, t] = max(endseg[s, t], prefix[s, b, z] - prefix[s, t, z] + tail[s, state])
-                for j in range(t, b):
-                    seg[s, t, j] = max(seg[s, t, j], prefix[s, j + 1, z] - prefix[s, t, z])
+        for zi in range(nb):
+            tail_plus_b[zi] = tail[s, bg[zi]] + prefix[s, b, zi]
+        for t in range(b):
+            best = -np.inf
+            for zi in range(nb):
+                v = tail_plus_b[zi] - prefix[s, t, zi]
+                if v > best:
+                    best = v
+            endseg[s, t] = best
     return active, bg, prefix, seg, endseg
 
 
@@ -153,46 +632,32 @@ def rank_children(
     messages, logs, rho, states, cols, candidates, first, second, focal, tail, active, bg, prefix, seg, endseg
 ):
     """Child upper bounds, O(B N b Q + B R N (b K + b^2)); no Q loop inside child ranking."""
-    parents, n, q = messages.shape
-    b = logs.shape[1]
+    parents = messages.shape[0]
     rmax = len(candidates)
     k = len(active)
-    totals = np.zeros((parents, rmax))
-    for p in range(parents):
-        for s in range(n):
-            bgbase = np.full(b, -np.inf)
-            endbase = -np.inf
-            bgstart = -np.inf
-            for zi in range(len(bg)):
-                z = bg[zi]
-                bgstart = max(bgstart, messages[p, s, z])
-                endbase = max(endbase, messages[p, s, z] + prefix[s, b, zi] + tail[s, z])
-                for j in range(b):
-                    bgbase[j] = max(bgbase[j], messages[p, s, z] + prefix[s, j + 1, zi])
-            for r in range(rmax):
-                focalvals = messages[p, s, active].copy()
-                floors = np.full(b, -np.inf)
-                bgmax = bgstart
-                for j in range(b):
-                    if logs[s, j, 0] != 0:
-                        floor = max(bgmax, np.max(focalvals)) - bin_cost(rho, s, j, states)
-                        floors[j] = floor
-                        for zi in range(k):
-                            z = active[zi]
-                            aa = first[z]
-                            bb = second[z]
-                            ra = candidates[r, j] if aa == focal else cols[aa, j]
-                            rb = candidates[r, j] if bb == focal else cols[bb, j]
-                            focalvals[zi] = max(focalvals[zi], floor) + logs[s, j, 3 + pair(ra, rb)]
-                    bgmax = bgbase[j]
-                    for t in range(j + 1):
-                        bgmax = max(bgmax, floors[t] + seg[s, t, j])
-                value = endbase
-                for t in range(b):
-                    value = max(value, floors[t] + endseg[s, t])
-                for zi in range(k):
-                    value = max(value, focalvals[zi] + tail[s, active[zi]])
-                totals[p, r] += value
+    active_other = np.empty(k, np.int64)
+    for zi in range(k):
+        z = active[zi]
+        active_other[zi] = second[z] if first[z] == focal else first[z]
+    totals = np.empty((parents, rmax))
+    _rank_children_core(
+        messages,
+        parents,
+        logs,
+        rho,
+        states,
+        cols,
+        candidates,
+        focal,
+        active,
+        active_other,
+        bg,
+        prefix,
+        seg,
+        endseg,
+        tail,
+        totals,
+    )
     return totals
 
 
@@ -200,17 +665,7 @@ def rank_children(
 def extend(message, logs, rho, states, cols, candidate, first, second, focal):
     """Full-state recursion of one unit, used only for the beam's survivors."""
     out = message.copy()
-    for s in range(len(logs)):
-        for j in range(logs.shape[1]):
-            if logs[s, j, 0] == 0:
-                continue
-            floor = np.max(out[s]) - bin_cost(rho, s, j, states)
-            for z in range(len(first)):
-                aa = first[z]
-                bb = second[z]
-                ra = candidate[j] if aa == focal else cols[aa, j]
-                rb = candidate[j] if bb == focal else cols[bb, j]
-                out[s, z] = max(out[s, z], floor) + logs[s, j, 3 + pair(ra, rb)]
+    _extend_inplace(out, logs, rho, states, cols, candidate, first, second, focal)
     return out
 
 
@@ -218,46 +673,30 @@ def extend(message, logs, rho, states, cols, candidate, first, second, focal):
 def box_unit(logs, rho, states, cols, candidates, first, second, focal, tail):
     """Window box bound per unit (backward: emission then switch; absent bins identity);
     each sample may choose its own row."""
-    active, bg, prefix, seg, _ = unit_tables(logs, cols, first, second, focal, tail)
     n, b, _ = logs.shape
-    out = np.full_like(tail, -np.inf)
-    for s in range(n):
-        ue = np.full(b, -np.inf)
-        for zi in range(len(bg)):
-            z = bg[zi]
-            for j in range(b):
-                ue[j] = max(ue[j], tail[s, z] + prefix[s, b, zi] - prefix[s, j, zi])
-        best_floor = np.full(b, -np.inf)
-        for r in range(len(candidates)):
-            vals = tail[s, active].copy()
-            floors = np.full(b, -np.inf)
-            for j in range(b - 1, -1, -1):
-                if logs[s, j, 0] == 0:
-                    continue
-                top = ue[j]
-                for t in range(j + 1, b):
-                    top = max(top, floors[t] + seg[s, j, t - 1])
-                for zi in range(len(active)):
-                    z = active[zi]
-                    aa = first[z]
-                    bb = second[z]
-                    ra = candidates[r, j] if aa == focal else cols[aa, j]
-                    rb = candidates[r, j] if bb == focal else cols[bb, j]
-                    vals[zi] += logs[s, j, 3 + pair(ra, rb)]
-                    top = max(top, vals[zi])
-                floors[j] = top - bin_cost(rho, s, j, states)
-                for zi in range(len(active)):
-                    vals[zi] = max(vals[zi], floors[j])
-            for zi in range(len(active)):
-                out[s, active[zi]] = max(out[s, active[zi]], vals[zi])
-            for j in range(b):
-                best_floor[j] = max(best_floor[j], floors[j])
-        for zi in range(len(bg)):
-            z = bg[zi]
-            value = tail[s, z] + prefix[s, b, zi]
-            for j in range(b):
-                value = max(value, best_floor[j] + prefix[s, j, zi])
-            out[s, z] = value
+    active, active_other, bg = _focal_partition(first, second, focal)
+    nb = len(bg)
+    prefix = np.empty((n, b + 1, nb))
+    seg = np.full((n, b, b), -np.inf)
+    _fill_unit_prefix_seg(logs, cols, first, second, bg, prefix, seg)
+    out = np.empty_like(tail)
+    dummy_endseg = np.empty((0, 0))
+    _box_unit_core(
+        logs,
+        rho,
+        states,
+        cols,
+        candidates,
+        focal,
+        active,
+        active_other,
+        bg,
+        prefix,
+        seg,
+        tail,
+        out,
+        dummy_endseg,
+    )
     return out
 
 
@@ -265,9 +704,11 @@ def box_unit(logs, rho, states, cols, candidates, first, second, focal, tail):
 def normalized(message):
     out = message.copy()
     total = 0.0
-    for s in range(len(out)):
-        top = np.max(out[s])
-        out[s] -= top
+    n, q = out.shape
+    for s in range(n):
+        top = row_max(out[s])
+        for z in range(q):
+            out[s, z] -= top
         total += top
     return out, total
 
@@ -276,121 +717,206 @@ def normalized(message):
 def dominates(loser, loser_total, winner, winner_total, tolerance):
     """sum_s max_z (M_loser - M_winner) + T_loser - T_winner <= tolerance (normalised messages)."""
     difference = loser_total - winner_total
-    for s in range(len(loser)):
-        difference += np.max(loser[s] - winner[s])
-        if difference > tolerance:
+    if not (difference <= tolerance):
+        return False
+    n, q = loser.shape
+    if q == 0:
+        return difference <= tolerance
+    for s in range(n):
+        best = loser[s, 0] - winner[s, 0]
+        for z in range(1, q):
+            v = loser[s, z] - winner[s, z]
+            if v > best or v != v:
+                best = v
+        difference += best
+        if not (difference <= tolerance):
             return False
     return difference <= tolerance
 
 
-@kernel(overloads=overloads_for(__name__, "beam_template"), cache=True, nogil=True)
-def beam_template(
-    logs, costs, states, cols, candidates, first, second, focal, groups, fwd, bwd, a, c, width, current, quantum
+@kernel(
+    overloads=(
+        (
+            _LST_F64_3,
+            _LST_F64_2,
+            types.int64,
+            _LST_I64_2,
+            _LST_I64_2,
+            _I64_1,
+            _I64_1,
+            types.int64,
+            _I64_2,
+            _F64_3,
+            _F64_3,
+            types.int64,
+            types.int64,
+            types.int64,
+            _I64_2,
+            types.float64,
+            types.float64,
+            _I64_1,
+            _I64_1,
+            _I64_1,
+            _LST_F64_3,
+            _LST_F64_3,
+            _LST_F64_2,
+            _LST_BEAM_TABLE,
+            _F64_3,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _beam_forward_loop(
+    logs,
+    costs,
+    states,
+    cols,
+    candidates,
+    first,
+    second,
+    focal,
+    groups,
+    fwd,
+    upper,
+    a,
+    c,
+    width,
+    current,
+    quantum,
+    incumbent,
+    active,
+    active_other,
+    bg,
+    prefixes,
+    segs,
+    endsegs,
+    shared_tables,
+    seg_buf,
 ):
-    """One (founder, window) beam: the best distinct path, its H gain over the incumbent, counts and
-    the H certificate (best, largest dropped bound, gap, incumbent, best distinct)."""
+    """Allocation-minimized forward beam sweep reusing preallocated scratch and ping-pong buffers."""
     n, q = fwd.shape[1:]
     w = c - a
-    upper = List()
-    for _ in range(w + 1):
-        upper.append(np.empty((n, q)))
-    upper[w] = bwd[groups[c - 1, 1]].copy()
-    for u in range(c - 1, a - 1, -1):
-        upper[u - a] = box_unit(
-            logs[u], costs[u], states, cols[u], candidates[u], first, second, focal, upper[u - a + 1]
-        )
-    base = fwd[groups[a, 0]].copy()
-    for u in range(a, c):
-        base = extend(base, logs[u], costs[u], states, cols[u], candidates[u][current[u, focal]], first, second, focal)
-    incumbent = 0.0
+    use_shared = len(shared_tables) > 0
+    cap = width if width > 1 else 1
+    max_cohort = 2 * cap
+    messages = np.empty((cap, n, q))
+    next_messages = np.empty((cap, n, q))
+    material = np.empty((max_cohort, n, q))
+    totals = np.empty(cap)
+    next_totals = np.empty(cap)
+    distinct = np.zeros(cap, np.bool_)
+    next_distinct = np.zeros(cap, np.bool_)
+    paths = np.full((cap, w), -1, np.int64)
+    next_paths = np.full((cap, w), -1, np.int64)
+    mt = np.empty(max_cohort)
+    md = np.empty(max_cohort, np.bool_)
+    keep = np.empty(max_cohort, np.bool_)
+    selected = np.empty(cap, np.int64)
+
+    # Normalise start message directly into messages[0] (zero extra copy).
+    start_msg = fwd[groups[a, 0]]
+    initial = 0.0
     for s in range(n):
-        incumbent += np.max(base[s] + upper[w][s])
-    # The box bound over every path of the window (each sample choosing its own rows)
-    # cannot beat the incumbent by more than the offer quantum -> no distinct path would be offered
-    # so the beam is skipped by the box certificate. The margin covers the bound's
-    # different summation order.
-    bound = 0.0
-    start = fwd[groups[a, 0]]
-    for s in range(n):
-        bound += np.max(start[s] + upper[0][s])
-    if not bound > incumbent + quantum - PROGRAMME_RELATIVE_MARGIN * max(1.0, abs(incumbent)):
-        return (
-            np.full(w, -1, np.int64),
-            -np.inf,
-            np.array([1, 0, 0, 0, 0], np.int64),
-            np.array([incumbent, -np.inf, 0.0, incumbent, -np.inf]),
-        )
-    messages = np.empty((1, n, q))
-    messages[0], initial = normalized(fwd[groups[a, 0]])
-    totals = np.array([initial])
-    paths = np.full((1, w), -1, np.int64)
-    distinct = np.zeros(1, np.bool_)
+        top = row_max(start_msg[s])
+        for z in range(q):
+            messages[0, s, z] = start_msg[s, z] - top
+        initial += top
+    totals[0] = initial
+    distinct[0] = False
+    n_parents = np.int64(1)
     max_dropped = -np.inf
     children = 0
     cuts = 0
     tie_cuts = 0
     dominated = 0
     peak = 1
+
     for u in range(a, c):
-        active, bg, prefix, seg, endseg = unit_tables(logs[u], cols[u], first, second, focal, upper[u - a + 1])
-        bounds = rank_children(
-            messages,
-            logs[u],
-            costs[u],
-            states,
-            cols[u],
-            candidates[u],
-            first,
-            second,
-            focal,
-            upper[u - a + 1],
-            active,
-            bg,
-            prefix,
-            seg,
-            endseg,
-        )
         rmax = len(candidates[u])
+        bounds = np.empty((n_parents, rmax))
+        if use_shared:
+            all_prefix, seg_best, seg_bx, seg_by, seg_mx, seg_my = shared_tables[u - a]
+            _extract_focal_seg(seg_best, seg_bx, seg_by, seg_mx, seg_my, focal, seg_buf)
+            _rank_children_core(
+                messages,
+                np.int64(n_parents),
+                logs[u],
+                costs[u],
+                states,
+                cols[u],
+                candidates[u],
+                focal,
+                active,
+                active_other,
+                bg,
+                all_prefix,
+                seg_buf,
+                endsegs[u - a],
+                upper[u - a + 1],
+                bounds,
+            )
+        else:
+            _rank_children_core(
+                messages,
+                np.int64(n_parents),
+                logs[u],
+                costs[u],
+                states,
+                cols[u],
+                candidates[u],
+                focal,
+                active,
+                active_other,
+                bg,
+                prefixes[u - a],
+                segs[u - a],
+                endsegs[u - a],
+                upper[u - a + 1],
+                bounds,
+            )
         flat = bounds.ravel()
-        children += len(flat)
-        for v in range(len(flat)):
+        n_flat = len(flat)
+        children += n_flat
+        for v in range(n_flat):
             flat[v] += totals[v // rmax]
         # Rank keys anchored at the unit's best bound: the bounds are totals (~|H|) that a GL
         # perturbation shifts in common by far more than the quantum. Anchoring at the best quantises only
         # contrasts, avoiding rank changes from rounding a common shift on a fixed grid.
         anchor = -np.inf
-        for v in range(len(flat)):
-            anchor = max(anchor, flat[v])
+        for v in range(n_flat):
+            if flat[v] > anchor:
+                anchor = flat[v]
         if not np.isfinite(anchor):
             anchor = 0.0
-        keys = np.empty(len(flat))
-        for v in range(len(flat)):
+        keys = np.empty(n_flat)
+        for v in range(n_flat):
             keys[v] = np.floor((flat[v] - anchor) / quantum + 0.5)
         ranked = np.argsort(-keys, kind="mergesort")
-        size = min(width, len(ranked))
+        size = min(width, n_flat)
         cohort = size
-        if cohort < len(ranked):
+        if cohort < n_flat:
             cutkey = keys[ranked[size - 1]]
-            while cohort < min(2 * width, len(ranked)) and keys[ranked[cohort]] == cutkey:
+            lim = min(2 * width, n_flat)
+            while cohort < lim and keys[ranked[cohort]] == cutkey:
                 cohort += 1
-        for t in range(cohort, len(ranked)):
-            max_dropped = max(max_dropped, flat[ranked[t]])
+        for t in range(cohort, n_flat):
+            if flat[ranked[t]] > max_dropped:
+                max_dropped = flat[ranked[t]]
             cuts += 1
             if keys[ranked[t]] == keys[ranked[size - 1]]:
                 tie_cuts += 1
         order = ranked[:cohort]
-        material = np.empty((cohort, n, q))
-        mt = np.empty(cohort)
-        md = np.empty(cohort, np.bool_)
         for j in range(cohort):
             v = order[j]
             p = v // rmax
             r = v % rmax
-            out = extend(messages[p], logs[u], costs[u], states, cols[u], candidates[u][r], first, second, focal)
-            material[j], add = normalized(out)
+            add = _extend_normalize_into(
+                messages[p], material[j], logs[u], costs[u], states, cols[u], candidates[u][r], first, second, focal
+            )
             mt[j] = totals[p] + add
             md[j] = distinct[p] or r != current[u, focal]
-        keep = np.ones(cohort, np.bool_)
+            keep[j] = True
         for j in range(cohort):
             if not keep[j]:
                 continue
@@ -404,7 +930,6 @@ def beam_template(
                     keep[j] = False
                     dominated += 1
                     break
-        selected = np.empty(min(width, cohort), np.int64)
         used = 0
         for j in range(cohort):
             if not keep[j]:
@@ -413,48 +938,282 @@ def beam_template(
                 selected[used] = j
                 used += 1
             else:
-                max_dropped = max(max_dropped, flat[order[j]])
+                if flat[order[j]] > max_dropped:
+                    max_dropped = flat[order[j]]
                 cuts += 1
-        selected = selected[:used]
-        canon = np.argsort(order[selected], kind="mergesort")
-        selected = selected[canon]
-        new = np.empty((used, n, q))
-        newt = np.empty(used)
-        newd = np.empty(used, np.bool_)
-        newpaths = np.full((used, w), -1, np.int64)
+        sel = selected[:used]
+        canon = np.argsort(order[sel], kind="mergesort")
+        sel = sel[canon]
+        step = u - a
         for j in range(used):
-            v = selected[j]
+            v = sel[j]
             p = order[v] // rmax
             r = order[v] % rmax
-            new[j] = material[v]
-            newt[j] = mt[v]
-            newd[j] = md[v]
-            newpaths[j] = paths[p]
-            newpaths[j, u - a] = r
-        messages = new
-        totals = newt
-        distinct = newd
-        paths = newpaths
-        peak = max(peak, used)
-    best = -np.inf
-    chosen = np.full(w, -1, np.int64)
+            next_messages[j] = material[v]
+            next_totals[j] = mt[v]
+            next_distinct[j] = md[v]
+            for uu in range(step):
+                next_paths[j, uu] = paths[p, uu]
+            next_paths[j, step] = r
+        messages, next_messages = next_messages, messages
+        totals, next_totals = next_totals, totals
+        distinct, next_distinct = next_distinct, distinct
+        paths, next_paths = next_paths, paths
+        n_parents = used
+        if used > peak:
+            peak = used
+
+    vals = np.empty(n_parents, np.float64)
     best_all = incumbent
-    for p in range(len(paths)):
+    global_best = -np.inf
+    has_distinct = False
+    for p in range(n_parents):
         value = totals[p]
         for s in range(n):
-            value += np.max(messages[p, s] + upper[w][s])
-        best_all = max(best_all, value)
-        if not distinct[p]:
-            continue
-        # A later distinct path replaces the best only when its difference to the best rounds to at least one quantum,
-        # i.e. it is better by half the quantum or more (the difference is rounded, not each total on a
-        # fixed grid); admission of the offer itself still needs a gain above the quantum.
-        if np.all(chosen < 0) or np.floor((value - best) / quantum + 0.5) > 0.0:
-            best = value
-            chosen = paths[p].copy()
+            value += _sum_max_row(messages[p, s], upper[w, s])
+        vals[p] = value
+        if value > best_all:
+            best_all = value
+        if distinct[p]:
+            if (not has_distinct) or value > global_best:
+                global_best = value
+                has_distinct = True
+    best = -np.inf
+    chosen = np.full(w, -1, np.int64)
+    if has_distinct:
+        # Exact two-pass transitive selection against the global distinct maximum: pick the first
+        # canonical distinct path whose gap to global_best rounds to zero quanta, while ensuring a
+        # valid offer (> incumbent + quantum) is never suppressed by a sub-threshold near-tie.
+        must_offer = global_best > incumbent + quantum
+        for p in range(n_parents):
+            if not distinct[p]:
+                continue
+            value = vals[p]
+            if (
+                value == global_best or np.floor((global_best - value) / quantum + 0.5) == 0.0
+            ) and (not must_offer or value > incumbent + quantum):
+                best = value
+                for uu in range(w):
+                    chosen[uu] = paths[p, uu]
+                break
     cert = np.array([best_all, max_dropped, max(0.0, max_dropped - best_all), incumbent, best])
     counts = np.array([peak, children, cuts, tie_cuts, dominated], np.int64)
     return chosen, best - incumbent, counts, cert
+
+
+@kernel(overloads=overloads_for(__name__, "beam_template"), cache=True, nogil=True)
+def beam_template(
+    logs, costs, states, cols, candidates, first, second, focal, groups, fwd, bwd, a, c, width, current, quantum
+):
+    """One (founder, window) beam: the best distinct path, its H gain over the incumbent, counts and
+    the H certificate (best, largest dropped bound, gap, incumbent, best distinct)."""
+    n, q = fwd.shape[1:]
+    w = c - a
+    active, active_other, bg = _focal_partition(first, second, focal)
+    nb = len(bg)
+    prefixes = List()
+    segs = List()
+    endsegs = List()
+    for u in range(a, c):
+        b_u = logs[u].shape[1]
+        prefixes.append(np.empty((n, b_u + 1, nb)))
+        segs.append(np.full((n, b_u, b_u), -np.inf))
+        endsegs.append(np.empty((n, b_u)))
+    upper = np.empty((w + 1, n, q))
+    upper[w] = bwd[groups[c - 1, 1]]
+    for u in range(c - 1, a - 1, -1):
+        _fill_unit_prefix_seg(logs[u], cols[u], first, second, bg, prefixes[u - a], segs[u - a])
+        _box_unit_core(
+            logs[u],
+            costs[u],
+            states,
+            cols[u],
+            candidates[u],
+            focal,
+            active,
+            active_other,
+            bg,
+            prefixes[u - a],
+            segs[u - a],
+            upper[u - a + 1],
+            upper[u - a],
+            endsegs[u - a],
+        )
+    base = fwd[groups[a, 0]].copy()
+    for u in range(a, c):
+        _extend_inplace(base, logs[u], costs[u], states, cols[u], candidates[u][current[u, focal]], first, second, focal)
+    incumbent = 0.0
+    for s in range(n):
+        incumbent += _sum_max_row(base[s], upper[w, s])
+    # The box bound over every path of the window (each sample choosing its own rows)
+    # cannot beat the incumbent by more than the offer quantum -> no distinct path would be offered
+    # so the beam is skipped by the box certificate. The margin covers the bound's
+    # different summation order.
+    bound = 0.0
+    start = fwd[groups[a, 0]]
+    for s in range(n):
+        bound += _sum_max_row(start[s], upper[0, s])
+    if not bound > incumbent + quantum - PROGRAMME_RELATIVE_MARGIN * max(1.0, abs(incumbent)):
+        return (
+            np.full(w, -1, np.int64),
+            -np.inf,
+            np.array([1, 0, 0, 0, 0], np.int64),
+            np.array([incumbent, -np.inf, 0.0, incumbent, -np.inf]),
+        )
+    dummy_shared = List.empty_list(_BEAM_TABLE)
+    dummy_seg_buf = np.empty((0, 0, 0))
+    return _beam_forward_loop(
+        logs,
+        costs,
+        states,
+        cols,
+        candidates,
+        first,
+        second,
+        focal,
+        groups,
+        fwd,
+        upper,
+        a,
+        c,
+        width,
+        current,
+        quantum,
+        incumbent,
+        active,
+        active_other,
+        bg,
+        prefixes,
+        segs,
+        endsegs,
+        dummy_shared,
+        dummy_seg_buf,
+    )
+
+
+@kernel(
+    overloads=(
+        (
+            _LST_F64_3,
+            _LST_F64_2,
+            types.int64,
+            _LST_I64_2,
+            _LST_I64_2,
+            _I64_1,
+            _I64_1,
+            types.int64,
+            _I64_2,
+            _F64_3,
+            _F64_3,
+            types.int64,
+            types.int64,
+            types.int64,
+            _I64_2,
+            types.float64,
+            _LST_BEAM_TABLE,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _beam_template_shared(
+    logs,
+    costs,
+    states,
+    cols,
+    candidates,
+    first,
+    second,
+    focal,
+    groups,
+    fwd,
+    bwd,
+    a,
+    c,
+    width,
+    current,
+    quantum,
+    shared_tables,
+):
+    """beam_template reusing focal-independent unit state tables across all K focals of a window."""
+    n, q = fwd.shape[1:]
+    w = c - a
+    active, active_other, bg = _focal_partition(first, second, focal)
+    max_b = 1
+    endsegs = List()
+    for u in range(a, c):
+        b_u = logs[u].shape[1]
+        if b_u > max_b:
+            max_b = b_u
+        endsegs.append(np.empty((n, b_u)))
+    seg_buf = np.full((n, max_b, max_b), -np.inf)
+    upper = np.empty((w + 1, n, q))
+    upper[w] = bwd[groups[c - 1, 1]]
+    for u in range(c - 1, a - 1, -1):
+        all_prefix, seg_best, seg_bx, seg_by, seg_mx, seg_my = shared_tables[u - a]
+        _extract_focal_seg(seg_best, seg_bx, seg_by, seg_mx, seg_my, focal, seg_buf)
+        _box_unit_core(
+            logs[u],
+            costs[u],
+            states,
+            cols[u],
+            candidates[u],
+            focal,
+            active,
+            active_other,
+            bg,
+            all_prefix,
+            seg_buf,
+            upper[u - a + 1],
+            upper[u - a],
+            endsegs[u - a],
+        )
+    base = fwd[groups[a, 0]].copy()
+    for u in range(a, c):
+        _extend_inplace(base, logs[u], costs[u], states, cols[u], candidates[u][current[u, focal]], first, second, focal)
+    incumbent = 0.0
+    for s in range(n):
+        incumbent += _sum_max_row(base[s], upper[w, s])
+    bound = 0.0
+    start = fwd[groups[a, 0]]
+    for s in range(n):
+        bound += _sum_max_row(start[s], upper[0, s])
+    if not bound > incumbent + quantum - PROGRAMME_RELATIVE_MARGIN * max(1.0, abs(incumbent)):
+        return (
+            np.full(w, -1, np.int64),
+            -np.inf,
+            np.array([1, 0, 0, 0, 0], np.int64),
+            np.array([incumbent, -np.inf, 0.0, incumbent, -np.inf]),
+        )
+    dummy_prefixes = List.empty_list(_F64_3)
+    dummy_segs = List.empty_list(_F64_3)
+    return _beam_forward_loop(
+        logs,
+        costs,
+        states,
+        cols,
+        candidates,
+        first,
+        second,
+        focal,
+        groups,
+        fwd,
+        upper,
+        a,
+        c,
+        width,
+        current,
+        quantum,
+        incumbent,
+        active,
+        active_other,
+        bg,
+        dummy_prefixes,
+        dummy_segs,
+        endsegs,
+        shared_tables,
+        seg_buf,
+    )
 
 
 def _leaf_content_keys(leaves, search_alleles_reversed):
@@ -687,47 +1446,160 @@ class WindowBeam:
                             )
                             unit_cost[u] = len(p) * int(hi - lo)
                         groups_arr = np.asarray(groups, np.int64)
-                        # Each (window, founder) beam is independent. Dynamic template
-                        # mapping lends freed CPUs while the bank runs and avoids a
-                        # static prange chunk waiting behind its most expensive beam.
-                        # Only dispatch is cost-ordered; restore task order below.
+                        # Group uncached tasks by window template (a, c) so focal-independent unit
+                        # state tables are built once per window instead of 2*K times when sharing
+                        # is strictly cheaper than per-focal tables (F * (nb - 1) > 3 * states).
                         unit_work = np.r_[0, np.cumsum(unit_cost)]
-                        order = sorted(
-                            todo,
-                            key=lambda t: (-int(unit_work[tasks[t, 1]] - unit_work[tasks[t, 0]]), t),
-                        )
+                        nb = states - len(X)
+                        by_template: dict[tuple[int, int], list[int]] = {}
+                        for t in todo:
+                            key_t = (int(tasks[t, 0]), int(tasks[t, 1]))
+                            by_template.setdefault(key_t, []).append(t)
+                        shared_templates = []
+                        direct_tasks = []
+                        for (a_t, c_t), ts in by_template.items():
+                            if len(ts) * (nb - 1) > 3 * states:
+                                shared_templates.append((a_t, c_t, ts))
+                            else:
+                                direct_tasks.extend(ts)
 
-                        def solve(t, problem=(tasks, logs, cc, cols, choices, groups_arr, cur)):
-                            tasks, logs, cc, cols, choices, groups, current = problem
-                            a, c, f = tasks[t]
-                            return beam_template(
-                                logs,
-                                cc,
-                                states,
-                                cols,
-                                choices,
-                                first,
-                                second,
-                                f,
-                                groups,
-                                ff,
-                                gg,
-                                a,
-                                c,
-                                width,
-                                current,
-                                quantum,
+                        if direct_tasks:
+                            direct_order = sorted(
+                                direct_tasks,
+                                key=lambda t: (-int(unit_work[tasks[t, 1]] - unit_work[tasks[t, 0]]), t),
                             )
 
-                        solved = budget.map(solve, order)
-                        for t, result in zip(order, solved, strict=True):
-                            results[t] = result
+                            def solve_direct(t, problem=(tasks, logs, cc, cols, choices, groups_arr, cur)):
+                                tasks, logs, cc, cols, choices, groups, current = problem
+                                a, c, f = tasks[t]
+                                return beam_template(
+                                    logs,
+                                    cc,
+                                    states,
+                                    cols,
+                                    choices,
+                                    first,
+                                    second,
+                                    f,
+                                    groups,
+                                    ff,
+                                    gg,
+                                    a,
+                                    c,
+                                    width,
+                                    current,
+                                    quantum,
+                                )
+
+                            for t, result in zip(direct_order, budget.map(solve_direct, direct_order), strict=True):
+                                results[t] = result
+                            del solve_direct
+
+                        if shared_templates:
+                            shared_templates.sort(
+                                key=lambda item: (-int(unit_work[item[1]] - unit_work[item[0]]), item[0], item[1])
+                            )
+                            if len(shared_templates) >= threads or threads == 1:
+                                def solve_window(item, problem=(tasks, logs, cc, cols, choices, groups_arr, cur)):
+                                    tasks, logs, cc, cols, choices, groups, current = problem
+                                    a, c, ts = item
+                                    st_list = List.empty_list(_BEAM_TABLE)
+                                    for u in range(a, c):
+                                        st_list.append(_beam_state_tables(logs[u], cols[u], first, second))
+                                    out_block = []
+                                    for t in ts:
+                                        f = int(tasks[t, 2])
+                                        out_block.append(
+                                            (
+                                                t,
+                                                _beam_template_shared(
+                                                    logs,
+                                                    cc,
+                                                    states,
+                                                    cols,
+                                                    choices,
+                                                    first,
+                                                    second,
+                                                    f,
+                                                    groups,
+                                                    ff,
+                                                    gg,
+                                                    a,
+                                                    c,
+                                                    width,
+                                                    current,
+                                                    quantum,
+                                                    st_list,
+                                                ),
+                                            )
+                                        )
+                                    return out_block
+
+                                for block in budget.map(solve_window, shared_templates):
+                                    for t, result in block:
+                                        results[t] = result
+                                del solve_window
+                            else:
+                                active_shared_u = sorted({u for a, c, _ in shared_templates for u in range(a, c)})
+
+                                def build_unit_table(u, _logs=logs, _cols=cols):
+                                    return _beam_state_tables(_logs[u], _cols[u], first, second)
+
+                                unit_tables_map = dict(
+                                    zip(active_shared_u, budget.map(build_unit_table, active_shared_u), strict=True)
+                                )
+                                del build_unit_table
+                                shared_lists = {}
+                                shared_work_items = []
+                                for a, c, ts in shared_templates:
+                                    st_list = List.empty_list(_BEAM_TABLE)
+                                    for u in range(a, c):
+                                        st_list.append(unit_tables_map[u])
+                                    shared_lists[(a, c)] = st_list
+                                    for t in ts:
+                                        shared_work_items.append((t, st_list))
+                                shared_work_items.sort(
+                                    key=lambda pair_t: (
+                                        -int(unit_work[tasks[pair_t[0], 1]] - unit_work[tasks[pair_t[0], 0]]),
+                                        pair_t[0],
+                                    )
+                                )
+
+                                def solve_shared(item, problem=(tasks, logs, cc, cols, choices, groups_arr, cur)):
+                                    tasks, logs, cc, cols, choices, groups, current = problem
+                                    t, st_list = item
+                                    a, c, f = tasks[t]
+                                    return _beam_template_shared(
+                                        logs,
+                                        cc,
+                                        states,
+                                        cols,
+                                        choices,
+                                        first,
+                                        second,
+                                        f,
+                                        groups,
+                                        ff,
+                                        gg,
+                                        a,
+                                        c,
+                                        width,
+                                        current,
+                                        quantum,
+                                        st_list,
+                                    )
+
+                                for (t, _), result in zip(
+                                    shared_work_items, budget.map(solve_shared, shared_work_items), strict=True
+                                ):
+                                    results[t] = result
+                                del solve_shared, shared_work_items, shared_lists, unit_tables_map
                         if retained:
                             for j in sorted({t // per for t in todo}):
                                 slot, key, frame = problems[j]
                                 block = results[j * per : (j + 1) * per]
                                 stores.put(stores.beam, slot, key, [block[f] for f in frame])
-                        del solve, solved, logs, cc, cols, choices
+                        del logs, cc, cols, choices
 
                     paths = [result[0] for result in results]
                     values = np.asarray([result[1] for result in results])

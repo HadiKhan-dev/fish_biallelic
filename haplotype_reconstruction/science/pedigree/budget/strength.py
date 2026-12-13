@@ -6,6 +6,24 @@ import numpy as np
 
 from ....core.kernels import kernel
 from ..kernels.budget import OVERLOADS
+from .parameters import (
+    FLAT_REUSE_WEIGHT,
+    REUSE_SCALE,
+    X_COPARENT_CONFLICT,
+    X_COPARENT_VOTE,
+    X_OPPORTUNITY,
+    X_PAIR_ERROR,
+    X_PAIR_EXCHANGE_DIFF,
+    X_PAIR_FAMILY_VOTES,
+    X_PAIR_GAP,
+    X_PAIR_LONGEST_TRACT,
+    X_PAIR_MIN_NOVELTY,
+    X_PAIR_NOVELTY,
+    X_PAIR_REPEAT,
+    X_PAIR_REVERSE,
+    X_PANEL_MASS,
+    X_PANEL_UNEXPLAINED,
+)
 
 
 @kernel(overloads=OVERLOADS["strength.strength"], cache=True, nogil=True)
@@ -38,7 +56,7 @@ def strength(a, constant, reuse):
     corroboration = 1.0 - 0.5 * math.exp(-max(0.0, family) / 0.5) - 0.5 * math.expm1(-repeat / 2.0)
     # Distinguish a copy repeated across candidate sources from a mosaic.
     # General erosion for repeated sources, stronger for a static candidate.
-    distinct = 1.0 / (1.0 + (reuse / 0.45) ** 4 * (1.0 + 10 * constant))
+    distinct = 1.0 / (1.0 + (reuse / REUSE_SCALE) ** 4 * (1.0 + FLAT_REUSE_WEIGHT * constant))
     direct = 1.0 - max(constant, math.exp(-0.35 * changes)) * math.exp(-repeat / 1.5)
     return support * local * direction * mates * corroboration * direct * distinct
 
@@ -51,10 +69,27 @@ def components(x, p, flat, reuse):
         if j < 0:
             continue
         u = x[i]
-        for s, ix in enumerate((50, 25, 30, 0, 12, 1, 2, 42, 45, 68, 69, 70, 36, 74)):
+        for s, ix in enumerate(
+            (
+                X_OPPORTUNITY,
+                X_PANEL_MASS,
+                X_PANEL_UNEXPLAINED,
+                X_PAIR_ERROR,
+                X_PAIR_LONGEST_TRACT,
+                X_PAIR_GAP,
+                X_PAIR_REVERSE,
+                X_PAIR_NOVELTY,
+                X_PAIR_EXCHANGE_DIFF,
+                X_COPARENT_CONFLICT,
+                X_COPARENT_VOTE,
+                X_PAIR_FAMILY_VOTES,
+                X_PAIR_REPEAT,
+                X_PAIR_MIN_NOVELTY,
+            )
+        ):
             out[i, s] = u[ix]
         out[i, 14] = max(flat[j], flat[k])
-        out[i, 15] = reuse
+        out[i, 15] = max(reuse[j], reuse[k])
     return out
 
 

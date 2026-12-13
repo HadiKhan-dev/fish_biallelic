@@ -118,29 +118,34 @@ def two_level_rate(units: np.ndarray, cells: int, grid: np.ndarray, fallback: fl
     0.5 / cells is a regularising lower bound against a zero estimate, not a confidence bound."""
     units = np.ascontiguousarray(units, dtype=np.float64)
     grid = np.asarray(grid, dtype=np.float64)
-    floor = 0.5 / max(int(cells), 1)
-    if units.shape[0] == 0:
+    n_cells = int(cells)
+    if units.shape[0] == 0 or n_cells <= 0:
+        floor = min(0.5 / max(n_cells, 1), float(grid[-1])) if grid.size else 0.5 / max(n_cells, 1)
         return OutlierEstimate(float(fallback), float(fallback), 0.0, float(fallback), floor, 0, 0, 0.0,
                                tuple(0.0 for _ in grid))
+    floor = min(0.5 / n_cells, float(grid[-1]))
     single = units.sum(axis=0)
     j1 = int(np.argmax(single))  # first maximum: the smaller rate
     first, second = np.triu_indices(len(grid), k=1)
     first = np.ascontiguousarray(first, dtype=np.int64)
     second = np.ascontiguousarray(second, dtype=np.int64)
-    log_likelihood = np.empty(len(first))
-    share = np.empty(len(first))
-    frozen = units.copy()
-    frozen.flags.writeable = False
-    first.flags.writeable = False
-    second.flags.writeable = False
-    _scan_pairs(frozen, first, second, log_likelihood, share)
-    best = int(np.argmax(log_likelihood))  # pairs ascend in (eps, eps_bad): the first maximum has the smaller rates
-    if log_likelihood[best] <= single[j1]:
+    if len(first) == 0:
         rate, bad, pi, gain = float(grid[j1]), float(grid[j1]), 0.0, 0.0
     else:
-        rate, bad, pi = float(grid[first[best]]), float(grid[second[best]]), float(share[best])
-        gain = float(log_likelihood[best] - single[j1])
+        log_likelihood = np.empty(len(first))
+        share = np.empty(len(first))
+        frozen = units.copy()
+        frozen.flags.writeable = False
+        first.flags.writeable = False
+        second.flags.writeable = False
+        _scan_pairs(frozen, first, second, log_likelihood, share)
+        best = int(np.argmax(log_likelihood))  # pairs ascend in (eps, eps_bad): the first maximum has the smaller rates
+        if log_likelihood[best] <= single[j1]:
+            rate, bad, pi, gain = float(grid[j1]), float(grid[j1]), 0.0, 0.0
+        else:
+            rate, bad, pi = float(grid[first[best]]), float(grid[second[best]]), float(share[best])
+            gain = float(log_likelihood[best] - single[j1])
     return OutlierEstimate(
-        max(rate, floor), bad, pi, float(grid[j1]), floor, int(cells), int(units.shape[0]), gain,
+        max(rate, floor), bad, pi, float(grid[j1]), floor, n_cells, int(units.shape[0]), gain,
         tuple(float(v) for v in single - single[j1]),
     )

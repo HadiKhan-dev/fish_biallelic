@@ -13,7 +13,8 @@ Random streams are keyed so that a configuration and seed give the same data at 
 Crossovers: without a generating map (or on a contig the map lacks), gaps between crossovers are
 exponential with the per-bp rate, rounded up to whole bp; with a map, a Poisson number of
 crossovers uniform in genetic distance. Ancestry segments (start, end, founder haplotype) follow
-every crossover; mutations flip alleles at a per-bp rate (exponential gaps, rounded down).
+every crossover; mutations flip marker alleles independently at the per-site probability per
+meiosis (Binomial count, uniform distinct site subset).
 """
 
 from __future__ import annotations
@@ -87,8 +88,9 @@ def gamete(hap_pair, ancestry_pair, site_locs, *, recombination_rate, mutation_r
            structure: ContigStructure | None = None, coins=()):
     """One label-level gamete, its ancestry alias and unchanged float crossovers.
 
-    The random draws and stopping conditions are those of the released array
-    meiosis, including the no-map terminal overshoot and repeated mutation hits.
+    The crossover random draws and stopping conditions are those of the released array
+    meiosis (including the no-map terminal overshoot), and marker mutations are drawn
+    directly per site as ``Binomial(len(site_locs), mutation_rate)`` distinct indices.
     ``ancestry_pair`` is retained as a task-interface alias of the parental mosaics.
     With ``structure`` (simulation/structure.py) the same draws are filtered and ordered by the parent's chromosome
     structure; the result then has a fourth member, the reference-axis switch points, and ``coins`` gives each unlinked
@@ -113,22 +115,18 @@ def gamete(hap_pair, ancestry_pair, site_locs, *, recombination_rate, mutation_r
     else:
         events = _map_crossovers(site_locs, chromosome_map, rng) if using_map else np.empty(0, dtype=np.float64)
         crossovers.extend(float(event) for event in events)
-    mutation_scale = 1.0 / mutation_rate
-    mutated = []
-    cur_loc = start_phys
-    while cur_loc <= end_phys:
-        new_loc = cur_loc + np.floor(rng.exponential(mutation_scale))
-        new_loc_index = np.searchsorted(site_locs, new_loc)
-        if new_loc_index < len(site_locs):
-            mutated.append(new_loc_index)
-        cur_loc = new_loc
+    mutated = np.empty(0, dtype=np.int64)
+    if mutation_rate > 0.0 and len(site_locs) > 0:
+        n_mut = int(rng.binomial(len(site_locs), min(1.0, float(mutation_rate))))
+        if n_mut > 0:
+            mutated = np.sort(rng.choice(len(site_locs), size=n_mut, replace=False)).astype(np.int64)
     events = np.asarray(crossovers, dtype=np.float64)
     if structure is not None:
         result, kept, switches = structured_transmit(
-            hap_pair, using_hap, events, np.unique(mutated).astype(np.int64), site_locs, structure, coins
+            hap_pair, using_hap, events, mutated, site_locs, structure, coins
         )
         return result, result, kept, switches
-    result = transmit(hap_pair, using_hap, events, np.unique(mutated).astype(np.int64), site_locs)
+    result = transmit(hap_pair, using_hap, events, mutated, site_locs)
     return result, result, events
 
 

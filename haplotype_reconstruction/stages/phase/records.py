@@ -15,7 +15,8 @@ import numpy as np
 
 from ...contracts.evidence import ContigEvidence
 from ...contracts.genetic_map import ChromosomeGeneticMap
-from ...contracts.likelihoods import gather_likelihoods
+from ...contracts.likelihoods import slice_likelihoods
+from ...contracts.observations import slice_observed
 from ...contracts.painting import Painting
 from ...contracts.pedigree import ParentEdges
 from ...contracts.phase import (
@@ -92,6 +93,8 @@ def canonical_component_inputs(
     component: int,
     identities: PhaseInputIdentities,
     cohort=None,
+    validated: bool = False,
+    prior_counts: tuple[int, int] | None = None,
 ) -> PhaseComponentInputs:
     """Project identity-checked canonical records onto one component, borrowing arrays.
 
@@ -102,7 +105,8 @@ def canonical_component_inputs(
     from ...core.errors import InvariantError
     from ...science.shared.cohort import CohortColumns, painting_cohort
 
-    validate_canonical_inputs(evidence, painting, refit, edges, genetic_map, identities)
+    if not validated:
+        validate_canonical_inputs(evidence, painting, refit, edges, genetic_map, identities)
     sample_ids = tuple(evidence.sample_ids)
     painted = painting.components[component]
     panel = refit.components[component].panel
@@ -121,10 +125,8 @@ def canonical_component_inputs(
         sample_ids,
         evidence.positions[left:right],
         columns,
-        evidence.likelihoods[:, left:right]
-        if isinstance(evidence.likelihoods, np.ndarray)
-        else gather_likelihoods(evidence.likelihoods, slice(left, right)),
-        evidence.observed[:, left:right],
+        slice_likelihoods(evidence.likelihoods, left, right),
+        slice_observed(evidence.observed, left, right),
         evidence.founder_excluded,
         CohortColumns(cohort, columns),
     )
@@ -133,7 +135,12 @@ def canonical_component_inputs(
             states.positions, states.named_alleles, states.classes, states.background_frequency, states.n_states
         ),
         PhaseBins(bins.starts, bins.stops, bins.centers, bins.edges),
-        PhaseTransitions(painted.transitions.reset, painted.transitions.destination, painted.transitions.site_correlation),
+        PhaseTransitions(
+            painted.transitions.reset,
+            painted.transitions.destination,
+            painted.transitions.site_correlation,
+            painted.transitions.switch_rate,
+        ),
         painted.local_keys,
         painted.eligible,
         painted.labels,
@@ -152,7 +159,8 @@ def canonical_component_inputs(
         pair_states=painted.pair_states,
         pair_masses=painted.pair_masses,
     )
-    fitted = PhaseRefit(source, panel.inference, *chromosome_prior_counts([c.inference for c in refit.components]))
+    priors = chromosome_prior_counts([c.inference for c in refit.components]) if prior_counts is None else prior_counts
+    fitted = PhaseRefit(source, panel.inference, *priors)
     phase_map = PhaseMap(
         np.asarray(genetic_map.interval_morgans(bins.centers[:-1], bins.centers[1:]), dtype=np.float64),
         tuple(parameters.protected_for(evidence.contig)),

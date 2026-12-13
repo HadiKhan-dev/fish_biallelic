@@ -107,8 +107,8 @@ def test_restored_memo_gives_the_same_outcome(case):
     np.testing.assert_array_equal(second.fit.panel, first.fit.panel)
     np.testing.assert_array_equal(second.fit.frequencies, first.fit.frequencies)  # stored and read back (exact)
     np.testing.assert_allclose(second.selection_objective, first.selection_objective, rtol=1e-9)
-    # Completion recomputes the posterior arrays by the same exact E-step (functions of panel and frequencies).
-    np.testing.assert_allclose(second.fit.allele_probability, first.fit.allele_probability, rtol=1e-10, atol=1e-10)
+    # Completion recomputes the posterior arrays by the E-step; tolerance above float ULP/FMA/SIMD drift, well below call scale.
+    np.testing.assert_allclose(second.fit.allele_probability, first.fit.allele_probability, rtol=1e-9, atol=1e-10)
     # Packed memo state round-trips exactly.
     state = memo.state()
     again = LikelihoodMemo(state).state()

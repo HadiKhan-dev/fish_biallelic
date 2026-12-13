@@ -63,6 +63,9 @@ def _normalised(values, cohort, allele_misread=0.0):
     return gl, background
 
 
+_PREDICTION_FLOOR = float(np.finfo(np.float64).tiny)
+
+
 def predictive_score(mass, probabilities, values, observed, epsilon, cohort, allele_misread=0.0):
     """Total proper log predictive density and observed-cell count for one hidden bin.
 
@@ -81,7 +84,10 @@ def predictive_score(mass, probabilities, values, observed, epsilon, cohort, all
     p2 = p2 + repeated @ shared
     p0 = p0 + repeated @ shared
     p1 = np.maximum(0.0, mass.sum(axis=(1, 2))[:, None] - p0 - p2)
-    prediction = (1.0 - epsilon) * (p0 * gl[:, :, 0] + p1 * gl[:, :, 1] + p2 * gl[:, :, 2]) + epsilon * background
+    prediction = np.maximum(
+        (1.0 - epsilon) * (p0 * gl[:, :, 0] + p1 * gl[:, :, 1] + p2 * gl[:, :, 2]) + epsilon * background,
+        _PREDICTION_FLOOR,
+    )
     return float(np.log(prediction[observed]).sum()), int(np.count_nonzero(observed))
 
 
@@ -95,7 +101,10 @@ def path_score(paths, probabilities, values, observed, epsilon, cohort, allele_m
     p2 = np.where(repeated, first, first * second)
     p0 = np.where(repeated, 1.0 - first, (1.0 - first) * (1.0 - second))
     p1 = np.maximum(0.0, 1.0 - p0 - p2)
-    prediction = (1.0 - epsilon) * (p0 * gl[:, :, 0] + p1 * gl[:, :, 1] + p2 * gl[:, :, 2]) + epsilon * background
+    prediction = np.maximum(
+        (1.0 - epsilon) * (p0 * gl[:, :, 0] + p1 * gl[:, :, 1] + p2 * gl[:, :, 2]) + epsilon * background,
+        _PREDICTION_FLOOR,
+    )
     return float(np.log(prediction[observed]).sum())
 
 
@@ -147,7 +156,7 @@ def hidden_scores(mass, paths, site_bin, probabilities, gl, observed, epsilon, b
                 p0 += weight * (ref[first] * ref[second])
         del m
         p1 = np.maximum(0.0, total - p0 - p2)
-        prediction = (1.0 - epsilon) * (p0 * g0 + p1 * g1 + p2 * g2) + redraw
+        prediction = np.maximum((1.0 - epsilon) * (p0 * g0 + p1 * g1 + p2 * g2) + redraw, _PREDICTION_FLOOR)
         np.log(prediction, out=predictive[:, low:high], where=seen)
         columns = np.arange(low, high)[None, :]
         first_label, second_label = paths[:, 0, bins], paths[:, 1, bins]
@@ -157,7 +166,7 @@ def hidden_scores(mass, paths, site_bin, probabilities, gl, observed, epsilon, b
         p2 = np.where(repeated, first, first * second)
         p0 = np.where(repeated, 1.0 - first, (1.0 - first) * (1.0 - second))
         p1 = np.maximum(0.0, 1.0 - p0 - p2)
-        prediction = (1.0 - epsilon) * (p0 * g0 + p1 * g1 + p2 * g2) + redraw
+        prediction = np.maximum((1.0 - epsilon) * (p0 * g0 + p1 * g1 + p2 * g2) + redraw, _PREDICTION_FLOOR)
         np.log(prediction, out=path[:, low:high], where=seen)
     return predictive.sum(axis=1), path.sum(axis=1), int(np.count_nonzero(observed))
 

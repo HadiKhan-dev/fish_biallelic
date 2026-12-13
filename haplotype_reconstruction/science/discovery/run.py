@@ -32,7 +32,8 @@ class BlockEvidence:
     block, site_start: block index and its first contig site; positions: int64[L];
     kept: bool[L] discovery sites; likelihoods: float64[N, L, 3] normalised GLs (zero depth
     exactly 1/3); observed: bool[N, L] positive depth (False for excluded samples);
-    cohort: float64[L, 3] the sites' cohort genotype frequencies (science.shared.cohort), the outlier law.
+    cohort: float32[N, L, 2] the cells' leave-one-out cohort homozygote shares (q0, q2)
+    (science.shared.cohort), used by the outlier and unexplained-copy laws, or None.
     sample_ids: the samples' names: the search runs in the run's canonical
     sample order (core.ties.run_sample_order), so its result does not depend on the input order.
     None means the evidence is already in canonical order.

@@ -57,6 +57,8 @@ __all__ = [
     "RACE_MIN_STARTS",
     "RACE_PROBE_ITERATIONS",
     "RACE_KEEP",
+    "race_keep",
+    "race_min_starts",
 ]
 
 
@@ -404,6 +406,16 @@ SEARCH_GROWTH = 8
 RACE_MIN_STARTS = 24
 RACE_PROBE_ITERATIONS = 3
 RACE_KEEP = 16
+
+
+def race_keep(k: int) -> int:
+    """Short-fit starts kept by the candidate-bank race: RACE_KEEP floor, scaling as 2K."""
+    return max(RACE_KEEP, 2 * int(k))
+
+
+def race_min_starts(k: int) -> int:
+    """Minimum novel starts before racing in a neighbour round: RACE_MIN_STARTS floor, scaling as 2K + 8."""
+    return max(RACE_MIN_STARTS, 2 * int(k) + 8)
 
 PARAMETER_PROVENANCE = {
     "CHAIN_LOW": "Lower dimensionless bound 2^-300 of the exact likelihood-ratio running product.",

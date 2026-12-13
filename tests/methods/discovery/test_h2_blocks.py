@@ -214,13 +214,16 @@ def test_coldspot_cap_tail_balancing_and_mirror_symmetry():
     assert np.all(widths <= params.max_sites)
     assert np.all(widths >= params.min_sites)
 
-    # Under-powered tail (805 sites -> 800 + 5 with low info 0.1/site -> tail info 0.5 < 25 -> rebalanced!).
+    # Under-powered tail (805 odd uniform sites -> palindromic mirror-symmetric split, no tiny tail).
     pos_tail = np.arange(805, dtype=np.int64) * 10
     info_tail = np.full(805, 0.1, dtype=np.float64)
     disc_tail = np.ones(805, dtype=bool)
     spans_tail = partition_blocks(pos_tail, gmap, info_tail, disc_tail, params)
-    assert len(spans_tail) == 2
-    assert spans_tail[0, 1] == 402 and spans_tail[1, 1] - spans_tail[1, 0] == 403
+    widths_tail = spans_tail[:, 1] - spans_tail[:, 0]
+    assert np.all(widths_tail <= params.max_sites) and np.all(widths_tail >= params.min_sites)
+    assert widths_tail.tolist() == [268, 269, 268]
+    rev_tail = partition_blocks(int(pos_tail[-1]) - pos_tail[::-1], gmap, info_tail[::-1], disc_tail[::-1], params)
+    np.testing.assert_array_equal(spans_tail, 805 - rev_tail[::-1, ::-1])
 
     # Exact mirror symmetry on an exact-boundary symmetric contig (5 exact 20-site blocks of
     # 25.0 nats and 0.25 cM each, where sub-1e-12 ULP snapping prevents float drift from

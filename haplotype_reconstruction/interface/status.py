@@ -237,6 +237,22 @@ def format_status(report: dict[str, Any]) -> str:
                 + " > ".join(f"{stage['stage']} {stage.get('contig') or ''}".strip() for stage in row["active_stages"])
             )
     lines.append(f"Checkpoints: {report['checkpoints']}")
+    reused = report.get("records_reused") or {}
+    reused_stages = reused.get("stages") or []
+    reused_uses = int(reused.get("uses") or 0)
+    if reused_stages or reused_uses:
+        summary = ", ".join(reused_stages) if reused_stages else "none"
+        details = []
+        if reused_uses:
+            details.append(f"{reused_uses} {'use' if reused_uses == 1 else 'uses'}")
+        last_entries = reused.get("last") or []
+        if last_entries:
+            last = last_entries[-1]
+            stamp = " ".join(part for part in (last.get("time"), last.get("command")) if part)
+            if stamp:
+                details.append(f"last {stamp}")
+        suffix = f" ({', '.join(details)})" if details else ""
+        lines.append(f"  records reused: {summary}{suffix}")
     selection = report.get("analysis", {})
     if selection.get("excluded_contigs"):
         lines.append("  analysed contigs: " + ", ".join(selection["included_contigs"]))

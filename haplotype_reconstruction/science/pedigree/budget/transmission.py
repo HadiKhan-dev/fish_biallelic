@@ -4,6 +4,7 @@ import numpy as np
 
 from ....core.kernels import kernel
 from ..kernels.budget import OVERLOADS
+from .parameters import D_INCOMPATIBLE, D_KNOWN, X_SINGLE_DONOR, X_SINGLE_RUNNER, X_SINGLE_SCORE
 
 EXTRA = (
     "support raw_error shared parent_het focal_het usable inherited free inherited_reverse "
@@ -17,7 +18,7 @@ EXTRA = (
 def metrics(x, d, raw, ends, c, a):
     v = np.zeros(28)
     b = len(raw[c])
-    if a < 0:
+    if a < 0 or b == 0:
         return v
     lo = 0
     for hi in ends:
@@ -88,18 +89,29 @@ def metrics(x, d, raw, ends, c, a):
         v[20] += u / max(hi - lo, 1)
         v[21] += int(iw > 0)
         lo = hi
+    obs = v[0]
+    v[0] = obs / max(1, b)
+    obs_denom = max(1.0, obs)
+    for k in range(1, 6):
+        v[k] /= obs_denom
+    peer_denom = max(1, len(x) - 2)
     for j in range(len(x)):
         if j == c or j == a:
             continue
-        val = np.exp(-45 * d[c, j, 1] / max(1, d[c, j, 0])) * d[c, j, 0] / b
-        va = np.exp(-45 * d[a, j, 1] / max(1, d[a, j, 0])) * d[a, j, 0] / b
+        val = np.exp(-45 * d[c, j, D_INCOMPATIBLE] / max(1, d[c, j, D_KNOWN])) * d[c, j, D_KNOWN] / max(1, b)
+        va = np.exp(-45 * d[a, j, D_INCOMPATIBLE] / max(1, d[a, j, D_KNOWN])) * d[a, j, D_KNOWN] / max(1, b)
         v[22] += val * (1.0 - va)
         v[23] += val * va
-        if x[j, 78] == c:
-            v[25] += x[j, 93] - x[j, 96]
-        if x[j, 78] == a:
-            v[26] += x[j, 93] - x[j, 96]
-        if d[a, j, 0] > 0:
+        if x[j, X_SINGLE_DONOR] == c:
+            v[25] += x[j, X_SINGLE_SCORE] - x[j, X_SINGLE_RUNNER]
+        if x[j, X_SINGLE_DONOR] == a:
+            v[26] += x[j, X_SINGLE_SCORE] - x[j, X_SINGLE_RUNNER]
+        if d[a, j, D_KNOWN] > 0:
             v[27] += va
-    v[24] = x[a, 93] - x[a, 96]
+    v[22] /= peer_denom
+    v[23] /= peer_denom
+    v[24] = x[a, X_SINGLE_SCORE] - x[a, X_SINGLE_RUNNER]
+    v[25] /= peer_denom
+    v[26] /= peer_denom
+    v[27] /= peer_denom
     return v

@@ -9,10 +9,27 @@ pytestmark = pytest.mark.method_unit("rs04")
 
 
 def expected_starts(units, width, stride):
-    """Regular strides plus the final window when its end falls between strides (one window when it covers all)."""
+    """Chromosome-mirror-symmetric palindromic window starts covering [0, units) with max step <= stride."""
     if width >= units:
         return [0]
-    return sorted(set(range(0, units - width + 1, stride)) | {units - width})
+    last = units - width
+    steps = (last + stride - 1) // stride
+    if steps % 2 == 0 and last % 2 == 1:
+        steps += 1
+    q, r = divmod(last, steps)
+    half_r = r // 2
+    center_extra = r % 2
+    mid = steps // 2
+    starts = [0]
+    pos = 0
+    for i in range(steps):
+        if i < half_r or i >= steps - half_r or (center_extra and i == mid):
+            pos += q + 1
+        else:
+            pos += q
+        starts.append(pos)
+    assert [last - a for a in reversed(starts)] == starts
+    return starts
 
 
 @pytest.mark.parametrize("blocks", [3, 8, 12, 13, 20])

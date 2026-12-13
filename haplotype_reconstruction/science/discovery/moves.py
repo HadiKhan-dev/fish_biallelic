@@ -48,6 +48,7 @@ from numba import prange, types
 
 from haplotype_reconstruction.contracts.roles import record_field
 from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.numerics import expansion_sum as _accurate_sum
 from haplotype_reconstruction.core.ties import (
     BOUNDARY_GUARD,
     NOISE_MOTION,
@@ -119,10 +120,22 @@ __all__ = [
 # Supported lazy overloads for the declared kernel routes.
 _INT64_2C = types.Array(types.int64, 2, "C", readonly=False)
 _BOOLEAN_1C = types.Array(types.boolean, 1, "C", readonly=False)
+_BOOLEAN_1C_RO = types.Array(types.boolean, 1, "C", readonly=True)
 _INT64_1C = types.Array(types.int64, 1, "C", readonly=False)
+_INT64_1C_RO = types.Array(types.int64, 1, "C", readonly=True)
+_INT32_1C_RO = types.Array(types.int32, 1, "C", readonly=True)
+_INT16_1C_RO = types.Array(types.int16, 1, "C", readonly=True)
 _INT64_2C_RO = types.Array(types.int64, 2, "C", readonly=True)
 _FLOAT64_3C = types.Array(types.float64, 3, "C", readonly=False)
+_FLOAT64_3C_RO = types.Array(types.float64, 3, "C", readonly=True)
 _FLOAT64_2C = types.Array(types.float64, 2, "C", readonly=False)
+
+
+def _ro_view(array: np.ndarray, dtype) -> np.ndarray:
+    """Zero-copy read-only C-contiguous view for single-overload kernel dispatch."""
+    view = np.ascontiguousarray(array, dtype=dtype).view()
+    view.flags.writeable = False
+    return view
 
 
 _TINY = np.finfo(np.float64).tiny
@@ -149,10 +162,12 @@ def _screen_starts(workspace, starts, width, phase, omissions):
         if len(indices) <= width:
             chosen.update(indices)
             continue
-        fits = fit_starts(workspace, [starts[index] for index in indices], 0)
+        selected_starts = [starts[index] for index in indices]
+        fits = fit_starts(workspace, selected_starts, 0)
         classes = tie_classes(
             [float(fit[5]) for fit in fits],
             fixed_policy("discovery.start_screen", workspace.quanta.nll, reverse=workspace.reverse).quantum(),
+            content=[np.ascontiguousarray(start, dtype=np.int8).tobytes() for start in selected_starts],
             reverse=workspace.reverse,
         )
         ordered = [indices[int(index)] for index in classes.order]
@@ -339,6 +354,8 @@ def _dosage_seeds(likelihoods, samples, counter=None, *, reverse: bool, keep: tu
 def _most_decisive_class(likelihoods, observed, sample_quantum, *, reverse: bool):
     """The samples tied for the fallback seed: most observed sites (exact), then the best class of decisiveness (sum
     of the largest GL over observed sites; tie classes of kind ``sample``, descending), in sample order."""
+    if likelihoods.shape[0] == 0:
+        return []
     observed_sites = observed.sum(axis=1)
     candidates = np.flatnonzero(observed_sites == observed_sites.max())
     decisiveness = np.where(observed, likelihoods.max(axis=2), 0.0).sum(axis=1)
@@ -368,6 +385,8 @@ def initial_solutions(
     records the rest as a search limit; no unscored population row ever substitutes for seeds.
     """
     seed_likelihoods = likelihoods if np.all(active) else np.ascontiguousarray(likelihoods[active])
+    if seed_likelihoods.shape[0] == 0:
+        return ()
     search = config.search
     omitted: list[dict] = []
     seeds = _soft_cluster_seeds(
@@ -469,17 +488,88 @@ def assignment_graph(assignments, k):
     nogil=True,
 )
 def _assignment_graph_binned(k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b):
-    """Symmetric site-weighted co-assignment counts across RLE segments (equals L * assignment_graph when 1 segment)."""
-    weights = np.zeros((k, k), dtype=np.int64)
+    """Symmetric site-weighted co-assignment counts across RLE segments, normalized to fixed
+    resolution 64 per sample and divided by gcd (bounded total weight W <= 64 * N)."""
+    raw = np.zeros((k, k), dtype=np.int64)
     n = len(seg_offsets) - 1
+    if n <= 0 or len(bin_stops) == 0:
+        return raw
+    total_sites = int(bin_stops[len(bin_stops) - 1]) - int(bin_starts[0])
+    if total_sites <= 0:
+        return raw
     for s in range(n):
         for seg in range(seg_offsets[s], seg_offsets[s + 1]):
             a = int(seg_a[seg])
             b = int(seg_b[seg])
             if a < k and b < k and a != b:
-                w_sites = bin_stops[seg_bstop[seg] - 1] - bin_starts[seg_bstart[seg]]
-                weights[a, b] += w_sites
-                weights[b, a] += w_sites
+                w_sites = int(bin_stops[seg_bstop[seg] - 1]) - int(bin_starts[seg_bstart[seg]])
+                raw[a, b] += w_sites
+                raw[b, a] += w_sites
+    weights = np.zeros((k, k), dtype=np.int64)
+    raw_sum = 0
+    scaled_sum = 0
+    for i in range(k - 1):
+        for j in range(i + 1, k):
+            v = raw[i, j]
+            if v > 0:
+                raw_sum += v
+                sv = (v * 64) // total_sites
+                weights[i, j] = sv
+                weights[j, i] = sv
+                scaled_sum += sv
+    if raw_sum == 0:
+        return weights
+    if scaled_sum == 0:
+        cap = 64 * n
+        if raw_sum <= cap:
+            for i in range(k - 1):
+                for j in range(i + 1, k):
+                    v = raw[i, j]
+                    weights[i, j] = v
+                    weights[j, i] = v
+        else:
+            max_v = 0
+            any_nz = False
+            for i in range(k - 1):
+                for j in range(i + 1, k):
+                    v = raw[i, j]
+                    if v > max_v:
+                        max_v = v
+                    if v > 0:
+                        sv = (v * cap) // raw_sum
+                        weights[i, j] = sv
+                        weights[j, i] = sv
+                        if sv > 0:
+                            any_nz = True
+            if not any_nz and max_v > 0:
+                for i in range(k - 1):
+                    for j in range(i + 1, k):
+                        if raw[i, j] == max_v:
+                            weights[i, j] = 1
+                            weights[j, i] = 1
+    g = 0
+    for i in range(k - 1):
+        for j in range(i + 1, k):
+            v = weights[i, j]
+            if v > 0:
+                if g == 0:
+                    g = v
+                else:
+                    x = g
+                    y = v
+                    while y != 0:
+                        x, y = y, x % y
+                    g = x
+                if g == 1:
+                    break
+        if g == 1:
+            break
+    if g > 1:
+        for i in range(k - 1):
+            for j in range(i + 1, k):
+                v = weights[i, j] // g
+                weights[i, j] = v
+                weights[j, i] = v
     return weights
 
 
@@ -775,28 +865,152 @@ def _gauge_sites(haplotypes, side):
     return first_constant & second_constant & (first_anchor != second_anchor)
 
 
+@kernel(
+    overloads=(
+        (
+            _INT64_1C_RO,
+            _INT64_1C_RO,
+            _INT32_1C_RO,
+            _INT32_1C_RO,
+            _INT32_1C_RO,
+            _INT16_1C_RO,
+            _INT16_1C_RO,
+            types.int64,
+            _BOOLEAN_1C_RO,
+            types.int64,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _bin_resolving_samples_at_site_kernel(
+    bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, site, side, k
+):
+    """Compiled binary-search lookup of RLE samples whose covering segment has both founders on the same cut side."""
+    n = len(seg_offsets) - 1
+    res_s = np.empty(n, dtype=np.int64)
+    res_a = np.empty(n, dtype=np.int64)
+    res_b = np.empty(n, dtype=np.int64)
+    count = 0
+    for s in range(n):
+        lo_seg = int(seg_offsets[s])
+        hi_seg = int(seg_offsets[s + 1])
+        # Binary search for the unique segment covering `site`.
+        left = lo_seg
+        right = hi_seg - 1
+        found = -1
+        while left <= right:
+            mid = (left + right) >> 1
+            seg_lo = bin_starts[seg_bstart[mid]]
+            seg_hi = bin_stops[seg_bstop[mid] - 1]
+            if site < seg_lo:
+                right = mid - 1
+            elif site >= seg_hi:
+                left = mid + 1
+            else:
+                found = mid
+                break
+        if found >= 0:
+            a = int(seg_a[found])
+            b = int(seg_b[found])
+            if a < k and b < k and side[a] == side[b]:
+                res_s[count] = s
+                res_a[count] = a
+                res_b[count] = b
+                count += 1
+    return res_s[:count], res_a[:count], res_b[:count]
+
+
+@kernel(
+    overloads=(
+        (
+            _INT64_2C_RO,
+            _FLOAT64_3C_RO,
+            _INT64_1C_RO,
+            _BOOLEAN_1C_RO,
+            _INT64_1C_RO,
+            _INT64_1C_RO,
+            _INT32_1C_RO,
+            _INT32_1C_RO,
+            _INT32_1C_RO,
+            _INT16_1C_RO,
+            _INT16_1C_RO,
+            types.int64,
+            types.float64,
+            types.float64,
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _gauge_rle_sitewise_flips(
+    haplotypes,
+    likelihoods,
+    gauge_sites,
+    side,
+    bin_starts,
+    bin_stops,
+    seg_offsets,
+    seg_bstart,
+    seg_bstop,
+    seg_a,
+    seg_b,
+    k,
+    quantum,
+    tiny,
+):
+    """Evaluate all gauge-site flip decisions over RLE segments in one monotonic pass (bit-identical to fsum)."""
+    n = len(seg_offsets) - 1
+    n_gauge = len(gauge_sites)
+    flips = np.zeros(n_gauge, dtype=np.bool_)
+    if n == 0 or n_gauge == 0:
+        return flips
+    cur_seg = np.empty(n, dtype=np.int64)
+    for s in range(n):
+        cur_seg[s] = int(seg_offsets[s])
+    cur_terms = np.empty(n, dtype=np.float64)
+    opp_terms = np.empty(n, dtype=np.float64)
+    partials = np.empty(n, dtype=np.float64)
+    for g_idx in range(n_gauge):
+        site = gauge_sites[g_idx]
+        count = 0
+        for s in range(n):
+            ptr = cur_seg[s]
+            end = int(seg_offsets[s + 1])
+            while ptr < end and bin_stops[seg_bstop[ptr] - 1] <= site:
+                ptr += 1
+            cur_seg[s] = ptr
+            if ptr < end and bin_starts[seg_bstart[ptr]] <= site:
+                a = int(seg_a[ptr])
+                b = int(seg_b[ptr])
+                if a < k and b < k and side[a] == side[b]:
+                    dosage = haplotypes[a, site] + haplotypes[b, site]
+                    v_cur = likelihoods[s, site, dosage]
+                    v_opp = likelihoods[s, site, 2 - dosage]
+                    cur_terms[count] = math.log(v_cur if v_cur > tiny else tiny)
+                    opp_terms[count] = math.log(v_opp if v_opp > tiny else tiny)
+                    count += 1
+        if count > 0:
+            current = -_accurate_sum(cur_terms[:count], partials)
+            opposite = -_accurate_sum(opp_terms[:count], partials)
+            if opposite < current - quantum:
+                flips[g_idx] = True
+    return flips
+
+
 def _bin_resolving_samples_at_site(rle, site: int, side: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """(samples, first, second) whose RLE segment covering ``site`` has both founders on the same cut side."""
-    n = rle.n_samples
-    res_s = []
-    res_a = []
-    res_b = []
-    for s in range(n):
-        for seg in range(int(rle.seg_offsets[s]), int(rle.seg_offsets[s + 1])):
-            lo = int(rle.bin_starts[rle.seg_bstart[seg]])
-            hi = int(rle.bin_stops[rle.seg_bstop[seg] - 1])
-            if lo <= site < hi:
-                a = int(rle.seg_a[seg])
-                b = int(rle.seg_b[seg])
-                if a < k and b < k and bool(side[a]) == bool(side[b]):
-                    res_s.append(s)
-                    res_a.append(a)
-                    res_b.append(b)
-                break
-    return (
-        np.asarray(res_s, dtype=np.int64),
-        np.asarray(res_a, dtype=np.int64),
-        np.asarray(res_b, dtype=np.int64),
+    return _bin_resolving_samples_at_site_kernel(
+        _ro_view(rle.bin_starts, np.int64),
+        _ro_view(rle.bin_stops, np.int64),
+        _ro_view(rle.seg_offsets, np.int32),
+        _ro_view(rle.seg_bstart, np.int32),
+        _ro_view(rle.seg_bstop, np.int32),
+        _ro_view(rle.seg_a, np.int16),
+        _ro_view(rle.seg_b, np.int16),
+        int(site),
+        _ro_view(side, np.bool_),
+        int(k),
     )
 
 
@@ -813,10 +1027,20 @@ def gauge_starts(solution, likelihoods, partitions, quantum):
     second = assignments[:, 1]
     real = (first < k) & (second < k)
     real_indices = np.flatnonzero(real)
+    if use_rle:
+        hap_ro = _ro_view(haplotypes, np.int64)
+        lik_ro = _ro_view(likelihoods, np.float64)
+        rle_bin_starts = _ro_view(rle.bin_starts, np.int64)
+        rle_bin_stops = _ro_view(rle.bin_stops, np.int64)
+        rle_seg_offsets = _ro_view(rle.seg_offsets, np.int32)
+        rle_seg_bstart = _ro_view(rle.seg_bstart, np.int32)
+        rle_seg_bstop = _ro_view(rle.seg_bstop, np.int32)
+        rle_seg_a = _ro_view(rle.seg_a, np.int16)
+        rle_seg_b = _ro_view(rle.seg_b, np.int16)
     starts = []
     seen = {solution.key}
     for raw_side in partitions:
-        side = np.asarray(raw_side, dtype=bool)
+        side = _ro_view(raw_side, np.bool_)
         sites = _gauge_sites(haplotypes, side)
         if not np.any(sites):
             continue
@@ -825,40 +1049,42 @@ def gauge_starts(solution, likelihoods, partitions, quantum):
             same_side = real.copy()
             same_side[real_indices] = side[first[real_indices]] == side[second[real_indices]]
             resolving = np.flatnonzero(same_side)
-            for site in np.flatnonzero(sites):
-                if len(resolving) == 0:
-                    continue
-                dosage = haplotypes[first[resolving], site] + haplotypes[second[resolving], site]
-                current = -math.fsum(
-                    scalar_log_floored(
-                        np.ascontiguousarray(likelihoods[resolving, site, dosage], dtype=np.float64), _TINY
-                    ).tolist()
-                )
-                opposite = -math.fsum(
-                    scalar_log_floored(
-                        np.ascontiguousarray(likelihoods[resolving, site, 2 - dosage], dtype=np.float64), _TINY
-                    ).tolist()
-                )
-                if opposite < current - quantum:
-                    sitewise[:, site] = 1 - sitewise[:, site]
+            if len(resolving) > 0:
+                for site in np.flatnonzero(sites):
+                    dosage = haplotypes[first[resolving], site] + haplotypes[second[resolving], site]
+                    current = -math.fsum(
+                        scalar_log_floored(
+                            np.ascontiguousarray(likelihoods[resolving, site, dosage], dtype=np.float64), _TINY
+                        ).tolist()
+                    )
+                    opposite = -math.fsum(
+                        scalar_log_floored(
+                            np.ascontiguousarray(likelihoods[resolving, site, 2 - dosage], dtype=np.float64), _TINY
+                        ).tolist()
+                    )
+                    if opposite < current - quantum:
+                        sitewise[:, site] = 1 - sitewise[:, site]
         else:
-            for site in np.flatnonzero(sites):
-                res_s, res_a, res_b = _bin_resolving_samples_at_site(rle, int(site), side, k)
-                if len(res_s) == 0:
-                    continue
-                dosage = haplotypes[res_a, site] + haplotypes[res_b, site]
-                current = -math.fsum(
-                    scalar_log_floored(
-                        np.ascontiguousarray(likelihoods[res_s, site, dosage], dtype=np.float64), _TINY
-                    ).tolist()
-                )
-                opposite = -math.fsum(
-                    scalar_log_floored(
-                        np.ascontiguousarray(likelihoods[res_s, site, 2 - dosage], dtype=np.float64), _TINY
-                    ).tolist()
-                )
-                if opposite < current - quantum:
-                    sitewise[:, site] = 1 - sitewise[:, site]
+            gauge_sites = _ro_view(np.flatnonzero(sites), np.int64)
+            flips = _gauge_rle_sitewise_flips(
+                hap_ro,
+                lik_ro,
+                gauge_sites,
+                side,
+                rle_bin_starts,
+                rle_bin_stops,
+                rle_seg_offsets,
+                rle_seg_bstart,
+                rle_seg_bstop,
+                rle_seg_a,
+                rle_seg_b,
+                int(k),
+                float(quantum),
+                float(_TINY),
+            )
+            if np.any(flips):
+                flipped_sites = gauge_sites[flips]
+                sitewise[:, flipped_sites] = 1 - sitewise[:, flipped_sites]
         key = panel_key(sitewise)
         if key not in seen:
             seen.add(key)
@@ -1022,9 +1248,9 @@ def data_birth_order(
     """(samples in data-birth order, their tie-group ids, the TieClasses) of the samples with depth.
 
     Order: tie classes of excess NLL (kind ``sample``, descending: the most misfit first), then more
-    observed sites, then canonical sample order (inside a class wider than 4 quanta: excess first,
-    the width guard). A tie group is the samples of one class with one observed-site count (a wide
-    class is one group); groups are consumed whole.
+    observed sites, then canonical sample order (inside a class wider than 4 quanta, anchored
+    1-quantum bands from the class maximum partition chained samples into bounded groups
+    ``(cls, band, -observed_sites)``); groups are consumed whole.
     """
     samples = [int(sample) for sample in samples]
     if not samples:
@@ -1039,14 +1265,45 @@ def data_birth_order(
         reverse=reverse,
     )
     wide = classes.spans > WIDE_CLASS_QUANTA * quantum
-    order: list[int]
-    groups: list[tuple[int, ...]]
-    order, groups = [], []
+    order: list[int] = []
+    groups: list[tuple[int, ...]] = []
+    if not np.any(wide):
+        for index in classes.order:
+            sample = samples[int(index)]
+            cls = int(classes.classes[int(index)])
+            order.append(sample)
+            groups.append((cls, int(observed_sites[sample])))
+        return order, groups, classes
+
+    cls_max: dict[int, float] = {}
     for index in classes.order:
+        cls = int(classes.classes[int(index)])
+        if wide[cls]:
+            val = float(excess[samples[int(index)]])
+            prev = cls_max.get(cls)
+            if prev is None or val > prev:
+                cls_max[cls] = val
+
+    ranked: list[tuple[tuple[int, ...], int, int, tuple[int, ...]]] = []
+    for pos, index in enumerate(classes.order):
         sample = samples[int(index)]
         cls = int(classes.classes[int(index)])
+        obs = int(observed_sites[sample])
+        if wide[cls]:
+            diff = cls_max[cls] - float(excess[sample])
+            band = int(math.floor(diff / quantum)) if (quantum > 0.0 and math.isfinite(diff)) else 0
+            if band < 0:
+                band = 0
+            group_id: tuple[int, ...] = (cls, band, -obs)
+            sort_key: tuple[int, ...] = (cls, band, -obs)
+        else:
+            group_id = (cls, obs)
+            sort_key = (cls, 0, -obs)
+        ranked.append((sort_key, pos, sample, group_id))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    for _, _, sample, group_id in ranked:
         order.append(sample)
-        groups.append((cls,) if wide[cls] else (cls, int(observed_sites[sample])))
+        groups.append(group_id)
     return order, groups, classes
 
 
@@ -1064,11 +1321,14 @@ def collect_birth_starts(
     *,
     key_of: Callable[[Any], bytes] = panel_key,
     count_rest: Callable[[Sequence[Any], set[bytes]], int] | None = None,
+    reverse: bool = False,
 ) -> tuple[list[list[Any]], bool]:
     """Union each excess/coverage class's distinct starts before its hard-cap decision.
 
-    The attempt budget is checked between groups. A class crossing the hard cap is omitted whole;
-    no sample, founder-row or seed enumeration order can select a privileged prefix.
+    The attempt budget is checked between groups. When the very first group already exceeds
+    ``hard_cap`` (``total == 0``), admit its canonical prefix ``sorted(unique, reverse=reverse)[:hard_cap]``
+    and record the omitted peers as ``data_birth_tie_class_at_budget`` instead of returning ``[]``;
+    any later straddling class crossing ``hard_cap`` is omitted whole.
     ``key_of`` also accepts deferred starts: omitted classes need their identities only.
     ``count_rest(items, seen) -> int`` (optional): once collection has stopped, the number of
     distinct start keys of ``items`` (the rest of ``order``) not in ``seen``, computed in bulk. The omitted
@@ -1097,7 +1357,18 @@ def collect_birth_starts(
             ranked += len(unique)
         elif total + len(unique) > hard_cap:
             cut = stopped = True
-            _note_omission(omissions, "data_birth_tie_class_at_budget", len(unique), "excess/coverage seed class")
+            if total == 0 and hard_cap > 0:
+                admitted_keys = sorted(unique, reverse=reverse)[:hard_cap]
+                collected.append([unique[key] for key in admitted_keys])
+                total += len(admitted_keys)
+                _note_omission(
+                    omissions,
+                    "data_birth_tie_class_at_budget",
+                    len(unique) - len(admitted_keys),
+                    "excess/coverage seed class",
+                )
+            else:
+                _note_omission(omissions, "data_birth_tie_class_at_budget", len(unique), "excess/coverage seed class")
         elif unique:
             collected.append([unique[key] for key in sorted(unique)])
             total += len(unique)
@@ -1164,12 +1435,18 @@ def data_births(
     target = search.data_birth_children(parent_k)
     budget = search.data_birth_attempts(parent_k)
     hard_cap = budget * max(1, int(search.data_birth_tie_budget_factor))
-    parent_rows = [
-        tuple(sorted(np.asarray(row, dtype=np.int8).tobytes() for row in parent.haplotypes)) for parent in parents
-    ]
-    parent_keys = [b"".join(rows) for rows in parent_rows]
-    seen = [set(rows) for rows in parent_rows]
     width = solution.sites
+    parent_rows = [
+        tuple(parent.key[i * width : (i + 1) * width] for i in range(parent.k))
+        if len(parent.key) == parent.k * width
+        else tuple(sorted(np.asarray(row, dtype=np.int8).tobytes() for row in parent.haplotypes))
+        for parent in parents
+    ]
+    parent_keys = [
+        parent.key if len(parent.key) == parent.k * width else b"".join(rows)
+        for parent, rows in zip(parents, parent_rows, strict=True)
+    ]
+    seen = [set(rows) for rows in parent_rows]
 
     def seeds_of(pair):
         parent_index, sample = divmod(pair, len(growth.active))
@@ -1228,7 +1505,15 @@ def data_births(
 
     omissions: list[dict] = []
     collected, cut = collect_birth_starts(
-        order, groups, seeds_of, budget, hard_cap, omissions, key_of=itemgetter(0), count_rest=count_rest
+        order,
+        groups,
+        seeds_of,
+        budget,
+        hard_cap,
+        omissions,
+        key_of=itemgetter(0),
+        count_rest=count_rest,
+        reverse=workspace.reverse,
     )
     children = []
     child_keys: set[bytes] = set()
@@ -1247,7 +1532,8 @@ def data_births(
         fitted.extend(group)
         if len(child_keys) >= target or len(fitted) >= budget:
             break
-    tie_cut = cut and len(child_keys) < target and len(fitted) < budget
+    leading_cut = cut and len(collected) == 1 and len(collected[0]) == hard_cap
+    tie_cut = leading_cut or (cut and len(child_keys) < target and len(fitted) < budget)
     if not tie_cut:
         # The complete-child target can stop before the planned attempt boundary. Those later
         # classes are ordinary rank truncations, including a previously planned straddling class.
@@ -1344,7 +1630,11 @@ def soft_births(
     if len(soft) == 0:
         result = SoftBirths((), 0, 0, tuple(omissions))
     else:
-        existing = {np.asarray(row, dtype=np.int8).tobytes() for row in solution.haplotypes}
+        width = solution.sites
+        if len(solution.key) == solution.k * width:
+            existing = {solution.key[i * width : (i + 1) * width] for i in range(solution.k)}
+        else:
+            existing = {np.asarray(row, dtype=np.int8).tobytes() for row in solution.haplotypes}
         starts = [
             np.vstack((solution.haplotypes, row[None, :]))
             for row in _hardened_rows(soft, likelihoods, counter, reverse=workspace.reverse, keep=residual_inputs.keep)
@@ -1367,6 +1657,32 @@ def soft_births(
     return result
 
 
+def _row_usage_buckets(solution: FixedKSolution) -> np.ndarray:
+    """Exact integer half-copy usage buckets per founder row (0/1-swap, mirror and sample-order invariant)."""
+    k = solution.k
+    rle = solution.bin_assignments
+    if rle is not None and len(rle.seg_a) > rle.n_samples and len(rle.bin_stops) > 0:
+        total_sites = int(rle.bin_stops[-1]) - int(rle.bin_starts[0])
+        if total_sites > 0:
+            site_copies = np.zeros(k, dtype=np.int64)
+            lengths = rle.bin_stops[rle.seg_bstop - 1] - rle.bin_starts[rle.seg_bstart]
+            valid_a = rle.seg_a < k
+            if np.any(valid_a):
+                np.add.at(site_copies, rle.seg_a[valid_a].astype(np.intp), lengths[valid_a])
+            valid_b = rle.seg_b < k
+            if np.any(valid_b):
+                np.add.at(site_copies, rle.seg_b[valid_b].astype(np.intp), lengths[valid_b])
+            return (2 * site_copies) // total_sites
+    counts = np.zeros(k, dtype=np.int64)
+    asg = solution.assignments
+    for col in (0, 1):
+        vals = asg[:, col]
+        valid = vals < k
+        if np.any(valid):
+            np.add.at(counts, vals[valid].astype(np.intp), 1)
+    return 2 * counts
+
+
 def replacements(
     workspace: FixedKWorkspace,
     parent: FixedKSolution,
@@ -1376,9 +1692,10 @@ def replacements(
     omissions: list[dict] | None = None,
 ) -> tuple[tuple[FixedKSolution, ...], int]:
     """Same-K starts: every K + 1 birth with any one row deleted, distinct by the remaining rows, taken by whole
-    NLL tie classes of the births (best first) while at most ``limit`` (default ``max_replacement_children``)
-    starts are taken. Any straddling class is admitted through 2 x limit starts. A larger class is omitted
-    whole, and lower-ranked classes are counted separately.
+    (birth NLL class, deleted-row usage bucket) classes (best NLL, least-used deleted rows first) while at most
+    ``limit`` (default ``config.search.replacement_children_limit(parent.k)``) starts are taken. Any straddling
+    class is admitted through 2 x limit starts. A larger class is omitted whole, and lower-ranked classes are
+    counted separately.
 
     ``parent``: the K-founder panel; ``births``: its fitted K + 1 children (others are ignored); ``config``:
     DiscoveryParameters. Fixed-row NLL screening then retains the leading whole classes
@@ -1387,7 +1704,7 @@ def replacements(
     number of omitted starts). Appends whole-class omissions to ``omissions``; mutates nothing else.
     """
     width = parent.sites
-    limit = config.search.max_replacement_children if limit is None else int(limit)
+    limit = config.search.replacement_children_limit(parent.k) if limit is None else int(limit)
     pool = [birth for birth in deduplicate(births, reverse=workspace.reverse) if birth.k == parent.k + 1]
     if not pool:
         return (), 0
@@ -1403,18 +1720,27 @@ def replacements(
     seen: set[bytes] = set()
     descriptors, descriptor_classes = [], []
     for cls in sorted(by_class):
-        unit, unit_keys = [], set()
+        unit_by_key: dict[bytes, tuple[int, FixedKSolution, int]] = {}
         for birth in by_class[cls]:
+            usage_buckets = _row_usage_buckets(birth)
             for deleted in range(birth.k):
                 offset = deleted * width
                 key = birth.key[:offset] + birth.key[offset + width :]
-                if key in seen or key in unit_keys:
+                if key in seen:
                     continue
-                unit_keys.add(key)
-                unit.append((birth, deleted))
-        descriptors.extend(unit)
-        descriptor_classes.extend([cls] * len(unit))
-        seen |= unit_keys
+                bucket = int(usage_buckets[deleted])
+                prev = unit_by_key.get(key)
+                if prev is None or bucket < prev[0]:
+                    unit_by_key[key] = (bucket, birth, deleted)
+        by_bucket: dict[int, list[bytes]] = {}
+        for key, (bucket, _birth, _deleted) in unit_by_key.items():
+            by_bucket.setdefault(bucket, []).append(key)
+        for bucket in sorted(by_bucket):
+            for key in sorted(by_bucket[bucket], reverse=workspace.reverse):
+                _b, birth, deleted = unit_by_key[key]
+                descriptors.append((birth, deleted))
+                descriptor_classes.append((cls, bucket))
+        seen.update(unit_by_key)
     retained, _ = whole_class_cut(
         descriptors, descriptor_classes, limit, omissions, cause="replacement", scope=f"K={parent.k} birth NLL classes"
     )

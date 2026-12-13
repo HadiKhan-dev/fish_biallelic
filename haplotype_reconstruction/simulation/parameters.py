@@ -4,7 +4,7 @@ Rates, lengths and example sizes are fixed defaults. Working-set estimates
 control execution reporting, never the generating model.
 """
 
-MUTATION_RATE_PER_BP: float = 1e-10  # Mutations per bp; exponential inter-mutation distances use this rate.
+MUTATION_RATE_PER_BP: float = 1e-10  # Per-site Binomial mutation probability per meiosis (flips each marker independently).
 FRAGMENT_QUANTILES: int = 100_000  # Quantile count for deterministic integration of covered bases per fragment.
 MINIMUM_FRAGMENT_BP: int = 50  # bp; lower clipping bound of the generating fragment-length law.
 FRAGMENT_SD_LIMIT: int = 6  # Standard deviations above the mean; upper fragment-length clipping bound.

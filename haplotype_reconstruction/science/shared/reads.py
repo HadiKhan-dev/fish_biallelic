@@ -349,7 +349,7 @@ def class_tables(ones: np.ndarray, nmax: int, minor: int) -> np.ndarray:
     NumPy pass per covering depth for all of them: the same products, the same matrix product per law and the same
     ordered sums as one law alone)."""
     cls, n_classes = split_class_map(nmax, minor)
-    within, _ = split_weights(nmax, cls, n_classes)
+    within, law = split_weights(nmax, cls, n_classes)
     n_tables = ones.shape[0]
     next_total, next_first = np.nonzero(np.tril(np.ones((nmax + 1, nmax + 1), dtype=bool)))
     next_second = next_total - next_first
@@ -366,7 +366,7 @@ def class_tables(ones: np.ndarray, nmax: int, minor: int) -> np.ndarray:
             row = np.bincount(stacked, weights=from_class[:, c].ravel(), minlength=n_tables * (nmax + 1) * n_classes)
             row = row.reshape(n_tables, nmax + 1, n_classes)
             mass = row.sum(axis=2, keepdims=True)
-            table[:, total, :, c, :] = np.where(mass > 0, row / np.where(mass > 0, mass, 1.0), 1.0 / n_classes)
+            table[:, total, :, c, :] = np.where(mass > 0, row / np.where(mass > 0, mass, 1.0), law[None, :, :])
     return table
 
 
@@ -487,12 +487,12 @@ def _table_chunk(job):
     laws = np.stack([rows[f] for f in survivals])
     source = np.asarray([survivals[key[0]] for key in keys] * 2, dtype=np.int64)
     transitions = np.empty((2 * count, width, width))            # one homologue per key, then both homologues
-    cls, n_classes, within, _ = _split_tables(nmax, minor)
+    cls, n_classes, within, law = _split_tables(nmax, minor)
     classes = np.empty((count, width, width, n_classes, n_classes))
     with bounded_team(2 * count * width):
         _arrival_kernel(laws, source, arrivals, transitions)
     with bounded_team(count * width):
-        _class_tables_kernel(transitions[:count], cls, within, classes)
+        _class_tables_kernel(transitions[:count], cls, within, law, classes)
     return list(zip(transitions[count:], classes, strict=True))
 
 
@@ -641,6 +641,40 @@ def _offset_inputs(depth: np.ndarray, covering: np.ndarray, loss: float, tables:
     return covering_depth, called, start / start.sum(axis=1, keepdims=True)
 
 
+# Linear-domain sum floor below which the offset forward-backward falls back to log-space / safe floor
+# (avoids subnormal precision loss and exact underflow on extreme short-gap depth jumps while remaining
+# bit-identical on normal transitions).
+_OFFSET_UNDERFLOW_GUARD = 1e-250
+
+
+def _normalise_or_uniform(vec: np.ndarray) -> np.ndarray:
+    total = float(vec.sum())
+    if total > 0.0:
+        return vec / total
+    return np.full(len(vec), 1.0 / len(vec), dtype=np.float64)
+
+
+def _stabilised_product(a: np.ndarray, b: np.ndarray, fallback_a: np.ndarray, fallback_b: np.ndarray) -> np.ndarray:
+    """Normalised elementwise product of two non-negative offset vectors with log-space and safe-floor fallback."""
+    prod = a * b
+    total = float(prod.sum())
+    if total >= _OFFSET_UNDERFLOW_GUARD:
+        return prod / total
+    both = (a > 0.0) & (b > 0.0)
+    if both.any():
+        log_p = np.full(len(a), -np.inf, dtype=np.float64)
+        log_p[both] = np.log(a[both]) + np.log(b[both])
+        top = float(log_p.max())
+        if math.isfinite(top):
+            shifted = np.where(both, np.exp(log_p - top), 0.0)
+            s = float(shifted.sum())
+            if s > 0.0:
+                return shifted / s
+    if float(fallback_a.sum()) > 0.0:
+        return fallback_a / float(fallback_a.sum())
+    return _normalise_or_uniform(fallback_b)
+
+
 def offset_posteriors(depth: np.ndarray, covering: np.ndarray, loss: float, tables: ReadTables):
     """Depth-only forward-backward over the loss offsets of each sample (rows of ``depth`` [S, L], called depths;
     the reference form of offset_posteriors_fast). Returns (posterior [L, S, O], pairwise [L, S, O, O] of the gap
@@ -657,22 +691,90 @@ def offset_posteriors(depth: np.ndarray, covering: np.ndarray, loss: float, tabl
                      covering_depth[:, site][:, None, :]]
 
     for site in range(1, n_sites):
-        value = np.einsum("so,sop->sp", forward[site - 1], step(site)) * called[:, site]
-        total = value.sum(axis=1, keepdims=True)
-        forward[site] = value / np.where(total > 0, total, 1.0)
+        transition = step(site)
+        value = np.einsum("so,sop->sp", forward[site - 1], transition) * called[:, site]
+        total = value.sum(axis=1)
+        normal = total >= _OFFSET_UNDERFLOW_GUARD
+        forward[site] = np.where(normal[:, None], value / np.where(normal, total, 1.0)[:, None], 0.0)
+        for s in np.flatnonzero(~normal):
+            f_prev = forward[site - 1, s]
+            t_mat = transition[s]
+            c_curr = called[s, site]
+            log_val = np.full(n_offsets, -np.inf, dtype=np.float64)
+            for q in range(n_offsets):
+                if c_curr[q] <= 0.0:
+                    continue
+                valid = (f_prev > 0.0) & (t_mat[:, q] > 0.0)
+                if not valid.any():
+                    continue
+                terms = np.log(f_prev[valid]) + np.log(t_mat[valid, q])
+                mt = float(terms.max())
+                log_val[q] = mt + math.log(float(np.exp(terms - mt).sum())) + math.log(float(c_curr[q]))
+            top = float(log_val.max())
+            if math.isfinite(top):
+                shifted = np.where(np.isfinite(log_val), np.exp(log_val - top), 0.0)
+                forward[site, s] = _normalise_or_uniform(shifted)
+            else:
+                forward[site, s] = _normalise_or_uniform(c_curr)
     posterior = np.empty_like(forward)
     pairwise = np.zeros((n_sites, n_samples, n_offsets, n_offsets))
     backward = np.ones((n_samples, n_offsets))
     posterior[-1] = forward[-1]
     for site in range(n_sites - 1, 0, -1):
         transition = step(site)
-        joint = forward[site - 1][:, :, None] * transition * (called[:, site] * backward)[:, None, :]
-        total = joint.sum(axis=(1, 2), keepdims=True)
-        pairwise[site] = joint / np.where(total > 0, total, 1.0)
-        backward = np.einsum("sop,sp->so", transition, called[:, site] * backward)
-        backward /= np.where(backward.sum(axis=1, keepdims=True) > 0, backward.sum(axis=1, keepdims=True), 1.0)
-        both = forward[site - 1] * backward
-        posterior[site - 1] = both / np.where(both.sum(axis=1, keepdims=True) > 0, both.sum(axis=1, keepdims=True), 1.0)
+        bwd_next = backward
+        raw_bwd = np.einsum("sop,sp->so", transition, called[:, site] * bwd_next)
+        b_total = raw_bwd.sum(axis=1)
+        b_normal = b_total >= _OFFSET_UNDERFLOW_GUARD
+        backward_prev = np.where(b_normal[:, None], raw_bwd / np.where(b_normal, b_total, 1.0)[:, None], 0.0)
+        for s in np.flatnonzero(~b_normal):
+            t_mat = transition[s]
+            log_val = np.full(n_offsets, -np.inf, dtype=np.float64)
+            for o in range(n_offsets):
+                valid = (t_mat[o] > 0.0) & (called[s, site] > 0.0) & (bwd_next[s] > 0.0)
+                if not valid.any():
+                    continue
+                terms = np.log(t_mat[o, valid]) + np.log(called[s, site, valid]) + np.log(bwd_next[s, valid])
+                mt = float(terms.max())
+                log_val[o] = mt + math.log(float(np.exp(terms - mt).sum()))
+            top = float(log_val.max())
+            if math.isfinite(top):
+                shifted = np.where(np.isfinite(log_val), np.exp(log_val - top), 0.0)
+                backward_prev[s] = _normalise_or_uniform(shifted)
+            else:
+                backward_prev[s] = np.full(n_offsets, 1.0 / n_offsets, dtype=np.float64)
+        both = forward[site - 1] * backward_prev
+        p_total = both.sum(axis=1)
+        p_normal = p_total >= _OFFSET_UNDERFLOW_GUARD
+        posterior[site - 1] = np.where(p_normal[:, None], both / np.where(p_normal, p_total, 1.0)[:, None], 0.0)
+        for s in np.flatnonzero(~p_normal):
+            posterior[site - 1, s] = _stabilised_product(
+                forward[site - 1, s], backward_prev[s], forward[site - 1, s], called[s, site - 1]
+            )
+        joint = forward[site - 1][:, :, None] * transition * (called[:, site] * bwd_next)[:, None, :]
+        j_total = joint.sum(axis=(1, 2))
+        j_normal = j_total >= _OFFSET_UNDERFLOW_GUARD
+        pairwise[site] = np.where(
+            j_normal[:, None, None], joint / np.where(j_normal, j_total, 1.0)[:, None, None], 0.0
+        )
+        for s in np.flatnonzero(~j_normal):
+            f_prev = forward[site - 1, s]
+            t_mat = transition[s]
+            c_curr = called[s, site]
+            b_curr = bwd_next[s]
+            valid = (f_prev[:, None] > 0.0) & (t_mat > 0.0) & (c_curr[None, :] > 0.0) & (b_curr[None, :] > 0.0)
+            if valid.any():
+                log_j = np.full((n_offsets, n_offsets), -np.inf, dtype=np.float64)
+                oi, qi = np.nonzero(valid)
+                log_j[oi, qi] = np.log(f_prev[oi]) + np.log(t_mat[oi, qi]) + np.log(c_curr[qi]) + np.log(b_curr[qi])
+                top = float(log_j.max())
+                shifted = np.where(valid, np.exp(log_j - top), 0.0)
+                s_total = float(shifted.sum())
+                if s_total > 0.0:
+                    pairwise[site, s] = shifted / s_total
+                    continue
+            pairwise[site, s] = posterior[site - 1, s, :, None] * posterior[site, s, None, :]
+        backward = backward_prev
     return posterior, pairwise, covering_depth
 
 
@@ -696,9 +798,15 @@ def class_operators(pairwise: np.ndarray, covering_depth: np.ndarray, tables: Re
         flow = np.einsum("sab,sax,sabxy->sxy", pairwise[site], source, block)
         marginal = np.einsum("sab,sax->sx", pairwise[site], source)
         target = np.einsum("sab,sby->sy", pairwise[site], law[covering_depth[:, site]])
+        target_mass = target.sum(axis=1, keepdims=True)
+        fallback = np.where(
+            target_mass > 0.0,
+            target / np.where(target_mass > 0.0, target_mass, 1.0),
+            law[covering_depth[:, site, 0]],
+        )
         reachable = marginal > 0
         operators[site] = np.where(reachable[:, :, None], flow / np.where(reachable, marginal, 1.0)[:, :, None],
-                                   target[:, None, :])
+                                   fallback[:, None, :])
     return operators
 
 
@@ -752,68 +860,88 @@ def class_likelihoods(ref: np.ndarray, alt: np.ndarray, error, posterior: np.nda
     n_classes = conditional.shape[3]
     error = np.broadcast_to(np.asarray(error, dtype=np.float64), (n_samples,))[:, None]     # per sample (or one rate)
     allele = (error, 1.0 - error)
-    top = int(called.max()) if called.size else 0
-    mixed = {}
-    for g1 in (0, 1):
-        for g2 in (0, 1):
-            for c1 in range(top + 1):
-                c2 = called - c1
-                ok = c2 >= 0
-                value = np.zeros((n_samples, n_sites))
-                for j in range(c1 + 1):
-                    rest = alt - j
-                    good = ok & (rest >= 0) & (rest <= c2)
-                    if not good.any():
-                        continue
-                    value += np.where(
-                        good,
-                        binom.pmf(j, c1, allele[g1])
-                        * binom.pmf(np.where(good, rest, 0), np.where(ok, c2, 0), allele[g2]),
-                        0.0,
-                    )
-                mixed[(g1, g2, c1)] = value
+    deep = called >= tables.deep
+    shallow = ~deep
     out = np.zeros((n_samples, n_sites, 4, n_classes))
-    rows = np.arange(n_samples)[:, None]
-    columns = np.arange(n_sites)[None, :]
-    for offset in range(tables.offsets):
-        total = np.minimum(called + offset, tables.nmax)
-        for first in range(int(total.max()) + 1 if total.size else 0):
-            valid = first <= total
-            if not valid.any():
-                continue
-            member = cls[total, np.minimum(first, total)]
-            w = np.where(valid, within[total, np.minimum(first, total)], 0.0) * np.take_along_axis(
-                conditional[:, :, offset, :], member[:, :, None], axis=2)[:, :, 0]
-            for c1 in range(top + 1):
-                with np.errstate(invalid="ignore", divide="ignore"):
-                    draw = hypergeom.pmf(c1, np.maximum(total, 1), np.minimum(first, np.maximum(total, 1)),
-                                         np.minimum(called, np.maximum(total, 1)))
-                possible = valid & (c1 <= first) & (c1 <= called) & (called - c1 <= total - first)
-                draw = np.where(np.isfinite(draw) & possible, draw, 0.0)
-                draw = np.where(total == 0, (c1 == 0) * 1.0, draw)
-                if not draw.any():
+    if shallow.any():
+        top = int(called[shallow].max())
+        mixed = {}
+        for g1 in (0, 1):
+            for g2 in (0, 1):
+                for c1 in range(top + 1):
+                    c2 = called - c1
+                    ok = shallow & (c2 >= 0)
+                    value = np.zeros((n_samples, n_sites))
+                    for j in range(c1 + 1):
+                        rest = alt - j
+                        good = ok & (rest >= 0) & (rest <= c2)
+                        if not good.any():
+                            continue
+                        value += np.where(
+                            good,
+                            binom.pmf(j, c1, allele[g1])
+                            * binom.pmf(np.where(good, rest, 0), np.where(ok, c2, 0), allele[g2]),
+                            0.0,
+                        )
+                    mixed[(g1, g2, c1)] = value
+        rows = np.arange(n_samples)[:, None]
+        columns = np.arange(n_sites)[None, :]
+        for offset in range(tables.offsets):
+            total = np.minimum(called + offset, tables.nmax)
+            for first in range(int(total[shallow].max()) + 1):
+                valid = shallow & (first <= total)
+                if not valid.any():
                     continue
-                for config, (g1, g2) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
-                    np.add.at(out[:, :, config, :], (rows, columns, member), w * draw * mixed[(g1, g2, c1)])
+                member = cls[total, np.minimum(first, total)]
+                w = np.where(valid, within[total, np.minimum(first, total)], 0.0) * np.take_along_axis(
+                    conditional[:, :, offset, :], member[:, :, None], axis=2)[:, :, 0]
+                for c1 in range(top + 1):
+                    with np.errstate(invalid="ignore", divide="ignore"):
+                        draw = hypergeom.pmf(c1, np.maximum(total, 1), np.minimum(first, np.maximum(total, 1)),
+                                             np.minimum(called, np.maximum(total, 1)))
+                    possible = valid & (c1 <= first) & (c1 <= called) & (called - c1 <= total - first)
+                    draw = np.where(np.isfinite(draw) & possible, draw, 0.0)
+                    draw = np.where(total == 0, (c1 == 0) * 1.0, draw)
+                    if not draw.any():
+                        continue
+                    for config, (g1, g2) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
+                        np.add.at(out[:, :, config, :], (rows, columns, member), w * draw * mixed[(g1, g2, c1)])
     # deep sites (called depth >= the deep bound): balanced = the closed form Bin(a; n, (p_g1 + p_g2) / 2); the tail
     # class with the minor homologue holding exactly j reads = the split likelihood of (n - j, j) called reads, as the
-    # kernels compute them
-    deep = called >= tables.deep
+    # kernels compute them. Evaluated in log-space and shifted per (sample, site, config) by max log-likelihood across
+    # classes so high-depth spikes never underflow balanced before tail classes (consumers take per-config ratios).
     if deep.any():
         out[deep] = 0.0
         minor = tables.minor
+        log_vals = np.full((n_samples, n_sites, n_classes), -np.inf, dtype=np.float64)
         for config, (g1, g2) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
             p1 = np.broadcast_to(allele[g1], called.shape)
             p2 = np.broadcast_to(allele[g2], called.shape)
-            value = binom.pmf(alt, called, 0.5 * (p1 + p2))
-            out[:, :, config, 0] = np.where(deep, value, out[:, :, config, 0])
+            log_vals[:, :, 0] = np.where(deep, binom.logpmf(alt, called, 0.5 * (p1 + p2)), -np.inf)
             for j in range(minor + 1):
                 # tail classes: homologue 2 (class 1 + j) or homologue 1 (class minor + 2 + j) holds exactly j reads
                 for c, (big_p, small_p) in ((1 + j, (p1, p2)), (minor + 2 + j, (p2, p1))):
-                    value = np.zeros(called.shape)
+                    terms = np.full((j + 1, n_samples, n_sites), -np.inf, dtype=np.float64)
                     for r in range(j + 1):                   # r ALT among the j reads of the minor homologue
-                        value += binom.pmf(r, j, small_p) * binom.pmf(alt - r, called - j, big_p)
-                    out[:, :, config, c] = np.where(deep, value, out[:, :, config, c])
+                        valid = deep & (called >= j) & (alt >= r) & (alt - r <= called - j)
+                        if valid.any():
+                            terms[r] = np.where(
+                                valid,
+                                binom.logpmf(r, j, small_p)
+                                + binom.logpmf(np.where(valid, alt - r, 0), np.where(valid, called - j, 0), big_p),
+                                -np.inf,
+                            )
+                    tmax = terms.max(axis=0)
+                    finite_t = np.isfinite(tmax)
+                    safe_t = np.where(finite_t, tmax, 0.0)
+                    acc = np.sum(np.where(np.isfinite(terms), np.exp(terms - safe_t[None, :, :]), 0.0), axis=0)
+                    with np.errstate(divide="ignore"):
+                        log_vals[:, :, c] = np.where(finite_t & (acc > 0.0), safe_t + np.log(acc), -np.inf)
+            top = log_vals.max(axis=2, keepdims=True)
+            finite_top = np.isfinite(top)
+            safe_top = np.where(finite_top, top, 0.0)
+            shifted = np.where(np.isfinite(log_vals) & finite_top, np.exp(log_vals - safe_top), 0.0)
+            out[:, :, config, :] = np.where(deep[:, :, None], shifted, out[:, :, config, :])
     return out
 
 
@@ -840,11 +968,12 @@ _F5 = types.Array(types.float64, 5, "C")
 _F6 = types.Array(types.float64, 6, "C")
 _OVERLOADS = {
     "_log_choose": ((_I64, _I64),),
+    "_log_split_likelihood": ((_I64, _I64, _I64, _F64, _F64, _F64, _F64),),
     "_split_likelihood": ((_I64, _I64, _I64, _F64, _F64, _F64, _F64),),
     # the sample index is a prange index: int64 in one calling kernel, uint64 in the other
     "_deep_site": tuple((_F4, index, _I64, _I64, _I64, _LOG_PAIR, _LOG_PAIR, _I64) for index in (_I64, types.uint64)),
     "_class_likelihoods_kernel": ((_I2, _I2, _F1, _F4, _I2, _F2, _I64, _I64, _F4),),
-    "_class_tables_kernel": ((_F3, _I2, _F2, _F5),),
+    "_class_tables_kernel": ((_F3, _I2, _F2, _F2, _F5),),
     "_arrival_kernel": ((_F3, _I1, _F2, _F3),),
     "_offset_messages": ((_F2, _F3, _I3, _I1, _I1, _F4, _I2, _F3, _F3),),
     "_offset_edges": ((_F3, _I3, _I1, _I1, _F4, _I2, _F3, _F3, _F3, _F4, _F6, _F2, _F4),),
@@ -862,7 +991,7 @@ _OVERLOADS = {
 
 
 @kernel(overloads=_OVERLOADS["_class_tables_kernel"], cache=True, parallel=True, nogil=True)
-def _class_tables_kernel(ones, cls, within, out):
+def _class_tables_kernel(ones, cls, within, law, out):
     """Lump each homologue transition into classes, keeping the split sums local to a table row."""
     width, n_classes = ones.shape[1], out.shape[4]
     for task in prange(len(ones) * width):
@@ -889,7 +1018,7 @@ def _class_tables_kernel(ones, cls, within, out):
                 for y in range(n_classes):
                     mass += result[x, y]
                 for y in range(n_classes):
-                    result[x, y] = result[x, y] / mass if mass > 0.0 else 1.0 / n_classes
+                    result[x, y] = result[x, y] / mass if mass > 0.0 else law[next_total, y]
 
 
 @kernel(overloads=_OVERLOADS["_arrival_kernel"], cache=True, parallel=True, nogil=True)
@@ -985,33 +1114,63 @@ def _log_choose(n, k):
     return math.lgamma(n + 1.0) - math.lgamma(k + 1.0) - math.lgamma(n - k + 1.0)
 
 
+@kernel(overloads=_OVERLOADS["_log_split_likelihood"], cache=True, nogil=True)
+def _log_split_likelihood(n1, n2, a, lp1, lq1, lp2, lq2):
+    """log P(a ALT among n1 reads of homologue 1 and n2 of homologue 2) = log sum_k Bin(k; n1, p1) Bin(a - k; n2, p2),
+    computed in log space with max-shift so deep sites (n >= 2500) never underflow."""
+    lo = max(0, a - n2)
+    hi = min(n1, a)
+    if lo > hi or n1 < 0 or n2 < 0:
+        return -np.inf
+    top = -np.inf
+    for k in range(lo, hi + 1):
+        r = a - k
+        v = _log_choose(n1, k) + k * lp1 + (n1 - k) * lq1 + _log_choose(n2, r) + r * lp2 + (n2 - r) * lq2
+        if v > top:
+            top = v
+    if not math.isfinite(top):
+        return -np.inf
+    acc = 0.0
+    for k in range(lo, hi + 1):
+        r = a - k
+        v = _log_choose(n1, k) + k * lp1 + (n1 - k) * lq1 + _log_choose(n2, r) + r * lp2 + (n2 - r) * lq2
+        acc += math.exp(v - top)
+    return top + math.log(acc)
+
+
 @kernel(overloads=_OVERLOADS["_split_likelihood"], cache=True, nogil=True)
 def _split_likelihood(n1, n2, a, lp1, lq1, lp2, lq2):
-    """P(a ALT among n1 reads of homologue 1 and n2 of homologue 2) = sum_k Bin(k; n1, p1) Bin(a - k; n2, p2): at a deep
-    site one of n1, n2 is a tail count j <= minor, so the sum has at most j + 1 terms (constant work at any depth)."""
-    acc = 0.0
-    for k in range(max(0, a - n2), min(n1, a) + 1):
-        r = a - k
-        acc += math.exp(_log_choose(n1, k) + k * lp1 + (n1 - k) * lq1 + _log_choose(n2, r) + r * lp2 + (n2 - r) * lq2)
-    return acc
+    """P(a ALT among n1 reads of homologue 1 and n2 of homologue 2) = sum_k Bin(k; n1, p1) Bin(a - k; n2, p2)."""
+    lv = _log_split_likelihood(n1, n2, a, lp1, lq1, lp2, lq2)
+    return math.exp(lv) if math.isfinite(lv) else 0.0
 
 
 @kernel(overloads=_OVERLOADS["_deep_site"], cache=True, nogil=True)
 def _deep_site(out, s, l, n, a, log_p, log_q, n_classes):
     """Class likelihoods at a deep site (n >= the deep bound): balanced = the closed form Bin(a; n, (p1 + p2) / 2); the
     tail class with homologue 2 (resp. 1) holding exactly j <= minor reads = the split likelihood of (n - j, j) (resp.
-    (j, n - j)) called reads, offsets not modelled at deep sites. A homozygous configuration gets the same value in
-    every class (neutral, whatever class the read state carries in)."""
+    (j, n - j)) called reads, offsets not modelled at deep sites. Shifted per configuration by the maximum class
+    log-likelihood before exponentiating so high-depth spikes never underflow the balanced class before tail classes.
+    A homozygous configuration gets the same value in every class (neutral, whatever class the read state carries in)."""
     minor = (n_classes - 3) // 2
+    log_vals = np.empty(n_classes)
     for g1 in range(2):
         for g2 in range(2):
             config = g1 * 2 + g2
             pa = 0.5 * (math.exp(log_p[g1]) + math.exp(log_p[g2]))
-            out[s, l, config, 0] += math.exp(_log_choose(n, a) + a * math.log(pa) + (n - a) * math.log(1.0 - pa))
+            log_vals[0] = _log_choose(n, a) + a * math.log(pa) + (n - a) * math.log(1.0 - pa)
             for j in range(minor + 1):
-                out[s, l, config, 1 + j] += _split_likelihood(n - j, j, a, log_p[g1], log_q[g1], log_p[g2], log_q[g2])
-                out[s, l, config, minor + 2 + j] += _split_likelihood(j, n - j, a, log_p[g1], log_q[g1], log_p[g2],
-                                                                      log_q[g2])
+                log_vals[1 + j] = _log_split_likelihood(n - j, j, a, log_p[g1], log_q[g1], log_p[g2], log_q[g2])
+                log_vals[minor + 2 + j] = _log_split_likelihood(j, n - j, a, log_p[g1], log_q[g1], log_p[g2],
+                                                                log_q[g2])
+            top = log_vals[0]
+            for c in range(1, n_classes):
+                if log_vals[c] > top:
+                    top = log_vals[c]
+            if math.isfinite(top):
+                for c in range(n_classes):
+                    lv = log_vals[c]
+                    out[s, l, config, c] += math.exp(lv - top) if math.isfinite(lv) else 0.0
 
 
 @kernel(overloads=_OVERLOADS["_class_likelihoods_kernel"], cache=True, parallel=True, nogil=True)
@@ -1104,6 +1263,16 @@ def _class_flow(joint, left, right, previous, current, classes, law, flow, marg,
                 marg[x] += wx
                 for y in range(n_classes):
                     flow[x, y] += wx * classes[n0, n1, x, y]
+    targ_mass = 0.0
+    for y in range(n_classes):
+        targ_mass += targ[y]
+    if targ_mass > 0.0:
+        for y in range(n_classes):
+            targ[y] /= targ_mass
+    else:
+        n1_fallback = right[0]
+        for y in range(n_classes):
+            targ[y] = law[n1_fallback, y]
     for x in range(n_classes):
         for y in range(n_classes):
             out[x, y] = flow[x, y] / marg[x] if marg[x] > 0.0 else targ[y]
@@ -1111,12 +1280,14 @@ def _class_flow(joint, left, right, previous, current, classes, law, flow, marg,
 
 @kernel(overloads=_OVERLOADS["_offset_messages"], cache=True, parallel=True, nogil=True)
 def _offset_messages(start, called, cdepth, sindex, dbin, dtab, support, fwd, bwd):
-    """Two independent directions per sample. Each direction retains its ordered depth recurrence."""
+    """Two independent directions per sample. Each direction retains its ordered depth recurrence, with log-space
+    stabilisation and a safe floor when extreme short-gap depth jumps underflow the linear transition sum."""
     n_samples, n_sites, n_off = fwd.shape
     full = support.shape[0] == 0
     for task in prange(2 * n_samples):
         s = task // 2
         d = dbin[s]
+        log_buf = np.empty(n_off)
         if task % 2 == 0:
             previous = n_off if full else support[s, 0]
             for o in range(previous):
@@ -1125,6 +1296,9 @@ def _offset_messages(start, called, cdepth, sindex, dbin, dtab, support, fwd, bw
                 total = fwd[s, 0, :previous].sum()
                 if total > 0.0:
                     fwd[s, 0, :previous] /= total
+                else:
+                    for o in range(previous):
+                        fwd[s, 0, o] = 1.0 / previous
             for l in range(1, n_sites):
                 trans = dtab[d, sindex[l]]
                 current = n_off if full else support[s, l]
@@ -1136,9 +1310,60 @@ def _offset_messages(start, called, cdepth, sindex, dbin, dtab, support, fwd, bw
                     value = acc * called[s, l, q]
                     fwd[s, l, q] = value
                     total += value
-                if total > 0.0:
+                if total >= _OFFSET_UNDERFLOW_GUARD:
                     for q in range(current):
                         fwd[s, l, q] /= total
+                else:
+                    top = -np.inf
+                    for q in range(current):
+                        cq = called[s, l, q]
+                        if cq <= 0.0:
+                            log_buf[q] = -np.inf
+                            continue
+                        mt = -np.inf
+                        n1 = cdepth[s, l, q]
+                        for o in range(previous):
+                            fp = fwd[s, l - 1, o]
+                            tv = trans[cdepth[s, l - 1, o], n1]
+                            if fp > 0.0 and tv > 0.0:
+                                lt = math.log(fp) + math.log(tv)
+                                if lt > mt:
+                                    mt = lt
+                        if math.isfinite(mt):
+                            sacc = 0.0
+                            for o in range(previous):
+                                fp = fwd[s, l - 1, o]
+                                tv = trans[cdepth[s, l - 1, o], n1]
+                                if fp > 0.0 and tv > 0.0:
+                                    sacc += math.exp(math.log(fp) + math.log(tv) - mt)
+                            lv = mt + math.log(sacc) + math.log(cq)
+                            log_buf[q] = lv
+                            if lv > top:
+                                top = lv
+                        else:
+                            log_buf[q] = -np.inf
+                    if math.isfinite(top):
+                        total = 0.0
+                        for q in range(current):
+                            v = math.exp(log_buf[q] - top) if math.isfinite(log_buf[q]) else 0.0
+                            fwd[s, l, q] = v
+                            total += v
+                        if total > 0.0:
+                            for q in range(current):
+                                fwd[s, l, q] /= total
+                        else:
+                            for q in range(current):
+                                fwd[s, l, q] = 1.0 / current
+                    else:
+                        ctotal = 0.0
+                        for q in range(current):
+                            ctotal += called[s, l, q]
+                        if ctotal > 0.0:
+                            for q in range(current):
+                                fwd[s, l, q] = called[s, l, q] / ctotal
+                        else:
+                            for q in range(current):
+                                fwd[s, l, q] = 1.0 / current
                 previous = current
         else:
             current = n_off if full else support[s, n_sites - 1]
@@ -1153,9 +1378,51 @@ def _offset_messages(start, called, cdepth, sindex, dbin, dtab, support, fwd, bw
                         acc += trans[cdepth[s, l - 1, o], cdepth[s, l, q]] * called[s, l, q] * bwd[s, l, q]
                     bwd[s, l - 1, o] = acc
                     total += acc
-                if total > 0.0:
+                if total >= _OFFSET_UNDERFLOW_GUARD:
                     for o in range(previous):
                         bwd[s, l - 1, o] /= total
+                else:
+                    top = -np.inf
+                    for o in range(previous):
+                        mt = -np.inf
+                        n0 = cdepth[s, l - 1, o]
+                        for q in range(current):
+                            tv = trans[n0, cdepth[s, l, q]]
+                            cq = called[s, l, q]
+                            bq = bwd[s, l, q]
+                            if tv > 0.0 and cq > 0.0 and bq > 0.0:
+                                lt = math.log(tv) + math.log(cq) + math.log(bq)
+                                if lt > mt:
+                                    mt = lt
+                        if math.isfinite(mt):
+                            sacc = 0.0
+                            for q in range(current):
+                                tv = trans[n0, cdepth[s, l, q]]
+                                cq = called[s, l, q]
+                                bq = bwd[s, l, q]
+                                if tv > 0.0 and cq > 0.0 and bq > 0.0:
+                                    sacc += math.exp(math.log(tv) + math.log(cq) + math.log(bq) - mt)
+                            lv = mt + math.log(sacc)
+                            log_buf[o] = lv
+                            if lv > top:
+                                top = lv
+                        else:
+                            log_buf[o] = -np.inf
+                    if math.isfinite(top):
+                        total = 0.0
+                        for o in range(previous):
+                            v = math.exp(log_buf[o] - top) if math.isfinite(log_buf[o]) else 0.0
+                            bwd[s, l - 1, o] = v
+                            total += v
+                        if total > 0.0:
+                            for o in range(previous):
+                                bwd[s, l - 1, o] /= total
+                        else:
+                            for o in range(previous):
+                                bwd[s, l - 1, o] = 1.0 / previous
+                    else:
+                        for o in range(previous):
+                            bwd[s, l - 1, o] = 1.0 / previous
                 current = previous
 
 
@@ -1173,6 +1440,8 @@ def _offset_edges(called, cdepth, sindex, dbin, dtab, support, fwd, bwd, posteri
         d = dbin[s]
         edge_width = n_off if build_operators else 0
         edge = np.empty((edge_width, edge_width))
+        log_vec = np.empty(n_off)
+        p_prev = np.empty(n_off)
         flow = np.empty((n_classes, n_classes))
         marg = np.empty(n_classes)
         targ = np.empty(n_classes)
@@ -1184,9 +1453,46 @@ def _offset_edges(called, cdepth, sindex, dbin, dtab, support, fwd, bwd, posteri
                 total = 0.0
                 for o in range(current):
                     total += fwd[s, l, o] * bwd[s, l, o]
-                for o in range(current):
-                    product = fwd[s, l, o] * bwd[s, l, o]
-                    posterior[l, s, o] = product / total if total > 0.0 else product
+                if total >= _OFFSET_UNDERFLOW_GUARD:
+                    for o in range(current):
+                        posterior[l, s, o] = (fwd[s, l, o] * bwd[s, l, o]) / total
+                else:
+                    top = -np.inf
+                    for o in range(current):
+                        fo = fwd[s, l, o]
+                        bo = bwd[s, l, o]
+                        if fo > 0.0 and bo > 0.0:
+                            lv = math.log(fo) + math.log(bo)
+                            log_vec[o] = lv
+                            if lv > top:
+                                top = lv
+                        else:
+                            log_vec[o] = -np.inf
+                    if math.isfinite(top):
+                        total = 0.0
+                        for o in range(current):
+                            v = math.exp(log_vec[o] - top) if math.isfinite(log_vec[o]) else 0.0
+                            posterior[l, s, o] = v
+                            total += v
+                        for o in range(current):
+                            posterior[l, s, o] /= total
+                    else:
+                        ftotal = 0.0
+                        for o in range(current):
+                            ftotal += fwd[s, l, o]
+                        if ftotal > 0.0:
+                            for o in range(current):
+                                posterior[l, s, o] = fwd[s, l, o] / ftotal
+                        else:
+                            ctotal = 0.0
+                            for o in range(current):
+                                ctotal += called[s, l, o]
+                            if ctotal > 0.0:
+                                for o in range(current):
+                                    posterior[l, s, o] = called[s, l, o] / ctotal
+                            else:
+                                for o in range(current):
+                                    posterior[l, s, o] = 1.0 / current
             posterior[l, s, current:] = 0.0
             if l == 0:
                 if build_operators:
@@ -1206,10 +1512,93 @@ def _offset_edges(called, cdepth, sindex, dbin, dtab, support, fwd, bwd, posteri
                                  * called[s, l, q] * bwd[s, l, q])
                         joint[o, q] = value
                         total += value
-                if total > 0.0:
+                if total >= _OFFSET_UNDERFLOW_GUARD:
                     for o in range(previous):
                         for q in range(current):
                             joint[o, q] /= total
+                else:
+                    top = -np.inf
+                    for o in range(previous):
+                        fp = fwd[s, l - 1, o]
+                        if fp <= 0.0:
+                            continue
+                        lfp = math.log(fp)
+                        n0 = cdepth[s, l - 1, o]
+                        for q in range(current):
+                            tv = trans[n0, cdepth[s, l, q]]
+                            cq = called[s, l, q]
+                            bq = bwd[s, l, q]
+                            if tv > 0.0 and cq > 0.0 and bq > 0.0:
+                                lv = lfp + math.log(tv) + math.log(cq) + math.log(bq)
+                                if lv > top:
+                                    top = lv
+                    if math.isfinite(top):
+                        total = 0.0
+                        for o in range(previous):
+                            fp = fwd[s, l - 1, o]
+                            lfp = math.log(fp) if fp > 0.0 else -np.inf
+                            n0 = cdepth[s, l - 1, o]
+                            for q in range(current):
+                                tv = trans[n0, cdepth[s, l, q]]
+                                cq = called[s, l, q]
+                                bq = bwd[s, l, q]
+                                if fp > 0.0 and tv > 0.0 and cq > 0.0 and bq > 0.0:
+                                    v = math.exp(lfp + math.log(tv) + math.log(cq) + math.log(bq) - top)
+                                else:
+                                    v = 0.0
+                                joint[o, q] = v
+                                total += v
+                        for o in range(previous):
+                            for q in range(current):
+                                joint[o, q] /= total
+                    else:
+                        # All-zero transition on extreme depth jump: independent product of site marginals.
+                        ptot = 0.0
+                        for o in range(previous):
+                            ptot += fwd[s, l - 1, o] * bwd[s, l - 1, o]
+                        if ptot >= _OFFSET_UNDERFLOW_GUARD:
+                            for o in range(previous):
+                                p_prev[o] = (fwd[s, l - 1, o] * bwd[s, l - 1, o]) / ptot
+                        else:
+                            ptop = -np.inf
+                            for o in range(previous):
+                                fo = fwd[s, l - 1, o]
+                                bo = bwd[s, l - 1, o]
+                                if fo > 0.0 and bo > 0.0:
+                                    lv = math.log(fo) + math.log(bo)
+                                    log_vec[o] = lv
+                                    if lv > ptop:
+                                        ptop = lv
+                                else:
+                                    log_vec[o] = -np.inf
+                            if math.isfinite(ptop):
+                                ptot = 0.0
+                                for o in range(previous):
+                                    v = math.exp(log_vec[o] - ptop) if math.isfinite(log_vec[o]) else 0.0
+                                    p_prev[o] = v
+                                    ptot += v
+                                for o in range(previous):
+                                    p_prev[o] /= ptot
+                            else:
+                                ftotal = 0.0
+                                for o in range(previous):
+                                    ftotal += fwd[s, l - 1, o]
+                                if ftotal > 0.0:
+                                    for o in range(previous):
+                                        p_prev[o] = fwd[s, l - 1, o] / ftotal
+                                else:
+                                    ctotal = 0.0
+                                    for o in range(previous):
+                                        ctotal += called[s, l - 1, o]
+                                    if ctotal > 0.0:
+                                        for o in range(previous):
+                                            p_prev[o] = called[s, l - 1, o] / ctotal
+                                    else:
+                                        for o in range(previous):
+                                            p_prev[o] = 1.0 / previous
+                        for o in range(previous):
+                            for q in range(current):
+                                joint[o, q] = p_prev[o] * posterior[l, s, q]
                 if build_operators:
                     _class_flow(joint, cdepth[s, l - 1], cdepth[s, l], previous, current, ctab[d, b],
                                 law, flow, marg, targ, operators[l, s])
@@ -1551,9 +1940,13 @@ def _correlation_curves(depth, positions, lags, *, map_work=map):
     depth = np.asarray(depth, dtype=np.float64)
 
     def paired_columns(lag):
-        j = np.searchsorted(positions, positions + lag)
-        valid = j < len(positions)
-        return np.flatnonzero(valid), j[valid]
+        j_r = np.searchsorted(positions, positions + lag, side="left")
+        valid_r = j_r < len(positions)
+        j_l = np.searchsorted(positions, positions - lag, side="right") - 1
+        valid_l = j_l >= 0
+        left = np.concatenate((np.flatnonzero(valid_r), np.flatnonzero(valid_l)))
+        right = np.concatenate((j_r[valid_r], j_l[valid_l]))
+        return left, right
 
     columns = list(map_work(paired_columns, lags))
 
@@ -1587,10 +1980,25 @@ def _two_means(curves, lags, seed_lag, iterations):
     seed = (int(np.flatnonzero(keep).tolist().index(seed_index)) if keep[seed_index]
             else int(np.argmax(curves[:, keep].var(axis=0))))
     curves = curves[:, keep]
-    centre = curves[[np.argmin(curves[:, seed]), np.argmax(curves[:, seed])]]
+    seed_col = curves[:, seed]
+    lo, hi = float(seed_col.min()), float(seed_col.max())
+    seed_tol = 1e-12 * max(1.0, abs(lo), abs(hi))
+    centre = np.stack(
+        [curves[seed_col <= lo + seed_tol].mean(axis=0), curves[seed_col >= hi - seed_tol].mean(axis=0)],
+        axis=0,
+    )
     group = np.zeros(len(curves), dtype=np.int64)
     for _ in range(iterations):
-        group = np.argmin(((curves[:, None, :] - centre[None]) ** 2).sum(axis=2), axis=1)
+        dist2 = ((curves[:, None, :] - centre[None]) ** 2).sum(axis=2)
+        d0, d1 = dist2[:, 0], dist2[:, 1]
+        tie_tol = 1e-12 * np.maximum(1.0, np.maximum(d0, d1))
+        tied = np.abs(d0 - d1) <= tie_tol
+        group = np.where(d1 < d0, 1, 0).astype(np.int64)
+        if np.any(tied):
+            mid_seed = 0.5 * (centre[0, seed] + centre[1, seed])
+            delta_seed = centre[1, seed] - centre[0, seed]
+            signed = (seed_col - mid_seed) * delta_seed
+            group = np.where(tied, np.where(signed > 1e-12, 1, 0), group).astype(np.int64)
         if len(np.unique(group)) < 2:
             return group
         centre = np.array([curves[group == k].mean(axis=0) for k in (0, 1)])
@@ -1631,7 +2039,7 @@ def library_groups(depth, positions, contig: str, parameters: ReadStateParameter
         sa, sb = estimator(depth[a], positions, contig), estimator(depth[b], positions, contig)
         ea, eb = np.asarray(sa.excess, float), np.asarray(sb.excess, float)
         va, vb = np.asarray(sa.standard_error, float), np.asarray(sb.standard_error, float)
-        ok = np.isfinite(ea) & np.isfinite(eb) & np.isfinite(va) & np.isfinite(vb)
+        ok = np.isfinite(ea) & np.isfinite(eb) & np.isfinite(va) & np.isfinite(vb) & (va > 0.0) & (vb > 0.0)
         split = float(np.max(np.abs(ea - eb)[ok] / np.sqrt(va[ok] ** 2 + vb[ok] ** 2 + 1e-300))) if ok.any() else 0.0
         fa = fit_survival(sa, parameters, threshold)
         fb = fit_survival(sb, parameters, threshold)

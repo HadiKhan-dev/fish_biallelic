@@ -94,11 +94,13 @@ class PhaseBins:
 @dataclass(frozen=True)
 class PhaseTransitions:
     """The recorded painting copying-process factors consumed by phase: per bin edge the probability that a track
-    resets, the destination law of a reset (BACKGROUND last) and the emissions' site correlation."""
+    resets, the destination law of a reset (BACKGROUND last), the emissions' site correlation, and the copying
+    switch rate (resets per Morgan per track)."""
 
     reset: np.ndarray = field(metadata={"role": "state", "axes": ("M-1",), "units": "probability", "dtype": "float64"})
     destination: np.ndarray = field(metadata={"role": "state", "axes": ("S",), "units": "probability", "dtype": "float64"})
     site_correlation: float = field(metadata={"role": "state", "axes": (), "units": "1", "dtype": "float64"})
+    switch_rate: float = field(default=0.0, metadata={"role": "state", "axes": (), "units": "Morgan^-1", "dtype": "float64"})
 
 
 @dataclass(frozen=True)

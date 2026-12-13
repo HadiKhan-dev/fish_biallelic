@@ -387,11 +387,22 @@ def detect_junctions(
                 whole = k == n and n >= 2
                 all_or_none += whole
         counts = np.asarray(counts, dtype=np.int64).reshape(-1, 2)
+        odd_total = int(counts[:, 0].sum())
+        decidable_total = int(counts[:, 1].sum())
         ceiling = _hotspot_ceiling(locus["left"], locus["right"], config, chromosome_map)
-        mixture = mixture_terms(counts, SWITCH_GRID).sum(axis=1)
-        bounded = mixture_terms(counts, np.r_[SWITCH_GRID[SWITCH_GRID < ceiling], max(ceiling, SWITCH_GRID[0])]).sum(
-            axis=1
-        )
+        if decidable_total == 0:
+            switch_fraction = float("nan")
+            flip_adjusted = float("nan")
+            mixing_log_lr = 0.0
+        else:
+            mixture = mixture_terms(counts, SWITCH_GRID).sum(axis=1)
+            bounded = mixture_terms(
+                counts, np.r_[SWITCH_GRID[SWITCH_GRID < ceiling], max(ceiling, SWITCH_GRID[0])]
+            ).sum(axis=1)
+            fraction_index = conv_argmax(mixture, reverse=rev)
+            switch_fraction = float(odd_total / decidable_total)
+            flip_adjusted = float(SWITCH_GRID[fraction_index])
+            mixing_log_lr = max(float(mixture.max() - bounded.max()), 0.0)
         nearest, distance = "", np.nan
         if breakpoints is not None:
             for start, end in breakpoint_intervals(breakpoints):
@@ -400,7 +411,6 @@ def detect_junctions(
                 closer = (not gap > distance) if rev else (not gap >= distance)
                 if closer:
                     nearest, distance = f"{start}-{end}", gap
-        fraction_index = conv_argmax(mixture, reverse=rev)
         rows.append(
             dict(
                 contig=contig,
@@ -411,19 +421,16 @@ def detect_junctions(
                 calls_right_bp=int(locus["last"]),
                 calls=len(locus["members"]),
                 parents_with_calls=locus["parent_count"],
-                odd_meioses=int(counts[:, 0].sum()),
-                decidable_meioses=int(counts[:, 1].sum()),
-                # NumPy integer counts use real arithmetic and yield a float64 quotient.
-                switch_fraction=float(
-                    cast(np.float64, cast("Real", counts[:, 0].sum()) / cast("Real", max(counts[:, 1].sum(), 1)))
-                ),
-                flip_adjusted_switch_fraction=float(SWITCH_GRID[fraction_index]),
+                odd_meioses=odd_total,
+                decidable_meioses=decidable_total,
+                switch_fraction=switch_fraction,
+                flip_adjusted_switch_fraction=flip_adjusted,
                 hotspot_ceiling=ceiling,
                 mixed_parents=mixed,
                 all_or_none_parents=all_or_none,
                 parents=";".join(parent_text),
                 children=";".join(children_text),
-                mixing_log_lr=max(float(mixture.max() - bounded.max()), 0.0),
+                mixing_log_lr=mixing_log_lr,
                 paired_locus="",
                 paired_odd_meioses=0,
                 pairing_log_lr=0.0,

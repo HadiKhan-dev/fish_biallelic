@@ -1,7 +1,7 @@
 """Lightweight per-test wall/CPU timing plugin for `tests/run_suite.py`.
 
-Active only when `HR_SUITE_TIMING_DIR` is set. Each xdist worker writes one JSONL file containing session start/end
-and per-test wall and CPU seconds (process self + live/reaped descendants via os.times() and /proc).
+Active only when `HR_SUITE_TIMING_DIR` is set. Each test process writes one JSONL file containing session start/end
+and per-test wall and CPU seconds (process self + reaped descendants via os.times()).
 """
 
 from __future__ import annotations
@@ -40,10 +40,12 @@ def pytest_sessionstart(session):
 
 
 def pytest_sessionfinish(session, exitstatus):
+    global _handle
     _write(dict(kind="session_finish", worker=_WORKER, t=time.time(), exitstatus=int(exitstatus),
                 cpu_total=_proc_cpu()))
     if _handle is not None:
         _handle.close()
+        _handle = None
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -68,6 +70,8 @@ def summarize(timing_dir: Path, cores: int, wall_seconds: float) -> dict:
     tests = []
     worker_cpu = 0.0
     worker_count = 0
+    main_cpu = 0.0
+    main_count = 0
     for path in sorted(timing_dir.glob("*.jsonl")):
         for line in path.read_text().splitlines():
             if not line.strip():
@@ -75,9 +79,17 @@ def summarize(timing_dir: Path, cores: int, wall_seconds: float) -> dict:
             row = json.loads(line)
             if row.get("kind") == "test":
                 tests.append(row)
-            elif row.get("kind") == "session_finish" and row.get("worker") != "main":
-                worker_cpu += float(row.get("cpu_total", 0.0))
-                worker_count += 1
+            elif row.get("kind") == "session_finish":
+                if row.get("worker") == "main":
+                    main_cpu += float(row.get("cpu_total", 0.0))
+                    main_count += 1
+                else:
+                    worker_cpu += float(row.get("cpu_total", 0.0))
+                    worker_count += 1
+    if worker_count == 0 and main_count > 0:
+        # In-process (-n 0) runs execute tests inside the "main" process without xdist workers.
+        worker_cpu = main_cpu
+        worker_count = main_count
     test_cpu = sum(float(r.get("cpu", 0.0)) for r in tests)
     # Process-total CPU across xdist workers captures import/collection/setup as well as tests; fall back to test_cpu.
     total_cpu = max(worker_cpu, test_cpu)

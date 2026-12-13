@@ -8,8 +8,7 @@ founders unchanged; it damaged the painting the pedigree reads and the pedigree)
 - contamination_cells(c): the contig's painted genotype laws (the painting product's label pair posterior), the
   evidence counts and read model -> each library's population-law cells (g, q bin) and soft sites (split between
   dosages), every ordered pair's expected donor-law cells (g_i, g_D), the cohort's
-  per-site allele-1 fraction sums, and the read model's heterozygote allele-1 mean per library, all in the contig's
-  canonical search coding.
+  per-site ALT fraction sums, and the read model's heterozygote ALT mean per library, all in input coding.
 - contamination: the cells summed over the analysed contigs; per library the population-law alpha and own error, the
   flag (science.painting.contamination.decide), and for flagged libraries the best sequenced donor.
 - corrected_evidence(...): a consumer's ContigEvidence with the flagged libraries' likelihood rows replaced by the
@@ -29,7 +28,7 @@ import numpy as np
 
 from ...contracts.contigs import AnalysisContigs
 from ...contracts.evidence import ContigEvidence
-from ...contracts.likelihoods import gather_likelihoods
+from ...contracts.likelihoods import LikelihoodView, _columns, gather_likelihoods
 from ...core.concurrency import threaded_each
 from ...core.errors import InvariantError
 from ...science.painting import contamination as science
@@ -51,7 +50,283 @@ if TYPE_CHECKING:
 # Donor rows of the pair products handled together (memory: block x N x 9 cells x 2, plus the indicator rows).
 _DONOR_BLOCK = 64
 
-__all__ = ["cells_run", "corrected_evidence", "run", "task"]
+__all__ = [
+    "CorrectedLikelihoods",
+    "cells_run",
+    "corrected_evidence",
+    "corrected_evidence_with_rows",
+    "run",
+    "task",
+]
+
+
+def _is_int_scalar(value: Any) -> bool:
+    return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
+
+
+def _normalize_int_indices(arr: np.ndarray, axis_len: int, axis: int) -> np.ndarray:
+    if arr.size == 0:
+        return np.empty(arr.shape, dtype=np.int64)
+    if np.issubdtype(arr.dtype, np.unsignedinteger):
+        if int(arr.max()) >= axis_len:
+            raise IndexError(f"index {int(arr.max())} is out of bounds for axis {axis} with size {axis_len}")
+        return np.asarray(arr, dtype=np.int64)
+    idx = np.asarray(arr, dtype=np.int64)
+    normalized = np.where(idx < 0, idx + axis_len, idx)
+    if not bool(np.all((normalized >= 0) & (normalized < axis_len))):
+        bad = int(idx[(normalized < 0) | (normalized >= axis_len)].flat[0])
+        raise IndexError(f"index {bad} is out of bounds for axis {axis} with size {axis_len}")
+    return normalized
+
+
+def _parse_index_item(item: Any) -> tuple[str, Any, int]:
+    """Classify one element of a selection tuple as (kind, value, consumed_data_axes)."""
+    if item is None:
+        return "newaxis", None, 0
+    if item is Ellipsis:
+        return "ellipsis", Ellipsis, 0
+    if isinstance(item, slice):
+        return "slice", item, 1
+    if isinstance(item, (bool, np.bool_)):
+        return "bool0", bool(item), 0
+    if _is_int_scalar(item):
+        return "int", int(item), 1
+    if isinstance(item, np.ndarray):
+        arr = item
+        if arr.dtype == np.bool_:
+            if arr.ndim == 0:
+                return "bool0", bool(arr), 0
+            return "bool", arr, arr.ndim
+        if np.issubdtype(arr.dtype, np.integer):
+            if arr.ndim == 0:
+                return "int", int(arr), 1
+            return "int_arr", arr, 1
+        raise IndexError("arrays used as indices must be of integer (or boolean) type")
+    arr = np.asarray(item)
+    if arr.dtype == np.bool_:
+        if arr.ndim == 0:
+            return "bool0", bool(arr), 0
+        return "bool", arr, arr.ndim
+    if arr.ndim == 0:
+        raise IndexError(
+            "only integers, slices (`:`), ellipsis (`...`), numpy.newaxis (`None`) and integer or boolean arrays "
+            "are valid indices"
+        )
+    if np.issubdtype(arr.dtype, np.integer):
+        return "int_arr", arr, 1
+    if arr.size == 0 and arr.dtype == np.float64:
+        return "int_arr", np.empty(arr.shape, dtype=np.int64), 1
+    raise IndexError("arrays used as indices must be of integer (or boolean) type")
+
+
+class CorrectedLikelihoods(LikelihoodView):
+    """Copy-on-write likelihood view replacing only flagged sample rows without copying unflagged libraries."""
+
+    def __init__(self, source: Any, flagged: np.ndarray, rows: np.ndarray) -> None:
+        self.source = source
+        self.flagged = np.asarray(flagged, dtype=np.int64)
+        self.rows = np.ascontiguousarray(rows, dtype=np.float64)
+        self.rows.flags.writeable = False
+        self._row_of = {int(sample): pos for pos, sample in enumerate(self.flagged)}
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return self.source.shape
+
+    @property
+    def dtype(self) -> np.dtype:
+        return np.dtype(np.float64)
+
+    def __len__(self) -> int:
+        return self.source.shape[0]
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.rows.nbytes)
+
+    def gather(self, samples: slice, columns: Any) -> np.ndarray:
+        cols = _columns(columns, self.source.shape[1])
+        if (
+            not isinstance(columns, slice)
+            and cols.size
+            and (int(cols.min()) < 0 or int(cols.max()) >= self.source.shape[1])
+        ):
+            cols = _normalize_int_indices(cols, self.source.shape[1], axis=1)
+        selected = range(*samples.indices(self.source.shape[0]))
+        hits = [(target, self._row_of[sample]) for target, sample in enumerate(selected) if sample in self._row_of]
+        if not hits:
+            return gather_likelihoods(self.source, cols, samples)
+        if len(hits) == len(selected):
+            out = np.empty((len(selected), len(cols), 3), dtype=np.float64)
+            for target, pos in hits:
+                out[target] = self.rows[pos, cols]
+            return out
+        out = np.array(gather_likelihoods(self.source, cols, samples), dtype=np.float64, copy=True)
+        for target, pos in hits:
+            out[target] = self.rows[pos, cols]
+        return out
+
+    def materialise(self, out: np.ndarray | None = None) -> np.ndarray:
+        result = self.gather(slice(None), slice(None))
+        if out is not None:
+            out[...] = result
+            return out
+        return result
+
+    def _gather_unique_rows(self, indices: np.ndarray, cols_norm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        u_s, inv_s = np.unique(indices, return_inverse=True)
+        if u_s.size == 0:
+            sub = np.empty((0, len(cols_norm), 3), dtype=np.float64)
+        elif int(u_s[-1]) - int(u_s[0]) + 1 == len(u_s):
+            sub = self.gather(slice(int(u_s[0]), int(u_s[-1]) + 1), cols_norm)
+        else:
+            sub = np.empty((len(u_s), len(cols_norm), 3), dtype=np.float64)
+            for target, sample in enumerate(u_s):
+                s_int = int(sample)
+                sub[target] = self.gather(slice(s_int, s_int + 1), cols_norm)[0]
+        return sub, inv_s.reshape(indices.shape)
+
+    def __getitem__(self, selection: Any) -> np.ndarray:
+        raw_items = selection if isinstance(selection, tuple) else (selection,)
+        parsed = [_parse_index_item(item) for item in raw_items]
+        ellipsis_pos = [i for i, (kind, _, _) in enumerate(parsed) if kind == "ellipsis"]
+        if len(ellipsis_pos) > 1:
+            raise IndexError("an index can only have a single ellipsis ('...')")
+        total_axes = sum(consumed for _, _, consumed in parsed)
+        if total_axes > 3:
+            raise IndexError(f"too many indices for array: array is 3-dimensional, but {total_axes} were indexed")
+        if len(ellipsis_pos) == 1:
+            pos = ellipsis_pos[0]
+            missing = 3 - total_axes
+            parsed = parsed[:pos] + [("slice", slice(None), 1)] * missing + parsed[pos + 1 :]
+            total_axes = 3
+        if total_axes < 3:
+            parsed.extend([("slice", slice(None), 1)] * (3 - total_axes))
+
+        shape = self.shape
+        normalized: list[tuple[str, Any, int]] = []
+        axis = 0
+        for kind, val, consumed in parsed:
+            if kind in ("newaxis", "bool0"):
+                normalized.append((kind, val, -1))
+            elif kind == "slice":
+                val.indices(shape[axis])
+                normalized.append(("slice", val, axis))
+                axis += 1
+            elif kind == "int":
+                axis_len = shape[axis]
+                idx_val = val + axis_len if val < 0 else val
+                if not 0 <= idx_val < axis_len:
+                    raise IndexError(f"index {val} is out of bounds for axis {axis} with size {axis_len}")
+                normalized.append(("int", idx_val, axis))
+                axis += 1
+            elif kind == "int_arr":
+                idx_arr = _normalize_int_indices(val, shape[axis], axis)
+                normalized.append(("int_arr", idx_arr, axis))
+                axis += 1
+            elif kind == "bool":
+                expected = shape[axis : axis + consumed]
+                if val.shape != expected:
+                    raise IndexError(
+                        f"boolean index did not match indexed array along axis {axis}; "
+                        f"expected shape {expected}, got {val.shape}"
+                    )
+                for offset, coord in enumerate(np.nonzero(val)):
+                    normalized.append(("int_arr", np.asarray(coord, dtype=np.int64), axis + offset))
+                axis += consumed
+
+        adv_shapes: list[tuple[int, ...]] = []
+        for kind, val, _ in normalized:
+            if kind == "bool0":
+                adv_shapes.append((1,) if val else (0,))
+            elif kind == "int_arr":
+                adv_shapes.append(val.shape)
+        if adv_shapes:
+            try:
+                broadcast_shape = np.broadcast_shapes(*adv_shapes)
+            except ValueError:
+                shapes_str = " ".join(str(s) for s in adv_shapes)
+                raise IndexError(
+                    f"shape mismatch: indexing arrays could not be broadcast together with shapes {shapes_str}"
+                ) from None
+            if 0 in broadcast_shape:
+                dummy = np.broadcast_to(np.empty((), dtype=np.float64), shape)
+                full_sel = tuple(
+                    None if kind == "newaxis" else (np.bool_(val) if kind == "bool0" else val)
+                    for kind, val, _ in normalized
+                )
+                return np.ascontiguousarray(dummy[full_sel], dtype=np.float64)
+
+        # Fast path: no newaxis/bool0, basic axis-2 index, at most one 1D fancy index across axes 0 and 1.
+        if len(normalized) == 3:
+            (k0, v0, _), (k1, v1, _), (k2, v2, _) = normalized
+            fancy_0 = k0 == "int_arr"
+            fancy_1 = k1 == "int_arr"
+            if (
+                k2 in ("slice", "int")
+                and not (fancy_0 and fancy_1)
+                and (not fancy_0 or v0.ndim == 1)
+                and (not fancy_1 or v1.ndim == 1)
+            ):
+                col_arg = np.array([v1], dtype=np.int64) if k1 == "int" else v1
+                if k0 == "slice":
+                    result = self.gather(v0, col_arg)
+                elif k0 == "int":
+                    result = self.gather(slice(v0, v0 + 1), col_arg)
+                else:
+                    cols_norm = _columns(col_arg, shape[1]) if isinstance(col_arg, slice) else col_arg
+                    sub, inv_s = self._gather_unique_rows(v0, cols_norm)
+                    if inv_s.size == sub.shape[0] and np.array_equal(inv_s, np.arange(sub.shape[0], dtype=np.int64)):
+                        result = sub
+                    else:
+                        result = sub[inv_s]
+                if k1 == "int":
+                    result = result[:, 0]
+                if k0 == "int":
+                    result = result[0]
+                if k2 == "slice":
+                    return result if v2 == slice(None) else result[..., v2]
+                return result[v2] if result.ndim == 1 else result[..., v2]
+
+        # General path: gather only the compact unique referenced rows and columns, then delegate to NumPy.
+        axis_entries: dict[int, tuple[str, Any]] = {ax: (kind, val) for kind, val, ax in normalized if ax >= 0}
+        k0, v0 = axis_entries[0]
+        k1, v1 = axis_entries[1]
+
+        if k1 == "slice":
+            col_arg = v1
+            remapped_1: Any = slice(None)
+        elif k1 == "int":
+            col_arg = np.array([v1], dtype=np.int64)
+            remapped_1 = 0
+        else:
+            u_c, inv_c = np.unique(v1, return_inverse=True)
+            col_arg = u_c
+            remapped_1 = inv_c.reshape(v1.shape)
+
+        if k0 == "slice":
+            sub = self.gather(v0, col_arg)
+            remapped_0: Any = slice(None)
+        elif k0 == "int":
+            sub = self.gather(slice(v0, v0 + 1), col_arg)
+            remapped_0 = 0
+        else:
+            cols_norm = _columns(col_arg, shape[1]) if isinstance(col_arg, slice) else col_arg
+            sub, remapped_0 = self._gather_unique_rows(v0, cols_norm)
+
+        remapped: list[Any] = []
+        for kind, val, ax in normalized:
+            if kind == "newaxis":
+                remapped.append(None)
+            elif kind == "bool0":
+                remapped.append(np.bool_(val))
+            elif ax == 0:
+                remapped.append(remapped_0)
+            elif ax == 1:
+                remapped.append(remapped_1)
+            else:
+                remapped.append(val)
+        return sub[tuple(remapped)]
 
 
 def _read_model(decisions, n_samples: int) -> tuple[np.ndarray, np.ndarray]:
@@ -85,13 +360,12 @@ def cells_run(root: str, contig: str, resolved: ResolvedConfiguration, *, team: 
             decisions = reader.read(reader.request(evidence_records, "summary", contig), contig)
             if decisions is None:
                 raise InvariantError(f"{contig}: contamination cells require the evidence summary")
-            reflect = evidence_records.load_search_alleles_reversed(file, expected_identity=evidence_request.identity)
             counts = np.asarray(arrays["counts"])
-            alt = counts[:, :, 0 if reflect else 1].astype(np.int64)
+            alt = counts[:, :, 1].astype(np.int64)
             depth = counts.sum(axis=2, dtype=np.int64)
             del counts
             laws = science.painted_genotype_laws(
-                painting, np.asarray(arrays["positions"]), search_alleles_reversed=reflect,
+                painting, np.asarray(arrays["positions"]), search_alleles_reversed=False,
             )
             sample_ids = tuple(str(x) for x in reader.manifest["sample_ids"])
             if len(sample_ids) != alt.shape[0]:
@@ -121,8 +395,6 @@ def cells_run(root: str, contig: str, resolved: ResolvedConfiguration, *, team: 
 
             threaded_each(donor_block, blocks)
             _, heterozygote = _read_model(decisions, n)
-            if reflect:
-                heterozygote = 1.0 - heterozygote
             soft = [c[2] for c in cells]
             publish(file, CELLS, request.identity, dict(
                 schema=SCHEMA,
@@ -290,8 +562,6 @@ def corrected_evidence_with_rows(
     fraction_sum = np.asarray(cells.payload["fraction_sum"], dtype=np.float64)
     observed_count = np.asarray(cells.payload["observed_count"], dtype=np.int64)
     donor = np.asarray(product["donor"], dtype=np.int64)
-    reflect = evidence.search_alleles_reversed
-    genotype_step = -1 if reflect else 1
     donors = sorted({int(donor[i]) for i in flagged if donor[i] >= 0})
     painted = None
     if donors:
@@ -301,16 +571,16 @@ def corrected_evidence_with_rows(
             raise InvariantError(f"{contig}: the donor law requires the contig's painting")
         cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
         painted = science.painted_genotype_laws(
-            painting, np.asarray(evidence.positions), rows=donors, search_alleles_reversed=reflect,
+            painting, np.asarray(evidence.positions), rows=donors, search_alleles_reversed=False,
         )
-    likelihoods = np.array(gather_likelihoods(evidence.likelihoods, slice(None)), dtype=np.float64)
+    corrected_rows = np.empty((len(flagged), evidence.likelihoods.shape[1], 3), dtype=np.float64)
     # Only flagged samples use counts. Donor fallbacks use the original evidence, independently of correction order.
     with evidence_records.open_arrays(file, ("counts",), expected_identity=evidence_identity) as arrays:
         source = arrays["counts"]
         columns = np.arange(source.shape[1], dtype=np.int64)
-        for i in flagged:
+        for pos, i in enumerate(flagged):
             counts = source.gather(slice(i, i + 1), columns)[0]
-            alt = counts[:, 0 if reflect else 1].astype(np.int64)
+            alt = counts[:, 1].astype(np.int64)
             depth = counts.sum(axis=1, dtype=np.int64)
             q = science.leave_one_out_frequency(alt, depth, fraction_sum, observed_count)
             if donor[i] >= 0:
@@ -319,14 +589,16 @@ def corrected_evidence_with_rows(
                 donor_gl = gather_likelihoods(evidence.likelihoods, slice(None), donor_row)
                 background = background_likelihoods(donor_gl, gather_laws(cohort, columns, donor_row))[0]
                 q = science.donor_frequency(
-                    painted[donors.index(j)], float(product["error"][j]), donor_gl[0, :, ::genotype_step], q,
+                    painted[donors.index(j)], float(product["error"][j]), donor_gl[0], q,
                     background, epsilon=painting.robustness_epsilon, allele_misread=painting.allele_misread,
                 )
                 alpha, error = float(product["donor_alpha"][i]), float(product["donor_error"][i])
             else:
                 alpha, error = float(product["alpha"][i]), float(product["error"][i])
-            corrected = science.corrected_likelihoods(alt, depth, error, float(product["heterozygote"][i]), alpha, q)
-            likelihoods[i] = corrected[:, ::genotype_step]
+            corrected_rows[pos] = science.corrected_likelihoods(
+                alt, depth, error, float(product["heterozygote"][i]), alpha, q
+            )
+    likelihoods = CorrectedLikelihoods(evidence.likelihoods, flagged, corrected_rows)
     return replace(evidence, likelihoods=likelihoods), tuple(flagged.tolist())
 
 
