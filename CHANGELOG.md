@@ -1,5 +1,55 @@
 # Changelog
 
+## 4.42.0 (13 December 2026)
+
+### Pedigree decisions at the shared error target
+
+- Run and scattered gather now use one decision on the prepared painting panel.
+  The estimated error of each statement must meet the shared 0.001 allowance.
+  Genetic length and the later painting-based map estimate are descriptive.
+  The configured map and an early adopted rate still affect the paintings.
+- The reported answer can be zero sampled parents, one identified parent with
+  the other absent, an identified pair, one supported link with an open count,
+  one supported link with the other parent in an unordered set, or abstention.
+  A set confirms two sampled parents. Only its named anchor enters phase.
+- Read [the output guide](docs/user/outputs.md#pedigree-tables-and-json) for
+  `budget_assessment.csv`, `second_parent_sets.csv` and
+  `Pedigree.second_parent_sets`. Evaluation scores counts, identities,
+  complete configurations and joint sets separately. A correct set never
+  earns exact-pair credit.
+- The schema-15 pedigree identity includes the fitted coefficients and all
+  eight calibration curves. Start a fresh release run. Both distribution
+  formats include the numerical model assets.
+- [Methods and statistical scope](docs/methods/pedigree.md#pd18) describe the
+  simulated calibration and validation. The two fresh ambiguity experiments
+  produced 30,621 sets in 13,174 issuing families. Two families had an error.
+  The adjusted upper limit for the tested mixture was 0.0817%.
+
+### Paired comparison on 4.41 simulated observations
+
+The comparison holds the upstream evidence and paintings fixed. Across 392
+samples on 22 chromosomes, the new graph recovered 321 of 428 true directed
+links with zero extras. The prior recovered 214 with zero extras. The five
+panels have no true singletons. Three additional answers confirmed two parents
+and gave a correct set for the unnamed parent.
+
+| Simulation | Complete answers | Named links | Genotype errors | Switches (long) | Scored phase sets |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| h_var_map | 0 → 67 | 0 → 108 | 522 → 472 | 2 (1) → 2 (2) | 1,238 → 292 |
+| h_sparse_lowdepth | 72 → 71 | 116 → 115 | 128 → 129 | 6 (0) → 6 (0) | 503 → 532 |
+| h_dense_10x | 0 → 0 | 0 → 0 | 16,661 → 16,661 | 136 (0) → 136 (0) | 7,539 → 7,539 |
+| f3c2 | 1 → 0 | 0 → 0 | 4,436 → 4,436 | 0 (0) → 0 (0) | 757 → 757 |
+| d3p_f0 | 60 → 60 | 98 → 98 | 1,895 → 1,895 | 26 (10) → 26 (10) | 769 → 769 |
+| Total | 133 → 198 | 214 → 321 | 23,642 → 23,593 | 170 (11) → 170 (12) | 10,806 → 9,889 |
+
+The gain comes mainly from the variable-map stress panel. The sparse panel
+lost two correct zeros and gained one exact pair. The parent-free f3c2 panel
+lost its sole correct zero. Nine chromosomes with changed graphs were solved
+again. Thirteen kept identical ordered inputs. The new graph added 3,680
+genotype calls. Minority-orientation sites rose from 20,860 to 21,050. At
+the same genotype-correct phased heterozygotes split at all boundaries from either
+output, minority sites on the two changed panels were 84 in both versions.
+
 ## 4.41.0 (13 December 2026)
 
 4.41 resolves all 20 actionable findings from the `4.36–4.40` independent adversarial review (`C2`, `C3b`, `C4`, `C5`, `C7a+b`, `C8a`, `C11`, `C13`, `C14a+b`, `P1–P6`, `V1`, `V3`, `V5–V7`, plus `§2` historical-figure corrections and documented provenance closures for the 5 verified keep-as-is items `C9`, `C10`, `C12`, `P7`, `V2`). Every change preserves strict `0/1` REF/ALT swap equivariance, row-order invariance, chromosome-mirror symmetry, zero sample metadata (`AGENTS.md §2.4`), and `<= O(K^3)` scaling up to `K = 30`:

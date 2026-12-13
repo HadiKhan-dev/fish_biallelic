@@ -25,7 +25,7 @@ Initialize if needed, then run or resume the graph.
 | `--contig-lanes` | 1 | `—` | — | Concurrent contig lanes ([execution] contig_lanes). |
 | `--scratch` | 1 | `—` | — | Mapped scratch and kernel cache base ([execution] scratch). |
 | `--reuse-records` | + | `—` | — | Explicit override ([execution] reuse_records): accept this run folder's existing records of these stages, or of all stages, whatever code wrote them (after an edit judged not to change results); stays in force for the run folder until --reuse-records none. |
-| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | What the estimated recombination rates may change ([genetic_map] rate_estimate): veto (default) lets the painting estimate only withhold pedigree calls, ignore keeps the configured map everywhere, adopt uses the estimates where confident. |
+| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | With veto (default) and ignore, keep the configured map. With adopt, allow relatedness to update the fallback rate. The painting estimate is diagnostic. Every mode uses the same pedigree rule. |
 | `--tie-reverse` | 0 | `False` | — | Reverse arbitrary tie conventions (developer). |
 | `--tie-keep` | + | `()` | — | Keep these tie conventions (developer). |
 | `--tie-census` | 1 | `—` | — | Record tie diagnostics (developer). |
@@ -52,7 +52,7 @@ Validate inputs and initialize the run manifest.
 | `--contig-lanes` | 1 | `—` | — | Concurrent contig lanes ([execution] contig_lanes). |
 | `--scratch` | 1 | `—` | — | Mapped scratch and kernel cache base ([execution] scratch). |
 | `--reuse-records` | + | `—` | — | Explicit override ([execution] reuse_records): accept this run folder's existing records of these stages, or of all stages, whatever code wrote them (after an edit judged not to change results); stays in force for the run folder until --reuse-records none. |
-| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | What the estimated recombination rates may change ([genetic_map] rate_estimate): veto (default) lets the painting estimate only withhold pedigree calls, ignore keeps the configured map everywhere, adopt uses the estimates where confident. |
+| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | With veto (default) and ignore, keep the configured map. With adopt, allow relatedness to update the fallback rate. The painting estimate is diagnostic. Every mode uses the same pedigree rule. |
 | `--tie-reverse` | 0 | `False` | — | Reverse arbitrary tie conventions (developer). |
 | `--tie-keep` | + | `()` | — | Keep these tie conventions (developer). |
 | `--tie-census` | 1 | `—` | — | Record tie diagnostics (developer). |
@@ -79,7 +79,7 @@ Record one contig's evidence.
 | `--contig-lanes` | 1 | `—` | — | Concurrent contig lanes ([execution] contig_lanes). |
 | `--scratch` | 1 | `—` | — | Mapped scratch and kernel cache base ([execution] scratch). |
 | `--reuse-records` | + | `—` | — | Explicit override ([execution] reuse_records): accept this run folder's existing records of these stages, or of all stages, whatever code wrote them (after an edit judged not to change results); stays in force for the run folder until --reuse-records none. |
-| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | What the estimated recombination rates may change ([genetic_map] rate_estimate): veto (default) lets the painting estimate only withhold pedigree calls, ignore keeps the configured map everywhere, adopt uses the estimates where confident. |
+| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | With veto (default) and ignore, keep the configured map. With adopt, allow relatedness to update the fallback rate. The painting estimate is diagnostic. Every mode uses the same pedigree rule. |
 | `--tie-reverse` | 0 | `False` | — | Reverse arbitrary tie conventions (developer). |
 | `--tie-keep` | + | `()` | — | Keep these tie conventions (developer). |
 | `--tie-census` | 1 | `—` | — | Record tie diagnostics (developer). |
@@ -107,7 +107,7 @@ Gather relatedness from every contig's evidence.
 | `--contig-lanes` | 1 | `—` | — | Concurrent contig lanes ([execution] contig_lanes). |
 | `--scratch` | 1 | `—` | — | Mapped scratch and kernel cache base ([execution] scratch). |
 | `--reuse-records` | + | `—` | — | Explicit override ([execution] reuse_records): accept this run folder's existing records of these stages, or of all stages, whatever code wrote them (after an edit judged not to change results); stays in force for the run folder until --reuse-records none. |
-| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | What the estimated recombination rates may change ([genetic_map] rate_estimate): veto (default) lets the painting estimate only withhold pedigree calls, ignore keeps the configured map everywhere, adopt uses the estimates where confident. |
+| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | With veto (default) and ignore, keep the configured map. With adopt, allow relatedness to update the fallback rate. The painting estimate is diagnostic. Every mode uses the same pedigree rule. |
 | `--tie-reverse` | 0 | `False` | — | Reverse arbitrary tie conventions (developer). |
 | `--tie-keep` | + | `()` | — | Keep these tie conventions (developer). |
 | `--tie-census` | 1 | `—` | — | Record tie diagnostics (developer). |
@@ -134,7 +134,7 @@ Assemble one contig; also paint it (and record its refit histogram) after run ca
 | `--contig-lanes` | 1 | `—` | — | Concurrent contig lanes ([execution] contig_lanes). |
 | `--scratch` | 1 | `—` | — | Mapped scratch and kernel cache base ([execution] scratch). |
 | `--reuse-records` | + | `—` | — | Explicit override ([execution] reuse_records): accept this run folder's existing records of these stages, or of all stages, whatever code wrote them (after an edit judged not to change results); stays in force for the run folder until --reuse-records none. |
-| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | What the estimated recombination rates may change ([genetic_map] rate_estimate): veto (default) lets the painting estimate only withhold pedigree calls, ignore keeps the configured map everywhere, adopt uses the estimates where confident. |
+| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | With veto (default) and ignore, keep the configured map. With adopt, allow relatedness to update the fallback rate. The painting estimate is diagnostic. Every mode uses the same pedigree rule. |
 | `--tie-reverse` | 0 | `False` | — | Reverse arbitrary tie conventions (developer). |
 | `--tie-keep` | + | `()` | — | Keep these tie conventions (developer). |
 | `--tie-census` | 1 | `—` | — | Record tie diagnostics (developer). |
@@ -162,7 +162,7 @@ Calibrate painting across all final assemblies or run one calibration round.
 | `--contig-lanes` | 1 | `—` | — | Concurrent contig lanes ([execution] contig_lanes). |
 | `--scratch` | 1 | `—` | — | Mapped scratch and kernel cache base ([execution] scratch). |
 | `--reuse-records` | + | `—` | — | Explicit override ([execution] reuse_records): accept this run folder's existing records of these stages, or of all stages, whatever code wrote them (after an edit judged not to change results); stays in force for the run folder until --reuse-records none. |
-| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | What the estimated recombination rates may change ([genetic_map] rate_estimate): veto (default) lets the painting estimate only withhold pedigree calls, ignore keeps the configured map everywhere, adopt uses the estimates where confident. |
+| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | With veto (default) and ignore, keep the configured map. With adopt, allow relatedness to update the fallback rate. The painting estimate is diagnostic. Every mode uses the same pedigree rule. |
 | `--tie-reverse` | 0 | `False` | — | Reverse arbitrary tie conventions (developer). |
 | `--tie-keep` | + | `()` | — | Keep these tie conventions (developer). |
 | `--tie-census` | 1 | `—` | — | Record tie diagnostics (developer). |
@@ -194,7 +194,7 @@ Run the pedigree or publish a checkpoint step of the scattered workflow.
 | `--contig-lanes` | 1 | `—` | — | Concurrent contig lanes ([execution] contig_lanes). |
 | `--scratch` | 1 | `—` | — | Mapped scratch and kernel cache base ([execution] scratch). |
 | `--reuse-records` | + | `—` | — | Explicit override ([execution] reuse_records): accept this run folder's existing records of these stages, or of all stages, whatever code wrote them (after an edit judged not to change results); stays in force for the run folder until --reuse-records none. |
-| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | What the estimated recombination rates may change ([genetic_map] rate_estimate): veto (default) lets the painting estimate only withhold pedigree calls, ignore keeps the configured map everywhere, adopt uses the estimates where confident. |
+| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | With veto (default) and ignore, keep the configured map. With adopt, allow relatedness to update the fallback rate. The painting estimate is diagnostic. Every mode uses the same pedigree rule. |
 | `--tie-reverse` | 0 | `False` | — | Reverse arbitrary tie conventions (developer). |
 | `--tie-keep` | + | `()` | — | Keep these tie conventions (developer). |
 | `--tie-census` | 1 | `—` | — | Record tie diagnostics (developer). |
@@ -223,7 +223,7 @@ Phase, map and export one contig.
 | `--contig-lanes` | 1 | `—` | — | Concurrent contig lanes ([execution] contig_lanes). |
 | `--scratch` | 1 | `—` | — | Mapped scratch and kernel cache base ([execution] scratch). |
 | `--reuse-records` | + | `—` | — | Explicit override ([execution] reuse_records): accept this run folder's existing records of these stages, or of all stages, whatever code wrote them (after an edit judged not to change results); stays in force for the run folder until --reuse-records none. |
-| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | What the estimated recombination rates may change ([genetic_map] rate_estimate): veto (default) lets the painting estimate only withhold pedigree calls, ignore keeps the configured map everywhere, adopt uses the estimates where confident. |
+| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | With veto (default) and ignore, keep the configured map. With adopt, allow relatedness to update the fallback rate. The painting estimate is diagnostic. Every mode uses the same pedigree rule. |
 | `--tie-reverse` | 0 | `False` | — | Reverse arbitrary tie conventions (developer). |
 | `--tie-keep` | + | `()` | — | Keep these tie conventions (developer). |
 | `--tie-census` | 1 | `—` | — | Record tie diagnostics (developer). |
@@ -251,7 +251,7 @@ Publish tables from available records.
 | `--contig-lanes` | 1 | `—` | — | Concurrent contig lanes ([execution] contig_lanes). |
 | `--scratch` | 1 | `—` | — | Mapped scratch and kernel cache base ([execution] scratch). |
 | `--reuse-records` | + | `—` | — | Explicit override ([execution] reuse_records): accept this run folder's existing records of these stages, or of all stages, whatever code wrote them (after an edit judged not to change results); stays in force for the run folder until --reuse-records none. |
-| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | What the estimated recombination rates may change ([genetic_map] rate_estimate): veto (default) lets the painting estimate only withhold pedigree calls, ignore keeps the configured map everywhere, adopt uses the estimates where confident. |
+| `--rate-estimate` | 1 | `—` | veto, ignore, adopt | With veto (default) and ignore, keep the configured map. With adopt, allow relatedness to update the fallback rate. The painting estimate is diagnostic. Every mode uses the same pedigree rule. |
 | `--tie-reverse` | 0 | `False` | — | Reverse arbitrary tie conventions (developer). |
 | `--tie-keep` | + | `()` | — | Keep these tie conventions (developer). |
 | `--tie-census` | 1 | `—` | — | Record tie diagnostics (developer). |

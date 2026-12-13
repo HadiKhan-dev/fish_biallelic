@@ -339,3 +339,29 @@ def resampling_of(bootstrap, loco=None):
     from haplotype_reconstruction.contracts.pedigree import Resampling
 
     return Resampling(bootstrap, bootstrap if loco is None else loco, np.ones((1, 1)), 1)
+
+
+def published_budget(morgans=0.8, reverse=False, second=()):
+    """All assertion types. The individual edge goes to phase even when the count is undetermined."""
+    from haplotype_reconstruction.contracts.pedigree import ChromosomeSummaryView
+    from haplotype_reconstruction.science.pedigree import budget, budget_release
+    from haplotype_reconstruction.science.pedigree.regimes import MaterialAxis
+
+    ids = ("a", "b", "x", "y", "z")
+    kinds = np.array([1, -1, 0, 2, 3], dtype=np.int32)
+    parents = np.array([[-1, -1], [-1, -1], [0, 1], [0, -1], [1, -1]], dtype=np.int32)
+    risk = np.ones((5, 4))
+    called = np.flatnonzero(kinds >= 0)
+    risk[called, kinds[called]] = budget.RELEASE_ERROR / 4
+    from types import SimpleNamespace
+
+    second_set = np.zeros((5, 5), dtype=np.bool_)
+    second_set[4, list(second)] = True
+    set_risk = np.ones(5)
+    if second:
+        set_risk[4] = budget.RELEASE_ERROR / 2
+    claims = SimpleNamespace(kind=kinds, edges=parents, risks=risk, second_set=second_set, set_risk=set_risk)
+    summary = (ChromosomeSummaryView("one", 1, 1, 6, None, morgans),)
+    axis = MaterialAxis(("one",), (0.0,), (morgans,), morgans, round(morgans))
+    params = replace(fast_parameters(), reverse_conventions=reverse)
+    return budget_release.assemble(ids, summary, axis, None, params, claims, np.array([[12, 15, 13, 10, 11]]))

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
-from haplotype_reconstruction.contracts.pedigree import PedigreeCalls
+from haplotype_reconstruction.contracts.pedigree import ParentEdges, PedigreeCalls
 from haplotype_reconstruction.contracts.recombination import Recombination, RecombinationSummary
 from haplotype_reconstruction.evaluation.evaluate import map_counts, pedigree_counts, phase_scores
 from haplotype_reconstruction.evaluation.identity import identity_counts
@@ -15,6 +15,7 @@ from haplotype_reconstruction.evaluation.parameters import IDENTITY_WINDOW_MARKE
 from haplotype_reconstruction.science.recombination.map import aggregate_map
 from haplotype_reconstruction.simulation.pedigree import PedigreeTable
 from haplotype_reconstruction.simulation.structure import DELETION, StructureTruth
+from tests.methods.pedigree_pd._builders import published_budget
 
 
 @pytest.mark.method_unit("ou35")
@@ -79,11 +80,64 @@ def test_pedigree_metrics_match_names_ignore_slot_order_and_keep_unresolved_dist
         np.array([[-1, -1], [2, -1], [-1, -1], [-1, -1], [2, 3]]),
         ("unresolved", "single", "zero", "zero", "two"),
     )
-    assert pedigree_counts(order, calls, truth, names) == dict(
+    edges = ParentEdges(
+        order, np.array([2, 2, 3]), np.array([1, 4, 4]), np.array([0, 0, 1]),
+        np.array([0, 1, 0, 0, 2]), np.array([2, 1, 0, 0, 2]),
+    )
+    assert pedigree_counts(order, calls, truth, names, edges=edges) == dict(
+        issued_configurations=dict(zero_observed_parents=2, one_observed_parent=1, two_observed_parents=1),
+        exact_by_state=dict(zero_observed_parents=2, one_observed_parent=0, two_observed_parents=1),
+        second_set_answers=0, correct_set_counts=0, correct_set_anchors=0, set_complement_trials=0,
+        correct_set_answers=0, set_candidates=0,
+        partial_answers=0, correct_partial_answers=0, unresolved=1,
         exact_configurations=3, correct_parent_states=4,
         expected_states=dict(zero_observed_parents=3, one_observed_parent=1, two_observed_parents=1),
         true_edges=3, correct_edges=2, extra_edges=1, missing_edges=1,
     )
+
+
+@pytest.mark.method_unit("ou37")
+def test_truth_counts_score_partial_edges_without_claiming_an_exact_count():
+    product = published_budget()
+    ids = product.sample_ids
+    truth = PedigreeTable(ids, (1, 1, 2, 2, 2), ("out", "out", "a", "a", "a"), ("out", "out", "b", "out", "b"))
+    scores = pedigree_counts(ids, product.calls, truth, ids, edges=product.edges)
+    assert scores["exact_configurations"] == 3
+    assert scores["correct_parent_states"] == 3
+    assert scores["partial_answers"] == scores["correct_partial_answers"] == 1
+    assert scores["unresolved"] == 1
+    assert scores["correct_edges"] == 4 and scores["missing_edges"] == 1 and scores["extra_edges"] == 0
+    assert scores["exact_by_state"] == dict.fromkeys(scores["expected_states"], 1)
+
+
+@pytest.mark.method_unit("ou37")
+@pytest.mark.parametrize(
+    "pair, present, anchor, joint",
+    [
+        (("a", "b"), 1, 1, 1),
+        (("b", "x"), 1, 1, 1),
+        (("b", "y"), 1, 1, 0),
+        (("x", "a"), 1, 0, 0),
+        (("b", "out"), 0, 1, 0),
+        (("out", "out"), 0, 0, 0),
+    ],
+)
+def test_second_parent_set_never_gets_exact_or_unreleased_edge_credit(pair, present, anchor, joint):
+    result = published_budget(second=(0, 2))
+    ids = result.sample_ids
+    truth = PedigreeTable(ids, (1, 1, 2, 2, 2), ("out", "out", "a", "a", pair[0]), ("out", "out", "b", "out", pair[1]))
+    scores = pedigree_counts(
+        ids, result.calls, truth, ids, edges=result.edges, second_parent_sets=result.second_parent_sets
+    )
+    assert scores["second_set_answers"] == 1 and scores["set_candidates"] == 2
+    assert scores["correct_set_counts"] == present
+    assert scores["correct_set_anchors"] == anchor
+    assert scores["set_complement_trials"] == (present and anchor)
+    assert scores["correct_set_answers"] == joint
+    assert scores["correct_parent_states"] == 3 + present
+    assert scores["exact_configurations"] == 3 and sum(scores["issued_configurations"].values()) == 3
+    assert scores["partial_answers"] == 0 and scores["unresolved"] == 1
+    assert scores["correct_edges"] == 3 + anchor and scores["extra_edges"] == 1 - anchor
 
 
 @pytest.mark.method_unit("ou38")

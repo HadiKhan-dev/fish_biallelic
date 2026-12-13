@@ -1,8 +1,7 @@
-"""Publish the run's painting-based fallback-rate estimate (record ``pedigree/map_scale``) for the pedigree material rule.
+"""Publish the painting-based fallback-rate estimate (record ``pedigree/map_scale``) as a diagnostic.
 
-A genome-wide pair test and fit with per-contig read-frame tasks: after every included contig's painting and the relatedness families (the
-pedigree node's own prerequisites), before the screen barrier, which reads the record to choose the material regime
-(science.pedigree.regimes.material_choice). Each task reads one painting and keeps only the relevant
+The fallback-rate fit reads every included contig's painting and the relatedness families. It never
+selects the pedigree release rule. Each task reads one painting and keeps only the relevant
 samples (members and sequenced slots of the families of >= 2). The frames read the painting's emissions at the path
 strength: without read state, a component's packed emission cache when it is at that strength, else recomputed from
 the contig's evidence for those samples (science.pedigree.map_scale_reads.ScalarFrames); with the read state, the
@@ -147,7 +146,7 @@ def contig_cause(store: CheckpointStore, manifest: Mapping[str, Any], contig: st
 def load(store: CheckpointStore, identity: str) -> MapScaleEstimate:
     value = load_product(store.run, KEY, identity, MapScaleAdapter())
     if value is None:
-        raise InputError("the pedigree material rule requires the published map-scale estimate")
+        raise InputError("the pedigree report requires the published map-scale diagnostic")
     return value
 
 

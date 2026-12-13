@@ -1,6 +1,7 @@
 include README.md CHANGELOG.md LICENSE CITATION.cff requirements-tested.txt
 include pyproject.toml MANIFEST.in
 recursive-include haplotype_reconstruction *.py *.toml
+recursive-include haplotype_reconstruction/science/pedigree/budget *.csv *.npz
 graft docs
 include tools/check_docs.py tools/generate_kernel_table.py
 prune tests

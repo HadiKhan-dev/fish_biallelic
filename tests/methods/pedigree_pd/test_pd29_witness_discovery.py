@@ -3,8 +3,8 @@
 Tests pair screening, trio verification, median trio consistency filtering, false relatedness
 singleton rejection vs true relatedness singleton retention, double-grandparent withholding by
 PD29 once witnesses are discovered, half-sib/grandparent/parent/unrelated rejection, singleton
-no-op, 0/1 REF/ALT swap invariance, parent slot-order digest invariance, determinism, cached
-RelationshipChance reuse, and stages.pedigree.decision._release orchestration.
+no-op, 0/1 REF/ALT swap invariance, parent slot-order digest invariance, determinism, and cached
+RelationshipChance reuse.
 """
 
 from __future__ import annotations
@@ -25,7 +25,6 @@ from haplotype_reconstruction.contracts.pedigree import (
     SourceLaws,
 )
 from haplotype_reconstruction.core.errors import InputError
-from haplotype_reconstruction.engine.graph import ResourceRequest, Task, TaskKey, run_graph
 from haplotype_reconstruction.science.pedigree import (
     family_transmission,
     guard,
@@ -238,42 +237,6 @@ def _available_threads(limit: int) -> int:
     import numba
 
     return max(1, min(int(limit), int(numba.config.NUMBA_NUM_THREADS)))
-
-
-def _run_release_graph(stage_decision, inputs, params, decided, req, rel_ev, *, cores: int = 2):
-    """Execute stages.pedigree.decision._release through the real graph scheduler and collect visited TaskKeys."""
-    from haplotype_reconstruction.core.kernels import declarations
-
-    cores = _available_threads(cores)
-    visited: list[TaskKey] = []
-    root = Task(
-        TaskKey("pedigree", "release_test"),
-        stage_decision._release,
-        args=(inputs, params, decided, req, rel_ev),
-        kwargs=dict(veto_only=True),
-        affinity=stage_decision._AFFINITY,
-        resources=ResourceRequest(max_cores=cores),
-        thread_argument="workers",
-    )
-    preload = tuple(
-        sorted(
-            {
-                "haplotype_reconstruction.stages.pedigree.decision",
-                *(entry.module for entry in declarations() if entry.cache),
-            }
-        )
-    )
-    results = run_graph(
-        [root],
-        cores=cores,
-        in_process=True,
-        preload=preload,
-        on_task=lambda task, _reply: visited.append(task.key),
-    )
-    return results[root.key], visited
-
-
-# --------------------------------------------------------------------------- 1. pair screen boundaries
 
 
 def test_pair_screen_uses_only_release_log_odds_and_map_fs_over_d2():
@@ -828,134 +791,3 @@ def test_relationship_score_schedules_reuses_chances_identically():
     other_params = replace(params, relationship=replace(params.relationship, reference_triples=50))
     recomputed = stage_rel.run(prepared[0], other_params, req_extra, 0, chances=ev_base.components)
     assert len(recomputed.components[0].reference_triples) == 50
-
-
-# --------------------------------------------------------------------------- 10. stage orchestration (_release)
-
-
-@pytest.fixture(scope="module")
-def stage_release_fixture(synthetic_cohort):
-    from haplotype_reconstruction.stages.pedigree import decision as stage_decision
-
-    sample_ids, contigs, prepared = synthetic_cohort
-    base = builders.fast_parameters()
-    params = replace(base, order=replace(base.order, full_sweeps=500))
-    scores = builders.pedigree_scores(
-        parents={8: (0,), 12: (5, 6)},
-        n=len(sample_ids),
-        units=14,
-        sample_ids=sample_ids,
-        parameters=params,
-        panel=np.array([[12, 5, 6]], dtype=np.int64),
-    )
-    scores = replace(scores, real_contigs=contigs)
-    decided = builders.decide(scores, params)
-    observed = np.full((len(contigs), len(sample_ids)), 100, dtype=np.int64)
-    dummy_identities = stage_decision.PedigreeDependencies(
-        eligibility="e",
-        panel="p",
-        relatedness_families="r",
-        prepared=tuple((c, f"prep-{c}") for c in contigs),
-        floored_scores=tuple((c, f"score-{c}") for c in contigs),
-    )
-    return stage_decision, sample_ids, contigs, prepared, params, scores, decided, observed, dummy_identities
-
-
-def test_decision_stage_release_fast_path_skips_discovery(stage_release_fixture):
-    """stages.pedigree.decision._release skips witness_pairs / witness_trios when relatedness already supplies >=2 witnesses."""
-    stage_decision, sample_ids, contigs, prepared, params, scores, decided, observed, dummy_identities = stage_release_fixture
-    rel_full = builders.family_relatedness(sample_ids, {8: 0, 9: 0, 10: 0, 11: 0, 12: 1, 13: 1, 14: 1, 15: 1})
-    req_full = ped_run.exclusion_request(decided, contigs, rel_full, params, [2.0] * len(contigs))
-    rel_ev_full = _score_relationship(prepared, req_full.relationship, params)
-    inputs_full = stage_decision.DecisionStageInputs(
-        scores, contigs, prepared, rel_full, observed, {}, dummy_identities, {}
-    )
-    veto_full, keys_full = _run_release_graph(
-        stage_decision, inputs_full, params, decided, req_full, rel_ev_full, cores=4
-    )
-    assert not any(k.unit in ("witness_pairs", "witness_trios") for k in keys_full)
-    assert veto_full.parents[8].tolist() == [-1, -1]
-    assert set(veto_full.parents[12].tolist()) == {5, 6}
-
-
-def test_decision_stage_release_discovery_path_withholds_double_grandparent(stage_release_fixture):
-    """stages.pedigree.decision._release expands witness_pairs -> witness_trios -> family_transmission when <2 witnesses
-    and withholds the zero-IBD0 double-grandparent edge while keeping true parents."""
-    stage_decision, sample_ids, contigs, prepared, params, scores, decided, observed, dummy_identities = stage_release_fixture
-    rel_frag = builders.family_relatedness(sample_ids, {})
-    req_frag = ped_run.exclusion_request(decided, contigs, rel_frag, params, [2.0] * len(contigs))
-    rel_ev_frag = _score_relationship(prepared, req_frag.relationship, params)
-    inputs_frag = stage_decision.DecisionStageInputs(
-        scores, contigs, prepared, rel_frag, observed, {}, dummy_identities, {}
-    )
-    veto_frag, keys_frag = _run_release_graph(
-        stage_decision, inputs_frag, params, decided, req_frag, rel_ev_frag, cores=4
-    )
-    assert any(k.unit == "witness_pairs" for k in keys_frag)
-    assert any(k.unit == "witness_trios" for k in keys_frag)
-    assert any(k.unit == "family_transmission" for k in keys_frag)
-    assert veto_frag.parents[8].tolist() == [-1, -1]
-    assert set(veto_frag.parents[12].tolist()) == {5, 6}
-
-
-def test_decision_stage_both_maps_veto_and_applied_share_graph_without_collision(stage_release_fixture):
-    """Running a both-maps veto chain (_veto_call, round='veto') followed by the applied chain (round='')
-    inside ONE run_graph with fragmented relatedness runs witness discovery twice with zero TaskKey,
-    RecordKey, or ResidentRef collisions."""
-    from haplotype_reconstruction.core.kernels import declarations
-    from haplotype_reconstruction.stages.framework import ResultRef
-
-    stage_decision, sample_ids, contigs, prepared, params, scores, decided, observed, dummy_identities = stage_release_fixture
-    rel_frag = builders.family_relatedness(sample_ids, {})
-    req_frag = ped_run.exclusion_request(decided, contigs, rel_frag, params, [2.0] * len(contigs))
-    rel_ev_frag = _score_relationship(prepared, req_frag.relationship, params)
-    inputs_frag = stage_decision.DecisionStageInputs(
-        scores, contigs, prepared, rel_frag, observed, {}, dummy_identities, {}
-    )
-    cores = _available_threads(4)
-    veto_task = Task(
-        TaskKey("pedigree", "decision.veto"),
-        stage_decision._veto_call,
-        args=(stage_decision._release, inputs_frag, params, decided, req_frag, rel_ev_frag),
-        kwargs=dict(veto_only=True),
-        affinity=stage_decision._AFFINITY,
-        resources=ResourceRequest(max_cores=cores),
-        thread_argument="workers",
-    )
-    applied_task = Task(
-        TaskKey("pedigree", "decision.applied"),
-        stage_decision._release,
-        args=(inputs_frag, params, decided, req_frag, rel_ev_frag),
-        kwargs=dict(veto=ResultRef(veto_task.key)),
-        depends_on=(veto_task.key,),
-        affinity=stage_decision._AFFINITY,
-        resources=ResourceRequest(max_cores=cores),
-        thread_argument="workers",
-    )
-    preload = tuple(
-        sorted(
-            {
-                "haplotype_reconstruction.stages.pedigree.decision",
-                *(entry.module for entry in declarations() if entry.cache),
-            }
-        )
-    )
-    visited: list[TaskKey] = []
-    results = run_graph(
-        [veto_task, applied_task],
-        cores=cores,
-        in_process=True,
-        preload=preload,
-        on_task=lambda task, _reply: visited.append(task.key),
-    )
-    veto_out = results[veto_task.key]
-    applied_ped = results[applied_task.key]
-    # Both rounds executed witness_pairs and witness_trios under distinct rounds without collision.
-    assert any(k.unit == "witness_pairs" and "veto" in k.round for k in visited)
-    assert any(k.unit == "witness_trios" and "veto" in k.round for k in visited)
-    assert any(k.unit == "witness_pairs" and k.round == "" for k in visited)
-    assert any(k.unit == "witness_trios" and k.round == "" for k in visited)
-    assert veto_out.parents[8].tolist() == [-1, -1]
-    assert set(veto_out.parents[12].tolist()) == {5, 6}
-    assert applied_ped.calls.parents[8].tolist() == [-1, -1]
-    assert set(applied_ped.calls.parents[12].tolist()) == {5, 6}

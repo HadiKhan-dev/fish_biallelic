@@ -41,6 +41,11 @@ Snakemake example.
 - Generated [settings](docs/reference/settings.md), [parameters](docs/reference/parameters.md)
   and [commands](docs/reference/commands.md).
 
+The [pedigree reports](docs/user/outputs.md#pedigree-tables-and-json) distinguish a
+confirmed absence from an unresolved count. When only one of two sampled parents
+can be named, `pedigree/second_parent_sets.csv` can give the alternatives for the
+other parent. Only named links enter family phase.
+
 Pairwise founder sharing (`painting/pair_sharing.csv`) is **off by default**; enable it with
 `[painting] pair_sharing = true`. Its tables have one row per sample pair.
 Standalone export reads verified released products and has no `--vcf` option.

@@ -1,0 +1,255 @@
+"""Map one calibrated assertion per sample to exact calls, marginal edges and their report rows.
+
+A pair, zero or singleton resolves a configuration. A calibrated second-parent set resolves the count
+while leaving the second identity uncertain. A supported individual
+parent with no absence claim reaches family phase with bounds 1 to 2. Names and
+the number of observed markers only determine the order of an already selected pair.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from ...contracts import pedigree as records
+from ...core.errors import InputError
+from ..shared.parameters import RELEASE_ERROR
+from .api import released_order
+from .junctions import local_classes
+
+# Model columns, followed by abstention (-1).
+_ASSERTIONS = ("pair", "zero", "single", "partial", "unresolved")
+_STATES = (records.M2, records.M0, records.M1, records.UNRESOLVED, records.UNRESOLVED)
+
+
+def class_data(prepared):
+    """Local IBS class and whole-path labels by component. Unknown paint remains missing."""
+    pieces = []
+    for component in prepared.components:
+        raw = component.state_classes
+        end = np.cumsum(component.bin_sizes, dtype=np.int64)
+        if not len(end):
+            continue
+        mapping = local_classes(component.named_alleles, end - component.bin_sizes, end)
+        if mapping.shape[1]:
+            pooled = np.where(raw >= 0, mapping[np.arange(len(end))[None, :, None], np.maximum(raw, 0)], -1).astype(
+                np.int16
+            )
+        else:
+            pooled = np.full(raw.shape, -1, np.int16)
+        pieces.append((pooled, raw.copy()))
+    return pieces
+
+
+def collect(prepared, n):
+    """Lay out component chunks on the bound sample axis. Every component restarts its paths."""
+    flat = [piece for contig in prepared for piece in contig]
+    if not flat:
+        empty = np.empty((n, 0, 2), np.int16)
+        return empty, empty, np.empty(0, np.int64), 0
+    if any(p.shape[0] != n for p, _ in flat):
+        raise InputError("prepared label sample axis differs from the pedigree")
+    return (
+        np.concatenate([p for p, _ in flat], axis=1),
+        np.concatenate([r for _, r in flat], axis=1),
+        np.array([p.shape[1] for p, _ in flat], dtype=np.int64),
+        sum(bool(v) for v in prepared),
+    )
+
+
+def _calls(ids, observed_counts, claims, reverse):
+    if len(ids) != len(claims.kind):
+        raise InputError("pedigree assertions and sample axis disagree")
+    if claims.second_set.shape != (len(ids), len(ids)) or claims.set_risk.shape != (len(ids),):
+        raise InputError("second-parent set axes differ from the pedigree")
+    has_set = np.any(claims.second_set, axis=1)
+    if np.any(has_set & (claims.kind != 3)):
+        raise InputError("a second-parent set must accompany one individually supported parent")
+    state = np.asarray(_STATES, dtype=np.int8)[claims.kind]
+    parents = np.asarray(claims.edges, dtype=np.int64)
+    order = released_order(observed_counts, ids, [parents], reverse=reverse)
+    parents, _, bases = order.orient(parents)
+    status = tuple("unresolved" if s < 0 else f"released_{records.STATE_NAMES[s]}" for s in state)
+    exact = np.where(state[:, None] >= 0, parents, records.NO_PARENT)
+    calls = records.PedigreeCalls(state, exact, status)
+    children, slots = np.nonzero(parents >= 0)
+    edges = records.ParentEdges(
+        ids,
+        parents[children, slots],
+        children.astype(np.int64),
+        slots.astype(np.int64),
+        np.where(has_set, 2, np.sum(parents >= 0, axis=1, dtype=np.int64)),
+        np.where(state < 0, 2, state).astype(np.int64),
+    )
+    return calls, edges, parents, bases
+
+
+def _views(summary, claims, calls, edges, parents, bases, searched):
+    relationships, partial, candidates, states, search, assessments = [], [], [], [], [], []
+    second_sets = []
+    nan = float("nan")
+    eligible = len(calls.state) - 1
+    scored = eligible if searched else 0
+    for i, kind in enumerate(claims.kind):
+        exact_state = int(calls.state[i])
+        exact = exact_state >= 0
+        a, b = map(int, parents[i])
+        lo, hi = int(edges.observed_parent_minimum[i]), int(edges.observed_parent_maximum[i])
+        resolved_count = lo == hi
+        state = lo if resolved_count else records.UNRESOLVED
+        count = float(state) if resolved_count else nan
+        members = tuple(map(int, np.flatnonzero(claims.second_set[i]))) if kind == 3 else ()
+        assertion = "second_set" if members else _ASSERTIONS[kind]
+        set_risk = float(claims.set_risk[i]) if members else None
+        selected_risk = float(claims.risks[i, kind]) if kind >= 0 else None
+        status = "supported_parent_count_unresolved" if kind == 3 else calls.status[i]
+        if members:
+            status = "supported_second_parent_set"
+            selected_risk = set_risk
+            second_sets.append(records.SecondParentSet(i, a, members, set_risk))
+        evidence = "calibrated_" + assertion if kind >= 0 else "withheld"
+        basis = "prepared_paintings"
+        relationships.append(
+            records.RelationshipView(
+                i,
+                *map(int, calls.parents[i]),
+                exact_state,
+                count if exact else nan,
+                calls.status[i],
+                evidence if exact else "withheld",
+                bases[i] if exact else "none",
+                relationship_basis=basis,
+            )
+        )
+        partial.append(
+            records.PartialRelationshipView(
+                i,
+                a,
+                b,
+                state,
+                count,
+                status,
+                a >= 0,
+                b >= 0,
+                exact,
+                lo,
+                hi,
+                evidence,
+                bases[i],
+                relationship_basis=basis,
+            )
+        )
+        named = tuple(parent for parent in (a, b) if parent >= 0)
+        configurations = (named,) if exact else tuple((a, member) for member in members)
+        candidates.append(
+            records.CandidateView(
+                i,
+                state,
+                count,
+                a,
+                b,
+                named[:1],
+                members or named[1:],
+                configurations,
+                exact,
+                status,
+                a >= 0,
+                b >= 0,
+                lo,
+                hi,
+                resolved_count,
+                evidence,
+                bases[i],
+            )
+        )
+        states.append(
+            records.ParentStateView(
+                i,
+                state,
+                records.UNRESOLVED,
+                count,
+                nan,
+                status,
+                False,
+                False,
+                False,
+                False,
+                nan,
+                resolved_count,
+                resolved_count,
+                evidence,
+            )
+        )
+        search.append(
+            records.SearchDiagnosticView(
+                i, eligible, scored * (scored - 1) // 2, scored, -1, nan, eligible - scored, -1, nan, nan, False
+            )
+        )
+        assessments.append(
+            records.BudgetAssessment(
+                i, assertion, RELEASE_ERROR, selected_risk, *map(float, claims.risks[i]), len(members), set_risk
+            )
+        )
+    empty = records.ExclusionEvidenceView(
+        np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0), np.empty(0, np.int64)
+    )
+    return records.PedigreeViews(
+        tuple(relationships),
+        tuple(partial),
+        tuple(relationships),
+        tuple(candidates),
+        tuple(states),
+        (),
+        (),
+        (),
+        tuple(search),
+        empty,
+        (),
+        (),
+        tuple(summary),
+        None,
+        None,
+        regime="budget",
+        budget_assessment=tuple(assessments),
+        second_parent_sets=tuple(second_sets),
+    )
+
+
+def assemble(ids, summary, axis, map_scale, parameters, claims, observed_counts):
+    """Assemble the released graph. Map length is reported, never passed to the predictor."""
+    calls, edges, parents, bases = _calls(ids, observed_counts, claims, parameters.reverse_conventions)
+    informative = tuple(row.contig for row in summary if row.omitted_reason is None)
+    searched = bool(informative) and len(ids) >= 4
+    views = _views(summary, claims, calls, edges, parents, bases, searched)
+    reach = records.MaterialReach(
+        axis.morgans,
+        axis.units,
+        "budget",
+        searched,
+        parameters.material.unit_morgans,
+        None,
+        None,
+        f"Pedigree release uses estimated error ≤ {RELEASE_ERROR:g} per statement. "
+        f"Informative length {axis.morgans:.3g} M is descriptive.",
+    )
+    return records.Pedigree(
+        ids,
+        tuple(row.contig for row in summary),
+        informative,
+        {row.contig: row.omitted_reason for row in summary if row.omitted_reason is not None},
+        calls,
+        edges,
+        calls,
+        reach,
+        records.ParentEligibility.unrestricted(ids).summary(),
+        None,
+        None,
+        None,
+        views=views,
+        birth_order=None,
+        guard_summary=None,
+        exclusion=records.ExclusionSummary("not_applied", RELEASE_ERROR, 0, False, 0, 0, "not_assessed", 0),
+        retained=None,
+        reports_complete=True,
+        regime="budget",
+        map_scale=map_scale,
+    )

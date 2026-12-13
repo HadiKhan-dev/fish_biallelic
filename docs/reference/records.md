@@ -1815,8 +1815,8 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `regime` | `str` | report | () | 1 | str | True | `required` |
 | `assessable` | `bool` | report | () | 1 | bool | True | `required` |
 | `unit_morgans` | `float` | report | () | Morgans | float | True | `required` |
-| `assessable_morgans` | `float` | report | () | Morgans | float | True | `required` |
-| `standard_morgans` | `float` | report | () | Morgans | float | True | `required` |
+| `assessable_morgans` | `float &#124; None` | report | () | Morgans | float &#124; None | True | `required` |
+| `standard_morgans` | `float &#124; None` | report | () | Morgans | float &#124; None | True | `required` |
 | `statement` | `str` | report | () | 1 | str | True | `required` |
 
 ## pedigree.Alternatives
@@ -2234,7 +2234,7 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `material` | `MaterialChoice &#124; None` | report | () | 1 | MaterialChoice &#124; None | True | `None` |
 | `map_scale` | `MapScaleEstimate &#124; None` | report | () | 1 | MapScaleEstimate &#124; None | True | `None` |
 | `label_allowances` | `LabelAllowances &#124; None` | report | () | 1 | LabelAllowances &#124; None | True | `None` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `13` |
+| `schema` | `int` | diagnostic | () | 1 | int | True | `15` |
 
 ## pedigree.PedigreeResult
 
@@ -2674,6 +2674,34 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `bins` | `int` | report | () | 1 | int | True | `required` |
 | `informative_markers` | `int` | report | () | 1 | int | True | `required` |
 
+## pedigree.SecondParentSet
+
+Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
+
+| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
+|---|---|---|---|---|---|---|---|
+| `sample` | `int` | call | () | 1 | int | True | `required` |
+| `anchor` | `int` | call | () | 1 | int | True | `required` |
+| `candidates` | `tuple[int, ...]` | call | () | 1 | tuple[int, ...] | True | `required` |
+| `set_risk` | `float` | call | () | 1 | float64 | True | `required` |
+
+## pedigree.BudgetAssessment
+
+Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
+
+| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
+|---|---|---|---|---|---|---|---|
+| `sample` | `int` | report | () | 1 | int | True | `required` |
+| `assertion` | `str` | report | () | 1 | str | True | `required` |
+| `release_error_budget` | `float` | report | () | 1 | float64 | True | `required` |
+| `estimated_error` | `float &#124; None` | report | () | 1 | float &#124; None | True | `required` |
+| `pair_risk` | `float` | report | () | 1 | float64 | True | `required` |
+| `zero_risk` | `float` | report | () | 1 | float64 | True | `required` |
+| `single_risk` | `float` | report | () | 1 | float64 | True | `required` |
+| `partial_risk` | `float` | report | () | 1 | float64 | True | `required` |
+| `set_size` | `int` | report | () | 1 | int | True | `required` |
+| `set_risk` | `float &#124; None` | report | () | 1 | float &#124; None | True | `required` |
+
 ## pedigree.PedigreeViews
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
@@ -2697,6 +2725,8 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `sibling_guard` | `GuardView &#124; None` | report | () | 1 | GuardView &#124; None | True | `required` |
 | `exclusion_intervals` | `bool` | report | () | 1 | bool | True | `False` |
 | `regime` | `str` | report | () | 1 | str | True | `'standard'` |
+| `second_parent_sets` | `tuple[SecondParentSet, ...]` | call | () | 1 | tuple[SecondParentSet, ...] | True | `()` |
+| `budget_assessment` | `tuple[BudgetAssessment, ...]` | report | () | 1 | tuple[BudgetAssessment, ...] | True | `()` |
 | `block_summary` | `tuple[BlockSummaryView, ...]` | report | () | 1 | tuple[BlockSummaryView, ...] | True | `()` |
 
 ## pedigree.GuardViewRow

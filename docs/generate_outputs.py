@@ -104,9 +104,8 @@ def render() -> str:
         "",
     ]
     out += [
-        "Pedigree tables in the low-material and not-assessable regimes append `regime`. "
-        "Both assessable regimes report leave-one-unit-out (`lobo`) support and `informative_unit_count`. "
-        "The block table lists the pieces of material units and is empty in the not-assessable regime.",
+        "Budgeted pedigree tables append `regime`. The assessment table identifies the selected statement "
+        "and its estimated error. The edge table includes supported parents with unresolved total count.",
         "",
     ]
     for path, constant, names, meanings in columns():

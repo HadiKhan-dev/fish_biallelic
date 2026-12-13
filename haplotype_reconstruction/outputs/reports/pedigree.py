@@ -23,6 +23,11 @@ __all__ = ["render", "write_pedigree", "COLUMNS"]
 
 # Fixed published table schemas; report construction never reads expected data.
 COLUMNS = {
+    "budget_assessment": [
+        "Sample", "Assertion", "ReleaseErrorBudget", "EstimatedError",
+        "PairRisk", "ZeroRisk", "SingleRisk", "PartialRisk", "SetSize", "SetRisk",
+    ],
+    "second_parent_sets": ["Sample", "Anchor", "Candidate", "SetSize", "SetRisk"],
     "relationships": [
         "Sample",
         "Parent1",
@@ -409,12 +414,21 @@ def render(
     """Render numeric rows and text only; never choose or recompute a scientific value."""
     result = {}
     for table, fixed_columns in COLUMNS.items():
+        if table in ("budget_assessment", "second_parent_sets") and not product.budget_assessment:
+            continue
         if table == "block_summary" and product.regime == "standard" and not product.block_summary:
             continue  # supplied unit scores without pieces (every stacked run lists its pieces)
         values = getattr(product, table)
         columns = list(fixed_columns)
         if table in EMPTY_COLUMNS and not values:
             result[table] = pd.DataFrame(columns=list(EMPTY_COLUMNS[table]))
+            continue
+        if table == "second_parent_sets":
+            # The same joint risk repeats on each member row. Each candidate is an alternative to the others.
+            result[table] = pd.DataFrame(
+                [(names[g.sample], names[g.anchor], names[j], len(g.candidates), g.set_risk)
+                 for g in values for j in g.candidates], columns=columns
+            )
             continue
         if table == "relative_contrasts":
             if values is None:
@@ -601,6 +615,23 @@ def write_pedigree(
             directory / "summary.json",
             dict(
                 regime=product.regime,
+                **({"release": {
+                    "error_budget": product.views.budget_assessment[0].release_error_budget,
+                    "second_parent_sets": len(product.second_parent_sets),
+                    "interpretation": (
+                        "Model estimate of the error for the released statement. Calibration depends on the simulated "
+                        "crosses and observations. A partial statement names one parent with total count 1 to 2. "
+                        "The set score can only be discounted by sensitivity to hidden relatives. A named child can "
+                        "soften the penalty without any independence assumption. The empirical curve yields an error "
+                        "allowance, not an individual posterior. A second_set statement confirms two observed parents. "
+                        "Only the anchor is individually "
+                        "identified. The other belongs to the reported set. Its risk covers the whole statement. "
+                        "An unresolved statement makes no claim. Length and map diagnostics do not decide release. "
+                        "Risk columns are model allowances, including one for unavailable candidates. They are "
+                        "not normalized probabilities. Competing kinship paths can increase risk or withdraw a "
+                        "dependent answer whose supporting edge lost its direction. A small risk alone is insufficient."
+                    ),
+                }} if product.views.budget_assessment else {}),
                 informative_contigs=list(product.informative_contigs),
                 omitted=dict(product.omitted),
                 reach=record_mapping(product.reach),
@@ -620,6 +651,34 @@ def write_pedigree(
 
 
 # Published report column schemas.
+SECOND_PARENT_SETS_COLUMNS = ("Sample", "Anchor", "Candidate", "SetSize", "SetRisk")
+"""One row per candidate in a calibrated second-parent set, in canonical sample order within each set.
+
+    Sample: sample receiving the joint answer (text).
+    Anchor: individually supported observed parent (text).
+    Candidate: possible other observed parent, one of the mutually exclusive alternatives (text).
+    SetSize: total number of alternatives for this sample (count).
+    SetRisk: model allowance on the entire assertion, the same on every member row (fraction).
+"""
+
+BUDGET_ASSESSMENT_COLUMNS = (
+    "Sample", "Assertion", "ReleaseErrorBudget", "EstimatedError",
+    "PairRisk", "ZeroRisk", "SingleRisk", "PartialRisk", "SetSize", "SetRisk",
+)
+"""Columns in published order.
+
+    Sample: sample identifier (text).
+    Assertion: pair, zero, single, partial, second_set or unresolved (text).
+    ReleaseErrorBudget: maximum allowed model estimate for an issued statement (fraction).
+    EstimatedError: model estimate for the issued statement, blank for unresolved (fraction).
+    PairRisk: model allowance for the two-parent statement, one for unavailable (fraction).
+    ZeroRisk: model allowance for the absence statement, one for unavailable (fraction).
+    SingleRisk: model allowance for one named parent with no second observed parent, one for unavailable (fraction).
+    PartialRisk: model allowance for a supported individual without an exact count, one for unavailable (fraction).
+    SetSize: number of alternatives for the second parent in a second_set answer and zero otherwise (count).
+    SetRisk: error allowance on the joint second_set answer, empty otherwise (fraction).
+"""
+
 # Row-dict tables use a headerless empty constructor; these constants do not
 # impose columns on those tables. Scientific values remain upstream contract fields.
 RELATIONSHIPS_COLUMNS = (
@@ -636,13 +695,13 @@ RELATIONSHIPS_COLUMNS = (
 """Columns in published order.
 
     Sample: sample identifier (text).
-    Parent1: first parent identifier; empty for an unobserved parent (text).
-    Parent2: second parent identifier; empty for an unobserved parent (text).
+    Parent1: first parent identifier, blank if this view releases no identity for that slot (text).
+    Parent2: second parent identifier, blank if this view releases no identity for that slot (text).
     ParentState: released M0/M1/M2 state label (text).
     ObservedParentCount: released sequenced-parent count; unresolved values remain NaN (1).
     InferenceStatus: inference status (1).
     ReleaseEvidence: release evidence (1).
-    RelationshipBasis: family when every released parent passes the family score threshold; pair_only otherwise (text).
+    RelationshipBasis: prepared_paintings for the observed-parent decision (text).
     ContaminationTier: worst contamination tier among the sample and its called parents: clean, corrected or
         interpret_with_care (quality/contamination.csv; 4.22) (text).
 """
@@ -666,8 +725,8 @@ PARTIAL_RELATIONSHIPS_COLUMNS = (
 """Columns in published order.
 
     Sample: sample identifier (text).
-    Parent1: first parent identifier; empty for an unobserved parent (text).
-    Parent2: second parent identifier; empty for an unobserved parent (text).
+    Parent1: first parent identifier, blank if this view releases no identity for that slot (text).
+    Parent2: second parent identifier, blank if this view releases no identity for that slot (text).
     ParentState: released M0/M1/M2 state label (text).
     ObservedParentCount: released sequenced-parent count; unresolved values remain NaN (1).
     InferenceStatus: inference status (1).
@@ -677,7 +736,7 @@ PARTIAL_RELATIONSHIPS_COLUMNS = (
     ObservedParentCountMinimum: observed parent count minimum (1).
     ObservedParentCountMaximum: observed parent count maximum (1).
     ReleaseEvidence: release evidence (1).
-    RelationshipBasis: family when every released parent passes the family score threshold; pair_only otherwise (text).
+    RelationshipBasis: prepared_paintings for the observed-parent decision (text).
     ContaminationTier: worst contamination tier among the sample and its called parents: clean, corrected or
         interpret_with_care (quality/contamination.csv; 4.22) (text).
 """
@@ -694,8 +753,8 @@ COMPLETE_RELATIONSHIPS_COLUMNS = (
 """Columns in published order.
 
     Sample: sample identifier (text).
-    Parent1: first parent identifier; empty for an unobserved parent (text).
-    Parent2: second parent identifier; empty for an unobserved parent (text).
+    Parent1: first parent identifier, blank if this view releases no identity for that slot (text).
+    Parent2: second parent identifier, blank if this view releases no identity for that slot (text).
     ParentState: released M0/M1/M2 state label (text).
     ObservedParentCount: released sequenced-parent count; unresolved values remain NaN (1).
     InferenceStatus: inference status (1).
@@ -726,8 +785,8 @@ CANDIDATE_SETS_COLUMNS = (
     Sample: sample identifier (text).
     ParentState: released M0/M1/M2 state label (text).
     ObservedParentCount: released sequenced-parent count; unresolved values remain NaN (1).
-    Parent1: first parent identifier; empty for an unobserved parent (text).
-    Parent2: second parent identifier; empty for an unobserved parent (text).
+    Parent1: first parent identifier, blank if this view releases no identity for that slot (text).
+    Parent2: second parent identifier, blank if this view releases no identity for that slot (text).
     Parent1Candidates: number of ordered items in pedigree/cell_items.csv (count).
     Parent2Candidates: number of ordered items in pedigree/cell_items.csv (count).
     ConfigurationCandidates: number of ordered items in pedigree/cell_items.csv (count).
@@ -986,8 +1045,8 @@ CALL_EXPLANATIONS_COLUMNS = (
     Sample: sample identifier (text).
     ParentState: released M0/M1/M2 state label (text).
     ObservedParentCount: released sequenced-parent count; unresolved values remain NaN (1).
-    Parent1: first parent identifier; empty for an unobserved parent (text).
-    Parent2: second parent identifier; empty for an unobserved parent (text).
+    Parent1: first parent identifier, blank if this view releases no identity for that slot (text).
+    Parent2: second parent identifier, blank if this view releases no identity for that slot (text).
     Parent1Candidates: number of ordered items in pedigree/cell_items.csv (count).
     Parent2Candidates: number of ordered items in pedigree/cell_items.csv (count).
     ConfigurationCandidates: number of ordered items in pedigree/cell_items.csv (count).
@@ -1039,8 +1098,8 @@ ALTERNATIVE_EXPLANATIONS_COLUMNS = (
 
     Sample: sample identifier (text).
     ParentState: released M0/M1/M2 state label (text).
-    Parent1: first parent identifier; empty for an unobserved parent (text).
-    Parent2: second parent identifier; empty for an unobserved parent (text).
+    Parent1: first parent identifier, blank if this view releases no identity for that slot (text).
+    Parent2: second parent identifier, blank if this view releases no identity for that slot (text).
     LocalWinner: local winner (1).
     GraphWinner: graph winner (1).
     WithinStateRank: within state rank (1).

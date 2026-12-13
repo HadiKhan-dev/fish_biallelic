@@ -246,7 +246,8 @@ class ParentEdges:
     Edges are ordered by child, then slot. An edge does not establish whether the child's other
     parent was sampled; unreleased candidates never appear.
     observed_parent_minimum / observed_parent_maximum: int64 [N] bounds of each sample's
-    observed-parent count (minimum = released edges, maximum = 2 unless the count is resolved).
+    observed-parent count. A resolved count can exceed the number of named links when the second parent
+    is identified only as a member of a set. Only the named links contribute to the phase identity.
     """
 
     sample_ids: tuple[str, ...] = record_field("obs", axes=(), units="1", dtype="tuple[str, ...]")
@@ -267,22 +268,15 @@ class ParentEdges:
 
 @dataclass(frozen=True)
 class MaterialReach:
-    """What the run's material allows (DESIGN_417): its working Morgans, units and the regime cut values.
-
-    informative_morgans: U, the working Morgans of the informative painting components; informative_units: the
-    material units resampled (round(U) nominal units, empty ones omitted). The regime reads U alone: below
-    ``assessable_morgans`` the pedigree is not assessed, below ``standard_morgans`` it uses the low-material regime,
-    and from ``standard_morgans`` it uses the standard regime.
-    ``statement``: one line for the log and reports.
-    """
+    """Informative working length and nominal units. No length cut values under budgeted release."""
 
     informative_morgans: float = record_field("obs", axes=(), units="Morgans", dtype="float")
     informative_units: int = record_field("obs", axes=(), units="1", dtype="int")
     regime: str = record_field("report", axes=(), units="1", dtype="str")
     assessable: bool = record_field("report", axes=(), units="1", dtype="bool")
     unit_morgans: float = record_field("report", axes=(), units="Morgans", dtype="float")
-    assessable_morgans: float = record_field("report", axes=(), units="Morgans", dtype="float")
-    standard_morgans: float = record_field("report", axes=(), units="Morgans", dtype="float")
+    assessable_morgans: float | None = record_field("report", axes=(), units="Morgans", dtype="float | None")
+    standard_morgans: float | None = record_field("report", axes=(), units="Morgans", dtype="float | None")
     statement: str = record_field("report", axes=(), units="1", dtype="str")
 
 
@@ -823,9 +817,8 @@ class GuardRelatedness:
 
 @dataclass(frozen=True)
 class Pedigree:
-    """Complete released pedigree and retained numerical state, published atomically as schema 13 (4.18: material
-    units; 4.22: the birth-order layer; 4.39: unified release naming) with working-map diagnostics, joint transmission
-    direction likelihoods and columnar exclusion evidence."""
+    """Atomic schema-15 pedigree. Calls resolve entire configurations. Edges include confirmed individuals
+    and the bounds on the observed count. Set assertions are accessible as ``second_parent_sets``."""
 
     sample_ids: tuple[str, ...] = record_field("obs", axes=(), units="1", dtype="tuple[str, ...]")
     contigs: tuple[str, ...] = record_field("obs", axes=(), units="1", dtype="tuple[str, ...]")
@@ -854,7 +847,12 @@ class Pedigree:
     label_allowances: LabelAllowances | None = record_field(
         "report", dtype="LabelAllowances | None", default=None, kw_only=True
     )
-    schema: int = schema_field(13)
+    schema: int = schema_field(15)
+
+    @property
+    def second_parent_sets(self) -> tuple[SecondParentSet, ...]:
+        """Joint assertions with indices on sample_ids. These alternatives are never extra phase links."""
+        return self.views.second_parent_sets
 
 
 @dataclass(frozen=True)
@@ -1391,6 +1389,35 @@ class BlockSummaryView:
 
 
 @dataclass(frozen=True)
+class SecondParentSet:
+    """Two parents are sampled. One is anchor and the other belongs to candidates, in canonical sample order.
+
+    Risk applies to this whole statement. No individual candidate inherits that confidence.
+    """
+
+    sample: int = record_field("call", dtype="int")
+    anchor: int = record_field("call", dtype="int")
+    candidates: tuple[int, ...] = record_field("call", dtype="tuple[int, ...]")
+    set_risk: float = record_field("call", dtype="float64")
+
+
+@dataclass(frozen=True)
+class BudgetAssessment:
+    """One statement per sample. The risk is model-estimated, and missing when no statement is made."""
+
+    sample: int = record_field("report", dtype="int")
+    assertion: str = record_field("report", dtype="str")
+    release_error_budget: float = record_field("report", dtype="float64")
+    estimated_error: float | None = record_field("report", dtype="float | None")
+    pair_risk: float = record_field("report", dtype="float64")
+    zero_risk: float = record_field("report", dtype="float64")
+    single_risk: float = record_field("report", dtype="float64")
+    partial_risk: float = record_field("report", dtype="float64")
+    set_size: int = record_field("report", dtype="int")
+    set_risk: float | None = record_field("report", dtype="float | None")
+
+
+@dataclass(frozen=True)
 class PedigreeViews:
     """All PD25 views before rendering; no DataFrames, names or formatted support sets.
 
@@ -1437,6 +1464,12 @@ class PedigreeViews:
     sibling_guard: GuardView | None = record_field("report", dtype="GuardView | None")
     exclusion_intervals: bool = record_field("report", dtype="bool", default=False)
     regime: str = record_field("report", dtype="str", default="standard")
+    second_parent_sets: tuple[SecondParentSet, ...] = record_field(
+        "call", dtype="tuple[SecondParentSet, ...]", default=(), kw_only=True
+    )
+    budget_assessment: tuple[BudgetAssessment, ...] = record_field(
+        "report", dtype="tuple[BudgetAssessment, ...]", default=(), kw_only=True
+    )
     block_summary: tuple[BlockSummaryView, ...] = record_field(
         "report", dtype="tuple[BlockSummaryView, ...]", default=()
     )

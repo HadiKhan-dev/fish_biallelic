@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from haplotype_reconstruction.contracts.pedigree import ParentEdges, PedigreeCalls
+from haplotype_reconstruction.contracts.pedigree import ParentEdges, PedigreeCalls, SecondParentSet
 from haplotype_reconstruction.contracts.recombination import (
     Recombination,
     RecombinationMap,
@@ -281,6 +281,7 @@ class StubPedigree:
     sample_ids: tuple[str, ...]
     calls: PedigreeCalls
     edges: ParentEdges
+    second_parent_sets: tuple[SecondParentSet, ...] = ()
 
 
 @dataclass

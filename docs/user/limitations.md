@@ -27,14 +27,18 @@ inferred map feeds back into founder or pedigree inference.
 ## Model and search approximations
 
 Discovery and assembly fit finite candidate panels with the specified search
-orders and budgets. Pedigree uses a bounded M2 candidate panel, composite evidence,
-chromosome resampling and release rules; support fractions are not a claim
-that all possible joint pedigrees were enumerated. Family phase releases modular,
-conditional calls rather than a single globally identified biological haplotype
-assignment. Missingness and ambiguity can remain after a converged fit.
+orders and budgets. Pedigree compares all eligible donor pairs using the
+prepared paintings. Similar paths in close relatives can be difficult to
+distinguish from an absent parent. The [pedigree error estimates](../methods/pedigree.md#pd18)
+come from simulations. The shared 0.1% target does not guarantee that error
+rate for every family design or for any particular sample.
 
-Pedigree decisions use the composite log likelihoods as supplied. Their confidence is conditional on the
-paintings, candidate panel and likelihood family; it is not claimed to be a calibrated posterior probability.
+A count can be known even when only one parent can be named. Look for the
+other candidates in `pedigree/second_parent_sets.csv`. Only individually
+supported identities are used for family phase. Alternatives have no ranking
+or individual probability. Choosing an alternative independently for each
+child could create an inconsistent pedigree. Family phase releases conditional
+calls and can leave phase ambiguous even after a converged fit.
 
 The [methods pages](../methods/index.md) name each carried rule and approximation.
 The following cost exceptions are explicit in 4.0:
@@ -47,7 +51,7 @@ The following cost exceptions are explicit in 4.0:
 
 <!-- cost verdicts: summarized from the current cost table -->
 
-The [cost table](../developer/costs.md) covers 36 stage rows: 21 with at-most-cubic probed kernels, eight under retained exemptions or exceptions, two with the accepted natural-domain count cost, and five with no intrinsic K. The refinement-search gate remains provisional. The following rows have a retained exemption, exception or explicitly accepted above-cubic pass cost:
+The [cost table](../developer/costs.md) separates the active stages from the additional calculations on supplied pedigree scores. The refinement-search gate remains provisional. The following rows have a retained exemption, exception or explicitly accepted above-cubic pass cost:
 
 | Stage | Scope | At K = 30 |
 |---|---|---|

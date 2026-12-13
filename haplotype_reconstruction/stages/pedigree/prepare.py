@@ -1,7 +1,7 @@
 """Prepare and publish one contig's pedigree inputs (PS01–PS05, PS22).
 
 The task borrows painting/evidence, owns its result, and publishes only a complete
-schema-2 product. Identities bind source derivations and numerical policy. Worker
+schema-9 product. Identities bind source derivations and numerical policy. Worker
 counts and emission workspace sizes do not enter that identity.
 """
 
@@ -17,12 +17,12 @@ from ...contracts.evidence import ContigEvidence
 from ...contracts.genetic_map import ChromosomeGeneticMap, GeneticMapSet
 from ...contracts.painting import Painting
 from ...contracts.payload import from_payload, to_payload
-from ...contracts.pedigree import ChromosomeSummaryView, ParentEligibility, PreparedChromosome
+from ...contracts.pedigree import ChromosomeSummaryView, PreparedChromosome
 from ...contracts.roles import require_schema
 from ...core.concurrency import threaded_each
 from ...core.digest import json_digest
 from ...core.errors import InputError
-from ...engine.cpu import TASK_THREADS, claim_threads, thread_team
+from ...engine.cpu import claim_threads, thread_team
 from ...engine.graph import Expansion, ResultRef
 from ...science.pedigree import exposure
 from ...science.pedigree import prepare as science
@@ -264,40 +264,8 @@ def _required_prepared(store: CheckpointStore, reference: PreparedReference) -> 
     return value
 
 
-def _bound_stored(
-    root: str,
-    reference: PreparedReference,
-    screen_identity: str,
-    eligibility: ParentEligibility,
-    parameters: PedigreeParameters,
-    numerical_policy: NumericalPolicy,
-    placement: ScorePlacement,
-    *,
-    threads: int = 1,
-) -> tuple[str, str]:
-    from . import screen
-
-    store = CheckpointStore(root, nthreads=threads)
-    identity = screen.bound_derivation(
-        parameters, reference.identity, screen_identity, numerical_policy=numerical_policy
-    )
-    file = store.contig(reference.contig)
-    cached = read_items(file, screen.BOUNDS, identity, ("schema", "contig"))
-    if cached is not None:
-        require_schema(cached.payload, 1)
-        return reference.contig, identity
-    record = load_product(store.run, screen.SCREEN, screen_identity, screen.ScreenAdapter())
-    if record is None:
-        raise InputError("pair bounds require the complete selective screen")
-    screen.bound_run(
-        _required_prepared(store, reference), record.compact, parameters, threads=threads, eligibility=eligibility,
-        placement=placement, file=file, identity=identity,
-    )
-    return reference.contig, identity
-
-
 def placements(layouts: tuple[Layout, ...], axis: Any, parameters: PedigreeParameters) -> tuple[ScorePlacement, ...]:
-    """Every informative contig's placement from the prepared layouts (the barrier and the bound-input reader)."""
+    """Place supplied layouts for configuration-score analyses, including flat-genome fallback."""
     last = axis.units - 1
     allow_uniform_fallback = not exposure.genome_has_positive_exposure(
         (selector for layout in layouts for selector in layout.selectors),
@@ -315,257 +283,25 @@ def placements(layouts: tuple[Layout, ...], axis: Any, parameters: PedigreeParam
     )
 
 
-def _scores_stored(
-    root: str,
-    reference: PreparedReference,
-    chromosome: int,
-    screen_identity: str,
-    panel_identity: str,
-    bound_identity: str,
-    placement: ScorePlacement,
-    sample_ids: tuple[str, ...],
-    parameters: PedigreeParameters,
-    numerical_policy: NumericalPolicy,
-    *,
-    threads: int = 1,
-) -> tuple[str, str]:
-    from . import scores, screen
-
-    store = CheckpointStore(root, nthreads=threads)
-    panel = load_product(store.run, screen.PANEL, panel_identity, screen.PanelAdapter())
-    if panel is None:
-        raise InputError("floored scores require the complete candidate panel")
-    identity = scores.derivation(
-        parameters, reference.identity, screen_identity, panel, placement, numerical_policy=numerical_policy
-    )
-    file = store.contig(reference.contig)
-    cached = read_items(file, scores.KEY, identity, ("schema", "contig"))
-    if cached is not None:
-        require_schema(cached.payload, scores.ScoresAdapter.schema)
-        return reference.contig, identity
-    record = load_product(store.run, screen.SCREEN, screen_identity, screen.ScreenAdapter())
-    if record is None:
-        raise InputError("floored scores require the complete selective screen")
-    # The score tiles run independently, while each chain carries its previous bin's state.
-    # TroMau chr19 used .828 / .792 / .803 at 8 / 19 / 38 threads (19.54 / 8.68 / 4.50 wall s).
-    scores.run(
-        _required_prepared(store, reference),
-        record.compact,
-        chromosome,
-        panel,
-        ParentEligibility.unrestricted(sample_ids),
-        parameters,
-        placement,
-        threads=threads,
-        ranked=screen.load_ranked_pieces(file, bound_identity),
-        file=file,
-        identity=identity,
-    )
-    return reference.contig, identity
-
-
-def _after_bounds(
-    bounds: tuple[tuple[str, str], ...],
-    root: str,
-    manifest: Mapping[str, Any],
-    references: tuple[PreparedReference, ...],
-    screen_identity: str,
-    placed: tuple[ScorePlacement, ...],
-    parameters: PedigreeParameters,
-    numerical_policy: NumericalPolicy,
-    maximum_cores: int,
-    costs: tuple[int, ...],
-    *,
-    threads: int = 1,
-) -> Expansion:
-    from ...science.pedigree.pair_bound_screen import retained_pair_count
-    from . import decision, screen
-
-    store = CheckpointStore(root, nthreads=threads)
-    record = load_product(store.run, screen.SCREEN, screen_identity, screen.ScreenAdapter())
-    if record is None:
-        raise InputError("panel requires the complete selective screen")
-    identity = screen.panel_derivation(
-        screen_identity,
-        bounds,
-        parameters.panel,
-        reverse=parameters.reverse_conventions,
-        numerical_policy=numerical_policy,
-    )
-    values = screen.StoredBounds(
-        tuple(store.contig(c) for c, _ in bounds), tuple(i for _, i in bounds), retained_pair_count(record.compact)
-    )
-    # The genome panel depends on the completed screen and bounds on all contigs.
-    # This serial publication and its ordered reduction took 0.15 s on famhs and 0.18 s on TroMau.
-    screen.panel_run(
-        record,
-        values,
-        ParentEligibility.unrestricted(tuple(manifest["sample_ids"])),
-        parameters,
-        file=store.run,
-        identity=identity,
-    )
-    from ...science.painting.parameters import PaintingParameters
-    from ..painting.records import reference_key
-
-    reference_key(from_payload(PaintingParameters, manifest["parameters"]["painting"]))  # validates the payload
-    tasks = tuple(
-        Task(
-            TaskKey("pedigree", "scores", reference.contig),
-            _scores_stored,
-            args=(
-                root,
-                reference,
-                k,
-                screen_identity,
-                identity,
-                bound_identity,
-                placement,
-                tuple(manifest["sample_ids"]),
-                parameters,
-                numerical_policy,
-            ),
-            resources=ResourceRequest(max_cores=maximum_cores, width=maximum_cores, cost=cost),
-            outputs=(RecordKey(reference.contig, "pedigree/floored_scores"),),
-            thread_argument="threads",
-        )
-        for k, (reference, (_, bound_identity), placement, cost) in enumerate(
-            zip(references, bounds, placed, costs, strict=True)
-        )
-    )
-    return Expansion(
-        tasks, decision.task_stored(root, manifest, cores=maximum_cores, depends_on=tuple(t.key for t in tasks))
-    )
-
-
 def _after_prepared(
     references: tuple[PreparedReference, ...],
     root: str,
     manifest: Mapping[str, Any],
-    parameters: PedigreeParameters,
-    numerical_policy: NumericalPolicy,
-    maximum_cores: int,
     *,
     threads: int = 1,
-    scale_identity: str | None = None,
-) -> Expansion | dict[RecordKey, str]:
-    """The screen barrier: the material choice (regimes.material_choice; with rate_estimate = ignore the map-scale
-    record ``scale_identity`` is not read), then the screen and the pair-bound tasks."""
-    from ...science.pedigree import regimes
-    from ...science.pedigree.run import precheck
-    from . import decision, map_scale, screen
+    scale_identity: str,
+) -> dict[RecordKey, str]:
+    """Both entry points gather the same prepared panels. Length never selects a release policy."""
+    from .decision import run_stored
 
-    informative = tuple(r for r in references if r.omitted_reason is None)
-    sample_ids = tuple(manifest["sample_ids"])
-    precheck(len(sample_ids), basis="informative")
-    eligibility = ParentEligibility.unrestricted(sample_ids)
-    store = CheckpointStore(root, nthreads=threads)
-    summaries, layouts = [], []
-    for r in references:
-        header = read_items(store.contig(r.contig), KEY, r.identity, LAYOUT_ITEMS)
-        if header is None:
-            raise InputError("missing complete prepared chromosome")
-        require_schema(header.payload, PreparedAdapter.schema)
-        layout, summary = layout_summary(header.payload)
-        summaries.append(summary)
-        if r.omitted_reason is None:
-            layouts.append(layout)
-    estimate = None
-    if parameters.map_scale.mode != "ignore":
-        if scale_identity is None:
-            raise InputError("the pedigree material rule requires the map-scale estimate's identity")
-        estimate = map_scale.load(store, scale_identity)
-    else:
-        scale_identity = ""
-    choice, classification, _morgans, axis = regimes.material_choice(tuple(layouts), parameters, estimate)
-    if classification.name == "not_assessable":
-        from .records import PedigreeDependencies
-        dependencies = PedigreeDependencies(eligibility.identity(), "", "",
-            tuple((r.contig, r.identity) for r in references), (), regime=classification.name,
-            map_scale=scale_identity, veto=choice.veto_regime, reference=regimes.reference_regime(choice))
-        # Bind the same evidence causes as bound_inputs, without requiring screen/panel/fits.
-        from ..evidence import records as evidence_records
-        dependencies = replace(dependencies, evidence=tuple((r.contig,
-            evidence_records.result_reader(store, manifest, product="evidence", contig=r.contig).identity)
-            for r in references))
-        reply = decision.finish_not_assessable(sample_ids, tuple(r.contig for r in references),
-            tuple(summaries), classification, parameters, dependencies,
-            file=store.run, numerical_policy=numerical_policy, receipt=True, material=choice, map_scale=estimate)
-        assert isinstance(reply, dict)
-        return reply
-    placed = placements(tuple(layouts), axis, parameters)
-    identity = screen.screen_derivation(
-        parameters,
-        eligibility.identity(),
-        tuple((r.contig, r.identity) for r in informative),
-        numerical_policy=numerical_policy,
-    )
-    store = CheckpointStore(root, nthreads=threads)
-    cached = read_items(store.run, screen.SCREEN, identity, ("schema",))
-    if cached is None:
-        # Read prepared contigs concurrently on the task's share. Each reader uses TASK_THREADS
-        # (one CPU inside the map), with Blosc's GIL release enabled so independent decodes overlap.
-        readers = CheckpointStore(root, nthreads=TASK_THREADS)
-        prepared = tuple(threaded_each(partial(_required_prepared, readers), informative))
-        # Per-contig phases are concurrent. Each exact query round depends on the preceding bound and
-        # request mask. The famhs screen used 2,217 CPU s in 37.8 wall s (.772) in the saved baseline.
-        screen.run(prepared, eligibility, parameters, threads=threads, nested=True, file=store.run, identity=identity)
-        del prepared
-    else:
-        require_schema(cached.payload, 1)
-    from ...science.painting.parameters import PaintingParameters
-    from ..painting.records import reference_key
-
-    reference_key(from_payload(PaintingParameters, manifest["parameters"]["painting"]))  # validates the payload
-    # These tasks load immutable checkpoint inputs and have no resident state.
-    # Independent contigs share the allocator, including when there are more than
-    # the ordinary number of lanes. Publish exactly one record per contig.
-    costs = tuple(summary.informative_markers for summary in summaries if summary.omitted_reason is None)
-    tasks = tuple(
-        Task(
-            TaskKey("pedigree", "pair_bounds", r.contig),
-            _bound_stored,
-            args=(root, r, identity, eligibility, parameters, numerical_policy, placement),
-            resources=ResourceRequest(max_cores=maximum_cores, width=maximum_cores, cost=cost),
-            outputs=(RecordKey(r.contig, screen.BOUNDS),),
-            thread_argument="threads",
-        )
-        for r, cost, placement in zip(informative, costs, placed, strict=True)
-    )
-    gather = Task(
-        TaskKey("pedigree", "panel.barrier"),
-        _after_bounds,
-        args=(
-            tuple(ResultRef(t.key) for t in tasks),
-            root,
-            manifest,
-            informative,
-            identity,
-            placed,
-            parameters,
-            numerical_policy,
-            maximum_cores,
-            costs,
-        ),
-        depends_on=tuple(t.key for t in tasks),
-        resources=ResourceRequest(max_cores=maximum_cores),
-        outputs=(RecordKey("run", screen.PANEL),),
-        thread_argument="threads",
-    )
-    return Expansion(tasks, gather)
+    return run_stored(root, manifest, workers=threads, prepared=references, scale_identity=scale_identity)
 
 
 def pipeline_start(
     root: str, maps: GeneticMapSet, manifest: Mapping[str, Any] | None, maximum_cores: int, *,
     threads: int = 1, gather_only: bool = False,
 ) -> Expansion | dict[RecordKey, str]:
-    """Expand checked painting inputs through scores and the terminal pedigree decision/pedigree action.
-
-    Each contig task returns only a completion descriptor. Bounds are streamed per
-    child at the panel barrier. Stored inputs are decoded by their owning adapters;
-    no cached product supplies its own expected identity. The outer engine retains
-    authority over every task and the screen's nested thread phases.
-    """
+    """Schedule preparation and map diagnostics, then one panel decision. Scatter reuses the same gather."""
     from ...science.pedigree.run import precheck
 
     store = CheckpointStore(root, nthreads=threads)
@@ -581,7 +317,7 @@ def pipeline_start(
     numerical_policy = NumericalPolicy(**manifest["numerical_policy"])
     contigs = AnalysisContigs.from_manifest(manifest).included
     precheck(len(manifest["sample_ids"]), basis="configured")
-    maps = working_maps(store, manifest, maps)  # the material, units and exclusion weights read this map (rl20)
+    maps = working_maps(store, manifest, maps)  # the preparation and descriptive map summary read this map
     if any(json_digest(maps.identity(c)) != map_identity(store, manifest, c) for c in contigs):
         raise InputError("pedigree maps differ from the run's working maps")
     causes = None
@@ -589,10 +325,6 @@ def pipeline_start(
         causes = map_scale.contig_causes(store, manifest)
         identity = published_identity(store, manifest, causes=causes)
         if identity is not None:
-            if parameters.map_scale.mode == "ignore":
-                # Even the ignored estimate is part of the reported stage's results.
-                scale = map_scale.expected(store, manifest, parameters, numerical_policy, contig_inputs=causes[0])
-                map_scale.load(store, scale)
             return product_receipt(identity)
     if gather_only:
         contig_inputs, _ = causes
@@ -624,8 +356,7 @@ def pipeline_start(
         )
         for c in contigs if not gather_only
     )
-    # The genome-wide map-scale estimate (record pedigree/map_scale) runs beside the contigs' preparations; the
-    # screen barrier reads it to choose the material regime (regimes.material_choice).
+    # Compute the map diagnostic alongside preparations. It does not control any release.
     scale = Task(
         TaskKey("pedigree", "map_scale"),
         map_scale.run_stored,
@@ -637,13 +368,13 @@ def pipeline_start(
         thread_argument="threads",
     )
     gather = Task(
-        TaskKey("pedigree", "screen.barrier"),
+        TaskKey("pedigree", "decision"),
         _after_prepared,
-        args=(references or tuple(ResultRef(t.key) for t in tasks), root, manifest, parameters, numerical_policy, maximum_cores),
+        args=(references or tuple(ResultRef(t.key) for t in tasks), root, manifest),
         kwargs=dict(scale_identity=ResultRef(scale.key)),
         depends_on=tuple(t.key for t in tasks) + (scale.key,),
         resources=ResourceRequest(max_cores=maximum_cores),
-        outputs=(RecordKey("run", "pedigree/selective_screen"),),
+        outputs=(RecordKey("run", PRODUCT),),
         thread_argument="threads",
     )
     return Expansion(tasks + (scale,), gather)

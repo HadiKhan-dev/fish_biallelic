@@ -1,9 +1,4 @@
-"""Record the painting-based genome-wide recombination rate and the pedigree material decision it informs (4.19).
-
-``MapScaleEstimate`` is the run record ``pedigree/map_scale``: the late (painting) estimate of the fallback rate, its
-interval, gate and route. ``MaterialChoice`` is the pedigree's statement of which material regime it applied and
-why. Method: docs/methods/pedigree.md#map-scale.
-"""
+"""Record the painting-based genome-wide recombination diagnostic."""
 
 from __future__ import annotations
 
@@ -14,12 +9,7 @@ from numpy.typing import NDArray
 
 from .roles import record_field
 
-__all__ = ["MapScaleEstimate", "MaterialChoice", "ROUTES"]
-
-# working_map: the regime reads the working map alone; both_maps: a call is released only when the working map's and
-# the estimated map's regimes both release it; estimate: the estimated map's regime alone (adopt mode only).
-ROUTES = ("working_map", "both_maps", "estimate")
-
+__all__ = ["MapScaleEstimate", "MaterialChoice"]
 
 @dataclass(frozen=True)
 class MapScaleEstimate:
@@ -75,7 +65,9 @@ class MapScaleEstimate:
 
 @dataclass(frozen=True)
 class MaterialChoice:
-    """The pedigree's material decision under the run's maps (DESIGN_RELEASE section 6).
+    """Material comparison for supplied configuration scores only (DESIGN_RELEASE section 6).
+
+    In the application the prepared-panel decision leaves this optional record absent.
 
     working_morgans: U of the working map (the configured map, unless rate_estimate = adopt let the relatedness
     estimate replace its fallback rate); estimate_morgans / estimate_low_morgans / estimate_high_morgans: U with the

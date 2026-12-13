@@ -18,7 +18,7 @@ Cost and scope: O(C) graph nodes per fixed stage set, plus explicit dynamic task
 <a id="eng-02"></a>
 ## eng-02 Fail-fast pre-run checks and run preparation
 
-Resolve cores within process affinity, validate source/sample/contig requirements, resolve parameters and maps, and check checkpoint layout before work. A full run checks configured-contig reach before pedigree later checks informative reach. Bind one resolved run configuration and realised simulation seed. Invalid user input fails at this boundary with an explicit reason.
+Resolve cores within process affinity, validate source/sample/contig requirements, resolve parameters and maps, and check checkpoint layout before work. Parentage is assessed only after the paintings are available. Bind one resolved run configuration and realised simulation seed. Invalid user input fails at this boundary with an explicit reason.
 
 Implementation: [interface/run.py](../../haplotype_reconstruction/interface/run.py), [stages/graph.py](../../haplotype_reconstruction/stages/graph.py).
 

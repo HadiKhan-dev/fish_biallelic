@@ -2,7 +2,6 @@
 
 import numpy as np
 import pytest
-
 from support.designs import DESIGNS
 
 
@@ -96,8 +95,53 @@ def test_genome_wide_records_share_the_observed_axes(results):
     assert edges.sample_ids == pedigree.sample_ids
     assert len(edges.parents) > 0
     assert np.all(edges.parents != edges.children)
-    np.testing.assert_array_equal(edges.observed_parent_minimum, np.bincount(
-        edges.children, minlength=len(pedigree.sample_ids)
-    ))
+    minimum = np.bincount(edges.children, minlength=len(pedigree.sample_ids))
+    for group in pedigree.second_parent_sets:
+        # The anonymous second slot certifies one more sampled parent without adding a link.
+        assert minimum[group.sample] == 1
+        minimum[group.sample] += 1
+    np.testing.assert_array_equal(edges.observed_parent_minimum, minimum)
     assert np.all(edges.observed_parent_minimum <= edges.observed_parent_maximum)
     assert np.all(edges.observed_parent_maximum <= 2)
+
+
+@pytest.mark.output_product("d6")
+def test_structure_second_parent_sets_confirm_two_but_name_only_the_anchor(results, run_path):
+    """The simulated structure panel exercises a real joint set across the checkpoint and report."""
+    import csv
+
+    reader = results("structure")
+    pedigree = reader.pedigree()
+    ids = pedigree.sample_ids
+    groups = pedigree.second_parent_sets
+    assert groups, "the structure simulation should exercise a calibrated second-parent set"
+    truth = reader.simulation_manifest().observed
+    observed = set(ids)
+    parents = {
+        name: {a, b} & observed
+        for name, a, b in zip(truth.samples, truth.parent1, truth.parent2, strict=True)
+    }
+    edges = pedigree.edges
+    expected_rows = []
+    for group in groups:
+        i = group.sample
+        sample, anchor = ids[i], ids[group.anchor]
+        alternatives = {ids[j] for j in group.candidates}
+        assert len(alternatives) == len(group.candidates) >= 2
+        assert alternatives.isdisjoint({sample, anchor})
+        assert len(parents[sample]) == 2 and anchor in parents[sample]
+        assert parents[sample] - {anchor} <= alternatives
+        assert (edges.observed_parent_minimum[i], edges.observed_parent_maximum[i]) == (2, 2)
+        assert pedigree.calls.state[i] == pedigree.complete.state[i] == -1
+        assert pedigree.views.parent_state_calls[i].selected_parent_state == 2
+        candidate = pedigree.views.candidate_sets[i]
+        assert not candidate.exact_configuration_resolved
+        assert candidate.parent2_candidates == group.candidates
+        assert candidate.configuration_candidates == tuple((group.anchor, j) for j in group.candidates)
+        named = [ids[p] for p in edges.parents[edges.children == i]]
+        assert named == [anchor] and alternatives.isdisjoint(named)
+        expected_rows.extend((sample, anchor, other) for other in alternatives)
+
+    with (run_path("structure") / "run" / "pedigree" / "second_parent_sets.csv").open(newline="") as handle:
+        actual_rows = [(r["sample"], r["anchor"], r["candidate"]) for r in csv.DictReader(handle)]
+    assert sorted(actual_rows) == sorted(expected_rows)

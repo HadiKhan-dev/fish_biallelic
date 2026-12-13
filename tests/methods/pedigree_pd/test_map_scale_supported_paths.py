@@ -1,4 +1,4 @@
-"""Map scale estimation against synthetic transmissions and release routing."""
+"""Map scale estimation against synthetic transmissions as diagnostics."""
 
 from dataclasses import replace
 
@@ -12,7 +12,6 @@ from haplotype_reconstruction.science.pedigree.map_scale import (
     fit,
     gate,
     joint_interval,
-    route_of,
     unit_segments,
 )
 from haplotype_reconstruction.science.pedigree.map_scale_frames import Frames
@@ -92,18 +91,15 @@ def test_known_transmissions_recover_the_simulated_rate(transmission_fit):
     assert fitted.interval is not None and fitted.interval[0] < fitted.estimate < fitted.interval[1]
 
 
-@pytest.mark.parametrize(
-    "mode,working,expected",
-    [("ignore", 3.0, "working_map"), ("veto", 3.0, "both_maps"), ("adopt", 3.0, "estimate"),
-     ("adopt", 6.0, "both_maps")],
-)
-def test_estimate_reports_fallback_and_file_map_results_in_separate_coordinates(transmission_fit, mode, working, expected):
+@pytest.mark.parametrize("mode,working", [("ignore", 3.0), ("veto", 3.0), ("adopt", 3.0), ("adopt", 6.0)])
+def test_estimate_reports_fallback_and_file_map_results_in_separate_coordinates(transmission_fit, mode, working):
     fitted, parameters, _ = transmission_fit
     strong = replace(fitted, estimate=6.0, events=200.0, interval=(5.5, 6.5))
     file_fit = replace(strong, estimate=0.7, interval=(0.6, 0.8))
     result = estimate_record(strong, file_fit, None, replace(parameters, mode=mode),
                              working_rate=working, map_free=["chr1"], file_contigs=["chr2"])
-    assert result.route == expected
+    assert result.route == "diagnostic"
+    assert "regime" not in result.warning and "both maps" not in result.warning
     assert result.file_contigs == ("chr2",) and result.map_free_contigs == ("chr1",)
     assert result.estimate_cm_per_mb == pytest.approx(6.0)
     assert result.file_ratio == pytest.approx(0.7)
@@ -119,11 +115,9 @@ def test_estimate_reports_fallback_and_file_map_results_in_separate_coordinates(
     ({"consistent": False}, False),
     ({"kept": (0,)}, False),
 ])
-def test_adoption_and_veto_are_distinct_decisions(transmission_fit, change, usable):
+def test_quality_diagnostics_distinguish_usable_from_adoptable(transmission_fit, change, usable):
     fitted, parameters, _ = transmission_fit
     strong = replace(fitted, estimate=6.0, events=200.0, interval=(5.5, 6.5))
     value = replace(strong, **change)
     adopted, _, got_usable, _ = gate(value, parameters)
     assert not adopted and got_usable == usable
-    route, _ = route_of("adopt", adopted, got_usable, value.interval, 3.0)
-    assert route == ("both_maps" if usable else "working_map")

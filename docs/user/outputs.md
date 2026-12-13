@@ -420,104 +420,58 @@ slots. `relatedness/summary.json` contains exactly these keys, in order.
 
 ### Pedigree tables and JSON
 
-The pedigree stage cannot assign parents in a cross with many unrelated founders and few offspring per founder. It works from reconstructed founder haplotypes, which require many offspring per founder. In such a cross it leaves every sample without an assigned parent, including samples whose parents are sequenced.
+The estimate concerns parents present among the analysed samples. A zero means neither is present.
+A withheld row leaves presence open. Only a complete singleton asserts that the second parent is absent.
 
-The 15 parent CSV names, in publication order, are `relationships`,
-`partial_relationships`, `complete_relationships`, `candidate_sets`,
-`parent_state_calls`, `diagnostics`, `call_explanations`, `alternative_explanations`,
-`search_diagnostics`, `exclusion_evidence`, `exclusion_diagnostics`,
-`evidence_summary`, `chromosome_summary`, `relative_contrasts`, `sibling_guard`.
-`block_summary.csv` lists every contig-component piece of the material units; it is empty when not assessed.
-`cell_items.csv` follows these parent tables. Optional views can be absent;
-absence is distinct from an empty available table.
+| `assertion` in `pedigree/budget_assessment.csv` | Named parents | Observed count bounds | Exact configuration |
+|---|---:|---|---|
+| `pair` | 2 | 2 to 2 | yes |
+| `zero` | 0 | 0 to 0 | yes |
+| `single` | 1 | 1 to 1 | yes |
+| `partial` | 1 | 1 to 2 | no |
+| `second_set` | 1 anchor | 2 to 2 | no |
+| `unresolved` | 0 | 0 to 2 | no |
 
-The first four relationship and candidate views insert `parent_slot_basis` after `parent2`
-when slot assignment is available: `unordered`, `single`, `none`. Slots do not
-encode maternal/paternal labels. Diagnostic configurations retain their internal
-order. `parent_state` is `zero_observed_parents`, `one_observed_parent`,
-`two_observed_parents` or `unresolved`; an unresolved count is empty.
-`configuration_support_set` items use `state:parents:prob` text with
-three-decimal probability. M0 uses `external+external`. These items and the
-parent-name configuration lists are stored in `cell_items.csv`, with counts in
-the parent cells. Alternatives list the retained
-local/graph and finite identity-score alternatives in ascending configuration row.
+`estimated_error` is the model allowance for the selected statement. An unresolved row has an empty
+estimate. The pair, zero, single and partial risk columns describe individual proposals under the fitted
+model, with one as the value for an unavailable proposal. The candidate risks do not sum to one. Passing `release_error_budget` is necessary
+for release. Competing relationships and directed graph conflicts can also cause withholding. If a named
+claim loses support, a singleton or zero that depended on the direction of that edge may be withdrawn
+even if its own candidate risk looks small. These estimates depend on the training and calibration simulations.
 
-Interval-bearing exclusion tables append the lower, upper and exactness columns
-shown in the generated dictionary. A non-exact interval has an empty point `log_e`.
-Exclusion evidence is scored only for count-release target dyads. Released relationship views are post-guard; complete relationships,
-selection/search diagnostics and relative contrasts describe pre-guard evidence.
+`pedigree/relationships.csv` and `pedigree/complete_relationships.csv` contain exact answers.
+`pedigree/partial_relationships.csv` contains the named edges used for family phase and the bounds
+`observed_parent_count_minimum` and `observed_parent_count_maximum`. In particular a partial row
+keeps its name here while the exact tables remain unresolved. Parent order is canonical and carries
+no sex interpretation. `pedigree/candidate_sets.csv` lists the released configuration if resolved.
+A resolved zero has one empty configuration. A withheld row has no configuration entry.
 
-`pedigree/summary.json` has these keys, in order. The nested objects carry the
-fields of the linked records, in declaration order.
+For example, suppose a child has the supported parent A and the second parent is either B or C.
+The partial table shows A in `parent1`, a blank `parent2`, and count bounds of two and two.
+The complete table remains unresolved. The count view states two observed parents. The candidate
+table has two second-parent members and two configurations, (A, B) and (A, C). The actual names and
+pairings appear in the [collection tables](#collection-tables).
 
-| Key | Meaning |
-|---|---|
-| `regime` | `standard`, `low_material` or `not_assessable`, chosen from the run's material U (working Morgans of the informative painting components) before fitting |
-| `informative_contigs` | Real contigs that supplied pedigree evidence, in configuration order |
-| `omitted` | Object: each omitted contig and the reason |
-| `reach` | The material statement: U, the units and the regime cut values ([`MaterialReach`](../reference/records.md#pedigreematerialreach)) |
-| `birth_order` | The birth-order layer's sweeps, the full fit's chain diagnostics (raised weight references, guarded recomputes) and how often the joint read restricted children to the consensus birth order ([`BirthOrderRecord`](../reference/records.md#pedigreebirthorderrecord)) |
-| `exclusion` | The count evidence's model and coverage: `model`, `alpha`, `unresolved_rate_samples` (samples whose fitted outlier rate is at least 0.03, the former grid maximum. Their exclusion dyads never certify), `conditional_on_supported_edge_directions`, `candidate_dyads`, `contigs`, `status` and the further fields of [`ExclusionSummary`](../reference/records.md#pedigreeexclusionsummary) that are present |
-| `eligibility` | The unrestricted candidate universe; it states that no sample metadata or parentage truth was used ([`EligibilityRecord`](../reference/records.md#pedigreeeligibilityrecord)) |
-| `sibling_guard` | Edges tested and withheld by the sibling-as-parent guard and the family transmission vote, and `sibship`, the run's estimated witness full-sib share by support block: `support_lower`, `support_upper`, `pairs`, `passes`, `probability`, and `support_units`, the relatedness support units of the share used without blocks ([PD23](../methods/pedigree.md#pd23); [`GuardSummary`](../reference/records.md#pedigreeguardsummary)) |
-| `painted_junctions_per_morgan` | Report-only working-map painting fragmentation: `median`, `minimum`, `maximum` over samples and `definition` |
-| `material` | The material decision under the run's maps ([map scale](../methods/pedigree.md#map-scale); [`MaterialChoice`](../reference/records.md#map_scalematerialchoice)): the route; U of the working map and of the estimated map (and at its interval ends); `working_regime` (the regime under the working map alone: the configured map unless `rate_estimate = "adopt"` replaced its fallback rate), `estimate_regime`, `applied_regime` (the regime whose rule produced the product) and `veto_regime`; `withheld_calls` and `withheld_edges` count the released calls and edges the working map alone releases and the product does not, whichever rule withheld them (-1: not computed, when the product is not assessable but the working map alone is); `added_calls` and `added_edges` count the reverse (non-zero only on the estimate route); `vetoed_calls` and `vetoed_edges` count the part withheld by the veto pass itself (status `material_veto`); straddled cut-offs; and the statement, also printed in the run log (with `rate_estimate = "ignore"`: the working map's material and regime only) |
-| `map_scale` | The painting-based estimate of the fallback rate ([`MapScaleEstimate`](../reference/records.md#map_scalemapscaleestimate)): estimate, interval, expected crossovers, material units, consistency, gate, usable floor, route, family rows, the map-file ratio and the warning; null with `rate_estimate = "ignore"` (the run log still prints it) |
-| `label_allowances` | The run's own allowances for a wrong painted label ([label allowances](../methods/pedigree.md#label-allowances); [`LabelAllowances`](../reference/records.md#pedigreelabelallowances)), estimated once from the pairs the neutral fit links, before any release decision: `mismatch` (the direction kernel's allowance and the family transmission vote's per-label floor), `pair_error` (the relationship model's isolated error of a pair unit), `estimated` (`false`: the run linked no pair and kept the declared values), the counts behind them (`linked_pairs`, `pair_bins`, `incompatible_bins`, `chance_exposure`), the grid and the profile log likelihood on it, the parabola optimum `refined_mismatch` and the `resolution_floor`. `null` for a not-assessable run |
+`pedigree/second_parent_sets.csv` provides direct membership rows. The example produces one row with
+`anchor` A and `candidate` B, then a second with `anchor` A and `candidate` C. The
+`sample`, `set_size` and `set_risk` values repeat. The order within a child follows the canonical
+sample order and carries no rank. Read the risk once for the joint assertion. It does not measure the
+chance that B is the parent. Only A reaches phase. A child without a released set has no membership rows,
+zero set size and blank set risk in the assessment table. For a set row, `estimated_error` contains
+the joint estimate. The assessment table retains `partial_risk` for the anchor alone.
 
-Every run resamples material units: consecutive 1-Morgan units of the genome-ordered working map, which may straddle
-contigs. Support columns are leave-one-unit-out (`lobo`) fractions; `informative_unit_count` counts the units on which
-a child's own evidence picks a unique parent count and `informative_morgans` their working Morgans.
-In assessable runs below `standard_morgans` (12 by default), the release thresholds
-for configuration bootstrap, parent bootstrap and leave-one-unit-out support are 0.95, 0.95 and 1.0. From
-`standard_morgans` they are 0.7, 0.7 and 0.8.
-`block_summary.csv` gives, per piece, the real contig, its unit (decision row), original component, inclusive
-first/last bins, the unit's nominal grid index, working Morgans, bin count and selected-marker count.
-`chromosome_summary.csv` adds each contig's `configured_morgans`, its weight in the exclusion e-value. Exclusion and
-relationship tables retain their real chromosome meaning. Low-material tables include `regime`. Released rows in
-that regime carry `low_material_resampling`, with `low_material_exclusion` for independently released counts.
-Standard-regime rows carry `unit_resampling` for resampling support. These labels describe the evidence for the
-call. Family phase and recombination use released pedigree edges in both assessable regimes. A released call withheld by the both-maps veto (the configured map's and the estimated map's regimes do not
-both release it) is unresolved with inference status `material_veto` and release evidence `material_veto`;
-its parents before the veto stay in `parents_before_guard`. When the estimated map's lower regime is applied, calls
-its own rule leaves unresolved keep their ordinary status; `material.withheld_calls` counts both kinds against the
-working map alone.
+`pedigree/summary.json` records `regime` as `budget` and explains the fitted target in `release`.
+`informative_contigs`, `omitted` and `eligibility` describe the data and candidate universe. The
+working length and nominal units in `reach` are descriptive. The painting estimate in `map_scale`
+is diagnostic. `material`, `birth_order`, `sibling_guard` and `label_allowances` are null. `exclusion`
+reports that the individual dyad test was not applied. All calls come from the one [budgeted
+decision](../methods/pedigree.md#pd18). Separate resampling, guard-vote, junction and configuration-fit
+summaries contain no measurements. An empty table does not imply a measured value of zero.
 
-When `regime` is `not_assessable`, all samples are unresolved with bounds [0,2], no edges
-or count releases, and no complete best guesses beyond unresolved rows. Search and fit
-reports are absent; `birth_order` and sibling-guard diagnostics are null. This is a completed
-stage and resumes without score, panel or fit records.
-
-The working map controls the component-local partition, including a configured fallback rate
-that is not declared measured. An incorrect rate changes block count and can change regime.
-The 1/1.5-Morgan thresholds and selector clipping make this change discontinuous. Blocks on a
-chromosome are dependent; bootstrap shares are not calibrated probabilities. The M2 panel
-holds every retained parent pair of a child below the per-child cap, in every fit; capped
-children are flagged.
-
-Measured reliability bands, conditional on full-run upstream reconstruction, span 41 simulated
-runs and 1,794 overlapping layouts. At four blocks, 7,367 simulated parent edges and 42
-non-parent edges were released (60% recall), with one incorrect zero-parent call among 590.
-At five: 8,763/22 (82% recall), two among 976 zero calls; at six: 9,017/14 (90%), zero
-among 1,269; at seven/eight: 22,202/23 (96%), one among 4,547. These are simulation
-summaries, not per-call confidence percentages. At four blocks the non-parent share among
-released edges ranged from none to 0.3% for standard, backcross, large-family and three-quarter
-sib cohorts, 0.8% for tied-likelihood cohorts, 3.4% for small families and 3.7% for mixed
-cohorts with relatives of unsequenced parents. A parent-free cohort released three edges,
-all non-parent edges by simulation truth. At six blocks all types were at or below 0.4%
-except small families (1.3%). The evidence covers closed inbred simulated designs, subsets
-using full-run upstream fits, and no single simulated chromosome containing three or more
-blocks. It does not establish independence, long-single-chromosome reliability or end-to-end
-performance on a newly prepared low-material input.
-
-`pedigree/diagnostics.csv` places the per-sample `painted_junctions_per_morgan` column beside the raw junction and callable haplotype-bin counts. The matching summary object has `median`, `minimum`, `maximum` over samples with a defined rate, and `definition`; all three statistics are NaN when no sample has callable map length.
-
-`painted_junctions_per_morgan` is the sample's minimum painted founder switches, summed over scored chromosomes, divided by twice its callable painted map length. For chromosome c, callable length is `working_morgans[c] * callable_bins[c,n] / (2 * total_bins[c])`; the rate is per homologue per Morgan of the configured working map. Working length sums the Haldane distances `-0.5 * log(1 - 2 * theta)` of the actual selector transitions over scored components and bin boundaries (PS04). It includes the configured fallback rate even when that rate is not declared measured, and is distinct from the measured exposure used by pedigree gates. Zero callable length gives NaN. The number is reported only and never enters a gate, release rule or parent-call decision.
-
-Values of a few per Morgan reflect the crossovers of the cross's generations: in simulations of supported designs the cohort median is between 0 and 2.6 per Morgan and single samples reach about 7. Values far above that, such as 25–46 in a real cohort with many unrelated founders, indicate fragmented paintings; parent calls based on those paintings are not reliable. These ranges describe interpretation, not decision thresholds. The rate depends on the configured map and scales inversely with its length: doubling a configured recombination rate doubles the denominator and halves this number. An erroneous configured rate therefore rescales the diagnostic.
-
-These report JSON files permit NaN where recorded; evaluation JSON below requires
-null for undefined values.
+The per-row `regime` suffix identifies the budgeted release. `pedigree/parent_state_calls.csv` flags
+resolved counts, including second-parent sets. The local winner and displacement diagnostics of a configuration fit are inapplicable.
+`pedigree/search_diagnostics.csv` counts eligible donors and scanned pairs, with no score-panel cap.
+`pedigree/chromosome_summary.csv` describes the contributing components and markers.
 
 ### Recombination and ties
 
@@ -580,6 +534,8 @@ and identity columns are listed in their own sections.
 | `painting/assembly_search.csv (prefix)` | `contig`, `level`, `first_variant_1based`, `last_variant_1based` |
 | `painting/founder_counts.csv` | `contig`, `component`, `first_variant_1based`, `last_variant_1based`, `founder_rows`, `founder_count_ambiguous`, `undecided_count_cycles`, `count_step_founders_before`, `count_step_ambiguous_decisions`, `count_step_decisions`, `join_count_cycles`, `join_undecided_cycles`, `join_ambiguous_count_calls`, `feedback_join_count_cycles`, `feedback_join_undecided_cycles`, `feedback_join_ambiguous_count_calls` |
 | `painting/sample_switches.csv` | `contig`, `sample_index`, `sample`, `painted_components`, `painted_switches`, `cohort_median_switches`, `switches_over_cohort_median` |
+| `pedigree/budget_assessment.csv` | `sample`, `assertion`, `release_error_budget`, `estimated_error`, `pair_risk`, `zero_risk`, `single_risk`, `partial_risk`, `set_size`, `set_risk`, `regime` |
+| `pedigree/second_parent_sets.csv` | `sample`, `anchor`, `candidate`, `set_size`, `set_risk`, `regime` |
 | `pedigree/relationships.csv` | `sample`, `parent1`, `parent2`, `parent_state`, `observed_parent_count`, `inference_status`, `release_evidence`, `relationship_basis` |
 | `pedigree/partial_relationships.csv` | `sample`, `parent1`, `parent2`, `parent_state`, `observed_parent_count`, `inference_status`, `parent1_supported`, `parent2_supported`, `exact_configuration_resolved`, `observed_parent_count_minimum`, `observed_parent_count_maximum`, `release_evidence`, `relationship_basis` |
 | `pedigree/complete_relationships.csv` | `sample`, `parent1`, `parent2`, `parent_state`, `observed_parent_count`, `inference_status` |
@@ -659,10 +615,24 @@ Keys, in order. Undefined values are null; NaN is an error.
 
 The `pedigree` object compares released pedigree calls with the true pedigree
 restricted to analysed samples; a parent outside them is not an observable edge.
-Edges are matched by sample name, ignoring slot order.
+All released edges, including partials, are matched by sample name, ignoring slot order. A second-parent
+set earns count credit when both parents are sampled, and earns joint credit only when the anchor and
+membership are also right. It never earns exact-configuration credit. Only the named anchor counts
+toward the edge totals and the phase parent groups.
 
 | Key | Meaning (counts) |
 |---|---|
+| `issued_configurations` | Number of complete answers by issued state, including zero |
+| `exact_by_state` | Number of complete answers with the right count and names by issued state |
+| `second_set_answers` | Number of joint assertions with one named anchor and a second-parent set |
+| `correct_set_counts` | Joint assertions on targets with exactly two observed parents |
+| `correct_set_anchors` | Joint assertions with a correctly named anchor, irrespective of the count |
+| `set_complement_trials` | Joint assertions with both the observed count and anchor correct |
+| `correct_set_answers` | Whole statements with two observed parents, the right anchor and the other in the set |
+| `set_candidates` | Total alternative memberships across joint assertions, for computing mean set size |
+| `partial_answers` | Supported individual answers without an exact count |
+| `correct_partial_answers` | Partial answers naming a true parent, scored separately from complete answers |
+| `unresolved` | Targets with neither a count nor a named edge |
 | `exact_configurations` | Samples whose called parent state and exact parent set equal the truth |
 | `correct_parent_states` | Samples whose called state (`zero_observed_parents`, `one_observed_parent`, `two_observed_parents`) equals the true one; an unresolved call is never correct |
 | `expected_states` | Object: the number of samples in each true state |
@@ -835,9 +805,10 @@ Worked examples of orientation relative to truth, all in one set:
 | 30 zeros, 2 ones, 25 zeros, 21 ones | 78 | 23 | 3 | 1 |
 | Alternating at every site, length n | n | floor(n/2) | n − 1 | 0 for runs below the long-run threshold |
 
-Parent groups `parents0`, `parents1`, `parents2` count released post-guard incoming
-edges in the inferred pedigree; `all` includes every sample. They do not use true
-or cohort-derived parent labels.
+Parent groups `parents0`, `parents1`, `parents2` count individually named incoming
+edges in the inferred pedigree. A second-parent set contributes one named link
+and places the child in `parents1`, even though both parents are present.
+The `all` group includes every sample. Grouping uses no truth or cohort labels.
 
 ## D8: simulation records
 

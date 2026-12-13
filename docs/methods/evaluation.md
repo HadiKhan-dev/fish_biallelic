@@ -62,7 +62,7 @@ Cost and scope: O(K F L); O(F² · IDENTITY_WINDOW_MARKERS); O(windows · F² ·
 <a id="ou36"></a>
 ## ou36 Released-phase metrics: sites, switch events, long switches, sets, N50 and parent groups
 
-Score phase only at genotype-correct, called true heterozygotes released phased within a set. Count site-aligned errors by the minority orientation within each set, switch events between consecutive scored sites, and long switches between retained long orientation runs. Unscored sites do not split sets. Separately count truth-free released sets, including wrongly called phased heterozygotes. Pool spans for N50 and group samples by released post-guard parent edges. Site errors and switch events have different denominators. When site QC ran on the simulation (the realistic presets), phase is released on the kept sites only: the truth is restricted to them, genotype and phase counts cover those sites, and `site_qc_removed_sites` reports how many the filter removed (never scored as uncalled).
+Score phase only at genotype-correct, called true heterozygotes released phased within a set. Count site-aligned errors by the minority orientation within each set, switch events between consecutive scored sites, and long switches between retained long orientation runs. Unscored sites do not split sets. Separately count truth-free released sets, including wrongly called phased heterozygotes. Pool spans for N50 and group samples by individually named incoming parent edges. Site errors and switch events have different denominators. When site QC ran on the simulation (the realistic presets), phase is released on the kept sites only: the truth is restricted to them, genotype and phase counts cover those sites, and `site_qc_removed_sites` reports how many the filter removed (never scored as uncalled).
 
 Implementation: [evaluation/metrics.py](../../haplotype_reconstruction/evaluation/metrics.py).
 
@@ -73,7 +73,13 @@ Cost and scope: O(N · L). These terms describe the unit’s work/storage dimens
 <a id="ou37"></a>
 ## ou37 Pedigree metrics
 
-Match inferred released pedigree calls to observed-parent truth by sample name, ignoring arbitrary slot order. Require both correct parent state and exact parent set for an exact configuration; an unresolved empty call is not exact. Count directed correct, missing and extra edges independently. Cohort labels are not substituted for individual truth.
+Match inferred released pedigree calls to observed-parent truth by sample name, ignoring arbitrary slot order. Require both correct parent state and exact parent set for an exact configuration; an unresolved empty call is not exact. Count directed correct, missing and extra edges independently. Cohort labels are never substituted for individual truth.
+
+The phase groups count named edges. A second-parent set contributes one such edge and claims two sampled parents.
+Score that set once, requiring the correct count, the correct anchor and inclusion of the remaining parent.
+It earns no exact-configuration credit. A partial with no set asserts only its named identity. An undecided row
+earns no credit even when neither parent was sampled. Report these outcomes separately from correct singletons,
+which also require the absence of any other observed parent.
 
 Implementation: [evaluation/evaluate.py](../../haplotype_reconstruction/evaluation/evaluate.py).
 

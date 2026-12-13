@@ -113,7 +113,7 @@ Cost and scope: O(N). These terms describe the unit’s work/storage dimensions;
 <a id="ou11"></a>
 ## ou11 Report writer conventions and publication schedule
 
-Render reports on every invocation from the currently available checked records. Use typed post-guard pedigree views for released tables while keeping the complete/diagnostic views’ documented pre-guard meanings. Read each contig’s phase and recombination products through results and publish tie summaries after completion. Output formatting never reaches into assembly internals or changes science.
+Render reports on every invocation from the currently available checked records. Use the typed pedigree views to separate exact configurations, individually named parents, resolved counts and alternatives for one unnamed parent. Read each contig’s phase and recombination products through results and publish tie summaries after completion. Output formatting never reaches into assembly internals or changes science.
 
 Implementation: [outputs/reports/tasks.py](../../haplotype_reconstruction/outputs/reports/tasks.py), [outputs/reports/tables.py](../../haplotype_reconstruction/outputs/reports/tables.py).
 

@@ -2,8 +2,7 @@
 
 Spec (docs/methods/execution.md#eng-02, interface/run.py, stages/graph.py): resolve cores within process
 affinity, validate source/sample/contig requirements, resolve parameters and maps, and check checkpoint
-layout before work. A full run checks configured-contig reach before pedigree later checks informative
-reach. Bind one resolved run configuration and realised simulation seed. Invalid user input fails at
+layout before work. Bind one resolved run configuration and realised simulation seed. Invalid user input fails at
 this boundary with an explicit reason, before creating outputs or running science.
 """
 
@@ -19,16 +18,13 @@ from haplotype_reconstruction.core.errors import ResourceError, SettingsError
 from haplotype_reconstruction.engine.runtime import affinity_cpus
 from haplotype_reconstruction.interface.run import (
     _match_manifest,
-    _run_checks,
+    check_run,
     error_report,
     memory_limit,
     resolve_cores,
     run_paths,
 )
 from haplotype_reconstruction.interface.settings.load import load_settings
-from haplotype_reconstruction.science.pedigree.material_parameters import MaterialParameters
-from haplotype_reconstruction.science.pedigree.parameters import PedigreeParameters
-from haplotype_reconstruction.stages.graph import run_checks
 from tests.methods.execution._builders import fresh_python, minimal_settings_text, result_of
 
 pytestmark = pytest.mark.method_unit("eng-02")
@@ -69,58 +65,18 @@ def test_run_paths_and_memory_limit_do_not_create_directories(tmp_path):
     assert memory_limit(with_cap) == 1 << 30
 
 
-def test_configured_material_run_checks_exact_boundaries():
-    # Custom cuts exercise both warning bands and their inclusive lower boundaries.
-    params = PedigreeParameters(
-        material=MaterialParameters(assessable_morgans=4.0, standard_morgans=10.0)
-    )
-    # Below assessable: not assessable.
-    w_low = run_checks(("c1",), genome_wide=True, parameters=params, configured_morgans=3.99, rate=" (5 cM/Mb rate)")
-    assert len(w_low) == 1 and "not assessable" in w_low[0] and "5 cM/Mb rate" in w_low[0]
+@pytest.mark.parametrize("mode", ["veto", "ignore", "adopt"])
+def test_short_simulation_preflight_does_not_announce_a_material_regime(tmp_path, capsys, mode):
+    from haplotype_reconstruction.interface.example import create_example
 
-    # The assessable boundary enters the low-material regime.
-    w_at_assess = run_checks(("c1",), genome_wide=True, parameters=params, configured_morgans=4.0)
-    assert len(w_at_assess) == 1 and "low-material regime" in w_at_assess[0]
-
-    # Below standard, the low-material regime is still reachable.
-    w_mid = run_checks(("c1",), genome_wide=True, parameters=params, configured_morgans=9.99)
-    assert len(w_mid) == 1 and "low-material regime" in w_mid[0]
-
-    # At or above the standard cut there is no warning.
-    assert run_checks(("c1",), genome_wide=True, parameters=params, configured_morgans=10.0) == ()
-    assert run_checks(("c1",), genome_wide=True, parameters=params, configured_morgans=20.0) == ()
-
-    # Non-genome-wide or unknown configured material emits no warning.
-    assert run_checks(("c1",), genome_wide=False, parameters=params, configured_morgans=0.5) == ()
-    assert run_checks(("c1",), genome_wide=True, parameters=params, configured_morgans=None) == ()
-
-    with pytest.raises(SettingsError, match="pedigree parameters"):
-        run_checks(("c1",), genome_wide=True, parameters=None, configured_morgans=2.0)
-
-
-def test_run_checks_wrapper_suppresses_warnings_on_non_genome_wide_cuts(tmp_path):
-    from haplotype_reconstruction.contracts.contigs import AnalysisContigs
-    from haplotype_reconstruction.stages.configure import configure, genetic_maps
-
-    settings = _load_vcf_settings(tmp_path)
-    params = configure(settings)
-    maps = genetic_maps(settings)
-    analysis = AnalysisContigs(("c1", "c2"))
-
-    class _StubSource:
-        kind = "vcf"
-
-        class header:
-            lengths = {"c1": 10_000_000, "c2": 10_000_000}  # 20 Mb * 5 cM/Mb = 1.0 Morgan (< 5 M)
-
-    assert len(_run_checks(settings, params, "run", analysis, _StubSource(), maps)) == 1
-    assert len(_run_checks(settings, params, "pedigree", analysis, _StubSource(), maps)) == 1
-    # Scatter commands, stop_after and max_contigs are not full genome-wide pedigree runs.
-    assert _run_checks(settings, params, "reconstruct", analysis, _StubSource(), maps) == ()
-    stopped = replace(settings, run=replace(settings.run, stop_after="painting"))
-    assert _run_checks(stopped, params, "run", analysis, _StubSource(), maps) == ()
-    capped = replace(settings, execution=replace(settings.execution, max_contigs=1))
-    assert _run_checks(capped, params, "run", analysis, _StubSource(), maps) == ()
+    example = create_example(tmp_path / "example", seed=17, contigs=2, length_bp=2_000_000, sites=100)
+    options = {"run": {"output": str(tmp_path / "short")}, "execution": {"cores": 1},
+               "genetic_map": {"rate_estimate": mode}}
+    prepared = check_run(load_settings(example, options=options), command="run")
+    assert prepared.settings.genetic_map.rate_estimate == mode
+    log = capsys.readouterr().out
+    assert "not assessable" not in log and "low-material regime" not in log
+    assert not prepared.paths.output.exists()
 
 
 def test_match_manifest_ignores_reference_vcf_and_optional_recombination_only():
@@ -254,7 +210,7 @@ def test_check_run_fails_fast_before_creating_outputs_or_doing_work(tmp_path):
         except SettingsError as err:
             outcomes["reuse_missing"] = (type(err).__name__, "reuse_records" in str(err))
 
-        # 5. Valid simulation settings pass check_run without creating outputs, check reach warning,
+        # 5. Valid simulation settings pass check_run without creating outputs,
         #    and refuse uninitialized non-init/run commands and bad contig selections.
         out5 = root / "out_sim"
         from haplotype_reconstruction.interface.example import create_example

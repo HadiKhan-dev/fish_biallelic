@@ -15,13 +15,13 @@ RATE_ESTIMATE_MODES = ("veto", "ignore", "adopt")
 
 @dataclass(frozen=True)
 class MapScaleParameters:
-    """The painting-based genome-wide recombination rate and its use by the material rule (4.19, DESIGN_MAPSCALE
+    """The painting-based genome-wide recombination-rate diagnostic (4.19, DESIGN_MAPSCALE
     rev 5, DESIGN_RELEASE).
 
     One rate in cM/Mb (Morgans per bp = rate 1e-8) for the fallback stretches of the working map (contigs without a
     map file, stretches beyond a file's knots), estimated after painting from per-sib transmission frames of the
     relatedness families (error-run chain on the painting's own emissions). It never changes the working map of any
-    stage; it decides only which material regime the pedigree applies (``mode``). Grids and guard constants are the
+    stage. The recorded mode identifies the configured map policy. Grids and guard constants are the
     rev-5 frozen estimator's (md5 404a44b6); the gate replaces rev 5's contig rule by information and material
     criteria (owner, 13 Nov: no count of chromosomes decides).
     """
@@ -30,10 +30,8 @@ class MapScaleParameters:
         default="veto",
         metadata={
             "provenance": (
-                "Owner, 14 Nov 2026 ([genetic_map] rate_estimate): veto (default) releases only what both the working "
-                "map's and the estimated map's regimes release; ignore reports the estimate only; adopt uses the "
-                "estimated map's regime alone when its interval excludes the working rate (test-agree, review3 "
-                "MUST-FIX 2), else both."
+                "[genetic_map] rate_estimate controls the early relatedness estimate. The later painting "
+                "estimate is diagnostic under veto, ignore and adopt. It cannot withhold or add a pedigree call."
             ),
         },
     )
@@ -200,7 +198,7 @@ class MapScaleParameters:
         metadata={
             "units": "expected crossovers",
             "provenance": (
-                "Rev 4/5 R2: adoption needs 60 expected crossovers on the kept families (2 x frame span x rate): "
+                "The stricter diagnostic flag requires 60 expected crossovers on the kept families (2 x frame span x rate): "
                 "about a 25 % half-width (R3) at Poisson precision; the information criterion that replaces rev 5's "
                 ">= 5 contigs together with the material-unit interval (DESIGN_RELEASE section 4)."
             ),
@@ -210,7 +208,7 @@ class MapScaleParameters:
         default=0.25,
         metadata={
             "units": "fraction",
-            "provenance": "Rev 4/5 R3: adoption needs a joint 95 % interval half-width of at most 25 % of the estimate.",
+            "provenance": "The stricter diagnostic flag requires a 95 % interval half-width of at most 25 % of the estimate.",
         },
     )
     usable_minimum_events: float = field(
@@ -218,7 +216,7 @@ class MapScaleParameters:
         metadata={
             "units": "expected crossovers",
             "provenance": (
-                "Review3 SHOULD-FIX 4: a non-adopted estimate may still take part in the veto only with 20 expected "
+                "The usable flag for reporting a discrepancy requires at least 20 expected "
                 "crossovers and an interval whose lower end lies above the grid floor; every dev and held-out "
                 "fallback had >= 46, the two V5 scaffold cells that decided on 19 and 4 events (interval lower end on "
                 "the floor) are refused."

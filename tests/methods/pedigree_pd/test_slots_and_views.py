@@ -15,7 +15,6 @@ from haplotype_reconstruction.stages.framework import load_product, publish_prod
 from haplotype_reconstruction.stages.pedigree.codec import PedigreeAdapter
 from haplotype_reconstruction.stages.pedigree.records import PRODUCT
 from haplotype_reconstruction.store.container import CheckpointFile, CheckpointMismatch
-from tests.methods.export import _builders as outputs
 
 
 def _partial(pairs):
@@ -107,14 +106,14 @@ def test_relative_proxy_memberships_preserve_pre_guard_views_and_only_use_usable
 
 @pytest.mark.method_unit("pd27")
 def test_pedigree_publication_requires_composed_views_and_checks_expected_identity(tmp_path):
-    product = outputs.make_pedigree()
+    product = builders.published_budget()
     adapter = PedigreeAdapter()
     file = CheckpointFile(tmp_path / "run.ckpt", kind="run")
     with pytest.raises(InputError, match="report inputs are incomplete"):
         publish_product(file, PRODUCT, "pedigree-source", replace(product, reports_complete=False), adapter)
     assert not file.has(PRODUCT)
     missing = replace(product, views=replace(product.views, search_diagnostics=()))
-    with pytest.raises(InputError, match="search row for every sample"):
+    with pytest.raises(InputError, match="view rows differ"):
         publish_product(file, PRODUCT, "pedigree-source", missing, adapter)
     publish_product(file, PRODUCT, "pedigree-source", product, adapter)
     restored = load_product(file, PRODUCT, "pedigree-source", adapter)

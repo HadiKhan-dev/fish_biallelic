@@ -204,16 +204,11 @@ class GeneticMapSection:
     rate_estimate: str = setting(
         "veto",
         "str",
-        "What the two genome-wide recombination-rate estimates (from full-sib families before discovery; from "
-        "the paintings before the pedigree) may change. Both stand in only for the fallback rate "
-        "(rate_cm_per_mb: contigs without a map file and stretches beyond a file's knots); map-file distances are "
-        "never rescaled. veto: the configured map is the map of every stage and the pedigree releases only what "
-        "both the configured map's and the painting estimate's material regimes release (it can only withhold). "
-        "ignore: the configured map everywhere, pedigree included; the estimates are reported, with a warning "
-        "when they disagree with rate_cm_per_mb, and nothing reads them. adopt: the family estimate becomes the "
-        "fallback rate of every stage when its gate passes, rate_cm_per_mb lies outside its 95 % interval and "
-        "at least five informative families were used; the pedigree then applies the painting estimate's regime "
-        "alone when its interval excludes the working rate, else releases only what both maps' regimes release.",
+        "With veto (default) or ignore, use the configured map throughout. With adopt, the early estimate "
+        "from relatedness can replace the fallback rate when its quality checks pass, the supplied rate lies "
+        "outside the estimated 95 % interval and at least five informative families contributed. This affects "
+        "map-free contigs and stretches beyond file knots. Distances within knots are unchanged. The later "
+        "painting estimate is diagnostic. All modes use the same pedigree decision on the prepared data.",
         ("veto", "ignore", "adopt"),
     )
 

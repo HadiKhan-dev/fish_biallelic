@@ -58,6 +58,10 @@ __pycache__/
 *.csv
 *.ped
 
+# Installed model coefficients and risk curves used by the pedigree decision.
+!/haplotype_reconstruction/science/pedigree/budget/*.npz
+!/haplotype_reconstruction/science/pedigree/budget/*.csv
+
 # Explicitly curated readable real-data handoffs.
 !deliverables/**/*.csv
 !deliverables/**/*.ped

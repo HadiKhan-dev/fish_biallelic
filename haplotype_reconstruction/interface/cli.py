@@ -57,9 +57,8 @@ def _add_run_options(command):
     command.add_argument(
         "--rate-estimate",
         choices=("veto", "ignore", "adopt"),
-        help="What the estimated recombination rates may change ([genetic_map] rate_estimate): veto (default) "
-        "lets the painting estimate only withhold pedigree calls, ignore keeps the configured map everywhere, "
-        "adopt uses the estimates where confident.",
+        help="With veto (default) and ignore, keep the configured map. With adopt, allow relatedness to "
+        "update the fallback rate. The painting estimate is diagnostic. Every mode uses the same pedigree rule.",
     )
     command.add_argument("--tie-reverse", action="store_true", help="Reverse arbitrary tie conventions (developer).")
     command.add_argument(

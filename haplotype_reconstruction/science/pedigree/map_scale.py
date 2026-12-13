@@ -1,4 +1,4 @@
-"""Estimate the working map's fallback rate from painted sib frames and decide how the material regime uses it.
+"""Estimate the working map's fallback rate from painted sib frames for the pedigree diagnostic.
 
 The late (painting) estimate er (DESIGN_MAPSCALE rev 5, release form DESIGN_RELEASE): one genome-wide rate r (cM/Mb)
 maximising the composite likelihood of every frame sequence's error-run chain (map_scale_chains.error_run_loglik, the
@@ -18,10 +18,9 @@ fallback rate sets; file contigs give the file-map ratio diagnostic instead (the
 - Interval: a crossed percentile bootstrap of families and material units. It replaces rev 5's contig bootstrap and
   its >= 5-contig rule (owner, 13 Nov 2026).
 - Adopted: not at a grid edge, >= minimum_events expected crossovers on the kept families, half-width <=
-  maximum_half_width, >= 2 families with frames, consistent. Usable (may veto): consistent, >= 2 families, not at a
+  maximum_half_width, >= 2 families with frames, consistent. Usable (diagnostic): consistent, >= 2 families, not at a
   grid edge, >= usable_minimum_events, interval lower end above the grid floor.
-- Route (mode): ignore -> working_map; veto -> both_maps when adopted or usable; adopt -> estimate when adopted and
-  the interval excludes the working rate (test-agree), both_maps when adopted otherwise or usable.
+- This late estimate describes the painting only. It never controls the pedigree release.
 
 Method: docs/methods/pedigree.md#map-scale.
 """
@@ -43,7 +42,7 @@ from .map_scale_frames import Frames, GuardResult, argmax_refined
 from .map_scale_parameters import MapScaleParameters
 from .material_parameters import MaterialParameters
 
-__all__ = ["MapScaleFit", "fit", "estimate_record", "route_of", "consistency", "joint_interval", "unit_segments"]
+__all__ = ["MapScaleFit", "fit", "estimate_record", "consistency", "joint_interval", "unit_segments"]
 
 _PER_BP = 1e-8  # cM/Mb to Morgans per bp
 
@@ -346,23 +345,6 @@ def gate(value: MapScaleFit | None, p: MapScaleParameters) -> tuple[bool, str, b
     return False, reason, usable, why
 
 
-def route_of(mode: str, adopted: bool, usable: bool, interval: tuple[float, float] | None,
-             working_rate: float) -> tuple[str, str]:
-    """The pedigree route of the estimate under ``mode`` (module docstring)."""
-    if mode == "ignore":
-        return "working_map", "rate_estimate = ignore: the estimate is a diagnostic"
-    if not (adopted or usable):
-        return "working_map", "no usable estimate"
-    if mode == "veto":
-        return "both_maps", "rate_estimate = veto: release only what both maps' regimes release"
-    assert interval is not None
-    if adopted and not (interval[0] <= working_rate <= interval[1]):
-        return "estimate", "rate_estimate = adopt: the adopted estimate's interval excludes the working rate"
-    if adopted:
-        return "both_maps", "rate_estimate = adopt: the adopted estimate's interval covers the working rate"
-    return "both_maps", "rate_estimate = adopt: the estimate is usable but not adopted"
-
-
 def _text(value: float) -> str:
     return f"{value:.3g}"
 
@@ -376,7 +358,7 @@ def estimate_record(value: MapScaleFit | None, file_value: MapScaleFit | None, g
         adopted, usable = False, False
         gate_reason = usable_reason = "every contig has a map file"
     interval = None if value is None else value.interval
-    route, route_reason = route_of(p.mode, adopted, usable, interval, working_rate)
+
     nan = float("nan")
     warnings = []
     if value is not None and interval is not None and (adopted or usable):
@@ -384,9 +366,6 @@ def estimate_record(value: MapScaleFit | None, file_value: MapScaleFit | None, g
             warnings.append(
                 f"the painting estimate of the fallback rate {_text(value.estimate)} cM/Mb, 95 % interval "
                 f"[{interval[0]:.2f}, {interval[1]:.2f}], excludes the working fallback rate {_text(working_rate)} cM/Mb"
-                + {"working_map": " (rate_estimate = ignore: nothing changes)",
-                   "both_maps": " (the pedigree releases only what both maps' regimes release)",
-                   "estimate": " (the pedigree applies the estimated map's regime)"}[route]
             )
     file_ratio = file_low = file_high = file_events = nan
     if file_value is not None:
@@ -432,8 +411,8 @@ def estimate_record(value: MapScaleFit | None, file_value: MapScaleFit | None, g
         gate_reason=gate_reason,
         usable=bool(usable),
         usable_reason=usable_reason,
-        route=route,
-        route_reason=route_reason,
+        route="diagnostic",
+        route_reason="the painting estimate does not control pedigree release",
         family=np.asarray(rows, dtype=np.int64),
         family_estimate_cm_per_mb=np.asarray(() if value is None else value.family_estimate, dtype=np.float64),
         family_events=np.asarray(() if value is None else value.family_events, dtype=np.float64),

@@ -22,10 +22,8 @@ therefore tested against known truth where it acts (simulated designs). The tabl
 | Release | Former ad hoc level | Rule |
 |---|---|---|
 | Family phase: genotype; ordered heterozygote and meiosis chain; phase-set continuation; junction pin | 0.9; 0.99; 0.999; 10 nats | `RELEASE_POSTERIOR` for the genotype and the ordered heterozygote; the same level for the set continuation and `RELEASE_LOG_ODDS` for the pin, which are decision statistics (a median of site orientation certainties; a profiled read contrast), not calibrated probabilities that a whole set or a pin is right |
-| Pedigree sibling guard: a witness's full-sib prior (the cap of its vote) | 0.67 / 0.96 / 0.99 in support bands cut at 0.5 / 0.75, fitted on known truth (4.17) | removed: estimated per guard pass from that pass's family checks, an isotonic empirical-Bayes share in support with the rule of succession per block ([PD23](pedigree.md#pd23)), not a release level; with no nonzero signed check in the run, the rule of succession on the witness's relatedness member support, (s U + 1) / (U + 2) over the U support units (price at most ln(U + 1)). The full-sib shares by those bands were 0.987 / 0.993 / 1.000 on the 4.32 benchmark. On the 25 simulated 4.32 runs with a guard and on TroMau no guard decision changed, and all 6,558 hypothetical sib-as-parent edges stay withheld. The transmission vote's coverage changed on adq: its lower prices set aside true sibs, 5 true edges lost the test (34 to 29 tested edges) and 4 were refitted and kept |
-| Pedigree transmission vote: a witness's non-child role prior | 0.01 | removed: derived from segment length and the declared painting-failure law, eps(L) / 5 per segment, in log space ([PD29](pedigree.md#pd29)): 0.0363 for 1 Morgan, 0.022-0.041 over the benchmark's segments of 0.59-1.13 Morgans. Refitted on 22 simulated 4.32 runs (1,614 tested edges with the 4.32 witness lists): no decision changed against 0.01 or against 0.0363 for every segment, and both double grandparents stay withheld |
-| Pedigree and relatedness cut-offs on decision statistics | ln 49 for orientation, 0.01 for exclusion, 10 nats for the map-scale guard and the relatedness family filter, ln 1000 for the sibling guard and the transmission vote | The budget's numbers on each statistic: `RELEASE_ERROR` as the [exclusion test's](pedigree.md#pd22) family-wise level; `RELEASE_LOG_ODDS` for the [orientation](pedigree.md#pd06) (smoothed full-fit order counts: reachable only with at least 499 kept sweeps, which the settings check), the [map-scale guard](pedigree.md#map-scale) and the relatedness family filter (profiled and composite deviance contrasts), and the [sibling guard](pedigree.md#pd23) and transmission vote (profiled scores). These are cut-offs on decision statistics, not calibrated posteriors; replays changing them one at a time gave byte-identical pedigree outputs on the tested designs |
-| Pedigree release resampling | 0.95 / 0.95 / 1.0 for low material, 0.7 / 0.7 / 0.8 for standard material | The [regime-specific cutoffs](pedigree.md#material-units) apply to configuration bootstrap, parent bootstrap and leave-one-unit-out stability fractions. |
+| Relatedness family filter | 10 nats | `RELEASE_LOG_ODDS` on the composite contrast. The painting-based pedigree map estimate is diagnostic. |
+| Pedigree assertions | Fixed material bands and resampling fractions | [Statement-specific estimated error](pedigree.md#pd18) at most `RELEASE_ERROR`. This empirical calibration depends on the simulated populations. |
 | Founder refit: an allele it decides (a called cell with a class prior, or a fill) | released as decided | released when its posterior log odds (the class prior, or flat for a fill, plus the carriers' reads) reach `RELEASE_LOG_ODDS`, decided on the final column, else unknown (counted with the ambiguous alleles). A call with one scoring carrier is published unknown: the refit cannot identify it, and its upstream call was released at local selection's search level (0.85, 2 supporters), not at the budget; the inference panel keeps it (the repaint and the family phase read it). A call with no scoring carrier keeps its upstream call, and the export withholds it unless a painted carrier observes it |
 | Founder site posterior: multimodal abstention | second optimum within 20 nats | within `RELEASE_LOG_ODDS` |
 | Assembly completion fills (cavity fill 0.99 with 2 supporters, occupancy gate, boundary links) | released | removed: the fill posterior was not calibrated ([u03](assembly.md#u03)) |
@@ -71,11 +69,11 @@ carrier rule.
 
 The contamination screen reads the label pair posterior instead (its painted genotype law, 4.36; painting.md,
 Contamination).
-The founder refit reads the decoded pairs with their posterior masses ([fr08](refit.md#fr08), 4.36). The pedigree
-and the family phase read the evidence release, the pedigree with its own label-error terms (the label posterior's
-error of each released label, 4.36, and its label-error allowances). Moving these readers and the 4.35 screen to the
-budget as well was tested by re-running five designs from the
-painting:
+The founder refit reads the decoded pairs with their posterior masses ([fr08](refit.md#fr08), 4.36).
+The pedigree uses the prepared local classes and trajectories from the evidence release. Its final
+assessment does not apply the older label-error allowances or sibling votes. Family phase also
+uses the evidence release. An earlier comparison moved these readers and the 4.35 screen to the
+publication threshold on five designs, with the following results.
 - on the long-read design with 1 % foreign reads in every library and no contaminated one, the contamination screen
   (which reads painted genotypes from the released classes) flagged three more libraries; the flagged parent's
   offspring lost 7 true parent edges (2 were gained: 33 to 28) and family-phase genotype errors rose 11 %;

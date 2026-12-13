@@ -1,10 +1,10 @@
-"""Compose the pedigree decision, exclusion request and release without executing tasks.
+"""Pure transitions for the separate configuration-score calculations.
 
-Owns PD27's pure transitions. Exclusion scoring supplies the requested dyads; relative scoring supplies reports.
-No engine, store, filesystem or logging belongs here.
-Method: docs/methods/pedigree.md#products-and-published-tables (PD17, PD22–PD27).
-Identity: guard before count; target prefix only; original edges and both guard passes
-must agree; slots are filtered rather than reassigned after withdrawal.
+The prepared-panel application path uses only the sample-count precheck here. Its sole decision is
+science.pedigree.budget.predict and its output projection is science.pedigree.budget_release. The score,
+exclusion and guard routines below serve method-level analyses of supplied score arrays. They cannot
+issue or veto a stored pipeline call.
+Method: docs/methods/pedigree.md#products-and-published-tables.
 """
 
 from __future__ import annotations

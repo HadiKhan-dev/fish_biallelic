@@ -1,124 +1,43 @@
 # Pedigree scoring and release
 
-Pedigree inference compares no-, one- and two-observed-parent states using painted ancestry, raw read evidence and genome-wide consistency. Every other sample is a candidate parent; names supply no biological prior. N is samples, C contigs, B bins, M selected markers, S source states, T admitted parent pairs and A configuration rows. Tempering, composite scores, projected source bridges, the bounded M2 panel and loopy family corrections are explicit approximations. Resampling supports and released edges remain distinct from complete best guesses.
+The decision sees prepared local founder classes and the corresponding painted paths for every sample.
+Every other sequenced sample is an eligible parent. A name supplies an identifier and breaks exact ties in
+slot order. No cohort or sex label supplies evidence.
+
+The run and scatter commands share one [decision](#pd18). The [material summary](#material-units) and
+[map-scale estimate](#map-scale) describe the input data. See [PD25](#pd25) for output semantics and
+[PD27](#pd27) for the checked graph. Sections on configuration-likelihood scores, bootstrap fits, exclusion
+certificates and sibling-guard votes describe the separate mathematical components exercised by method
+tests. Those components do not make a second call or veto a decision.
+
+N denotes samples, C contigs, B bins, M selected markers and S source states. For the score components,
+T denotes admitted pairs and A configuration rows.
 
 The sections below identify semantic units, not separately configurable pipeline steps. [Outputs](../user/outputs.md), [record contracts](../reference/records.md) and [costs](../developer/costs.md) describe their public boundaries.
 
 <a id="material-units"></a>
-## Material units and regimes
+## Material summary
 
-Pedigree preparation, map-scale frames and projected evidence read painting/refit_reference: the reference-resolution painting decoded again on the founder refit's founders (stage repaint, which runs in the pedigree step after every contig's refit). The order is painting -> founder refit -> second painting -> pedigree; the refit keeps the original painting as its input and never reads the second one. The second painting's record identity binds the reference painting's identity (hence the final assembly, the evidence, the working map, the run calibration and the fine painting) and the refit's. Both resolutions share the fine label-continuity outcome and the estimated contig genotype-outlier mass; reference-resolution copying chains are fitted separately. All pedigree bin constants keep their reference-bin units.
+The reference-resolution repaint on the refitted founders supplies the ordered components. The stage records
+the working map length U over their informative spans. A selector switch probability theta contributes
+`-0.5 * log(1 - 2 * min(theta, 0.499999))` Morgans per boundary. Gaps between components contribute zero.
+Nominal units follow `unit_morgans` and `tail_morgans` for descriptive reporting. Neither U nor the number
+of nominal units is an input to the trained classifier or a release threshold. Information can still change
+with the number and extent of observations. Short panels may leave many questions unresolved.
 
-**Observation law from the refit on (4.34).** Every likelihood the pedigree reads (source emissions, the children's
-markers and read terms, BACKGROUND's conditioned allele, the exclusion statistic, the map-scale frames) passes the
-[allele-loss channel](observation.md#ob02) at the run's site rates ([refit fr09](refit.md#fr09)), the same law as the
-repaint it reads; a missed heterozygote's REF-only reads then count as weak evidence against the variant, and its read
-class factors are those of dosage 0. At sites with $m=0$ (all sites of a run without hard sites) nothing changes.
-
-The pedigree decides by the amount of material, never by a count of chromosomes, contigs or components.
-The genome axis is the working-map coordinate of every scored painting bin: contigs in configured order, painting
-components in map order. For a component's selector probabilities theta, each boundary adds the Haldane distance
-`-0.5 * log(1 - 2 * min(theta, 0.499999))`; the component's first bin sits at the running offset of the components
-before it, so gaps between components (and half-bins at their ends) count nothing. U, the run's material, is the
-last coordinate: the working Morgans of its informative components. The configured map is used whether or not its
-rate is declared measured; a wrong rate scales U, and with it every cut below, by the same factor. Painting
-fragmentation can move U: a gap between painted components counts nothing.
-
-The axis is cut into consecutive units of 1 working Morgan (`MaterialParameters.unit_morgans`). A final piece shorter
-than 0.5 Morgan (`tail_morgans`) joins the unit before it, so a run holds round(U) nominal units. A bin belongs to
-unit min(floor(x), last); a bin exactly at a cut belongs to the unit on its right; empty nominal units are omitted.
-Units may straddle components and contigs: chromosomes assort independently, so a straddling unit is no more
-dependent on its neighbours than a unit inside one chromosome. Unit composition depends on the configured contig
-order, a deterministic convention.
-
-The regime reads U alone and is chosen before score tasks, uniformly for every child:
-
-- U < `assessable_morgans` (5): a completed `not_assessable` pedigree: unresolved states, count bounds [0, 2], no
-  edges or counts, no best guesses and absent fit diagnostics.
-- `assessable_morgans` <= U < `standard_morgans` (12) uses the low-material regime with exposure and
-  informative minimums of one unit.
-- U >= `standard_morgans` uses the standard regime with exposure and informative minimums of three units.
-
-The low-material regime requires configuration and parent bootstrap fractions of at least 0.95 and a
-leave-one-unit-out (LOBO) fraction of 1.0. From `standard_morgans`, the cutoffs are 0.7 for configuration and
-parent bootstrap and 0.8 for LOBO. See the [pedigree release rule](#pd18).
-
-Every unit counts one in exposure, the informative minimums, the bootstrap and LOBO, whatever its length.
-Units of one chromosome are correlated at lag one (adjacent 1-Morgan units 0.12 to 0.22 for relatives, lag two at most
-0.04), so one 10-Morgan chromosome in ten units holds about 7.3 to 8.2 effective units. The cuts come from an
-empirical calibration using the previous regime-specific release rules. The calibration simulated 60 genomes of
-single chromosomes from 0.5 to 15 Morgans across six cohort designs (complete families, small families, mixed,
-backcross, random half-sibs and a parent-free sib-rich design) at depths 1 and 5. With the configured map equal to
-the generating map, it compared each U band with multi-chromosome genomes of at least 15 Morgans.
-
-- Below 5 Morgans the former low-material rule released non-parents in mixed-family designs (12 of 971 releases at 3.5 to
-  5 Morgans, none of 600 at 5 to 7) and in small families; from 5 Morgans every design passes.
-- Below 12 Morgans the former standard rule released more non-parents than at 15 Morgans and above in small families
-  (about 2 % against 1.45 %) and more edges in the parent-free sib-rich design (0.1 to 0.5 per 100 parentless
-  children against 0.03); from 12 Morgans no design shows an excess. The tests have little power per design near
-  the cut (0.1 to 0.4): these are the cuts the data support, not demonstrated equivalence.
-- In designs with sequenced parents the former low-material rule released no non-parent in 74,328 releases from 8
-  Morgans, at 0.5 to 3 points lower recall than the former standard rule.
-
-Limitations of the rule:
-
-- **The cuts are in true Morgans and the rule reads the working map.** U is measured on the map the run uses (the
-  map file, else `rate_cm_per_mb`), whether or not the rate is the organism's. A map k times too long scales every
-  cut down by k in true Morgans: with a configured rate 2.5 times the true one, 12 configured Morgans are about
-  4.8 true Morgans, where the former standard rule released relatives as parents (a sib-rich parent-free design read
-  on such a map with the cut at 9.5 released 4.5 edges per 100 parentless children). The cuts hold only on a
-  working map in true Morgans: a measured map or a correct genome-wide rate. Since 4.19 the painting-based
-  estimate of the fallback rate guards the regime ([map scale](#map-scale)): by default a call is released only when
-  the configured map's and the estimated map's regimes both release it.
-- **Sib-rich parent-free designs.** In an end-to-end check of the former rules (64 cells spanning 10 to 15
-  Morgans), a parent-free design released one non-parent through the primary release rule (1.7 edges per 100
-  parentless children). A small-family design at depth 1 and 13 Morgans released one wrong zero-parent call.
-- Long single chromosomes and sib-rich parent-free designs remain the least tested inputs; unit composition and the
-  orientation cap read the same working map.
-
-Each contig's score task scores its pieces of the genome units (a piece is a maximal run of one component's bins in
-one unit) from the barrier's cut list, computed from every informative prepared layout; the score identity binds the
-contig's offset, last unit, cut list and genome-wide uniform-fallback flag, and the screen identity binds every informative contig's preparation, so a
-change in an earlier contig re-scores the later ones. Forward log increments are credited per bin without restarting
-chains; junctions use the component's traced minimum-switch schedule; transmission keeps its whole-component
-four-state filter; so every piece field is a sum of per-bin increments and the stacking sums pieces into units
-exactly. Retained M1 uses raw piece scores. Other identities share the child's floor
-`M0_unit + bins_unit / bins_genome * (sum_k F_k - M0_genome)`: the screen's genome floor deficit spread over all units
-by bins, so the floors of a child sum to its genome floor. The screen's contig floors are F_k = M0_k - t bins_k /
-bins_genome ([ps12](#ps12)), so a child's floor is M0_unit - t bins_unit / bins_genome up to rounding. This is an
-imputed profile, not raw M1. Per-contig reports (evidence summary, painted junctions) are built from the pieces before
-they are summed into units.
-
-The M2 panel holds every retained eligible pair of a child below the per-child cap, so the full fit, the unit
-omissions and the bootstrap fits all see the same complete set of two-parent configurations of retained parents; a
-capped child's panel is incomplete in every fit and flagged. Resampling is conditional on full-data
-preparations, source factors and schedules: later increments still depend on the filter states propagated through
-an omitted unit. It measures conditional stability, not calibrated confidence or independent segregation.
-
-LOBO aggregation is linear in the unit count: full additive totals minus one unit, distinct presence counts minus
-that unit's flags, and graph-order moment totals minus its moments; the decisions equal per-unit refits. Each fit
-still refits family and graph selection. Arrays cost H (units) times their eligible-edge/panel axes; each float64 H by
-E array costs 8 H E bytes, plus N by N orientation statistics, shared inputs, score decode/stack buffers and worker
-scratch. At N = 2,800 the decision task needs about 1.1 GB per unit (about 47 GB for a 42-Morgan genome) and the
-score records about 0.19 GB per unit.
-
-Parameters by name: `unit_morgans`, `tail_morgans`, `switch_clip`, `assessable_morgans`, `standard_morgans`.
-Values and provenance are in the
-[generated parameter reference](../reference/parameters.md).
-
-Implementation: [science/pedigree/regimes.py](../../haplotype_reconstruction/science/pedigree/regimes.py),
-[science/pedigree/blocks.py](../../haplotype_reconstruction/science/pedigree/blocks.py),
-[science/pedigree/stacking.py](../../haplotype_reconstruction/science/pedigree/stacking.py),
-[science/shared/material.py](../../haplotype_reconstruction/science/shared/material.py).
+Each component restarts its trajectories. Within a bin, paths with identical selected-marker alleles are
+pooled into a local class, and unknown painted labels stay unknown. The classifier receives these local
+classes and the corresponding trajectory labels, the component sizes and the number of contributing contigs.
+It can exploit path continuity without treating a pair of identical within-bin haplotypes as distinguishable
+ancestors. See [the prepared adapter](../../haplotype_reconstruction/stages/pedigree/prepare.py) and
+[the view construction](../../haplotype_reconstruction/science/pedigree/budget_release.py).
 
 <a id="map-scale"></a>
-## Map scale: the material regime under an estimated fallback rate
+## Map scale
 
-The cuts above are in true Morgans, but U is measured on the working map. Where the working map is the fallback rate
-(`[genetic_map] rate_cm_per_mb`: contigs without a map file, and stretches beyond a map file's knots), the pedigree
-checks that rate against a painting-based estimate before it chooses the regime. The estimate is the late of the
-run's two rate estimates ([rl20](relatedness.md#rl20) is the early one): it never changes the working map of any
-stage, only which regime's rule the pedigree applies.
+The early [relatedness estimate](relatedness.md#rl20) can change the working map before discovery with
+`adopt`. Both `veto` and `ignore` keep the configured map. The following painting-based estimate is
+diagnostic in every mode. The pedigree uses the supplied prepared panel once.
 
 **Estimate (er).** One genome-wide rate r in cM/Mb, from the released paintings of the relatedness families of at
 least two members. For each member (the target) and painting component, the other carriers (members and the
@@ -155,15 +74,15 @@ process in both models, so the test does not select on a sib's crossover count).
 - **What it estimates.** The event-weighted mean recombination rate of the meioses of the sibships that give frames.
   In a multi-generation cross those may be one generation's meioses (in a real cichlid cross 175 of 181 expected
   events came from two sibships). This is a statement about which sibships give frames, not about parentage.
-- **Bias, stated honestly (review3 MUST-FIX 1).** On held-out simulations the adopted estimates read 0.85 to 1.08 of
+- **Bias of the painting estimate.** On held-out simulations the adopted estimates read 0.85 to 1.08 of
   the generating rate. The bias depends on the rate: about -5 % at 5 to 8 cM/Mb, but approximately unbiased at
   2 cM/Mb, where seven genomes read 0.95 to 1.08 (mean +0.2 %; up to +8 %). Rerunning those seven genomes with a
   correct configured map (2 instead of 5 cM/Mb; same meioses) moved the estimate by -0.4 % on average (-3.2 % to
   +2.7 %): the high readings at 2 cM/Mb are the estimator's own, not a pull towards a too-long configured map. The
   simulations follow Haldane's model; under crossover interference the chain over-reads by about 2 to 5 % (an
   untested bias on real data, in the risky direction). The estimate is therefore not a conservative (low) reading at
-  low rates, which is why it may only veto by default and is adopted only under test-agree.
-- **Material units (two-pass Stage-1 unitization).** Stage 1 fits the preliminary recombination rate `er_p1` and misfit
+  low rates. The pipeline reports this estimate for interpretation only.
+- **Material units for the interval.** Stage 1 fits the preliminary recombination rate `er_p1` and misfit
   weight `delta` on the fine rate grid (`frame_loglik`), then scales frame coordinates to Stage-1 realized Morgans
   (`pos * 1e-8 * er_p1` on map-free contigs, and linearly rescaling file-map spans to `er_p1 * 1e-8 * p_span` when
   `er_p1` is finite and positive) before cutting equal-material units (`unit_segments`, `MaterialParameters.unit_morgans`
@@ -187,97 +106,23 @@ process in both models, so the test does not select on a sib's crossover count).
   and detect a shifted family at least as often; no gate decision changed on those genomes.
 - **Interval.** A crossed percentile bootstrap (`bootstrap_replicates`, fixed `bootstrap_seed`) of families and
   material units. At least `minimum_interval_units` units and two families are needed.
-- **Adopted** (may replace the working map's regime in adopt mode): not at a grid edge, at least `minimum_events`
+- **Adopted** (the stricter diagnostic quality flag) requires an interior estimate, at least `minimum_events`
   expected crossovers on the kept families (2 x frame span x r), 95 % half-width at most `maximum_half_width`, at
-  least two families with frames, consistent. **Usable** (may veto): consistent, two families, not at a grid edge, at
+  least two families with frames, consistent. **Usable** is a diagnostic flag requiring consistency, two families, not at a grid edge, at
   least `usable_minimum_events` expected crossovers and an interval whose lower end lies above the grid floor.
 
 **Map files.** The estimate is fitted on the map-free contigs only: it must estimate the fallback rate, the quantity
 it stands in for, and file contigs (another, varying rate) would contaminate it. Frames on map-file contigs, inside
 the files' knots, give a diagnostic instead: the same chain on file-map coordinates estimates the ratio of the painted
 crossover rate to the file map's, with a warning when its interval excludes 1. A genome fully covered by map files has
-the same map under every mode, so the veto never acts there.
+the same map under every mode.
 
-**Routes.** `[genetic_map] rate_estimate` (command line `--rate-estimate`):
+**Reporting.** The painting estimate and its quality checks appear in `pedigree/summary.json` with the
+`diagnostic` route. A discrepancy with the supplied map may warrant investigating painting quality.
+The warning and estimate never force a pedigree decision or a second estimator pass.
 
-| Mode | Route | Regime |
-|---|---|---|
-| `ignore` | working_map | the working map's alone; the estimate and its warnings are reported, nothing reads them (the forced configured map) |
-| `veto` (default) | both_maps when the estimate is adopted or usable, else working_map | a call is released only when both maps' regimes release it |
-| `adopt` | estimate when adopted and its interval excludes the working rate (test-agree, review3 MUST-FIX 2); both_maps when adopted with an interval covering the working rate, or usable; else working_map | the estimated map's regime alone on the estimate route |
-
-The working rate is the working map's fallback rate: `rate_cm_per_mb`, or in adopt mode the early estimate when
-[rl20](relatedness.md#rl20) adopted it. Both estimates are fitted on paintings made under that one working map.
-
-**Material under the estimated map.** U is recomputed from the same prepared layouts: preparation records, for every
-selector boundary, the part of its bin-centre interval measured by the fallback rate (all of it on a map-free contig,
-the stretches beyond the knots otherwise; `PreparedComponent.selector_fallback_bp`), and each boundary's working
-Morgans d becomes d + (r - r_working) 1e-8 x that length, its switch probability recomputed as preparation computes it.
-The same is done at the interval's ends: when the cut-offs lie inside [U(lower end), U(upper end)] the run log, the
-pedigree summary and the material statement carry a straddle warning, whatever the route (the decision uses the point
-estimate).
-
-**Which pedigree quantities read the estimated map.** Only the regime: U against the assessable and standard
-cut-offs. The material units, the genome axis, unit weights, the D7 floors, the D8 orientation caps and the exclusion
-weights keep the working map. The cut-offs are what the calibration fixed in true Morgans and what the map-scale
-studies measured; moving the rest would need its own validation and a second scoring of every contig. In adopt mode
-the early estimate already moves the whole working map when it is confident.
-
-**Both maps: the explicit intersection.** When the two maps put U in different regimes, the lower regime's rule runs
-the whole pedigree and the higher regime's rule runs to its released calls (no publication); a pedigree call is
-released only when the higher regime releases the same call (observed-parent count and parents), and an edge only
-when both release it. The intersection uses both fits because the regimes have different exposure and
-informative-unit minimums. Withheld calls become unresolved with status `material_veto` (release
-evidence `material_veto`);
-edges released by both survive as marginal edges, as after the sibling guard; the views keep the parents before the
-veto. A not-assessable lower regime gives the not-assessable product. The route can only withhold relative to the
-working map's regime: it never releases a call that regime does not release. When the lower regime is the estimated
-map's, its own rule usually withholds what the working map's regime alone would release (the veto pass then has
-nothing left to withhold); the report therefore counts what the product withholds relative to the working map alone,
-whichever rule withheld it, and the veto pass's share separately. On the estimate route (adopt) the working map's
-regime also runs to its released calls, only to be counted (the product can then also add calls).
-
-**Reports.** The run log prints the estimate, its route and its warning once, in every mode, then the material
-statement: the regime under the working map alone and under the estimated map, the applied regime, and the released
-calls and edges the product withholds (and adds) relative to the working map alone.
-`pedigree/summary.json` carries `material` (U of each map, `working_regime`, `estimate_regime`, `applied_regime`,
-`veto_regime`, the `withheld_*` and `added_*` counts relative to the working map alone, the veto pass's `vetoed_*`
-share, straddled cut-offs and the statement; the counts are -1 when the product is not assessable but the working map
-alone is, since its releases are then not computed) and, with `veto` and `adopt`, `map_scale` (the estimate, interval,
-gate, route, family rows, file-map ratio and warning: record `pedigree/map_scale`; null with `ignore`, where nothing
-in the pedigree reads the record).
-
-**Evidence.** On 195 lab genomes the release code reproduces the rev-5 lab estimator's (contig, family) tables to
-4e-12 nats and every rev-5 gate decision; the consistency test on material units (4.21) changes none of the release
-gate's decisions on them. With the release gate (families x units, no contig rule): adopted estimates
-read 0.85 to 1.08 of the generating rate on the development sets (46), held-out sets (23) and single- and
-two-chromosome cells (15); none above 1.10; no interval's lower end above the generating rate. Usable-only estimates
-(veto) read 0.70 to 1.33; every interval covered the generating rate. The intertwined-families case that rev 5's
-contig rule guarded (three contigs, 30 expected crossovers, interval at the grid floor) is neither adopted nor usable.
-
-Cost: frames, guard and fit in seconds to minutes on 8 cores (35 to 225 s on simulated genomes of 66 samples); memory
-O(relevant samples x S^2 x B) for the emission caches of every component, and the target test's 25-symbol emissions.
-The number of labels enters through the painting's S states. Frames cache fixed-width class matrices; the
-foreign class, when carried, is one of their classes.
-The builder reads the contig's complete selected-site sequence for the operators between frames. The graph reads paintings on
-independent tasks and gathers frame tasks in contig, component and family order. Each target-removal decision
-requires the previous round's genome-wide evidence. The rate fit parallelises independent sequence and rate cells.
-
-Parameters by name: `mode`, `guard_nats`, `target_share`, `target_iterations`, `rate_grid`, `coarse_rate_grid_spec`,
-`misfit_weights`, `pair_error_rates`, `target_entry_rates`, `target_exit_rates`, `error_run_starts`,
-`error_run_ends`, `consistency_alpha`, `drop_margin`, `bootstrap_replicates`, `bootstrap_seed`,
-`minimum_interval_units`, `minimum_events`, `maximum_half_width`, `usable_minimum_events`
-(`PedigreeParameters.map_scale`). Values and provenance are in the [generated parameter
-reference](../reference/parameters.md).
-
-Implementation: [science/pedigree/map_scale.py](../../haplotype_reconstruction/science/pedigree/map_scale.py),
-[science/pedigree/map_scale_frames.py](../../haplotype_reconstruction/science/pedigree/map_scale_frames.py),
-[science/pedigree/map_scale_kernels.py](../../haplotype_reconstruction/science/pedigree/map_scale_kernels.py),
-[science/pedigree/map_scale_chains.py](../../haplotype_reconstruction/science/pedigree/map_scale_chains.py),
-[science/pedigree/map_scale_reads.py](../../haplotype_reconstruction/science/pedigree/map_scale_reads.py),
-[science/pedigree/material_veto.py](../../haplotype_reconstruction/science/pedigree/material_veto.py),
-[science/pedigree/regimes.py](../../haplotype_reconstruction/science/pedigree/regimes.py),
-[stages/pedigree/map_scale.py](../../haplotype_reconstruction/stages/pedigree/map_scale.py).
+Implementation: [science/pedigree/map_scale.py](../../haplotype_reconstruction/science/pedigree/map_scale.py)
+and [stages/pedigree/map_scale.py](../../haplotype_reconstruction/stages/pedigree/map_scale.py).
 
 <a id="ps01"></a>
 ## ps01 Scoring-side candidate universe, dyad sets and evidence-free candidates
@@ -736,22 +581,15 @@ Parameters by name: `alpha`, `bet_sizes`, `window_widths_bp`, `exclusion_dyad_ba
 Cost and scope: At most the full bet/window dyad scan; certification can stop a dyad after a completed window proves the threshold.
 
 <a id="ps22"></a>
-## ps22 Scoring orchestration, records, identities and resume
+## ps22 Preparation, records and resume
 
-Publish prepared, selective-screen, M2 ranking, piece-score and exclusion records under their distinct checked identities. A score identity binds the scoring parameters, the material partition rule and the contig's placement on the genome axis (offset, last unit, cut list and genome-wide uniform-fallback flag), never the regime or release thresholds; an exclusion identity binds the contig's log weight. Reuse the selective screen as a whole, other products at their declared contig granularity, and rebuild the deterministic candidate panel from records. Keep state counters distinct from timing diagnostics. Worker count, completion order, resident caching and memory pacing cannot alter scientific values or admission.
+Preparation publishes the ordered components and a small layout summary for each included chromosome. The
+normal run schedules those alongside the painting map diagnostic. A scattered gather verifies and reuses the same
+records. Only the equivalent ordered panel goes to [PD27](#pd27). Selective score panels, resampled stacks and
+dyad exclusion requests are outside this task graph.
 
-Ranking and piece scoring re-read their CPU teams between batches. Tiles of one child's candidate rows reuse its
-bin transfers and the scalar products of adjoining rows that share their first parental source. Tiles are assigned
-to the live team according to observed markers and class widths, keeping each forward chain in bin order. Independent
-contig tasks share the node's CPU budget and publish their own complete records. A scattered caller can also score
-contiguous child ranges of a contig, then join the ranges in the original pair order and publish one complete record.
-The panel gathers the same upward-rounded chromosome keys in either case.
-
-Implementation: [stages/pedigree/exclusion.py](../../haplotype_reconstruction/stages/pedigree/exclusion.py), [stages/pedigree/prepare.py](../../haplotype_reconstruction/stages/pedigree/prepare.py), [science/pedigree/run.py](../../haplotype_reconstruction/science/pedigree/run.py), [stages/pedigree/records.py](../../haplotype_reconstruction/stages/pedigree/records.py), [contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-Parameters by name: `preparation`, `scoring`, `exclusion`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
-
-Cost and scope: Task/record orchestration plus the costs of prepared components, bounds, scores and exclusion; no extra search.
+Implementation: [stages/pedigree/prepare.py](../../haplotype_reconstruction/stages/pedigree/prepare.py).
+Cost and scope: one prepared chromosome per concurrent reader, followed by the compact label tracks.
 
 <a id="pd01"></a>
 ## pd01 Candidate universe (every sequenced sample)
@@ -1122,49 +960,145 @@ Cost and scope: O(H A + H N² (PD07) + (H + R)(birth-order fit, [pd08](#pd08)) +
 <a id="pd17"></a>
 ## pd17 Material reach and the material statement
 
-The reach record states U, the resampled units and the cut values of the [material regimes](#material-units): whether the pedigree is assessed (U >= `assessable_morgans`) and which material regime applies. The precheck refuses fewer than three samples only. Before a genome-wide run the command line warns when the configured working map of the analysed contigs (their configured lengths on the run map) lies below a cut; the informative material is measured after painting and is at most that. Reach is a material statement, not a released pedigree call.
+The reach report gives the observed working length, nominal units and the budgeted release statement described
+[above](#material-units). The two length cut values are absent. No preflight warning can determine whether a
+parent will be released before the prepared data have been assessed.
 
-Implementation: [science/pedigree/regimes.py](../../haplotype_reconstruction/science/pedigree/regimes.py), [science/pedigree/run.py](../../haplotype_reconstruction/science/pedigree/run.py).
-
-Parameters by name: `assessable_morgans`, `standard_morgans`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
-
-Cost and scope: O(B) over the prepared layouts. These terms describe the unit's work/storage dimensions; iteration and candidate limits are the named parameters above.
+Implementation: [science/pedigree/budget_release.py](../../haplotype_reconstruction/science/pedigree/budget_release.py).
+Cost and scope: O(B) over the prepared layouts.
 
 <a id="pd18"></a>
 ## pd18 State and exact-configuration release
 
-Test state support and informative units first. Require at least one identified named parent for M1 and M2.
-Test parent stability and orientation separately. Exact configurations also require local and graph agreement
-and configuration support. All fraction thresholds are inclusive. The status distinguishes eligibility,
-no stable parent, insufficient state support, graph conflict, unresolved orientation and unresolved identity.
+Each sample can receive one statement. An exact pair names both observed parents. A singleton names one and
+asserts the other is absent. A zero asserts that neither parent is present. A partial names a parent but
+leaves the total count open. A second-parent set names one anchor, confirms that both parents are
+present and gives an unordered set of alternatives for the other identity. Withholding makes no claim.
 
-Implementation: [science/pedigree/release.py](../../haplotype_reconstruction/science/pedigree/release.py).
+For a second-parent set, success requires three facts together. Two parents are present in the panel,
+the anchor is one of them, and the other belongs to the reported set. The joint risk covers this entire
+statement. It gives no candidate an individual release probability. When no set can be released, the
+ordinary partial may still name one parent with a count range of one to two.
 
-Parameters by name: `thresholds`, `low_bootstrap`, `low_leave_one_out`, `minimum_informative_units`, `orientation_reversal_probability`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+The model enumerates every pair of eligible donors using bit sets over the jointly observed bins. It retains
+their best residuals, closest competition and evidence by donor. Dyad summaries track missingness,
+contradictions, sharing and switches along candidate paths. Fitted coefficients convert these and ancestry
+features into scores. Further checks compare a proposed individual to competing relatives and test evidence
+for absence among remaining candidates. Directed cycles prevent implicated proposals from being used as
+parents. Absence requires positive evidence and cannot be inferred simply because all names were withheld.
 
-Cost and scope: O(N). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+For absence, a low estimate from any single score supplies a rank. A seventh calibration curve evaluates
+the combined selection on the remaining eligible samples. The final allowance is at least the smallest
+individual estimate. The absence check uses the named graph before the final competition adjustment.
+
+The [competition adjustment](../../haplotype_reconstruction/science/pedigree/budget/competition.py) can
+increase the risk of a pair or an individual parent when the panel supports competing paths. It uses
+the frequency of labels private to one sample, unexplained dyads, differences in estimated generational
+depth and sharing of unordered genotypes. Evidence of transmission and independent support for the
+same pair mitigate the adjustment. The scales describe graded penalties and do not classify the panel
+or choose a different estimator.
+
+When this adjustment withdraws a pair, it can also invalidate the inferred direction behind a singleton.
+Any withdrawn name can remove a reverse-direction exclusion supporting a zero. Such dependent answers
+become unresolved even if their own candidate allowance remains small. The competition adjustment can only withhold
+answers. It never substitutes a different name or count.
+
+A calibrated set is considered only for a released individual parent. For every alternative, the panel
+compares the child's remaining trajectory against that donor on bins where the anchor explains one copy
+and all three trajectories are known. It requires coverage for every alternative. The proposal retains
+at least two candidates, all ties at the second rank, and competitors as compatible as the leader after
+discounting their most discordant component. A proposal spanning all alternatives conveys no restriction
+and is withheld. An alternative that would make the named graph cyclic also prevents release. These are
+per-alternative checks. The method makes no claim that arbitrary choices across different rows form a
+jointly consistent graph.
+
+The eighth fitted curve converts the combined evidence into the error allowance for the whole set
+statement. It considers coverage, discordance, competing ancestry paths and the extent of support for pairs
+and singles elsewhere in the panel. A set that does not meet the error target leaves the one-parent
+assertion and its unresolved count unchanged. No individual member inherits the risk of the joint statement.
+See [set proposal and release](../../haplotype_reconstruction/science/pedigree/budget/second.py).
+
+### Sensitivity to cryptic relatives
+
+Related candidates can jointly fit a child whose second parent is absent. Before reading the empirical
+curve, the score is multiplied by the exponential of a nonpositive penalty. The penalty grows with
+differences in estimated generational depth where unordered genotypes recur and with evidence of private
+labels, unexplained paths and many singleton assignments. The score is an empirical ranking.
+Its scale has no direct kinship interpretation.
+
+If every leading candidate through the second rank, including ties, already has a named child in the
+released graph, a conflict concentrated in one component can soften the penalty. Children can share
+relatives and observations. This corroboration makes no independence assumption. The multiplier stays
+at or below one. With the non-increasing error curve, this adjustment can only withhold sets. It cannot
+introduce another candidate or change the named edges. The set curve was fitted before this additional penalty. Its development target required both
+the correct named anchor and a true second parent within the first two ranks including ties.
+The actual release can include additional candidates when the discordance is localized.
+The final joint decision was then tested on independent simulated pedigrees.
+
+For each possible statement the fitted risk curves supply an estimated allowance for error, on the scale
+of a fraction. A release must satisfy `RELEASE_ERROR` and the graph and competing-claim checks. The target is
+0.001 per issued statement. This is an empirical estimate under the fitted simulation laws. Rates may differ
+in populations with different missingness, family structure or errors. The candidate allowances do not form a
+posterior distribution. With no observed bins the method abstains throughout.
+
+### How the error target was checked
+
+The six fitted coefficient files and eight empirical curves are versioned with the package. The curves
+order the estimates by evidence using monotone regression. The independent check scored final statements
+against simulated direct parents after selection and graph withdrawals. It used one independent panel
+per observation for each question. Related children are never counted as independent evidence.
+
+On 1,500,000 panels with one target balanced across the three true parental counts, complete answers
+were issued for 88,372 targets. Ten were incorrect. Among 35,728 declared zeros, one was incorrect.
+Among 14,180 exact singletons, none was incorrect. There were 9 errors among 38,464 pairs and 6 among
+19,366 individually named partials, including those subsequently eligible for a set.
+
+The set check counted an entire issuing family as wrong if any set failed. Both experiments removed
+a direct parent of a designated last-brood child and omitted earlier sources. Other relatives in the
+same family could still have both parents present. One experiment used a broad range of designs.
+The other concentrated on 8–10 short chromosomes with low label error to generate more ambiguity.
+
+| Simulated panels | Families with sets | Families with any wrong set | Correct sets / issued | Correct sets / true pairs with a base partial |
+| --- | ---: | ---: | ---: | ---: |
+| 425,000 broad omissions | 1,174 | 1 | 2,125 / 2,126 | 1.81% |
+| 201,278 enriched omissions | 12,000 | 1 | 28,494 / 28,495 | 18.64% |
+
+The enriched experiment stopped at the 12,000th issuing family independently of the errors. The
+combined upper bound was 0.0817% for the realized mix of issuing families, using a one-sided
+exponential moment bound for independent indicators with different risks. The nine base questions
+used exact binomial limits. Each check spent 0.05/11, reserving one share for an earlier failed
+set design. The broad experiment alone has an adjusted exact upper bound of 0.641%, so it cannot
+establish 0.1% independently. This study used inherited label tracks, missing observations, label
+merging and noise. It cannot quantify error on a particular real cross or every upstream failure mode.
+
+Implementation: [science/pedigree/budget/panel.py](../../haplotype_reconstruction/science/pedigree/budget/panel.py),
+[decision](../../haplotype_reconstruction/science/pedigree/budget/decide.py) and
+[graph conditioning](../../haplotype_reconstruction/science/pedigree/budget/postgraph.py).
+
+Cost and scope: the panel scan requires O(N² B) for pairwise masks and O(N³ ceil(B/64)) for donor-pair
+comparisons. It keeps dyad tables and a per-worker bit mask rather than an N³ count cube.
 
 <a id="pd19"></a>
-## pd19 Complete (full-data acyclic) view
+## pd19 Complete view
 
-Publish the complete acyclic best-guess view from graph rows, retaining the order-restriction ([pd13](#pd13)), displacement and unresolved-state reasons. A displaced row is not release eligible merely because it is acyclic. The complete view is not a release and remains unchanged by the sibling guard.
+The complete relationships table contains resolved exact configurations. Rows with no exact configuration
+stay unresolved, even if the edge graph contains one supported parent. The same complete calls enter
+simulation scoring for exact-configuration credit.
 
-Implementation: [science/pedigree/release.py](../../haplotype_reconstruction/science/pedigree/release.py).
-
-Parameters: supplied typed inputs and the stage’s [parameter record](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md). This unit has no additional independent setting.
-
-Cost and scope: O(N). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Implementation: [science/pedigree/budget_release.py](../../haplotype_reconstruction/science/pedigree/budget_release.py).
+Cost and scope: O(N).
 
 <a id="pd20"></a>
-## pd20 Marginal (partial) edges
+## pd20 Marginal edges
 
-Start with exact released configurations. For other children without graph conflict and with sufficient informative units, retain a slot only when local and graph parents agree and both sets of parent supports pass. Require resolved orientation to release the edge, otherwise record orientation withholding. The state itself need not have passed release cutoffs. Increase the minimum parent count from retained edges without lowering its unresolved maximum.
+The edge graph includes every named released parent. A marginal assertion gives a lower bound of one and an
+upper bound of two. A calibrated second-parent set instead fixes both count bounds at two. It still
+releases only the individually supported anchor. The list of alternatives cannot change the phase edge
+identity. A fully unresolved row gives bounds zero and two, while each exact answer has equal bounds.
+Family phase and recombination condition on the oriented edge list. Counts alone add no conditioning link.
 
-Implementation: [science/pedigree/release.py](../../haplotype_reconstruction/science/pedigree/release.py).
-
-Parameters by name: `minimum_informative_units`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
-
-Cost and scope: O(N). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Implementation: [science/pedigree/budget_release.py](../../haplotype_reconstruction/science/pedigree/budget_release.py).
+Cost and scope: O(N) after canonical parent slots have been assigned.
 
 <a id="pd21"></a>
 ## pd21 Pedigree candidate sets
@@ -1355,17 +1289,17 @@ Cost and scope: O(N log N). These terms describe the unit’s work/storage dimen
 <a id="pd25"></a>
 ## pd25 Report tables and published views
 
-Construct typed report views after the declared release, slot and guard steps. Distinguish the final released count-consistent state call from pre-release state support. Keep diagnostic alternatives in internal row order, exact exclusion values separate from interval endpoints, and unresolved scalar values missing. Format tuples, names and ParentSlotBasis only in outputs. Reports cannot feed a new decision.
+Each input sample receives a row in `pedigree/budget_assessment.csv`. Its selected assertion accompanies the
+estimated error for that statement, blank for a withheld row, and the candidate-specific allowances.
+`relationships.csv` contains exact answers and `partial_relationships.csv` also contains the individual
+edges reaching phase. `second_parent_sets.csv` lists one row per alternative with the common joint risk.
+The typed `Pedigree.second_parent_sets` exposes the sample index, anchor, candidate indices and risk for
+subsequent analysis, all on the stored sample axis. The [output dictionary](../user/outputs.md#pedigree-tables-and-json) gives the row
+meanings and the handling of unused diagnostic tables.
 
-`painted_junctions_per_morgan` is the sample's minimum painted founder switches, summed over scored chromosomes, divided by twice its callable painted map length. For chromosome c, callable length is `working_morgans[c] * callable_bins[c,n] / (2 * total_bins[c])` (zero when `total_bins[c]` is zero); the rate is per homologue per Morgan of the configured working map. Working length sums the Haldane distances `-0.5 * log(1 - 2 * theta)` of the actual selector transitions over scored components and bin boundaries (PS04). It includes the configured fallback rate even when that rate is not declared measured, and is distinct from the measured exposure used by pedigree gates. Zero callable length gives NaN. The number is reported only and never enters a gate, release rule or parent-call decision.
-
-Values of a few per Morgan reflect the crossovers of the cross's generations: in simulations of supported designs the cohort median is between 0 and 2.6 per Morgan and single samples reach about 7. Values far above that, such as 25–46 in a real cohort with many unrelated founders, indicate fragmented paintings; parent calls based on those paintings are not reliable. These ranges describe interpretation, not decision thresholds. The rate depends on the configured map and scales inversely with its length: doubling a configured recombination rate doubles the denominator and halves this number. An erroneous configured rate therefore rescales the diagnostic.
-
-Implementation: [outputs/reports/pedigree.py](../../haplotype_reconstruction/outputs/reports/pedigree.py), [science/pedigree/views.py](../../haplotype_reconstruction/science/pedigree/views.py).
-
-Parameters by name: `report_edge_coverage`, `report_pair_explainability`, `support_set_coverage`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
-
-Cost and scope: O(A + N·columns); O(A log A). The report-only junction rate adds O(C N) arithmetic and O(N) temporary storage. These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
+Implementation: [outputs/reports/pedigree.py](../../haplotype_reconstruction/outputs/reports/pedigree.py)
+and [view construction](../../haplotype_reconstruction/science/pedigree/budget_release.py).
+Cost and scope: O(N + C + L) report rows, where L counts second-parent memberships.
 
 <a id="pd26"></a>
 ## pd26 Relative-proxy contrasts
@@ -1383,13 +1317,20 @@ Cost and scope: O(B · S² · m); O(K²). These terms describe the unit’s work
 <a id="pd27"></a>
 ## pd27 Stage orchestration, records, identities and consistency checks
 
-Validate samples and informative-contig reach, then prepare, screen, rank and score before full decision/resampling. Build count-exclusion and relationship requests, score them per contig, solve the guard, perform count release, orient slots and construct the typed product. Recheck edge/withheld consistency and reject a count resting on a withheld direction. Publish only under the checked identity; execution and formatting stay outside the pure decision steps.
+One gather serves the normal and scattered paths. The reader checks the prepared and observed sample axes
+and their dependent paintings, observation records and working maps. The genome decision uses separate
+contig readers and then one parallel panel scan. Marker counts and identifiers only assign canonical slots
+after all assertions have been fixed. The release is published as one schema-15 product.
 
-Implementation: [contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py), [science/pedigree/run.py](../../haplotype_reconstruction/science/pedigree/run.py), [stages/pedigree/decision.py](../../haplotype_reconstruction/stages/pedigree/decision.py), [stages/pedigree/records.py](../../haplotype_reconstruction/stages/pedigree/records.py), [stages/graph.py](../../haplotype_reconstruction/stages/graph.py), [interface/run.py](../../haplotype_reconstruction/interface/run.py).
+The derivation includes Python source dependencies, fitted coefficient and curve contents, the budget,
+the tie direction, ordered samples and contigs, the numerical policy, the preparation and evidence identities,
+and the map diagnostic referenced by the report. A matching resume needs no model fit or panel scan. Phase
+loads the released graph by the independently reconstructed identity and binds its own identity to the edges.
 
-Parameters by name: `reverse_conventions`, `preparation`, `scoring`, `panel`, `exposure`, `direction`, `selection`, `resampling`, `release`, `exclusion`, `relationship`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
-
-Cost and scope: Sum of preparation, scoring, decision, resampling, exclusion and report-view work; independent contig/fit tasks are placed by key.
+Implementation: [records](../../haplotype_reconstruction/stages/pedigree/records.py),
+[decision](../../haplotype_reconstruction/stages/pedigree/decision.py) and
+[model data](../../haplotype_reconstruction/stages/pedigree/model_data.py).
+Cost and scope: [PS22](#ps22) preparation followed by one [PD18](#pd18) scan and report construction.
 
 <a id="pd28"></a>
 ## pd28 Painting relationship observations, processes and chance laws

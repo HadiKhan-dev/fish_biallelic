@@ -30,7 +30,7 @@ from typing import Any
 
 import numpy as np
 
-from ..contracts.pedigree import ParentEdges, PedigreeCalls
+from ..contracts.pedigree import ParentEdges, PedigreeCalls, SecondParentSet
 from ..contracts.recombination import Recombination
 from ..core.errors import InputError
 from ..core.files import atomic_path
@@ -95,7 +95,8 @@ SEGMENT_INTERPRETATION = (
 
 
 def pedigree_counts(
-    sample_ids: Sequence[str], calls: PedigreeCalls, truth: PedigreeTable, names: Sequence[str]
+    sample_ids: Sequence[str], calls: PedigreeCalls, truth: PedigreeTable, names: Sequence[str], *,
+    edges: ParentEdges, second_parent_sets: Sequence[SecondParentSet] = (),
 ) -> MetricRow:
     """Released pedigree calls vs the true pedigree of the analysed samples.
 
@@ -104,6 +105,9 @@ def pedigree_counts(
     samples are not observable edges); ``names``: the analysed sample axis. The calls' axis may be any order of
     ``names`` (records hold the run's canonical sample order); edges are matched by sample name. Every
     analysed sample is an inference target (no metadata eligibility), so every sample is counted.
+    Count every released edge, including marginal edges reaching phase. Only a resolved observed count
+    earns state credit. A set can resolve the count but does not earn exact-configuration credit. Its
+    joint assertion succeeds only with two observed parents, the named anchor and the other parent in the set.
     """
     sample_ids = tuple(map(str, sample_ids))
     if len(set(sample_ids)) != len(sample_ids) or set(sample_ids) != set(names) or len(sample_ids) != len(names):
@@ -113,22 +117,62 @@ def pedigree_counts(
         for sample, first, second in zip(truth.samples, truth.parent1, truth.parent2, strict=False)
     }
     known = set(names)
+    if tuple(edges.sample_ids) != sample_ids:
+        raise InputError("pedigree edges and calls differ in sample order")
+    parent_sets = [set() for _ in sample_ids]
+    for parent, child in zip(edges.parents, edges.children, strict=True):
+        parent_sets[child].add(sample_ids[parent])
+    issued = dict.fromkeys(PARENT_STATES, 0)
+    correct = dict.fromkeys(PARENT_STATES, 0)
+    partial = correct_partial = unresolved = 0
+    groups = {sample_ids[group.sample]: group for group in second_parent_sets}
+    set_count = set_anchor = comparable = set_correct = set_candidates = 0
     exact = correct_states = true_edges = inferred_edges = shared_edges = 0
     expected_states = {state: 0 for state in PARENT_STATES}
-    for sample, state, parents in zip(
-        sample_ids, np.asarray(calls.state).tolist(), np.asarray(calls.parents).tolist(), strict=False
-    ):
+    for index, (sample, state, actual) in enumerate(zip(sample_ids, calls.state, parent_sets, strict=True)):
         expected = set(true_parents[sample]) & known
-        actual = {sample_ids[parent] for parent in parents if parent >= 0}
         called_state = PARENT_STATES[state] if state >= 0 else None
         expected_state = PARENT_STATES[len(expected)]
         expected_states[expected_state] += 1
+        if called_state is not None:
+            issued[called_state] += 1
+            correct[called_state] += int(expected == actual and called_state == expected_state)
+        elif sample in groups:
+            group = groups[sample]
+            anchor = sample_ids[group.anchor]
+            candidates = {sample_ids[j] for j in group.candidates}
+            both_present = len(expected) == 2
+            anchor_correct = anchor in expected
+            set_count += int(both_present)
+            set_anchor += int(anchor_correct)
+            comparable += int(both_present and anchor_correct)
+            set_correct += int(both_present and anchor_correct and (expected - {anchor}) <= candidates)
+            set_candidates += len(candidates)
+            correct_states += int(both_present)
+        elif actual:
+            if edges.observed_parent_minimum[index] == 2:
+                raise InputError("the two-parent count requires its joint set in the evaluation")
+            partial += 1
+            correct_partial += int(actual <= expected)
+        else:
+            unresolved += 1
         exact += int(expected == actual and called_state == expected_state)
         correct_states += int(called_state == expected_state)
         true_edges += len(expected)
         inferred_edges += len(actual)
         shared_edges += len(expected & actual)
     result: MetricRow = dict(
+        issued_configurations=issued,
+        exact_by_state=correct,
+        second_set_answers=len(groups),
+        correct_set_counts=set_count,
+        correct_set_anchors=set_anchor,
+        set_complement_trials=comparable,
+        correct_set_answers=set_correct,
+        set_candidates=set_candidates,
+        partial_answers=partial,
+        correct_partial_answers=correct_partial,
+        unresolved=unresolved,
         exact_configurations=exact,
         correct_parent_states=correct_states,
         expected_states=expected_states,
@@ -562,7 +606,10 @@ def plan_evaluation(
     pedigree = reader.pedigree()
     if automatic or "pedigree" in requested:
         if pedigree is not None:
-            report["pedigree"] = pedigree_counts(pedigree.sample_ids, pedigree.calls, manifest.observed, names)
+            report["pedigree"] = pedigree_counts(
+                pedigree.sample_ids, pedigree.calls, manifest.observed, names,
+                edges=pedigree.edges, second_parent_sets=pedigree.second_parent_sets,
+            )
         elif not automatic:
             raise InputError("no completed genome-wide pedigree")
     parent_counts = parent_counts_of(None if pedigree is None else pedigree.edges, names)

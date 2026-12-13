@@ -30,7 +30,6 @@ __all__ = [
     "bind_tasks",
     "derivation",
     "preload_modules",
-    "run_checks",
     "execution_options",
     "complete_cut",
 ]
@@ -410,35 +409,6 @@ def derivation(
     return Derivation(
         code_dependency_identity(node.code_roots), parameters, numerical_policy, dict(inputs), tie_reverse, tie_keep
     )
-
-
-def run_checks(
-    contigs: Sequence[str],
-    *,
-    genome_wide: bool,
-    parameters: Any = None,
-    configured_morgans: float | None = None,
-    rate: str = "",
-) -> tuple[str, ...]:
-    """Return the driver's warning text; the application decides where to print it.
-
-    The pedigree decides by material, never by a count of contigs (DESIGN_417): the warning compares the configured
-    working map of the analysed contigs (``configured_morgans``: Morgans over their configured lengths, None when a
-    length is unknown) with the regime cut-offs. The informative material U is measured after painting and is at
-    most the configured map (gaps between painted components count nothing)."""
-    if not genome_wide or configured_morgans is None:
-        return ()
-    if parameters is None:
-        raise SettingsError("pedigree parameters are required for the material check")
-    material = parameters.material
-    size = f"configured working map of {configured_morgans:.2f} Morgans{rate}"
-    if configured_morgans < material.assessable_morgans:
-        return (f"{size} is below the pedigree's assessable minimum of {material.assessable_morgans:g} Morgans; "
-                "the pedigree will be not assessable",)
-    if configured_morgans < material.standard_morgans:
-        return (f"{size} is below the standard regime's {material.standard_morgans:g} Morgans; "
-                "the pedigree can be assessed in the low-material regime (informative material is measured after painting)",)
-    return ()
 
 
 def execution_options(

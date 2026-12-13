@@ -150,54 +150,6 @@ def _existing_store(paths: RunPaths) -> CheckpointStore | None:
     return store
 
 
-def _configured_material(source: Any, maps: Any, contigs: tuple[str, ...]) -> tuple[float | None, str]:
-    """Configured working-map Morgans of the analysed contigs over their configured lengths (VCF header lengths,
-    or the simulation design's), and the rate source; None when a length is unknown."""
-    if source is None or maps is None:
-        return None, ""
-    inner = getattr(source, "inner", source)
-    lengths: dict[str, int] = {}
-    if getattr(inner, "kind", None) == "vcf":
-        lengths = dict(getattr(inner.header, "lengths", {}) or {})
-    else:
-        length = getattr(getattr(inner, "config", None), "contig_length", None)
-        if length is not None:
-            from ..core.errors import SettingsError
-
-            try:
-                lengths = {c: int(length(c)) for c in contigs}
-            except SettingsError:  # a design without lengths states no material; the check is advisory
-                lengths = {}
-    if not contigs or any(lengths.get(c) is None for c in contigs):
-        return None, ""
-    total = 0.0
-    for c in contigs:
-        genetic_map = maps.for_contig(c)
-        total += float(genetic_map.cumulative_morgans(float(lengths[c])) - genetic_map.cumulative_morgans(0.0))
-    mapped = any(maps.for_contig(c).has_map for c in contigs)
-    rate = f" ({'map file and ' if mapped else ''}{maps.default_rate_cm_per_mb:g} cM/Mb rate)"
-    return total, rate
-
-
-def _run_checks(
-    settings: Settings, parameters: StageConfigs, command: str, analysis: AnalysisContigs,
-    source: Any = None, maps: Any = None,
-) -> tuple[str, ...]:
-    """Delegate the configured-material check to the stage graph before creating outputs."""
-    from ..stages.graph import run_checks
-
-    configured, rate = _configured_material(source, maps, analysis.included)
-    return run_checks(
-        analysis.included,
-        parameters=parameters.pedigree,
-        configured_morgans=configured,
-        rate=rate,
-        genome_wide=command in {"run", "pedigree"}
-        and not settings.run.stop_after
-        and not settings.execution.max_contigs,
-    )
-
-
 # The stages whose record identities this process takes from the run folder's remembered sources (interface.reuse),
 # by checkpoint directory: the workers of the runtime started for that folder pin the same stages.
 _REUSED: dict[str, tuple[str, ...]] = {}
@@ -274,9 +226,6 @@ def check_run(
     if contigs is not None and (len(set(contigs)) != len(contigs) or set(contigs) - set(settings.input.contigs)):
         raise SettingsError("selected contigs must be unique members of the initialized contig list")
     analysis = AnalysisContigs(tuple(settings.input.contigs), tuple(settings.run.exclude_contigs))
-    check_command = command if contigs is None or set(contigs) == set(settings.input.contigs) else "reconstruct"
-    for warning in _run_checks(settings, parameters, check_command, analysis, source, maps):
-        print(f"WARNING: {warning}", flush=True)
     if command not in {"init", "run"} and manifest is None:
         raise SettingsError(f"{paths.output}: run has not been initialized; use haplotypes init")
     return PreparedRun(settings, paths, cores, source, parameters, maps, manifest, analysis, read_only=read_only)
@@ -545,8 +494,7 @@ def _report_rate(prepared: PreparedRun) -> None:
 
 
 def _report_map_scale(prepared: PreparedRun) -> None:
-    """Print the pedigree's painting-based fallback-rate estimate once in the run log (pedigree map scale), with its
-    route and warning, whatever rate_estimate is (with ignore nothing else reads it)."""
+    """Print the painting-based fallback-rate diagnostic once in the run log."""
     from ..core.errors import InputError
     from ..stages.analysis import location
     from ..stages.pedigree import map_scale
@@ -572,10 +520,10 @@ def _report_map_scale(prepared: PreparedRun) -> None:
         )
         text = (f"painting estimate of the fallback rate {value.estimate_cm_per_mb:.3g} cM/Mb{interval} "
                 f"({value.expected_events:.0f} expected crossovers, {sum(s == 'used' for s in value.family_status)} "
-                f"families; {'adopted' if value.adopted else 'usable' if value.usable else 'not usable'}: "
-                f"{value.gate_reason}); pedigree route {value.route} ({value.route_reason})")
+                f"families; {'passes quality checks' if value.adopted else 'usable' if value.usable else 'not usable'}: "
+                f"{value.gate_reason})")
     else:
-        text = f"painting estimate of the fallback rate not determined ({value.gate_reason}); pedigree route {value.route}"
+        text = f"painting estimate of the fallback rate not determined ({value.gate_reason})"
     print(text, flush=True)
     if value.warning:
         print(f"WARNING: {value.warning}", flush=True)
@@ -593,9 +541,7 @@ def _pedigree_identity(receipt: Any) -> str | None:
 
 
 def _report_material(prepared: PreparedRun, receipt: Any) -> None:
-    """Print the pedigree's material decision once in the run log (MaterialChoice.statement): the regime under the
-    working map alone and under the estimated map, the regime applied, and what the product withholds (and adds)
-    relative to the working map alone. ``receipt``: a reply carrying the published product's key and identity."""
+    """Print the decision rule and the measured material, once per completed run."""
     from ..stages.analysis import location
     from ..stages.pedigree.records import PRODUCT
     from ..store.protocol import read_items
@@ -605,8 +551,8 @@ def _report_material(prepared: PreparedRun, receipt: Any) -> None:
     if not identity:
         return
     store = CheckpointStore(location(prepared.paths.checkpoints, prepared.analysis))
-    record = read_items(store.run, PRODUCT, identity, ("material",))
-    material = None if record is None else record.payload.get("material")
+    record = read_items(store.run, PRODUCT, identity, ("reach",))
+    material = None if record is None else record.payload.get("reach")
     if material and material.get("statement"):
         print(material["statement"], flush=True)
 

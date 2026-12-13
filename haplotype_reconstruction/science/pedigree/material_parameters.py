@@ -1,4 +1,4 @@
-"""Parameters for material units and regime cut-offs."""
+"""Material summaries and parameters of the separate score-component calculations."""
 
 from __future__ import annotations
 
@@ -9,15 +9,12 @@ from ...core.errors import SettingsError
 
 @dataclass(frozen=True)
 class MaterialParameters:
-    """The genome's material: equal-material units of the working map and the regime cut-offs (4.18, DESIGN_417).
+    """Material units on the working map and score-component cut values.
 
-    Every run resamples consecutive units of ``unit_morgans`` of the genome-ordered working map (configured contig
-    order, then painting components in map order; the per-bin Haldane coordinates of the selector switch
-    probabilities, the configured map whether or not it is declared measured, gaps between components contributing
-    nothing). A final piece shorter than ``tail_morgans`` joins the unit before it, so a run holds round(U) units,
-    where U is the working Morgans of its informative components. The regime reads U alone; no count of chromosomes,
-    contigs or components enters it. Distances are Morgans of the configured working map: a wrong configured rate
-    scales U, and with it every cut below, by the same factor.
+    The prepared-panel release uses unit and tail lengths to report nominal units. It never uses
+    the score-component cut values to select a parent, determine an observed count or withhold an answer.
+    The regime names, bootstrap and leave-one-out levels below pertain only to the mathematical score
+    components exercised in method tests.
     """
 
     unit_morgans: float = field(
@@ -52,6 +49,7 @@ class MaterialParameters:
         metadata={
             "units": "Morgan",
             "provenance": (
+                "Historical score analysis only. The prepared-panel decision does not use this threshold. "
                 "MCAL section 4.1 (60 simulated genomes, configured map = generating map, so U in true Morgans; "
                 "single chromosomes 0.5-15 M; pre-registered one-sided exact tests, clustered by genome); below 5 "
                 "Morgans nothing is assessed: the low-material rule released non-parents in mixed-family designs "
@@ -69,6 +67,7 @@ class MaterialParameters:
         metadata={
             "units": "Morgan",
             "provenance": (
+                "Historical score analysis only. The prepared-panel decision does not use this threshold. "
                 "MCAL section 4.2 calibrated the standard-regime boundary at 12 working Morgans: below 12 M the "
                 "standard rule released more non-parents than their own reference (multi-chromosome genomes of "
                 ">= 15 M) in small families (11-12 M: 10 of 486 against 10 of 1,379, p = 0.035) and in parent-free "
@@ -90,6 +89,7 @@ class MaterialParameters:
         metadata={
             "units": "fraction",
             "provenance": (
+                "Historical score analysis only. The prepared-panel decision does not use this threshold. "
                 "DESIGN_4154 A4; configuration and parent bootstrap release cut-off of the low-material band "
                 "(assessable_morgans <= U < standard_morgans), where adjacent units of one chromosome are dependent."
             ),
@@ -99,7 +99,9 @@ class MaterialParameters:
         default=1.0,
         metadata={
             "units": "fraction",
-            "provenance": "DESIGN_4154 A4; every leave-one-unit-out fit must agree in the low-material band.",
+            "provenance": (
+                "Historical score analysis only. DESIGN_4154 A4 requires leave-one-unit-out agreement in that fit."
+            ),
         },
     )
 
