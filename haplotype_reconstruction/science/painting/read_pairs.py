@@ -32,6 +32,7 @@ from numba import prange, types
 
 from ...core.kernels import kernel
 from ..shared.observation import misread_ordered
+from ..shared.parameters import UNKNOWN_ALLELE_PRIOR
 from .read_factor import configuration_weights, own_count_ratios
 
 __all__ = ["ORDERED_CODES", "ordered_pair_terms"]
@@ -126,11 +127,13 @@ def ordered_pair_terms(active, bypass, operators, laws, likelihoods, gl, loo, ep
                 continue
             for code in range(ORDERED_CODES):
                 if code == 9:
-                    w00, w01, w10, w11 = configuration_weights(0.5, 0.5, True)
+                    w00, w01, w10, w11 = configuration_weights(UNKNOWN_ALLELE_PRIOR, UNKNOWN_ALLELE_PRIOR, True)
                 else:
                     first, second = code // 3, code % 3
                     w00, w01, w10, w11 = configuration_weights(
-                        0.5 if first == 2 else float(first), 0.5 if second == 2 else float(second), False
+                        UNKNOWN_ALLELE_PRIOR if first == 2 else float(first),
+                        UNKNOWN_ALLELE_PRIOR if second == 2 else float(second),
+                        False,
                     )
                 w00, w01, w10, w11 = misread_ordered(w00, w01, w10, w11, misread)
                 if single:

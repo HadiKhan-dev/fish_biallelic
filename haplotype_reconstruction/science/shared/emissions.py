@@ -1,8 +1,9 @@
 """Genotype emissions of founder pairs with hard or unknown alleles (assembly's linker, joins and founder refinement).
 
 ``pair_code`` classifies an ordered founder pair at a site and ``predictive_likelihood`` gives the probability of a
-sample's genotype likelihood triple under that class. Unknown founder alleles (-1 in the pre-fill calls) have a
-fixed Bernoulli(1/2) predictive distribution, never a fitted or released value. Two different founder copies are
+sample's genotype likelihood triple under that class. Unknown founder alleles (-1 in the pre-fill calls) use the
+fixed Bernoulli(UNKNOWN_ALLELE_PRIOR) = Bernoulli(1/2) predictive distribution (science.shared.parameters), never a
+fitted or released value. Two different founder copies are
 marginalised independently; two copies of the same latent allele (the same founder, or two founders copying the
 same prepared-panel row) share it, so an unknown homozygote cannot produce a heterozygous genotype. This is a
 per-observation predictive approximation, not an exact joint integration of unknown alleles across samples.
@@ -39,6 +40,12 @@ import math
 from numba import types
 
 from ...core.kernels import kernel
+from .parameters import UNKNOWN_ALLELE_PRIOR
+
+if UNKNOWN_ALLELE_PRIOR != 0.5:
+    raise ValueError("predictive_likelihood factored form requires UNKNOWN_ALLELE_PRIOR == 0.5")
+
+_UNKNOWN_HOMOZYGOTE_PRIOR = UNKNOWN_ALLELE_PRIOR * UNKNOWN_ALLELE_PRIOR
 
 GENOTYPE_CODES = 3
 """Codes of fully called pairs (0, 1, 2): the emission categories of a block whose every founder allele at
@@ -92,12 +99,12 @@ def predictive_likelihood(p0, p1, p2, code):
     if code == 2:
         return p2
     if code == 3:
-        return 0.5 * (p0 + p1)
+        return UNKNOWN_ALLELE_PRIOR * (p0 + p1)
     if code == 4:
-        return 0.5 * (p1 + p2)
+        return UNKNOWN_ALLELE_PRIOR * (p1 + p2)
     if code == 5:
-        return 0.25 * p0 + 0.5 * p1 + 0.25 * p2
-    return 0.5 * (p0 + p2)
+        return _UNKNOWN_HOMOZYGOTE_PRIOR * (p0 + p2) + UNKNOWN_ALLELE_PRIOR * p1
+    return UNKNOWN_ALLELE_PRIOR * (p0 + p2)
 
 
 @kernel(overloads=tuple((p, p, p) for p in (types.float32, types.float64)), cache=True, inline="always", nogil=True)

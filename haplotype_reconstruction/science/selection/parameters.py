@@ -1,7 +1,8 @@
 """Settings of local selection (internal model constants).
 
 Local selection refits every discovery block under a normalised diploid copying model (K
-founder rows plus a fixed-mass unknown state whose copies draw Bernoulli(1/2) alleles) and
+founder rows plus an estimated-mass unknown state whose unexplained copies draw alleles from the
+site's cohort law, science.shared.misfit) and
 selects the panel by a drop / merge / add search, first from the raw discovery panel, then after
 each context round (assembly through L1, then L1+L2) with the context's refitted founders as
 candidates. These settings are internal to the selection model.

@@ -118,9 +118,11 @@ def test_default_failure_process_is_the_runs_shared_one():
     from haplotype_reconstruction.science.shared.parameters import FAILURE_LENGTH, FAILURE_RATE
 
     config, relationship = PhaseParameters(), RelationshipParameters()
-    # exact: the same stored constants in both stages
-    assert config.failure_rate == FAILURE_RATE == relationship.failure_region_rate
-    assert config.failure_length == FAILURE_LENGTH == relationship.failure_region_length
+    # exact: the same stored constants in family phase; retired dead fields are absent on RelationshipParameters
+    assert config.failure_rate == FAILURE_RATE
+    assert config.failure_length == FAILURE_LENGTH
+    assert not hasattr(relationship, "failure_region_rate")
+    assert not hasattr(relationship, "failure_region_length")
 
 
 @pytest.mark.parametrize("rate, mean", [(0.1, 0.05), (0.03, 0.002), (5.0, 0.4)])

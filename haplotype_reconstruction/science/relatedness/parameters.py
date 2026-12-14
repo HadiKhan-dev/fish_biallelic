@@ -5,11 +5,15 @@ Method: docs/methods/relatedness.md.
 """
 
 from __future__ import annotations
-from ..shared.parameters import RELEASE_LOG_ODDS
 
+import math
 from dataclasses import dataclass, field
 
+import numpy as np
+
+from ...core.errors import SettingsError
 from ..shared.copying import COPYING_RATE
+from ..shared.parameters import RELEASE_LOG_ODDS
 
 
 @dataclass(frozen=True)
@@ -156,22 +160,28 @@ class FamilyParameters:
             "provenance": (
                 "rl21: bound of the source allele frequencies away from 0 and 1 (probability). It caps what one "
                 "site that contradicts a class can cost (ln(1 / clip) nats for one allele), the allowance for a "
-                "frequency estimated from the few haplotypes a source contributed to the cross."
+                "frequency estimated from the few haplotypes a source contributed to the cross. Kept declared "
+                "(lab444 A-misc, 4 two-source F2 scenarios): misplaced-pair counts (0, 22, 0, 0) against "
+                "(120, 120, 119, 88) for one source are invariant across a 200x range [1e-4, 0.02], while 0.05 "
+                "degrades clean fixed-difference log-likelihood by -635 nats."
             ),
         },
     )
     source_switch_rate: float = field(
-        default=4.0 * (COPYING_RATE - 1.0),
+        default=4.0 * max(1.0, COPYING_RATE - 1.0),
         metadata={
             "provenance": (
                 "rl21: rate per Morgan at which a sample's local ancestry state is redrawn from its genome-wide "
                 "shares along the working map (1/Morgan). Source ancestry changes only in a meiosis of a hybrid: "
                 "of the run's copying rate r (meioses between the founders and a sample, 2 for an F2) the first "
-                "is in a pure founder, leaving r - 1 per homologue. An F2's state changes when either parental "
-                "gamete crossed over, 2 (r - 1) per Morgan, which a redraw rate of 4 (r - 1) gives in the "
-                "heterozygous-ancestry state; pure and first-generation samples have one state and never switch. "
-                "An F2 assumption matched to first order in that state only (a homozygous state leaves at 3 per "
-                "Morgan under the redraw, 2 in an F2)."
+                "is in a pure founder, leaving r - 1 per homologue (floored at 1.0 so the rate stays positive "
+                "even if COPYING_RATE <= 1.0; exact default 4.0 at COPYING_RATE = 2.0). An F2's state changes "
+                "when either parental gamete crossed over, 2 (r - 1) per Morgan, which a redraw rate of 4 (r - 1) "
+                "gives in the heterozygous-ancestry state; pure and first-generation samples have one state and "
+                "never switch. An F2 assumption matched to first order in that state only (a homozygous state "
+                "leaves at 3 per Morgan under the redraw, 2 in an F2). On the 8-contig two-source tc3 simulation, "
+                "the family partition is 100% identical across a 16x sweep (0.5-8.0 / Morgan: 15 families, 4 "
+                "half-sib links; over-splits only at 32.0 / Morgan)."
             ),
         },
     )
@@ -181,7 +191,9 @@ class FamilyParameters:
             "provenance": (
                 "rl21: probability given to a child's reads at a site where its local ancestry state cannot be "
                 "produced by a pair of parental configurations (probability): the allowance for a wrong local "
-                "state. One such site costs ln(1 / error) nats."
+                "state. One such site costs ln(1 / error) nats. Kept declared (lab444 A-misc, 4 two-source F2 "
+                "scenarios): misplaced-pair counts (0, 22, 0, 0) against (120, 120, 119, 88) for one source are "
+                "invariant across a 1000x range [1e-4, 0.10]."
             ),
         },
     )
@@ -355,6 +367,17 @@ class FamilyParameters:
         },
     )
 
+    def __post_init__(self) -> None:
+        val = self.source_switch_rate
+        if (
+            isinstance(val, (bool, np.bool_))
+            or not isinstance(val, (int, float, np.integer, np.floating))
+            or not (math.isfinite(val) and val > 0.0)
+        ):
+            raise SettingsError(
+                f"source_switch_rate must be finite and positive, got {val!r}"
+            )
+
 
 @dataclass(frozen=True)
 class RateParameters:
@@ -423,7 +446,9 @@ class RateParameters:
                 "Isolated genotype-error grid (probability per site): each selected site's state emissions are "
                 "mixed with their state mean, e' = (1 - eps) e + eps mean(e), and eps is fitted by maximum likelihood "
                 "with the rate; errors the genotype likelihoods do not represent otherwise read as inheritance "
-                "changes (simulations select 0-0.001, TroMau 0.03, a gain of 712 nats)."
+                "changes (simulations select 0-0.001, TroMau 0.03, a gain of 712 nats). Kept declared (lab444 "
+                "A-misc): identical estimates to 3 decimal places on 5/5 saved runs against finer and extended "
+                "0..0.3 grids, and within -0.4% of true 5 cM/Mb up to 6% unmodelled site error."
             ),
         },
     )

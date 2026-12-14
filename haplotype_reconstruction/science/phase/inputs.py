@@ -37,8 +37,8 @@ def edge_rates(painted: PhasePainting, genetic_map: PhaseMap, config: PhaseParam
     theta_m = np.clip(haldane_fraction(morgans), MEIOSIS_SWITCH_MINIMUM, 0.5)
     for start, end in genetic_map.protected:  # transmission resets at order breakpoints
         theta_m[(centres[1:] >= start) & (centres[:-1] <= end)] = 0.5
-    # A linked homologue that is locally not its parent's is a painting failure (science.shared.parameters): the
-    # same continuous-time two-state process as the pedigree's relationship model, on the working map. Entry rate
+    # A linked homologue that is locally not its parent's is a painting failure (science.shared.parameters): a
+    # continuous-time two-state process on the working map. Entry rate
     # lambda per Morgan, exit rate mu = 1 / length; across d Morgans the exact transition is
     # P(copy -> not) = p z, P(not -> copy) = (1 - p) z with p = lambda / (lambda + mu) the stationary share and
     # z = 1 - exp(-(lambda + mu) d), so every edge keeps the stationary law and gaps compose. z is floored (a zero

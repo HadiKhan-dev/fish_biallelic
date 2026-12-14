@@ -4,8 +4,8 @@ Each track (homologue) of a sample copies a label: a trajectory class or BACKGRO
 the genetic map a track resets as in the shared copying process (docs/methods/genetic_map.md#cp01): across an edge of
 d Morgans (between two bin centres, on the contig's map) it resets with probability rho = 1 - exp(-r d) and then copies
 a label drawn from the destination law pi: BACKGROUND with the unexplained copy's mass w (a copy that no class
-explains, docs/methods/observation.md#ux01: the contig's estimate from discovery's fits, contracts.discovery
-UnexplainedCopyEstimate, which the painting stage reads and the chain model carries),
+explains, docs/methods/observation.md#ux01: initialised per contig from discovery's fits, contracts.discovery
+UnexplainedCopyEstimate, refined per component by MAP-EM in painting.fidelity, and carried by the chain model),
 each of the C = S - 1 classes with (1 - w) / C (cp01's uniform founder draw). Per track
 
     P(i -> i) = 1 - rho (1 - pi_i),    P(i -> j) = rho pi_j  (j != i),

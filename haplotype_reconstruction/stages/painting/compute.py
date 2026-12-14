@@ -379,8 +379,10 @@ def decode_component(
 ) -> ComponentDecoding:
     """Decode every sample of one component (all samples of ``likelihoods``).
 
-    ``copy_mass``: the contig's estimate of the unexplained copy's mass (contracts.discovery.UnexplainedCopyEstimate),
-    the destination law of a component without bins; a fitted ``model`` carries the same mass.
+    ``copy_mass``: the contig's discovery estimate of the unexplained copy's mass
+    (contracts.discovery.UnexplainedCopyEstimate), used as the initial mass for per-component MAP-EM refinement
+    and as the fallback destination mass for a component without bins; a fitted ``model`` carries its
+    component-refined ``model.mass``.
 
     ``fit_emissions`` holds this panel's retained batches by fitted strength and sample start.
 
@@ -396,8 +398,8 @@ def decode_component(
     confidence strength. The packed tempered label
     emissions are kept when they fit ``emission_cache_bytes``. ``reverse``: the run's tie-convention reversal
     (TieSettings.reverse), required so that no caller falls back to the forward convention by omission.
-    ``label_errors``: also the label-error statistic of the decoded labels (fidelity.label_errors; the reference
-    painting, ADVICE2 11.1), read from the chain at the label-error strength (parameters.LABEL_ERROR_CORRELATION, the
+    ``label_errors``: also the label-error statistic of the decoded labels (fidelity.label_errors; opt-in diagnostic
+    decode, ADVICE2 11.1), read from the chain at the label-error strength (parameters.LABEL_ERROR_CORRELATION, the
     untempered chain): from the release pass when the release chain is at that strength, else from a second pass
     over that strength's emissions (the path emissions rescaled by emissions.confidence_scale, with the read state's
     matrices at its weights) and ``label_model``, the copying model fitted at it (required when the strength differs
@@ -696,8 +698,10 @@ def paint_chromosome(
 ) -> Painting:
     """Label continuity, then the painting of every component of one chromosome.
 
-    ``copy_mass``: the contig's estimate of the unexplained copy's mass (contracts.discovery.UnexplainedCopyEstimate,
-    read from discovery by the stage), BACKGROUND's destination mass in every component's copying model.
+    ``copy_mass``: the contig's discovery estimate of the unexplained copy's mass
+    (contracts.discovery.UnexplainedCopyEstimate, read from discovery by the stage), used as the initial BACKGROUND
+    destination mass for each component's MAP-EM copying-model refinement (and empty-component fallback); each
+    fitted ``ChainModel`` carries its component-refined ``model.mass``.
 
     ``panels``: the final assembly's ComponentPanels in genomic order;
     ``evidence``: the contig's evidence (all samples); ``genetic_map``: the
@@ -720,7 +724,7 @@ def paint_chromosome(
     components: list[ComponentPainting] = []
     continuity: list[LabelContinuity] = []
     # The label-error statistic's own copying model (parameters.LABEL_ERROR_CORRELATION, the untempered chain): fitted
-    # when the reference painting reads the statistic and its strength differs from both run strengths.
+    # when an opt-in diagnostic decode reads the statistic and its strength differs from both run strengths.
     release_correlation = float(site_correlation if confidence_correlation is None else confidence_correlation)
     label_strength = bool(label_errors) and float(LABEL_ERROR_CORRELATION) not in (
         float(site_correlation), release_correlation

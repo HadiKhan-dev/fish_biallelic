@@ -19,11 +19,11 @@ __all__ = ["ModelTrajectory", "PaintingDiagnostics", "interval_counts", "summari
 
 @dataclass(frozen=True)
 class ModelTrajectory:
-    """Unrounded rate, entry, exit and pre-update log likelihood after each EM update."""
+    """Unrounded (rate, share, error_rate, pre-update MAP objective) after each EM update."""
 
     component: int = record_field("diagnostic", dtype="int64", units="1")
     updates: tuple[tuple[float, float, float, float], ...] = record_field(
-        "diagnostic", axes=("updates", "4"), dtype="float64", units="rate, probability, probability, nats"
+        "diagnostic", axes=("updates", "4"), dtype="float64", units="per Morgan, probability, per bp, nats"
     )
 
 

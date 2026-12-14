@@ -7,17 +7,16 @@ import pytest
 
 # Leave room for scientifically small variation around the measured seeds while failing meaningful regressions in
 # release completeness, genotype errors, founder accuracy/completeness, phasing, pedigree recovery or crossovers.
-# 4.43 baselines by design: called fraction, genotype error, founder called error / (errors + missing), phased share,
+# 4.44 baselines by design: called fraction, genotype error, founder called error / (errors + missing), phased share,
 # correct edges / true edges (exact configs / correct parent states), crossover called/exposed, crossover hit rate:
-# core      .9766 / .000061 / .000111 (.00302) / .9850 / 120/120 (80/80) / .9238 / 1.0000;
-#   (chr4 has a 27.2 cM genuine IBD tract between two founders where conservative gap_refit/refit withholding leaves
-#    151 missing alleles with 0 called-allele errors across chr4 and 6/54,000 called founder errors genome-wide)
-# lowdepth  .8653 / .000118 / .001778 (.01150) / .9465 / 120/120 (76/76) / .8998 / .9913;
-# longread  .9751 / .000006 / .000000 (.00003) / .9515 / 120/120 (78/78) / .9459 / 1.0000;
-# structure .9700 / .000010 / .000028 (.00033) / .9415 /  47/54  (33/34) / .9648 / .9948.
+# core      .9809 / .000069 / .000111 (.00022) / .9878 / 120/120 (80/80) / .9242 / 1.0000;
+#   (chr4 27.2 cM IBD tract fully recovered: 0/9,000 missing/err on chr4, 12/54,000 err+miss genome-wide)
+# lowdepth  .8656 / .000116 / .001778 (.01150) / .9461 / 120/120 (76/76) / .9000 / .9913;
+# longread  .9760 / .000017 / .000000 (.00003) / .9516 / 120/120 (78/78) / .9460 / 1.0000;
+# structure .9717 / .000010 / .000028 (.00033) / .9420 /  47/54  (33/34) / .9648 / .9948.
 TRUTH_FLOORS = (
     # (design, call_floor, genotype_ceiling, founder_called_err_ceiling, founder_err_miss_ceiling, phase_floor, edge_floor)
-    ("core", 0.94, 0.0003, 0.0010, 0.005, 0.95, 116),
+    ("core", 0.94, 0.0003, 0.0010, 0.003, 0.95, 116),
     ("lowdepth", 0.78, 0.0006, 0.0050, 0.018, 0.88, 104),
     ("longread", 0.94, 0.0002, 0.0010, 0.003, 0.92, 112),
     ("structure", 0.94, 0.0002, 0.0010, 0.003, 0.90, 36),

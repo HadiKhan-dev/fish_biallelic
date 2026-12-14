@@ -29,7 +29,6 @@ from ...contracts.roles import require_schema
 from ...core.errors import InputError, InvariantError
 from ...core.ties import TieSettings
 from ...science.painting.diagnostics import summarise
-from ...science.painting.parameters import LABEL_ERROR_CORRELATION
 from ...store.container import CheckpointMismatch
 from ...store.identity import code_dependency_identity
 from ...store.protocol import Derivation, NumericalPolicy, claim, is_complete, mark_complete, resume
@@ -156,7 +155,8 @@ def run(
             read_setup = (
                 calibration_records.read_setup(store, reader.manifest, contig) if parameters.read_classes > 1 else None
             )
-            # BACKGROUND's mass: the contig's estimate of the unexplained copy's mass, as the fine painting's
+            # Initial BACKGROUND mass for per-component MAP-EM refinement: discovery's contig unexplained-copy
+            # estimate, matching the fine painting's initialisation.
             from ..discovery import records as discovery_records
 
             copy_mass = discovery_records.copy_mass(store, reader.manifest, contig).mass
@@ -185,12 +185,12 @@ def run(
                             batch,
                         ),
                         file, evidence_identity, cohort, calibration["confidence_correlation"],
-                        parameters, unit_batches=True, label_correlation=LABEL_ERROR_CORRELATION, read_setup=read_setup,
+                        parameters, unit_batches=True, label_correlation=None, read_setup=read_setup,
                         corrected_rows=corrected_rows, allele_misread=calibration["allele_misread"],
                         fixed_error=resolved.parameters.evidence.read_model.fixed_error,
                     ),
                     progress=_Progress(file, identity), label_continuity=continuity,
-                    label_errors=True,  # the pedigree's painting carries the label errors
+                    label_errors=False,  # superseded by pair_masses since 4.36 (4.44 N-paint A9)
                     robustness_epsilon=calibration["robustness_epsilon"], allele_misread=calibration["allele_misread"],
                     site_correlation=calibration["path_correlation"],
                     confidence_correlation=calibration["confidence_correlation"],

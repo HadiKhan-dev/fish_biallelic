@@ -13,7 +13,8 @@ influence those fitted quantities. The selected allele also determines which dis
 - The released sample's direct term is removed from its own MAP labels; other labels contain no direct term from
   it. This subtraction does not remove its indirect influence on the same-data carrier/panel selection.
 - The empirical prior is the chromosome's allele-1 share among called refit row-by-site cells, clipped to
-  [0.01, 0.99]. It uses no truth or sample metadata and is not a prior estimated independently of the fitted panel.
+  ``prior_bounds`` (default [0.01, 0.99]). It uses no truth or sample metadata and is not a prior estimated
+  independently of the fitted panel.
 - p = sigmoid(logit pi + E - own). Disagreement is p for a selected REF allele and 1 - p for selected ALT;
   d_x is that disagreement capped at 1/2 and set to zero below FLIP_NEGLIGIBLE. The cap depends on the selected allele.
 - The site model flips the two copies independently per homologue, including (x, x). It is not exact integration
@@ -29,6 +30,9 @@ Evidence costs O(N m) per component and solve (chunked temporaries); a sample's 
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
+
 import numpy as np
 
 from ..shared.cohort import gather_laws
@@ -37,10 +41,24 @@ from ..shared.yield_loss import PhaseYieldContext, patch_allele_evidence_yield, 
 from .parameters import EVIDENCE_CHUNK, FLIP_CEILING, FLIP_NEGLIGIBLE, LOGIT_LIMIT, PRIOR_BOUNDS
 
 
-def allele_prior(ones: int, called: int) -> float:
+def allele_prior(ones: int, called: int, prior_bounds: tuple[float, float] = PRIOR_BOUNDS) -> float:
     """Empirical allele logit from exact contig-wide counts; mutate nothing (FP14)."""
+    if (
+        not isinstance(prior_bounds, Sequence)
+        or isinstance(prior_bounds, (str, bytes))
+        or len(prior_bounds) != 2
+        or any(
+            isinstance(bound, (bool, np.bool_))
+            or not isinstance(bound, (int, float, np.integer, np.floating))
+            for bound in prior_bounds
+        )
+    ):
+        raise ValueError(f"prior_bounds must be two finite probabilities 0 < low < high < 1, got {prior_bounds!r}")
+    lo, hi = float(prior_bounds[0]), float(prior_bounds[1])
+    if not (math.isfinite(lo) and math.isfinite(hi) and 0.0 < lo < hi < 1.0):
+        raise ValueError(f"prior_bounds must be two finite probabilities 0 < low < high < 1, got {prior_bounds!r}")
     share = ones / called if called else 0.5
-    share = min(max(share, PRIOR_BOUNDS[0]), PRIOR_BOUNDS[1])
+    share = min(max(share, lo), hi)
     return float(np.log(share / (1.0 - share)))
 
 

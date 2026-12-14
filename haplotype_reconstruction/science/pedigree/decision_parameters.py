@@ -99,14 +99,10 @@ class DirectionParameters:
         },
     )
 
-    # The probability that one unit's junction comparison of a pair is painting failure is not a parameter here:
-    # it follows from the relationship model's two-state failure process (RelationshipParameters
-    # failure_region_rate and failure_region_length) and the unit's working length (orientation.unit_failure,
-    # DESIGN_417 D8). It protects against short failures only; the window cap below bounds long ones.
     # The reliability of a decisive unit contrast and the share of linked pairs whose units are fair coins are not
-    # parameters either: each run estimates them from its own linked pairs (orientation.direction_model: posterior
-    # means under uniform priors; no constant of this record enters except pair_failure_probability, which bounds
-    # the structural orientation used as the orientation prior).
+    # parameters here: each run estimates them from its own linked pairs (posterior means under uniform priors; no
+    # constant of this record enters except pair_failure_probability, which bounds the structural orientation used as
+    # the orientation prior).
     window_morgans: float = field(
         default=0.0,
         metadata={

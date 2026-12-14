@@ -87,7 +87,7 @@ import numpy as np
 from numba import types
 
 from haplotype_reconstruction.core.kernels import kernel
-from haplotype_reconstruction.science.shared.emissions import CENTRED_FLOOR
+from haplotype_reconstruction.science.shared.emissions import CENTRED_FLOOR, predictive_likelihood
 
 from ..parameters import SEQUENCE_MISMATCH_RATE
 from ..refinement.component_workspace import coded_leaf, map_hazards
@@ -145,10 +145,10 @@ def _site_emissions(p0, p1, p2, part, out):
     out[1] = _robust(p1)
     out[2] = _robust(p2)
     if part:
-        out[3] = _robust(0.5 * (p0 + p1))
-        out[4] = _robust(0.5 * (p1 + p2))
-        out[5] = _robust(0.25 * (p0 + p2) + 0.5 * p1)
-        out[6] = _robust(0.5 * (p0 + p2))
+        out[3] = _robust(predictive_likelihood(p0, p1, p2, 3))
+        out[4] = _robust(predictive_likelihood(p0, p1, p2, 4))
+        out[5] = _robust(predictive_likelihood(p0, p1, p2, 5))
+        out[6] = _robust(predictive_likelihood(p0, p1, p2, 6))
 
 
 @kernel(

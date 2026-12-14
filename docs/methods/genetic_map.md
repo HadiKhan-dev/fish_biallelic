@@ -42,8 +42,9 @@ Every stage that prices a change reads this model.
   emission-site gap ([aj06](assembly.md#aj06)); the refinement objective charges c(rho, K) per changed homologue on
   each sample's own gaps; the painting starts its estimate at the same number (its rate counts changes to another
   founder, r (1 - 1/K) under this model, so the start shares the number and not the scale). The relatedness stage's
-  source-ancestry state, which changes only in a meiosis of a hybrid, redraws at 4 (r - 1), an F2 first-order match
-  (4 per Morgan).
+  source-ancestry state, which changes only in a meiosis of a hybrid, redraws at 4 max(1, r - 1), an F2 first-order
+  match (4 per Morgan; floored positive if r <= 1, and invariant across a 16x sweep of 0.5–8.0 per Morgan on the
+  two-source simulation).
 - **Binned objectives.** Discovery's fixed-K cost, the join and the refinement's proposal surrogate take a maximum
   over paths of evidence summed over the sites of each Morgan bin, with bins starting anew in every block or component:
   - *Discovery* ([di03](discovery.md#di03), [di04](discovery.md#di04)) partitions kept sites into Morgan HMM bins
@@ -79,6 +80,27 @@ proposals, before exact site-level scoring). The factor 4 is an empirical consta
 evidence the join failed on truth (one catastrophic relink); 2, 4 and 8 times c could not be ranked on designs of six
 to eight founder haplotypes, where single chromosome-scale junctions decide the totals; discovery and the surrogate
 were compared at 1 and 4 times c.
+
+**Declared pre-painting rate and scalar surrogate provenance.** Keeping `COPYING_RATE` at 2.0 resets per Morgan as a
+declared pre-painting constant (rather than estimating it before painting) is supported by three quantitative checks:
+(1) *biological scale* — across 12 well-scaled mixed-cohort crosses the true switching rate lies in 1.97–2.47 per
+Morgan (and the real TroMau cross paints at 1.35 per Morgan, range 0.60–3.83 across chromosomes), placing 2.0 per
+Morgan at the centre; (2) *32x sensitivity plateau* — across pre-painting sweeps over 0.5–16.0 per Morgan, 6/8
+cross regimes produce identical full assembly, pure F1 (true rate 0.97 per Morgan) is 100% exact across the full
+range, and even pure F8 (true rate 7.52 per Morgan) is less accurate and 36% slower at its oracle rate of 8.0 per
+Morgan (10.54% error vs 9.80% at 2.0 per Morgan), while rates of 8–16 per Morgan actively degrade sparse low-depth
+assembly (switches 2 to 8, error 1.76% to 2.75%) and collapse low-depth observation outlier estimation (7.7e-4 to
+1e-7), with only an uncorrected 5x map-scale error (true rate 11.24 per Morgan) benefitting from a higher rate; and
+(3) *early-estimator falsification* — all three candidate pre-painting estimators fail truth checks: relatedness
+[rl20](relatedness.md#rl20) passes its adoption gate on only 1/14 simulated regimes and measures 1-meiosis cM/Mb
+rather than generation depth, while uncalibrated single-block and L1 multi-block copying-HMM MLEs explode to 16–32
+per Morgan (8–18x too high) on realistic whole-genome sequencing even when supplied exact oracle truth panels, because
+local read artefacts, structural variants and correlated reads are absorbed as rapid switches without painting's
+calibrated error-tract model. Painting then estimates per-component `switch_rate` directly from the data. Likewise,
+`ComponentWorkspace.penalty` is the sole production binned kernel that retains a scalar median-gap Potts penalty:
+because it ranks proposals only while exact acceptance, `WindowBeam` and suffix exchanges score exact per-site /
+per-edge Morgan hazards, multi-sweep refinement converges to identical final panels (10/10 tested components, 0.00
+nats difference) against an exact per-edge surrogate across 50x rate-heterogeneity maps and 65%-coldspot maps.
 
 Implementation: [science/shared/copying.py](../../haplotype_reconstruction/science/shared/copying.py),
 [science/shared/parameters.py](../../haplotype_reconstruction/science/shared/parameters.py),

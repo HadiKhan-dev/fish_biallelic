@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 
+import numpy as np
+
 from ...core.errors import SettingsError
 from ..shared.parameters import FAILURE_LENGTH, FAILURE_RATE, RELEASE_LOG_ODDS, RELEASE_POSTERIOR
 
@@ -19,6 +21,14 @@ from ..shared.parameters import FAILURE_LENGTH, FAILURE_RATE, RELEASE_LOG_ODDS, 
 SITE_ERROR_BATCH = 384  # sites
 SITE_ERROR_BISECTIONS = 54  # iterations to resolve the unit interval in float64
 SITE_ERROR_PREVALENCE_BOUNDARY = 1e-15  # probability, within rounding of a bracket endpoint
+# Bounds clipping the chromosome-wide empirical ALT allele share for panel-allele flip uncertainty (FP14; probability;
+# default of PhaseParameters.prior_bounds). Enforces min(p, 1 - p) >= 0.01 = 10 * RELEASE_ERROR so |logit_prior| <=
+# 4.595 < 6.907 = RELEASE_LOG_ODDS and the chromosome-wide prior alone can never release a zero-other-carrier founder
+# allele. Kept declared (lab444 A-misc: contig ALT share lies in [0.2666, 0.3752] across 6/6 saved runs, making
+# [1e-4, 1-1e-4], [0.01, 0.99] and [0.05, 0.95] 100% bit-identical; on synthetic skewed contigs at share = 0.0005,
+# loosening to (1e-4, 1-1e-4) breaches RELEASE_ERROR = 0.001 with zero carriers and halves low-carrier true-ALT recall
+# from 24.3% to 12.0%).
+PRIOR_BOUNDS = (0.01, 0.99)
 
 
 @dataclass(frozen=True)
@@ -28,9 +38,8 @@ class PhaseParameters:
     Model:
       failure_rate: rate per Morgan of the working map at which a homologue linked to a parent enters the
         not-a-copy state (a painting failure: a painting or panel error, conversion or mutation, or a false edge);
-        its label is then free. The run's painting-failure process (science.shared.parameters), the same one the
-        pedigree's relationship model reads.
-      failure_length: mean length of a not-a-copy run (Morgans).
+        its label is then free (science.shared.parameters.FAILURE_RATE).
+      failure_length: mean length of a not-a-copy run (Morgans; science.shared.parameters.FAILURE_LENGTH).
     Solver (exact block coordinate ascent):
       max_sweeps: work cap on block sweeps. Every applied block raises the objective by more than
         ``gain_quantum`` nats, so the ascent terminates without it; a component that reaches the cap keeps its
@@ -90,6 +99,9 @@ class PhaseParameters:
         move to the other pairing is kept only when it raises the objective by more than that, and a pairing whose
         alternative is closer breaks the parent's and its children's sets there (a working margin against one
         optimized alternative, not a calibrated pairing posterior).
+      prior_bounds: lower and upper probability bounds clipping the chromosome-wide empirical ALT allele share for
+        panel-allele flip uncertainty (FP14; default PRIOR_BOUNDS = (0.01, 0.99), enforcing 10 * RELEASE_ERROR so
+        |logit_prior| <= 4.595 < RELEASE_LOG_ODDS).
       protected_intervals: (contig, start, end) closed bp intervals across which meiosis chains reset (the switch
         probability is 1/2): reference-order breakpoints, and both ends of reversed segments.
     """
@@ -99,7 +111,12 @@ class PhaseParameters:
         metadata={
             "provenance": (
                 "FP02; the run's painting-failure rate (science.shared.parameters.FAILURE_RATE): a linked homologue "
-                "enters the free not-a-copy state at this rate per Morgan of the working map."
+                "enters the free not-a-copy state at this rate per Morgan of the working map. Kept declared (lab444 "
+                "D-proc(b)(2), 10 designs + 2 false-pedigree-edge stress tests): (0.2 / M, 0.0025 M) sits at the "
+                "Pareto knee (occupancy 0.0005 = 0.5 * RELEASE_ERROR); raising to 0.6-2.0 / M cuts low-depth call "
+                "rate -5.2% to -20.0%, lowering to 0.02-0.06 / M worsens adq (+446..+751 GT errors) and low-depth "
+                "false-edge errors (54 -> 96, switches 2 -> 4), and empirical / fidelity-transferred estimators fail "
+                "falsification."
             ),
             "units": "1/Morgan",
         },
@@ -109,7 +126,10 @@ class PhaseParameters:
         metadata={
             "provenance": (
                 "FP02; the run's painting-failure length (science.shared.parameters.FAILURE_LENGTH): mean not-a-copy "
-                "run, which sets the exit rate."
+                "run, which sets the exit rate. Kept declared (lab444 D-proc(b)(2)): shortening to 0.00025-0.00075 M "
+                "destroys false-pedigree-edge protection (core_false_edges 1 -> 257-493 errors, switches 1 -> 5-7; "
+                "lowdepth_false_edges 54 -> 84-112 errors, switches 2 -> 4), while lengthening to 0.0075-0.025 M "
+                "inflates adq errors (+955, 2,939 -> 3,894)."
             ),
             "units": "Morgan",
         },
@@ -230,6 +250,21 @@ class PhaseParameters:
             "units": "probability",
         },
     )
+    prior_bounds: tuple[float, float] = field(
+        default=PRIOR_BOUNDS,
+        metadata={
+            "provenance": (
+                "FP14; bounds (0.01, 0.99) clipping the chromosome-wide empirical ALT allele share for panel-allele "
+                "flip uncertainty. Enforces min(p, 1 - p) >= 0.01 = 10 * RELEASE_ERROR so |logit_prior| <= 4.595 < "
+                "6.907 = RELEASE_LOG_ODDS and the chromosome-wide prior alone can never release a zero-other-carrier "
+                "founder allele. Kept declared (lab444 A-misc: contig ALT share lies in [0.2666, 0.3752] on 6/6 "
+                "saved runs, making [1e-4, 1-1e-4], [0.01, 0.99] and [0.05, 0.95] 100% bit-identical; on synthetic "
+                "skewed contigs at share = 0.0005, loosening to (1e-4, 1-1e-4) breaches RELEASE_ERROR = 0.001 with "
+                "zero carriers and halves low-carrier true-ALT recall from 24.3% to 12.0%)."
+            ),
+            "units": "probability",
+        },
+    )
     site_error_rates: tuple[float, ...] = field(
         default=(2.0**-10, 2.0**-9, 2.0**-8, 2.0**-7, 2.0**-6, 2.0**-5, 2.0**-4, 2.0**-3),
         metadata={
@@ -307,6 +342,21 @@ class PhaseParameters:
             0.5 <= self.site_error_direction_posterior < 1.0
         ):
             raise SettingsError("family_phase.site_error_direction_posterior must lie in [0.5, 1)")
+        if (
+            not isinstance(self.prior_bounds, tuple)
+            or len(self.prior_bounds) != 2
+            or any(
+                isinstance(bound, (bool, np.bool_))
+                or not isinstance(bound, (int, float, np.integer, np.floating))
+                for bound in self.prior_bounds
+            )
+            or not (
+                math.isfinite(self.prior_bounds[0])
+                and math.isfinite(self.prior_bounds[1])
+                and 0.0 < self.prior_bounds[0] < self.prior_bounds[1] < 1.0
+            )
+        ):
+            raise SettingsError("family_phase.prior_bounds must be two finite probabilities 0 < low < high < 1")
 
     def protected_for(self, contig):
         """Closed bp intervals of ``contig`` where meiosis chains reset (reference-order breakpoints)."""
@@ -322,7 +372,6 @@ NOT_COPY_TRANSITION_MINIMUM = 1e-12
 MEIOSIS_RESET_TOLERANCE = 1e-12
 FLIP_NEGLIGIBLE = 1e-15
 FLIP_CEILING = 0.5
-PRIOR_BOUNDS = (0.01, 0.99)
 LOGIT_LIMIT = 700.0
 POSTERIOR_LOG_FLOOR = -700.0
 IMPOSSIBLE_LOG_WEIGHT = -1e300
@@ -370,4 +419,4 @@ CAL_REF_RATE_FLOOR = 1e-12
 CAL_REF_RATE_LIMIT = 0.5
 
 
-__all__ = ["PhaseParameters"]
+__all__ = ["PhaseParameters", "PRIOR_BOUNDS"]

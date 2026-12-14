@@ -331,20 +331,19 @@ class ComponentPainting:
     label_error: NDArray[np.float32] | None = record_field(
         "report", axes=("N", "B", "3"), units="probability", dtype="float32", default=None, kw_only=True
     )
+    """Optional opt-in diagnostic (4.21 ADVICE2 11.1): (u, v_0, v_1) per sample and bin, u the posterior probability
+    that the released pair of local classes is wrong and v_t that track t's released label is wrong (dosage-aware for
+    two copies of one class), from the untempered chain (science.painting.parameters.LABEL_ERROR_CORRELATION = 0)
+    summed over all fidelity states; NaN where nothing is released. A working score, not a calibrated probability.
+    Superseded by ``pair_masses`` in pedigree (4.36) and family phase (science.phase.site_error falls back to
+    ``label_error`` only on legacy records lacking ``pair_masses``). Since 4.44 (N-paint A9) ``stages/painting/repaint.py``
+    leaves ``label_error = None`` (zero active production consumers; 6/6 known-truth designs showed worse blind-spot
+    calibration than ``1 - pair_masses`` and ~30% repaint compute overhead), retaining this optional field for
+    schema-6 checkpoint compatibility and opt-in diagnostic callers."""
     genotype_laws: NDArray[np.float32] | None = record_field(
         "state", axes=("N", "L", "2"), units="probability", dtype="float32", default=None, kw_only=True, stored=False
     )
     """Reference and ALT homozygote probabilities from the release chain's label-pair posterior."""
-
-    """4.21 (ADVICE2 11.1), the reference paintings only: (u, v_0, v_1) per sample and bin, u the posterior probability
-    that the released pair of local classes is wrong and v_t that track t's released label is wrong (dosage-aware for
-    two copies of one class), from the label-pair mass summed over all fidelity states; NaN where nothing is released.
-    4.22 (R5f): read from the untempered chain (science.painting.parameters.LABEL_ERROR_CORRELATION = 0: the copying
-    model fitted at r = 0 and its label-pair masses), whatever the run's path and confidence strengths, which keep the
-    labels and their release. A working score, not a calibrated probability. Since 4.36 the pedigree reads the label
-    posterior from ``pair_masses`` instead (science.pedigree.prepare.posterior_labels; on nine known-truth designs h
-    missed far more wrong labels at h ~ 0); it reads this statistic only from products without pair masses. Family
-    phase still reads it (science.phase.site_error)."""
     paths: NDArray[np.int8] | None = record_field(
         "call", axes=("N", "2", "B"), units="1", dtype="int8", default=None, kw_only=True
     )

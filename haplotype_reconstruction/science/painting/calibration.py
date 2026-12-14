@@ -225,7 +225,8 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
                   *, copy_mass, law=None):
     """(predictive log density, path score, observed cells) of one fold view's hidden sites at one divisor: the
     model fit, the label-continuity search, one forward-backward and decode per sample batch, and the scores.
-    ``copy_mass``: the contig's estimate of the unexplained copy's mass, BACKGROUND's mass in the model fit.
+    ``copy_mass``: the contig's discovery estimate of the unexplained copy's mass, used as the initial BACKGROUND
+    destination mass for per-component MAP-EM refinement in the model fit.
 
     ``law`` float32[N, H, 2]: filled with every sample's predicted genotype law at the hidden sites instead of
     scoring."""

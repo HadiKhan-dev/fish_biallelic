@@ -13,15 +13,19 @@ r (COPYING_RATE) is the rate of resets per Morgan per homologue, one declared nu
 (science/shared/parameters.py). Stages before the painting read the declared value; the painting
 estimates its own rate of changes per component.
 
-Per homologue and per gap: the refinement objective charges c on each sample's own gaps; local selection
-redraws at rate r on the gaps between a block's sites, from fitted founder frequencies with an unknown
-mass; the painting starts its own estimate of the rate of changes at the same number. Binned objectives
-(discovery's fixed-K cost, the join, the refinement proposal surrogate) take one scalar per unit, a path
-strength (PATH_DIVISOR in discovery, science.assembly.parameters.ASSEMBLY_PATH_DIVISOR in the join and the
-surrogate) x c at the typical gap between their bins, and charge it once per change of a sample's
-unordered pair whether one homologue changes or both. Every one of these is an approximation of the
-uniform-reset model in its own way; the methods page (docs/methods/genetic_map.md#cp01) and the
-parameters module say how each was tested.
+Per homologue and per edge: the refinement objective and ``WindowBeam`` charge exact per-site / per-edge
+hazards on each sample's own gaps; local selection redraws at rate r on the per-site Morgan intervals of a
+block, from fitted founder frequencies with an unknown mass; the assembly linker evolves both homologues via
+exact ``T ⊗ T`` across each emission-site Morgan gap; the painting starts its own estimate of the rate of
+changes at the same number. Binned objectives also price per-edge Morgan intervals in discovery
+(``science.discovery.blocks.edge_penalties``: ``PATH_DIVISOR`` x c on each adjacent bin-centre gap, 1x for a
+1-homologue switch and 2x for a 2-homologue switch) and the join
+(``science.assembly.join.emissions.base_switch_penalties``: assembly path strength x c on each adjacent
+bin-centre gap, scaled by the continuous Morgan batch-length factor, charged once per unordered-pair change).
+The sole remaining production binned kernel using one scalar median-gap penalty per component is the
+refinement proposal surrogate (``ComponentWorkspace.penalty``), which ranks candidate offers only before
+exact site-level acceptance. The methods page (docs/methods/genetic_map.md#cp01) and the parameters module
+document the provenance and falsification checks for each.
 """
 
 from __future__ import annotations
@@ -36,8 +40,6 @@ __all__ = [
     "COPYING_RATE",
     "PATH_DIVISOR",
     "RESET_PROBABILITY_FLOOR",
-    "bin_gap_morgans",
-    "bin_switch_cost",
     "reset_probability",
     "switch_cost",
     "typical_bin_gap",
@@ -92,20 +94,3 @@ def typical_bin_gap(blocks, sites_per_bin: int) -> float:
     if len(centres) < 2:
         return float(last - first)
     return float(np.median(np.diff(np.asarray(centres, dtype=np.float64))))
-
-
-def bin_gap_morgans(blocks, sites_per_bin: int, genetic_map) -> float:
-    """typical_bin_gap of a unit given each block's site positions (int64[L_b] ascending, bp) and the contig's
-    ChromosomeGeneticMap. Only the bin centres are mapped: O(bins) map look-ups after an O(blocks) pass."""
-    centres, first, last, sites = _bin_centres(blocks, sites_per_bin)
-    if sites < 2:
-        return 0.0
-    if len(centres) < 2:
-        return float(genetic_map.interval_morgans(int(first), int(last)))
-    return float(np.median(np.diff(genetic_map.cumulative_morgans(np.asarray(centres, dtype=np.int64)))))
-
-
-def bin_switch_cost(blocks, sites_per_bin: int, founders: int, genetic_map, rate: float = COPYING_RATE) -> float:
-    """c(rho, K) across the typical gap between adjacent bins of a unit (bin_gap_morgans): the scalar a binned
-    objective charges per change."""
-    return switch_cost(reset_probability(bin_gap_morgans(blocks, sites_per_bin, genetic_map), rate), founders)

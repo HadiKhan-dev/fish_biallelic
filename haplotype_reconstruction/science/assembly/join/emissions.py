@@ -412,23 +412,30 @@ def base_switch_penalties(
     blocks: Sequence[ComponentPanel],
     bin_morgans: np.ndarray,
     corrected: bool,
+    *,
+    reset_rate: float = COPYING_RATE,
 ) -> np.ndarray:
     """Per-edge copying-model switch penalties float64[total_bins] (nats; entry 0 is 0.0).
 
     Entry ``t`` (``1 <= t < total_bins``) prices a state change across edge ``(t - 1) -> t`` at
-    ``path_strength(corrected) * switch_cost(reset_probability(d_t, COPYING_RATE), K)``, where
-    ``d_t = max(0.0, bin_morgans[t] - bin_morgans[t - 1])`` (floored via ``RESET_PROBABILITY_FLOOR``
-    in :func:`science.shared.copying.reset_probability`) and ``K`` is the largest founder count
-    among ``blocks``.
+    ``path_strength(corrected) * switch_cost(reset_probability(d_t, reset_rate), K)`` (default
+    ``reset_rate = COPYING_RATE``), where ``d_t = max(0.0, bin_morgans[t] - bin_morgans[t - 1])``
+    (floored via ``RESET_PROBABILITY_FLOOR`` in :func:`science.shared.copying.reset_probability`)
+    and ``K`` is the largest founder count among ``blocks``.
     """
+    if isinstance(reset_rate, (bool, np.bool_)) or not (
+        math.isfinite(float(reset_rate)) and float(reset_rate) > 0.0
+    ):
+        raise ValueError(f"reset_rate must be finite and positive, got {reset_rate!r}")
     founders = max(int(block.founders) for block in blocks)
     strength = path_strength(corrected)
+    rate = float(reset_rate)
     centres = np.asarray(bin_morgans, dtype=np.float64).reshape(-1)
     total = len(centres)
     penalties = np.zeros(total, dtype=np.float64)
     for t in range(1, total):
         distance = max(0.0, float(centres[t] - centres[t - 1]))
-        penalties[t] = strength * switch_cost(reset_probability(distance, COPYING_RATE), founders)
+        penalties[t] = strength * switch_cost(reset_probability(distance, rate), founders)
     return penalties
 
 
@@ -439,9 +446,10 @@ def switch_penalties(
     *,
     reference_morgans: float = JoinParameters.length_reference_morgans,
     reference_sites: int = JoinParameters.length_reference_sites,
+    reset_rate: float = COPYING_RATE,
 ) -> np.ndarray:
     """Per-edge join switch penalties float64[total_bins]: ``base_switch_penalties * length_factor``."""
-    base = base_switch_penalties(blocks, binning.bin_morgans, corrected)
+    base = base_switch_penalties(blocks, binning.bin_morgans, corrected, reset_rate=reset_rate)
     factor = length_factor(
         binning.span_morgans,
         reference_morgans,

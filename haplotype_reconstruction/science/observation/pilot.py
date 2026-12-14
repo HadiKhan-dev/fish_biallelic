@@ -32,8 +32,11 @@ from numba import prange, types
 from ...core.kernels import kernel
 from ..discovery.api import edge_penalties, hmm_bin_layout
 from ..shared.emissions import pair_code, predictive_likelihood
-from ..shared.parameters import PATH_DIVISOR
+from ..shared.parameters import PATH_DIVISOR, UNKNOWN_ALLELE_PRIOR
 from ..shared.symmetry import symmetric_site_cap_split
+
+if UNKNOWN_ALLELE_PRIOR != 0.5:
+    raise ValueError("pilot._decode factored form requires UNKNOWN_ALLELE_PRIOR == 0.5")
 
 __all__ = ["pilot_block_indices", "decode_units"]
 
@@ -129,15 +132,19 @@ def _decode(
                         p = (q0 * l0 + q2 * l2) + q1 * l1
                     elif u_cnt == 1:
                         # one unexplained copy beside a fitted row: its allele drawn from the cohort (ALT with
-                        # f = q2 + q1 / 2); an uncalled allele of the row keeps the shared Bernoulli(1/2) of an
-                        # unknown founder allele
+                        # f = q2 + q1 / 2); an uncalled allele of the row keeps the shared UNKNOWN_ALLELE_PRIOR = 0.5
+                        # (Bernoulli(1/2)) of an unknown founder allele
                         h = alleles[a, site]
                         half_q1 = 0.5 * q1
                         f_alt = q2 + half_q1
                         f_ref = q0 + half_q1
                         with_ref = f_ref * l0 + f_alt * l1
                         with_alt = f_ref * l1 + f_alt * l2
-                        p = with_ref if h == 0 else (with_alt if h == 1 else 0.5 * (with_ref + with_alt))
+                        p = (
+                            with_ref
+                            if h == 0
+                            else (with_alt if h == 1 else UNKNOWN_ALLELE_PRIOR * (with_ref + with_alt))
+                        )
                     else:
                         p = predictive_likelihood(l0, l1, l2, pair_code(alleles[a, site], alleles[b, site], same))
                     total += math.log((1.0 - decode_rate) * p + decode_rate * background)

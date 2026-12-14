@@ -522,6 +522,10 @@ GAP_REFIT_ESTABLISHED_CARRIERS = 1.8
 # Maximum expected cavity carrier mass below which a duplicated block (multiplicity >= 2) of an established founder
 # is unmasked as a zero-carrier placeholder even when delta_own is near zero.
 GAP_REFIT_ZERO_CARRIER_MASS = 0.25
+# Minimum one-sided (left and right flank) symmetrized excess carrier mass required on both sides of a duplicated
+# block to rescue a trapped IBD twin after cavity-zipper convergence, alongside whole-block cavity excess >=
+# GAP_REFIT_ESTABLISHED_CARRIERS and strictly positive whole-block delta_own and delta_mix.
+GAP_REFIT_RESCUE_FLANK_EXCESS = 1.0
 # Maximum own Morgan span per cavity HMM sub-bin (0.50 cM = 0.005 M; release 4.40 H5): dense WGS blocks
 # (<= 0.50 cM) keep 1 sub-bin identically (100% no-op), while wide sparse blocks (4-10 cM) subdivide symmetrically.
 GAP_REFIT_CAVITY_MAX_BIN_MORGANS = 0.005
@@ -586,6 +590,20 @@ class GapRefitParameters:
             "provenance": (
                 "Unmask a duplicated block (multiplicity >= 2) of an established founder when its cavity carrier "
                 "mass is below 0.25, wiping zero-carrier duplicate placeholders."
+            ),
+        },
+    )
+    rescue_flank_excess: float = field(
+        default=GAP_REFIT_RESCUE_FLANK_EXCESS,
+        metadata={
+            "units": "expected carriers",
+            "provenance": (
+                "Minimum symmetrized excess carrier mass on each flank (left and right) required alongside "
+                "whole-block cavity excess >= established_carriers and strictly positive whole-block delta_own "
+                "and delta_mix to rescue a trapped IBD duplicate after cavity-zipper convergence (14-run saved "
+                "benchmark + 54-case synthetic truth check: -36,575 missing alleles and +4,501 represented calls "
+                "across 14 real runs including 2 -> 0 unmasked on suite_core chr4, while cutting synthetic "
+                "false-unmasking FP from 112 to 14 with 0 added FN)."
             ),
         },
     )
@@ -701,3 +719,7 @@ class GapRefitParameters:
             "provenance": "Relative posterior band 2^-15 for conservative MAP background-copy counts.",
         },
     )
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.rescue_flank_excess) or self.rescue_flank_excess <= 0.0:
+            raise SettingsError("rescue_flank_excess must be finite and > 0")

@@ -924,9 +924,10 @@ uses `2 × ΔNLL = 2.70554`. Coverage can be far below nominal with shared reads
 case put an upper bound of 18.13% on coverage of the misread interval.
 An unresolved split (`unresolved`) keeps the better-NLL rates for downstream work. Each pair of
 endpoints in `sample_rate_profile` gives the library's conditional likelihood range at the same
-deviance, with misread and other library rates fixed. A11 requires a crossing across both
-libraries' ranges. It withholds certificates for dyads involving a library flagged in
-`sample_rate_unresolved` or `sample_rate_at_top`, which flags ranges reaching `exclusion_epsilon_flag`.
+deviance, with misread and other library rates fixed. `sample_rate_unresolved` flags libraries with
+no rate information or an unresolved split, and `sample_rate_at_top` is a diagnostic report flag for
+libraries whose conditional range reaches `exclusion_epsilon_flag` (`0.03`; diagnostic-only flag;
+no downstream scientific stage reads it).
 The record also includes
 the pilot rate and reference fold timings.
 The two painting strengths (`confidence_divisor` and `path_divisor`) and their corresponding

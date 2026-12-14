@@ -578,28 +578,40 @@ def endpoint_beam(
     return _ordered_archive(archive, num_blocks, tie_settings=tie_settings)
 
 
-def max_gap(blocks: Sequence[ComponentPanel], genetic_map, tolerance) -> int:
+def max_gap(
+    blocks: Sequence[ComponentPanel],
+    genetic_map,
+    tolerance,
+    *,
+    reset_rate: float = COPYING_RATE,
+) -> int:
     """The beam's (and linker's) maximum transition gap of a batch at levels >= 2 (the span-based horizon).
 
-    A homologue changes ancestry COPYING_RATE times per Morgan (science.shared.copying), so a mean component holds
-    COPYING_RATE x its mean span in Morgans expected resets (the map's interval distance when available, else span
-    bp x fallback rate). Transitions may skip components while the expected resets inside the skipped components
-    stay within ``tolerance``: max(1, 1 + floor(tolerance / expected resets per component)); all blocks when the
-    expectation is zero, 1 when no component spans two sites. The rule reads the mean span of the batch's components
-    and not the physical gaps between them. It limits proposals; accepted joins are scored by the join objective.
+    A homologue changes ancestry ``reset_rate`` times per Morgan (default ``COPYING_RATE``, science.shared.copying),
+    so a mean component holds ``reset_rate`` x its mean span in Morgans expected resets (the map's interval distance
+    when available, else span bp x fallback rate). Transitions may skip components while the expected resets inside
+    the skipped components stay within ``tolerance``: max(1, 1 + floor(tolerance / expected resets per component));
+    all blocks when the expectation is zero, 1 when no component spans two sites. The rule reads the mean span of the
+    batch's components and not the physical gaps between them. It limits proposals; accepted joins are scored by the
+    join objective.
     """
+    if isinstance(reset_rate, (bool, np.bool_)) or not (
+        math.isfinite(float(reset_rate)) and float(reset_rate) > 0.0
+    ):
+        raise ValueError(f"reset_rate must be finite and positive, got {reset_rate!r}")
     spans = [block.positions[-1] - block.positions[0] for block in blocks if len(block.positions) > 1]
     if not spans:
         return 1
+    rate = float(reset_rate)
     if genetic_map.has_map:
         morgans = [
             float(genetic_map.interval_morgans(block.positions[0], block.positions[-1]))
             for block in blocks
             if len(block.positions) > 1
         ]
-        expected_changes = np.mean(morgans) * COPYING_RATE
+        expected_changes = np.mean(morgans) * rate
     else:
-        expected_changes = np.mean(spans) * genetic_map.fallback_rate_per_bp * COPYING_RATE
+        expected_changes = np.mean(spans) * genetic_map.fallback_rate_per_bp * rate
     if expected_changes <= 0:
         return len(blocks)
     return max(1, 1 + int(math.floor(tolerance / expected_changes)))

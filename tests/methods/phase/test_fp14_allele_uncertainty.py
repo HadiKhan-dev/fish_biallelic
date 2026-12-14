@@ -3,22 +3,26 @@ probabilities, and leave-one-out own-term subtraction."""
 
 from __future__ import annotations
 
+import dataclasses
 import math
 
 import numpy as np
 import pytest
 
+from haplotype_reconstruction.core.errors import SettingsError
 from haplotype_reconstruction.science.phase.allele_evidence import (
     allele_evidence,
     allele_prior,
     flip_probabilities,
     own_terms,
 )
+from haplotype_reconstruction.science.phase.component import phase_component
 from haplotype_reconstruction.science.phase.parameters import (
     EVIDENCE_CHUNK,
     FLIP_CEILING,
     FLIP_NEGLIGIBLE,
     PRIOR_BOUNDS,
+    PhaseParameters,
 )
 from haplotype_reconstruction.science.shared.observation import misread_matrix
 from tests.methods.phase import _fp_builders as fb
@@ -202,3 +206,100 @@ def test_own_terms_subtracts_only_focal_samples_direct_contribution(rng):
     ex_state, ex_flip = own_terms(labels0, alleles, site_gl[0], eps, True, ev_all, prior, cohort_full[0])
     np.testing.assert_array_equal(ex_state, -1)
     np.testing.assert_array_equal(ex_flip, 0.0)
+
+
+def test_custom_prior_bounds_threads_through_allele_prior_and_phase_component():
+    """Passing custom PhaseParameters.prior_bounds changes allele_prior and phase_component outputs on skewed AF."""
+    custom = (0.05, 0.95)
+    # Direct allele_prior clipping on skewed shares (0.0005 and 0.9995).
+    np.testing.assert_allclose(allele_prior(1, 2000), math.log(0.01 / 0.99), rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(
+        allele_prior(1, 2000, prior_bounds=custom), math.log(0.05 / 0.95), rtol=1e-9, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        allele_prior(1999, 2000, prior_bounds=custom), math.log(0.95 / 0.05), rtol=1e-9, atol=1e-10
+    )
+
+    # End-to-end phase_component on a skewed-AF fixture with an unobserved site (zero carrier evidence).
+    rng = np.random.default_rng(44414)
+    missing = np.zeros((len(fb.DEFAULT_PEDIGREE), 3 * 4), dtype=bool)
+    missing[:, 0] = True
+    inputs, _ = fb.component(rng, K=3, bins=3, sites_per_bin=4, missing=missing)
+    refit_inf = inputs.refit.inference.copy()
+    refit_inf[0, 0] = 0
+    skewed = dataclasses.replace(
+        inputs,
+        refit=dataclasses.replace(inputs.refit, inference=refit_inf, prior_ones=1, prior_called=2000),
+    )
+
+    default_state = phase_component(skewed, PhaseParameters())
+    custom_state = phase_component(skewed, PhaseParameters(prior_bounds=custom))
+    assert int(default_state.result.site_indices[0]) == 0
+
+    for solve_idx in (0, 1):
+        u_def = default_state.result.uncertainty[solve_idx]
+        u_cus = custom_state.result.uncertainty[solve_idx]
+        # Tolerance: float64 logit / sigmoid agreement far above ULP drift, far below any probability scale.
+        np.testing.assert_allclose(u_def.logit_prior, math.log(0.01 / 0.99), rtol=1e-9, atol=1e-10)
+        np.testing.assert_allclose(u_cus.logit_prior, math.log(0.05 / 0.95), rtol=1e-9, atol=1e-10)
+        np.testing.assert_allclose(u_def.flips[0, 0], 0.01, rtol=1e-9, atol=1e-10)
+        np.testing.assert_allclose(u_cus.flips[0, 0], 0.05, rtol=1e-9, atol=1e-10)
+        assert not np.allclose(u_def.flips, u_cus.flips)
+
+
+@pytest.mark.parametrize(
+    "bad_bounds",
+    [
+        None,
+        0.5,
+        [0.01, 0.99],
+        ("0.01", "0.99"),
+        (np.bool_(False), 0.99),
+        (False, 0.99),
+        (0.01, True),
+        (0.0, 0.99),
+        (0.01, 1.0),
+        (0.6, 0.4),
+        (0.5, 0.5),
+        (float("nan"), 0.99),
+        (0.01, float("inf")),
+        (0.01,),
+    ],
+)
+def test_phase_parameters_prior_bounds_rejects_invalid_types_and_values(bad_bounds):
+    with pytest.raises(SettingsError, match="prior_bounds"):
+        PhaseParameters(prior_bounds=bad_bounds)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_bounds",
+    [
+        None,
+        0.5,
+        "01",
+        ("0.01", "0.99"),
+        (np.bool_(False), 0.99),
+        (0.01, np.bool_(True)),
+        (False, 0.99),
+        (0.0, 0.99),
+        (0.01, 1.0),
+        (0.6, 0.4),
+        (0.5, 0.5),
+        (float("nan"), 0.99),
+        (0.01, float("inf")),
+        (0.01,),
+        (0.01, 0.5, 0.99),
+    ],
+)
+def test_allele_prior_rejects_invalid_prior_bounds(bad_bounds):
+    with pytest.raises(ValueError, match="prior_bounds"):
+        allele_prior(1, 10, prior_bounds=bad_bounds)  # type: ignore[arg-type]
+
+
+def test_allele_prior_accepts_length_two_sequence_and_numpy_reals():
+    # Tolerance: float64 logit agreement far above ULP drift, far below any probability scale.
+    want = math.log(0.05 / 0.95)
+    np.testing.assert_allclose(allele_prior(1, 2000, prior_bounds=[0.05, 0.95]), want, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(
+        allele_prior(1, 2000, prior_bounds=(np.float64(0.05), np.float64(0.95))), want, rtol=1e-9, atol=1e-10
+    )

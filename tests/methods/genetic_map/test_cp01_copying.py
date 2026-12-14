@@ -7,13 +7,14 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
+from types import SimpleNamespace
+
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
+from haplotype_reconstruction.science.shared import copying
 from haplotype_reconstruction.science.shared.copying import (
     COPYING_RATE,
     PATH_DIVISOR,
     RESET_PROBABILITY_FLOOR,
-    bin_gap_morgans,
-    bin_switch_cost,
     reset_probability,
     switch_cost,
     typical_bin_gap,
@@ -67,41 +68,96 @@ def test_reset_probability_is_one_minus_exp_and_never_below_the_floor():
     assert COPYING_RATE == 2.0 and PATH_DIVISOR == 4.0  # the declared values (stored constants)
 
 
-def test_bin_gap_is_the_median_distance_between_bin_centres_on_the_working_map():
+def test_typical_bin_gap_is_the_median_distance_between_bin_centres():
     genetic_map = ChromosomeGeneticMap("contig", default_rate_cm_per_mb=5.0)
     positions = np.arange(200, dtype=np.int64) * 450  # 200 sites, 450 bp apart
+    morgans = genetic_map.cumulative_morgans(positions)
     # centres of 10-site bins are 4,500 bp apart: 4,500 bp x 5e-8 Morgans per bp
-    assert_allclose(bin_gap_morgans([positions], 10, genetic_map), 4500 * 5e-8, rtol=RTOL, atol=ATOL)
+    assert_allclose(typical_bin_gap([morgans], 10), 4500 * 5e-8, rtol=RTOL, atol=ATOL)
     # one bin: the unit's whole span
-    assert_allclose(bin_gap_morgans([positions[:8]], 10, genetic_map), 7 * 450 * 5e-8, rtol=RTOL, atol=ATOL)
-    assert bin_gap_morgans([positions[:1]], 10, genetic_map) == 0.0
-    assert bin_gap_morgans([], 10, genetic_map) == 0.0
+    assert_allclose(typical_bin_gap([morgans[:8]], 10), 7 * 450 * 5e-8, rtol=RTOL, atol=ATOL)
+    assert typical_bin_gap([morgans[:1]], 10) == 0.0
+    assert typical_bin_gap([], 10) == 0.0
     # an uneven unit: the median, not the mean, of the gaps between centres
     uneven = np.concatenate([np.arange(100) * 100, 10_000_000 + np.arange(100) * 100]).astype(np.int64)
-    assert_allclose(bin_gap_morgans([uneven], 10, genetic_map), 1000 * 5e-8, rtol=RTOL, atol=ATOL)
+    assert_allclose(typical_bin_gap([genetic_map.cumulative_morgans(uneven)], 10), 1000 * 5e-8, rtol=RTOL, atol=ATOL)
 
 
 def test_bins_start_anew_in_every_block():
     genetic_map = ChromosomeGeneticMap("contig", default_rate_cm_per_mb=5.0)
     # Five blocks of 4 sites, 1 kb apart, under 10-site bins: one bin per block, centres 4 kb apart (a bin's centre
     # is its middle site), although ten consecutive sites of the unit span two and a half blocks.
-    blocks = [np.arange(b * 4, b * 4 + 4, dtype=np.int64) * 1000 for b in range(5)]
-    assert_allclose(bin_gap_morgans(blocks, 10, genetic_map), 4000 * 5e-8, rtol=RTOL, atol=ATOL)
+    blocks = [genetic_map.cumulative_morgans(np.arange(b * 4, b * 4 + 4, dtype=np.int64) * 1000) for b in range(5)]
+    assert_allclose(typical_bin_gap(blocks, 10), 4000 * 5e-8, rtol=RTOL, atol=ATOL)
     # Blocks of 25 sites: bins of 10, 10 and 5 sites; centres at sites 4, 14 and 22 of each block, so the gaps are
     # 10, 8 and (to the next block's first centre) 7 sites: the median is 8 sites.
-    blocks = [np.arange(b * 25, b * 25 + 25, dtype=np.int64) * 1000 for b in range(4)]
-    assert_allclose(bin_gap_morgans(blocks, 10, genetic_map), 8000 * 5e-8, rtol=RTOL, atol=ATOL)
-    # typical_bin_gap takes map coordinates directly (local selection has the gaps between a block's sites).
+    blocks = [genetic_map.cumulative_morgans(np.arange(b * 25, b * 25 + 25, dtype=np.int64) * 1000) for b in range(4)]
+    assert_allclose(typical_bin_gap(blocks, 10), 8000 * 5e-8, rtol=RTOL, atol=ATOL)
+    # direct Morgan coordinates
     assert_allclose(typical_bin_gap([np.arange(30) * 2e-5], 10), 2e-4, rtol=RTOL, atol=ATOL)
 
 
-def test_bin_switch_cost_composes_gap_rate_and_cost():
+def test_dead_scalar_bin_helpers_are_absent():
+    assert not hasattr(copying, "bin_gap_morgans")
+    assert not hasattr(copying, "bin_switch_cost")
+    assert "bin_gap_morgans" not in copying.__all__
+    assert "bin_switch_cost" not in copying.__all__
+
+
+def test_join_rate_plumbing_defaults_to_copying_rate_and_honours_override():
+    from haplotype_reconstruction.science.assembly.join.beam import max_gap
+    from haplotype_reconstruction.science.assembly.join.emissions import (
+        base_switch_penalties,
+        morgan_join_bins,
+        switch_penalties,
+    )
+
     genetic_map = ChromosomeGeneticMap("contig", default_rate_cm_per_mb=5.0)
-    positions = np.arange(200, dtype=np.int64) * 450
-    expected = switch_cost(reset_probability(4500 * 5e-8, COPYING_RATE), 6)
-    assert_allclose(bin_switch_cost([positions], 10, 6, genetic_map), expected, rtol=RTOL, atol=ATOL)
-    # of the order of ten nats at typical marker spacing: the scale the flat penalties stood for
-    assert 9.0 < bin_switch_cost([positions], 10, 6, genetic_map) < 10.0
+    # 2 blocks of 200 sites at 500 bp spacing -> 0.005 M per block (5 cM/Mb), multiple bins per block
+    blocks = tuple(
+        SimpleNamespace(positions=np.arange(b * 200, (b + 1) * 200, dtype=np.int64) * 500, founders=6)
+        for b in range(2)
+    )
+    assert max_gap(blocks, genetic_map, 0.045) == max_gap(blocks, genetic_map, 0.045, reset_rate=COPYING_RATE)
+    # Increasing reset_rate raises expected resets per component and shrinks the hop horizon.
+    assert max_gap(blocks, genetic_map, 0.045, reset_rate=4.0) < max_gap(blocks, genetic_map, 0.045, reset_rate=1.0)
+
+    binning = morgan_join_bins(blocks, genetic_map, max_bin_morgans=0.0005)
+    assert binning.total_bins >= 3
+    default_base = base_switch_penalties(blocks, binning.bin_morgans, corrected=True)
+    explicit_base = base_switch_penalties(blocks, binning.bin_morgans, corrected=True, reset_rate=COPYING_RATE)
+    assert_allclose(default_base, explicit_base, rtol=RTOL, atol=ATOL)
+    faster_base = base_switch_penalties(blocks, binning.bin_morgans, corrected=True, reset_rate=4.0)
+    assert np.all(faster_base[1:] < default_base[1:])
+
+    default_pen = switch_penalties(blocks, binning, corrected=True)
+    explicit_pen = switch_penalties(blocks, binning, corrected=True, reset_rate=COPYING_RATE)
+    assert_allclose(default_pen, explicit_pen, rtol=RTOL, atol=ATOL)
+    faster_pen = switch_penalties(blocks, binning, corrected=True, reset_rate=4.0)
+    assert np.all(faster_pen[1:] < default_pen[1:])
+
+
+@pytest.mark.parametrize("bad_rate", [-1.0, 0.0, float("nan"), float("inf"), float("-inf"), True, False])
+def test_join_rate_plumbing_rejects_invalid_reset_rate(bad_rate):
+    from haplotype_reconstruction.science.assembly.join.beam import max_gap
+    from haplotype_reconstruction.science.assembly.join.emissions import (
+        base_switch_penalties,
+        morgan_join_bins,
+        switch_penalties,
+    )
+
+    genetic_map = ChromosomeGeneticMap("contig", default_rate_cm_per_mb=5.0)
+    blocks = tuple(
+        SimpleNamespace(positions=np.arange(b * 200, (b + 1) * 200, dtype=np.int64) * 500, founders=6)
+        for b in range(2)
+    )
+    binning = morgan_join_bins(blocks, genetic_map, max_bin_morgans=0.0005)
+    with pytest.raises(ValueError, match="reset_rate"):
+        max_gap(blocks, genetic_map, 0.045, reset_rate=bad_rate)
+    with pytest.raises(ValueError, match="reset_rate"):
+        base_switch_penalties(blocks, binning.bin_morgans, corrected=True, reset_rate=bad_rate)
+    with pytest.raises(ValueError, match="reset_rate"):
+        switch_penalties(blocks, binning, corrected=True, reset_rate=bad_rate)
 
 
 def test_every_stage_rate_reads_the_one_copying_rate():
@@ -114,5 +170,6 @@ def test_every_stage_rate_reads_the_one_copying_rate():
     assert PathModelParameters().redraw_rate_per_morgan == COPYING_RATE
     painting = PaintingParameters()
     assert painting.initial_switch_rate == COPYING_RATE and painting.path_divisor == PATH_DIVISOR
-    # source ancestry changes only in a meiosis of a hybrid: redraw rate 4 (r - 1)
-    assert FamilyParameters().source_switch_rate == 4.0 * (COPYING_RATE - 1.0)
+    # source ancestry changes only in a meiosis of a hybrid: redraw rate 4 max(1, r - 1)
+    assert FamilyParameters().source_switch_rate == 4.0 * max(1.0, COPYING_RATE - 1.0)
+    assert FamilyParameters().source_switch_rate == 4.0

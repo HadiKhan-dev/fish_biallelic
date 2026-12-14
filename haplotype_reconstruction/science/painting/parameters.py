@@ -18,22 +18,32 @@ from ..shared.parameters import RELEASE_POSTERIOR
 RATE_BOUNDS = (1e-2, 1e3)
 SHARE_BOUNDS = (1e-6, 0.5)
 ERROR_RATE_BOUNDS = (1e-8, 1e-1)
+# Bounds on BACKGROUND's destination mass w in the painting-scale copying-model MAP-EM (fidelity.mass_update,
+# probability; 4.44 D-proc(a)): keeps log(w) and log(1 - w) finite while accommodating panels missing more than half
+# of founders.
+MASS_BOUNDS = (1e-6, 0.95)
+# Beta(1 + alpha, 1 + alpha) = Beta(3/2, 3/2) log-prior pseudocount alpha on stationary destination draws in
+# fidelity.mass_objective (draws; half-draw Jeffreys/Krichevsky-Trofimov pseudocount alpha = 0.5, whose MAP mode
+# matches the Beta(1/2, 1/2) posterior mean (x + 1/2) / (n + 1) and discovery's copy_mass_estimate; 4.44 D-proc(a)):
+# prevents boundary collapse on clean crosses while staying invariant to bin resolution, and passed 15-scenario
+# truth-check and 20 kb error-tract falsification.
+MASS_PRIOR_ALPHA = 0.5
 RATE_GRID_POINTS = 241
 GOLDEN_STEPS = 60
 # Deterministic starts of the panel-error M-step's local search (fidelity.fidelity_update): log-spaced total rates
 # across ERROR_RATE_BOUNDS at the previous share, beside the previous values and the moment start. At a saturated rate
 # (every edge's switch probability 1) the objective is flat in the rate, so a search from there alone cannot move.
 FIDELITY_RATE_STARTS = 8
-# Fail-fast tolerance of the copying-model EM (fidelity.estimate_chain; relative to |log-likelihood|, plus nats): an
-# update may lower the log-likelihood of the tempered emissions by at most EM_DECREASE_RELATIVE x |log-likelihood| +
-# EM_DECREASE_NATS. The emissions do not depend on (r, share, rate) and neither M-step lowers its part of the expected
-# complete-data log-likelihood, so in exact arithmetic the log-likelihood never falls; a larger fall means a
-# numerically corrupted E-step, which the fit must not return (4.23: the TroMau label-strength fits fell by 1,288 to
-# 4,204 nats per contig, 1.2e-4 to 3.9e-4 relative, and collapsed to a boundary point). Rounding: the falls of 8,700
-# recorded fits of the 4.23 runs were at most 2.8e-9 nats (5.6e-16 relative, the last bits of a 4e6-nat sum); the
-# relative bound is 1e6 times that and 1e5 times below the smallest corrupted fall.
+# Fail-fast tolerance of the copying-model EM (fidelity.estimate_chain; relative to |objective|, plus nats): an
+# update may lower the EM objective (log-likelihood or MAP objective) of the tempered emissions by at most
+# EM_DECREASE_RELATIVE x |objective| + EM_DECREASE_NATS. The emissions do not depend on (r, share, rate, mass) and no
+# coordinate M-step lowers its part of the expected complete-data MAP objective, so in exact arithmetic the objective
+# never falls; a larger fall means a numerically corrupted E-step, which the fit must not return (4.23: the TroMau
+# label-strength fits fell by 1,288 to 4,204 nats per contig, 1.2e-4 to 3.9e-4 relative, and collapsed to a boundary
+# point). Rounding: the falls of 8,700 recorded fits of the 4.23 runs were at most 2.8e-9 nats (5.6e-16 relative, the
+# last bits of a 4e6-nat sum); the relative bound is 1e6 times that and 1e5 times below the smallest corrupted fall.
 EM_DECREASE_RELATIVE = 1e-9
-# Absolute floor of that tolerance (nats), for a log-likelihood near zero: rounding of a sum of that size is far
+# Absolute floor of that tolerance (nats), for an EM objective near zero: rounding of a sum of that size is far
 # smaller (2.8e-9 nats at 4e6 nats above).
 EM_DECREASE_NATS = 1e-6
 # Smallest switch probability of a bin edge. Two bin centres inside a cold interval of the map (equal cumulative
@@ -84,19 +94,12 @@ EMISSION_RESCALE_BELOW = 1e-150
 # variable-size Morgan/physical reference window via D = 1 + max(n_w - 1, 0) * r.
 NOMINAL_WINDOW_SITES = 100
 
-# Site correlation (dimensionless; divisor 1 + r (NOMINAL_WINDOW_SITES - 1) = 1) of the chain the label-error
-# statistic h = (u, v_0, v_1) is read from (fidelity.label_errors; the pedigree's A9, A10 and PD29 allowances). h is
-# the posterior probability that a released label is wrong, so it is read from the untempered chain: the copying
-# model fitted at r = 0 (fidelity.estimate_chain) and its label-pair masses. The run's two strengths keep
-# their roles (the path strength decodes the labels, the confidence strength gates their release). Without the read
-# state, held-out read prediction (which ignores label identity) chooses both strengths; with the read state both
-# divisors are fixed (path 4, confidence_divisor). Known-truth simulations (release 4.22): with h at
-# the confidence strength, an independent-site design at half depth chose divisor 4 instead of 32 and its label
-# posterior sharpened on thinner data (mean u fell x0.3 while the true label error rose x3.8); at r = 0 h rises with
-# the true error on every design tested (independent-site, short-read backcross, medium- and long-read designs at
-# depth 5 and 2.5), its top tenth holds 5.3 to 9.0 times the mean error, and the independent-site design's
-# observed/stated error falls from 8.6 / 84 to 4.1 / 7.9. Divisors 4, 8 and 32 each failed a check on some design.
-# h stays a working score (2.7 to 22 times overconfident on those designs), not a calibrated probability.
+# Site correlation (dimensionless; divisor 1 + r (NOMINAL_WINDOW_SITES - 1) = 1) of the opt-in diagnostic chain
+# from which the legacy label-error statistic h = (u, v_0, v_1) is read when explicitly requested
+# (fidelity.label_errors; paint_chromosome(..., label_errors=True)). Superseded in production by pair_masses (4.36
+# pedigree, family phase); audited in 4.44 (N-paint A9): h at r = 0 showed higher blind-spot rates than
+# 1 - pair_masses on 6/6 known-truth designs and had zero active production consumers, so stages/painting/repaint.py
+# disables it (saving ~28-33% repaint compute) while retaining this constant for opt-in diagnostic callers.
 LABEL_ERROR_CORRELATION = 0.0
 # Per-library contamination (4.22 QC A, science/painting/contamination.py). Ordinarily a library is corrected when its
 # population-law alpha (read fraction of foreign DNA) is at least CONTAMINATION_ALPHA_FLOOR above the cohort's median
@@ -581,9 +584,13 @@ class PaintingParameters:
     """Model constants of the painting HMM; defaults are the production values.
 
     The copying process between bins (painting/transitions.py, painting/fidelity.py) uses the contig's genetic map
-    and three parameters estimated per component from its samples (painting.fidelity.estimate_chain): the reset rate r
-    of the label process and the panel-error chain's stationary share and total rate per bp. The settings below are
-    their starting values and the estimation's fixed schedule, not the values used.
+    and four parameters estimated per component from its samples (painting.fidelity.estimate_chain): the reset rate r
+    of the label process, the panel-error chain's stationary share and total rate per bp, and BACKGROUND's destination
+    mass w (initialised from discovery's unexplained-copy estimate and refined by painting-scale MAP-EM under a
+    Beta(1 + alpha, 1 + alpha) = Beta(3/2, 3/2) log-prior: half-draw Jeffreys/Krichevsky-Trofimov pseudocount
+    alpha = 0.5, whose MAP mode matches the Beta(1/2, 1/2) posterior mean (x + 1/2) / (n + 1)). The settings below are
+    their starting values and the
+    estimation's fixed schedule, not the values used.
 
     divisor_grid: without the read state (read_classes = 1), the candidate
         full-reference-window evidence divisors. Two strengths are chosen from it per run, from
@@ -599,15 +606,17 @@ class PaintingParameters:
         two meioses since the founders, an F2 homologue).
     (The panel-error chain starts from the run's shared tract process: science.shared.parameters.TRACT_SHARE and
         TRACT_LENGTH_BP.)
-    estimation_iterations: EM updates of (r, share, error rate), a fixed number from the fixed starting values (a truncated,
-        deterministic estimator, not a convergence test; see docs/methods/painting.md for its sensitivity).
+    estimation_iterations: EM updates of (r, share, error rate, BACKGROUND mass), a fixed number from the fixed
+        starting values (a truncated, deterministic estimator, not a convergence test; see docs/methods/painting.md for
+        its sensitivity).
     estimate_grid: the estimates are rounded to this step in natural-log space (2^-6: about 1.6%), so
         genotype-likelihood noise far below it changes them only at a grid boundary.
     observation_fit_folds: number of read-independent calibration folds for the joint observation fit; contiguous
         physical blocks of width min(calibration_fold_max_bp, max(calibration_fold_min_bp, 2 * read_sharing_reach_bp)),
         clamped to [>= calibration_fold_min_sites, <= calibration_fold_max_morgans] (genetic cap taking precedence),
         cycled block_index % observation_fit_folds == fold.
-    exclusion_epsilon_flag: upper likelihood-range cutoff that withholds an A11 certificate.
+    exclusion_epsilon_flag: diagnostic upper likelihood-range cutoff flagging high-outlier libraries in
+        ``painting/calibration.json`` (``sample_rate_at_top``; diagnostic-only flag, no downstream stage reads it).
     The joint calibration fits the redraw rate of each sample and a shared allele-misread probability using
         predictive genotype laws at held-out sites. The reported common redraw rate maximises the pooled likelihood
         at the fitted allele-misread rate.
@@ -745,7 +754,13 @@ class PaintingParameters:
             "units": "1",
             "dtype": "float64",
             "stored": True,
-            "provenance": "Full-reference evidence divisors; choose the pooled held-out posterior predictive maximum.",
+            "provenance": (
+                "Legacy scalar route (read_classes = 1) only; skipped on the default read-state route "
+                "(read_classes > 1). Audited in 4.44 across five known-truth designs and two synthetic "
+                "correlated-read fixtures: octave steps 1..256 bracket every selected optimum (conf <= 32, "
+                "path <= 32), whereas half-octave refinement (1..512) chases held-out proxy overfit (-11k "
+                "published calls and higher error on core, worse bin error on h_var_map)."
+            ),
         },
     )
     calibration_folds: int = field(
@@ -756,7 +771,12 @@ class PaintingParameters:
             "units": "folds",
             "dtype": "int64",
             "stored": True,
-            "provenance": "Hide one deterministic part of each reference window in each of k folds when fitting the legacy genotype-likelihood divisor grid.",
+            "provenance": (
+                "Legacy scalar route (read_classes = 1) only. Hide one deterministic part of each reference window "
+                "in each of k folds when fitting divisor_grid. Audited in 4.44 (3 vs 5 folds across 7 scenarios): "
+                "identical confidence divisor on 6/7 (2-nat plateau on the 7th), lower bin error than 5 folds on "
+                "longread (0.060% vs 0.093%) due to wider 1/3-window held-out blocks, at 0.60x cost."
+            ),
         },
     )
     initial_switch_rate: float = field(
@@ -778,8 +798,11 @@ class PaintingParameters:
         default=8,
         metadata={
             "provenance": (
-                "Fixed EM updates of the copying rate and error chain (iterations); defines a "
-                "deterministic truncated estimator."
+                "Fixed MAP-EM updates of (r, share, error_rate, BACKGROUND mass); defines a deterministic truncated "
+                "estimator. Audited in 4.44 (4 vs 8 vs 16 vs 32 updates across 14 (contig, mode) cases): 4 updates "
+                "under-converges (-17k calls on lowdepth, +11 switches on structure:repaint); by 8 updates r "
+                "converges (|Delta log r| <= 0.0025 on 13/14) and switches/bin errors lock in; 16-32 updates spend "
+                "2-4x EM compute on <0.008% boundary-tail LL in (share, error_rate) with no consistent truth gain."
             ),
             "role": "state",
             "axes": (),
@@ -792,8 +815,11 @@ class PaintingParameters:
         default=2.0 ** (-6),
         metadata={
             "provenance": (
-                "Rounding step for estimated parameters (natural-log units); limits sensitivity "
-                "to genotype-likelihood noise below the grid scale."
+                "Rounding step for estimated parameters (natural-log units). Audited in 4.44 (2^-6 vs 2^-10 vs "
+                "unrounded across 14 (contig, mode) cases): identical switches and published genotype errors on "
+                "14/14, identical evidence errors on 13/14 (<= 0.01% label diffs). After 4.43's analytic-gradient "
+                "update, unrounded REF/ALT swap drift is <= 7.2e-8; 2^-6 snaps >99.999% of float32/batch/swap "
+                "drift to bit-identical parameters."
             ),
             "role": "state",
             "axes": (),
@@ -810,7 +836,9 @@ class PaintingParameters:
                 "min(calibration_fold_max_bp, max(calibration_fold_min_bp, 2 * read_sharing_reach_bp)), "
                 "clamped to [>= calibration_fold_min_sites, <= calibration_fold_max_morgans] with the genetic "
                 "cap taking precedence, cycled block_index % observation_fit_folds == fold) for the joint "
-                "observation fit."
+                "observation fit. Audited in 4.44 (2 vs 3 vs 5 folds across 6 known-truth runs): 2 folds biases "
+                "epsilon downward on low-depth/sparse data (-53% to -100%) from wider hidden gaps; 3 vs 5 folds "
+                "agree within |Delta eps| <= 7.3e-5 and |Delta d| <= 0.6 x SE while 5 folds costs +23%-64% wall time."
             ),
             "role": "state", "axes": (), "units": "folds", "dtype": "int64", "stored": True,
         },
@@ -819,8 +847,10 @@ class PaintingParameters:
         default=0.03,
         metadata={
             "provenance": (
-                "The removed calibration grid's highest redraw rate. A11 continues to withhold a dyad "
-                "certificate when either sample's likelihood range reaches this value."
+                "Diagnostic upper likelihood-range threshold (probability) flagging high-outlier libraries as "
+                "sample_rate_at_top in painting/calibration.json (0.03 upper cutoff matching the calibration grid's "
+                "top redraw rate; A11 pedigree exclusion is retired and zero downstream scientific stages read "
+                "this flag, audited in 4.44 A-misc)."
             ),
             "role": "state", "axes": (), "units": "probability", "dtype": "float64", "stored": True,
         },
@@ -1039,7 +1069,10 @@ class PaintingParameters:
         default=-50.0,
         metadata={
             "provenance": (
-                "Lower bound of a site log emission (nats); limits a discordant observation before bin aggregation."
+                "Numerical lower bound of a site log emission (nats) guarding degenerate eps = 0, d = 0 or "
+                "zero-mass painting-LOO corners against log(0) underflow. Audited in 4.44 (A-misc) across 12 saved "
+                "runs: 0 cells trigger -50 (bit-identical against -700 everywhere; minimum mixed log likelihood "
+                "is -14.8 nats under evidence LOO and -21.1 nats under painting LOO, >= 29 nats margin)."
             ),
             "role": "state",
             "axes": (),
@@ -1070,8 +1103,10 @@ class PaintingParameters:
         default=2.0,
         metadata={
             "provenance": (
-                "Minimum reduction in painted switches for a suffix relabelling (switches); also "
-                "sets the score-screen admission level in switch units."
+                "Minimum reduction in painted switches for a suffix relabelling (switches); also sets the "
+                "score-screen admission level in switch units. Audited in 4.44 across 17 saved runs, TroMau, and "
+                "synthetic truth stress tests: 0 false moves across min_gain in [1, 4] on 6 clean/stress "
+                "simulations, while 2.0 retains the zero-loser TroMau chr7 repair (gain = 2.26, lost at 3.0)."
             ),
             "role": "state",
             "axes": (),
@@ -1084,8 +1119,10 @@ class PaintingParameters:
         default=0.1,
         metadata={
             "provenance": (
-                "Maximum switch-loser to switch-winner sample ratio (dimensionless); protects "
-                "shared recombinant lineages during row relabelling."
+                "Maximum switch-loser to switch-winner sample ratio (dimensionless); protects shared recombinant "
+                "lineages during row relabelling. Audited in 4.44: 0% false positives on 15-65% shared recombinant "
+                "lineages and 0 false moves across [0.05, 0.30] on 6 clean/stress simulations, while 0.1 tolerates "
+                "1/20 real crossovers at a planted exchange (which 0.05 misses)."
             ),
             "role": "state",
             "axes": (),
@@ -1100,7 +1137,9 @@ class PaintingParameters:
             "provenance": (
                 "Maximum charged candidate checks per search iteration, including tie peers (candidates). "
                 "An unresolved class withholds its repair and ends the search with check_budget_reached; "
-                "capability rejections need no decode or charge. Bounds trial work at large founder counts."
+                "capability rejections need no decode or charge. Audited in 4.44 across 17 saved runs, TroMau, "
+                "and K = 30 synthetic stress: 0 budget hits (max_checks = 11 << 64) and 3/3 planted exchanges "
+                "recovered in 3 checks at K = 30."
             ),
             "role": "state",
             "axes": (),
@@ -1113,9 +1152,9 @@ class PaintingParameters:
         default=0.0005,
         metadata={
             "provenance": (
-                "Minimum genetic flank distance (0.05 cM; H11) inspected on each side of a link point when "
-                "classifying winner switch directions, combined with at least 2 bins and bounded by "
-                "reference_window_max_bp in coldspots."
+                "Minimum genetic flank distance (0.05 cM; H11, audited in 4.44 N-paint) inspected on each side of "
+                "a link point when classifying winner switch directions, combined with at least 2 bins and bounded "
+                "by reference_window_max_bp in coldspots."
             ),
             "role": "state",
             "axes": (),
@@ -1209,6 +1248,8 @@ __all__ = [
     "RATE_BOUNDS",
     "SHARE_BOUNDS",
     "ERROR_RATE_BOUNDS",
+    "MASS_BOUNDS",
+    "MASS_PRIOR_ALPHA",
     "RATE_GRID_POINTS",
     "GOLDEN_STEPS",
     "FIDELITY_RATE_STARTS",

@@ -72,7 +72,7 @@ class ReadEmissions:
     # (read, read_log). Copying-model fits and label continuity use the path strength.
     confidence: Callable[[], tuple] | None = None
     # when the label-error strength (parameters.LABEL_ERROR_CORRELATION) differs from both run strengths: a callable
-    # returning its (read, read_log), built only when the reference decode asks (at_label)
+    # returning its (read, read_log), built only when an opt-in diagnostic decode asks (at_label)
     label: Callable[[], tuple] | None = None
     bypass: np.ndarray | None = None  # bool[N], rows supported on class zero alone by design
 
@@ -156,7 +156,7 @@ def chain_statistics(emissions: ReadEmissions, tracks, capable, transition, fide
         bool(bin_likelihood), need_stats=bool(need_stats),
     )
     out = result[:12] if bin_likelihood else result[:11]
-    return out + (result[12],) if stays else out
+    return out + (result[12], result[13]) if stays else out
 
 
 def label_paths(emissions: ReadEmissions, model: ChainModel, capable, *, reverse: bool, tie: float = VITERBI_TIE):

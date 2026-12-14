@@ -77,7 +77,8 @@ def _fit(root, contig, resolved, maps, cores, function, *, allele_misread=0.0, *
         if function is science.reference_fold:
             sharing = evidence_records.load_read_sharing(file, ev.identity)
             options["read_sharing_reach_bp"] = 0 if sharing is None else int(sharing.consumer_curve()[2])
-        # BACKGROUND's mass in every model fit: the contig's estimate of the unexplained copy's mass (as the painting)
+        # Initial BACKGROUND mass for per-component MAP-EM refinement in every model fit: discovery's contig
+        # unexplained-copy estimate (matching painting).
         options["copy_mass"] = discovery_records.copy_mass(store, manifest, contig).mass
         value = function(
             panels,

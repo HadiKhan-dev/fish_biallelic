@@ -34,6 +34,8 @@ __all__ = [
     "_carrier_weights_lanes",
     "_carrier_weights",
     "_cavity_block_stats",
+    "_cavity_block_rescue_lanes",
+    "_cavity_block_rescue",
     "block_recombination_probability",
     "cavity_workspace_bytes",
 ]
@@ -1257,6 +1259,754 @@ def _cavity_block_stats(cavity, em_full, em_unc, em_self_c2, block_recomb):
             delta_own[r, b] = delta
             delta_mix[r, b] = mix
     return car_mass, delta_own, delta_mix
+
+
+@kernel(
+    overloads=(
+        (
+            types.int64,
+            types.int64,
+            types.int64,
+            types.int64,
+            types.int64,
+            types.int64,
+            types.int64,
+            types.boolean,
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.float64, 4, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+        ),
+    ),
+    cache=True,
+    nogil=True,
+)
+def _accum_block_rescue(
+    sample,
+    off,
+    a_idx,
+    s0,
+    s1,
+    k,
+    s,
+    ok_linear,
+    pred_s0,
+    beta_s1,
+    pi_outer,
+    log_pi,
+    cls_offsets,
+    mem_offsets,
+    cls_members,
+    em_full,
+    em_unc,
+    em_self_c2,
+    log_stay,
+    log_switch,
+    l_mat,
+    r_mat,
+    c_mat,
+    l_buf,
+    r_buf,
+    c_buf,
+    do_buf,
+    dm_buf,
+):
+    """Evaluate strictly-left L, strictly-right R, and strictly-outside whole-block cavity C
+    symmetrized excess carrier masses plus whole-block delta_own and delta_mix for one sample
+    and active block b = [s0, s1) in exact O(K * S) = O((K + 1)^2) via per-class top-1/top-2
+    column and diagonal scans. Returns False if linear normalization underflows so the caller
+    can retry the sample in exact log-space."""
+    if ok_linear:
+        tot_l = 0.0
+        tot_r = 0.0
+        tot_c = 0.0
+        for i in range(s):
+            for j in range(s):
+                lv = pred_s0[i, j]
+                rv = beta_s1[i, j] * pi_outer[i, j]
+                cv = pred_s0[i, j] * beta_s1[i, j]
+                l_mat[i, j] = lv
+                r_mat[i, j] = rv
+                c_mat[i, j] = cv
+                tot_l += lv
+                tot_r += rv
+                tot_c += cv
+        if not (
+            tot_l > _MIN_NORMAL
+            and math.isfinite(tot_l)
+            and tot_r > _MIN_NORMAL
+            and math.isfinite(tot_r)
+            and tot_c > _MIN_NORMAL
+            and math.isfinite(tot_c)
+        ):
+            return False
+        inv_l = 1.0 / tot_l
+        inv_r = 1.0 / tot_r
+        inv_c = 1.0 / tot_c
+        for i in range(s):
+            for j in range(s):
+                l_mat[i, j] *= inv_l
+                r_mat[i, j] *= inv_r
+                c_mat[i, j] *= inv_c
+    else:
+        for i in range(s):
+            for j in range(s):
+                l_mat[i, j] = pred_s0[i, j]
+                r_mat[i, j] = beta_s1[i, j] + (log_pi[i] + log_pi[j])
+                c_mat[i, j] = pred_s0[i, j] + beta_s1[i, j]
+        lse_l = _lse_2d(l_mat)
+        lse_r = _lse_2d(r_mat)
+        lse_c = _lse_2d(c_mat)
+        for i in range(s):
+            for j in range(s):
+                l_mat[i, j] = math.exp(l_mat[i, j] - lse_l) if math.isfinite(lse_l) else pi_outer[i, j]
+                r_mat[i, j] = math.exp(r_mat[i, j] - lse_r) if math.isfinite(lse_r) else pi_outer[i, j]
+                c_mat[i, j] = math.exp(c_mat[i, j] - lse_c) if math.isfinite(lse_c) else pi_outer[i, j]
+
+    # Symmetrize into per-ordered-pair density m(i, j) = 0.5 * (M[i, j] + M[j, i]) in place.
+    for i in range(s):
+        for j in range(i + 1, s):
+            ml = 0.5 * (l_mat[i, j] + l_mat[j, i])
+            l_mat[i, j] = ml
+            l_mat[j, i] = ml
+            mr = 0.5 * (r_mat[i, j] + r_mat[j, i])
+            r_mat[i, j] = mr
+            r_mat[j, i] = mr
+            mc = 0.5 * (c_mat[i, j] + c_mat[j, i])
+            c_mat[i, j] = mc
+            c_mat[j, i] = mc
+
+    for r in range(k):
+        l_buf[off, r, a_idx] = 0.0
+        r_buf[off, r, a_idx] = 0.0
+        c_buf[off, r, a_idx] = 0.0
+        do_buf[off, r, a_idx] = 0.0
+        dm_buf[off, r, a_idx] = 0.0
+
+    c_start = cls_offsets[a_idx]
+    c_stop = cls_offsets[a_idx + 1]
+    for cls_i in range(c_start, c_stop):
+        m0 = mem_offsets[cls_i]
+        m1 = mem_offsets[cls_i + 1]
+
+        # Top-1 / top-2 diagonal scan over class members (exact, tie-safe, permutation-invariant).
+        dl1 = -1.0
+        dl2 = -1.0
+        dl_arg = -1
+        dr1 = -1.0
+        dr2 = -1.0
+        dr_arg = -1
+        dc1 = -1.0
+        dc2 = -1.0
+        dc_arg = -1
+        for idx_m in range(m0, m1):
+            t = cls_members[idx_m]
+            vl = l_mat[t, t]
+            if vl > dl1:
+                dl2 = dl1
+                dl1 = vl
+                dl_arg = t
+            elif vl > dl2:
+                dl2 = vl
+            vr = r_mat[t, t]
+            if vr > dr1:
+                dr2 = dr1
+                dr1 = vr
+                dr_arg = t
+            elif vr > dr2:
+                dr2 = vr
+            vc = c_mat[t, t]
+            if vc > dc1:
+                dc2 = dc1
+                dc1 = vc
+                dc_arg = t
+            elif vc > dc2:
+                dc2 = vc
+
+        # Per-partner column j top-1 / top-2 scan: O(|C| * S) per class -> O(K * S) total across classes.
+        for j in range(s):
+            cl1 = -1.0
+            cl2 = -1.0
+            cl_arg = -1
+            cr1 = -1.0
+            cr2 = -1.0
+            cr_arg = -1
+            cc1 = -1.0
+            cc2 = -1.0
+            cc_arg = -1
+            for idx_m in range(m0, m1):
+                t = cls_members[idx_m]
+                vl = l_mat[t, j]
+                if vl > cl1:
+                    cl2 = cl1
+                    cl1 = vl
+                    cl_arg = t
+                elif vl > cl2:
+                    cl2 = vl
+                vr = r_mat[t, j]
+                if vr > cr1:
+                    cr2 = cr1
+                    cr1 = vr
+                    cr_arg = t
+                elif vr > cr2:
+                    cr2 = vr
+                vc = c_mat[t, j]
+                if vc > cc1:
+                    cc2 = cc1
+                    cc1 = vc
+                    cc_arg = t
+                elif vc > cc2:
+                    cc2 = vc
+
+            for idx_m in range(m0, m1):
+                r = cls_members[idx_m]
+                other_l = cl2 if r == cl_arg else cl1
+                other_r = cr2 if r == cr_arg else cr1
+                other_c = cc2 if r == cc_arg else cc1
+                if j == r:
+                    # Diagonal term (multiplicity 1): exact identity
+                    # max_{t != r} max(m(t, t), m(t, r)) == max(max_{t != r} m(t, t), max_{t != r} m(t, r)).
+                    od_l = dl2 if r == dl_arg else dl1
+                    if od_l > other_l:
+                        other_l = od_l
+                    od_r = dr2 if r == dr_arg else dr1
+                    if od_r > other_r:
+                        other_r = od_r
+                    od_c = dc2 if r == dc_arg else dc1
+                    if od_c > other_c:
+                        other_c = od_c
+                    wl = l_mat[r, r]
+                    if wl > other_l:
+                        l_buf[off, r, a_idx] += wl - other_l
+                    wr = r_mat[r, r]
+                    if wr > other_r:
+                        r_buf[off, r, a_idx] += wr - other_r
+                    wc = c_mat[r, r]
+                    if wc > other_c:
+                        c_buf[off, r, a_idx] += wc - other_c
+                else:
+                    # Off-diagonal terms j != r (multiplicity 2): when j == t in C_b(r)\{r}, m(t, t) = M[t, t]
+                    # gives exact zero false credit on any exchangeable homozygote (t, t) while giving full
+                    # credit to diploid (r, t).
+                    wl = l_mat[r, j]
+                    if wl > other_l:
+                        l_buf[off, r, a_idx] += 2.0 * (wl - other_l)
+                    wr = r_mat[r, j]
+                    if wr > other_r:
+                        r_buf[off, r, a_idx] += 2.0 * (wr - other_r)
+                    wc = c_mat[r, j]
+                    if wc > other_c:
+                        c_buf[off, r, a_idx] += 2.0 * (wc - other_c)
+
+        # Whole-block cavity delta_own and delta_mix strictly from outside-block C across u in [s0, s1).
+        # On subdivided wide blocks (s1 - s0 > 1), summing per-sub-bin _mix_log_bf under whole-block c_mat
+        # is intentionally conservative against within-block recombinant leakage (validated on h_sparse_lowdepth).
+        for idx_m in range(m0, m1):
+            r = cls_members[idx_m]
+            do_b = 0.0
+            dm_b = 0.0
+            w_rr = c_mat[r, r]
+            if w_rr > 0.0:
+                for u in range(s0, s1):
+                    d_rr = em_full[sample, u, r, r] - em_self_c2[sample, u]
+                    do_b += w_rr * d_rr
+                    dm_b += w_rr * _mix_log_bf(d_rr, log_stay[u], log_switch[u])
+            for j in range(s):
+                if j == r:
+                    continue
+                w_rj = 2.0 * c_mat[r, j]
+                if w_rj > 0.0:
+                    for u in range(s0, s1):
+                        d_rj = em_full[sample, u, r, j] - em_unc[sample, u, j]
+                        do_b += w_rj * d_rj
+                        dm_b += w_rj * _mix_log_bf(d_rj, log_stay[u], log_switch[u])
+            do_buf[off, r, a_idx] = do_b
+            dm_buf[off, r, a_idx] = dm_b
+    return True
+
+
+@kernel(
+    overloads=tuple(
+        (
+            types.Array(types.float64, 4, "C", readonly=False),
+            types.Array(types.float64, 4, "C", readonly=False),
+            types.Array(types.float64, 3, "C", readonly=False),
+            types.Array(types.float64, 2, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=False),
+            types.Array(types.float64, 1, "C", readonly=frozen),
+            types.float64,
+            types.float64,
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.int64, 1, "C", readonly=False),
+            types.Array(types.boolean, 1, "C", readonly=False),
+            types.Array(types.int64, 2, "C", readonly=False),
+            types.int64,
+        )
+        for frozen in (False, True)
+    ),
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def _cavity_block_rescue_lanes(
+    log_em,
+    em_full,
+    em_unc,
+    em_self_c2,
+    sub_recomb,
+    intervals_morgans,
+    rate,
+    background_mass,
+    blk_sub_starts,
+    blk_sub_stops,
+    active_blocks,
+    class_id,
+    lanes,
+):
+    """Streaming forward-backward pass over B_sub sub-bins reading ``log_em`` (reusing ``cav`` or
+    ``em_full`` without allocating a third 4D tensor) to compute per-(founder, block) strictly-left,
+    strictly-right, and strictly-outside whole-block cavity symmetrized excess carrier masses and
+    whole-block ``delta_own`` / ``delta_mix`` on ``active_blocks`` in exact O(N * B_sub * (K + 1)^2).
+
+    Stores forward ``predicted`` only at active block starts (``(lane_cap, n_active, S, S)``), keeps
+    combined forward + reduction buffers bounded inside ``cavity_workspace_bytes``, matches
+    ``_carrier_weights_lanes`` linear + exact log-space fallback, and reduces samples in strictly
+    ascending sample order for exact lane-count invariance.
+    """
+    n, n_sub, s, _ = log_em.shape
+    k = s - 1 if s > 1 else 0
+    n_blk = len(blk_sub_starts)
+    out_l = np.zeros((k, n_blk), dtype=np.float64)
+    out_r = np.zeros((k, n_blk), dtype=np.float64)
+    out_c = np.zeros((k, n_blk), dtype=np.float64)
+    out_do = np.zeros((k, n_blk), dtype=np.float64)
+    out_dm = np.zeros((k, n_blk), dtype=np.float64)
+    if k < 2 or n == 0 or n_sub == 0 or n_blk < 2:
+        return out_l, out_r, out_c, out_do, out_dm
+
+    active_idx = np.empty(n_blk, dtype=np.int64)
+    start_sub_to_active = np.full(n_sub, -1, dtype=np.int64)
+    end_sub_to_active = np.full(n_sub, -1, dtype=np.int64)
+    cls_offsets = np.empty(n_blk + 1, dtype=np.int64)
+    mem_offsets = np.empty(n_blk * (k // 2) + 1, dtype=np.int64)
+    cls_members = np.empty(n_blk * k, dtype=np.int64)
+    seen_row = np.empty(k, dtype=np.bool_)
+    tmp_members = np.empty(k, dtype=np.int64)
+
+    n_active = 0
+    n_classes = 0
+    n_members = 0
+    cls_offsets[0] = 0
+    mem_offsets[0] = 0
+    for b in range(n_blk):
+        if not active_blocks[b]:
+            continue
+        s0 = blk_sub_starts[b]
+        s1 = blk_sub_stops[b]
+        if s0 < 0 or s1 <= s0 or s1 > n_sub:
+            continue
+        for r in range(k):
+            seen_row[r] = False
+        blk_classes_start = n_classes
+        for r in range(k):
+            if seen_row[r]:
+                continue
+            cid = class_id[r, b]
+            if cid < 0:
+                continue
+            seen_row[r] = True
+            cnt = 1
+            tmp_members[0] = r
+            for t in range(r + 1, k):
+                if (not seen_row[t]) and class_id[t, b] == cid:
+                    seen_row[t] = True
+                    tmp_members[cnt] = t
+                    cnt += 1
+            if cnt >= 2:
+                for idx_m in range(cnt):
+                    cls_members[n_members] = tmp_members[idx_m]
+                    n_members += 1
+                n_classes += 1
+                mem_offsets[n_classes] = n_members
+        if n_classes > blk_classes_start:
+            active_idx[n_active] = b
+            start_sub_to_active[s0] = n_active
+            end_sub_to_active[s1 - 1] = n_active
+            n_active += 1
+            cls_offsets[n_active] = n_classes
+    if n_active == 0:
+        return out_l, out_r, out_c, out_do, out_dm
+
+    pi = np.full(s, (1.0 - background_mass) / (s - 1), dtype=np.float64)
+    pi[-1] = background_mass
+    pi_outer = np.outer(pi, pi)
+    log_pi = np.empty(s, dtype=np.float64)
+    min_pos_pi = 1.0
+    has_pos_pi = False
+    for i in range(s):
+        if pi[i] > 0.0:
+            log_pi[i] = math.log(pi[i])
+            if not has_pos_pi or pi[i] < min_pos_pi:
+                min_pos_pi = pi[i]
+                has_pos_pi = True
+        else:
+            log_pi[i] = -np.inf
+    if not has_pos_pi:
+        min_pos_pi = 0.0
+    has_tiny_edge = (not has_pos_pi) or (min_pos_pi < _MIN_EDGE_FLOOR)
+    if not has_tiny_edge:
+        for u in range(1, n_sub):
+            du = rate * intervals_morgans[u - 1]
+            if not (du > 0.0 and -math.expm1(-du) * min_pos_pi >= _MIN_EDGE_FLOOR):
+                has_tiny_edge = True
+                break
+
+    log_stay = np.empty(n_sub, dtype=np.float64)
+    log_switch = np.empty(n_sub, dtype=np.float64)
+    for u in range(n_sub):
+        rho = sub_recomb[u]
+        log_stay[u] = math.log1p(-rho)
+        log_switch[u] = math.log(rho)
+
+    active = min(n, max(1, lanes))
+    per_lane_pred = 8 * n_active * s * s
+    per_sample_buf = 5 * 8 * k * n_active
+    # Keep predicted_all + l_buf..dm_buf within cavity_workspace_bytes's scratch budget
+    # (8 * active * n_sub * s^2) even at worst-case n_active == n_sub and high lane counts.
+    # The lane_cap = chunk = 1 floor exceeds scratch_budget only at active == 1 and
+    # (active == 2, k == 2), where the small excess is absorbed by the outputs term in
+    # cavity_workspace_bytes for >= 5 sites per sub-bin.
+    if active == 1:
+        lane_cap = 1
+        chunk = 1
+    else:
+        scratch_budget = 8 * active * n_sub * s * s
+        per_lane_total = per_lane_pred + per_sample_buf
+        lane_cap = scratch_budget // per_lane_total if per_lane_total > 0 else active
+        if lane_cap < 1:
+            lane_cap = 1
+        elif lane_cap > active:
+            lane_cap = active
+        rem_budget = scratch_budget - lane_cap * per_lane_pred
+        buf_cap = 8 << 20
+        if rem_budget < buf_cap:
+            buf_cap = rem_budget
+        if per_sample_buf <= 0:
+            target_chunk = n
+        elif buf_cap <= 0:
+            target_chunk = 1
+        else:
+            target_chunk = buf_cap // per_sample_buf
+        if target_chunk > 64:
+            target_chunk = 64
+        chunk = lane_cap if target_chunk < lane_cap else target_chunk
+        if chunk > n:
+            chunk = n
+
+    predicted_all = np.empty((lane_cap, n_active, s, s), dtype=np.float64)
+    l_buf = np.empty((chunk, k, n_active), dtype=np.float64)
+    r_buf = np.empty((chunk, k, n_active), dtype=np.float64)
+    c_buf = np.empty((chunk, k, n_active), dtype=np.float64)
+    do_buf = np.empty((chunk, k, n_active), dtype=np.float64)
+    dm_buf = np.empty((chunk, k, n_active), dtype=np.float64)
+
+    for base in range(0, n, chunk):
+        stop = base + chunk
+        if stop > n:
+            stop = n
+        count = stop - base
+        lane_count = count if count < lane_cap else lane_cap
+        for lane in prange(lane_count):
+            predicted = predicted_all[lane]
+            e_b = np.empty((s, s), dtype=np.float64)
+            l_mat = np.empty((s, s), dtype=np.float64)
+            r_mat = np.empty((s, s), dtype=np.float64)
+            c_mat = np.empty((s, s), dtype=np.float64)
+            log_e = np.empty((s, s), dtype=np.float64)
+            log_post = np.empty((s, s), dtype=np.float64)
+            for off in range(lane, count, lane_count):
+                sample = base + off
+                ok = not has_tiny_edge
+                if ok:
+                    x = pi_outer.copy()
+                    for u in range(n_sub):
+                        if u:
+                            x = _redraw_forward(x, pi, -math.expm1(-(rate * intervals_morgans[u - 1])))
+                        a_start = start_sub_to_active[u]
+                        if a_start >= 0:
+                            predicted[a_start] = x
+                        m_e = -np.inf
+                        for i in range(s):
+                            if pi[i] > 0.0:
+                                for j in range(s):
+                                    if pi[j] > 0.0:
+                                        v = log_em[sample, u, i, j]
+                                        if math.isnan(v) or v == np.inf:
+                                            ok = False
+                                            break
+                                        if v > m_e:
+                                            m_e = v
+                            if not ok:
+                                break
+                        if not ok or not math.isfinite(m_e):
+                            ok = False
+                            break
+                        for i in range(s):
+                            for j in range(s):
+                                if pi[i] > 0.0 and pi[j] > 0.0:
+                                    v = log_em[sample, u, i, j]
+                                    e_b[i, j] = 0.0 if v == -np.inf else math.exp(v - m_e)
+                                else:
+                                    e_b[i, j] = 0.0
+                        x = x * e_b
+                        tot = x.sum()
+                        if not (tot > _MIN_NORMAL and math.isfinite(tot)):
+                            ok = False
+                            break
+                        x = x / tot
+                if ok:
+                    beta = np.ones((s, s), dtype=np.float64)
+                    for u in range(n_sub - 1, -1, -1):
+                        a_hit = end_sub_to_active[u]
+                        if a_hit >= 0:
+                            b_hit = active_idx[a_hit]
+                            s0 = blk_sub_starts[b_hit]
+                            s1 = blk_sub_stops[b_hit]
+                            if not _accum_block_rescue(
+                                sample,
+                                off,
+                                a_hit,
+                                s0,
+                                s1,
+                                k,
+                                s,
+                                ok,
+                                predicted[a_hit],
+                                beta,
+                                pi_outer,
+                                log_pi,
+                                cls_offsets,
+                                mem_offsets,
+                                cls_members,
+                                em_full,
+                                em_unc,
+                                em_self_c2,
+                                log_stay,
+                                log_switch,
+                                l_mat,
+                                r_mat,
+                                c_mat,
+                                l_buf,
+                                r_buf,
+                                c_buf,
+                                do_buf,
+                                dm_buf,
+                            ):
+                                ok = False
+                                break
+                        if u:
+                            m_e = -np.inf
+                            for i in range(s):
+                                if pi[i] > 0.0:
+                                    for j in range(s):
+                                        if pi[j] > 0.0:
+                                            v = log_em[sample, u, i, j]
+                                            if math.isnan(v) or v == np.inf:
+                                                ok = False
+                                                break
+                                            if v > m_e:
+                                                m_e = v
+                                if not ok:
+                                    break
+                            if not ok or not math.isfinite(m_e):
+                                ok = False
+                                break
+                            for i in range(s):
+                                for j in range(s):
+                                    if pi[i] > 0.0 and pi[j] > 0.0:
+                                        v = log_em[sample, u, i, j]
+                                        e_b[i, j] = 0.0 if v == -np.inf else math.exp(v - m_e)
+                                    else:
+                                        e_b[i, j] = 0.0
+                            beta = _redraw_backward(beta * e_b, pi, -math.expm1(-(rate * intervals_morgans[u - 1])))
+                            tot = beta.sum()
+                            if not (tot > _MIN_NORMAL and math.isfinite(tot)):
+                                ok = False
+                                break
+                            beta = beta / tot
+                if not ok:
+                    log_x = np.empty((s, s), dtype=np.float64)
+                    for i in range(s):
+                        for j in range(s):
+                            log_x[i, j] = log_pi[i] + log_pi[j]
+                    for u in range(n_sub):
+                        if u:
+                            log_x = _redraw_forward_log(log_x, log_pi, rate * intervals_morgans[u - 1])
+                        a_start = start_sub_to_active[u]
+                        if a_start >= 0:
+                            predicted[a_start] = log_x
+                        m_e = -np.inf
+                        for i in range(s):
+                            if pi[i] > 0.0:
+                                for j in range(s):
+                                    if pi[j] > 0.0:
+                                        v = log_em[sample, u, i, j]
+                                        if v > m_e:
+                                            m_e = v
+                        if math.isfinite(m_e):
+                            for i in range(s):
+                                for j in range(s):
+                                    if pi[i] > 0.0 and pi[j] > 0.0:
+                                        log_e[i, j] = log_em[sample, u, i, j] - m_e
+                                    else:
+                                        log_e[i, j] = -np.inf
+                        else:
+                            for i in range(s):
+                                for j in range(s):
+                                    log_e[i, j] = 0.0 if (pi[i] > 0.0 and pi[j] > 0.0) else -np.inf
+                        for i in range(s):
+                            for j in range(s):
+                                log_x[i, j] = log_x[i, j] + log_e[i, j]
+                        lse_x = _lse_2d(log_x)
+                        if math.isfinite(lse_x):
+                            for i in range(s):
+                                for j in range(s):
+                                    log_x[i, j] -= lse_x
+                        else:
+                            for i in range(s):
+                                for j in range(s):
+                                    log_x[i, j] = log_pi[i] + log_pi[j]
+                    log_beta = np.zeros((s, s), dtype=np.float64)
+                    for u in range(n_sub - 1, -1, -1):
+                        a_hit = end_sub_to_active[u]
+                        if a_hit >= 0:
+                            b_hit = active_idx[a_hit]
+                            s0 = blk_sub_starts[b_hit]
+                            s1 = blk_sub_stops[b_hit]
+                            _accum_block_rescue(
+                                sample,
+                                off,
+                                a_hit,
+                                s0,
+                                s1,
+                                k,
+                                s,
+                                ok,
+                                predicted[a_hit],
+                                log_beta,
+                                pi_outer,
+                                log_pi,
+                                cls_offsets,
+                                mem_offsets,
+                                cls_members,
+                                em_full,
+                                em_unc,
+                                em_self_c2,
+                                log_stay,
+                                log_switch,
+                                l_mat,
+                                r_mat,
+                                c_mat,
+                                l_buf,
+                                r_buf,
+                                c_buf,
+                                do_buf,
+                                dm_buf,
+                            )
+                        if u:
+                            m_e = -np.inf
+                            for i in range(s):
+                                if pi[i] > 0.0:
+                                    for j in range(s):
+                                        if pi[j] > 0.0:
+                                            v = log_em[sample, u, i, j]
+                                            if v > m_e:
+                                                m_e = v
+                            if math.isfinite(m_e):
+                                for i in range(s):
+                                    for j in range(s):
+                                        if pi[i] > 0.0 and pi[j] > 0.0:
+                                            log_e[i, j] = log_em[sample, u, i, j] - m_e
+                                        else:
+                                            log_e[i, j] = -np.inf
+                            else:
+                                for i in range(s):
+                                    for j in range(s):
+                                        log_e[i, j] = 0.0 if (pi[i] > 0.0 and pi[j] > 0.0) else -np.inf
+                            for i in range(s):
+                                for j in range(s):
+                                    log_post[i, j] = log_beta[i, j] + log_e[i, j]
+                            log_beta = _redraw_backward_log(log_post, log_pi, rate * intervals_morgans[u - 1])
+                            lse_b = _lse_2d(log_beta)
+                            if math.isfinite(lse_b):
+                                for i in range(s):
+                                    for j in range(s):
+                                        log_beta[i, j] -= lse_b
+                            else:
+                                for i in range(s):
+                                    for j in range(s):
+                                        log_beta[i, j] = 0.0
+        # Strictly ascending sample reduction across the chunk for exact lane-count invariance.
+        for off in range(count):
+            for a_idx in range(n_active):
+                b = active_idx[a_idx]
+                for r in range(k):
+                    out_l[r, b] += l_buf[off, r, a_idx]
+                    out_r[r, b] += r_buf[off, r, a_idx]
+                    out_c[r, b] += c_buf[off, r, a_idx]
+                    out_do[r, b] += do_buf[off, r, a_idx]
+                    out_dm[r, b] += dm_buf[off, r, a_idx]
+    return out_l, out_r, out_c, out_do, out_dm
+
+
+def _cavity_block_rescue(
+    log_em: np.ndarray,
+    em_full: np.ndarray,
+    em_unc: np.ndarray,
+    em_self_c2: np.ndarray,
+    sub_recomb: np.ndarray,
+    intervals_morgans: np.ndarray,
+    rate: float,
+    background_mass: float,
+    blk_sub_starts: np.ndarray,
+    blk_sub_stops: np.ndarray,
+    active_blocks: np.ndarray,
+    class_id: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute per-(founder, block) strictly-left, strictly-right, and whole-block cavity
+    symmetrized excess carrier masses plus whole-block ``delta_own`` and ``delta_mix``."""
+    lanes = min(int(log_em.shape[0]), max(1, int(get_num_threads())))
+    return _cavity_block_rescue_lanes(
+        log_em,
+        em_full,
+        em_unc,
+        em_self_c2,
+        sub_recomb,
+        intervals_morgans,
+        float(rate),
+        float(background_mass),
+        blk_sub_starts,
+        blk_sub_stops,
+        active_blocks,
+        class_id,
+        lanes,
+    )
 
 
 def cavity_workspace_bytes(samples: int, sites: int, blocks: int, founders: int, threads: int = 1) -> int:

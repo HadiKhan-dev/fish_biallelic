@@ -13,10 +13,18 @@ import math
 
 import numpy as np
 
-__all__ = ["cohort_law", "alt_frequency", "site_frequency", "row_code", "set_code", "start_copy_mass", "copy_mass_estimate"]
+from .parameters import UNIFORM_HOMOZYGOTE
 
-UNIFORM_HOMOZYGOTE = 0.25
-"""Homozygote share of the uniform allele law (ALT frequency 1/2), used where no cohort law is supplied."""
+__all__ = [
+    "UNIFORM_HOMOZYGOTE",
+    "cohort_law",
+    "alt_frequency",
+    "site_frequency",
+    "row_code",
+    "set_code",
+    "start_copy_mass",
+    "copy_mass_estimate",
+]
 
 
 def start_copy_mass(samples: int) -> float:

@@ -1,7 +1,9 @@
 """The normalised diploid copying model of one block (fixed founder panel).
 
-Each of a sample's two homologues copies a founder row or the *unknown* state (its alleles are
-independent Bernoulli(1/2) draws, NOT one shared unknown founder). The prior state probability is
+Each of a sample's two homologues copies a founder row or the *unknown* state (an unexplained copy drawing its allele
+from the site's leave-one-out cohort ALT frequency f = q2 + q1 / 2, and two unexplained copies drawing the cohort
+genotype (q0, q1, q2), falling back to the uniform f = 1/2 law UNIFORM_HOMOZYGOTE = 0.25 only when no cohort law is
+supplied; NOT one shared unknown founder; science.shared.misfit). The prior state probability is
 pi = ((1 - u) f, u) with founder frequencies f and fixed unknown mass u; between adjacent sites
 a homologue redraws its state from pi with probability r = 1 - exp(-g x Morgans) (g = the
 copying redraw intensity per Morgan), so the ordered-pair transition is ((1-r) I + r 1 pi^T) per homologue.

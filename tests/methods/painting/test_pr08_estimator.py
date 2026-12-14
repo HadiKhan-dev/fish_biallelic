@@ -1,5 +1,5 @@
-"""PR08: copying-model estimator (fixed EM updates of the reset rate r and the panel-error chain's share and rate per
-bp; M-step searches; log-grid rounding; batches)."""
+"""PR08: copying-model estimator (fixed MAP-EM updates of the reset rate r, the panel-error chain's share and rate per
+bp, and per-component BACKGROUND destination mass w; M-step searches; log-grid rounding; batches)."""
 
 import math
 
@@ -12,6 +12,7 @@ from haplotype_reconstruction.science.painting.parameters import (
     EM_DECREASE_NATS,
     EM_DECREASE_RELATIVE,
     ERROR_RATE_BOUNDS,
+    MASS_BOUNDS,
     RATE_BOUNDS,
     SHARE_BOUNDS,
 )
@@ -44,12 +45,13 @@ def test_em_log_likelihood_never_falls_and_estimates_sit_on_the_grid(case):
     model = _fit(case, batch_samples=8, final_likelihood=True)
     trajectory = np.asarray(model.trajectory)
     assert len(trajectory) == CONFIG.estimation_iterations  # a fixed number of updates, not a convergence test
-    values = list(trajectory[:, 3]) + [model.fitted_log_likelihood]
+    fitted_map = model.fitted_log_likelihood + fidelity._mass_log_prior(model.mass, len(model.destination) - 1)
+    values = list(trajectory[:, 3]) + [fitted_map]
     for before, after in zip(values, values[1:]):
         assert after >= before - (EM_DECREASE_RELATIVE * abs(before) + EM_DECREASE_NATS)
     step = CONFIG.estimate_grid
     for value, (low, high) in ((model.rate, RATE_BOUNDS), (model.share, SHARE_BOUNDS),
-                               (model.error_rate, ERROR_RATE_BOUNDS)):
+                               (model.error_rate, ERROR_RATE_BOUNDS), (model.mass, MASS_BOUNDS)):
         assert low <= value <= high
         if low < value < high:
             # Rounded to the named natural-log grid (1e-9 in grid units is rounding, not a grid step).
@@ -68,7 +70,9 @@ def test_batches_and_cache_do_not_change_the_fit(case, batch_samples, cache):
     reference = _fit(case, batch_samples=8, cache_emissions=True)
     model = _fit(case, batch_samples=batch_samples, cache_emissions=cache)
     # Reductions follow sample order whatever the batches; the rounded estimates are discrete grid points.
-    assert (model.rate, model.share, model.error_rate) == (reference.rate, reference.share, reference.error_rate)
+    assert (model.rate, model.share, model.error_rate, model.mass) == (
+        reference.rate, reference.share, reference.error_rate, reference.mass
+    )
     np.testing.assert_allclose(np.asarray(model.trajectory), np.asarray(reference.trajectory), rtol=1e-9,
                                atol=1e-9)
 

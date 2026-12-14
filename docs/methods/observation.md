@@ -128,10 +128,11 @@ How a copy comes to be unexplained is a separate process in each of three forms 
   against 0.0154) and on read-stretch designs also absorbs read misfit (adq 0.0235 against 0.0024). The mass is read
   by discovery's fit and panel score, the
   pilot decode and local selection (whose normalised copying model holds the mass as a stationary label), and by the
-  painting, whose BACKGROUND label is this copy: the copying process resets onto it with probability w and onto each
-  founder class with (1 - w) / C, and it emits from one site vector, the sample mean of the leave-one-out cohort ALT
-  frequency, each BACKGROUND track independently ([pr05](painting.md#pr05)); the
-  pedigree's source chains and the family phase read the same label process. In
+  painting, whose BACKGROUND label is this copy: painting initialises its BACKGROUND destination mass w from
+  discovery's contig estimate and refines it per component by MAP-EM ([pr08](painting.md#pr08)), resetting onto
+  BACKGROUND with probability w and onto each founder class with (1 - w) / C, and emitting from one site vector, the
+  sample mean of the leave-one-out cohort ALT frequency, each BACKGROUND track independently ([pr05](painting.md#pr05));
+  the pedigree's source chains and the family phase read the same label process. In
   discovery's fit and the pilot decode a state pays the copy's prior odds against one of the K rows,
   $\log[(1-w)/(Kw)]$, for each unknown copy it holds at the first bin and for each one it adds at a change (a path
   penalty derived from $w$, not the exact per-copy process: [di04](discovery.md#di04));
@@ -139,21 +140,23 @@ How a copy comes to be unexplained is a separate process in each of three forms 
   of a copy's length and mean length `TRACT_LENGTH_BP`: read by the assembly linker, and the starting point of the
   painting's panel-error chain, the same two-state process in base pairs whose share and rate each component
   estimates ([pr06](painting.md#pr06), [pr08](painting.md#pr08));
-- a painting failure, a stretch over which a painted homologue is not its relative's, with entry rate `FAILURE_RATE`
+- a painting failure, a stretch over which a painted homologue is not its parent's copy, with entry rate `FAILURE_RATE`
   per Morgan of the working map and mean length `FAILURE_LENGTH` Morgans: read by the family phase.
 
 On the standing simulated crosses, without injected stretches, every unexplained stretch of a sample copy is a panel error shared by all carriers (share of
 copy-windows $10^{-5}$ to $10^{-3}$, about 1 % at 16 founder haplotypes, runs of about 25 kb), and parent-child painted
 incompatibility has 0.01 to 0.035 runs per edge per Morgan of 4 to 30 kb. The declared failure values are larger than
 that measured rate because the not-a-copy state also absorbs panel misfit; they were chosen on whole-pipeline runs
-on known-truth designs. The tract and failure values stay declared: the linker's own likelihood does not identify the
-tract (it peaks at the shortest length, absorbing site misfit), and linked pairs do not identify the failure
-(lab436 d_proc). The painting needs the mass and the law together: the cohort law alone, on a BACKGROUND
+on known-truth designs. The tract and failure values stay declared (lab436 d_proc, lab444 D-proc(b)):
+- `TRACT_SHARE = 0.001` and `TRACT_LENGTH_BP = 20000.0` give invariant top-1 gap-1 linkage across 24 real L1+L2 batches (`0/24` changes across `0.1x`–`3x` share and `0.1x`–`10x` length, mean `0.99283`, mean beam Jaccard $\ge 0.987$) while protecting 5 % 20 kb panel-row error-tract linkage (`s = 0` loses `-7.61 pp` on `core` and `-5.45 pp` on `h_var_map`), whereas the linker's marginal log-likelihood fails identifiability (collapsing to `s = 0` on clean crosses and `L = 2 kb` on realistic crosses);
+- `FAILURE_RATE = 0.2` / M and `FAILURE_LENGTH = 0.0025` M give stationary occupancy `0.0005` (`0.5 * RELEASE_ERROR`) at the Pareto knee across 10 designs and 2 false-pedigree-edge stress tests (raising rate cuts low-depth call rate `-5.2%` to `-20.0%`; shortening length causes `257x`–`493x` false-edge error spikes on `core_false_edges`; lengthening inflates `adq` errors by `+955`; both 2-pass empirical `V == 2` estimation and painting-fidelity transfer fail falsification).
+
+Two shared fallback priors stay declared alongside them (lab444 A-misc): `UNIFORM_HOMOZYGOTE = 0.25` is strictly the uniform $f = 1/2$ API/unit-test fallback in `cohort_law` when `cohort=None` (never reached in production, where evidence populates Dirichlet-smoothed leave-one-out frequencies); and `UNKNOWN_ALLELE_PRIOR = 0.5` is the minimax MNAR-safe Bernoulli(1/2) predictive prior for uncalled (`-1`) founder alleles in shared pair-code emissions (`science/shared/emissions.py`, `founder_gate`, `pilot`, `read_pairs`), where substituting site cohort frequency `q` fails against truth on 2,438 uncalled founder cells across 3 runs (uncalled alleles at skewed sites are 4x–11x enriched for the minor allele, worsening allele NLL on 2/3 runs and halving the tightest Join margin `3.93 -> 1.70` nats). The painting needs the mass and the law together: the cohort law alone, on a BACKGROUND
 label of mass 1/S (0.11 at eight founders), withheld true parent edges.
 
-Implementation: [science/shared/misfit.py](../../haplotype_reconstruction/science/shared/misfit.py), [science/shared/parameters.py](../../haplotype_reconstruction/science/shared/parameters.py).
+Implementation: [science/shared/emissions.py](../../haplotype_reconstruction/science/shared/emissions.py), [science/shared/misfit.py](../../haplotype_reconstruction/science/shared/misfit.py), [science/shared/parameters.py](../../haplotype_reconstruction/science/shared/parameters.py).
 
-Parameters by name: `TRACT_SHARE`, `TRACT_LENGTH_BP`, `FAILURE_RATE`, `FAILURE_LENGTH`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `TRACT_SHARE`, `TRACT_LENGTH_BP`, `FAILURE_RATE`, `FAILURE_LENGTH`, `UNIFORM_HOMOZYGOTE`, `UNKNOWN_ALLELE_PRIOR`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L) per block for the law's tables; the codes are O(K L).
 
@@ -193,7 +196,7 @@ at least 0.5 / cells (a numerical regulariser). A maximum on the grid's lower bo
 `rate_at_floor`; on the upper bound it is censored (the rate is at least that), published `rate_censored`. The raw grid
 maximum is published beside the refined rate, and a two-level fit (a share of units at a second rate) as a diagnostic
 only. The rate never feeds back into the strict fits. Without a decoded cell the strict rate stands (`estimated`
-false).
+false). The strict rate (`strict_outlier_rate = 1e-6`) and grid (`grid_low = 1e-7`, `grid_high = 0.3`, `grid_points = 31`) stay declared (lab444 A-misc): `1e-9`, `1e-7` and `1e-6` yield identical fits on 4/5 runs while `>= 1e-5` leaks discordance (`+2.1x`–`+40x`); 11/12 saved runs peak strictly interior (`indices 12..24/30`, max `1.61e-2`, 19x below `0.3`), `0.5/cells` dominates `1e-7` on ultra-clean `core`, zero known-state cells survive strict decoding at `true_eps = 0.35`, and 31-point parabolic refinement tracks a 401-point continuous MLE within `-1.6%` to `-7.6%` (`< 0.08` nats in log rate).
 
 Implementation: [science/observation/run.py](../../haplotype_reconstruction/science/observation/run.py),
 [science/observation/pilot.py](../../haplotype_reconstruction/science/observation/pilot.py),

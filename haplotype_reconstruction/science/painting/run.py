@@ -1,7 +1,8 @@
 """Painting stage: label continuity, then the released painting of every component.
 
 For one chromosome, each assembled component's copying model is first estimated from all its samples (the
-ancestry-change rate and the panel-error chain, painting.fidelity.estimate_chain); the component is
+ancestry-change rate, the panel-error chain, and per-component BACKGROUND destination mass MAP-EM refinement,
+painting.fidelity.estimate_chain); the component is
 then relabelled by label continuity (painting/label_continuity.py) under that model, and painted: every sample is
 decoded as a diploid mosaic of the component's trajectory classes plus BACKGROUND, each track copying faithfully or
 through a panel-error run, with exact Viterbi and forward-backward recurrences, and the release rule
@@ -163,11 +164,11 @@ def component_model(
     emission_sink: Callable | None = None,
     copy_mass: float,
 ) -> fidelity.ChainModel | None:
-    """The component's copying model (rho, a, b; painting.fidelity.estimate_chain), estimated from all its samples on
-    the assembled panel, or None without bins. Label continuity then uses it unchanged: a relabelling renames states
-    but leaves their emissions and error capabilities.
+    """The component's copying model (r, share, error_rate, mass; painting.fidelity.estimate_chain), estimated from all
+    its samples on the assembled panel, or None without bins. Label continuity then uses it unchanged: a relabelling
+    renames states but leaves their emissions and error capabilities.
 
-    The tempered emissions do not depend on (rho, a, b), so every EM update reads the same batches. When the stage requests cached
+    The tempered emissions do not depend on (r, share, error_rate, mass), so every EM update reads the same batches. When the stage requests cached
     packed upper triangles they are built once and unpacked for each update (the same
     values: the ordered-pair emissions are symmetric), otherwise rebuilt for each update. The cache is released
     before label continuity unless ``emission_sink`` retains the read-state batches for decoding.
@@ -236,7 +237,7 @@ def component_model(
         edge_morgans(bins.centers, genetic_map),
         config, site_correlation=site_correlation, final_likelihood=final_likelihood,
         edge_bp=np.diff(np.asarray(bins.centers, dtype=np.float64)),
-        mass=copy_mass,  # BACKGROUND's destination mass: the contig's estimate of the unexplained copy's mass
+        mass=copy_mass,  # initial BACKGROUND destination mass (contig's discovery estimate; refined per component by MAP-EM)
     )
 
 

@@ -11,6 +11,9 @@ from numpy.testing import assert_allclose, assert_array_equal
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.panels import ComponentPanel, FounderComponent, LocalPanel, PreparedPanel
 from haplotype_reconstruction.science.assembly.alleles.cavity import (
+    _carrier_weights,
+    _cavity_block_rescue,
+    _cavity_block_stats,
     _emission_grid,
     _emission_grid_with_code2,
     block_recombination_probability,
@@ -18,8 +21,11 @@ from haplotype_reconstruction.science.assembly.alleles.cavity import (
     endpoint_midpoint_intervals,
 )
 from haplotype_reconstruction.science.assembly.alleles.gap_refit import (
+    _allele_class_ids,
+    _fill_masked_emissions,
     cavity_zipper_unmask,
     gap_refit_component,
+    local_row_multiplicity,
     single_carrier_block_calls,
     zipper_iteration_budget,
 )
@@ -820,4 +826,152 @@ def test_selection_tasks_context_expansion_and_run_refit_wire_h5_subbins():
     ]
     assert len(matches) == 1
     assert_array_equal(prop3.witnessed[matches[0]], prop3.calls[matches[0]] >= 0)
+
+
+def test_wide_block_subbinned_whole_block_rescue_zero_self_leakage():
+    """On a wide sub-binned block (4.0 cM -> 8 sub-bins/block), _cavity_block_rescue evaluates
+    strictly-outside L, R, and C with zero sub-bin self-leakage: samples carrying duplicate partner
+    r1 inside wide block 3 leak huge positive delta_own onto absent r5 under a per-sub-bin cavity,
+    whereas whole-block rescue excludes all 8 sub-bins of block 3, gives zero excess on those
+    samples and negative whole-block delta_own on absent r5, keeping (5, 3) unmasked while keeping
+    real owner (1, 3) and genuine IBD wide block (2, 5)/(4, 5) intact."""
+    rng = np.random.default_rng(44421)
+    k, blocks, spb = 6, 8, 48
+    total = blocks * spb
+    starts = np.arange(0, total, spb, dtype=np.int64)
+    stops = starts + spb
+    # 4.0 cM per block -> 8 sub-bins per block at cavity_max_bin_morgans=0.005!
+    m = np.empty(total, dtype=np.float64)
+    cur = 0.0
+    for b in range(blocks):
+        lo, hi = int(starts[b]), int(stops[b])
+        if b > 0:
+            cur += 0.001
+        m[lo:hi] = cur + np.linspace(0.0, 0.04, spb)
+        cur = float(m[hi - 1])
+    intervals = endpoint_midpoint_intervals(m, starts, stops)
+    sub = build_cavity_subbins(starts, stops, m, max_bin_morgans=0.005)
+    assert int(sub.block_sub_stops[3] - sub.block_sub_starts[3]) == 8
+
+    # Distinct founder haplotypes across every sub-bin of every block.
+    h_true = rng.integers(0, 2, size=(k, total), dtype=np.int8)
+    for lo_tag in range(0, total, 6):
+        hi_tag = min(lo_tag + 4, total)
+        for f in range(k):
+            h_true[f, lo_tag:hi_tag] = (f >> np.arange(hi_tag - lo_tag)) & 1
+
+    # Block 3: absent duplicate (row 5 duplicates row 1 across all 8 sub-bins of block 3).
+    # Block 5: genuine multi-carrier IBD (row 4 matches row 2 across all 8 sub-bins, both carried steadily).
+    lo3, hi3 = int(starts[3]), int(stops[3])
+    lo5, hi5 = int(starts[5]), int(stops[5])
+    h_true[4, lo5:hi5] = h_true[2, lo5:hi5]
+    h_inf = h_true.copy()
+    h_inf[5, lo3:hi3] = h_true[1, lo3:hi3]
+
+    # Cohort for end-to-end wide-block unmasking + rescue:
+    # - 12 steady carriers of (0, 1) (real owner r1 on block 3)
+    # - 10 steady carriers of (0, 2) and 10 steady carriers of (3, 4) (genuine IBD wide block 5)
+    # - 8 left-only flank carriers of r5 (0..2 -> r3 on 3..7) and 8 right-only (r3 on 0..3 -> r5 on 4..7):
+    #   r5 is established on blocks 0..2 and 4..7, yet has 0 carriers inside wide block 3!
+    n = 12 + 10 + 10 + 8 + 8
+    pairs = np.zeros((n, blocks, 2), dtype=np.int64)
+    idx = 0
+    for _ in range(12):
+        pairs[idx, :, 0], pairs[idx, :, 1] = 0, 1
+        idx += 1
+    for _ in range(10):
+        pairs[idx, :, 0], pairs[idx, :, 1] = 0, 2
+        idx += 1
+    for _ in range(10):
+        pairs[idx, :, 0], pairs[idx, :, 1] = 3, 4
+        idx += 1
+    for _ in range(8):
+        pairs[idx, :3, 0], pairs[idx, :3, 1] = 0, 5
+        pairs[idx, 3:, 0], pairs[idx, 3:, 1] = 0, 3
+        idx += 1
+    for _ in range(8):
+        pairs[idx, :4, 0], pairs[idx, :4, 1] = 0, 3
+        pairs[idx, 4:, 0], pairs[idx, 4:, 1] = 0, 5
+        idx += 1
+
+    dosage = np.zeros((n, total), dtype=np.int64)
+    for b in range(blocks):
+        lo, hi = int(starts[b]), int(stops[b])
+        for s in range(n):
+            dosage[s, lo:hi] = h_true[pairs[s, b, 0], lo:hi] + h_true[pairs[s, b, 1], lo:hi]
+    gl, obs, coh = _gl_from_dosage(rng, dosage, depth=12.0, error=0.004)
+    mult = local_row_multiplicity(h_inf, starts, stops)
+    assert int(mult[1, 3]) == 2 and int(mult[5, 3]) == 2
+    assert int(mult[2, 5]) == 2 and int(mult[4, 5]) == 2
+
+    em_full, em_unc, em_self_c2 = _emission_grid_with_code2(h_inf, gl, obs, coh, sub.starts, sub.stops)
+    sub_recomb = block_recombination_probability(
+        sub.intervals_morgans, COPYING_RATE, len(sub.starts), spans_morgans=sub.spans_morgans
+    )
+    active = np.zeros(blocks, dtype=np.bool_)
+    active[3] = True
+    active[5] = True
+    cid = _allele_class_ids(h_inf, starts, stops, active)
+    cav_trial = np.empty_like(em_full)
+    _fill_masked_emissions(
+        h_inf, np.zeros((k, len(sub.starts)), dtype=np.bool_), em_full, gl, obs, coh, sub.starts, sub.stops, cav_trial
+    )
+
+    # 1. Direct sub-bin self-leakage probe: 8 samples carrying (2, 3) outside wide block 3 and switching
+    #    into (0, 1) inside wide block 3. Naive per-subbin cavity self-leaks massive positive carrier mass
+    #    and delta_own onto absent r5 across the 8 sub-bins, whereas whole-block _cavity_block_rescue
+    #    excludes all 8 sub-bins of block 3 and yields exact ~0.0 excess (zero self-leakage!).
+    n_leak = 8
+    dos_leak = np.zeros((n_leak, total), dtype=np.int64)
+    for b in range(blocks):
+        lo, hi = int(starts[b]), int(stops[b])
+        f0, f1 = (0, 1) if b == 3 else (2, 3)
+        dos_leak[:, lo:hi] = h_true[f0, lo:hi] + h_true[f1, lo:hi]
+    gl_l, obs_l, coh_l = _gl_from_dosage(rng, dos_leak, depth=12.0, error=0.004)
+    ef_l, eu_l, es_l = _emission_grid_with_code2(h_inf, gl_l, obs_l, coh_l, sub.starts, sub.stops)
+    l_leak, r_leak, c_leak, do_leak, _ = _cavity_block_rescue(
+        ef_l.copy(), ef_l, eu_l, es_l, sub_recomb, sub.intervals_morgans,
+        COPYING_RATE, 0.01, sub.block_sub_starts, sub.block_sub_stops, active, cid,
+    )
+    assert float(l_leak[5, 3]) < 1e-6 and float(r_leak[5, 3]) < 1e-6 and float(c_leak[5, 3]) < 1e-6
+    assert abs(float(do_leak[5, 3])) < 1.0
+    cav_subbin = ef_l.copy()
+    _carrier_weights(cav_subbin, sub.intervals_morgans, COPYING_RATE, 0.01, GapRefitParameters().background_count_band)
+    cm_sb, do_sb, _ = _cavity_block_stats(cav_subbin, ef_l, eu_l, es_l, sub_recomb)
+    s0_3, s1_3 = int(sub.block_sub_starts[3]), int(sub.block_sub_stops[3])
+    assert float(cm_sb[5, s0_3:s1_3].mean()) > 3.0 and float(do_sb[5, s0_3:s1_3].sum()) > 30.0
+
+    # 2. Full-cohort whole-block rescue: absent r5 has strongly negative whole-block delta_own and delta_mix
+    #    (blocking false rescue), while real owner r1 (block 3) and genuine IBD twins r2, r4 (block 5) pass cleanly!
+    l_exc, r_exc, c_exc, do_wb, dm_wb = _cavity_block_rescue(
+        cav_trial, em_full, em_unc, em_self_c2, sub_recomb, sub.intervals_morgans,
+        COPYING_RATE, 0.01, sub.block_sub_starts, sub.block_sub_stops, active, cid,
+    )
+    assert float(do_wb[5, 3]) < -20.0 and float(dm_wb[5, 3]) < 0.0
+    assert float(c_exc[1, 3]) > 8.0 and float(do_wb[1, 3]) > 0.0 and float(dm_wb[1, 3]) > 0.0
+    assert float(c_exc[2, 5]) > 6.0 and float(c_exc[4, 5]) > 6.0
+
+    # 3. End-to-end cavity_zipper_unmask: ONLY absent wide block (5, 3) is unmasked; real owner (1, 3) and
+    #    genuine IBD wide block (2, 5)/(4, 5) remain intact!
+    res = cavity_zipper_unmask(
+        h_inf, mult, gl, obs, coh, starts, stops, intervals, COPYING_RATE, 0.01, site_morgans=m,
+    )
+    expected = np.zeros((k, blocks), dtype=np.bool_)
+    expected[5, 3] = True
+    assert_array_equal(res.unmasked, expected)
+
+    # Chromosome-mirror symmetry on the wide-block rescue path.
+    m_rev = np.ascontiguousarray(m[-1] - m[::-1], dtype=np.float64)
+    st_rev = np.ascontiguousarray(total - stops[::-1], dtype=np.int64)
+    sp_rev = np.ascontiguousarray(total - starts[::-1], dtype=np.int64)
+    iv_rev = np.ascontiguousarray(intervals[::-1], dtype=np.float64)
+    res_rev = cavity_zipper_unmask(
+        np.ascontiguousarray(h_inf[:, ::-1]), np.ascontiguousarray(mult[:, ::-1]),
+        np.ascontiguousarray(gl[:, ::-1, :]), np.ascontiguousarray(obs[:, ::-1]),
+        np.ascontiguousarray(coh[:, ::-1, :]), st_rev, sp_rev, iv_rev,
+        COPYING_RATE, 0.01, site_morgans=m_rev,
+    )
+    assert_array_equal(res_rev.unmasked[:, ::-1], res.unmasked)
+    assert_allclose(res_rev.delta_own[:, ::-1], res.delta_own, rtol=1e-9, atol=1e-10)
+    assert_allclose(res_rev.carrier_mass[:, ::-1], res.carrier_mass, rtol=1e-9, atol=1e-10)
 

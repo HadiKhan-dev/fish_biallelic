@@ -19,7 +19,16 @@ Algorithm (strictly 0/1 REF/ALT swap equivariant, row-order invariant, O(N * B *
      log Bayes factor Delta_mix[r, b] < 0) or (mult[r, b] >= 2 and car_mass[r, b] <
      zero_carrier_mass). Using Delta_mix[r, b] prevents minority within-block recombinant
      carriers from outvoting intact matching carriers on wide or sparse genetic blocks.
-  4. On converged unmasked blocks only: wipe chimeric duplicate alleles to -1, compute exact
+  4. Post-convergence whole-block two-sided symmetrized excess-mass rescue: if any duplicated
+     cells (u_base & dup) remain unmasked after frontier convergence, jointly restore duplicate
+     classes in a trial mask (u_base & ~dup, keeping mult == 1 unmasks intact), evaluate
+     strictly-left L, strictly-right R, and strictly-outside whole-block cavity C symmetrized
+     excess carrier masses m(i, j) = 0.5 * (M[i, j] + M[j, i]) plus whole-block Delta_own and
+     Delta_mix (zero sub-bin self-leakage), rescue trapped IBD twins (C_exc >= established_carriers,
+     L_exc >= rescue_flank_excess, R_exc >= rescue_flank_excess, or black-hole equivalence classes
+     with max(L_exc, R_exc) >= established_carriers, all with strictly positive whole-block
+     Delta_own and Delta_mix), and verify rescued cells via a bounded rescue-only relapse loop.
+  5. On converged unmasked blocks only: wipe chimeric duplicate alleles to -1, compute exact
      ``site_release_marginals`` on the converged cavity weights, and release single-carrier calls
      at posterior_threshold ONLY when genuinely single-carrier dominated
      (single_carrier_min_mass <= tot_m <= single_carrier_max_mass, w_top >= single_carrier_top_weight)
@@ -46,6 +55,7 @@ from ..parameters import GapRefitParameters
 from .cavity import (
     CavitySubbins,
     _carrier_weights,
+    _cavity_block_rescue,
     _cavity_block_stats,
     _ceil_snap,
     _copy_blocks,
@@ -238,6 +248,47 @@ def local_row_multiplicity(h: np.ndarray, starts: np.ndarray, stops: np.ndarray)
             if key is not None:
                 mult[r, b] = counts[key]
     return mult
+
+
+def _allele_class_ids(
+    h_inf: np.ndarray,
+    starts: np.ndarray,
+    stops: np.ndarray,
+    active_blocks: np.ndarray,
+    active_rows: np.ndarray | None = None,
+) -> np.ndarray:
+    """int64[K, B]: equivalence class IDs (>= 0) grouping identical called allele rows (size >= 2)
+    per active block; all-uncalled (-1) rows, singletons, and rows excluded by ``active_rows``
+    (e.g. ``~trial`` rows masked to -1 in the rescue trial pass) receive -1.
+
+    Strictly invariant to 0/1 REF/ALT swaps, founder-row permutations (consumers test class equality
+    only), and chromosome mirror reversal.
+    """
+    h = np.asarray(h_inf, dtype=np.int8)
+    founders = int(h.shape[0])
+    blocks = int(len(starts))
+    class_id = np.full((founders, blocks), -1, dtype=np.int64)
+    if founders < 2 or blocks == 0:
+        return class_id
+    row_mask = None if active_rows is None else np.asarray(active_rows, dtype=np.bool_)
+    for b in np.flatnonzero(active_blocks):
+        b_int = int(b)
+        lo, hi = int(starts[b_int]), int(stops[b_int])
+        block_rows = np.ascontiguousarray(h[:, lo:hi], dtype=np.int8)
+        groups: dict[bytes, list[int]] = {}
+        for r in range(founders):
+            if row_mask is not None and not bool(row_mask[r, b_int]):
+                continue
+            if np.any(block_rows[r] >= 0):
+                key = block_rows[r].tobytes()
+                groups.setdefault(key, []).append(r)
+        cid = 0
+        for members in groups.values():
+            if len(members) >= 2:
+                for r in members:
+                    class_id[r, b_int] = cid
+                cid += 1
+    return class_id
 
 
 @kernel(
@@ -435,8 +486,96 @@ def cavity_zipper_unmask(
             break
         unmasked = new_unmasked
 
+    # Post-convergence whole-block two-sided symmetrized excess-mass rescue for trapped IBD twins
+    # and black-hole equivalence classes, followed by bounded rescue-only verification.
+    u_base = unmasked
+    cand_rescue = u_base & dup
+    if max_iters > 0 and np.any(cand_rescue):
+        active_blocks = np.ascontiguousarray(np.any(cand_rescue, axis=0), dtype=np.bool_)
+        trial = u_base & (~dup)
+        class_id = _allele_class_ids(h_inf, starts, stops, active_blocks, active_rows=~trial)
+        if np.any(class_id >= 0):
+            if np.any(trial):
+                trial_sub = trial if is_identity else np.ascontiguousarray(trial[:, sub_to_block], dtype=np.bool_)
+                # Invalidate cav_mask_key before overwriting cav with trial emissions so the final
+                # sync block always restores cav/slots_sub/stats for the returned mask if nothing rescues.
+                cav_mask_key = None
+                claim_threads()
+                _fill_masked_emissions(h_inf, trial_sub, em_full, gl, observed, law, sub_starts, sub_stops, cav)
+                rescue_log_em = cav
+            else:
+                # Empty trial mask equals unmasked baseline emissions: read em_full directly so cav
+                # and cav_mask_key remain valid and no redundant 4D copy or final rebuild is needed.
+                rescue_log_em = em_full
+            claim_threads()
+            l_exc, r_exc, c_exc, do_wb, dm_wb = _cavity_block_rescue(
+                rescue_log_em,
+                em_full,
+                em_unc,
+                em_self_c2,
+                sub_recomb,
+                sub_intervals,
+                float(rate),
+                float(unknown_mass),
+                np.require(blk_sub_starts, dtype=np.int64, requirements=("C", "W")),
+                np.require(blk_sub_stops, dtype=np.int64, requirements=("C", "W")),
+                active_blocks,
+                class_id,
+            )
+            converged_iters += 1
+
+            is_bh = np.zeros((k, bins), dtype=np.bool_)
+            for b in np.flatnonzero(active_blocks):
+                col = class_id[:, b]
+                max_cid = int(col.max())
+                for cid_val in range(max_cid + 1):
+                    members = np.flatnonzero(col == cid_val)
+                    if len(members) >= 2 and bool(np.all(u_base[members, b])):
+                        is_bh[members, b] = True
+
+            flank_excess = float(parameters.rescue_flank_excess)
+            ok_lr = (l_exc >= flank_excess) & (r_exc >= flank_excess)
+            ok_bh = is_bh & (np.maximum(l_exc, r_exc) >= established_floor)
+            rescued = (
+                cand_rescue
+                & (class_id >= 0)
+                & (c_exc >= established_floor)
+                & (ok_lr | ok_bh)
+                & (do_wb > 0.0)
+                & (dm_wb > 0.0)
+            )
+            if np.any(rescued):
+                u_cur = u_base & (~rescued)
+                for _ in range(max_iters):
+                    key_v = u_cur.tobytes()
+                    unm_sub = u_cur if is_identity else np.ascontiguousarray(u_cur[:, sub_to_block], dtype=np.bool_)
+                    claim_threads()
+                    _fill_masked_emissions(h_inf, unm_sub, em_full, gl, observed, law, sub_starts, sub_stops, cav)
+                    claim_threads()
+                    slots_sub = _carrier_weights(cav, sub_intervals, float(rate), float(unknown_mass), count_band)
+                    cav_mask_key = key_v
+                    converged_iters += 1
+
+                    claim_threads()
+                    cm_sub, do_sub, dm_sub = _cavity_block_stats(cav, em_full, em_unc, em_self_c2, sub_recomb)
+                    if is_identity:
+                        car_mass, delta_own, delta_mix = cm_sub, do_sub, dm_sub
+                    else:
+                        car_mass, delta_own, delta_mix = _aggregate_subbin_stats(
+                            cm_sub, do_sub, dm_sub, sub_starts, sub_stops, blk_sub_starts, blk_sub_stops
+                        )
+
+                    est_v = np.any((~u_cur) & (car_mass >= established_floor), axis=1)
+                    hurt_v = (delta_own < unmask_threshold) & (delta_mix < 0.0)
+                    relapse = rescued & (~u_cur) & est_v[:, None] & (hurt_v | (car_mass < zero_mass_cap))
+                    if not np.any(relapse):
+                        break
+                    u_cur = u_cur | relapse
+                unmasked = u_cur
+
     # Recompute final cavity stats whenever the loop exited before evaluating the returned mask
-    # (cycle break or max_iterations), keeping delta_own/car_mass consistent regardless of return_cavity.
+    # (cycle break, max_iterations, or rescue trial overwriting cav), keeping delta_own/car_mass
+    # consistent regardless of return_cavity.
     final_key = unmasked.tobytes()
     if cav_mask_key != final_key:
         unm_sub = unmasked if is_identity else np.ascontiguousarray(unmasked[:, sub_to_block], dtype=np.bool_)

@@ -246,8 +246,9 @@ def stage_builder(
     ``unit_batches``: a batch whose every sample bypasses is carried with one class (ReadEmissionBuilder; the
     painting's and the calibration's consumers read the class count from the batch; a consumer that assumes
     read_classes classes keeps the default). ``label_correlation``: the label-error strength
-    (parameters.LABEL_ERROR_CORRELATION) when a decode of this builder reads the label-error statistic (the
-    repaint), else None. The read matrices take the bin-level tempering correction
+    (parameters.LABEL_ERROR_CORRELATION) when an opt-in diagnostic decode of this builder requests the
+    label-error statistic, else None (the default for both fine painting and repaint). The read matrices take the
+    bin-level tempering correction
     (science.painting.read_factor). When calibration already fitted the libraries, its robustness
     receipt supplies the same laws and memberships through ``read_setup``. ``corrected_rows``: the samples whose
     likelihood rows QC A replaced (contamination.corrected_evidence_with_rows, which every consumer of the corrected

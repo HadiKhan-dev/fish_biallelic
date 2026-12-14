@@ -401,7 +401,18 @@ def _release_sites(inputs, bin_edges, bins):
     return indices, site_bins[indices], alleles[:, panel_columns], panel_columns
 
 
-def _uncertainty(model, inputs, site_bins, site_alleles, site_gl, site_cohort, map_work=None, yield_ctx=None):
+def _uncertainty(
+    model,
+    inputs,
+    site_bins,
+    site_alleles,
+    site_gl,
+    site_cohort,
+    map_work=None,
+    yield_ctx=None,
+    *,
+    prior_bounds: tuple[float, float],
+):
     """Allele uncertainty with fixed chunk and carrier addition order (FP14).
 
     ``map_work`` runs the fixed chunks concurrently.
@@ -412,7 +423,7 @@ def _uncertainty(model, inputs, site_bins, site_alleles, site_gl, site_cohort, m
         model.X, site_bins, site_alleles, site_gl, excluded, epsilon, site_cohort,
         map_work=map_work, allele_misread=inputs.painting.allele_misread, yield_ctx=yield_ctx,
     )
-    prior = allele_prior(inputs.refit.prior_ones, inputs.refit.prior_called)
+    prior = allele_prior(inputs.refit.prior_ones, inputs.refit.prior_called, prior_bounds=prior_bounds)
     return AlleleUncertainty(evidence, flip_probabilities(evidence, site_alleles, prior), prior)
 
 
@@ -756,7 +767,17 @@ def _phase_component_with_ties(inputs, parameters, workspace):
     # Each solve's fixed evidence chunks run concurrently; chunk boundaries, not the worker count, fix the sums.
     chunks = workspace.map_work
     uncertainty = tuple(
-        _uncertainty(solved, inputs, site_bins, site_alleles, site_gl, site_cohort, map_work=chunks, yield_ctx=yield_ctx)
+        _uncertainty(
+            solved,
+            inputs,
+            site_bins,
+            site_alleles,
+            site_gl,
+            site_cohort,
+            map_work=chunks,
+            yield_ctx=yield_ctx,
+            prior_bounds=parameters.prior_bounds,
+        )
         for solved in models
     )
     releases = _sample_releases(

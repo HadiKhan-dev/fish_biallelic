@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from numba.typed import List
 
+from haplotype_reconstruction.core.errors import SettingsError
 from haplotype_reconstruction.science.relatedness import ancestry
 from haplotype_reconstruction.science.relatedness import class_kernels as ck
 from haplotype_reconstruction.science.relatedness.parameters import FamilyParameters
@@ -138,3 +139,31 @@ def test_one_class_over_genotypes_is_the_one_source_family_model(rng):
 def test_warnings_fire_at_their_stated_thresholds(strong, depth, count):
     parameters = FamilyParameters(source_minimum_strong=0.01, source_validated_depth=3.0)
     assert len(ancestry.source_warnings(strong, depth, parameters)) == count
+
+
+@pytest.mark.parametrize(
+    "bad_rate",
+    [
+        0.0,
+        -1.0,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+        None,
+        "4.0",
+    ],
+)
+def test_source_switch_rate_rejects_nonpositive_or_nonfinite(bad_rate):
+    with pytest.raises(SettingsError, match="source_switch_rate"):
+        FamilyParameters(source_switch_rate=bad_rate)
+
+
+def test_source_switch_rate_default_and_positive_overrides():
+    # Default is exact 4.0 at COPYING_RATE = 2.0 (stored constant product).
+    assert FamilyParameters().source_switch_rate == 4.0
+    assert FamilyParameters(source_switch_rate=0.5).source_switch_rate == 0.5
+    assert FamilyParameters(source_switch_rate=8.0).source_switch_rate == 8.0

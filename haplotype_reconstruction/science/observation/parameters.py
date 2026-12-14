@@ -57,7 +57,16 @@ class ObservationParameters:
     )
     strict_outlier_rate: float = field(
         default=1e-6,
-        metadata={"units": "probability", "provenance": "Strict fits (ADVICE2 section 8, addendum: M17, M18)."},
+        metadata={
+            "units": "probability",
+            "provenance": (
+                "Strict fits (ADVICE2 section 8, addendum: M17, M18). Kept declared (lab444 A-misc pilot-block "
+                "sweep over 1e-9..1e-2 on 5 runs): 1e-9, 1e-7 and 1e-6 give 100% identical K, cells and rates on "
+                "4/5 runs (core, lowdepth, longread, d3p_f0) and agree within ~15% on h_sparse_lowdepth, whereas "
+                ">= 1e-5 leaks discordance into the fit (core +2.1x at 1e-5, longread +12.8x at 1e-4 and +40x at "
+                "1e-3, d3p_f0 +4.6x at 1e-2)."
+            ),
+        },
     )
     minimum_unit_cells: int = field(
         default=50,
@@ -80,10 +89,38 @@ class ObservationParameters:
         },
     )
     grid_points: int = field(
-        default=31, metadata={"units": "points", "provenance": "31 log-spaced rates from grid_low to grid_high."}
+        default=31,
+        metadata={
+            "units": "points",
+            "provenance": (
+                "31 log-spaced rates from grid_low to grid_high. Kept declared (lab444 A-misc): 31-point parabolic "
+                "refinement in log rate tracks a 401-point continuous MLE within -1.6% to -7.6% (< 0.08 nats in "
+                "log eps) across 12 saved runs."
+            ),
+        },
     )
-    grid_low: float = field(default=1e-7, metadata={"units": "probability", "provenance": "Lowest rate of the grid."})
-    grid_high: float = field(default=0.3, metadata={"units": "probability", "provenance": "Highest rate of the grid."})
+    grid_low: float = field(
+        default=1e-7,
+        metadata={
+            "units": "probability",
+            "provenance": (
+                "Lowest rate of the grid (1e-7). Kept declared (lab444 A-misc, 12 saved runs): 11/12 runs peak "
+                "strictly interior (indices 12..24/30, 4.06e-5 to 1.61e-2); on ultra-clean core (index 0), the "
+                "0.5/cells = 6.99e-7 regularisation floor already dominates 1e-7."
+            ),
+        },
+    )
+    grid_high: float = field(
+        default=0.3,
+        metadata={
+            "units": "probability",
+            "provenance": (
+                "Highest rate of the grid (0.3). Kept declared (lab444 A-misc, 12 saved runs + synthetic breakdown "
+                "check): max observed peak across 12 saved runs is 1.61e-2 (19x below 0.3), and at true_eps = 0.35 "
+                "zero known-state cells survive strict decoding, placing 0.3 above the strict-fit breakdown ceiling."
+            ),
+        },
+    )
 
     def unit_cell_threshold(self, block_sites: int) -> int:
         """Adaptive minimum known-state observed cells for one block with ``block_sites`` discovery sites."""

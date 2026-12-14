@@ -3,19 +3,30 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from haplotype_reconstruction.contracts.assembly import AssemblyProduct, ReleaseAxes, ReleaseFamily
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel, materialise_released
+from haplotype_reconstruction.core.errors import SettingsError
+from haplotype_reconstruction.science.assembly.alleles import gap_refit as gap_refit_mod
 from haplotype_reconstruction.science.assembly.alleles.cavity import (
+    _accum_block_rescue,
+    _carrier_weights,
     _carrier_weights_lanes,
+    _cavity_block_rescue,
+    _cavity_block_rescue_lanes,
+    _cavity_block_stats,
     _emission_grid,
     _emission_grid_with_code2,
     block_recombination_probability,
     cavity_workspace_bytes,
+    endpoint_midpoint_intervals,
 )
 from haplotype_reconstruction.science.assembly.alleles.gap_refit import (
+    _allele_class_ids,
+    _fill_masked_emissions,
     cavity_zipper_unmask,
     component_multiplicity,
     gap_refit_component,
@@ -1453,3 +1464,936 @@ def test_c14a_zero_call_nondrop_pass_and_multi_founder_same_block_reporting():
     assert rep2["appended_rows"] == 2
     assert rep2["components"][0]["unmasked_cells"] == 2 and rep2["components"][0]["unmasked_blocks"] == 1
     assert rep2["components"][0]["recovered_cells"] == 2 and rep2["components"][0]["recovered_blocks"] == 1
+
+
+def _make_distinct_founders(rng: np.random.Generator, k: int, blocks: int, spb: int) -> np.ndarray:
+    """Build K well-separated founder haplotypes across B blocks of spb sites."""
+    h = rng.integers(0, 2, size=(k, blocks * spb), dtype=np.int8)
+    tag_w = max(4, (k - 1).bit_length() + 1)
+    for b in range(blocks):
+        lo = b * spb
+        for f in range(k):
+            for t in range(min(tag_w, spb)):
+                h[f, lo + t] = (f >> t) & 1
+    return h
+
+
+def _build_realistic_ibd_trap_fixture(
+    seed: int = 2500 + 20 * 10 + 30,
+    *,
+    ibd_cm: float = 20.0,
+    ratio: tuple[int, int] = (30, 30),
+    block_cm: float = 3.0,
+    sim_frac: float = 0.88,
+    depth: float = 4.0,
+    diploid_rt_het: int = 0,
+):
+    """Realistic long-IBD fixture with correlated bystander LD and realistic cohort allele law
+    so the baseline zipper falls into the long-IBD symmetry-breaking trap without rescue."""
+    rng = np.random.default_rng(seed)
+    k, spb = 8, 45
+    n_ibd = max(4, int(round(ibd_cm / block_cm)))
+    flank_l, flank_r = 5, 5
+    blocks = flank_l + n_ibd + flank_r
+    total = blocks * spb
+    starts = np.arange(0, total, spb, dtype=np.int64)
+    stops = starts + spb
+    m = np.empty(total, dtype=np.float64)
+    cur = 0.0
+    for b in range(blocks):
+        lo, hi = int(starts[b]), int(stops[b])
+        if b > 0:
+            cur += 0.0005
+        m[lo:hi] = cur + np.linspace(0.0, block_cm / 100.0, spb)
+        cur = float(m[hi - 1])
+    intervals = endpoint_midpoint_intervals(m, starts, stops)
+
+    h_true = _make_distinct_founders(rng, k, blocks, spb)
+    lo_ibd, hi_ibd = int(starts[flank_l]), int(stops[flank_l + n_ibd - 1])
+    h_true[5, lo_ibd:hi_ibd] = h_true[3, lo_ibd:hi_ibd]
+    keep_mask = rng.random(hi_ibd - lo_ibd) < sim_frac
+    h_true[2, lo_ibd:hi_ibd] = np.where(keep_mask, h_true[3, lo_ibd:hi_ibd], h_true[2, lo_ibd:hi_ibd])
+
+    c3, c5 = ratio
+    bg_samps = 16
+    n = c3 + c5 + diploid_rt_het + bg_samps
+    pairs = np.zeros((n, blocks, 2), dtype=np.int64)
+    idx = 0
+    for _ in range(c3):
+        pairs[idx, :, 0] = idx % 2
+        pairs[idx, :, 1] = 3
+        idx += 1
+    for _ in range(c5):
+        pairs[idx, :, 0] = idx % 2
+        pairs[idx, :, 1] = 5
+        idx += 1
+    for _ in range(diploid_rt_het):
+        pairs[idx, :, 0] = 3
+        pairs[idx, :, 1] = 5
+        idx += 1
+    for s in range(bg_samps):
+        pairs[idx, :, 0] = 2 if (s % 3 == 0) else (s % 2)
+        pairs[idx, :, 1] = 4 + (s % 4) if (4 + (s % 4)) != 5 else 6
+        idx += 1
+
+    for s in range(n):
+        for side in (0, 1):
+            for b in range(1, blocks):
+                p_sw = -np.expm1(-COPYING_RATE * intervals[b - 1])
+                if rng.random() < p_sw:
+                    pairs[s, b:, side] = int(rng.integers(0, k))
+
+    dosage = np.zeros((n, total), dtype=np.int64)
+    for b in range(blocks):
+        lo, hi = int(starts[b]), int(stops[b])
+        for s in range(n):
+            dosage[s, lo:hi] = h_true[pairs[s, b, 0], lo:hi] + h_true[pairs[s, b, 1], lo:hi]
+    gl, obs, _ = _gl_from_dosage(rng, dosage, depth=depth)
+    p_alt = dosage.mean(axis=0) / 2.0
+    q0 = np.clip((1.0 - p_alt) ** 2, 0.02, 0.96)
+    q2 = np.clip(p_alt**2, 0.02, 0.96)
+    cohort = np.broadcast_to(np.stack([q0, q2], axis=-1)[None, :, :], (n, total, 2)).copy()
+    mult = local_row_multiplicity(h_true, starts, stops)
+    return dict(
+        h_inf=h_true,
+        mult=mult,
+        gl=gl,
+        obs=obs,
+        cohort=cohort,
+        starts=starts,
+        stops=stops,
+        intervals=intervals,
+        site_morgans=m,
+        flank_l=flank_l,
+        n_ibd=n_ibd,
+    )
+
+
+def test_ibd_rescue_symmetry_breaking_trap_and_parameter_validation():
+    """T2_LR10 rescues trapped IBD twins in a realistic long-IBD symmetry-breaking trap with 0 FP
+    and validates GapRefitParameters.rescue_flank_excess > 0."""
+    params = GapRefitParameters()
+    assert params.rescue_flank_excess == 1.0
+    for bad in (0.0, -0.5, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(SettingsError, match="rescue_flank_excess"):
+            GapRefitParameters(rescue_flank_excess=bad)
+
+    fx = _build_realistic_ibd_trap_fixture(seed=2730, ibd_cm=20.0, ratio=(30, 30))
+    # With an unreachable flank-excess threshold, two-sided rescue cannot fire and baseline traps >= 1 IBD cell.
+    no_rescue = cavity_zipper_unmask(
+        fx["h_inf"], fx["mult"], fx["gl"], fx["obs"], fx["cohort"],
+        fx["starts"], fx["stops"], fx["intervals"], COPYING_RATE, 0.01,
+        GapRefitParameters(rescue_flank_excess=1e9),
+        site_morgans=fx["site_morgans"],
+    )
+    assert int(np.count_nonzero(no_rescue.unmasked)) > 0
+
+    # Default rescue_flank_excess=1.0 rescues every trapped IBD twin cleanly (0 FP, 0 FN).
+    rescued = cavity_zipper_unmask(
+        fx["h_inf"], fx["mult"], fx["gl"], fx["obs"], fx["cohort"],
+        fx["starts"], fx["stops"], fx["intervals"], COPYING_RATE, 0.01,
+        params,
+        site_morgans=fx["site_morgans"],
+    )
+    assert int(np.count_nonzero(rescued.unmasked)) == 0
+    assert rescued.iterations > no_rescue.iterations
+
+
+def test_ibd_rescue_zero_cm_coldspot_black_hole_and_absent_twin():
+    """On a 0 cM coldspot: (a) genuine 2-twin IBD black hole rescues both real twins (0 FP), and
+    (b) 1-real / 1-absent duplicate rescues the real owner across the coldspot while keeping the
+    absent row unmasked across every coldspot block."""
+    k, spb, flank_l, n_cold, flank_r = 6, 36, 4, 14, 4
+    blocks = flank_l + n_cold + flank_r
+    total = blocks * spb
+    starts = np.arange(0, total, spb, dtype=np.int64)
+    stops = starts + spb
+    m = np.empty(total, dtype=np.float64)
+    cur = 0.0
+    for b in range(blocks):
+        lo, hi = int(starts[b]), int(stops[b])
+        if flank_l <= b < flank_l + n_cold:
+            span, gap = 0.0, (0.0 if b > flank_l else 0.002)
+        else:
+            span, gap = 0.01, 0.0005
+        if b > 0:
+            cur += gap
+        m[lo:hi] = cur + np.linspace(0.0, span, spb)
+        cur = float(m[hi - 1])
+    intervals = endpoint_midpoint_intervals(m, starts, stops)
+    lo_c, hi_c = int(starts[flank_l]), int(stops[flank_l + n_cold - 1])
+
+    # (a) 0 cM coldspot genuine IBD black hole: both r3 and r5 are real owners across the coldspot.
+    rng_bh = np.random.default_rng(44401)
+    h_bh = _make_distinct_founders(rng_bh, k, blocks, spb)
+    h_bh[5, lo_c:hi_c] = h_bh[3, lo_c:hi_c]
+    n_bh = 16 + 10 + 12
+    pairs_bh = np.zeros((n_bh, blocks, 2), dtype=np.int64)
+    idx = 0
+    for _ in range(16):
+        pairs_bh[idx, :, 0], pairs_bh[idx, :, 1] = idx % 3, 3
+        idx += 1
+    for _ in range(10):
+        pairs_bh[idx, :, 0], pairs_bh[idx, :, 1] = idx % 3, 5
+        idx += 1
+    for s in range(12):
+        pairs_bh[idx, :, 0], pairs_bh[idx, :, 1] = s % 3, (s + 1) % 3
+        idx += 1
+    dos_bh = np.zeros((n_bh, total), dtype=np.int64)
+    for b in range(blocks):
+        lo, hi = int(starts[b]), int(stops[b])
+        for s in range(n_bh):
+            dos_bh[s, lo:hi] = h_bh[pairs_bh[s, b, 0], lo:hi] + h_bh[pairs_bh[s, b, 1], lo:hi]
+    gl_bh, obs_bh, coh_bh = _gl_from_dosage(rng_bh, dos_bh, depth=8.0)
+    mult_bh = local_row_multiplicity(h_bh, starts, stops)
+    orig_rescue = gap_refit_mod._cavity_block_rescue
+    rescue_log: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+
+    def _spy_rescue(*args, **kwargs):
+        out = orig_rescue(*args, **kwargs)
+        rescue_log.append((args[-2].copy(), args[-1].copy(), out[0].copy(), out[1].copy()))
+        return out
+
+    gap_refit_mod._cavity_block_rescue = _spy_rescue
+    try:
+        res_bh = cavity_zipper_unmask(
+            h_bh, mult_bh, gl_bh, obs_bh, coh_bh, starts, stops, intervals, COPYING_RATE, 0.01, site_morgans=m,
+        )
+    finally:
+        gap_refit_mod._cavity_block_rescue = orig_rescue
+    assert len(rescue_log) == 1
+    assert res_bh.iterations >= 3
+    assert int(np.count_nonzero(res_bh.unmasked)) == 0
+    act_bh, cid_bh, _, _ = rescue_log[0]
+    assert np.all(act_bh[flank_l : flank_l + n_cold])
+    assert np.all(cid_bh[3, flank_l : flank_l + n_cold] >= 0)
+    assert np.array_equal(cid_bh[3, flank_l : flank_l + n_cold], cid_bh[5, flank_l : flank_l + n_cold])
+
+    # Isolate ok_bh from ok_lr: rescue_flank_excess=1e9 disables ok_lr completely, yet ok_bh ALONE
+    # rescues the 0 cM coldspot black hole where both equivalence-class members are unmasked in u_base.
+    rescue_log.clear()
+    gap_refit_mod._cavity_block_rescue = _spy_rescue
+    try:
+        res_bh_only = cavity_zipper_unmask(
+            h_bh, mult_bh, gl_bh, obs_bh, coh_bh, starts, stops, intervals, COPYING_RATE, 0.01,
+            GapRefitParameters(rescue_flank_excess=1e9), site_morgans=m,
+        )
+    finally:
+        gap_refit_mod._cavity_block_rescue = orig_rescue
+    assert len(rescue_log) == 1
+    assert res_bh_only.iterations >= 3
+    assert int(np.count_nonzero(res_bh_only.unmasked)) == 0
+    _, _, le_bh, re_bh = rescue_log[0]
+    assert float(le_bh.max()) < 1e9 and float(re_bh.max()) < 1e9
+
+    # With BOTH ok_lr disabled (rescue_flank_excess=1e9) and is_bh disabled (non-black-hole: twin r3
+    # intact in u_base so not all equivalence-class members are unmasked), ok_bh cannot fire and r5
+    # stays unmasked across every coldspot block, proving ok_bh via is_bh drove res_bh_only above.
+    mult_non_bh = mult_bh.copy()
+    mult_non_bh[3, flank_l : flank_l + n_cold] = 1
+    rescue_log.clear()
+    gap_refit_mod._cavity_block_rescue = _spy_rescue
+    try:
+        res_no_bh = cavity_zipper_unmask(
+            h_bh, mult_non_bh, gl_bh, obs_bh, coh_bh, starts, stops, intervals, COPYING_RATE, 0.01,
+            GapRefitParameters(rescue_flank_excess=1e9), site_morgans=m,
+        )
+    finally:
+        gap_refit_mod._cavity_block_rescue = orig_rescue
+    assert len(rescue_log) == 1
+    assert res_no_bh.iterations == 2
+    assert np.all(res_no_bh.unmasked[5, flank_l : flank_l + n_cold])
+    assert not np.any(res_no_bh.unmasked[3, flank_l : flank_l + n_cold])
+    _, cid_non_bh, _, _ = rescue_log[0]
+    assert np.all(cid_non_bh[3, flank_l : flank_l + n_cold] >= 0)
+    assert np.array_equal(cid_non_bh[3, flank_l : flank_l + n_cold], cid_non_bh[5, flank_l : flank_l + n_cold])
+
+    # (b) 0 cM coldspot 1-real / 1-absent: r3 has 16 steady carriers; r5 duplicates r3 on the coldspot
+    #     and has 6 flank carriers that switch away before/after the coldspot (0 carriers inside).
+    rng_ab = np.random.default_rng(44402)
+    h_ab = _make_distinct_founders(rng_ab, k, blocks, spb)
+    h_ab_inf = h_ab.copy()
+    h_ab_inf[5, lo_c:hi_c] = h_ab[3, lo_c:hi_c]
+    n_ab = 16 + 6 + 12
+    pairs_ab = np.zeros((n_ab, blocks, 2), dtype=np.int64)
+    idx = 0
+    for s in range(16):
+        pairs_ab[idx, :, 0], pairs_ab[idx, :, 1] = s % 3, 3
+        idx += 1
+    for s in range(6):
+        pairs_ab[idx, :, 0], pairs_ab[idx, :, 1] = s % 3, 5
+        pairs_ab[idx, flank_l - 1 : flank_l + n_cold + 1, 1] = (s + 1) % 3
+        idx += 1
+    for s in range(12):
+        pairs_ab[idx, :, 0], pairs_ab[idx, :, 1] = s % 3, (s + 1) % 3
+        idx += 1
+    dos_ab = np.zeros((n_ab, total), dtype=np.int64)
+    for b in range(blocks):
+        lo, hi = int(starts[b]), int(stops[b])
+        for s in range(n_ab):
+            dos_ab[s, lo:hi] = h_ab[pairs_ab[s, b, 0], lo:hi] + h_ab[pairs_ab[s, b, 1], lo:hi]
+    gl_ab, obs_ab, coh_ab = _gl_from_dosage(rng_ab, dos_ab, depth=8.0)
+    mult_ab = local_row_multiplicity(h_ab_inf, starts, stops)
+    res_ab = cavity_zipper_unmask(
+        h_ab_inf, mult_ab, gl_ab, obs_ab, coh_ab, starts, stops, intervals, COPYING_RATE, 0.01, site_morgans=m,
+    )
+    # Real owner r3 rescued across all coldspot blocks; absent duplicate r5 stays unmasked on all coldspot blocks!
+    assert not np.any(res_ab.unmasked[3, flank_l : flank_l + n_cold])
+    assert np.all(res_ab.unmasked[5, flank_l : flank_l + n_cold])
+
+
+def test_ibd_rescue_zero_false_credit_hom_twin_and_full_credit_diploid_rt_het():
+    """Zero-False-Credit Theorem: switching (t, t) homozygotes give exact 0.0 excess to absent twin r
+    while diploid (r, t) IBD heterozygotes give full unit credit and rescue both twins."""
+    # 1. Exact kernel verification of symmetrized excess mass on (t, t) homozygote vs diploid (r, t) het.
+    # K=4 founders (S=5); blocks 0..4, active middle block b=2 where rows 0 and 1 share class 0.
+    n, bins, k, s = 3, 5, 4, 5
+    log_em = np.full((n, bins, s, s), -50.0, dtype=np.float64)
+    # Sample 0: switching homozygote entering block 2 from (2, 3) on outer flanks (blocks 0, 4) and
+    # symmetric {0, 1}x{0, 1} on blocks 1, 3 (exact 50/50 split over {0, 1} on both homologs!).
+    for b in (0, 4):
+        log_em[0, b, 2, 3] = log_em[0, b, 3, 2] = 0.0
+    for b in (1, 3):
+        for i in (0, 1):
+            for j in (0, 1):
+                log_em[0, b, i, j] = 0.0
+    # Sample 1: steady homozygote (0, 0) on flanks (blocks 0, 1, 3, 4).
+    for b in (0, 1, 3, 4):
+        log_em[1, b, 0, 0] = 0.0
+    # Sample 2: diploid (0, 1) IBD heterozygote on flanks (blocks 0, 1, 3, 4).
+    for b in (0, 1, 3, 4):
+        log_em[2, b, 0, 1] = log_em[2, b, 1, 0] = 0.0
+
+    em_full = log_em.copy()
+    em_unc = np.full((n, bins, s), -5.0, dtype=np.float64)
+    em_self_c2 = np.full((n, bins), -5.0, dtype=np.float64)
+    intervals = np.full(bins - 1, 0.002, dtype=np.float64)
+    sub_recomb = block_recombination_probability(intervals, COPYING_RATE, bins)
+    blk_s = np.arange(bins, dtype=np.int64)
+    blk_e = np.arange(1, bins + 1, dtype=np.int64)
+    active = np.array([False, False, True, False, False], dtype=np.bool_)
+    cid = np.full((k, bins), -1, dtype=np.int64)
+    cid[0, 2] = 0
+    cid[1, 2] = 0
+
+    # Sample 0 alone (symmetric switching homozygote): zero excess for both r=0 and r=1 (AGENTS.md §2.6).
+    l0, r0, c0, _, _ = _cavity_block_rescue_lanes(
+        log_em[:1], em_full[:1], em_unc[:1], em_self_c2[:1], sub_recomb,
+        intervals, COPYING_RATE, 0.01, blk_s, blk_e, active, cid, 1,
+    )
+    assert_allclose([l0[0, 2], l0[1, 2]], 0.0, rtol=1e-9, atol=1e-10)
+    assert_allclose([r0[0, 2], r0[1, 2]], 0.0, rtol=1e-9, atol=1e-10)
+    assert_allclose([c0[0, 2], c0[1, 2]], 0.0, rtol=1e-9, atol=1e-10)
+
+    # Sample 1 alone (pure (0, 0) homozygote): zero excess for absent twin r=1 (AGENTS.md §2.6), full ~1.0 for owner r=0!
+    l1, r1, c1, _, _ = _cavity_block_rescue_lanes(
+        log_em[1:2], em_full[1:2], em_unc[1:2], em_self_c2[1:2], sub_recomb,
+        intervals, COPYING_RATE, 0.01, blk_s, blk_e, active, cid, 1,
+    )
+    assert_allclose([l1[1, 2], r1[1, 2], c1[1, 2]], 0.0, rtol=1e-9, atol=1e-10)
+    assert l1[0, 2] > 0.98 and r1[0, 2] > 0.98 and c1[0, 2] > 0.99
+
+    # Sample 2 alone (diploid (0, 1) IBD het): FULL ~1.0 excess credit for BOTH twins r=0 and r=1!
+    l2, r2, c2, _, _ = _cavity_block_rescue_lanes(
+        log_em[2:3], em_full[2:3], em_unc[2:3], em_self_c2[2:3], sub_recomb,
+        intervals, COPYING_RATE, 0.01, blk_s, blk_e, active, cid, 1,
+    )
+    assert l2[0, 2] > 0.98 and r2[0, 2] > 0.98 and c2[0, 2] > 0.99
+    assert l2[1, 2] > 0.98 and r2[1, 2] > 0.98 and c2[1, 2] > 0.99
+    # Exact twin symmetry on diploid (0, 1) het (within ULP tolerance per AGENTS.md §2.6).
+    assert_allclose(c2[0, 2], c2[1, 2], rtol=1e-9, atol=1e-10)
+
+    # 2. End-to-end switching (0, 0) homozygote absent negative control: absent r1 stays unmasked.
+    rng = np.random.default_rng(7701)
+    k_h, blocks_h, spb_h = 6, 16, 36
+    fl, na, fr = 4, 8, 4
+    total_h = blocks_h * spb_h
+    st_h = np.arange(0, total_h, spb_h, dtype=np.int64)
+    sp_h = st_h + spb_h
+    m_h = np.linspace(0.0, blocks_h * 0.006, total_h, endpoint=False)
+    iv_h = endpoint_midpoint_intervals(m_h, st_h, sp_h)
+    h_true_h = _make_distinct_founders(rng, k_h, blocks_h, spb_h)
+    h_inf_h = h_true_h.copy()
+    h_inf_h[1, int(st_h[fl]) : int(sp_h[fl + na - 1])] = h_true_h[0, int(st_h[fl]) : int(sp_h[fl + na - 1])]
+
+    n_h = 20 + 12 + 8 + 10
+    pairs_h = np.zeros((n_h, blocks_h, 2), dtype=np.int64)
+    idx = 0
+    for s_i in range(20):
+        pairs_h[idx, :, 0], pairs_h[idx, :, 1] = 0, 2 + (s_i % 4)
+        idx += 1
+    for s_i in range(12):
+        # Enter homozygous (0, 0) strictly inside the absent stretch from other founders on both flanks.
+        pairs_h[idx, : fl + 1, 0] = 2 + (s_i % 4)
+        pairs_h[idx, : fl + 1, 1] = 2 + ((s_i + 1) % 4)
+        pairs_h[idx, fl + 1 : fl + na - 1, 0] = 0
+        pairs_h[idx, fl + 1 : fl + na - 1, 1] = 0
+        pairs_h[idx, fl + na - 1 :, 0] = 2 + ((s_i + 2) % 4)
+        pairs_h[idx, fl + na - 1 :, 1] = 2 + ((s_i + 3) % 4)
+        idx += 1
+    for s_i in range(8):
+        pairs_h[idx, :fl, 0] = 1
+        pairs_h[idx, fl : fl + na, 0] = 4
+        pairs_h[idx, fl + na :, 0] = 1
+        pairs_h[idx, :, 1] = 2 + (s_i % 2)
+        idx += 1
+    for s_i in range(10):
+        pairs_h[idx, :, 0], pairs_h[idx, :, 1] = 2 + (s_i % 4), 2 + ((s_i + 1) % 4)
+        idx += 1
+
+    dos_h = np.zeros((n_h, total_h), dtype=np.int64)
+    for b in range(blocks_h):
+        lo, hi = int(st_h[b]), int(sp_h[b])
+        for s_i in range(n_h):
+            dos_h[s_i, lo:hi] = h_true_h[pairs_h[s_i, b, 0], lo:hi] + h_true_h[pairs_h[s_i, b, 1], lo:hi]
+    gl_h, obs_h, coh_h = _gl_from_dosage(rng, dos_h, depth=10.0)
+    mult_h = local_row_multiplicity(h_inf_h, st_h, sp_h)
+    res_h = cavity_zipper_unmask(
+        h_inf_h, mult_h, gl_h, obs_h, coh_h, st_h, sp_h, iv_h, COPYING_RATE, 0.01, site_morgans=m_h,
+    )
+    # Real owner r0 has 0 FP; absent r1 at boundary blocks fl and fl+na-1 (unmasked by baseline) is NOT falsely rescued!
+    assert not np.any(res_h.unmasked[0])
+    assert bool(res_h.unmasked[1, fl]) and bool(res_h.unmasked[1, fl + na - 1])
+
+    # 3. End-to-end diploid (3, 5) IBD het positive control on a genuine long-IBD trap:
+    #    founder 5 is carried ONLY inside diploid (3, 5) IBD heterozygotes (0 standalone r5 carriers!),
+    #    u_base genuinely traps founder 5 without rescue, and _cavity_block_rescue rescues every trapped block.
+    fx_rt = _build_realistic_ibd_trap_fixture(seed=2730, ibd_cm=24.0, ratio=(12, 0), diploid_rt_het=14)
+    no_rescue_rt = cavity_zipper_unmask(
+        fx_rt["h_inf"], fx_rt["mult"], fx_rt["gl"], fx_rt["obs"], fx_rt["cohort"],
+        fx_rt["starts"], fx_rt["stops"], fx_rt["intervals"], COPYING_RATE, 0.01,
+        GapRefitParameters(rescue_flank_excess=1e9), site_morgans=fx_rt["site_morgans"],
+    )
+    assert int(np.count_nonzero(no_rescue_rt.unmasked)) > 0
+
+    rescue_calls = 0
+    orig_rescue = gap_refit_mod._cavity_block_rescue
+
+    def _spy_rescue(*args, **kwargs):
+        nonlocal rescue_calls
+        rescue_calls += 1
+        return orig_rescue(*args, **kwargs)
+
+    gap_refit_mod._cavity_block_rescue = _spy_rescue
+    try:
+        res_rt = cavity_zipper_unmask(
+            fx_rt["h_inf"], fx_rt["mult"], fx_rt["gl"], fx_rt["obs"], fx_rt["cohort"],
+            fx_rt["starts"], fx_rt["stops"], fx_rt["intervals"], COPYING_RATE, 0.01,
+            site_morgans=fx_rt["site_morgans"],
+        )
+    finally:
+        gap_refit_mod._cavity_block_rescue = orig_rescue
+    assert rescue_calls == 1
+    assert res_rt.iterations >= 3
+    assert int(np.count_nonzero(res_rt.unmasked)) == 0
+
+
+def test_ibd_rescue_invariants_edge_cases_overloads_and_cache_sync():
+    """Verify exact REF/ALT swap, row-permutation, chromosome-mirror, and lane-count (1 vs 4)
+    invariance on an active rescue fixture, plus telomere/singleton/small-dim/0-cM-extreme edge
+    cases, zero undeclared Numba overloads, and cav cache restoration when nothing is rescued."""
+    fx = _build_realistic_ibd_trap_fixture(seed=2730, ibd_cm=20.0, ratio=(30, 30))
+    h_inf, mult, gl, obs, coh = fx["h_inf"], fx["mult"], fx["gl"], fx["obs"], fx["cohort"]
+    starts, stops, iv, m = fx["starts"], fx["stops"], fx["intervals"], fx["site_morgans"]
+    k, total = h_inf.shape
+    blocks = len(starts)
+
+    # Confirm rescue is genuinely active on this fixture.
+    base_no_r = cavity_zipper_unmask(
+        h_inf, mult, gl, obs, coh, starts, stops, iv, COPYING_RATE, 0.01,
+        GapRefitParameters(rescue_flank_excess=1e9), site_morgans=m,
+    )
+    assert int(np.count_nonzero(base_no_r.unmasked)) > 0
+
+    base = cavity_zipper_unmask(
+        h_inf, mult, gl, obs, coh, starts, stops, iv, COPYING_RATE, 0.01, site_morgans=m,
+    )
+    assert int(np.count_nonzero(base.unmasked)) == 0
+
+    # 1. Exact 0/1 REF/ALT swap invariance.
+    sw = cavity_zipper_unmask(
+        complement_calls(h_inf), mult, np.ascontiguousarray(gl[..., ::-1]), obs,
+        np.ascontiguousarray(coh[..., ::-1]), starts, stops, iv, COPYING_RATE, 0.01, site_morgans=m,
+    )
+    assert_array_equal(sw.unmasked, base.unmasked)
+    # Continuous outputs agree within 1e-9 / 1e-10 (AGENTS.md §2.6).
+    assert_allclose(sw.delta_own, base.delta_own, rtol=1e-9, atol=1e-10)
+    assert_allclose(sw.carrier_mass, base.carrier_mass, rtol=1e-9, atol=1e-10)
+    assert sw.cavity is not None and base.cavity is not None
+    assert_allclose(sw.cavity, base.cavity, rtol=1e-9, atol=1e-10)
+
+    # 2. Exact row-permutation invariance.
+    perm = np.array([5, 2, 7, 0, 3, 6, 1, 4], dtype=np.int64)
+    inv_perm = np.argsort(perm)
+    pr = cavity_zipper_unmask(
+        h_inf[perm], mult[perm], gl, obs, coh, starts, stops, iv, COPYING_RATE, 0.01, site_morgans=m,
+    )
+    assert_array_equal(pr.unmasked[inv_perm], base.unmasked)
+    assert_allclose(pr.delta_own[inv_perm], base.delta_own, rtol=1e-9, atol=1e-10)
+    assert_allclose(pr.carrier_mass[inv_perm], base.carrier_mass, rtol=1e-9, atol=1e-10)
+
+    # 3. Exact chromosome-mirror invariance.
+    m_rev = np.ascontiguousarray(m[-1] - m[::-1], dtype=np.float64)
+    starts_rev = np.ascontiguousarray(total - stops[::-1], dtype=np.int64)
+    stops_rev = np.ascontiguousarray(total - starts[::-1], dtype=np.int64)
+    iv_rev = np.ascontiguousarray(iv[::-1], dtype=np.float64)
+    mr = cavity_zipper_unmask(
+        np.ascontiguousarray(h_inf[:, ::-1]), np.ascontiguousarray(mult[:, ::-1]),
+        np.ascontiguousarray(gl[:, ::-1, :]), np.ascontiguousarray(obs[:, ::-1]),
+        np.ascontiguousarray(coh[:, ::-1, :]), starts_rev, stops_rev, iv_rev,
+        COPYING_RATE, 0.01, site_morgans=m_rev,
+    )
+    assert_array_equal(mr.unmasked[:, ::-1], base.unmasked)
+    assert_allclose(mr.delta_own[:, ::-1], base.delta_own, rtol=1e-9, atol=1e-10)
+    assert_allclose(mr.carrier_mass[:, ::-1], base.carrier_mass, rtol=1e-9, atol=1e-10)
+
+    # 4. Exact lane-count (1 vs 4) invariance and readonly intervals_morgans overload check.
+    em_full, em_unc, em_self_c2 = _emission_grid_with_code2(h_inf, gl, obs, coh, starts, stops)
+    sub_recomb = block_recombination_probability(iv, COPYING_RATE, blocks)
+    blk_s = np.arange(blocks, dtype=np.int64)
+    blk_e = np.arange(1, blocks + 1, dtype=np.int64)
+    active = np.any(mult >= 2, axis=0)
+    cid = _allele_class_ids(h_inf, starts, stops, active)
+    iv_ro = iv.copy()
+    iv_ro.setflags(write=False)
+
+    out1 = _cavity_block_rescue_lanes(
+        em_full, em_full, em_unc, em_self_c2, sub_recomb, iv, COPYING_RATE, 0.01, blk_s, blk_e, active, cid, 1
+    )
+    out4 = _cavity_block_rescue_lanes(
+        em_full, em_full, em_unc, em_self_c2, sub_recomb, iv_ro, COPYING_RATE, 0.01, blk_s, blk_e, active, cid, 4
+    )
+    for a1, a4 in zip(out1, out4, strict=True):
+        # Strictly ascending sample reduction is invariant to lane count (check within 1e-9/1e-10 per §2.6).
+        assert_allclose(a4, a1, rtol=1e-9, atol=1e-10)
+
+    # 5. Edge cases on _cavity_block_rescue_lanes: telomeres (s0==0, s1==B_sub), |C_b(r)|<2, B<2, K==1, N==0,
+    #    and 0 cM coldspot with -10,000-nat opposing emissions (log-space fallback, zero overflow/underflow).
+    # Telomeres + singleton class_id + 0 cM -10,000 nats:
+    n_e, b_e, k_e, s_e = 2, 3, 3, 4
+    em_e = np.full((n_e, b_e, s_e, s_e), -10_000.0, dtype=np.float64)
+    em_e[0, :, 0, 2] = em_e[0, :, 2, 0] = 0.0
+    em_e[1, 0, 1, 2] = em_e[1, 0, 2, 1] = 0.0
+    em_e[1, 1, 0, 2] = em_e[1, 1, 2, 0] = -4_000.0
+    em_e[1, 2, 1, 2] = em_e[1, 2, 2, 1] = 0.0
+    eu_e = np.full((n_e, b_e, s_e), -500.0, dtype=np.float64)
+    es_e = np.full((n_e, b_e), -500.0, dtype=np.float64)
+    iv_0 = np.zeros(b_e - 1, dtype=np.float64)
+    sr_0 = block_recombination_probability(iv_0, COPYING_RATE, b_e)
+    bs_e = np.arange(b_e, dtype=np.int64)
+    be_e = np.arange(1, b_e + 1, dtype=np.int64)
+    act_e = np.ones(b_e, dtype=np.bool_)
+    cid_e = np.array([[0, 0, 0], [0, 0, 0], [1, -1, 1]], dtype=np.int64)  # row 2 is singleton class 1 -> skipped!
+    le, re, ce, doe, dme = _cavity_block_rescue_lanes(
+        em_e, em_e, eu_e, es_e, sr_0, iv_0, COPYING_RATE, 0.05, bs_e, be_e, act_e, cid_e, 2
+    )
+    for arr in (le, re, ce, doe, dme):
+        assert np.all(np.isfinite(arr))
+    # Telomere boundary distributions equal pi_outer -> zero excess within floating-point tolerance (AGENTS.md §2.6).
+    assert_allclose([le[0, 0], le[1, 0]], 0.0, rtol=1e-9, atol=1e-10)
+    assert_allclose([re[0, b_e - 1], re[1, b_e - 1]], 0.0, rtol=1e-9, atol=1e-10)
+    # Exact zero by construction: singleton |C_b(2)| < 2 is excluded from duplicate-class accumulation.
+    assert np.all(le[2] == 0.0) and np.all(re[2] == 0.0) and np.all(ce[2] == 0.0)
+
+    # B < 2 (B == 1), K == 1, N == 0 degenerate shapes return finite exact zeros without error.
+    for n_d, b_d, k_d in ((2, 1, 3), (2, 3, 1), (0, 3, 3)):
+        s_d = k_d + 1
+        em_d = np.zeros((n_d, b_d, s_d, s_d), dtype=np.float64)
+        eu_d = np.zeros((n_d, b_d, s_d), dtype=np.float64)
+        es_d = np.zeros((n_d, b_d), dtype=np.float64)
+        iv_d = np.zeros(max(0, b_d - 1), dtype=np.float64)
+        sr_d = block_recombination_probability(iv_d, COPYING_RATE, b_d)
+        bs_d = np.arange(b_d, dtype=np.int64)
+        be_d = np.arange(1, b_d + 1, dtype=np.int64)
+        act_d = np.ones(b_d, dtype=np.bool_)
+        cid_d = np.zeros((k_d, b_d), dtype=np.int64)
+        out_d = _cavity_block_rescue(em_d, em_d, eu_d, es_d, sr_d, iv_d, COPYING_RATE, 0.01, bs_d, be_d, act_d, cid_d)
+        for arr in out_d:
+            assert arr.shape == (k_d, b_d)
+            # Exact zero by construction: kernel early-returns zero arrays for B < 2, K < 2, or N == 0.
+            assert np.all(arr == 0.0)
+
+    # Zero undeclared Numba overloads across rescue kernels after both readonly=False and readonly=True calls!
+    for fn in (_cavity_block_rescue_lanes, _accum_block_rescue):
+        declared = set(fn.kernel_declaration.overloads)
+        assert set(fn.signatures).issubset(declared), f"Undeclared overloads on {fn}: {set(fn.signatures) - declared}"
+
+    # 6. Cache invalidation check: when cand_rescue and trial (mult==1 unmasks) are both non-empty
+    #    (trial overwrites cav) and nothing rescues, returned cavity/slots/delta_own/carrier_mass
+    #    match the exact returned unmasked mask!
+    fx_sc = _build_stretch_fixture(seed=44409, mode="single_carrier", frontier_mult1=True)
+    u_true = cavity_zipper_unmask(
+        fx_sc["h_inf"], fx_sc["mult"], fx_sc["gl"], fx_sc["obs"], fx_sc["cohort"],
+        fx_sc["starts"], fx_sc["stops"], fx_sc["intervals"], COPYING_RATE, 0.01, return_cavity=True,
+    )
+    u_false = cavity_zipper_unmask(
+        fx_sc["h_inf"], fx_sc["mult"], fx_sc["gl"], fx_sc["obs"], fx_sc["cohort"],
+        fx_sc["starts"], fx_sc["stops"], fx_sc["intervals"], COPYING_RATE, 0.01, return_cavity=False,
+    )
+    assert np.any(u_true.unmasked & (fx_sc["mult"] >= 2))
+    assert np.any(u_true.unmasked & (fx_sc["mult"] == 1))
+    assert_array_equal(u_false.unmasked, u_true.unmasked)
+    assert_allclose(u_false.delta_own, u_true.delta_own, rtol=1e-9, atol=1e-10)
+    assert_allclose(u_false.carrier_mass, u_true.carrier_mass, rtol=1e-9, atol=1e-10)
+    assert u_true.cavity is not None
+    # Independently recompute cavity weights on the returned unmasked mask and verify exact match!
+    em_sc, _, _ = _emission_grid_with_code2(
+        fx_sc["h_inf"], fx_sc["gl"], fx_sc["obs"], fx_sc["cohort"], fx_sc["starts"], fx_sc["stops"]
+    )
+    ref_cav = np.empty_like(em_sc)
+    _fill_masked_emissions(
+        fx_sc["h_inf"], u_true.unmasked, em_sc, fx_sc["gl"], fx_sc["obs"], fx_sc["cohort"],
+        fx_sc["starts"], fx_sc["stops"], ref_cav,
+    )
+    ref_slots = _carrier_weights(ref_cav, fx_sc["intervals"], COPYING_RATE, 0.01, GapRefitParameters().background_count_band)
+    assert_allclose(u_true.cavity, ref_cav, rtol=1e-9, atol=1e-10)
+    assert_array_equal(u_true.slots, ref_slots)
+
+
+def _naive_o_k3_rescue_reference(
+    log_em: np.ndarray,
+    em_full: np.ndarray,
+    em_unc: np.ndarray,
+    em_self_c2: np.ndarray,
+    sub_recomb: np.ndarray,
+    intervals_morgans: np.ndarray,
+    rate: float,
+    background_mass: float,
+    blk_sub_starts: np.ndarray,
+    blk_sub_stops: np.ndarray,
+    active_blocks: np.ndarray,
+    class_id: np.ndarray,
+):
+    """Exact brute-force O(K^3) reference implementation of whole-block symmetrized excess mass
+    and whole-block delta_own/delta_mix in log-space for validating the O(K^2) top-1/top-2 kernel."""
+    from haplotype_reconstruction.science.assembly.alleles.cavity import (
+        _lse_2d,
+        _redraw_backward_log,
+        _redraw_forward_log,
+    )
+
+    n, n_sub, s, _ = log_em.shape
+    k = s - 1
+    n_blk = len(blk_sub_starts)
+    out_l = np.zeros((k, n_blk), dtype=np.float64)
+    out_r = np.zeros((k, n_blk), dtype=np.float64)
+    out_c = np.zeros((k, n_blk), dtype=np.float64)
+    out_do = np.zeros((k, n_blk), dtype=np.float64)
+    out_dm = np.zeros((k, n_blk), dtype=np.float64)
+    pi = np.full(s, (1.0 - background_mass) / (s - 1), dtype=np.float64)
+    pi[-1] = background_mass
+    log_pi = np.log(pi)
+    log_stay = np.log1p(-sub_recomb)
+    log_switch = np.log(sub_recomb)
+
+    for sample in range(n):
+        pred = np.empty((n_sub, s, s), dtype=np.float64)
+        log_x = log_pi[:, None] + log_pi[None, :]
+        for u in range(n_sub):
+            if u:
+                log_x = _redraw_forward_log(log_x, log_pi, rate * float(intervals_morgans[u - 1]))
+            pred[u] = log_x
+            em_u = log_em[sample, u]
+            log_e = em_u - np.max(em_u)
+            log_x = log_x + log_e
+            log_x = log_x - _lse_2d(log_x)
+        beta = np.zeros((n_sub, s, s), dtype=np.float64)
+        log_b = np.zeros((s, s), dtype=np.float64)
+        for u in range(n_sub - 1, -1, -1):
+            beta[u] = log_b
+            if u:
+                em_u = log_em[sample, u]
+                log_e = em_u - np.max(em_u)
+                log_b = _redraw_backward_log(log_b + log_e, log_pi, rate * float(intervals_morgans[u - 1]))
+                log_b = log_b - _lse_2d(log_b)
+
+        for b in np.flatnonzero(active_blocks):
+            b_i = int(b)
+            s0, s1 = int(blk_sub_starts[b_i]), int(blk_sub_stops[b_i])
+            ll = pred[s0]
+            rr = beta[s1 - 1] + log_pi[:, None] + log_pi[None, :]
+            cc = pred[s0] + beta[s1 - 1]
+            l_mat = np.exp(ll - _lse_2d(ll))
+            r_mat = np.exp(rr - _lse_2d(rr))
+            c_mat = np.exp(cc - _lse_2d(cc))
+            l_mat = 0.5 * (l_mat + l_mat.T)
+            r_mat = 0.5 * (r_mat + r_mat.T)
+            c_mat = 0.5 * (c_mat + c_mat.T)
+            for r in range(k):
+                cid = int(class_id[r, b_i])
+                if cid < 0:
+                    continue
+                twins = [t for t in range(k) if t != r and int(class_id[t, b_i]) == cid]
+                if not twins:
+                    continue
+                for mat, out_arr in ((l_mat, out_l), (r_mat, out_r), (c_mat, out_c)):
+                    # Exact naive O(K^3) formula: diagonal term + 2 * sum_{j != r} off-diagonal terms.
+                    d_comp = max(max(mat[t, t], mat[t, r]) for t in twins)
+                    exc = max(0.0, mat[r, r] - d_comp)
+                    for j in range(s):
+                        if j == r:
+                            continue
+                        o_comp = max(mat[t, j] for t in twins)
+                        exc += 2.0 * max(0.0, mat[r, j] - o_comp)
+                    out_arr[r, b_i] += exc
+                w_rr = c_mat[r, r]
+                for u in range(s0, s1):
+                    d_rr = em_full[sample, u, r, r] - em_self_c2[sample, u]
+                    out_do[r, b_i] += w_rr * d_rr
+                    out_dm[r, b_i] += w_rr * np.logaddexp(d_rr + log_stay[u], log_switch[u])
+                for j in range(s):
+                    if j == r:
+                        continue
+                    w_rj = 2.0 * c_mat[r, j]
+                    for u in range(s0, s1):
+                        d_rj = em_full[sample, u, r, j] - em_unc[sample, u, j]
+                        out_do[r, b_i] += w_rj * d_rj
+                        out_dm[r, b_i] += w_rj * np.logaddexp(d_rj + log_stay[u], log_switch[u])
+    return out_l, out_r, out_c, out_do, out_dm
+
+
+def test_accum_block_rescue_top2_matches_brute_force_o_k3():
+    """O(K * S) top-1/top-2 rescue kernel matches the exact brute-force O(K^3) reference across
+    exact ties for max1, 3-way and 5-way classes, non-contiguous class IDs, K=30, and log-space."""
+    rng = np.random.default_rng(44431)
+
+    # Case 1: Exact max1 ties, 3-way classes, singletons, non-contiguous class IDs, and multi-subbin block.
+    n1, n_sub1, k1 = 5, 7, 7
+    s1 = k1 + 1
+    log_em1 = rng.normal(-3.0, 1.5, size=(n1, n_sub1, s1, s1))
+    log_em1 = 0.5 * (log_em1 + np.swapaxes(log_em1, 2, 3))
+    # Force exact ties across class {0, 1, 2} on sample 0 and sample 1 across all sub-bins!
+    for sample in (0, 1):
+        log_em1[sample, :, 1, :] = log_em1[sample, :, 0, :]
+        log_em1[sample, :, :, 1] = log_em1[sample, :, :, 0]
+    em_unc1 = rng.normal(-4.0, 1.0, size=(n1, n_sub1, s1))
+    em_self1 = rng.normal(-4.0, 1.0, size=(n1, n_sub1))
+    iv1 = np.array([0.004, 0.002, 0.003, 0.005, 0.002, 0.004], dtype=np.float64)
+    sr1 = block_recombination_probability(iv1, COPYING_RATE, n_sub1)
+    # 5 blocks where block 2 spans 3 sub-bins [2, 5).
+    blk_s1 = np.array([0, 1, 2, 5, 6], dtype=np.int64)
+    blk_e1 = np.array([1, 2, 5, 6, 7], dtype=np.int64)
+    active1 = np.array([False, True, True, True, False], dtype=np.bool_)
+    # Arbitrary non-contiguous class IDs: block 1 has 3-way class 7 + 2-way class 99 + singleton 42;
+    # block 2 has 2-way class 5; block 3 has only singletons (must be skipped cleanly).
+    cid1 = np.full((k1, 5), -1, dtype=np.int64)
+    cid1[[0, 1, 2], 1] = 7
+    cid1[[3, 5], 1] = 99
+    cid1[4, 1] = 42
+    cid1[[0, 1, 2], 2] = 5
+    cid1[0, 3] = 0
+    cid1[1, 3] = 1
+
+    got1 = _cavity_block_rescue_lanes(
+        log_em1, log_em1, em_unc1, em_self1, sr1, iv1, COPYING_RATE, 0.02, blk_s1, blk_e1, active1, cid1, 2
+    )
+    got1_l1 = _cavity_block_rescue_lanes(
+        log_em1, log_em1, em_unc1, em_self1, sr1, iv1, COPYING_RATE, 0.02, blk_s1, blk_e1, active1, cid1, 1
+    )
+    ref1 = _naive_o_k3_rescue_reference(
+        log_em1, log_em1, em_unc1, em_self1, sr1, iv1, COPYING_RATE, 0.02, blk_s1, blk_e1, active1, cid1
+    )
+    for g, g1, rf in zip(got1, got1_l1, ref1, strict=True):
+        # Algebraic identity between top-1/top-2 scan and O(K^3) reference (tolerance per AGENTS.md §2.6).
+        assert_allclose(g, rf, rtol=1e-9, atol=1e-10)
+        assert_allclose(g1, rf, rtol=1e-9, atol=1e-10)
+
+    # Case 2: K = 30 with 5-way, 3-way, and 2-way classes (including exact max1 ties and 0 cM log-space fallback).
+    n30, b30, k30 = 4, 4, 30
+    s30 = k30 + 1
+    log_em30 = rng.normal(-2.0, 1.0, size=(n30, b30, s30, s30))
+    log_em30 = 0.5 * (log_em30 + np.swapaxes(log_em30, 2, 3))
+    # Force an exact 3-way tie on sample 0 among founders {2, 3, 4} inside the 5-way class {0..4}.
+    for t in (3, 4):
+        log_em30[0, :, t, :] = log_em30[0, :, 2, :]
+        log_em30[0, :, :, t] = log_em30[0, :, :, 2]
+    em_unc30 = rng.normal(-3.0, 0.8, size=(n30, b30, s30))
+    em_self30 = rng.normal(-3.0, 0.8, size=(n30, b30))
+    blk_s30 = np.arange(b30, dtype=np.int64)
+    blk_e30 = np.arange(1, b30 + 1, dtype=np.int64)
+    active30 = np.array([False, True, True, False], dtype=np.bool_)
+    cid30 = np.full((k30, b30), -1, dtype=np.int64)
+    cid30[0:5, 1] = 0
+    cid30[10:13, 1] = 1
+    cid30[[20, 29], 1] = 2
+    cid30[15:19, 2] = 0
+
+    for iv30 in (np.full(b30 - 1, 0.005, dtype=np.float64), np.zeros(b30 - 1, dtype=np.float64)):
+        sr30 = block_recombination_probability(iv30, COPYING_RATE, b30)
+        got30 = _cavity_block_rescue_lanes(
+            log_em30, log_em30, em_unc30, em_self30, sr30, iv30, COPYING_RATE, 0.01, blk_s30, blk_e30, active30, cid30, 4
+        )
+        ref30 = _naive_o_k3_rescue_reference(
+            log_em30, log_em30, em_unc30, em_self30, sr30, iv30, COPYING_RATE, 0.01, blk_s30, blk_e30, active30, cid30
+        )
+        for g, rf in zip(got30, ref30, strict=True):
+            assert_allclose(g, rf, rtol=1e-9, atol=1e-10)
+
+
+def test_ibd_rescue_relapse_verification_and_trial_class_consistency():
+    """Verify (1) post-rescue verification relapse loop converges monotonically and keeps cav/delta_own/car_mass
+    consistent with the final returned unmasked mask, (2) _allele_class_ids(..., active_rows=~trial) excludes
+    frontier-unmasked mult==1 rows, and (3) empty trial with no rescue skips redundant cav rebuild."""
+    # 1. Relapse verification loop: 3-sub-bin wide block b=3 where 4 steady carriers pass whole-block rescue
+    #    (zero self-leakage under C), then 40 switching samples self-leak onto sub-bin 1 in per-sub-bin verification
+    #    so (5, 3) relapses cleanly on verification pass 1 and converges on verification pass 2!
+    rng = np.random.default_rng(44499)
+    k, spb, blocks = 6, 48, 8
+    total = blocks * spb
+    starts = np.arange(0, total, spb, dtype=np.int64)
+    stops = starts + spb
+    m = np.empty(total, dtype=np.float64)
+    cur = 0.0
+    for b in range(blocks):
+        lo, hi = int(starts[b]), int(stops[b])
+        if b > 0:
+            cur += 0.001
+        if b == 3:
+            m[lo:hi] = cur + np.concatenate([
+                np.linspace(0.0, 0.004, 6),
+                np.linspace(0.006, 0.009, 36),
+                np.linspace(0.011, 0.015, 6),
+            ])
+        else:
+            m[lo:hi] = cur + np.linspace(0.0, 0.004, spb)
+        cur = float(m[hi - 1])
+    iv = endpoint_midpoint_intervals(m, starts, stops)
+    h_true = _make_distinct_founders(rng, k, blocks, spb)
+    lo3, hi3 = int(starts[3]), int(stops[3])
+    h_inf = h_true.copy()
+    h_inf[5, lo3:hi3] = h_true[1, lo3:hi3]
+
+    n = 10 + 4 + 40 + 8
+    dos = np.zeros((n, total), dtype=np.int64)
+    idx = 0
+    for _ in range(10):
+        dos[idx] = h_true[0] + h_true[1]
+        idx += 1
+    for _ in range(4):
+        dos[idx] = h_true[0] + h_true[5]
+        dos[idx, lo3:hi3] = h_true[0, lo3:hi3] + h_true[1, lo3:hi3]
+        idx += 1
+    for _ in range(40):
+        dos[idx] = h_true[2] + h_true[3]
+        dos[idx, lo3 : lo3 + 6] = h_true[0, lo3 : lo3 + 6] + h_true[1, lo3 : lo3 + 6]
+        dos[idx, lo3 + 6 : hi3 - 6] = h_true[0, lo3 + 6 : hi3 - 6] + h_true[4, lo3 + 6 : hi3 - 6]
+        dos[idx, hi3 - 6 : hi3] = h_true[0, hi3 - 6 : hi3] + h_true[1, hi3 - 6 : hi3]
+        idx += 1
+    for s_i in range(8):
+        dos[idx] = h_true[s_i % 4] + h_true[(s_i + 1) % 4]
+        idx += 1
+    gl, obs, coh = _gl_from_dosage(rng, dos, depth=12.0, error=0.004)
+    mult = local_row_multiplicity(h_inf, starts, stops)
+
+    rescue_calls = 0
+    stats_calls = 0
+    orig_r = gap_refit_mod._cavity_block_rescue
+    orig_s = gap_refit_mod._cavity_block_stats
+
+    def _spy_r(*args, **kwargs):
+        nonlocal rescue_calls
+        rescue_calls += 1
+        return orig_r(*args, **kwargs)
+
+    def _spy_s(*args, **kwargs):
+        nonlocal stats_calls
+        stats_calls += 1
+        return orig_s(*args, **kwargs)
+
+    gap_refit_mod._cavity_block_rescue = _spy_r
+    gap_refit_mod._cavity_block_stats = _spy_s
+    try:
+        res_rel = cavity_zipper_unmask(
+            h_inf, mult, gl, obs, coh, starts, stops, iv, COPYING_RATE, 0.01,
+            GapRefitParameters(max_iterations=2), site_morgans=m, return_cavity=True,
+        )
+    finally:
+        gap_refit_mod._cavity_block_rescue = orig_r
+        gap_refit_mod._cavity_block_stats = orig_s
+
+    # 2 frontier iters + 1 rescue pass + 2 verification passes (pass 1 triggers relapse, pass 2 converges) == 5!
+    assert rescue_calls == 1
+    assert stats_calls == 4
+    assert res_rel.iterations == 5
+    expected_unm = np.zeros((k, blocks), dtype=np.bool_)
+    expected_unm[5, 3] = True
+    assert_array_equal(res_rel.unmasked, expected_unm)
+
+    # Returned cav, slots, delta_own, carrier_mass must match independent recomputation on final unmasked mask!
+    res_nocav = cavity_zipper_unmask(
+        h_inf, mult, gl, obs, coh, starts, stops, iv, COPYING_RATE, 0.01,
+        GapRefitParameters(max_iterations=2), site_morgans=m, return_cavity=False,
+    )
+    assert_array_equal(res_nocav.unmasked, res_rel.unmasked)
+    assert_allclose(res_nocav.delta_own, res_rel.delta_own, rtol=1e-9, atol=1e-10)
+    assert_allclose(res_nocav.carrier_mass, res_rel.carrier_mass, rtol=1e-9, atol=1e-10)
+    assert res_rel.subbins is not None and res_rel.cavity is not None
+    sub = res_rel.subbins
+    ef, eu, es = _emission_grid_with_code2(h_inf, gl, obs, coh, sub.starts, sub.stops)
+    ref_cav = np.empty_like(ef)
+    _fill_masked_emissions(
+        h_inf, np.ascontiguousarray(res_rel.unmasked[:, sub.sub_to_block], dtype=np.bool_),
+        ef, gl, obs, coh, sub.starts, sub.stops, ref_cav,
+    )
+    _carrier_weights(ref_cav, sub.intervals_morgans, COPYING_RATE, 0.01, GapRefitParameters().background_count_band)
+    sub_recomb = block_recombination_probability(
+        sub.intervals_morgans, COPYING_RATE, len(sub.starts), spans_morgans=sub.spans_morgans
+    )
+    cm_s, do_s, dm_s = _cavity_block_stats(ref_cav, ef, eu, es, sub_recomb)
+    ref_cm, ref_do, _ = gap_refit_mod._aggregate_subbin_stats(
+        cm_s, do_s, dm_s, sub.starts, sub.stops, sub.block_sub_starts, sub.block_sub_stops
+    )
+    assert_allclose(res_rel.cavity, ref_cav, rtol=1e-9, atol=1e-10)
+    assert_allclose(res_rel.delta_own, ref_do, rtol=1e-9, atol=1e-10)
+    assert_allclose(res_rel.carrier_mass, ref_cm, rtol=1e-9, atol=1e-10)
+
+    # 2. _allele_class_ids(..., active_rows=~trial) excludes frontier-unmasked mult==1 rows sharing alleles!
+    h_cls = np.array(
+        [
+            [0, 1, 0, 1],
+            [0, 1, 0, 1],
+            [0, 1, 0, 1],
+            [1, 0, 1, 0],
+        ],
+        dtype=np.int8,
+    )
+    st_c = np.array([0], dtype=np.int64)
+    sp_c = np.array([4], dtype=np.int64)
+    act_c = np.array([True], dtype=np.bool_)
+    # Row 2 is masked in trial (active_rows[2, 0] == False) -> must get -1, leaving only {0, 1} in class 0.
+    cid_masked = _allele_class_ids(h_cls, st_c, sp_c, act_c, active_rows=np.array([[True], [True], [False], [True]]))
+    assert cid_masked[0, 0] >= 0 and cid_masked[0, 0] == cid_masked[1, 0]
+    assert cid_masked[2, 0] == -1 and cid_masked[3, 0] == -1
+    # If rows 1 and 2 are both masked in trial, row 0 becomes a singleton -> receives -1!
+    cid_single = _allele_class_ids(h_cls, st_c, sp_c, act_c, active_rows=np.array([[True], [False], [False], [True]]))
+    assert np.all(cid_single == -1)
+
+    # 3. Empty trial mask (not np.any(trial)) skips overwriting cav and skips redundant final rebuild on no-rescue!
+    fx_sc = _build_stretch_fixture(seed=44409, mode="single_carrier")
+    cw_calls = 0
+    rescue_log_em_is_em_full = []
+    orig_cw = gap_refit_mod._carrier_weights
+    orig_br = gap_refit_mod._cavity_block_rescue
+
+    def _spy_cw(*args, **kwargs):
+        nonlocal cw_calls
+        cw_calls += 1
+        return orig_cw(*args, **kwargs)
+
+    def _spy_br(log_em_arg, em_full_arg, *rest, **kwargs):
+        rescue_log_em_is_em_full.append(log_em_arg is em_full_arg)
+        return orig_br(log_em_arg, em_full_arg, *rest, **kwargs)
+
+    gap_refit_mod._carrier_weights = _spy_cw
+    gap_refit_mod._cavity_block_rescue = _spy_br
+    try:
+        u_sc = cavity_zipper_unmask(
+            fx_sc["h_inf"], fx_sc["mult"], fx_sc["gl"], fx_sc["obs"], fx_sc["cohort"],
+            fx_sc["starts"], fx_sc["stops"], fx_sc["intervals"], COPYING_RATE, 0.01, return_cavity=True,
+        )
+    finally:
+        gap_refit_mod._carrier_weights = orig_cw
+        gap_refit_mod._cavity_block_rescue = orig_br
+    # Frontier converged with only dup cells unmasked (trial empty) -> passed em_full directly & zero extra _carrier_weights!
+    assert rescue_log_em_is_em_full == [True]
+    assert cw_calls == u_sc.iterations - 1  # -1 for the rescue pass; no extra final-sync _carrier_weights call!

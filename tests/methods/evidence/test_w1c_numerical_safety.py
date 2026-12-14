@@ -359,6 +359,7 @@ def test_b131_observation_identities_cache_distinguishes_location_and_payload(tm
     from haplotype_reconstruction.contracts.payload import to_payload
     from haplotype_reconstruction.core.digest import json_digest
     from haplotype_reconstruction.science.evidence.parameters import EvidenceParameters
+    from haplotype_reconstruction.store.container import forget_index
     from haplotype_reconstruction.store.identity import package_sources, pin_stage_sources
     from haplotype_reconstruction.store.protocol import NumericalPolicy
 
@@ -384,6 +385,7 @@ def test_b131_observation_identities_cache_distinguishes_location_and_payload(tm
     root_b = tmp_path / "run"
     for child in (root_b / "contigs").iterdir():
         child.unlink()
+        forget_index(child)
     store_b = CheckpointStore(root)
     bind_payload_identity(store_b.contig("c1"), "payload-B")
     ids_b = observation_records.identities(store_b, manifest)

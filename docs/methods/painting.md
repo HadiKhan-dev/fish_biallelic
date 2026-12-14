@@ -57,7 +57,7 @@ Cost and scope: O(N L_s S(S + 1)/2). These terms describe the unit’s work/stor
 <a id="pr05"></a>
 ## pr05 Label-level copying process (painting/transitions.py)
 
-Each track copies one of S labels (the C founder classes and BACKGROUND, the unexplained copy). Across an edge of d Morgans a track resets with probability ρ = 1 − exp(−r d) (r the component's reset rate per Morgan, estimated in [pr08](#pr08) from `initial_switch_rate`) and then copies a label drawn from the destination law π: π(BACKGROUND) = w, the unexplained copy's mass ([the unexplained copy](observation.md#ux01): the contig's estimate from discovery's fits, which the stage reads from discovery's block records and every component's copying model carries; the calibration's fits and the refit repaint read the same estimate), and π(class) = (1 − w) / C. Per track, P(L → L) = 1 − ρ(1 − π_L) and P(L → M) = ρ π_M (M ≠ L); π is the process's stationary law and the first bin's label prior. With w = 1/S it is the uniform chain over the S labels (change probability ρ(S − 1)/S). BACKGROUND emits from the cohort ALT frequency, the unexplained copy's law at the copy level: one vector per site, the mean over samples of the evidence's leave-one-out cohort ALT frequency, from which a sample's two BACKGROUND tracks draw independently. The painting does not use the two-copy cohort genotype law of a wholly unexplained sample; the cell redraw of the final paintings keeps its own cohort (the held-out reference prediction). Fitting, decoding, label continuity, the pedigree's source chains and the family phase read the same record (reset probability per edge, destination law); every contraction is a rank-one update per track, O(S) per track state. A zero-length interval keeps every label.
+Each track copies one of S labels (the C founder classes and BACKGROUND, the unexplained copy). Across an edge of d Morgans a track resets with probability ρ = 1 − exp(−r d) (r the component's reset rate per Morgan, estimated in [pr08](#pr08) from `initial_switch_rate`) and then copies a label drawn from the destination law π: π(BACKGROUND) = w, the unexplained copy's mass ([the unexplained copy](observation.md#ux01): initialised per contig from discovery's block estimate `UnexplainedCopyEstimate` and refined per component at painting's bin scale by MAP-EM in [pr08](#pr08)), and π(class) = (1 − w) / C. Per track, P(L → L) = 1 − ρ(1 − π_L) and P(L → M) = ρ π_M (M ≠ L); π is the process's stationary law and the first bin's label prior. With w = 1/S it is the uniform chain over the S labels (change probability ρ(S − 1)/S). BACKGROUND emits from the cohort ALT frequency, the unexplained copy's law at the copy level: one vector per site, the mean over samples of the evidence's leave-one-out cohort ALT frequency, from which a sample's two BACKGROUND tracks draw independently. The painting does not use the two-copy cohort genotype law of a wholly unexplained sample; the cell redraw of the final paintings keeps its own cohort (the held-out reference prediction). Fitting, decoding, label continuity, the pedigree's source chains and the family phase read the same record (reset probability per edge, destination law); every contraction is a rank-one update per track, O(S) per track state. A zero-length interval keeps every label.
 
 Implementation: [science/painting/transitions.py](../../haplotype_reconstruction/science/painting/transitions.py).
 
@@ -88,16 +88,18 @@ Parameters: supplied typed inputs and the stage’s [parameter record](../refere
 Cost and scope: O(n B S'^2). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
 <a id="pr08"></a>
-## pr08 Copying-model estimator: fixed EM updates of (r, share, λ), M-step searches, named log-grid rounding; estimation batches
+## pr08 Copying-model estimator: fixed MAP-EM updates of (r, share, λ, w), M-step searches, named log-grid rounding; estimation batches
 
-Start from the named copying/error parameters and execute the fixed number of EM updates. The reset rate starts at `initial_switch_rate`; the panel-error chain starts from the run's shared tract process ([the unexplained copy](observation.md#ux01): share `TRACT_SHARE`, mean run `TRACT_LENGTH_BP`). Each E-step supplies, per edge, the expected label changes and the expected tracks staying on BACKGROUND (BACKGROUND's stay probability differs from a class's under a non-uniform destination law) for the reset rate's M-step (bounded search on the fixed grid with its stated tie preference), and the expected error-run starts, ends, faithful and error stays per edge with the stationary draws for the (share, λ) M-step: a bounded quasi-Newton search (L-BFGS-B) in (log share, log λ) from the previous values, from the moment start and from `FIDELITY_RATE_STARTS` log-spaced rates across the rate bounds (both bounds included) at the previous share (at a saturated rate the objective is flat in λ, so a search from the previous values alone cannot move), keeping the previous values unless a start improves on them. A component without an anchored class has no error state; its chain is reported at the share floor. Round final estimates to the named natural-log grid. Sample reductions follow sample order independently of memory batches. Run-level calibration, described below, supplies the outlier mixture and divisor before each component's final fit.
+Start from the named copying/error parameters and execute `estimation_iterations` (8) fixed MAP-EM updates. The reset rate starts at `initial_switch_rate`; the panel-error chain starts from the run's shared tract process ([the unexplained copy](observation.md#ux01): share `TRACT_SHARE`, mean run `TRACT_LENGTH_BP`); and BACKGROUND's destination mass w starts from discovery's contig estimate (`UnexplainedCopyEstimate`, clipped to `MASS_BOUNDS = (1e-6, 0.95)`). Each E-step supplies, per edge, the expected label changes $m_e$ and expected tracks staying on BACKGROUND $s_{B,e}$ (BACKGROUND's stay probability differs from a class's under a non-uniform destination law) for the reset rate's M-step (`rate_update`, bounded log-grid + golden-section search), the expected error-run starts, ends, faithful and error stays per edge with stationary draws for the `(share, λ)` M-step (`fidelity_update`, L-BFGS-B with analytic gradient in `(log share, log λ)` from the previous values, moment start, and `FIDELITY_RATE_STARTS` log-spaced rates across `ERROR_RATE_BOUNDS`), and the per-sample, per-bin expected BACKGROUND track count $b_{n,b}$ accumulated directly inside the backward loop ($O(NB)$ memory, zero $S \times S \times B$ allocation) and reduced across eligible samples in canonical ascending sample order (`ordered_sum`) for the destination-mass M-step (`mass_update`, 4.44 `D-proc(a)` `em_mle_jeff`). Using the mirror-symmetric total expected BACKGROUND stationary draws $b_0 + \sum_{e=0}^{B-2}(b_{e+1} - s_{B,e}) = \sum_{b=0}^{B-1} b_b - \sum_{e=0}^{B-2} s_{B,e}$ and class stationary draws $c_0 + m_C = 2 N_{\mathrm{elig}} + \sum_e m_e - (b_0 + m_B)$, `mass_update` maximises the strictly concave expected complete-data MAP objective under a $\mathrm{Beta}(1 + \alpha, 1 + \alpha) = \mathrm{Beta}(\tfrac{3}{2}, \tfrac{3}{2})$ log-prior (half-draw Jeffreys/Krichevsky-Trofimov pseudocount `MASS_PRIOR_ALPHA = 0.5`, whose MAP mode matches the $\mathrm{Beta}(\tfrac{1}{2}, \tfrac{1}{2})$ posterior mean $(x + \tfrac{1}{2}) / (n + 1)$):
+$$Q_J(w \mid r) = (\mathrm{bg\_draws} + \alpha)\ln w + (\mathrm{class\_draws} + \alpha)\ln(1 - w) + \sum_{e=0}^{B-2}\left[s_{B,e}\ln(1 - \rho_e(1 - w)) + s_{C,e}\ln\!\left(1 - \rho_e\left(1 - \frac{1 - w}{C}\right)\right)\right]$$
+over `MASS_BOUNDS` via log-grid + golden-section search in $\ln w$, keeping the previous $w$ unless improved; the effective sample size is the recombination segment count $2N(1 + r L_M)$ (invariant to bin resolution $B$ and $O(1)$ in $K$), cleanly separating recombination-scale missing founders from bp-scale panel-error tracts. A component without an anchored class has no error state; its fidelity chain is reported at the share floor. Final estimates `(r, share, λ, w)` are rounded to `estimate_grid` (`2^-6`) in natural-log space. Sample reductions follow sample order independently of memory batches. Run-level calibration, described below, supplies the outlier mixture and divisor before each component's final fit.
 
-Neither M-step lowers its part of the expected complete-data log-likelihood, and the tempered emissions do not depend on (r, share, λ), so the log-likelihood never falls in exact arithmetic. A fall of more than `EM_DECREASE_RELATIVE` times its magnitude plus `EM_DECREASE_NATS`, or a log-likelihood that is not finite, means a numerically corrupted E-step: the fit raises an invariant error instead of returning a model. Rounding moved the recorded fits of the 4.23 runs by at most 5.6e-16 relative; the corrupted TroMau label-strength fits of the first QC A repair fell by 1.2e-4 to 3.9e-4 relative and collapsed to a boundary point.
+No coordinate M-step lowers its part of the expected complete-data MAP objective, and the tempered emissions do not depend on `(r, share, λ, w)`, so the exact MAP objective $\mathcal{L}(r, s, \lambda, w) + \alpha \ln w + \alpha \ln(1 - w)$ never falls in exact arithmetic. A fall of more than `EM_DECREASE_RELATIVE` times its magnitude plus `EM_DECREASE_NATS`, or a non-finite value, means a numerically corrupted E-step: the fit raises an invariant error instead of returning a model. Rounding moved the recorded fits of the 4.23 runs by at most 5.6e-16 relative; the corrupted TroMau label-strength fits of the first QC A repair fell by 1.2e-4 to 3.9e-4 relative and collapsed to a boundary point. The 4.44 `N-paint` audit across 14 `(contig, mode)` cases verified that `estimation_iterations = 8` hits the convergence knee (`4` under-converges; `16–32` spends 2–4x compute on `< 0.008%` boundary-tail LL with no consistent truth gain) and `estimate_grid = 2^-6` matches unrounded switches and published errors on 14/14 cases (`<= 0.01%` label diffs) while snapping float32/batch/swap drift (`<= 7.2e-8` unrounded post-4.43) to bit-identical parameters.
 
 
-Implementation: [science/painting/fidelity.py](../../haplotype_reconstruction/science/painting/fidelity.py), [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py), [science/painting/run.py](../../haplotype_reconstruction/science/painting/run.py).
+Implementation: [science/painting/fidelity.py](../../haplotype_reconstruction/science/painting/fidelity.py), [science/painting/read_chain.py](../../haplotype_reconstruction/science/painting/read_chain.py), [science/painting/read_decode.py](../../haplotype_reconstruction/science/painting/read_decode.py), [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py), [science/painting/run.py](../../haplotype_reconstruction/science/painting/run.py).
 
-Parameters by name: `initial_switch_rate`, `estimation_iterations`, `estimate_grid`, `RATE_BOUNDS`, `SHARE_BOUNDS`, `ERROR_RATE_BOUNDS`, `FIDELITY_RATE_STARTS`, `EM_DECREASE_RELATIVE`, `EM_DECREASE_NATS`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `initial_switch_rate`, `estimation_iterations`, `estimate_grid`, `RATE_BOUNDS`, `SHARE_BOUNDS`, `ERROR_RATE_BOUNDS`, `MASS_BOUNDS`, `MASS_PRIOR_ALPHA`, `FIDELITY_RATE_STARTS`, `EM_DECREASE_RELATIVE`, `EM_DECREASE_NATS`. Values, units and current rationale are in the [generated parameter reference](../reference/parameters.md).
 
 Cost and scope: O(N L_s S^2/2); O(N B S'^2); O(B). These terms describe the unit’s work/storage dimensions; iteration and candidate limits are the named parameters above.
 
@@ -222,7 +224,7 @@ Cost and scope: O(N B S^2); O(links N (S^2 log S + C^2 S)); O(links N S^3). Thes
 <a id="pr17"></a>
 ## pr17 Label continuity decision: ranking in tie classes, leftmost placement, painted-switch acceptance, competing repairs, iteration
 
-Admit candidates meeting the named switch-gain gate, rank gain tie classes, and move equivalent repairs to their leftmost placement. Test actual painted switch gains and the loser/winner criterion before acceptance. Group the ranked tie peers once per iteration without changing their order or ambiguity rule. Ranked candidates and tie peers share `label_continuity_check_budget` charged checks per iteration. Capability-changing peers are rejected without a decode or charge, even when that budget is spent; cached verdicts also need no charge. An acceptable peer makes its class ambiguous. If a distinct, unchecked, capability-preserving peer remains when the budget is spent, withhold the undecidable repair, end the search, flag `check_budget_reached` (ContinuityBudgetReached in the painting model table), and record `painting.relabel_class_budget`. This conservative outcome can withhold a correct repair whose class needs more checks than the budget. Recompute scores and candidate checks after each accepted repair until none qualifies; there is no fixed iteration cap.
+Admit candidates meeting the named switch-gain gate, rank gain tie classes, and move equivalent repairs to their leftmost placement. Test actual painted switch gains and the loser/winner criterion before acceptance. Group the ranked tie peers once per iteration without changing their order or ambiguity rule. Ranked candidates and tie peers share `label_continuity_check_budget` charged checks per iteration. Capability-changing peers are rejected without a decode or charge, even when that budget is spent; cached verdicts also need no charge. An acceptable peer makes its class ambiguous. If a distinct, unchecked, capability-preserving peer remains when the budget is spent, withhold the undecidable repair, end the search, flag `check_budget_reached` (ContinuityBudgetReached in the painting model table), and record `painting.relabel_class_budget`. This conservative outcome can withhold a correct repair whose class needs more checks than the budget. Recompute scores and candidate checks after each accepted repair until none qualifies; there is no fixed iteration cap. The 4.44 `N-paint` audit across 17 saved runs, TroMau, and synthetic truth stress tests confirmed zero budget hits (`max_checks = 11 << 64`), 3/3 planted exchanges recovered in 3 checks at `K = 30`, zero false positives on 15–65% shared recombinant lineages, retention of the TroMau `chr7` repair (`gain = 2.26`), and 1/20 crossover tolerance at `label_continuity_maximum_loser_ratio = 0.1`.
 
 Implementation: [science/painting/label_continuity.py](../../haplotype_reconstruction/science/painting/label_continuity.py), [core/ties.py](../../haplotype_reconstruction/core/ties.py).
 
@@ -301,9 +303,9 @@ if larger). A singular shared-rate direction or a best fit that fails the rate-s
 the split unresolved. A sample with no rate information is individually unresolved. The solution
 with the better NLL supplies the working downstream rates, including a common outlier rate
 re-estimated at its shared misread rate. If no cells are observed the working rates are the pilot
-outlier rate and zero misread. Pedigree exclusion withholds certificates for affected dyads,
-and for dyads with a sample likelihood range reaching `exclusion_epsilon_flag`. Each range
-contains the rates in [0, 0.5] with `2 × ΔNLL ≤ 2.70554` from the fit at fixed misread and
+outlier rate and zero misread. `painting/calibration.json` also records the diagnostic flag
+`sample_rate_at_top` for libraries whose conditional likelihood range reaches `exclusion_epsilon_flag`
+(`0.03`; diagnostic-only flag; no downstream scientific stage reads it). Each range contains the rates in [0, 0.5] with `2 × ΔNLL ≤ 2.70554` from the fit at fixed misread and
 other sample rates. This nominal likelihood criterion uses the independent-cell model.
 
 For interior rates the 95% sandwich intervals cluster by physical genomic block within each contig,
@@ -325,11 +327,11 @@ of the misread interval above by 18.13%.
 A globally unresolved split has no sampling intervals or boundary-profile limits. The
 record still includes the conditional likelihood ranges for individual libraries.
 
-On the scalar route, each contig evaluates every `divisor_grid` value and
+On the legacy scalar route (`read_classes = 1`, skipped on the default read-state route), each contig evaluates every `divisor_grid` value and
 `calibration_folds` fold at the pilot outlier rate, zero allele-misread rate and the exact
 evidence leave-one-out law. Fold f hides the f-th of `calibration_folds` contiguous near-equal
 parts of every reference window: those selected sites are unobserved for every sample during
-fitting and label continuity, and every window keeps the rest of its own sites. The evidence
+fitting and label continuity, and every window keeps the rest of its own sites. (In the 4.44 `N-paint` audit across 7 scenarios, octave `divisor_grid` `1..256` bracketed every selected optimum while finer half-octave grids overfit the held-out proxy, `calibration_folds = 3` matched or outperformed 5 folds at `0.60x` cost, and `observation_fit_folds = 3` avoided 2-fold downward `ε` bias while agreeing with 5 folds within `|Δε| <= 7.3e-5`.) The evidence
 divisor corrects for dependence among the sites within a window, so it is tested where that
 dependence acts: by predicting part of a window from the rest of it (hiding whole windows
 scores a window predicted from its neighbours only, and prefers no tempering at all). Component preparation, continuity,
@@ -375,28 +377,14 @@ cache only when the two strengths are equal and otherwise rebuilds the emissions
 `Painting.emission_divisor` records the confidence divisor and `Painting.path_divisor` the
 path divisor. With equal divisors there is one fit and one set of emissions.
 
-The reference-grid repaint the pedigree reads (`painting/refit_reference`)
-also carries the label-error statistic h = (u, v_0, v_1) of the released labels
-(`ComponentPainting.label_error`; recorded for label-error diagnostics). h is read from
-the untempered chain, divisor 1 (`science.painting.parameters.LABEL_ERROR_CORRELATION` = 0):
-the copying model fitted at r = 0 by the same estimator and the label-pair posterior masses of
-that chain over the decoded labels. When the confidence strength is 0, h comes from the release
-pass itself; when the path strength is 0, from the path chain; otherwise a third model is fitted
-per component and a second forward-backward pass runs over the path emissions rescaled to
-r = 0 (with the read state, over read matrices built at weight 1, deferred as the confidence
-matrices are). The labels, their release, the packed emissions and the published correlation
-stay at the run's two strengths. Held-out read prediction does not use label identity. Without
-the read state it chooses both strengths; with the read state both divisors are fixed (below).
-With h at the confidence strength,
-an independent-site simulation at half depth chose divisor 4 instead of 32, and its label
-posterior sharpened on thinner data: mean u fell to 0.3 times its value while the true label
-error rose 3.8 times. At r = 0, h rose with the true label error on
-every design tested (independent-site, short-read backcross, medium and long reads; depth 5
-and 2.5), its top tenth of bins held 5.3 to 9.0 times the mean error, and the independent-site
-design's observed/stated error ratio fell from 8.6 / 84 to 4.1 / 7.9. Divisors 4, 8 and 32
-each failed one of those checks on some design. h remains a working score: observed label
-errors exceeded the stated ones 2.7 to 22 times on those designs, so the pedigree's allowances
-keep their floors.
+The opt-in label-error diagnostic h = (u, v_0, v_1) (`ComponentPainting.label_error`,
+`fidelity.label_errors`, read from the untempered chain at `LABEL_ERROR_CORRELATION = 0`) is not
+computed by `stages/painting/repaint.py` (opt-in diagnostic only; `N-paint` A9): pedigree and family phase
+read `pair_masses` instead, leaving zero active production consumers, while `h` at `r = 0` had higher
+blind-spot error rates than `1 - pair_masses` on 6/6 known-truth designs and accounted for ~28–33% of
+`repaint` wall and CPU time. `ComponentPainting.label_error` stays optional (`None` in production) for
+schema-6 checkpoint compatibility, and `paint_chromosome(..., label_errors=True)` retains the opt-in
+diagnostic path.
 
 With the read state (`read_classes` > 1) both strengths are fixed (`science/painting/read_calibration.py`) and
 no divisor fits run: every analysed contig publishes an empty divisor record. The path divisor is

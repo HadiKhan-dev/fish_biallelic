@@ -32,7 +32,11 @@ order. The pair transition is the product of the two tracks' transitions, so eve
 (track 1, then track 2), each O(S') per state from per-label sums: O(S'^2) per bin and sample with S' <= 2 S - 1
 track states (K = 30: S' <= 61).
 
-Parameters (r, s, lambda) are estimated per component by EM over all its eligible samples (estimate_chain).
+Parameters (r, s, lambda, w) are estimated per component by MAP-EM over all its eligible samples (estimate_chain),
+where w is BACKGROUND's destination mass (initialised from discovery's unexplained-copy estimate and refined at
+painting's bin scale under a Beta(1 + alpha, 1 + alpha) = Beta(3/2, 3/2) log-prior on stationary draws: half-draw
+Jeffreys/Krichevsky-Trofimov pseudocount alpha = 0.5, whose MAP mode matches the Beta(1/2, 1/2) posterior mean
+(x + 1/2) / (n + 1)).
 """
 
 from __future__ import annotations
@@ -51,7 +55,7 @@ from ..shared.parameters import TRACT_LENGTH_BP, TRACT_SHARE
 from . import hmm
 from .parameters import (
     EM_DECREASE_NATS, EM_DECREASE_RELATIVE, ERROR_RATE_BOUNDS, FIDELITY_RATE_STARTS, GOLDEN_STEPS,
-    MINIMUM_SWITCH_PROBABILITY, RATE_BOUNDS,
+    MASS_BOUNDS, MASS_PRIOR_ALPHA, MINIMUM_SWITCH_PROBABILITY, RATE_BOUNDS,
     RATE_GRID_POINTS, SHARE_BOUNDS, VITERBI_TIE,
 )
 from .transitions import destination_law, reset_probabilities, track_transition
@@ -731,6 +735,7 @@ def _chain_kernel(
     n_labels = len(capable)
     label_changes = np.zeros((n_samples, max(n_bins - 1, 0)))
     background_stays = np.zeros((n_samples, max(n_bins - 1, 0)))  # expected tracks staying on BACKGROUND, per edge
+    background_bins = np.zeros((n_samples if need_stats else 0, n_bins))  # expected BACKGROUND tracks, per bin
     background = n_labels - 1
     # the panel-error chain's run starts, ends and kept faithful / kept error transitions, per edge (its M-step reads
     # each edge's length)
@@ -828,12 +833,25 @@ def _chain_kernel(
         weight = np.empty(n_pairs)
         new_backward = np.empty(n_pairs)
         for bin_index in range(n_bins - 1, -1, -1):
-            if (bin_index == 0 and need_stats) or want_masses or emission_masses:
+            if (
+                (bin_index == 0 and need_stats)
+                or (bin_index == n_bins - 1 and need_stats)
+                or want_masses
+                or emission_masses
+            ):
                 total = 0.0
                 for p in range(n_pairs):
                     weight[p] = forward[bin_index, p] * backward[p]
                     total += weight[p]
                 if total > 0.0:
+                    if bin_index == n_bins - 1 and need_stats:
+                        bg_last = 0.0
+                        for p in range(n_pairs):
+                            if labels[p // n] == background:
+                                bg_last += weight[p]
+                            if labels[p % n] == background:
+                                bg_last += weight[p]
+                        background_bins[sample, bin_index] = bg_last / total
                     if bin_index == 0 and need_stats:
                         for p in range(n_pairs):
                             mass = weight[p] / total
@@ -964,11 +982,18 @@ def _chain_kernel(
                         else:
                             keep_error += alpha * kept[y2]
                 norm = 0.0
+                bg_at_edge = 0.0
                 for p in range(n_pairs):
-                    norm += forward[edge, p] * new_backward[p]
+                    w = forward[edge, p] * new_backward[p]
+                    norm += w
+                    if labels[p // n] == background:
+                        bg_at_edge += w
+                    if labels[p % n] == background:
+                        bg_at_edge += w
                 if norm > 0.0:
                     label_changes[sample, edge] = changes / norm
                     background_stays[sample, edge] = stays_background / norm
+                    background_bins[sample, edge] = bg_at_edge / norm
                     starts[sample, edge] = run_starts / norm
                     ends[sample, edge] = run_ends / norm
                     kept_faithful[sample, edge] = keep_faithful / norm
@@ -1005,6 +1030,7 @@ def _chain_kernel(
         faithful_mass,
         bin_log_likelihood,
         background_stays,
+        background_bins,
     )
 
 
@@ -1034,9 +1060,11 @@ def chain_statistics(
     11.1). With bin_likelihood=True a twelfth output follows: the log-likelihood's per-bin terms [N, B] (the
     calibration's material units, ADVICE2 11.2). ``transition`` float64[B - 1, 2, S]: per edge the stay and
     move-into probabilities of every label (painting.transitions.track_transition); ``fidelity_edges`` float64[B - 1,
-    2, 2] the panel-error chain's transition per edge (fidelity_table) and ``share`` its stationary error share. With stays=True the last output
-    is the expected tracks staying on BACKGROUND per edge [N, B - 1] (the reset rate's M-step). With need_stats=False
-    only log-likelihoods and requested posteriors are computed (skips Track 2 backward contractions)."""
+    2, 2] the panel-error chain's transition per edge (fidelity_table) and ``share`` its stationary error share. With
+    stays=True two outputs follow: expected tracks staying on BACKGROUND per edge [N, B - 1] (for rate_update and
+    mass_update) and expected BACKGROUND tracks per bin [N, B] (for mass_update; zero-length axis 0 when
+    need_stats=False). With need_stats=False only log-likelihoods and requested posteriors are computed (skips Track 2
+    backward contractions)."""
     capable = np.ascontiguousarray(capable, dtype=np.int64)
     result = _chain_kernel(
         np.ascontiguousarray(emissions),
@@ -1056,7 +1084,7 @@ def chain_statistics(
         bool(need_stats),
     )
     out = result[:12] if bin_likelihood else result[:11]
-    return out + (result[12],) if stays else out
+    return out + (result[12], result[13]) if stays else out
 
 
 @kernel(overloads=_OVERLOADS["masses_from_pairs"], cache=True, parallel=True, nogil=True)
@@ -1218,8 +1246,9 @@ class ChainModel:
     correlation (the design effect's); per edge the track transition float64[B - 1, 2, S] (the stay and move-into
     probabilities of every label, painting.transitions.track_transition, BACKGROUND at the unexplained copy's mass)
     and the panel-error chain's transition float64[B - 1, 2, 2] (fidelity_table, from the edge's length in bp); and
-    the EM trajectory ((r, share, error rate, log-likelihood) after each update, unrounded; the log-likelihood is of
-    the tempered emissions under the values before that update)."""
+    the EM trajectory ((r, share, error rate, objective) after each update, unrounded; the objective is the exact MAP
+    objective — the log-likelihood of the tempered emissions plus the Beta(1 + alpha, 1 + alpha) = Beta(3/2, 3/2)
+    log-prior on BACKGROUND mass when estimated — under the values before that update)."""
 
     rate: float = record_field("state", axes=(), dtype="float64", units="per Morgan")
     share: float = record_field("state", axes=(), dtype="float64", units="probability")
@@ -1264,14 +1293,135 @@ class ChainModel:
 
     @property
     def mass(self) -> float:
-        """BACKGROUND's destination mass (the last label's): the contig's unexplained copy's mass the model was fitted
-        at; 1 for a component with BACKGROUND alone (destination_law gives [1] at any mass)."""
+        """BACKGROUND's destination mass (the last label's): the component's MAP-EM estimate of the unexplained
+        copy's mass (initialised from discovery's contig estimate); 1 for a component with BACKGROUND alone
+        (destination_law gives [1] at any mass)."""
         return float(self.destination[-1])
 
 
 def _round_log(value: float, step: float, low: float, high: float) -> float:
     value = min(high, max(low, float(value)))
     return float(min(high, max(low, math.exp(round(math.log(value) / step) * step))))
+
+
+def _mass_log_prior(mass: float, n_classes: int, prior_alpha: float = MASS_PRIOR_ALPHA) -> float:
+    """Beta(1 + alpha, 1 + alpha) log-prior (up to constant) on BACKGROUND destination mass w: for alpha =
+    MASS_PRIOR_ALPHA = 0.5, this is Beta(3/2, 3/2) (half-draw Jeffreys/Krichevsky-Trofimov pseudocount alpha = 0.5,
+    whose MAP mode matches the Beta(1/2, 1/2) posterior mean (x + 1/2) / (n + 1))."""
+    if int(n_classes) < 1 or prior_alpha <= 0.0:
+        return 0.0
+    w = float(mass)
+    if not (0.0 < w < 1.0):
+        raise ValueError(f"BACKGROUND destination mass must lie in (0, 1); got {w!r}")
+    return float(prior_alpha * (math.log(w) + math.log1p(-w)))
+
+
+def _mass_objective_rho(
+    mass: float,
+    bg_draws: float,
+    class_draws: float,
+    bg_stays: np.ndarray,
+    class_stays: np.ndarray,
+    rho: np.ndarray,
+    n_classes: int,
+    prior_alpha: float,
+) -> float:
+    w = float(mass)
+    if not (0.0 < w < 1.0) or int(n_classes) < 1:
+        return -math.inf
+    c = float(n_classes)
+    val = (float(bg_draws) + prior_alpha) * math.log(w) + (float(class_draws) + prior_alpha) * math.log1p(-w)
+    if len(rho) > 0:
+        stay_b = np.log1p(-rho * (1.0 - w))
+        stay_c = np.log1p(-rho * (1.0 - (1.0 - w) / c))
+        val += ordered_sum(bg_stays * stay_b + class_stays * stay_c)
+    return float(val)
+
+
+def mass_objective(
+    mass: float,
+    bg_draws: float,
+    class_draws: float,
+    bg_stays: np.ndarray,
+    class_stays: np.ndarray,
+    morgans: np.ndarray,
+    rate: float,
+    n_classes: int,
+    prior_alpha: float = MASS_PRIOR_ALPHA,
+) -> float:
+    """BACKGROUND destination mass's part of the expected complete-data MAP objective at reset rate ``rate``:
+        (bg_draws + alpha) log w + (class_draws + alpha) log(1 - w)
+        + sum_e [s_{B,e} log(1 - rho_e (1 - w)) + s_{C,e} log(1 - rho_e (1 - (1 - w) / C))],
+    with rho_e = reset_probabilities(morgans, rate), C = n_classes = S - 1, and Beta(1 + alpha, 1 + alpha) =
+    Beta(3/2, 3/2) log-prior pseudocount alpha = prior_alpha (half-draw Jeffreys/Krichevsky-Trofimov pseudocount
+    alpha = 0.5, whose MAP mode matches the Beta(1/2, 1/2) posterior mean (x + 1/2) / (n + 1)) on stationary draws.
+    Strictly concave in w on (0, 1) and mirror-symmetric under chromosome reversal (edge sums use ordered_sum)."""
+    sb = np.asarray(bg_stays, dtype=np.float64)
+    sc = np.asarray(class_stays, dtype=np.float64)
+    rho = reset_probabilities(np.asarray(morgans, dtype=np.float64), float(rate))
+    return _mass_objective_rho(mass, bg_draws, class_draws, sb, sc, rho, int(n_classes), float(prior_alpha))
+
+
+def mass_update(
+    bg_draws: float,
+    class_draws: float,
+    bg_stays: np.ndarray,
+    class_stays: np.ndarray,
+    morgans: np.ndarray,
+    rate: float,
+    n_classes: int,
+    previous: float | None = None,
+    prior_alpha: float = MASS_PRIOR_ALPHA,
+) -> float:
+    """BACKGROUND destination mass w in MASS_BOUNDS maximising mass_objective: a log-spaced scan of
+    RATE_GRID_POINTS points followed by GOLDEN_STEPS golden-section refinement in log(w). Strictly concave in w
+    (unimodal in log w), so the bracket around the best grid point holds the unique global maximiser on MASS_BOUNDS.
+    ``previous`` (clipped to MASS_BOUNDS) is returned when there is no information (n_classes < 1 or zero draws and
+    stays) or if the search does not improve on it."""
+    low, high = MASS_BOUNDS
+    prev_clipped = None if previous is None else float(min(high, max(low, float(previous))))
+    n_classes_i = int(n_classes)
+    if n_classes_i < 1:
+        return low if prev_clipped is None else prev_clipped
+    sb = np.asarray(bg_stays, dtype=np.float64)
+    sc = np.asarray(class_stays, dtype=np.float64)
+    bg_d = max(0.0, float(bg_draws))
+    cl_d = max(0.0, float(class_draws))
+    if bg_d + cl_d <= 0.0 and (len(sb) == 0 or ordered_sum(sb) + ordered_sum(sc) <= 0.0):
+        return low if prev_clipped is None else prev_clipped
+    alpha = float(prior_alpha)
+    rho = reset_probabilities(np.asarray(morgans, dtype=np.float64), float(rate))
+
+    def objective(log_mass: float) -> float:
+        return _mass_objective_rho(math.exp(log_mass), bg_d, cl_d, sb, sc, rho, n_classes_i, alpha)
+
+    grid = np.linspace(math.log(low), math.log(high), RATE_GRID_POINTS)
+    values = [objective(float(x)) for x in grid]
+    best = int(np.argmax(values))
+    lo, hi = float(grid[max(0, best - 1)]), float(grid[min(len(grid) - 1, best + 1)])
+    ratio = (math.sqrt(5.0) - 1.0) / 2.0
+    x1, x2 = hi - ratio * (hi - lo), lo + ratio * (hi - lo)
+    f1, f2 = objective(x1), objective(x2)
+    for _ in range(GOLDEN_STEPS):
+        if f1 >= f2:
+            hi, x2, f2 = x2, x1, f1
+            x1 = hi - ratio * (hi - lo)
+            f1 = objective(x1)
+        else:
+            lo, x1, f1 = x1, x2, f2
+            x2 = lo + ratio * (hi - lo)
+            f2 = objective(x2)
+    found = float(min(high, max(low, math.exp(0.5 * (lo + hi)))))
+    found_val = _mass_objective_rho(found, bg_d, cl_d, sb, sc, rho, n_classes_i, alpha)
+    grid_mass = low if best == 0 else (high if best == len(grid) - 1 else float(min(high, max(low, math.exp(float(grid[best]))))))
+    grid_val = _mass_objective_rho(grid_mass, bg_d, cl_d, sb, sc, rho, n_classes_i, alpha)
+    if grid_val > found_val:
+        found, found_val = grid_mass, grid_val
+    if prev_clipped is not None:
+        prev_val = _mass_objective_rho(prev_clipped, bg_d, cl_d, sb, sc, rho, n_classes_i, alpha)
+        if found_val < prev_val:
+            return prev_clipped
+    return found
 
 
 def rate_objective(
@@ -1445,7 +1595,8 @@ def model_for(
     trajectory=(), *, edge_bp: np.ndarray, mass: float,
 ) -> ChainModel:
     """The chain model at the given values; ``edge_bp`` float64[B - 1] the edges' lengths in bp (bin centres); ``mass``
-    BACKGROUND's destination mass, the contig's estimate of the unexplained copy's mass."""
+    BACKGROUND's destination mass (per-component MAP-EM refined from the contig's unexplained-copy estimate, or
+    supplied directly)."""
     return ChainModel(
         rate=float(rate),
         share=float(share),
@@ -1466,17 +1617,17 @@ def tract_start() -> tuple[float, float]:
 
 
 def check_em_log_likelihoods(log_likelihoods, *, site_correlation: float = math.nan, first_update: int = 0) -> None:
-    """Fail fast on a corrupted copying-model EM (AGENTS 5.3): raise InvariantError when a log-likelihood of the
-    sequence (the k-th after ``first_update`` + k updates) is not finite, or is below its predecessor by more than
-    EM_DECREASE_RELATIVE x |log-likelihood| + EM_DECREASE_NATS. estimate_chain's updates never lower it beyond rounding
-    (parameters.EM_DECREASE_RELATIVE)."""
+    """Fail fast on a corrupted copying-model EM (AGENTS 5.3): raise InvariantError when an EM objective
+    (log-likelihood or MAP objective) of the sequence (the k-th after ``first_update`` + k updates) is not finite, or
+    is below its predecessor by more than EM_DECREASE_RELATIVE x |objective| + EM_DECREASE_NATS. estimate_chain's
+    updates never lower it beyond rounding (parameters.EM_DECREASE_RELATIVE)."""
     values = [float(value) for value in log_likelihoods]
     for k, current in enumerate(values):
         updates = first_update + k
         if not math.isfinite(current):
             raise InvariantError(
-                f"copying-model EM (site correlation {site_correlation:g}): the log-likelihood after {updates} "
-                f"updates is {current}"
+                f"copying-model EM (site correlation {site_correlation:g}): the EM objective (log-likelihood or MAP "
+                f"objective) after {updates} updates is {current}"
             )
         if k:
             previous = values[k - 1]
@@ -1484,32 +1635,40 @@ def check_em_log_likelihoods(log_likelihoods, *, site_correlation: float = math.
             if previous - current > tolerance:
                 raise InvariantError(
                     f"copying-model EM (site correlation {site_correlation:g}): update {updates} lowered the "
-                    f"log-likelihood by {previous - current:.6g} nats ({previous:.12g} -> {current:.12g}; tolerance "
-                    f"{tolerance:.3g}), so its E-step is numerically corrupted; the fit is not returned"
+                    f"EM objective (log-likelihood or MAP objective) by {previous - current:.6g} nats "
+                    f"({previous:.12g} -> {current:.12g}; tolerance {tolerance:.3g}), so its E-step is numerically "
+                    f"corrupted; the fit is not returned"
                 )
 
 
 def estimate_chain(
     raw_batches, capable: np.ndarray, morgans: np.ndarray, config, *, site_correlation: float, final_likelihood: bool = False,
-    edge_bp: np.ndarray, mass: float,
+    edge_bp: np.ndarray, mass: float, estimate_mass: bool = True,
 ) -> ChainModel:
-    """EM estimate of (r, share, rate) over all eligible samples of a component, BACKGROUND's destination mass held at
-    ``mass`` (the contig's estimate of the unexplained copy's mass, contracts.discovery.UnexplainedCopyEstimate). ``raw_batches()`` yields (tempered label
-    emissions float64[n, S*S, B], eligible bool[n]) batch by batch, for every sample; it is called once per update.
+    """MAP-EM estimate of (r, share, rate, mass) over all eligible samples of a component, with BACKGROUND's
+    destination mass ``w`` initialised from ``mass`` (the contig's discovery estimate of the unexplained copy's mass,
+    contracts.discovery.UnexplainedCopyEstimate) and refined at painting's bin scale via ``mass_update`` under a
+    Beta(1 + alpha, 1 + alpha) = Beta(3/2, 3/2) log-prior (half-draw Jeffreys/Krichevsky-Trofimov pseudocount
+    alpha = 0.5, whose MAP mode matches the Beta(1/2, 1/2) posterior mean (x + 1/2) / (n + 1)) on stationary draws
+    (or held fixed when ``estimate_mass=False``). ``raw_batches()``
+    yields (tempered label emissions float64[n, S*S, B], eligible bool[n]) batch by batch, for every sample; it is
+    called once per update.
 
-    From the fixed starting values (PaintingParameters.initial_*), ``estimation_iterations`` updates, each an exact
-    forward-backward pass under the current values (chain_statistics) followed by the M-step of the expected
-    complete-data log-likelihood: r by rate_update, (share, rate) by fidelity_update (both include every term of the model
-    in them: the label changes, the fidelity chain of labels that stay, and the stationary fidelity draws at the first
-    bin and after label moves); neither update lowers its part of the objective. A fixed number of updates from fixed
-    starts: a deterministic, truncated estimator, not a convergence test. The results are clipped to their bounds and
-    rounded to ``estimate_grid`` in natural-log space. The trajectory records, per update, the new values and the
-    log-likelihood of the tempered emissions under the values before it (the first bin's label prior, the
-    destination law, included). A log-likelihood that is not finite or falls beyond rounding raises InvariantError
-    (check_em_log_likelihoods).
+    From the fixed starting values (PaintingParameters.initial_* and clipped ``mass``), ``estimation_iterations``
+    updates run, each an exact forward-backward pass under the current values (chain_statistics) followed by coordinate
+    ascent on the expected complete-data MAP objective: r by rate_update, (share, rate) by fidelity_update, and w by
+    mass_update (using the mirror-symmetric total expected BACKGROUND stationary draws sum_b b_b - sum_e s_{B,e});
+    no update lowers its part of the objective. A fixed number of updates from fixed starts: a deterministic, truncated
+    estimator, not a convergence test. The results are clipped to their bounds and rounded to ``estimate_grid`` in
+    natural-log space. The trajectory records, per update, the new (r, share, error_rate) and the exact MAP objective
+    (the tempered log-likelihood plus the Beta(1 + alpha, 1 + alpha) = Beta(3/2, 3/2) log-prior on w when
+    ``estimate_mass`` is enabled, the first bin's label prior included) under the values before that update. The
+    monotonicity guard checks that objective via check_em_log_likelihoods and raises InvariantError if it is not finite
+    or falls beyond rounding.
     """
     capable = np.ascontiguousarray(capable, dtype=np.int64)
     n_labels = len(capable)
+    n_classes = n_labels - 1
     tracks_states = track_states(capable)
     rate = float(config.initial_switch_rate)
     edge_bp = np.ascontiguousarray(edge_bp, dtype=np.float64)
@@ -1517,9 +1676,11 @@ def estimate_chain(
     if not np.any(capable):  # no anchored class, no error state: the chain is unused, reported as no runs
         share, error_rate = SHARE_BOUNDS[0], ERROR_RATE_BOUNDS[1]
     site_correlation = float(site_correlation)
+    estimate_mass = bool(estimate_mass)
+    mass = float(np.clip(mass, *MASS_BOUNDS)) if (estimate_mass and n_classes >= 1) else float(mass)
     trajectory = []
-    destination = destination_law(n_labels, mass)  # BACKGROUND at the contig's unexplained copy's mass (not estimated here)
     for _ in range(int(config.estimation_iterations)):
+        destination = destination_law(n_labels, mass)
         transition = track_transition(reset_probabilities(morgans, rate), destination)
         fidelity_edges = fidelity_table(edge_bp, share, error_rate)
         sample_statistics = []
@@ -1529,25 +1690,30 @@ def estimate_chain(
                 from .read_decode import chain_statistics as read_chain_statistics
                 statistics = read_chain_statistics(raw, tracks_states, capable, transition, fidelity_edges, share,
                                                    eligible, destination, stays=True)
-                (c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, _, bg) = statistics
+                (c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, _, bg, bg_bins) = statistics
             else:
                 emissions = structured_emissions(raw, tracks_states)
-                (c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, _, bg) = chain_statistics(
-                    emissions, tracks_states, capable, transition, fidelity_edges, share, eligible, destination,
-                    stays=True
+                (c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, _, bg, bg_bins) = (
+                    chain_statistics(
+                        emissions, tracks_states, capable, transition, fidelity_edges, share, eligible, destination,
+                        stays=True
+                    )
                 )
                 del emissions
-            sample_statistics.append((c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, bg))
+            sample_statistics.append(
+                (c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, bg, bg_bins)
+            )
             tracks += 2 * int(np.count_nonzero(eligible))
         if tracks == 0:
             break
         # Concatenate contiguous sample batches, then fsum in sample order.
         # Stationary draws are ONE 2N-term sum, never two separately rounded sums.
-        c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, bg = (
-            np.concatenate([batch[index] for batch in sample_statistics], axis=0) for index in range(11)
+        c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, bg, bg_bins = (
+            np.concatenate([batch[index] for batch in sample_statistics], axis=0) for index in range(12)
         )
         changes = np.asarray([ordered_sum(c[:, edge]) for edge in range(len(morgans))], dtype=np.float64)
         background_stays = np.asarray([ordered_sum(bg[:, edge]) for edge in range(len(morgans))], dtype=np.float64)
+        bg_marginal = ordered_sum(bg_bins, axis=0) if bg_bins.shape[1] else np.zeros(0, dtype=np.float64)
         edges = range(len(morgans))
         counts = (
             np.asarray([ordered_sum(s[:, edge]) for edge in edges], dtype=np.float64),
@@ -1558,12 +1724,25 @@ def estimate_chain(
             ordered_sum(np.concatenate((into_faithful, first_faithful))),
         )
         log_likelihood = ordered_sum(ll)
-        check_em_log_likelihoods((trajectory[-1][3], log_likelihood) if trajectory else (log_likelihood,),
-                                 site_correlation=site_correlation, first_update=max(0, len(trajectory) - 1))
-        rate = rate_update(changes, background_stays, float(tracks), morgans, destination, previous=rate)
+        map_objective = log_likelihood + (_mass_log_prior(mass, n_classes) if estimate_mass else 0.0)
+        check_em_log_likelihoods(
+            (trajectory[-1][3], map_objective) if trajectory else (map_objective,),
+            site_correlation=site_correlation, first_update=max(0, len(trajectory) - 1),
+        )
+        total_tracks = float(tracks)
+        rate = rate_update(changes, background_stays, total_tracks, morgans, destination, previous=rate)
         if np.any(capable):
             share, error_rate = fidelity_update(counts, edge_bp, (share, error_rate))
-        trajectory.append((rate, share, error_rate, log_likelihood))
+        if estimate_mass and n_classes >= 1 and len(bg_marginal) >= 1:
+            total_draws = total_tracks + ordered_sum(changes)
+            bg_draws = min(total_draws, max(0.0, ordered_sum(bg_marginal) - ordered_sum(background_stays)))
+            class_draws = max(0.0, total_draws - bg_draws)
+            class_stays = np.maximum(0.0, total_tracks - changes - background_stays)
+            mass = mass_update(
+                bg_draws, class_draws, background_stays, class_stays, morgans, rate, n_classes,
+                previous=mass, prior_alpha=MASS_PRIOR_ALPHA,
+            )
+        trajectory.append((rate, share, error_rate, map_objective))
     step = float(config.estimate_grid)
     model = model_for(
         morgans,
@@ -1574,7 +1753,7 @@ def estimate_chain(
         site_correlation,
         trajectory,
         edge_bp=edge_bp,
-        mass=mass,
+        mass=_round_log(mass, step, *MASS_BOUNDS) if (estimate_mass and n_classes >= 1) else float(mass),
     )
     if not final_likelihood:
         return model

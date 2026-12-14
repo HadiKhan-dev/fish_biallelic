@@ -475,6 +475,8 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
     n_classes = read_init.shape[1]
     label_changes = np.zeros((n_samples, max(n_bins - 1, 0)))
     background_stays = np.zeros((n_samples, max(n_bins - 1, 0)))
+    background_bins = np.zeros((n_samples if need_stats else 0, n_bins))
+    background = n_labels - 1
     starts = np.zeros((n_samples, max(n_bins - 1, 0)))
     ends = np.zeros((n_samples, max(n_bins - 1, 0)))
     kept_faithful = np.zeros((n_samples, max(n_bins - 1, 0)))
@@ -638,7 +640,12 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
                 seg_base = np.int64(0)
             for bin_index in range(seg_end - 1, seg_start - 1, -1):
                 bin_local = bin_index - seg_base
-                if (bin_index == 0 and need_stats) or want_masses or emission_masses:
+                if (
+                    (bin_index == 0 and need_stats)
+                    or (bin_index == n_bins - 1 and need_stats)
+                    or want_masses
+                    or emission_masses
+                ):
                     total = 0.0
                     for p in range(n_pairs):
                         acc = 0.0
@@ -647,6 +654,14 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
                         mass_of[p] = acc
                         total += acc
                     if total > 0.0:
+                        if bin_index == n_bins - 1 and need_stats:
+                            bg_last = 0.0
+                            for p in range(n_pairs):
+                                if labels[p // n] == background:
+                                    bg_last += mass_of[p]
+                                if labels[p % n] == background:
+                                    bg_last += mass_of[p]
+                            background_bins[sample, bin_index] = bg_last / total
                         if bin_index == 0 and need_stats:
                             for p in range(n_pairs):
                                 mass = mass_of[p] / total
@@ -748,12 +763,20 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
                         keep_faithful += kf2
                         keep_error += ke2
                     norm = 0.0
+                    bg_at_edge = 0.0
                     for p in range(n_pairs):
+                        acc = 0.0
                         for c in range(n_classes):
-                            norm += seg_fwd[edge_local, p, c] * new_backward[p, c]
+                            acc += seg_fwd[edge_local, p, c] * new_backward[p, c]
+                        norm += acc
+                        if labels[p // n] == background:
+                            bg_at_edge += acc
+                        if labels[p % n] == background:
+                            bg_at_edge += acc
                     if norm > 0.0:
                         label_changes[sample, edge] = changes / norm
                         background_stays[sample, edge] = stays_background / norm
+                        background_bins[sample, edge] = bg_at_edge / norm
                         starts[sample, edge] = run_starts / norm
                         ends[sample, edge] = run_ends / norm
                         kept_faithful[sample, edge] = keep_faithful / norm
@@ -781,7 +804,7 @@ def _read_chain_kernel(emissions, read, read_log, pair_unordered, pair_swap, per
                         for c in range(n_classes):
                             backward[p, c] = 0.0
     return (label_changes, starts, ends, kept_faithful, kept_error, into_error, into_faithful, first_error,
-            first_faithful, log_likelihood, faithful_mass, bin_log_likelihood, background_stays)
+            first_faithful, log_likelihood, faithful_mass, bin_log_likelihood, background_stays, background_bins)
 
 
 @kernel(overloads=_OVERLOADS["_log_transition"], cache=True, inline="always", nogil=True)

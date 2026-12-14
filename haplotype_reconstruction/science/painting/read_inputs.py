@@ -338,7 +338,7 @@ class ReadEmissionBuilder:
             )
         label = None
         if label_weight is not None:
-            # deferred as the confidence matrices: built when the repaint decode asks (ReadEmissions.at_label)
+            # deferred as the confidence matrices: built when an opt-in label-error diagnostic decode asks (ReadEmissions.at_label)
             label = _DeferredMatrices(
                 tape, initial, label_weight, perm,
                 shared, remaining if need_label_rows else None,
